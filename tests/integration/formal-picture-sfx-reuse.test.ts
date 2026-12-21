@@ -188,11 +188,11 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     expect(mix).toHaveBeenCalledTimes(1);
     expect(mix.mock.invocationCallOrder[0]).toBeLessThan(checks.mock.invocationCallOrder[0]!);
     mix.mockRestore();
-    // Cached picture and fresh mux have separate evidence. A new session
-    // must check the cached picture with a real decode as well.
-    expect(checks.mock.calls.map(args => args[2])).toEqual([kind === 'shot' ? 30 : undefined, undefined]);
-    checks.mockRestore();
     const total = kind === 'shot' ? 30 : 60;
+    // New sessions still decode the source. A fresh mux can reuse this
+    // count only after the actual timed video packets match the source.
+    expect(checks.mock.calls.map(args => args[2])).toEqual([kind === 'shot' ? 30 : undefined, total]);
+    checks.mockRestore();
     expect(first.result.probe).toMatchObject({ frameCount: total, hasAudio: true });
     expect(replacement).toMatchObject({ captures: 0, launches: 0, result: { exportStats: {
       route: 'track', renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: total, soundtrack: 'mixed', avMux: 'performed',

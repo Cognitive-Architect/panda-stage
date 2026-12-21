@@ -243,7 +243,7 @@ export class NodeProcessRunner implements ProcessRunner {
         });
       }
       child.stdout!.on('data', (chunk: Buffer) => {
-        // Only the joined-track CSV needs up to 46,080 short rows.
+        // Joined tracks and remux comparisons report one short row per packet.
         stdout = appendBounded(stdout, chunk, options.packetTable ? 2 * 1024 * 1024 : MAX_CAPTURED_OUTPUT_CHARS);
       });
       child.stderr!.on('data', (chunk: Buffer) => {
@@ -1147,6 +1147,34 @@ export class FFmpegAdapter {
     }
   }
 
+  /** These are our own private H.264 files immediately before and after
+   * stream copy. Check the compressed samples, their clocks and decoder
+   * configuration. Missing or truncated output falls back to decoding. */
+  async matchesMp4Picture(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
+    const table = async (file: string) => {
+      signal.throwIfAborted();
+      const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+        '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
+        'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
+        '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
+      signal.throwIfAborted();
+      if (result.code !== 0 || result.stderr.trim()) return undefined;
+      return result.stdout.trim();
+    };
+    try {
+      const original = await table(source);
+      if (!original || frames < 1) return false;
+      const rows = original.split(/\r?\n/u);
+      const stream = rows.pop()!;
+      if (rows.length !== frames || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(stream) ||
+        !rows.every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return false;
+      return original === await table(delivery);
+    } catch {
+      signal.throwIfAborted();
+      return false;
+    }
+  }
+
   async probeVideo(
     videoPath: string,
     signal?: AbortSignal,
@@ -1156,7 +1184,7 @@ export class FFmpegAdapter {
     const args = [
       '-v',
       'error',
-      // Only a verified byte-for-byte restore can supply a previous count.
+      // Only a verified restore or a checked video stream copy can supply a previous count.
       // Still read this file's streams, packet clock and container metadata.
       '-threads:v',
       String(Math.min(4, availableParallelism())),

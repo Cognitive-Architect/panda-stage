@@ -107,6 +107,23 @@ describe('FFmpegAdapter', () => {
     expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
   });
 
+  it('compares copied H.264 packets including timing and decoding parameters before reusing a count', async () => {
+    const source = 'packet|0|-2000|1000|251992|K__|CRC32:6be04667\n' +
+      'packet|1000|-1000|1000|51292|___|CRC32:a08fb1ee\nstream|h264|avc1|1/24000|CRC32:c59384f7\n';
+    const match = async (output: string, frames = 2, input = source) => {
+      const runner = new FakeRunner([input, output].map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
+      const adapter = new FFmpegAdapter({ runner });
+      return adapter.matchesMp4Picture('silent.mp4', 'with-audio.mp4', frames, new AbortController().signal);
+    };
+    expect(await match(source)).toBe(true);
+    expect(await match(source.replace('6be04667', '8be04667'))).toBe(false);
+    expect(await match(source.replace('-2000', '-1000'))).toBe(false);
+    expect(await match(source.replace('c59384f7', '759384f7'))).toBe(false);
+    expect(await match(source, 3)).toBe(false);
+    const incomplete = source.replace('CRC32:a08fb1ee', 'N/A');
+    expect(await match(incomplete, 2, incomplete)).toBe(false);
+  });
+
   it('opens a portable relative concat list in its owned working directory', async () => {
     const directory = path.join(temporaryRoot, 'staging with spaces');
     await mkdir(directory);

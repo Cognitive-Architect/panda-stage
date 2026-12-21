@@ -144,6 +144,7 @@ export interface FullProbeMediaAdapter {
     purpose?: 'mix',
   ): Promise<AudioProbeResult>;
   attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
+  matchesMp4Picture?(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean>;
   renderFormalMp4Soundtrack?(plan: ExportAudioMixPlan, output: string, signal: AbortSignal): Promise<void>;
   muxAudioMix?(
     request: MuxAudioMixRequest,
@@ -1705,8 +1706,11 @@ export class ExportService {
         return digest && known && (known.picture === digest || known.edition === digest)
           ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal);
       };
+      let checkedSilentPicture: string | undefined;
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
-        const result = await probeMp4(file, digest);
+        const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
+          checkedSilentPicture, file, record.totalFrames, signal);
+        const result = copied ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest);
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         return result;
@@ -1769,6 +1773,7 @@ export class ExportService {
           }
           restoredVideo = true;
           if (publishesPicture) restoredProbe = silentProbe;
+          else checkedSilentPicture = silentVideoPath;
           record.completedFrames = record.totalFrames;
           record.diagnostics = [...(record.diagnostics ?? []), audioMixPlan ? '已复用画轨，按本次音频重新混音。' : '已复用画轨。'];
         } catch {
