@@ -129,6 +129,16 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     expect(run(changeProp(row => ({ ...row, source: { kind: 'asset', assetId: IDS.assetChar2 } })))).toMatchObject({
       ok: true, data: { status: 'candidate-only', reason: expect.stringContaining('同一有登记摘要的项目素材') },
     });
+    const hidePalm = (project: Project, shotId: string, actorId: string) => ProjectSchema.parse({ ...project,
+      shots: project.shots.map(shot => shot.id !== shotId ? shot : { ...shot, layers: shot.layers.map(layer =>
+        layer.id !== actorId ? layer : {
+          ...layer, characterPartOverrides: { ...layer.characterPartOverrides, [handPartId]: { visible: false } },
+        }) }),
+    });
+    const hiddenIncoming = hidePalm(reopened, right.id, rightActor.id);
+    expect(wrist(hiddenIncoming, right.id, rightActor.id)).toEqual(wrist(reopened, right.id, rightActor.id));
+    expect(run(hiddenIncoming)).toMatchObject({ ok: true, data: { status: 'candidate-only',
+      reason: expect.stringContaining('可见手掌') } });
     const pickup = frameTimeMs(17), lift = frameTimeMs(22);
     const startWrist = wrist(reopened, left.id, actor.id);
     const reach = new LayerMotionService().applyStagedPositionSamples(reopened, { shotId: left.id, layerId: actor.id }, [
@@ -139,6 +149,9 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     const already = layers.setParentKey(reach, left.id, prop.id, pickup, actor.id, target);
     expect(run(already)).toMatchObject({ ok: true, data: { status: 'already-authored', pickupAtMs: pickup,
       pickupEvidence: { basis: 'authored-attachment-and-lift-endpoints', continuousGripVerified: false } } });
+    expect(run(hidePalm(already, left.id, actor.id))).toMatchObject({ ok: true, data: {
+      status: 'candidate-only', reason: expect.stringContaining('核对现有过渡及手掌'),
+    } });
     const repeated = randomUUID();
     const authoredReach = new LayerMotionService().applyStagedPositionSamples(reopened, { shotId: left.id, layerId: actor.id }, [
       { timeMs: frameTimeMs(16), point: { x: actor.x, y: actor.y } },
@@ -198,7 +211,8 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     const stale = runCompare(reusedSource, 'proposal', 1);
     expect(stale.result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(stale.show).not.toHaveBeenCalled();
-    for (const blockedProject of [reopened, cutLocked]) {
+    for (const blockedProject of [reopened, cutLocked, hidePalm(reusedSource, right.id, rightActor.id),
+      hidePalm(reusedSource, left.id, actor.id)]) {
       const blocked = runCompare(blockedProject, 'proposal');
       expect(blocked.result).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
       expect(blocked.show).not.toHaveBeenCalled();

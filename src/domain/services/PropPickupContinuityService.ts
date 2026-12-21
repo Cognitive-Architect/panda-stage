@@ -16,6 +16,7 @@ import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { planAuthoredPropTailHold } from './PropHandoffService';
 import { shotTakeOverrides } from './RehearsalChanges';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
+import { hasVisibleMappedPalm } from './prop-contact-visuals';
 
 type Hand = PropPickupContinuity['incomingHand'];
 const distance = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -42,7 +43,8 @@ function heldHand(project: Project, shot: Shot, prop: Layer, input: Hand, timeMs
   const scene = sample(project, shot, timeMs, outputFrame);
   const object = visible(scene.find(row => row.id === prop.id)), body = visible(scene.find(row => row.id === actor.id));
   const nativeBone = body?.characterBonePose?.find(bone => bone.boneId === hand.id)?.world;
-  if (!object || !body || !nativeBone || !sameDepth(object.effectiveDepth, body.effectiveDepth)) return;
+  if (!object || !body || !nativeBone || !sameDepth(object.effectiveDepth, body.effectiveDepth) ||
+    !hasVisibleMappedPalm(project, shot, body, hand.partId, timeMs)) return;
   const center = createCharacterPartAnimationClip(project, shot.id, actor.id).adaptiveBasis.fixedCharacterCenter;
   const wrist = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(body, center), { x: nativeBone.tx, y: nativeBone.ty });
   const gripPoint = pointThroughContactMatrix(evaluatedLayerWorldMatrix(object), grip.start);
@@ -150,7 +152,7 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
     return candidate('下一镜开头有遮挡失效或多个同素材的可见实例。');
   }
   const incomingHeld = heldHand(project, right.shot, after, input.incomingHand, first, true);
-  if (!incomingHeld) return candidate('下一镜开头没有核到指定真手骨与握点的正式持有。');
+  if (!incomingHeld) return candidate('下一镜开头没有核到指定真手骨、可见手掌与握点的正式持有。');
   const parentChanges = (before.parentKeys ?? []).filter(key => key.timeMs > landingMs && key.timeMs <= left.sourceOutMs && key.parentLayerId);
   if (parentChanges.length) {
     const joined = parentChanges[0]!;
@@ -161,7 +163,7 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
     if (joined.timeMs > last || parentChanges.length !== 1 || resolveLayerParentBindingAtTime(before, joined.timeMs - 1).parentLayerId ||
       !startHeld || !endHeld || startHeld.characterId !== incomingHeld.characterId || !fromGround || !atEnd ||
       distance(fromGround.point, fromGround.ground) > tolerance || distance(atEnd.point, atEnd.ground) <= tolerance) {
-      return candidate('落地后已有归属键或动作，不能重复补拍；请先核对现有过渡。');
+      return candidate('落地后已有归属键或动作；请核对现有过渡及手掌，不重复补拍。');
     }
     return { status: 'already-authored' as const, ...detail, outcome, assetId: asset.id, landingMs, evidence,
       pickupAtMs: joined.timeMs, incomingHeld, pickupEvidence: {
