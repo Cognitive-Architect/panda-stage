@@ -615,6 +615,7 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     }, 'Expected and replacement values must name the same properties.')).min(1).max(100)
       .refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique authored frames.') }),
     z.strictObject({ kind: z.literal('move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('hold'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: AnimationPropertySchema,

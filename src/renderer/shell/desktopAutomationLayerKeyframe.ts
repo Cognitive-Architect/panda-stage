@@ -112,6 +112,11 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
       }
       break;
     }
+    case 'hold':
+      if (tracks.some(track => track.keys.some(key => key.dialogueAnchorId &&
+        key.timeMs >= edit.fromTimeMs && key.timeMs < edit.toTimeMs))) throw new Error(ownsDialogue);
+      result = motion.holdMotion(project, { shotId, layerId, fromTimeMs: edit.fromTimeMs, toTimeMs: edit.toTimeMs });
+      break;
     case 'move':
       if (edit.fromTimeMs !== edit.toTimeMs && anchoredAt(edit.fromTimeMs)) throw new Error(ownsDialogue);
       result = motion.retimeKey(project, { shotId, layerId, fromTimeMs: edit.fromTimeMs, toTimeMs: edit.toTimeMs });

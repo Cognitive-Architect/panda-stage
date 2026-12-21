@@ -116,6 +116,32 @@ it('moves, copies, and removes authored composite root keys without altering nei
   expect(times).toEqual({ 'transform.offsetX': [0, 125, 167], 'transform.offsetY': [0, 167] });
 });
 
+it('holds four frames of a moving layer, preserving the curved approach, release and later cues in one undo', () => {
+  const view = workspace();
+  const hold = { kind: 'hold', fromTimeMs: frameTimeMs(9), toTimeMs: frameTimeMs(13) };
+  expect(view.keyframe(hold)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(view.keyframe({ kind: 'upsert-many', keys: [
+    { timeMs: 500, values: { 'transform.offsetX': 72 } },
+    { timeMs: 1000, values: { 'transform.offsetX': 190, 'transform.rotationDeg': 26 } },
+  ] }).ok).toBe(true);
+  expect(view.keyframe({ kind: 'easing', timeMs: 0, property: 'transform.rotationDeg',
+    curve: { kind: 'bezier', bezier: { x1: 0.2, y1: 0.6, x2: 0.4, y2: 1 } } }).ok).toBe(true);
+  const pose = (frame: number) => evaluateShotAtTime(view.shot(), frameTimeMs(frame), view.snapshot().project).layers
+    .find(l => l.id === view.layerId)!;
+  const before = view.shot();
+  const samples = Array.from({ length: 25 }, (_, i) => pose(i));
+  expect(view.keyframe({ ...hold, toTimeMs: hold.fromTimeMs }).ok).toBe(false);
+  expect(view.keyframe(hold)).toMatchObject({ ok: true, data: { changed: true, action: 'hold' } });
+  samples.forEach((sample, frame) => {
+    const expected = frame >= 9 && frame < 13 ? samples[9]! : sample;
+    expect(pose(frame).x).toBeCloseTo(expected.x, 5);
+    expect(pose(frame).rotationDeg).toBeCloseTo(expected.rotationDeg, 5);
+  });
+  expect(view.keyframe(hold)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.shot()).toEqual(before);
+});
+
 it('edits the outgoing native property curve and keeps custom easing on later value edits', () => {
   const view = workspace();
   const property = 'transform.offsetX';
@@ -182,6 +208,7 @@ it('preserves dialogue ownership across value edits and refuses to silently spli
   const before = view.snapshot();
   for (const edit of [
     { kind: 'move', fromTimeMs: 125, toTimeMs: 167 },
+    { kind: 'hold', fromTimeMs: 42, toTimeMs: 167 },
     { kind: 'delete', timeMs: 125 },
     { kind: 'upsert', timeMs: 125, values: { 'transform.offsetY': 5 } },
   ]) expect(view.keyframe(edit)).toMatchObject({ ok: false, code: 'COMMAND_FAILED', message: expect.stringContaining('dialogue') });

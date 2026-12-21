@@ -101,6 +101,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。
 
+让一个图层停一拍，用 `layer.keyframe` 的 `edit:{kind:"hold",fromTimeMs:833,toTimeMs:1000}`。第 20 至 23 帧保持第 20 帧的姿势，第 24 帧接回原位置与原曲线。只改本层的整体运动，表情、口型、其他图层及声轨照常播放。区间内的普通整体动作键会被替换，可一次撤销。遇到跟随台词的键会指出冲突。时间轴的图层菜单可从当前帧停四帧，也可启用循环区间指定起止。
+
 要按鞋底、肩或道具握点摆动作，用 `layer.keyframe` 的 `edit:{kind:"place-points",anchorLayerId,keys:[{timeMs,localPoint,stagePoint,rotationDeg?,scaleX?,scaleY?}]}`。动作图层选本层或当帧直接父级。`localPoint` 为相对接触图层原点的像素偏移，向右、向下为正，`stagePoint` 为期望落点，二者均用 `{x,y}`。角度增量和缩放倍率沿用根属性含义，缺省取编辑前该帧的值。每帧都生成可改的五项根属性键，保留镜头与表情。要让鞋底连续几帧踩在同一点，给这些帧传同一落点。未指定的中间帧按原曲线插值。
 
 ## 标定单次落脚

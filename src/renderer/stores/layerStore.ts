@@ -712,6 +712,11 @@ export class LayerStore {
     this.editShot((project, shotId) => this.service.updateLayerAppearance(project, shotId, layerId, { visible }), '图层显隐');
   }
 
+  holdMotion(layerId: string, fromTimeMs: number, toTimeMs: number): void {
+    this.editShot((project, shotId) => this.motionService.holdMotion(project,
+      { shotId, layerId, fromTimeMs, toTimeMs }), '暂停图层动作');
+  }
+
   setVisibleAtTime(layerId: string, timeMs: number, visible: boolean): void {
     this.editShot((project, shotId) => this.service.setVisibilityAtTime(project, shotId, layerId, timeMs, visible),
       visible ? '从此帧显示' : '从此帧隐藏');
