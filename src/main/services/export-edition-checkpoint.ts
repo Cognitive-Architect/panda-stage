@@ -20,7 +20,7 @@ export function soundtrackKey(plan: ExportAudioMixPlan,
     clips.push([source, clip.startMs, clip.endMs, clip.sourceOffsetMs, clip.volume, clip.role, clip.playbackRate, clip.reverse, clip.sourceEndMs, clip.gainEnvelope]);
   }
   if (!clips.length) return;
-  return digest(['mp4-mix-1', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);
+  return digest(['mp4-mix-2', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);
 }
 
 /** One private, expiring copy. Never open the user's previous delivery or

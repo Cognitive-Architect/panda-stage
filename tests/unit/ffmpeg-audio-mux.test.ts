@@ -340,6 +340,27 @@ describe('FFmpegAdapter single-audio mux', () => {
     expect(await readFile(outputPath, 'utf8')).toBe('mixed video');
   });
 
+  it('reuses silence between non-overlapping clips while keeping simultaneous sounds on their own clock', async () => {
+    const outputPath = path.join(temporaryRoot, 'chapter.wav');
+    const runner = new FakeRunner([audioProbeResult(1), async (_executable, args) => {
+      await writeFile(args.at(-1)!, 'chapter');
+      return { code: 0, signal: null, stdout: '', stderr: '' };
+    }]);
+    const adapter = new FFmpegAdapter({ runner });
+    const clips = [0, 54207, 250, 1000, 2000, 3000, 4000, 5000, 6000].map((startMs, index) => ({
+      clipId: '70000000-0000-4000-8000-00000000040' + index, assetId: '10000000-0000-4000-8000-000000000401',
+      role: 'sfx' as const, sourcePath: audioPath, startMs, endMs: startMs + 500, sourceOffsetMs: 0, volume: 1,
+    }));
+    await adapter.renderObservationSoundtrack({ durationMs: 55000, preserveSilentTail: true, clips },
+      outputPath, new AbortController().signal);
+    const args = runner.calls.at(-1)!.args;
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph).toContain('[clip_0][clip_3][clip_4][clip_5][clip_6][clip_7][clip_8][clip_1]concat=n=8:v=0:a=1');
+    expect(graph).toContain('amix=inputs=2:duration=longest:dropout_transition=0,volume=2');
+    expect(graph).toContain('apad=whole_len=38064,atrim=end_sample=38064');
+    expect(graph).not.toContain('adelay=54207,');
+  });
+
   it('blocks a mix plan whose source trim exceeds the decoded source before FFmpeg mux', async () => {
     const runner = new FakeRunner([audioProbeResult(1)]);
     const adapter = new FFmpegAdapter({ runner });

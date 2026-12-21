@@ -297,6 +297,29 @@ function createTemporaryOutputPath(outputPath: string): string {
   );
 }
 
+/** Pack separated takes into a few full-length inputs for amix. Keep a
+ * small gap for fractional samples produced by a resampler at a cut. */
+function planMixLanes(inputs: readonly { clip: { startMs: number; endMs: number }; channels: number }[], durationMs: number) {
+  if (inputs.length < 8 || inputs.some(input => input.channels !== inputs[0]!.channels || input.channels > 2)) return;
+  const order = inputs.map((_, i) => i).sort((a, b) => inputs[a]!.clip.startMs - inputs[b]!.clip.startMs);
+  const lanes: number[][] = [];
+  for (const index of order) {
+    const start = inputs[index]!.clip.startMs;
+    const available = lanes.find(lane => inputs[lane.at(-1)!]!.clip.endMs + 2 <= start);
+    if (available) available.push(index);
+    else if (lanes.length >= inputs.length / 2) return;
+    else lanes.push([index]);
+  }
+  const spans = new Map<number, { delay: number; samples: number }>();
+  for (const lane of lanes) lane.forEach((index, i) => {
+    const start = i === 0 ? 0 : inputs[index]!.clip.startMs;
+    const next = lane[i + 1];
+    const end = next === undefined ? durationMs : inputs[next]!.clip.startMs;
+    spans.set(index, { delay: inputs[index]!.clip.startMs - start, samples: (end - start) * 48 });
+  });
+  return { lanes, spans };
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -1947,13 +1970,22 @@ export class FFmpegAdapter {
           0,
         );
     const durationSamples = mixDurationMs * 48;
+    const packed = planMixLanes(request.audioInputs, mixDurationMs);
     const filters = request.audioInputs.map(({ clip, channels }, index) => {
       const inputIndex = index + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
+      const span = packed?.spans.get(index);
+      const delay = span?.delay ?? clip.startMs;
+      // For long delays ffmpeg's millisecond conversion can round down by
+      // one sample. The S suffix puts the clip on the exact 48 kHz clock.
       const channelDelays = Array.from(
         { length: request.exactStereo ? 2 : channels },
-        () => clip.startMs,
+        () => delay >= 10000 ? String(delay * 48) + 'S' : delay,
       ).join('|');
+      const padding = span
+        ? `apad=whole_len=${span.samples},atrim=end_sample=${span.samples},asetpts=N/SR/TB`
+        : `apad=whole_len=${durationSamples}`;
+      const place = `adelay=${channelDelays},${padding}[clip_${index}]`;
       const stereo = request.exactStereo ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
       const points = clip.gainEnvelope;
       const gainExpression = points && points.length > 1 ? (() => {
@@ -1979,13 +2011,16 @@ export class FFmpegAdapter {
           : clip.sourceEndMs - clip.sourceOffsetMs;
         return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
           + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
-          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+          + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},${place}`;
       }
-      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},adelay=${channelDelays},apad=whole_len=${durationSamples}[clip_${index}]`;
+      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},${place}`;
     });
-    const mixedInputs = request.audioInputs
-      .map((_, index) => `[clip_${index}]`)
-      .join('');
+    const mixedInputs = packed ? packed.lanes.map((lane, i) => {
+      const sources = lane.map(index => `[clip_${index}]`).join('');
+      if (lane.length === 1) return sources;
+      filters.push(`${sources}concat=n=${lane.length}:v=0:a=1[lane_${i}]`);
+      return `[lane_${i}]`;
+    }) : request.audioInputs.map((_, index) => `[clip_${index}]`);
     // The bundled FFmpeg predates amix's normalize option. Keep every input
     // alive through the selected mix end, then restore the linear sum after
     // amix's default N-way average.
@@ -1994,7 +2029,7 @@ export class FFmpegAdapter {
     // PCM. Rebase timed outputs on the contiguous mixed sample clock.
     const sampleClock = request.videoPath || aacOnly ? ',asetpts=N/SR/TB' : '';
     filters.push(
-      `${mixedInputs}amix=inputs=${request.audioInputs.length}:duration=longest:dropout_transition=0,volume=${request.audioInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
+      `${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=longest:dropout_transition=0,volume=${mixedInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
     );
     args.push(
       '-filter_complex',
