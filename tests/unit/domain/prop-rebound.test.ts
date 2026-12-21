@@ -329,6 +329,24 @@ describe('explicitly authored missed hand in the native rebound path', () => {
     const shifted = ProjectSchema.parse({ ...full, shots: [leader, authored] });
     expect(planPropRebound(shifted, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
     assertMissing(hide(shifted, 848, 852), 33, 850);
+    const sequenceId = randomUUID();
+    const split = ProjectSchema.parse({ ...shifted, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '落地后继续同一个镜头', occurrences: [
+        { id: randomUUID(), shotId: leader.id, sourceInMs: 0, sourceOutMs: 525 },
+        { id: randomUUID(), shotId: authored.id, sourceInMs: 0, sourceOutMs: 875 },
+        { id: randomUUID(), shotId: authored.id, sourceInMs: 875, sourceOutMs: authored.durationMs },
+      ] }],
+    });
+    expect(planPropRebound(split, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
+    assertMissing(hide(split, 881, 909), 34, 891);
+    const betweenNativeFrames = hide(full, 799, 801);
+    expect(planPropRebound(betweenNativeFrames, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
+    for (const outputFps of [30, 60] as const) {
+      const frame = outputFps * 4 / 5;
+      expect(exportFrameTimeMs(frame, outputFps)).toBe(800);
+      expect(() => planPropRebound(betweenNativeFrames, { ...command, outputFps })).toThrow('成片第 ' + frame + ' 帧道具不可见');
+    }
+
   });
 
   it('uses the same exact miss proof in formal preview and applies as one undoable edit', () => {

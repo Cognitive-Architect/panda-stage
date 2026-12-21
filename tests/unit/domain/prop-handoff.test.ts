@@ -183,6 +183,25 @@ describe('local prop handoff', () => {
         new RegExp('成片第 ' + frame + ' 帧必须只有一个可见的道具实例', 'u'));
       expect(JSON.stringify(candidate)).toBe(before);
     }
+    const sequenceId = randomUUID();
+    const split = ProjectSchema.parse({ ...withVisibleWindow(374, 376), activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '同镜头连续剪开', occurrences: [
+        { id: randomUUID(), shotId, sourceInMs: 0, sourceOutMs: 417 },
+        { id: randomUUID(), shotId, sourceInMs: 417, sourceOutMs: source.durationMs },
+      ] }],
+    });
+    expect(planPropHandoff({ ...split, shots: project.shots }, shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(split, shotId, input)).toThrow('成片第 9 帧必须只有一个可见的道具实例');
+
+    const betweenNativeFrames = withVisibleWindow(199, 201);
+    expect(planPropHandoff(betweenNativeFrames, shotId, input).changes).toHaveLength(3);
+    for (const outputFps of [30, 60] as const) {
+      const frame = outputFps / 5;
+      expect(exportFrameTimeMs(frame, outputFps)).toBe(200);
+      expect(() => planPropHandoff(betweenNativeFrames, shotId, { ...input, outputFps })).toThrow(
+        '成片第 ' + frame + ' 帧必须只有一个可见的道具实例');
+    }
+
   });
 
   it('ignores an entirely out-of-frame spare, but still rejects a partly framed or zoomed-in duplicate', () => {

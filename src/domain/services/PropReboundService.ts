@@ -192,7 +192,7 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
   if (miss && nextFrameMs < authoredShot.durationMs) checkMissVisibility(nextFrameMs, propAt(nextFrameMs));
   if (miss) {
     const releaseMs = frameTimeMs(releaseFrame), landingMs = frameTimeMs(input.landingFrame);
-    for (const sample of shotOutputSamples(next, shot.id, { startMs: releaseMs, endMs: landingMs + 1 }, [releaseMs, landingMs])) {
+    for (const sample of shotOutputSamples(next, shot.id, { startMs: releaseMs, endMs: landingMs + 1 }, [releaseMs, landingMs], input.outputFps)) {
       const evaluated = projectShotDialogueVisual(next, sample.shot, evaluateShotAtTime(sample.shot, sample.timeMs, next,
         { graphicFrameTimeMs: resolveExportFrameAuthoringTime(sample.timeMs, sample.shot.durationMs) }));
       const object = evaluated.layers.find(row => row.id === prop.id);

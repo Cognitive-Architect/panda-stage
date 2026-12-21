@@ -9,11 +9,11 @@ import { AuthoredPropCatchSchema, type AuthoredPropCatch, PropHandoffSchema, Pro
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
-import { resolveDirectCutOutputSamples, shotOutputSamples } from '../selectors/projectTime';
+import { mapProjectTime, resolveDirectCutOutputSamples, shotOutputSamples } from '../selectors/projectTime';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { hasVisibleMappedPalm, propCopyOutsideFrame } from './prop-contact-visuals';
-import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
@@ -39,14 +39,30 @@ function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: Readon
   if (visible.length !== 1 || visible[0]?.id !== expectedId)
     throw new Error(where + '必须只有一个可见的道具实例。');
 }
-function verifyCutPictures(project: Project, left: EditorialSpan, right: EditorialSpan, prop: Layer, copy: Layer) {
-  const samples = resolveDirectCutOutputSamples(project, left, right);
+function verifyCutPictures(project: Project, left: EditorialSpan, right: EditorialSpan, prop: Layer, copy: Layer, fps: number = project.fps) {
+  const samples = resolveDirectCutOutputSamples(project, left, right, fps);
   if (!samples) throw new Error('切点两侧没有独立的正式成片样本，无法核对交接。');
   const { lastOutgoing, firstIncoming } = samples;
   assertSingleVisibleProp(pose(project, left.shot, lastOutgoing.shotLocalTimeMs, true),
     propCopies(left.shot, prop), prop.id, '切镜前', { project, shot: left.shot, timeMs: lastOutgoing.shotLocalTimeMs, outputFrame: true });
   assertSingleVisibleProp(pose(project, right.shot, firstIncoming.shotLocalTimeMs, true),
     propCopies(right.shot, copy), copy.id, '切镜后', { project, shot: right.shot, timeMs: firstIncoming.shotLocalTimeMs, outputFrame: true });
+  const incomingFrame = exportFrameIndexAtOrAfter(right.startMs, fps);
+  for (const { span, layer, frame, label } of [
+    { span: left, layer: prop, frame: incomingFrame - 2, label: '切镜前' },
+    { span: right, layer: copy, frame: incomingFrame + 1, label: '切镜后' },
+  ]) {
+    if (frame < 0) continue;
+    const time = exportFrameTimeMs(frame, fps);
+    if (time < span.startMs || time >= span.endMs) continue;
+    const neighbor = mapProjectTime(project, time);
+    // Do not charge a neighboring take/shot or an unrelated blended image
+    // to this specific, authored hard-cut handoff.
+    if (neighbor.shotIndex !== span.index || neighbor.transition) continue;
+    const timeMs = neighbor.shotLocalTimeMs;
+    assertSingleVisibleProp(pose(project, span.shot, timeMs, true), propCopies(span.shot, layer), layer.id,
+      label + '第 ' + frame + ' 帧', { project, shot: span.shot, timeMs, outputFrame: true });
+  }
 }
 
 function visible(at: ReturnType<typeof pose>, layer: Layer, unavailableMessage?: string) {
@@ -299,7 +315,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
   const contactEdges = grips.flatMap(grip => [frameTimeMs(grip.graspFrame), frameTimeMs(grip.releaseFrame)]);
   for (const sample of shotOutputSamples(next, shotId, {
     startMs: frameTimeMs(overlapStart), endMs: frameTimeMs(overlapEnd),
-  }, contactEdges)) {
+  }, contactEdges, input.outputFps)) {
     assertSingleVisibleProp(pose(next, sample.shot, sample.timeMs, true),
       propCopies(sample.shot, prop), prop.id, `成片第 ${sample.frame} 帧`,
       { project: next, shot: sample.shot, timeMs: sample.timeMs, outputFrame: true });
@@ -307,7 +323,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
   let transfer: ReturnType<typeof verifyCut>['receipt'] | undefined;
   let link: HandoffLink | undefined;
   if (input.cut) {
-    const linked = verifyCut(next, shotIn(next), prop, input.cut, input.flightEndFrame);
+    const linked = verifyCut(next, shotIn(next), prop, input.cut, input.flightEndFrame, input.outputFps);
     const { shotId: rightShotId, propId: rightPropId } = input.cut;
     link = { kind: 'adjacent', rightShotId, rightPropId, frame: input.cut.afterFrame };
     if (input.cut.carry) {
@@ -396,7 +412,7 @@ function planEditorialHandoff(saved: Project, shotId: string, input: PropHandoff
   });
   const right = planPropHandoff(left.project, link.rightShotId, { ...local, propId: link.rightPropId,
     first: counterpart(local.first), second: counterpart(local.second) }, createId);
-  verifyEditorialHandoff(right.project, shotId, prop, link);
+  verifyEditorialHandoff(right.project, shotId, prop, link, input.outputFps);
   const linked = ProjectSchema.parse({ ...right.project, activeEditorialSequenceId: saved.activeEditorialSequenceId,
     shots: right.project.shots.map(shot => {
     if (shot.id !== shotId && shot.id !== link.rightShotId) return shot;
@@ -475,7 +491,7 @@ function splitHandoffOccurrence(project: Project, shotId: string, cut: NonNullab
   return { project: linked, link };
 }
 
-function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, link: EditorialLink) {
+function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, link: EditorialLink, fps?: number) {
   const source = project.shots.find(row => row.id === shotId)!, right = project.shots.find(row => row.id === link.rightShotId)!;
   const rightProp = right.layers.find(row => row.id === link.rightPropId)!;
   const at = frameTimeMs(link.frame);
@@ -485,7 +501,7 @@ function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, l
   const incoming = outgoing && spans[outgoing.index + 1];
   if (!outgoing || !incoming || prop.source.kind !== 'asset' || rightProp.source.kind !== 'asset' ||
     rightProp.source.assetId !== prop.source.assetId) throw new Error('切镜道具身份变化，未确认交接。');
-  verifyCutPictures(view, outgoing, incoming, prop, rightProp);
+  verifyCutPictures(view, outgoing, incoming, prop, rightProp, fps);
   const leftAt = pose(project, source, at), rightAt = pose(project, right, at);
   const leftPose = visible(leftAt, prop), rightPose = visible(rightAt, rightProp);
   const leftParent = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, at).parentLayerId;
@@ -514,7 +530,7 @@ function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, l
   }
 }
 
-function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable<PropHandoff['cut']>, lastFrame: number) {
+function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable<PropHandoff['cut']>, lastFrame: number, fps?: number) {
   const sequence = editorialSequence(project);
   if (sequence) {
     const clock = editorialClock(project);
@@ -560,7 +576,7 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
   const outgoing = spans.find(span => span.shot.id === source.id);
   const incoming = outgoing && spans[outgoing.index + 1];
   if (!outgoing || !incoming || incoming.shot.id !== target.id) throw new Error('切镜镜头已变化，未确认交接。');
-  verifyCutPictures(revised, outgoing, incoming, prop, copy);
+  verifyCutPictures(revised, outgoing, incoming, prop, copy, fps);
   const right = visible(pose(revised, target, 0), copy);
   const leftOwner = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, time).parentLayerId;
   const rightOwner = resolveLayerParentBindingAtTime(copy, 0).parentLayerId;
