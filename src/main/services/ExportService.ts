@@ -1,5 +1,5 @@
 import { mapProjectTime } from '../../domain/selectors/projectTime';
-import { ExportFrameLookahead } from './export-frame-lookahead';
+import { ExportFrameLookahead, scheduleFrameHelper } from './export-frame-lookahead';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -2557,18 +2557,14 @@ export class ExportService {
     };
 
     const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
-    const secondary = project && schedule?.needsFrame ? this.secondRenderer?.(project) : undefined;
-    const helper = secondary?.loadFormal && secondary.supportsRawRgba &&
-      secondary.visualCacheIdentity === this.renderer.visualCacheIdentity ? secondary : undefined;
+    const checkHelper = project && schedule?.needsFrame && this.secondRenderer
+      ? scheduleFrameHelper(() => this.secondRenderer?.(project), this.renderer, config.fps) : undefined;
     let lookahead: ExportFrameLookahead | undefined;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
       this.emit(record);
       const before = timing ? performance.now() : 0;
-      if (!lookahead && helper) {
-        lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
-      }
       await loadProject();
       if (timing) timing.loadMs += performance.now() - before;
       activeVideoSupply?.resetRendererCacheMirror();
@@ -2584,7 +2580,7 @@ export class ExportService {
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
-      for (const [frame, nextFrame] of activeVideoSupply || helper ? pairNextFrame(frames) : plainExportFrames(frames)) {
+      for (const [frame, nextFrame] of activeVideoSupply || checkHelper ? pairNextFrame(frames) : plainExportFrames(frames)) {
         await waitForWriteSlot();
         // Cached and skipped frames still consume time. An idle job must
         // yield even if the rest of its range needs no more real captures.
@@ -2682,6 +2678,10 @@ export class ExportService {
           previousStill = undefined;
           const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
           if (turn) { await turn; rendererLoaded = false; }
+          if (!lookahead && checkHelper) {
+            const helper = checkHelper(record.totalFrames - record.completedFrames);
+            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
+          }
           if (!rendererLoaded) {
             await ensureRendererLoaded();
             record.phase = 'rendering';

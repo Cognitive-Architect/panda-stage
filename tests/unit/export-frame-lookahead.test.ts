@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import type { ExportRenderFrameRequest } from '../../src/shared/export-types';
-import { ExportFrameLookahead } from '../../src/main/services/export-frame-lookahead';
+import { ExportFrameLookahead, scheduleFrameHelper } from '../../src/main/services/export-frame-lookahead';
 import type { FrameRenderer } from '../../src/main/services/ExportService';
 
 const frame = (frameIndex: number) => ({ jobId: 'movie', frameIndex, timeMs: frameIndex * 40 });
@@ -21,6 +21,20 @@ function fixture() {
   const pair = new ExportFrameLookahead(worker, 'movie', controller.signal, load);
   return { pair, worker, renderFrame, load, releaseJob, controller };
 }
+
+it('reconsiders a busy machine after two seconds of footage, without starting another renderer for the tail', () => {
+  const helper: FrameRenderer = { loadFormal: vi.fn(), loadProbe: vi.fn(), renderFrame: vi.fn(),
+    cancelJob: vi.fn(), supportsRawRgba: true, visualCacheIdentity: 'same' };
+  const acquire = vi.fn<() => FrameRenderer | undefined>().mockReturnValueOnce(undefined).mockReturnValue(helper);
+  const check = scheduleFrameHelper(acquire, { ...helper }, 24);
+  expect(check(150)).toBeUndefined();
+  expect(check(103)).toBeUndefined();
+  expect(acquire).toHaveBeenCalledTimes(1);
+  expect(check(102)).toBe(helper);
+  expect(scheduleFrameHelper(acquire, helper, 24)(16)).toBeUndefined();
+  expect(acquire).toHaveBeenCalledTimes(2);
+  expect(scheduleFrameHelper(acquire, { ...helper, visualCacheIdentity: 'changed' }, 24)(150)).toBeUndefined();
+});
 
 it('starts the third frame on the free renderer while the second frame is still being drawn', async () => {
   const { pair, worker, renderFrame } = fixture();

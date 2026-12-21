@@ -1,6 +1,18 @@
 import type { ExportFrameReady, ExportRenderFrameRequest } from '../../shared/export-types';
 import type { FrameRenderer } from './ExportService';
 
+/** Startup memory pressure can clear while the first segment is drawing. */
+export function scheduleFrameHelper(acquire: () => FrameRenderer | undefined, primary: FrameRenderer, fps: number) {
+  let retryAt = Infinity;
+  return (remaining: number) => {
+    if (remaining > retryAt || remaining < 2 * fps) return;
+    retryAt = remaining - 2 * fps;
+    const helper = acquire();
+    if (helper && helper !== primary && helper.loadFormal && helper.supportsRawRgba &&
+        helper.visualCacheIdentity === primary.visualCacheIdentity) return helper;
+  };
+}
+
 /** At most one extra drawing, always consumed by the ordinary ordered
  * frame writer. A missed prediction or a failed worker costs no output. */
 export class ExportFrameLookahead {
