@@ -2807,7 +2807,7 @@ export async function startDesktopAutomation(options: {
               drafts => reply({ ok: true, data: { status: 'retained-drafts', ...drafts } }),
               () => reply(failure('COMMAND_FAILED', 'Could not list the retained rehearsal drafts.')));
           } else if (action.kind === 'resume') {
-            void rehearsalDrafts.inspect(command.session.projectId, scope.root, action.draftId).then(draft => {
+            void rehearsalDrafts.resume(command.session.projectId, scope.root, action.draftId).then(draft => {
               if (!socket.destroyed) dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, draft);
             }, () => reply(failure('NOT_FOUND', 'No readable rehearsal draft belongs to this Project and root.')));
           } else {

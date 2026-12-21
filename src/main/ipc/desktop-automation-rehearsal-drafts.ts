@@ -8,7 +8,7 @@ import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordin
 import { ProjectService } from '../services/ProjectService';
 import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import type { Asset } from '../../domain/models/asset';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, type RehearsalDraft, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, retainedAdoptionRequirements, type RehearsalDraft, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -267,6 +267,22 @@ export function createRehearsalDraftStore(userData: string) {
         if (draft.id !== draftId || draft.projectId !== projectId) throw new Error('Draft identity changed.');
         return draft;
       } finally { await handle.close(); }
+    },
+    async resume(projectId: string, root: string, id: string): Promise<RehearsalDraft> {
+      const draft = await store.inspect(projectId, root, id);
+      if (draft.adoptionGate?.proof || draft.id === draft.source.candidateId) return draft;
+      // A manual copy predating a production attempt still names the same
+      // exact candidate version. Reuse its later guard, never its edits or media.
+      const canonical = await store.get(projectId, root, draft.source.candidateId).catch(error => {
+        if (error?.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!canonical?.retainedForConfirmation || !canonical.adoptionGate ||
+          !isDeepStrictEqual(canonical.source, draft.source) || !isDeepStrictEqual(canonical.shotIds, draft.shotIds)) return draft;
+      if (draft.adoptionGate && (!isDeepStrictEqual(retainedAdoptionRequirements(draft.adoptionGate),
+          retainedAdoptionRequirements(canonical.adoptionGate)) ||
+          !isDeepStrictEqual(draft.adoptionGate.deferred, canonical.adoptionGate.deferred))) return draft;
+      return RehearsalDraftSchema.parse({ ...draft, adoptionGate: canonical.adoptionGate });
     },
     async inspect(projectId: string, root: string, id: string): Promise<RehearsalDraft> {
       const draft = await store.get(projectId, root, id);

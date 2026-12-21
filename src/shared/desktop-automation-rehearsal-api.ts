@@ -33,6 +33,9 @@ export type RehearsalRequiredCue = z.infer<typeof RehearsalRequiredCueSchema>;
 const RehearsalRequiredCuesSchema = z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
   new Set(rows.map(row => [row.kind, row.shotId, row.id, row.location?.sequenceId, row.location?.occurrenceId].join('/'))).size === rows.length);
 const RequiredAudioSource = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
+const RequiredAudioInterval = RequiredAudioSource.extend({
+  clipId: z.uuid(), sourceStartMs: TimeMsSchema, sourceEndMs: TimeMsSchema,
+}).refine(part => part.sourceEndMs > part.sourceStartMs);
 const RequiredAudioPart = RequiredAudioSource.extend({
   clipId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema, sourceStartMs: TimeMsSchema,
 }).refine(part => part.endMs > part.startMs);
@@ -40,7 +43,9 @@ export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
   required: RehearsalRequiredCueSchema,
   startMs: TimeMsSchema, endMs: TimeMsSchema,
   appearance: EditorialCueLocation.extend({ takeId: z.uuid().optional() }).optional(),
-  audio: RequiredAudioSource.optional(),
+  // Retain old metadata-only rows for reading; the live exact proof no
+  // longer accepts them as evidence for which native interval was heard.
+  audio: z.union([RequiredAudioInterval, RequiredAudioSource]).optional(),
   audioParts: z.array(RequiredAudioPart).min(2).max(3).optional(),
 }).refine(row => {
   if (row.endMs <= row.startMs) return false;

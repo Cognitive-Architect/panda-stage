@@ -18,14 +18,15 @@ import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { buildProject } from '../unit/domain/testProject';
 
-function tone(sample: number) {
+function tone(sample: number, tail = sample) {
   const wave = Buffer.alloc(44 + 3200);
   wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
   wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
   wave.writeUInt32LE(8000, 24); wave.writeUInt32LE(16000, 28);
   wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write('data', 36);
   wave.writeUInt32LE(wave.length - 44, 40);
-  for (let i = 44; i < wave.length; i += 2) wave.writeInt16LE(sample, i);
+  const midpoint = 44 + 1600;
+  for (let i = 44; i < wave.length; i += 2) wave.writeInt16LE(i < midpoint ? sample : tail, i);
   return wave;
 }
 
@@ -37,7 +38,7 @@ it('checks without history or retention, and never accepts missing required live
   const source = buildProject();
   const first = source.shots[0]!, secondId = randomUUID();
   const [voiceId, sfxId, voiceClipId, sfxClipId, lineId] = Array.from({ length: 5 }, () => randomUUID());
-  const voice = tone(4000), sfx = tone(-3000);
+  const voice = tone(4000), sfx = tone(-3000, 0);
   const sequenceId = randomUUID(), voiceOccurrenceId = randomUUID(), otherOccurrenceId = randomUUID();
   const deferred = [{ kind: 'decoration', shotId: first.id, startMs: 100, endMs: 140,
     location: { sequenceId, occurrenceId: voiceOccurrenceId },
@@ -346,6 +347,46 @@ it('checks without history or retention, and never accepts missing required live
     expect(await optionalCut.check([repeatCue], 'produce', laterCue)).toMatchObject({ status: 'confirmed', changed: true,
       deferredRehearsalBeats: laterCue });
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    const guardedCut = await testCut(300, false, false);
+    await projects.save(root, guardedCut.appearances);
+    // Keep a plain copy before naming the specific recording required by production.
+    const early = await guardedCut.cutCommand({ kind: 'retain', setId: guardedCut.cutCandidate.setId,
+      candidateId: guardedCut.cutCandidate.candidates[0].id, expectedRevision: guardedCut.localRevision });
+    expect(early).toMatchObject({ status: 'retained', draftId: expect.any(String) });
+    await writeFile(sfxFile, tone(802));
+    const blocked = await guardedCut.check([namedCue], 'produce');
+    expect(blocked).toMatchObject({ status: 'adoption-blocked', retainedDraftId: guardedCut.cutCandidate.candidates[0].id,
+      requirements: [{ required: namedCue, error: expect.stringContaining('当前版本') }] });
+    const confirmAfterReopen = async (draftId: string, model = guardedCut.appearances) => {
+      await projects.save(root, model);
+      const saved = await readFile(document);
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+      const before = editorProjectStore.getSnapshot();
+      const { session, revision: expectedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      const send = async (action: object) => (await run('rehearsal', { session, action })).data;
+      const resumed = await send({ kind: 'resume', draftId, expectedRevision });
+      expect(resumed).toMatchObject({ status: 'resumed' });
+      const result = await send({ kind: 'confirm', setId: resumed.setId, candidateId: resumed.candidate.id,
+        expectedRevision, acceptPartialMedia: true });
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(await readFile(document)).toEqual(saved);
+      return result;
+    };
+    expect(await confirmAfterReopen(early.draftId)).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: namedCue, error: expect.stringContaining('当前版本') }] });
+
+    // The file is restored but the native clip now draws from its silent half.
+    await writeFile(sfxFile, sfx);
+    const silence = ProjectSchema.parse({ ...guardedCut.appearances, shots: guardedCut.appearances.shots.map(shot => shot.id !== secondId ? shot : {
+      ...shot, audioClips: shot.audioClips.map(clip => clip.id !== sfxClipId ? clip : { ...clip, offsetMs: 100 }),
+    }) });
+    expect(editorialMixClips(silence)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: audioOccurrenceId(otherOccurrenceId, [], sfxClipId!), offsetMs: 100 }),
+    ]));
+    expect(await confirmAfterReopen(blocked.retainedDraftId, silence)).toMatchObject({ status: 'adoption-blocked',
+      message: expect.stringContaining('录音版本已变化') });
   } finally {
     close();
     editorProjectStore.clear();

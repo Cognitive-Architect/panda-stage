@@ -121,7 +121,10 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
     if (span && !audibleEditorialCue(view, span, clip.role === 'dialogue' ? 'dialogue' : 'sfx', clip.id, asset.id, startMs, endMs)) {
       return { required: item, error: inaudibleCue } as const;
     }
-    return { required: item, startMs, endMs, ...(appearance && { appearance }), audio: { id: asset.id, sha256: asset.sha256 } };
+    return { required: item, startMs, endMs, ...(appearance && { appearance }), audio: {
+      id: asset.id, sha256: asset.sha256, clipId: clip.id,
+      sourceStartMs: clip.offsetMs + startMs - clip.startMs, sourceEndMs: clip.offsetMs + endMs - clip.startMs,
+    } };
   });
 }
 
