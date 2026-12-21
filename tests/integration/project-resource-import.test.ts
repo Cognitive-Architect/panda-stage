@@ -3528,6 +3528,22 @@ it.each(['direct part', 'nested Graphic'] as const)('keeps restricted %s artwork
   expect((await projects.openReadOnly(source.sourceRoot)).project.partSourceEvidence).toEqual(allowed.partSourceEvidence);
 });
 
+it('checks packaged artwork against version-specific transfer decisions', async () => {
+  const { checkPackagedImageTransfer, sealReviewedLibraryMedia } = await import('../../src/main/services/resource-library-review-seal');
+  const source = await createSourceFixture(await makeTempDir('panda-package-artwork-decision-'));
+  const image = source.sourceProject.assets.find(asset => asset.id === source.propAssetId)!;
+  const other = source.sourceProject.assets.find(asset => asset.id === source.bgAssetId)!;
+  const project = recordPartSourceEvidence(source.sourceProject, image.id, image.sha256!, {
+    use: 'external-distribution', decision: 'restricted', basis: '此版本不可随角色转交。',
+  });
+  const known = { ...project, assets: [image] };
+  const legacy = { ...known, assets: [{ ...image, sha256: undefined }] };
+  await expect(checkPackagedImageTransfer(source.sourceRoot, project, known, false)).rejects.toThrow('当前版本已注明限制转交');
+  const sealed = await sealReviewedLibraryMedia(source.sourceRoot, legacy);
+  await expect(checkPackagedImageTransfer(source.sourceRoot, project, sealed, true)).rejects.toThrow('当前版本已注明限制转交');
+  await expect(checkPackagedImageTransfer(source.sourceRoot, project, { ...known, assets: [other] }, false)).resolves.toBeUndefined();
+});
+
 it('keeps a pending native character version out of default production until explicit review, without updating old installations', async () => {
   const { automaticLibraryVersion } = await import('../../src/shared/resource-library-api');
   const directory = await makeTempDir('panda-character-review-');

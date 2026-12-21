@@ -1,4 +1,4 @@
-import { reviewedLibraryProjectDigest, sealReviewedLibraryMedia } from './resource-library-review-seal';
+import { checkPackagedImageTransfer, reviewedLibraryProjectDigest, sealReviewedLibraryMedia } from './resource-library-review-seal';
 import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
 import { ProjectSchema, type Project } from '../../domain/models/project';
 import { randomUUID } from 'node:crypto';
@@ -187,6 +187,7 @@ export class LocalResourceLibraryService {
       try {
         await this.fileSystem.copyProjectAssets(sourceRoot, versionRoot, snapshot.assets.map(asset => asset.relativePath), true);
         const packaged = input.pendingReview ? await sealReviewedLibraryMedia(versionRoot, snapshot) : snapshot;
+        await checkPackagedImageTransfer(versionRoot, project, packaged, !!input.pendingReview);
         await this.fileSystem.writeProjectFileAtomically(versionRoot, JSON.stringify(packaged));
         if (input.pendingReview) {
           const intendedDigest = reviewedLibraryProjectDigest(ProjectSchema.parse(packaged));
