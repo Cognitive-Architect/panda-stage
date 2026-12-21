@@ -12,7 +12,7 @@ import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layer
 import { resolveDirectCutOutputSamples, shotOutputSamples } from '../selectors/projectTime';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { hasVisibleMappedPalm } from './prop-contact-visuals';
+import { hasVisibleMappedPalm, propCopyOutsideFrame } from './prop-contact-visuals';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
@@ -32,8 +32,10 @@ const pose = (project: Project, shot: Shot, timeMs: number, outputFrame = false)
 const propCopies = (shot: Shot, prop: Layer) => new Set(shot.layers.filter(row =>
   prop.source.kind === 'asset' && row.source.kind === 'asset' && row.source.assetId === prop.source.assetId).map(row => row.id));
 
-function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: ReadonlySet<string>, expectedId: string, where: string) {
-  const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id));
+function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: ReadonlySet<string>, expectedId: string, where: string,
+  view: { project: Project; shot: Shot; timeMs: number; outputFrame?: boolean }) {
+  const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id) &&
+    (row.id === expectedId || !propCopyOutsideFrame(view.project, view.shot, view.timeMs, row, view.outputFrame)));
   if (visible.length !== 1 || visible[0]?.id !== expectedId)
     throw new Error(where + '必须只有一个可见的道具实例。');
 }
@@ -42,9 +44,9 @@ function verifyCutPictures(project: Project, left: EditorialSpan, right: Editori
   if (!samples) throw new Error('切点两侧没有独立的正式成片样本，无法核对交接。');
   const { lastOutgoing, firstIncoming } = samples;
   assertSingleVisibleProp(pose(project, left.shot, lastOutgoing.shotLocalTimeMs, true),
-    propCopies(left.shot, prop), prop.id, '切镜前');
+    propCopies(left.shot, prop), prop.id, '切镜前', { project, shot: left.shot, timeMs: lastOutgoing.shotLocalTimeMs, outputFrame: true });
   assertSingleVisibleProp(pose(project, right.shot, firstIncoming.shotLocalTimeMs, true),
-    propCopies(right.shot, copy), copy.id, '切镜后');
+    propCopies(right.shot, copy), copy.id, '切镜后', { project, shot: right.shot, timeMs: firstIncoming.shotLocalTimeMs, outputFrame: true });
 }
 
 function visible(at: ReturnType<typeof pose>, layer: Layer, unavailableMessage?: string) {
@@ -273,7 +275,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
       const at = pose(next, solvedShot, time);
       if (frame >= overlapStart && frame < overlapEnd)
-        assertSingleVisibleProp(at, sameProp, prop.id, `共握第 ${frame} 帧`);
+        assertSingleVisibleProp(at, sameProp, prop.id, `共握第 ${frame} 帧`, { project: next, shot: solvedShot, timeMs: time });
       const held = visible(at, prop);
       for (const { grip, center } of paths) {
         if (frame < grip.graspFrame || frame >= grip.releaseFrame) continue;
@@ -299,7 +301,8 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     startMs: frameTimeMs(overlapStart), endMs: frameTimeMs(overlapEnd),
   }, contactEdges)) {
     assertSingleVisibleProp(pose(next, sample.shot, sample.timeMs, true),
-      propCopies(sample.shot, prop), prop.id, `成片第 ${sample.frame} 帧`);
+      propCopies(sample.shot, prop), prop.id, `成片第 ${sample.frame} 帧`,
+      { project: next, shot: sample.shot, timeMs: sample.timeMs, outputFrame: true });
   }
   let transfer: ReturnType<typeof verifyCut>['receipt'] | undefined;
   let link: HandoffLink | undefined;

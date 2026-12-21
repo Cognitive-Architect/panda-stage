@@ -185,6 +185,25 @@ describe('local prop handoff', () => {
     }
   });
 
+  it('ignores an entirely out-of-frame spare, but still rejects a partly framed or zoomed-in duplicate', () => {
+    const { project, shotId, input } = handoffFixture();
+    const source = project.shots.find(row => row.id === shotId)!;
+    const prop = source.layers.find(row => row.id === input.propId)!;
+    const duplicate = randomUUID();
+    const withSpare = (x: number, camera?: typeof source.camera) => ProjectSchema.parse({
+      ...project, shots: project.shots.map(row => row !== source ? row : {
+        ...row, camera, layers: [...row.layers, { ...prop, id: duplicate, x }],
+      }),
+    });
+    expect(planPropHandoff(withSpare(4000), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(project.width + 20), shotId, input)).toThrow('只有一个可见的道具');
+    const key = { timeMs: 0, centerX: 500, centerY: prop.y, zoom: 4, rotationDeg: 0, interpolationToNext: 'linear' as const };
+    const camera = { mode: 'manual' as const, keys: [key] };
+    expect(planPropHandoff(withSpare(1850, camera), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(1850, { ...camera, keys: [{ ...key, centerX: 1500 }] }), shotId, input))
+      .toThrow('只有一个可见的道具');
+  });
+
   it('uses a custom bone name only when the rig explicitly and uniquely maps that leaf to a hand', () => {
     const { project, shotId, input } = handoffFixture();
     const relabel = (label: string, semanticSlot: 'hand.R' | 'foot.R' | undefined) => ProjectSchema.parse({
