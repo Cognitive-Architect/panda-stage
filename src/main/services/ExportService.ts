@@ -301,6 +301,7 @@ export class ExportService {
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
   private lastMp4?: { frames: number; edition?: string; picture?: string };
+  private readonly verifiedSegments = new Map<string, string>();
   private cacheChange?: Promise<unknown>;
 
 
@@ -1907,6 +1908,7 @@ export class ExportService {
           try {
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
             const result = await runIndependentMp4({
+              verifiedSegments: this.verifiedSegments,
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba' },

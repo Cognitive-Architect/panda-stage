@@ -273,6 +273,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
 
 export async function runIndependentMp4<T>(options: {
   idle?: boolean;
+  verifiedSegments?: Map<string, string>;
   cacheOwner?: string; cachePlan?: { slotLimit: number; writes: number };
   layout: Layout[]; directory: string; cacheRoot: string; outputPath: string; profile: Profile;
   adapter: Adapter; fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>; signal: AbortSignal; verifyRoute: () => boolean;
@@ -306,6 +307,19 @@ export async function runIndependentMp4<T>(options: {
   async function validate(segmentPath: string, chunk: Layout) {
     return adapter.inspectIndependentMp4(segmentPath, { ...profile, reordered, frameCount: chunk.count, keyFrames: [0] }, signal);
   }
+  // The digest comes from the actual staged bytes. Never trust the slot index
+  // or skip inspection of a newly assembled track.
+  const proofs = options.verifiedSegments;
+  function proofKey(digest: string | undefined, chunk: Layout) {
+    return digest && JSON.stringify([digest, profile.width, profile.height, profile.fps, profile.raw,
+      profile.quality, profile.videoBitrateKbps, reordered, chunk.count]);
+  }
+  function remember(key: string | undefined, decoder: string) {
+    if (!proofs || !key) return;
+    proofs.delete(key);
+    proofs.set(key, decoder);
+    if (proofs.size > maximumSegments) proofs.delete(proofs.keys().next().value!);
+  }
   // One closed input can drain while we draw the next fresh segment.
   // Accept decoder signatures, publish slots and handle hits in order.
   async function drainPrevious() {
@@ -334,7 +348,10 @@ export async function runIndependentMp4<T>(options: {
     const legacy = !current && chunk.legacyKey
       ? await new EncodedExportCheckpoint(folder, chunk.legacyKey, segmentCacheBytes).restore(file, signal) : false;
     const staged = current || legacy;
-    const found = staged ? await validate(file, chunk).catch(() => undefined) : undefined;
+    const proof = current ? proofKey(cache.verifiedDigest, chunk) : undefined;
+    const known = proof ? proofs?.get(proof) : undefined;
+    const found = staged ? known ?? await validate(file, chunk).catch(() => undefined) : undefined;
+    if (found) remember(proof, found);
     return { cache, staged, legacy, found };
   }
   async function readChecked(index: number) {
@@ -421,7 +438,11 @@ export async function runIndependentMp4<T>(options: {
           if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
           signature ??= found;
           assertRoute();
-          if (writes > 0 && destination) { writes--; await destination.retain(file, signal); }
+          if (writes > 0 && destination) {
+            writes--;
+            await destination.retain(file, signal);
+            remember(proofKey(destination.verifiedDigest, chunk), found);
+          }
         }).catch(error => { finishFailure = { stage: pendingStage, error }; });
         stream = undefined;
         running = undefined;
