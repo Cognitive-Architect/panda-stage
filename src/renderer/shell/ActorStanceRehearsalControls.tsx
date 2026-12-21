@@ -1,4 +1,7 @@
 import { useState, type FormEvent } from 'react';
+import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { evaluatedLayerWorldMatrix } from '../../domain/layer-parent-space';
+import { clampLayerPosition } from '../../domain/services/LayerService';
 import type { z } from 'zod';
 import type { CharacterAction } from '../../domain/models/character';
 import type { Project } from '../../domain/models/project';
@@ -76,11 +79,17 @@ export function ActorStanceRehearsalControls({ project, shot, currentTimeMs, dis
     event.preventDefault();
     if (!ready || !scope) return;
     const setup: Operation[] = [], animation: Operation[] = [];
+    const poses = evaluateShotAtTime(shot, startMs, project).layers;
     for (const { choice, actor } of selected) {
       if (!actor) return;
       const controllerLayerId = actor.controller?.id ?? crypto.randomUUID();
-      if (!actor.controller) setup.push({ name: 'layer.controller.create-and-bind', shotId: shot.id, controllerLayerId,
-        timeMs: startMs, actors: [{ layerId: actor.layerId, characterId: actor.characterId }] });
+      if (!actor.controller) {
+        const pose = poses.find(layer => layer.id === actor.layerId);
+        const center = pose && !pose.parentSpaceUnavailable ? evaluatedLayerWorldMatrix(pose) : undefined;
+        setup.push({ name: 'layer.controller.create-and-bind', shotId: shot.id, controllerLayerId,
+          ...(center && { pivot: clampLayerPosition({ x: center.tx, y: center.ty }) }),
+          timeMs: startMs, actors: [{ layerId: actor.layerId, characterId: actor.characterId }] });
+      }
       const offsetX = Number(choice.offsetX);
       if (offsetX) for (const [timeMs, x] of [[startMs, 0], [endMs, offsetX]] as const) {
         animation.push({ name: 'layer.keyframe', shotId: shot.id, layerId: controllerLayerId,

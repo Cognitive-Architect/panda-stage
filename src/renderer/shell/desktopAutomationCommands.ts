@@ -632,7 +632,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
                 throw new Error(`绑定的角色实例不匹配：${layerId}。`);
               }
             }
-            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs,
+            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs, pivot: operation.pivot,
               childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
           }
           case 'layer.edit':

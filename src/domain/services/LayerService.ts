@@ -715,9 +715,9 @@ export class LayerService {
     );
   }
 
-  createControl(project: Project, shotId: string, requestedId?: string): CreateLayerResult {
+  createControl(project: Project, shotId: string, requestedId?: string, pivot?: Point): CreateLayerResult {
     return this.appendLayer(project, this.shot(project, shotId), '控制层', { kind: 'control' },
-      { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 }, 1, false, requestedId);
+      pivot ? validateLayerPosition(pivot) : { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 }, 1, false, requestedId);
   }
 
   createFromAnimation(
@@ -3737,6 +3737,7 @@ export class LayerService {
     childIds: readonly string[],
     timeMs: number,
     requestedId?: string,
+    pivot?: Point,
   ): CreateLayerResult {
     const uniqueChildIds = Array.from(new Set(childIds));
     const shot = this.shot(project, shotId);
@@ -3745,7 +3746,7 @@ export class LayerService {
       this.assertContentLayer(shot, child);
       this.assertEditable(shot, child);
     }
-    const created = this.createControl(project, shotId, requestedId);
+    const created = this.createControl(project, shotId, requestedId, pivot);
     if (uniqueChildIds.length === 0) return created;
     const bound = this.batchSetParent(
       created.project,

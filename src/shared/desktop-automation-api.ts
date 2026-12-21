@@ -248,6 +248,7 @@ const ProductionContextSections = z.strictObject({
   dialogues: ContextPage.extend({ shotId: z.uuid(), ...QueryWindow }).optional(),
   events: ContextPage.extend({ shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryWindow }).optional(),
 });
+const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
   MuseAdaptationReportQuerySchema,
   z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
@@ -307,6 +308,7 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('subtitle-styles'), ...QueryPage }),
   z.strictObject({ kind: z.literal('timeline-events'), shotId: z.uuid(), layerId: z.uuid().optional(), ...QueryPage, ...QueryWindow }),
   z.strictObject({ kind: z.literal('actor-performance'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema,
+    localPoint: ArrayPoint.optional(),
     grip: z.strictObject({ propLayerId: z.uuid(), handBoneId: z.uuid(), markId: z.uuid().optional() }).optional() }),
   z.strictObject({ kind: z.literal('layer-visual'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
   z.strictObject({ kind: z.literal('character-locks'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema }),
@@ -360,7 +362,6 @@ const DialogueScheduleShape = { ...GuardedScene, startMs: TimeMsSchema, gapMs: T
     presentation: z.strictObject({ autoSpeechDisabled: z.boolean().optional(), voiceVolume: z.number().min(0).max(2).optional(),
       subtitlePosition: z.enum(['top', 'center', 'bottom']).optional() }).optional(),
   })).min(1).max(100) };
-const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const ArrayPlacement = { count: z.int().positive(), orientation: z.enum(['keep', 'align']) };
 const TileOptions = { startTimeMs: TimeMsSchema.optional(), hideTemplate: z.boolean().optional() };
 const LayerCopyShape = { ...GuardedScene, layerId: z.uuid(), operation: z.discriminatedUnion('kind', [
@@ -753,6 +754,7 @@ const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: 
     z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
   ]) });
 const rehearsalControllerStep = z.strictObject({ name: z.literal('layer.controller.create-and-bind'), shotId: z.uuid(),
+  pivot: ArrayPoint.optional(),
   controllerLayerId: z.uuid(), timeMs: TimeMsSchema, actors: z.array(z.strictObject({
     layerId: z.uuid(), characterId: z.uuid(),
   })).min(1).max(100).refine(actors => new Set(actors.map(actor => actor.layerId)).size === actors.length,
@@ -1351,7 +1353,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('layer.copy.apply'), ...LayerCopyShape }),
   z.strictObject({ name: z.literal('layer.layout.apply'), ...LayerLayoutShape, allowSkipped: z.boolean().optional() }),
   z.strictObject({ name: z.literal('layer.controller.create-and-bind'), ...GuardedScene,
-    childLayerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema }),
+    childLayerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema, pivot: ArrayPoint.optional() }),
   z.strictObject({ name: z.literal('layer.edit'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
     z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),

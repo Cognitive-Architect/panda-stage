@@ -152,6 +152,8 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
     expect(previewBases[0]).toBe(initial.project);
     const [firstActor, secondActor] = [fixture.layerId, IDS.layerChar].map(id => staged.shots[0]!.layers.find(row => row.id === id)!);
     expect(firstActor!.parentLayerId).toBeTruthy();
+    const secondPivot = staged.shots[0]!.layers.find(row => row.id === secondActor!.parentLayerId)!;
+    if (!reuse) expect(secondPivot).toMatchObject({ x: secondActor!.x, y: secondActor!.y });
     expect(firstActor!.parentLayerId).not.toBe(secondActor!.parentLayerId);
     if (reuse) expect(secondActor!.parentLayerId).toBe(existing!.layer.id);
     expect(staged.shots[0]!.layers.filter(row => row.source.kind === 'control')).toHaveLength(2);

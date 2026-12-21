@@ -26,6 +26,32 @@ function open(project: Project) {
 
 afterEach(() => editorProjectStore.clear());
 
+it.each([false, true])('binds an off-centre support without moving the actor and reports the moving pivot (mirror %s)', flipX => {
+  const target = { x: flipX ? 1510 : 410, y: 930 };
+  const base = new LayerService().updateTransform(buildProject(), IDS.shot, IDS.layerChar,
+    { x: target.x, y: 600, scale: 1.2, rotationDeg: 0, opacity: 1, flipX });
+  const { edit } = open(base);
+  const world = () => evaluatedLayerWorldMatrix(evaluateShotAtTime(projectNow().shots[0]!, 500, projectNow()).layers
+    .find(layer => layer.id === IDS.layerChar)!);
+  const before = world();
+  const created = edit({ name: 'layer.controller.create-and-bind', shotId: IDS.shot, timeMs: 500, pivot: target, childLayerIds: [IDS.layerChar] });
+  if (!created.ok) throw new Error(created.message);
+  const layerId = String(created.data.layerId);
+  expect(layerNow(layerId)).toMatchObject(target);
+  Object.values(world()).forEach((value, axis) => expect(value).toBeCloseTo(Object.values(before)[axis]!, 10));
+  expect(edit({ name: 'layer.keyframe', shotId: IDS.shot, layerId, edit: { kind: 'upsert', timeMs: 500,
+    values: { 'transform.offsetX': 17, 'transform.rotationDeg': 90 } } })).toMatchObject({ ok: true });
+  const inspect = () => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+    name: 'query', target: { kind: 'actor-performance', shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 500,
+      localPoint: { x: 20, y: 275 } },
+  })), () => false);
+  const response = inspect();
+  if (!response.ok) throw new Error(response.message);
+  expect(response.data).toMatchObject({ motionTarget: { layerId, source: 'control', stagePivot: { x: target.x + 17, y: target.y },
+    shared: false, animated: true }, stagePoint: { x: expect.closeTo(target.x + 17), y: expect.closeTo(target.y + (flipX ? -24 : 24)) } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});
+
 it('deletes only an explicitly confirmed Shot using the native neighbor fallback and one Undo', () => {
   let nextId = 3;
   const service = new ShotService({ createId: () => id(nextId++) });
