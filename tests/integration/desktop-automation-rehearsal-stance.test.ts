@@ -42,7 +42,8 @@ it.each([false, true])('binds exact actors in a native rehearsal, reusing an exi
     edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': value } } });
   const first = { ...bind(kick, fixture.layerId, fixture.characterId), pivot: { x: 410, y: 930 } };
   const second = bind(dodge, IDS.layerChar, IDS.character);
-  const operations = [first, ...(reuse ? [] : [second]), move(kick, 40), move(dodge, -30), wrist(25)];
+  const operations = [first, { ...first, reuseExisting: true }, { ...second, reuseExisting: true },
+    move(kick, 40), move(dodge, -30), wrist(25)];
   const start = (steps: unknown[]) => ({ kind: 'start', expectedRevision: initial.revision, goal: '出脚和闪躲',
     shotIds: [shotId], variants: [{ label: '试排', operations: steps }] });
   const failed = run({ name: 'rehearsal', action: start([first, bind(randomUUID(), IDS.layerChar, fixture.characterId)]) });

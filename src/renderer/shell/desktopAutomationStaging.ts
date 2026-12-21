@@ -109,6 +109,24 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
   if (command.name === 'layer.controller.create-and-bind') {
     if (command.timeMs >= shot.durationMs) throw new Error('Controller binding time must be within the playable Shot.');
     const childLayerIds = [...new Set(command.childLayerIds)];
+    if (command.reuseExisting) {
+      const children = childLayerIds.map(id => shot.layers.find(layer => layer.id === id));
+      if (children.some(layer => layer?.parentLayerId || layer?.parentKeys?.length || layer?.parentAttachment)) {
+        const controller = shot.layers.find(layer => layer.id === children[0]?.parentLayerId && layer.source.kind === 'control');
+        if (!controller || controller.locked || (controllerLayerId && controllerLayerId !== controller.id) ||
+            children.some(layer => !layer || layer.locked || layer.parentKeys?.length || layer.parentAttachment ||
+              layer.parentLayerId !== controller.id) ||
+            shot.layers.some(other => !childLayerIds.includes(other.id) && (other.parentLayerId === controller.id ||
+              other.parentKeys?.some(key => key.parentLayerId === controller.id)))) {
+          throw new Error('现有绑定包含其他对象、锁定或中途交接。请先核对控制层和成员，原绑定已保留。');
+        }
+        const { id: layerId, x, y } = controller;
+        if (command.pivot && (x !== command.pivot.x || y !== command.pivot.y)) {
+          throw new Error('已有控制层的支点不同。省略 pivot 可沿用原支点。');
+        }
+        return { project, label: '沿用控制层', value: { shotId, layerId, childLayerIds, pivot: { x, y }, reused: true } };
+      }
+    }
     const created = layers.createControllerAndBindLayers(project, shotId, childLayerIds, command.timeMs, controllerLayerId, command.pivot);
     const { id: layerId, x, y } = created.layer;
     return { project: created.project, label: '创建控制层并绑定', value: { shotId, layerId, childLayerIds, pivot: { x, y } } };

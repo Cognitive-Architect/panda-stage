@@ -191,6 +191,28 @@ it('changes base parenting at the given Shot time without moving pixels or overw
   expect(layerNow(IDS.layerChar)).toMatchObject({ parentLayerId: IDS.layerAsset, parentKeys: keys });
 });
 
+it('identifies an unbound actor and reuses only its exact stable controller without adding undo steps', () => {
+  const { edit } = open(buildProject());
+  const inspect = () => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse(request({
+    name: 'query', target: { kind: 'actor-performance', shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 0 },
+  })), () => false);
+  const ensure = (childLayerIds: string[], x = 660) => edit({ name: 'layer.controller.create-and-bind',
+    shotId: IDS.shot, timeMs: 0, childLayerIds, reuseExisting: true, pivot: { x, y: 494 } });
+  expect(inspect()).toMatchObject({ ok: true, data: { motionTarget: { layerId: IDS.layerChar,
+    supportsRootKeys: false, needsController: true } } });
+  const initial = ensure([IDS.layerChar, IDS.layerAsset]);
+  if (!initial.ok) throw new Error(initial.message);
+  const stable = editorProjectStore.getSnapshot();
+  expect(inspect()).toMatchObject({ ok: true, data: { motionTarget: { layerId: initial.data.layerId,
+    supportsRootKeys: true, needsController: false, shared: true } } });
+  expect(ensure([IDS.layerAsset, IDS.layerChar])).toMatchObject({ ok: true, data: {
+    layerId: initial.data.layerId, changed: false, reused: true, pivot: { x: 660, y: 494 } } });
+  expect(ensure([IDS.layerChar])).toMatchObject({ ok: false });
+  expect(ensure([IDS.layerChar, IDS.layerAsset], 540)).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(stable);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
 it('creates and binds a controller atomically, then manages handoff keys without changing base parenting', () => {
   const active = open(buildProject());
   const { edit } = active;

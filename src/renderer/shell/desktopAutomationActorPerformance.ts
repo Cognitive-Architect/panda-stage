@@ -2,6 +2,7 @@ import { resolveCharacterEndEffectorLockChain } from '../../domain/character-end
 import { contactHandBones } from '../../domain/character-semantic-slots';
 import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
+import { canInsertLayerRootMotion } from '../../domain/layer-animation';
 import { resolveCharacterArmChains } from '../../domain/models/character';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import type { Layer, Project, Shot } from '../../domain/models';
@@ -31,6 +32,7 @@ export function inspectDesktopActorPerformance(project: Project, shot: Shot, act
   const parent = resolveLayerParentBindingAtTime(actor, input.timeMs);
   const controller = shot.layers.find(layer => layer.id === parent.parentLayerId && layer.source.kind === 'control');
   const target = controller ?? actor;
+  const supportsRootKeys = canInsertLayerRootMotion(shot, target);
   const shared = !!controller && shot.layers.some(other => other.id !== actor.id &&
     resolveLayerParentBindingAtTime(other, input.timeMs).parentLayerId === controller.id);
   const world = (id: string) => {
@@ -46,6 +48,7 @@ export function inspectDesktopActorPerformance(project: Project, shot: Shot, act
     shotId: shot.id, layerId: actor.id, characterId: effective.id, timeDomain: 'shot-local', timeMs: input.timeMs,
     authoredMode: definition?.mode ?? effective.mode, effectiveMode: effective.mode,
     motionTarget: { layerId: target.id, name: target.name, source: target.source.kind, locked: target.locked, shared,
+      supportsRootKeys, needsController: !controller && !supportsRootKeys,
       animated: target.shotMotion?.tracks.some(track => track.keys.length > 0) ?? false,
       stagePivot: pivot ? { x: pivot.tx, y: pivot.ty } : null },
     ...(localPoint && { stagePoint: matrix ? {

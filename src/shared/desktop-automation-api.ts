@@ -758,7 +758,7 @@ const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: 
     z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
   ]) });
 const rehearsalControllerStep = z.strictObject({ name: z.literal('layer.controller.create-and-bind'), shotId: z.uuid(),
-  pivot: ArrayPoint.optional(),
+  pivot: ArrayPoint.optional(), reuseExisting: z.boolean().optional(),
   controllerLayerId: z.uuid(), timeMs: TimeMsSchema, actors: z.array(z.strictObject({
     layerId: z.uuid(), characterId: z.uuid(),
   })).min(1).max(100).refine(actors => new Set(actors.map(actor => actor.layerId)).size === actors.length,
@@ -1360,6 +1360,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('layer.copy.apply'), ...LayerCopyShape }),
   z.strictObject({ name: z.literal('layer.layout.apply'), ...LayerLayoutShape, allowSkipped: z.boolean().optional() }),
   z.strictObject({ name: z.literal('layer.controller.create-and-bind'), ...GuardedScene,
+    reuseExisting: z.boolean().optional(),
     childLayerIds: z.array(z.uuid()).min(1).max(100), timeMs: TimeMsSchema, pivot: ArrayPoint.optional() }),
   z.strictObject({ name: z.literal('layer.edit'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),

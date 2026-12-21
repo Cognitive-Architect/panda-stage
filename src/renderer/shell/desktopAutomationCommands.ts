@@ -633,7 +633,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
               }
             }
             return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs, pivot: operation.pivot,
-              childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
+              reuseExisting: operation.reuseExisting, childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
           }
           case 'layer.edit':
             return applyDesktopStagingEdit(project, { ...scope, ...operation }, checkAsset).project;
