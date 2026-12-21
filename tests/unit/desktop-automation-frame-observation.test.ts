@@ -262,6 +262,30 @@ describe('formal desktop frame observation', () => {
     });
   });
 
+  it('publishes an approved saved frame only through the current delivery authorization', async () => {
+    await fixture(async ({ root, observation, readProject }) => {
+      let allowed = true;
+      const input = { jobId, root, sourceVersion: 'saved-version', project: readProject(), shotId: secondShotId, timeMs: 42,
+        authorization: { key: 'approved-performance', isCurrent: async () => allowed } };
+      const status = { name: 'job.status', jobId } as const;
+      expect(data(observation.requestSaved(input))).toMatchObject({ jobId, status: 'running' });
+      await observation.whenSettled(jobId);
+      expect(data(observation.inspect(status))).toEqual({
+        jobId, kind: 'frame-observation', status: 'completed', cancelling: false,
+      });
+      expect(data(await observation.inspectAuthorized(status))).toMatchObject({
+        status: 'completed', frames: [{ shotTimeMs: 42, path: expect.any(String) }],
+      });
+      expect(await observation.readSavedStill(jobId)).toMatch(/^data:image\/png;base64,/u);
+
+      allowed = false;
+      expect(await observation.inspectAuthorized(status)).toEqual({
+        ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。',
+      });
+      expect(await observation.readSavedStill(jobId)).toBeUndefined();
+    });
+  });
+
   it('captures twelve requested frames with a pixel crop after the whole formal scene is composed', async () => {
     await fixture(async ({ request, root, observation, renders, loads, result }) => {
       const region = { x: 11, y: 7, width: 26, height: 13 };

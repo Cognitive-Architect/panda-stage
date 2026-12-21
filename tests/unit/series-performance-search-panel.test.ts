@@ -68,6 +68,13 @@ it('keeps search text while invalidating displayed and unfinished observations o
     invoke.mockResolvedValueOnce(found);
     await submit();
     expect(container.textContent).toContain('可核对');
+
+    invoke.mockResolvedValueOnce({ ok: false, code: 'REVISION_CONFLICT', message: '认可已失效，请重新查找。' });
+    await act(async () => [...container.querySelectorAll('button')].find(row => row.textContent === '回看这次出镜首帧')!.click());
+    expect(container.textContent).toContain('认可已失效，请重新查找。');
+    expect(container.textContent).not.toContain('可核对');
+    expect(container.textContent).not.toContain('音轨 脚步');
+    expect(field.value).toBe('练习');
   } finally {
     await act(async () => root.unmount());
     container.remove();

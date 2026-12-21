@@ -801,11 +801,11 @@ async function initialize(): Promise<void> {
       if (!pending.ok) throw new Error(pending.message);
       await frameObservationJobs.whenSettled(jobId);
       const currentProof = await seriesContinuity.searchFrameProof(range, snapshot.project, snapshot.projectRoot);
+      const ready = await frameObservationJobs.inspectAuthorized({ name: 'job.status', jobId });
       const active = autosaveService?.getProjectSnapshot(snapshot.projectRoot);
       if (active?.revision !== snapshot.revision || active?.openInstanceId !== snapshot.openInstanceId ||
         active?.project.id !== snapshot.project.id || currentProof !== proof)
         throw new Error('工程或旧作许可范围已改变。');
-      const ready = frameObservationJobs.inspect({ name: 'job.status', jobId });
       const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
       if (typeof source !== 'string' || await shell.openPath(source)) throw new Error('旧作原帧不可用。');
     },

@@ -307,7 +307,7 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await data({ action: 'withdraw-approval', resourceRecordId: resource.id,
       approvalScope: { kind: 'series' }, performanceUsage: 'example' })).toMatchObject({ withdrawn: true });
     finishStill('data:image/png;base64,fixture');
-    expect(await pendingStill).toEqual({ ok: false, code: 'INVALID_REQUEST', message: '表演认可或保存来源已变化，请重新查找。' });
+    expect(await pendingStill).toEqual({ ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' });
     expect(await series.searchFrameProof(exact, otherProject, otherRoot)).toBeUndefined();
     expect(await series.observeSearchFrame(exact, 200, randomUUID(), otherProject, otherRoot)).toMatchObject({ ok: false });
     expect(await series(mainSearch, targetScope)).toMatchObject({ ok: true, data: { rows: [] } });

@@ -30,7 +30,14 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
     try {
       const response = await window.pandaStage.project.seriesPerformance({ editor, command });
       if (serial !== request.current) return;
-      if (!response.ok) throw new Error(response.message);
+      if (!response.ok) {
+        if (command.action === 'observe-performance' &&
+            (response.code === 'REVISION_CONFLICT' || response.code === 'STALE_SESSION' || response.code === 'NOT_FOUND')) {
+          setResult(undefined);
+        }
+        setError(response.message);
+        return;
+      }
       if (command.action === 'search-performances') setResult(response.data as Result);
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }

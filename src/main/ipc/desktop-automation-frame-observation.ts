@@ -44,7 +44,8 @@ import type { ExportService } from '../services/ExportService';
 
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
-type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string };
+type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean> };
+type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization };
 type JobCommand = { name: 'job.status' | 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'> &
   Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
@@ -259,7 +260,7 @@ type PairedFrame = {
 type Job = {
   id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
-  saved?: SavedObservation; savedVersion?: string;
+  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization;
   rehearsal?: { baseline: Snapshot; project: Project };
   flatRendererEpoch?: string;
   recordMotionFrames?: true;
@@ -1200,14 +1201,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
   }
 
+  const describeProgress = (job: Job) => {
+    if (!job.authorization) return describe(job);
+    // A protected observation can publish its identity and progress before
+    // authorization, but not scene data, diagnostics or artifact locations.
+    return { jobId: job.id, kind: 'frame-observation', status: job.status,
+      cancelling: job.cancelling && job.status === 'running' };
+  };
+  const canDeliver = async (job: Job) =>
+    (!job.authorization || await job.authorization.isCurrent().catch(() => false)) &&
+    jobs.get(job.id) === job;
+
   function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
-    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion]);
+    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key]);
     const existing = jobs.get(cmd.jobId);
     if (consumers.has(cmd.jobId)) return fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
     const batch = batches.get(cmd.jobId);
     if (batch) return batch.silhouette?.requestSignature === signature ? ok(describeSilhouette(batch, batch.silhouette))
       : fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
-    if (existing) return existing.signature === signature ? ok(describe(existing))
+    if (existing) return existing.signature === signature ? ok(describeProgress(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
     if ((geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
@@ -1267,7 +1279,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const job: Job = {
       id: cmd.jobId, signature, comparisonKey, projectId: cmd.session.projectId, instanceId: cmd.session.instanceId,
       revision: snapshot.revision, shotId: cmd.shotId, count: times.length, milestones, status: 'running', cancelling: false,
-      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion,
+      region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization,
     };
     if (geometryOnly || cmd.silhouetteProbe) {
       if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion };
@@ -1299,7 +1311,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       });
       job.completion = prior ? completion.finally(() => releaseComparisonSource(prior)) : completion;
     }
-    return ok(describe(job));
+    return ok(describeProgress(job));
   }
 
   function requestRehearsal(action: ObserveRehearsalAction, session: ObservationCommand['session'],
@@ -2299,6 +2311,27 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     finally { await handle.close().catch(() => undefined); }
   }
 
+  function inspect(cmd: JobCommand): DesktopAutomationResult {
+    const batch = consumers.get(cmd.jobId)?.batch ?? batches.get(cmd.jobId);
+    if (batch) {
+      const describeResult = () => batch.silhouette ? describeSilhouette(batch, batch.silhouette) : describeConsumer(batch, cmd.jobId);
+      if (cmd.name === 'job.status') return ok(describeResult());
+      const accepted = cancelConsumer(batch, cmd.jobId);
+      return ok({ ...describeResult(), accepted });
+    }
+    const job = jobs.get(cmd.jobId);
+    if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
+    if (cmd.name === 'job.status') return ok(describeProgress(job));
+    if (cancelWaiting(job)) return ok({ ...describeProgress(job), accepted: true });
+    const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
+    if (accepted) {
+      job.cancelling = true;
+      job.waitingForRenderer?.abort();
+      if (!job.nativeJobId) preparation.cancel(job.id);
+    }
+    return ok({ ...describeProgress(job), accepted });
+  }
+
   return {
     summarizeRehearsalFrames(command: DesktopRehearsalFrameSummaryCommand, root: string): DesktopAutomationResult {
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
@@ -2454,20 +2487,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     requestRehearsal,
     /** Main only: caller has revalidated a specific saved source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
-      shotId: string; timeMs: number }): DesktopAutomationResult {
-      const { jobId, root, sourceVersion, project, shotId, timeMs } = input;
+      shotId: string; timeMs: number; authorization?: ObservationAuthorization }): DesktopAutomationResult {
+      const { jobId, root, sourceVersion, project, shotId, timeMs, authorization } = input;
       const snapshot: Snapshot = { project, dirty: false, revision: 0, openInstanceId: 1 };
       return request({ name: 'observe.frames', jobId, shotId, expectedRevision: 0,
         session: { sessionId: project.id, projectId: project.id, instanceId: 1 },
-        samples: { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion });
+        samples: { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization });
     },
     async readSavedStill(jobId: string) {
       const job = jobs.get(jobId);
-      if (!job?.saved) return;
+      if (!job?.savedVersion) return;
       await job.completion;
       if (job.status !== 'completed' || job.frames?.length !== 1) return;
       const bytes = await readCapturedFrame(job, job.frames[0]!.path);
-      return bytes && `data:image/png;base64,${bytes.toString('base64')}`;
+      return bytes && await canDeliver(job) ? `data:image/png;base64,${bytes.toString('base64')}` : undefined;
     },
     async readPriorityFrame(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
       frameIndex: number): Promise<DesktopAutomationResult> {
@@ -2572,25 +2605,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (action === 'cancel') cancelConsumer(batch, jobId);
       return ok(describeConsumer(batch, jobId, true));
     },
-    inspect(cmd: JobCommand): DesktopAutomationResult {
-      const batch = consumers.get(cmd.jobId)?.batch ?? batches.get(cmd.jobId);
-      if (batch) {
-        const describeResult = () => batch.silhouette ? describeSilhouette(batch, batch.silhouette) : describeConsumer(batch, cmd.jobId);
-        if (cmd.name === 'job.status') return ok(describeResult());
-        const accepted = cancelConsumer(batch, cmd.jobId);
-        return ok({ ...describeResult(), accepted });
-      }
+    async inspectAuthorized(cmd: JobCommand): Promise<DesktopAutomationResult> {
       const job = jobs.get(cmd.jobId);
-      if (!job) return fail('NOT_FOUND', 'No matching frame observation job.');
-      if (cmd.name === 'job.status') return ok(describe(job));
-      if (cancelWaiting(job)) return ok({ ...describe(job), accepted: true });
-      const accepted = job.status === 'running' && (job.nativeJobId ? exporter.cancelJob(job.nativeJobId) : !job.cancelling);
-      if (accepted) {
-        job.cancelling = true;
-        job.waitingForRenderer?.abort();
-        if (!job.nativeJobId) preparation.cancel(job.id);
-      }
-      return ok({ ...describe(job), accepted });
+      if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);
+      if (!await canDeliver(job)) return fail('REVISION_CONFLICT', '表演认可或保存来源已变化，请重新查找。');
+      return ok(describe(job));
     },
+    inspect,
+
   };
 }

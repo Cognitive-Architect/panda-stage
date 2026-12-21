@@ -1148,7 +1148,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number },
-    matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>): Promise<DesktopAutomationResult> {
+    matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>, authorizationKey?: string): Promise<DesktopAutomationResult> {
     if (!options.frameObservation) {
       return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
     }
@@ -1167,12 +1167,20 @@ export function createDesktopAutomationSeries(options: {
     if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
-    if (version !== await projectFileVersion(root).catch(() => undefined)) return reject('画面核对期间工程发生变化。');
+    if (version !== await projectFileVersion(root).catch(() => undefined)) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: '画面核对期间工程发生变化。' };
+    }
     if (options.exportUsesJobId?.(request.jobId)) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
     return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
-      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs });
+      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs,
+      ...(authorizationKey && matchEvidence && { authorization: { key: authorizationKey,
+        isCurrent: async () => {
+          const current = await pinnedPerformanceEpisode(episode);
+          return current.status === 'verified' && samePath(current.root, root) && current.version === version &&
+            await matchEvidence(current.project, root);
+        } } }) });
   }
 
   function approvedSceneEvidence(project: Project, shot: Project['shots'][number], version: string) {
@@ -1321,6 +1329,7 @@ export function createDesktopAutomationSeries(options: {
   async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
     workbench?: WorkbenchPerformanceScope) {
     const selected = command.occurrence;
+    const seriesId = inSeries.id;
     if (command.timeMs < selected.startMs || command.timeMs >= selected.endMs)
       return reject('请选择保存片段范围内的时刻。');
     const target = inSeries.episodes.find(item => item.episodeId === command.episodeId);
@@ -1333,7 +1342,7 @@ export function createDesktopAutomationSeries(options: {
       if (!version || !shot || !await verifySavedAssemblyMedia(project, root, selected.shotId)) return false;
       // Read the latest authority after the media check. Workbench still reads
       // can wait; previous approval must not outlive an intervening withdrawal.
-      const current = await latestPerformanceSeries(inSeries.id,
+      const current = await latestPerformanceSeries(seriesId,
         async () => version === await projectFileVersion(root).catch(() => undefined));
       const currentTarget = current?.episodes.find(item => item.episodeId === target.episodeId);
       const currentSource = current?.episodes.find(item => item.episodeId === episode.episodeId);
@@ -1347,18 +1356,16 @@ export function createDesktopAutomationSeries(options: {
         performanceEvidence(project, resource, approved.range) === approved.hash &&
         savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);
     };
-    let accepted: { project: Project; root: string } | undefined;
     const observed = await observeSaved(episode, { shotId: selected.shotId, timeMs: command.timeMs, jobId: command.jobId },
-      async (project, root) => {
-        if (!await matchSavedApproval(project, root)) return false;
-        accepted = { project, root };
-        return true;
-      });
+      matchSavedApproval, selected.token);
     if (!workbench || !observed.ok) return observed;
     const png = await options.frameObservation?.readSavedStill?.(command.jobId);
-    if (!matchedEditor(workbench)) return reject('工程已切换，重新打开场记。');
+    if (!matchedEditor(workbench)) return { ok: false, code: 'STALE_SESSION', message: '工程已切换，重新打开场记。' };
+    const current = await pinnedPerformanceEpisode(episode);
+    if (current.status !== 'verified' || !await matchSavedApproval(current.project, current.root)) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' };
+    }
     if (!png) return reject('保存的画面暂不可用，仍可阅读获准说明。');
-    if (!accepted || !await matchSavedApproval(accepted.project, accepted.root)) return reject('表演认可或保存来源已变化，请重新查找。');
     return ok({ png });
   }
 
@@ -1756,17 +1763,25 @@ export function createDesktopAutomationSeries(options: {
             text, sourceEvidence });
         }
       }
-      // A style rejection builds its witness inside the write queue; it does
-      // not deliver retained text. Read clients must recheck before delivery.
-      if (!rejectionCandidates && retainedMethods.length) {
+    }
+    // A style rejection reconstructs its witness inside the write queue.
+    // Read clients must confirm the permissions behind every delivered row
+    // after all source reads, even when there were no retained methods.
+    if (!rejectionCandidates && current) {
+      const deliveredIds = new Set([
+        ...recommendations, ...counterexamples, ...excludedRecommendations, ...retainedMethods,
+        ...styleSuggestions.flatMap(row => [...row.examples, ...row.counterexamples, ...row.constraints]),
+      ].map(row => row.resourceRecordId));
+      if (deliveredIds.size) {
         const latest = await latestPerformanceSeries(series.id);
         const original = new Map(series.resources.map(row => [row.id, row]));
-        const stillLinked = latest?.episodes.some(row => row.episodeId === current.episodeId &&
-          row.projectId === current.projectId && samePath(row.projectRoot, current.projectRoot));
-        if (!stillLinked || !retainedMethods.every(method => {
-          const resource = latest?.resources.find(item => item.id === method.resourceRecordId);
-          return !!resource && fingerprint(resource) === fingerprint(original.get(method.resourceRecordId));
-        })) return reject('保留说明已变化，请重新查找。');
+        const delivered = new Map(latest?.resources.map(row => [row.id, row]));
+        if (!latest || ![...deliveredIds].every(id => {
+          const resource = original.get(id);
+          const episode = resource && byEpisode.get(resource.episodeId);
+          return resource && episode && historicalScopeUnchanged(latest, current, episode, resource) &&
+            fingerprint(delivered.get(id)) === fingerprint(resource);
+        })) return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保留说明已变化，请重新查找。' };
       }
     }
     const opening = openingResult?.report;
