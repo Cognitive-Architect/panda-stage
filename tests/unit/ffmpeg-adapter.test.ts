@@ -748,6 +748,19 @@ describe('FFmpegAdapter', () => {
     });
   });
 
+  it('checks packet counts for an already decoded MP4 and decodes again when the clocks disagree', async () => {
+    const reply = (stream: Record<string, string>) => ({ code: 0, signal: null, stderr: '',
+      stdout: JSON.stringify({ streams: [{ codec_type: 'video', codec_name: 'h264', nb_frames: '72', ...stream }] }) });
+    const runner = new FakeRunner([reply({ nb_read_packets: '72' }), reply({ nb_read_packets: '71' }),
+      reply({ nb_read_frames: '71' })]);
+    const adapter = new FFmpegAdapter({ runner });
+    const file = path.join(temporaryRoot, 'intact.mp4');
+    expect((await adapter.probeVideo(file, undefined, 72)).frameCount).toBe(72);
+    expect(runner.calls[0]?.args).toContain('-count_packets');
+    expect((await adapter.probeVideo(file, undefined, 72)).frameCount).toBe(71);
+    expect(runner.calls[2]?.args).toContain('-count_frames');
+  });
+
   it('parses ffprobe output and rejects media parameter mismatches', async () => {
     const rawProbe = {
       streams: [

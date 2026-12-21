@@ -1150,16 +1150,17 @@ export class FFmpegAdapter {
   async probeVideo(
     videoPath: string,
     signal?: AbortSignal,
+    previouslyDecodedFrames?: number,
   ): Promise<VideoProbeResult> {
     const resolvedVideoPath = path.resolve(videoPath);
     const args = [
       '-v',
       'error',
-      // Count decoded frames on both retained tracks and final outputs.
-      // Bound the decoder's parallelism instead of trusting container counts.
+      // Only a verified byte-for-byte restore can supply a previous count.
+      // Still read this file's streams, packet clock and container metadata.
       '-threads:v',
       String(Math.min(4, availableParallelism())),
-      '-count_frames',
+      previouslyDecodedFrames === undefined ? '-count_frames' : '-count_packets',
       '-show_streams',
       '-show_format',
       '-of',
@@ -1217,6 +1218,9 @@ export class FFmpegAdapter {
       );
     }
     const audio = streams.find((stream) => stream.codec_type === 'audio');
+    if (previouslyDecodedFrames !== undefined && (video.codec_name !== 'h264' ||
+        Number(video.nb_read_packets) !== previouslyDecodedFrames || Number(video.nb_frames) !== previouslyDecodedFrames ||
+        result.stderr.trim())) return this.probeVideo(videoPath, signal);
     const durationSeconds = Number(
       video.duration ?? container.format?.duration ?? Number.NaN,
     );

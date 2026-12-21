@@ -36,6 +36,9 @@ async function stageTrack(source: string, destination: string, independent: bool
 
 /** One complete independent video track, never partial GOPs or the final user output. */
 export class EncodedExportCheckpoint {
+  private checkedDigest?: string;
+  // Only bytes actually staged by this object qualify, never an index hint.
+  get verifiedDigest() { return this.checkedDigest; }
   constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = ENCODED_TRACK_BYTES,
     private readonly owner?: string, private readonly priority = false) {}
 
@@ -72,6 +75,7 @@ export class EncodedExportCheckpoint {
   }
 
   async restore(destination: string, signal: AbortSignal, independent = false): Promise<boolean> {
+    this.checkedDigest = undefined;
     const video = path.join(this.directory, 'silent.track');
     let ownsDestination = false;
     try {
@@ -116,6 +120,7 @@ export class EncodedExportCheckpoint {
           finally { await handle.close().catch(() => {}); }
         }
       }
+      this.checkedDigest = parsed.digest;
       return true;
     } catch { return false; }
     finally {
@@ -145,6 +150,7 @@ export class EncodedExportCheckpoint {
   }
 
   async retain(source: string, signal: AbortSignal, independent = false, writeLimit = this.byteLimit): Promise<boolean> {
+    this.checkedDigest = undefined;
     const video = path.join(this.directory, 'silent.track');
     const marker = path.join(this.directory, 'silent.json');
     // Fixed, exclusive names ensure two attempts cannot replace each other's
@@ -179,6 +185,7 @@ export class EncodedExportCheckpoint {
       ownsTemporary = false;
       await rename(pendingMarker, marker);
       ownsMarker = false;
+      this.checkedDigest = digest;
       return true;
     } catch {
       // Cache I/O cannot keep a formal export from proceeding.

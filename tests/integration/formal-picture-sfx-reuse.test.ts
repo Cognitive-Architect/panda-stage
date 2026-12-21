@@ -81,12 +81,14 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       },
       cancelJob: () => false,
     };
+    const createService = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
+    const sameSession = createService();
     const deliver = async (name: string, edit: Project, sound: Uint8Array<ArrayBuffer> | undefined, vertical = false, dialogueSilence?: DialogueSilence, mutedRoles?: FrozenExportInput['candidate']['mutedRoles']) => {
       capture.mockClear(); startRenderer.mockClear();
       const outputPath = path.join(root, name + '.mp4');
       const selectedSound = resolveExportScope(edit, scope).shots.flatMap(shot => shot.audioClips)[0]?.assetId ?? audioId;
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
-      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'muse-50-pixels'));
+      const service = kind === 'shot' && !vertical ? sameSession : createService();
       const result = await service.startFormalExport({ media, candidate: {
         project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
         mediaManifest: media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType, sha256: sha(asset.bytes!) })),
@@ -171,7 +173,18 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       expect(differentSilence.captures).toBeGreaterThan(0);
       return;
     }
+    const checks = vi.spyOn(adapter, 'probeVideo');
+    if (kind === 'shot') {
+      const duplicate = await deliver('same-edition', project, impact1);
+      expect(duplicate.result.exportStats?.route).toBe('edition');
+      expect(checks.mock.calls.map(args => args[2])).toEqual([30]);
+      checks.mockClear();
+    }
     const replacement = await deliver('changed-sfx', project, impact2);
+    // Cached picture and fresh mux have separate evidence. A new session
+    // must check the cached picture with a real decode as well.
+    expect(checks.mock.calls.map(args => args[2])).toEqual([kind === 'shot' ? 30 : undefined, undefined]);
+    checks.mockRestore();
     const total = kind === 'shot' ? 30 : 60;
     expect(first.result.probe).toMatchObject({ frameCount: total, hasAudio: true });
     expect(replacement).toMatchObject({ captures: 0, launches: 0, result: { exportStats: {

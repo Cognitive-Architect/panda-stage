@@ -148,7 +148,7 @@ export interface FullProbeMediaAdapter {
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
   ): Promise<unknown>;
-  probeVideo(videoPath: string, signal?: AbortSignal): Promise<VideoProbeResult>;
+  probeVideo(videoPath: string, signal?: AbortSignal, previouslyDecodedFrames?: number): Promise<VideoProbeResult>;
   getActiveProcessCount?(): number;
 }
 
@@ -299,6 +299,7 @@ export class ExportService {
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
+  private lastMp4?: { frames: number; edition?: string; picture?: string };
   private cacheChange?: Promise<unknown>;
 
 
@@ -1694,8 +1695,13 @@ export class ExportService {
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
-      const probeDelivery = (file: string) => measure('probeMs', async () => {
-        const result = await adapter.probeVideo(file, signal);
+      const probeMp4 = (file: string, digest?: string) => {
+        const known = this.lastMp4;
+        return digest && known && (known.picture === digest || known.edition === digest)
+          ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal);
+      };
+      const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
+        const result = await probeMp4(file, digest);
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         return result;
@@ -1715,7 +1721,7 @@ export class ExportService {
       if (audioMixPlan && await currentEdition()?.restore(finalOutputStagingPath, signal)) {
         try {
           mark('restoreEditionMs');
-          const probe = await probeDelivery(finalOutputStagingPath);
+          const probe = await probeDelivery(finalOutputStagingPath, edition?.verifiedDigest);
           if (!currentEdition()) throw new Error('Picture environment changed during restore.');
           restoredProbe = probe;
           restoredVideo = restoredEdition = reusedSoundtrack = true;
@@ -1727,14 +1733,15 @@ export class ExportService {
           fallbacks.push('edition-verification');
         }
       }
-      if (!restoredVideo && await getEncodedCheckpoint()?.restore(silentVideoPath, signal, publishesPicture)) {
+      const retainedTrack = restoredVideo ? undefined : getEncodedCheckpoint();
+      if (await retainedTrack?.restore(silentVideoPath, signal, publishesPicture)) {
         try {
           let silentProbe: VideoProbeResult;
           if (publishesPicture) {
             mark('restoreEncodedVideoMs');
-            silentProbe = await probeDelivery(silentVideoPath);
+            silentProbe = await probeDelivery(silentVideoPath, retainedTrack.verifiedDigest);
           } else {
-            silentProbe = await adapter.probeVideo(silentVideoPath, signal);
+            silentProbe = await probeMp4(silentVideoPath, retainedTrack.verifiedDigest);
             this.assertFormalProbeMatches(silentProbe, settings, record.totalFrames, null);
             mark('restoreEncodedVideoMs');
           }
@@ -2146,6 +2153,12 @@ export class ExportService {
         await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
       }
       finalOutputStagingPath = null;
+      // The output was decoded and published. MP4 mux copies the silent
+      // H.264 stream. Remember just the last delivery, never persist trust.
+      if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
+        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest,
+          picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
+      }
       mark('cleanupAndPublishMs');
       const publishedMs = Math.round(performance.now() - startedAt);
       await visualReuse?.publish();

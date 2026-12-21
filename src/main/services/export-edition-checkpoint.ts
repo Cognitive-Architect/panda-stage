@@ -43,6 +43,7 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   // after successful delivery the complete edition replaces it.
   const soundtrackEntry = new EncodedExportCheckpoint(directory, 'aac-' + mixKey, undefined, owner);
   return {
+    get verifiedDigest() { return entry.verifiedDigest; },
     restore: (output: string, signal: AbortSignal) => entry.restore(output, signal, true),
     async restoreSoundtrack(file: string, signal: AbortSignal) {
       if (await soundtrackEntry.restore(file, signal, true)) return true;
