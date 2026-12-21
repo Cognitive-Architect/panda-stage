@@ -1,4 +1,4 @@
-import { audioClipDurationMs } from '../audio-contract';
+import { audioClipShiftBounds, shiftAudioClips } from '../audio-contract';
 import { ProjectSchema, type Project } from '../models/project';
 import type { CharacterActionEvent } from '../models/timeline-event';
 import { DialogueService, type SharedAudioClipPolicy } from './DialogueService';
@@ -107,9 +107,9 @@ export function planClipGroupMove(
     } else {
       const clip = shot.audioClips.find((c) => c.id === ref.clipId && c.role === ref.kind);
       if (!clip) throw new Error('找不到目标音频片段。');
-      const dur = audioClipDurationMs(clip);
-      commonMinDeltaMs = Math.max(commonMinDeltaMs, -clip.startMs);
-      commonMaxDeltaMs = Math.min(commonMaxDeltaMs, shot.durationMs - (clip.startMs + dur));
+      const bounds = audioClipShiftBounds(clip, shot.durationMs);
+      commonMinDeltaMs = Math.max(commonMinDeltaMs, bounds.minDeltaMs);
+      commonMaxDeltaMs = Math.min(commonMaxDeltaMs, bounds.maxDeltaMs);
     }
   }
 
@@ -224,16 +224,7 @@ export function applyClipGroupMove(project: Project, plan: ClipGroupMovePlan): P
               endMs: event.endMs + plan.effectiveDeltaMs,
             };
           }),
-          audioClips: shot.audioClips.map((clip) => {
-            if (!standaloneAudioIds.has(clip.id)) return clip;
-            const dur = audioClipDurationMs(clip);
-            const nextStart = clip.startMs + plan.effectiveDeltaMs;
-            return {
-              ...clip,
-              startMs: nextStart,
-              endMs: nextStart + dur,
-            };
-          }),
+          audioClips: shiftAudioClips(shot.audioClips, standaloneAudioIds, plan.effectiveDeltaMs),
         };
       }),
     });

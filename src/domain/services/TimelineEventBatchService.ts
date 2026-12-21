@@ -31,6 +31,7 @@ import {
 } from './DialogueService';
 import { LayerMotionService, layerCompositeKeyTimes } from './LayerMotionService';
 import { ShotService } from './ShotService';
+import { audioClipShiftBounds, shiftAudioClips } from '../audio-contract';
 
 /**
  * Official independently editable TimelineEvent interval types supported by
@@ -310,6 +311,8 @@ export interface BatchTimelineEditPlan {
 export interface CrossTypeBatchShiftInput {
   readonly shotId: string;
   readonly dialogueIds?: readonly string[];
+  /** Standalone music and effects. Voice travels with its dialogue. */
+  readonly audioClipIds?: readonly string[];
   readonly eventIds?: readonly string[];
   readonly layerMotionSpans?: readonly BatchLayerMotionSpanRef[];
   readonly deltaMs: number;
@@ -332,6 +335,14 @@ export interface CrossTypeBatchShiftPlan {
   };
   readonly dialoguePlan: DialogueBatchMovePlan | null;
   readonly actionPlan: BatchTimelineEditPlan | null;
+  readonly audioMoves?: readonly {
+    readonly clipId: string;
+    readonly role: 'bgm' | 'sfx';
+    readonly fromStartMs: number;
+    readonly fromEndMs: number;
+    readonly toStartMs: number;
+    readonly toEndMs: number;
+  }[];
   readonly skipped: readonly BatchTimelineSkippedEntry[];
   readonly earliestStartMs: number;
   readonly latestEndMs: number;
@@ -1143,18 +1154,20 @@ export class TimelineEventBatchService {
     input: CrossTypeBatchShiftInput,
   ): CrossTypeBatchShiftPlan {
     const dialogueIds = [...new Set(input.dialogueIds ?? [])];
+    const audioClipIds = [...new Set(input.audioClipIds ?? [])];
     const eventIds = [...new Set(input.eventIds ?? [])];
     let layerMotionSpans = input.layerMotionSpans ?? [];
     const boundaryMode: BatchBoundaryMode = input.boundaryMode ?? 'reject';
 
     if (
       dialogueIds.length === 0 &&
+      audioClipIds.length === 0 &&
       eventIds.length === 0 &&
       layerMotionSpans.length === 0
     ) {
       throw new TimelineEventBatchError(
         'TIMELINE_EVENT_BATCH_TOO_SMALL',
-        '请至少选择一条对白或动作区间再进行整体平移。',
+        '请至少选择一条对白、动作或声音再进行整体平移。',
       );
     }
 
@@ -1180,7 +1193,19 @@ export class TimelineEventBatchService {
     let actionProbe: BatchTimelineEditPlan | null = null;
     const attachmentTimesMs: number[] = [];
     let skippedOnlyActionError: BatchTimelineSkippedEntry[] = [];
-    const shotDurationMs = this.shot(project, input.shotId).durationMs;
+    const sourceShot = this.shot(project, input.shotId);
+    const shotDurationMs = sourceShot.durationMs;
+    const audio = audioClipIds.map(clipId => {
+      const clip = sourceShot.audioClips.find(item => item.id === clipId);
+      if (!clip) throw new TimelineEventBatchError('TIMELINE_EVENT_NOT_FOUND', '找不到选中的声音。');
+      if (clip.role === 'dialogue' || sourceShot.dialogues.some(line => line.audioClipId === clipId)) {
+        throw new TimelineEventBatchError('TIMELINE_EVENT_UNSUPPORTED', '配音跟随对白，请选择对应的对白。');
+      }
+      const bounds = audioClipShiftBounds(clip, shotDurationMs);
+      minDeltaMs = Math.max(minDeltaMs, bounds.minDeltaMs);
+      maxDeltaMs = Math.min(maxDeltaMs, bounds.maxDeltaMs);
+      return { clipId, role: clip.role, fromStartMs: clip.startMs, fromEndMs: clip.endMs };
+    });
     if (eventIds.length > 0 || layerMotionSpans.length > 0) {
       try {
         actionProbe = this.plan(project, {
@@ -1205,12 +1230,11 @@ export class TimelineEventBatchService {
         }
       } catch (error) {
         if (
-          dialogueIds.length > 0 &&
+          (dialogueIds.length > 0 || audio.length > 0) &&
           error instanceof TimelineEventBatchError &&
           error.code === 'TIMELINE_EVENT_UNSUPPORTED'
         ) {
-          // Only unsupported actions were selected alongside valid dialogues:
-          // record them as skipped and still allow the dialogues to shift.
+          // Report unsupported actions alongside valid dialogue or audio.
           skippedOnlyActionError = this.collectUnsupportedAsSkipped(
             project,
             input.shotId,
@@ -1285,6 +1309,12 @@ export class TimelineEventBatchService {
       clamped = effectiveDeltaMs !== input.deltaMs;
     }
 
+    if (audio.length && (effectiveDeltaMs < minDeltaMs || effectiveDeltaMs > maxDeltaMs)) {
+      throw new TimelineEventBatchError('TIMELINE_EVENT_BATCH_OUT_OF_RANGE', '整体平移会超出镜头范围。');
+    }
+    const audioMoves = audio.map(clip => ({ ...clip,
+      toStartMs: clip.fromStartMs + effectiveDeltaMs, toEndMs: clip.fromEndMs + effectiveDeltaMs,
+    }));
     const dialoguePlan =
       dialogueIds.length > 0
         ? this.dialogueService.planMoveMany(project, {
@@ -1306,8 +1336,8 @@ export class TimelineEventBatchService {
         })
       : null;
 
-    const starts: number[] = [];
-    const ends: number[] = [];
+    const starts = audioMoves.map(clip => clip.toStartMs);
+    const ends = audioMoves.map(clip => clip.toEndMs);
     if (dialoguePlan) {
       starts.push(dialoguePlan.earliestStartMs);
       ends.push(dialoguePlan.latestEndMs);
@@ -1320,7 +1350,7 @@ export class TimelineEventBatchService {
     const changedCount =
       (dialoguePlan && dialoguePlan.deltaMs !== 0
         ? dialoguePlan.entries.length
-        : 0) + (actionPlan?.changedCount ?? 0);
+        : 0) + (actionPlan?.changedCount ?? 0) + (effectiveDeltaMs === 0 ? 0 : audioMoves.length);
 
     return {
       shotId: input.shotId,
@@ -1332,6 +1362,7 @@ export class TimelineEventBatchService {
       allowedDeltaRange: resolvedAllowedRange,
       dialoguePlan,
       actionPlan,
+      ...(audioMoves.length ? { audioMoves } : {}),
       skipped: actionPlan ? actionPlan.skipped : skippedOnlyActionError,
       earliestStartMs: Math.min(...starts),
       latestEndMs: Math.max(...ends),
@@ -1380,6 +1411,13 @@ export class TimelineEventBatchService {
         sharedClipPolicy: input.sharedClipPolicy,
         boundaryMode: 'reject',
         alreadyMovedAnchorIds,
+      });
+    }
+    if (plan.audioMoves?.length && plan.deltaMs !== 0) {
+      const ids = new Set(plan.audioMoves.map(clip => clip.clipId));
+      candidate = ProjectSchema.parse({ ...candidate, updatedAt: this.now().toISOString(),
+        shots: candidate.shots.map(current => current.id === plan.shotId
+          ? { ...current, audioClips: shiftAudioClips(current.audioClips, ids, plan.deltaMs) } : current),
       });
     }
     return candidate;

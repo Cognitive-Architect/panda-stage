@@ -554,6 +554,7 @@ const TimelineClipGroupShape = {
 };
 const TimelineShiftShape = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), deltaMs: z.int(),
   dialogueIds: z.array(z.uuid()).max(500).optional(), eventIds: z.array(z.uuid()).max(500).optional(),
+  audioClipIds: z.array(z.uuid()).max(500).refine(ids => new Set(ids).size === ids.length, 'Provide each clip once.').optional(),
   layerMotionSpans: z.array(z.strictObject({ id: z.string().min(1).max(128), layerId: z.uuid(),
     startMs: TimeMsSchema, endMs: TimeMsSchema, keyTimesMs: z.array(TimeMsSchema).max(500).optional(),
   })).max(500).optional(), sharedClipPolicy: z.enum(['split', 'include']).optional(),
