@@ -306,24 +306,42 @@ it('checks without history or retention, and never accepts missing required live
     expect(await loneCut.check([required[1]!])).toMatchObject({ status: 'adoption-blocked',
       requirements: [{ required: required[1], error: expect.stringContaining('可听区间') }] });
     expect(editorProjectStore.getSnapshot()).toBe(loneCut.beforeCut);
-    expect(await loneCut.check([required[1]!], 'produce')).toMatchObject({ status: 'adoption-blocked' });
-    const manual = await loneCut.cutCommand({ kind: 'retain', setId: loneCut.cutCandidate.setId,
+    const retainLone = () => loneCut.cutCommand({ kind: 'retain', setId: loneCut.cutCandidate.setId,
       candidateId: loneCut.cutCandidate.candidates[0].id, expectedRevision: loneCut.localRevision });
-    expect(manual).toMatchObject({ status: 'retained', draftId: expect.any(String) });
+    const earlyTrimmed = await retainLone();
+    const invalidDecoration = [{ kind: 'decoration', shotId: secondId, startMs: 10, endMs: 30,
+      label: '稍后补挂画', reason: '独立的待补备注', location: { sequenceId, occurrenceId: repeatedId } }];
+    expect(await loneCut.check([required[1]!], 'produce', invalidDecoration)).toMatchObject({
+      status: 'adoption-blocked', invalidDeferredBeat: invalidDecoration[0],
+    });
+    const lateTrimmed = await retainLone();
+    expect(earlyTrimmed).toMatchObject({ status: 'retained', draftId: expect.any(String) });
+    expect(lateTrimmed).toMatchObject({ status: 'retained', draftId: expect.any(String) });
+    expect(lateTrimmed.draftId).not.toBe(earlyTrimmed.draftId);
     await projects.save(root, loneCut.appearances);
     const beforeReopen = await readFile(document);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     const trimmedSnapshot = editorProjectStore.getSnapshot();
     const { session: trimmedSession, revision: trimmedRevision } = (await run('query', { target: { kind: 'project' } })).data;
     const trimmedRehearsal = async (action: object) => (await run('rehearsal', { session: trimmedSession, action })).data;
-    const resumedCut = await trimmedRehearsal({ kind: 'resume', draftId: manual.draftId, expectedRevision: trimmedRevision });
-    expect(resumedCut).toMatchObject({ status: 'resumed' });
-    expect(await trimmedRehearsal({ kind: 'confirm', setId: resumedCut.setId, candidateId: resumedCut.candidate.id,
-      expectedRevision: trimmedRevision, acceptPartialMedia: true })).toMatchObject({ status: 'adoption-blocked',
-      requirements: [{ required: required[1], error: expect.stringContaining('可听区间') }] });
+    for (const storedCut of [earlyTrimmed, lateTrimmed]) {
+      const resumedCut = await trimmedRehearsal({ kind: 'resume', draftId: storedCut.draftId, expectedRevision: trimmedRevision });
+      expect(resumedCut).toMatchObject({ status: 'resumed' });
+      expect(await trimmedRehearsal({ kind: 'confirm', setId: resumedCut.setId, candidateId: resumedCut.candidate.id,
+        expectedRevision: trimmedRevision, acceptPartialMedia: true })).toMatchObject({ status: 'adoption-blocked',
+        requirements: [{ required: required[1], error: expect.stringContaining('可听区间') }] });
+    }
     expect(editorProjectStore.getSnapshot()).toBe(trimmedSnapshot);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(await readFile(document)).toEqual(beforeReopen);
+    const retainedFiles = () => readdir(path.join(draftsDir, draftProjectKey!));
+    const pendingFor = (candidateId: string) => retainedFiles().then(files =>
+      files.filter(name => name.startsWith('adoption-') && name.endsWith(candidateId + '.json')));
+    expect(await pendingFor(loneCut.cutCandidate.candidates[0].id)).toHaveLength(1);
+    await trimmedRehearsal({ kind: 'discard-draft', draftId: earlyTrimmed.draftId, expectedRevision: trimmedRevision });
+    expect(await pendingFor(loneCut.cutCandidate.candidates[0].id)).toHaveLength(1);
+    await trimmedRehearsal({ kind: 'discard-draft', draftId: lateTrimmed.draftId, expectedRevision: trimmedRevision });
+    expect(await pendingFor(loneCut.cutCandidate.candidates[0].id)).toHaveLength(0);
     for (const [cutAt, mute] of [[150, false], [250, false], [300, true]] as const) {
       const cut = await testCut(cutAt, mute);
       expect(editorialMixClips(cut.appearances)).toEqual(expect.arrayContaining([
@@ -335,6 +353,7 @@ it('checks without history or retention, and never accepts missing required live
         requirements: [{ error: expect.stringContaining('确切出镜') }] });
       expect(await cut.check([repeatCue])).toMatchObject({ status: 'adoption-checked', changed: false });
       expect(await cut.check([namedCue], 'produce')).toMatchObject({ status: 'adoption-blocked' });
+      expect(await pendingFor(cut.cutCandidate.candidates[0].id)).toHaveLength(0);
       expect(editorProjectStore.getSnapshot()).toBe(cut.beforeCut);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     }

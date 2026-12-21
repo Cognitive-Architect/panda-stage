@@ -12,8 +12,8 @@ import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-im
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalAdoptionProofSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
-  RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalAdoptionProofSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+  RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
@@ -2874,6 +2874,21 @@ export async function startDesktopAutomation(options: {
                 return { ...data, observation: { status: 'unavailable', jobId: observeAfter.jobId } };
               }
             };
+            if (prepared.data.status === 'adoption-blocked' && prepared.data.pendingAdoption !== undefined) {
+              const pending = RehearsalPendingAdoptionSchema.safeParse(prepared.data.pendingAdoption);
+              if (!pending.success || pending.data.projectId !== command.session.projectId ||
+                  pending.data.source.candidateId !== candidateId || prepared.data.candidateId !== candidateId ||
+                  prepared.data.revision !== beforeRevision ||
+                  adoption && (adoption.mode !== 'produce' ||
+                    !isDeepStrictEqual(retainedAdoptionRequirements(pending.data.adoptionGate), adoption.required))) {
+                return failure('COMMAND_FAILED', '未能核对这次制作的必要内容；正式工程未改动。');
+              }
+              try { await rehearsalDrafts.retainPendingAdoption(command.session.projectId, scope.root, pending.data); }
+              catch { return failure('COMMAND_FAILED', '未能留存这次制作的必要内容；正式工程未改动。'); }
+              const data = { ...prepared.data };
+              delete data.pendingAdoption;
+              return { ok: true, data };
+            }
             const proofExpected = !!adoption || prepared.data.adoptionProof !== undefined;
             const checks = proofExpected && (prepared.data.status === 'adoption-check-ready' || prepared.data.status === 'confirmation-draft-ready')
               ? RehearsalAdoptionProofSchema.safeParse(prepared.data.adoptionProof) : undefined;

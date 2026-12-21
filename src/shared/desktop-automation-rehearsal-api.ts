@@ -160,6 +160,11 @@ export const RehearsalChangeSchema = z.strictObject({
 export const MAX_REHEARSAL_DRAFT_BYTES = 256 * 1024;
 const RehearsalDraftIdSchema = z.uuid().transform(value => value.toLowerCase());
 const DraftSourceSchema = z.strictObject({ candidateId: z.uuid(), candidateVersion: z.number().int().positive() });
+const DraftShotIdsSchema = z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length);
+export const RehearsalPendingAdoptionSchema = z.strictObject({
+  projectId: z.uuid(), source: DraftSourceSchema, shotIds: DraftShotIdsSchema, adoptionGate: RehearsalAdoptionGateSchema,
+});
+export type RehearsalPendingAdoption = z.infer<typeof RehearsalPendingAdoptionSchema>;
 export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
   source: DraftSourceSchema,
@@ -169,7 +174,7 @@ export const RehearsalDraftSchema = z.strictObject({
   liveComicCue: z.literal(true).optional(),
   repairReadOnly: z.literal(true).optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
-  shotIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
+  shotIds: DraftShotIdsSchema,
   allowSharedDefinitions: z.boolean().optional(),
   allowSharedScenes: z.boolean().optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
