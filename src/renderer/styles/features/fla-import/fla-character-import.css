@@ -384,6 +384,12 @@
   object-fit: contain;
 }
 
+input.fla-character-import-reassembled {
+  padding: 0;
+  border: 0;
+  cursor: crosshair;
+}
+
 .fla-character-import-parts-list {
   display: grid;
   min-width: 0;

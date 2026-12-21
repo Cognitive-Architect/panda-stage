@@ -87,6 +87,7 @@ import { FlaGraphicInstanceCommitRequestSchema } from './fla-graphic-instance-ap
 import { FlaVideoImportRequestSchema, FlaVideoPreviewRequestSchema } from './fla-video-api';
 import { FlaFrameSequenceCommitRequestSchema, FlaFrameSequenceRangeSchema } from './fla-frame-sequence-api';
 import { FlaRenderTargetIdSchema, FlaRenderableTargetDirectoryQuerySchema, FlaStaticSnapshotCommitRequestSchema } from './fla-static-snapshot-api';
+import { FlaPartPickSchema } from './fla-part-preview-api';
 import { FlaSoundImportRequestSchema } from './fla-sound-api';
 import { AssetImportErrorSchema, ReferenceMediaRangeSchema, SelectedSourceVersionSchema } from './asset-import-api';
 import { ProjectNameSchema } from './project-api';
@@ -1689,7 +1690,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('fla.inspect.sequence.status'), jobId: z.uuid(), sequenceId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.sequence.cancel'), jobId: z.uuid(), sequenceId: z.uuid() }),
   z.strictObject({ name: z.literal('fla.inspect.parts'), jobId: z.uuid(), candidateId: FlaRenderTargetIdSchema,
-    purpose: z.enum(['parts', 'graphic-instance']), frameIndex: TimeMsSchema.max(99_999).optional() }),
+    purpose: z.enum(['parts', 'graphic-instance']), frameIndex: TimeMsSchema.max(99_999).optional(),
+    pick: FlaPartPickSchema.optional() }),
   z.strictObject({ name: z.literal('fla.inspect.parts.status'), jobId: z.uuid(), previewId: z.uuid(),
     unitId: FlaGraphicInstanceCommitRequestSchema.shape.plan.shape.unitId.optional() }),
   z.strictObject({ name: z.literal('fla.inspect.parts.cancel'), jobId: z.uuid(), previewId: z.uuid() }),

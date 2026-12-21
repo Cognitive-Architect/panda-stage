@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { decodePngBufferToRgba } from './autorig/RgbaImageCodec';
+import { pickPoseMember, wrappedPose } from './fla-picked-part';
 import {
   FLA_GRAPHIC_MAX_FRAMES,
   type FlaGraphicAuthorPoseNode,
@@ -2964,6 +2966,38 @@ export class FlaPartPreviewService {
     }
 
     const canCreateWholeImageCharacter = !graphicInstances && target.kind === 'graphic-symbol';
+    const wrapper = canCreateWholeImageCharacter ? wrappedPose(frameContext) : undefined;
+    const pick = active.request.pick;
+    if (pick && wrapper && pick.x < nativePreview.width && pick.y < nativePreview.height) {
+      const view = nativeFacts.rootTransform;
+      const pixel = { ...view, tx: view.tx - pick.x, ty: view.ty - pick.y };
+      try {
+        const picked = await pickPoseMember(wrapper, async part => {
+          const resolved = resolveFlaDisplayList({
+            root: { kind: 'scene', name: 'Pick', frameContext: applyRootTransformToFrameContext(part, pixel) }, symbols,
+          });
+          displayListResolveCount++;
+          if (!resolved.ok) throw new Error(resolved.message);
+          const probe = buildSvgForResolvedDisplayList({
+            displayList: resolved.displayList, renderTargetId: target.renderTargetId,
+            stageWidth: 1, stageHeight: 1, shapeBlocks, staticTextBlocks, resolveBitmapMedia: mediaLookup,
+          });
+          if (!probe.ok) throw new Error(probe.message);
+          rasterCount++;
+          const { image } = await this.rasterize(active, probe.svg, 1, 1, 1, probe.staticTexts);
+          return decodePngBufferToRgba(Buffer.from(image.bytes)).data[3]! > 0;
+        });
+        if (picked) frameContext = picked;
+      } catch (error) {
+        if (active.cancelled || active.settled) {
+          return this.failure(active.cancelCode ?? 'RENDER_CANCELLED', 'Preview was cancelled', active.request);
+        }
+        return this.wholeImageOnly(active, sourceIdentity, nativeFacts, nativePreview,
+          error instanceof Error ? error.message : 'Part picking is unavailable for this pose.',
+          { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
+          { canCreateWholeImageCharacter });
+      }
+    }
     const collection = makeCandidateCollection(
       prepared.source,
       frameContext,
@@ -2971,7 +3005,7 @@ export class FlaPartPreviewService {
       selectionsBySourceAddress,
       (sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256).toLowerCase(),
       target,
-      rootTransform,
+      nativeFacts.rootTransform,
       graphicInstances,
     );
     if (collection.fallbackReason) {
@@ -3312,6 +3346,7 @@ export class FlaPartPreviewService {
       capability: 'WHOLE_IMAGE_ONLY',
       reason: safeReason,
       ...(canCreateWholeImageCharacter ? { canCreateWholeImageCharacter: true } : {}),
+      ...(canCreateWholeImageCharacter && wrappedPose(native.frameContext) ? { canPickPart: true } : {}),
       ...(nativePreviewIncomplete ? { nativePreviewIncomplete: true } : {}),
       requestId: active.request.requestId,
       sessionId: active.request.sessionId,

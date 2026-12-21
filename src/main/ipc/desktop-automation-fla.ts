@@ -10,7 +10,7 @@ import type { FlaRenderTarget, FlaRenderableTargetCatalogOptions, FlaStaticSnaps
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaCharacterCreateRequest } from '../../shared/fla-character-create-api';
 import type { FlaGraphicInstanceCommitRequest } from '../../shared/fla-graphic-instance-api';
-import type { FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
+import type { FlaPartPreviewRequest, FlaPartPreviewResponse } from '../../shared/fla-part-preview-api';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
 import type { FlaImportService } from '../services/FlaImportService';
 
@@ -364,7 +364,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       return current && !preview?.cancelled && preview?.id === previewId && preview.response?.ok &&
         snapshots?.getConfirmedPreview(previewId) ? current.result.sessionId : null;
     },
-    startParts(id: string, candidateId: string, purpose: 'parts' | 'graphic-instance', frameIndex?: number): DesktopAutomationResult {
+    startParts(id: string, candidateId: string, purpose: 'parts' | 'graphic-instance', frameIndex?: number,
+      pick?: FlaPartPreviewRequest['pick']): DesktopAutomationResult {
+      if (pick && purpose !== 'parts') return { ok: false, code: 'INVALID_REQUEST', message: 'Choose parts to pick a pose member.' };
       const current = live(id);
       if (!current) return missing();
       if (!parts) return { ok: false, code: 'UNAVAILABLE', message: 'The formal FLA Part preview is unavailable.' };
@@ -391,6 +393,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       void parts.preview({
         format: 'fla-part-preview', version: 1, requestId: idPreview, sessionId: result.sessionId, generation,
         ...(purpose === 'graphic-instance' ? { purpose } : {}),
+        ...(pick ? { pick } : {}),
         target: { renderTargetId: candidateId, selectedFrameIndex },
       }).then(response => { if (!preview.cancelled) preview.response = response; },
         () => { preview.failed = true; });
@@ -407,6 +410,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!response.ok) return ok({ jobId: id, previewId, status: 'failed', error: response.error });
       if (response.capability === 'WHOLE_IMAGE_ONLY') return ok({
         jobId: id, previewId, status: 'completed', capability: response.capability, reason: response.reason,
+        ...(response.canPickPart ? { canPickPart: true, width: response.stage.width, height: response.stage.height } : {}),
       });
       if (!parts?.getPlan(response.planId, current.result.sessionId, preview.generation)) return missing();
       const unit = unitId ? response.partPreviews.find(part => part.unitId === unitId) : undefined;

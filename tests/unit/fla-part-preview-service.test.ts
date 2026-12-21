@@ -86,7 +86,7 @@ function makePng(width: number, height: number, paint: number): Uint8Array {
       scanlines[offset] = paint;
       scanlines[offset + 1] = (paint * 3) % 256;
       scanlines[offset + 2] = (paint * 7) % 256;
-      scanlines[offset + 3] = 255;
+      scanlines[offset + 3] = paint ? 255 : 0;
     }
   }
   return new Uint8Array(Buffer.concat([
@@ -201,7 +201,7 @@ async function buildTwoInstanceNestedGraphicFla(
   return zip.generateAsync({ type: 'uint8array' });
 }
 
-async function buildOneFrameGroupedGraphicFla(): Promise<Uint8Array> {
+async function buildOneFrameGroupedGraphicFla(wrapped = false): Promise<Uint8Array> {
   const scene = `<?xml version="1.0" encoding="UTF-8"?>
 <DOMDocument width="32" height="24" xmlns="http://ns.adobe.com/xfl/2008/">
   <timelines><DOMTimeline name="Scene"><layers><DOMLayer name="Parts"><frames>
@@ -237,7 +237,11 @@ async function buildOneFrameGroupedGraphicFla(): Promise<Uint8Array> {
 </DOMSymbolItem>`;
   const zip = new JSZip();
   zip.file('DOMDocument.xml', scene);
-  zip.file('LIBRARY/MyGraphic.xml', graphic);
+  const under = graphic.match(/<DOMShape>[^]*?<\/DOMShape>/u)?.[0] ?? '';
+  zip.file('LIBRARY/MyGraphic.xml', wrapped
+    ? graphic.replace('<elements>', '<elements><DOMGroup><members>')
+      .replace('</elements>', under.replace('222222', '119933') + '</members></DOMGroup></elements>')
+    : graphic);
   return zip.generateAsync({ type: 'uint8array' });
 }
 
@@ -447,6 +451,37 @@ function cancelRequest(
 }
 
 describe('F1-02 Main part preview service', () => {
+  it('lifts the picked member of a wrapped pose and keeps both sibling stacks in painter order', async () => {
+    const data = await fixture(true, 'parts', false, undefined, 'MyGraphic', undefined, false,
+      await buildOneFrameGroupedGraphicFla(true));
+    const { previewService, rasterizer, calls } = rasterizerFor(data);
+    const target = { renderTargetId: data.graphicTargetId!, selectedFrameIndex: 0 };
+    expect(await previewService.preview({ ...request(), target })).toMatchObject({
+      ok: true, capability: 'WHOLE_IMAGE_ONLY', canPickPart: true,
+    });
+    const draw = rasterizer.rasterize.bind(rasterizer);
+    rasterizer.rasterize = async input => {
+      if (input.width !== 1 || input.height !== 1) return draw(input);
+      // The chosen pixel lies on the arm behind a transparent area of the top layer.
+      return { pngBytes: makePng(1, 1, input.svg.includes('fill="#f03a55"') ? 1 : 0),
+        width: 1, height: 1, pixelCount: 1 };
+    };
+    const result = await previewService.preview({ ...request(2), target, pick: { x: 2, y: 2 } });
+    expect(result).toMatchObject({ ok: true, capability: 'EDITABLE_PARTS_READY' });
+    if (!result.ok || result.capability !== 'EDITABLE_PARTS_READY') throw Error('Expected editable stacks');
+    expect(result.partPreviews.map(part => part.drawOrder)).toEqual([0, 1, 2]);
+    expect(new Set(result.partPreviews.map(part => part.occurrenceId)).size).toBe(3);
+    const [below, arm, above] = calls.slice(-4);
+    expect(below?.svg).toContain('fill="#222222"');
+    expect(arm?.svg).toContain('fill="#f03a55"');
+    expect(arm?.svg).toContain('fill="#2555aa"');
+    expect(arm?.svg).not.toContain('fill="#119933"');
+    expect(above?.svg).toContain('fill="#119933"');
+    expect(above?.svg).not.toContain('fill="#f03a55"');
+    expect(await previewService.preview({ ...request(3), target, pick: { x: 500, y: 0 } }))
+      .toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY', canPickPart: true });
+    previewService.close();
+  });
   it('keeps a source-addressed plan in Main and reassembles from emitted PNG bytes', async () => {
     const data = await fixture();
     const { calls, outputs, previewService } = rasterizerFor(data);
