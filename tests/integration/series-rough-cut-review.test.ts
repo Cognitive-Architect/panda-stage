@@ -9,6 +9,8 @@ import { createProductionRecoveryStore, productionRoot } from '../../src/main/ip
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
+import { saveEditorialSequence, switchEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
@@ -521,3 +523,58 @@ it('separates undisplayed current voice gaps from historical gaps without saved 
     expect(await review()).toMatchObject({ gaps: [], omittedGaps: 0, historicalOmittedGaps: 2 });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it('locates the saved rough cut seeded under a template presentation and does not guess between cuts', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'series-template-cut-return-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(dir, '模板样片', { name: '模板样片' });
+    const cutId = randomUUID();
+    const profile = { id: randomUUID(), name: '横屏', width: 1920, height: 1080, fit: 'contain' as const };
+    const prepared = await projects.save(pilot.projectRoot, saveEditorialSequence(pilot.project,
+      { id: cutId, name: '模板正片', occurrences: [], presentations: [profile] }));
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: prepared.project, revision: 0,
+      parentDirectory: dir, templateName: '保留交付规格', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const batchId = randomUUID(), episodeId = randomUUID(), journal = path.join(dir, 'journal');
+    const service = new SeriesProductionService(journal, projects);
+    await service.command({ kind: 'submit', value: { batchId, parentDirectory: dir, templateRoot: template.projectRoot,
+      episodes: [{ name: '出镜定位正片', episode: { episodeId, operationId: randomUUID(), productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, input: { allowPartial: true,
+        script: '镜头：门外\n时长：1s\n---\n镜头：门内\n时长：2s' } }] } });
+    await service.settled(batchId);
+    const restarted = new SeriesProductionService(journal, projects);
+    const review = async () => SeriesBatchReceiptSchema.parse(await restarted.command({
+      kind: 'review-cuts', batchId, sceneEpisodeId: episodeId,
+    })).review!.episodes[0]!;
+    const checked = await review();
+    const take = checked.cut!;
+    const { project: saved } = await projects.openReadOnly(take.projectRoot);
+    const savedBytes = await readFile(path.join(take.projectRoot, 'project.json'));
+    const sequence = saved.editorialSequences!.find(row => row.id === cutId)!;
+    expect(sequence.occurrences).toHaveLength(2);
+    expect(saved.activeEditorialSequenceId).toBeUndefined();
+    expect(checked.sceneCoverage).toMatchObject({ sequenceId: cutId, savedModel: expect.any(String), clock: 'saved-default-cut' });
+    const scene = checked.sceneCoverage!.scenes[1]!;
+    const segment = scene.occurrences[0]!;
+    expect(segment).toMatchObject({ occurrenceId: sequence.occurrences[1]!.id, startMs: 1000 });
+    const target = { ...take, ...segment, occurrenceId: segment.occurrenceId!, shotId: scene.shotId, episodeId,
+      sequenceId: cutId, savedModel: checked.sceneCoverage!.savedModel! };
+    expect(resolveSavedSeriesScene({ project: saved, projectRoot: take.projectRoot, dirty: false }, target))
+      .toMatchObject({ occurrenceId: target.occurrenceId, projectTimeMs: 1000, shotLocalTimeMs: 0 });
+    expect(await readFile(path.join(take.projectRoot, 'project.json'))).toEqual(savedBytes);
+
+    const alternateId = randomUUID();
+    const ambiguous = saveEditorialSequence(saved, { ...sequence, id: alternateId, name: '另一横屏版',
+      presentations: [{ ...profile, id: randomUUID() }],
+      occurrences: [...sequence.occurrences].reverse().map(row => ({ ...row, id: occurrenceId(alternateId, [], row.shotId) })) });
+    await projects.save(take.projectRoot, ambiguous);
+    expect((await review()).sceneCoverage?.sequenceId).toBeUndefined();
+    await projects.save(take.projectRoot, switchEditorialSequence(ambiguous, alternateId));
+    const explicit = (await review()).sceneCoverage!;
+    expect(explicit).toMatchObject({ sequenceId: alternateId, clock: 'saved-active-cut' });
+    expect(explicit.scenes[1]?.occurrences[0]).toMatchObject({ startMs: 0, occurrenceId: occurrenceId(alternateId, [], scene.shotId) });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

@@ -20,11 +20,18 @@ export const savedSeriesSceneModel = (project: Project): string =>
 export const defaultSeriesCutId = (projectId: string): string =>
   occurrenceId(projectId, [], 'episode-default-cut');
 
-/** Only the actually saved default cut can stand in for a missing selection. */
+/** Use the saved first cut only when its native occurrence identity proves it. */
 export function savedSeriesCutView(project: Project): Project {
   if (project.activeEditorialSequenceId || !project.seriesTemplate?.episode) return project;
   const defaultId = defaultSeriesCutId(project.id);
-  return editorialSequence(project, defaultId)?.occurrences.length ? editorialView(project, defaultId) : project;
+  if (editorialSequence(project, defaultId)?.occurrences.length) return editorialView(project, defaultId);
+  // A template presentation keeps its own cut ID. The normal first-cut
+  // writer uses that ID to seed occurrences, so a sole exact match can be
+  // recovered from old saved episodes without picking an arbitrary cut.
+  const sceneIds = new Set(project.genesisScriptSources?.flatMap(source => source.shots.map(shot => shot.shotId)));
+  const retainedCuts = project.editorialSequences?.filter(sequence => sequence.presentations?.length &&
+    sequence.occurrences.some(row => sceneIds.has(row.shotId) && row.id === occurrenceId(sequence.id, [], row.shotId)));
+  return retainedCuts?.length === 1 ? editorialView(project, retainedCuts[0]!.id) : project;
 }
 
 export function resolveSavedSeriesScene(snapshot: { project: Project; projectRoot: string; dirty: boolean }, target: SavedSeriesScene) {
