@@ -1,7 +1,8 @@
 import type { Project, Shot } from '../models';
 import { editorialSourceTime } from './editorialTiming';
 import type { EditorialTransition } from '../models/editorialSequence';
-import { editorialClock } from './editorialClock';
+import { editorialClock, type EditorialSpan } from './editorialClock';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
 
 /**
  * A read-only position in the formal project's continuous time line.
@@ -62,4 +63,21 @@ export function mapProjectTime(
     // half-open even at the last project sample.
     shotLocalTimeMs: span.occurrence ? editorialSourceTime(span, projectTimeMs) : projectTimeMs - span.startMs,
     ...(transition ? { transition } : {}), totalDurationMs };
+}
+
+/** The two delivered project-frame samples around an unblended cut. */
+export function resolveDirectCutOutputSamples(project: Project, left: EditorialSpan, right: EditorialSpan) {
+  if (left.endMs !== right.startMs || right.transitionMs) return;
+  const incomingFrame = exportFrameIndexAtOrAfter(right.startMs, project.fps);
+  if (incomingFrame === 0) return;
+  const outgoingTime = exportFrameTimeMs(incomingFrame - 1, project.fps);
+  const incomingTime = exportFrameTimeMs(incomingFrame, project.fps);
+  if (outgoingTime < left.startMs || incomingTime >= right.endMs) return;
+  const lastOutgoing = mapProjectTime(project, outgoingTime);
+  const firstIncoming = mapProjectTime(project, incomingTime);
+  if (lastOutgoing.shotIndex !== left.index || firstIncoming.shotIndex !== right.index ||
+    lastOutgoing.shot?.id !== left.shot.id || firstIncoming.shot?.id !== right.shot.id ||
+    lastOutgoing.occurrenceId !== left.occurrence?.id || firstIncoming.occurrenceId !== right.occurrence?.id ||
+    lastOutgoing.transition || firstIncoming.transition) return;
+  return { lastOutgoing, firstIncoming };
 }

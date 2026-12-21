@@ -7,10 +7,10 @@ import { ProjectSchema, type Project } from '../models/project';
 import { PropPickupComparisonSchema, type PropPickupComparison, type PropPickupContinuity } from '../models/propPickupContinuity';
 import type { Shot } from '../models/shot';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
-import { mapProjectTime } from '../selectors/projectTime';
+import { resolveDirectCutOutputSamples } from '../selectors/projectTime';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime,
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime,
   resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { planAuthoredPropTailHold } from './PropHandoffService';
@@ -97,18 +97,10 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   const frameAt = (frame: number) => frameTimeMs(frame, project.fps);
   // The cut belongs to the next occurrence. A legal authoring key at the
   // outgoing Shot's own duration can still be absent from its delivered frames.
-  const incomingFrame = exportFrameIndexAtOrAfter(right.startMs, project.fps);
-  const outgoingTime = exportFrameTimeMs(incomingFrame - 1, project.fps);
-  const incomingTime = exportFrameTimeMs(incomingFrame, project.fps);
-  const lastOutgoing = mapProjectTime(view, outgoingTime);
-  const firstIncoming = mapProjectTime(view, incomingTime);
-  if (outgoingTime < left.startMs || incomingTime >= right.endMs ||
-    lastOutgoing.occurrenceId !== input.outgoingOccurrenceId || firstIncoming.occurrenceId !== input.incomingOccurrenceId ||
-    lastOutgoing.transition || firstIncoming.transition) {
-    return candidate('切点两侧没有可分别核对的前镜末帧和后镜首帧。');
-  }
-  const last = lastOutgoing.shotLocalTimeMs;
-  const first = firstIncoming.shotLocalTimeMs;
+  const samples = resolveDirectCutOutputSamples(view, left, right);
+  if (!samples) return candidate('切点两侧没有可分别核对的前镜末帧和后镜首帧。');
+  const last = samples.lastOutgoing.shotLocalTimeMs;
+  const first = samples.firstIncoming.shotLocalTimeMs;
   const landingMs = frameAt(input.landingFrame);
   const endFrame = frameIndexForTimeMs(lastValidFrameTime(last, project.fps), project.fps);
   if (endFrame - input.landingFrame < 1 || endFrame - input.landingFrame > 24) {

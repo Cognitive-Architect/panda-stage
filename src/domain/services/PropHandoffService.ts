@@ -9,10 +9,11 @@ import { AuthoredPropCatchSchema, type AuthoredPropCatch, PropHandoffSchema, Pro
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
-import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { resolveDirectCutOutputSamples } from '../selectors/projectTime';
+import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { hasVisibleMappedPalm } from './prop-contact-visuals';
-import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
@@ -25,8 +26,27 @@ import type { Point } from '../geometry';
 const layers = new LayerService();
 const motion = new LayerMotionService();
 
-const pose = (project: Project, shot: Shot, timeMs: number) =>
-  projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project)).layers;
+const pose = (project: Project, shot: Shot, timeMs: number, outputFrame = false) =>
+  projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project, outputFrame
+    ? { graphicFrameTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs) } : undefined)).layers;
+const propCopies = (shot: Shot, prop: Layer) => new Set(shot.layers.filter(row =>
+  prop.source.kind === 'asset' && row.source.kind === 'asset' && row.source.assetId === prop.source.assetId).map(row => row.id));
+
+function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: ReadonlySet<string>, expectedId: string, where: string) {
+  const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id));
+  if (visible.length !== 1 || visible[0]?.id !== expectedId)
+    throw new Error(where + '必须只有一个可见的道具实例。');
+}
+function verifyCutPictures(project: Project, left: EditorialSpan, right: EditorialSpan, prop: Layer, copy: Layer) {
+  const samples = resolveDirectCutOutputSamples(project, left, right);
+  if (!samples) throw new Error('切点两侧没有独立的正式成片样本，无法核对交接。');
+  const { lastOutgoing, firstIncoming } = samples;
+  assertSingleVisibleProp(pose(project, left.shot, lastOutgoing.shotLocalTimeMs, true),
+    propCopies(left.shot, prop), prop.id, '切镜前');
+  assertSingleVisibleProp(pose(project, right.shot, firstIncoming.shotLocalTimeMs, true),
+    propCopies(right.shot, copy), copy.id, '切镜后');
+}
+
 function visible(at: ReturnType<typeof pose>, layer: Layer, unavailableMessage?: string) {
   const row = at.find(value => value.id === layer.id);
   if (!row?.visible || row.opacity <= 0.01 || row.control || row.parentSpaceUnavailable || row.parentAttachmentFallback || row.effectiveCameraSpace === 'screen') {
@@ -247,10 +267,13 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
   }
   let maxResidual = 0;
   const solvedShot = shotIn(next);
+  const sameProp = propCopies(solvedShot, prop);
   for (let frame = start; frame < release; frame++) {
     const frameStart = frameTimeMs(frame);
     for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
       const at = pose(next, solvedShot, time);
+      if (frame >= overlapStart && frame < overlapEnd)
+        assertSingleVisibleProp(at, sameProp, prop.id, `共握第 ${frame} 帧`);
       const held = visible(at, prop);
       for (const { grip, center } of paths) {
         if (frame < grip.graspFrame || frame >= grip.releaseFrame) continue;
@@ -421,13 +444,9 @@ function splitHandoffOccurrence(project: Project, shotId: string, cut: NonNullab
   const made = new ShotService({ createId }).duplicate(project, shotId);
   const right = made.shots[sourceIndex + 1]!;
   const source = made.shots[sourceIndex]!;
-  const originalAt = pose(made, source, sourceAt), rightAt = pose(made, right, sourceAt);
-  const assetId = prop.source.kind === 'asset' ? prop.source.assetId : undefined;
-  const sameAsset = right.layers.filter(layer => layer.source.kind === 'asset' && layer.source.assetId === assetId &&
-    rightAt.some(row => row.id === layer.id && row.visible));
-  const rightProp = sameAsset.length === 1 ? sameAsset[0] : undefined;
-  if (!rightProp) throw new Error('切镜后的道具不是唯一可见实例。');
-  visible(originalAt, prop);
+  const rightProp = right.layers[source.layers.findIndex(layer => layer.id === prop.id)];
+  if (prop.source.kind !== 'asset' || rightProp?.source.kind !== 'asset' || rightProp.source.assetId !== prop.source.assetId)
+    throw new Error('切镜后缺少原道具的实际副本。');
   const actorPairs = actors.map(actor => {
     const copy = right.layers[source.layers.findIndex(layer => layer.id === actor.id)];
     if (!copy) throw new Error('切镜后缺少人物。');
@@ -447,14 +466,15 @@ function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, l
   const source = project.shots.find(row => row.id === shotId)!, right = project.shots.find(row => row.id === link.rightShotId)!;
   const rightProp = right.layers.find(row => row.id === link.rightPropId)!;
   const at = frameTimeMs(link.frame);
-  const assetId = prop.source.kind === 'asset' ? prop.source.assetId : undefined;
+  const view = editorialView(project, link.sequenceId);
+  const spans = editorialClock(view).spans;
+  const outgoing = spans.find(span => span.occurrence?.id === link.leftOccurrenceId);
+  const incoming = outgoing && spans[outgoing.index + 1];
+  if (!outgoing || !incoming || prop.source.kind !== 'asset' || rightProp.source.kind !== 'asset' ||
+    rightProp.source.assetId !== prop.source.assetId) throw new Error('切镜道具身份变化，未确认交接。');
+  verifyCutPictures(view, outgoing, incoming, prop, rightProp);
   const leftAt = pose(project, source, at), rightAt = pose(project, right, at);
   const leftPose = visible(leftAt, prop), rightPose = visible(rightAt, rightProp);
-  for (const [shot, sampled, expected] of [[source, leftAt, prop.id], [right, rightAt, rightProp.id]] as const) {
-    const copies = shot.layers.filter(layer => layer.source.kind === 'asset' && layer.source.assetId === assetId &&
-      sampled.some(row => row.id === layer.id && row.visible));
-    if (copies.length !== 1 || copies[0]?.id !== expected) throw new Error('切点两镜须各有唯一可见的原道具实例。');
-  }
   const leftParent = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, at).parentLayerId;
   const rightParent = resolveLayerParentBindingAtTime(rightProp, at).parentLayerId;
   const a = evaluatedLayerWorldMatrix(leftPose), b = evaluatedLayerWorldMatrix(rightPose);
@@ -502,17 +522,8 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
     frameTimeMs(cut.afterFrame + 1) < source.durationMs || frameTimeMs(cut.afterFrame) >= source.durationMs) {
     throw new Error('请选择实际切镜边界和紧邻镜头的同一鸡腿素材。');
   }
-  const assetId = copy.source.assetId;
-  const assertSingleVisible = (shot: Shot, sampled: ReturnType<typeof pose>, side: string) => {
-    const copies = new Set(shot.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === assetId).map(row => row.id));
-    if (sampled.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id)).length !== 1) {
-      throw new Error(side + '必须只有一个可见的道具实例。');
-    }
-  };
   const time = frameTimeMs(cut.afterFrame);
-  const before = pose(project, source, time);
-  const left = visible(before, prop);
-  assertSingleVisible(source, before, '切镜前');
+  const left = visible(pose(project, source, time), prop);
   let revised = project;
   let target = next;
   if (cut.carry) {
@@ -532,9 +543,12 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
     ], false);
     target = revised.shots.find(row => row.id === next.id)!;
   }
-  const at = pose(revised, target, 0);
-  const right = visible(at, copy);
-  assertSingleVisible(target, at, '切镜后');
+  const spans = editorialClock(revised).spans;
+  const outgoing = spans.find(span => span.shot.id === source.id);
+  const incoming = outgoing && spans[outgoing.index + 1];
+  if (!outgoing || !incoming || incoming.shot.id !== target.id) throw new Error('切镜镜头已变化，未确认交接。');
+  verifyCutPictures(revised, outgoing, incoming, prop, copy);
+  const right = visible(pose(revised, target, 0), copy);
   const leftOwner = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, time).parentLayerId;
   const rightOwner = resolveLayerParentBindingAtTime(copy, 0).parentLayerId;
   const leftActor = source.layers.find(row => row.id === leftOwner);

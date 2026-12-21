@@ -13,7 +13,9 @@ import { ProjectSchema } from '../../../src/domain/models/project';
 import { planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
 import { upsertCharacterActionEvent } from '../../../src/domain/services/CharacterActionEventService';
 import { ShotService } from '../../../src/domain/services/ShotService';
-import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { handoffFixture } from '../../helpers/propHandoffFixture';
 
 describe('local prop handoff', () => {
@@ -83,9 +85,14 @@ describe('local prop handoff', () => {
     const plan = planPropHandoff(copied, shotId, { ...input, cut: { ...cut, carry: true } });
     expect(plan.transfer).toMatchObject({ propId, carried: true });
     const originalProp = source.layers.find(row => row.id === input.propId)!;
-    const withCopy = (opacity: number) => ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== source ? row : {
-      ...row, layers: [...row.layers, { ...originalProp, id: randomUUID(), opacity }],
-    }) });
+    const withCopy = (opacity: number) => {
+      const id = randomUUID(), time = frameTimeMs(cut.afterFrame);
+      return ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== source ? row : {
+        ...row, layers: [...row.layers, { ...originalProp, id, opacity, visible: false }],
+        timelineEvents: [...row.timelineEvents, { id: randomUUID(), type: 'visibility', layerId: id,
+          startMs: time, endMs: time, visible: true }],
+      }) });
+    };
     expect(() => planPropHandoff(withCopy(1), shotId, { ...input, cut: { ...cut, carry: true } }))
       .toThrow('切镜前必须只有一个可见的道具实例');
     expect(planPropHandoff(withCopy(0), shotId, { ...input, cut: { ...cut, carry: true } }).transfer)
@@ -97,6 +104,55 @@ describe('local prop handoff', () => {
     expect(observe(1).tx - observe(0).tx).toBeCloseTo(8);
     expect(observe(1).ty - observe(0).ty).toBeCloseTo(-3);
     expect(target.layers.filter(layer => layer.id !== propId)).toEqual(next.layers.filter(layer => layer.id !== propId));
+  });
+
+  it('counts the selected prop at actual hard-cut samples and while both actors are gripping', () => {
+    const { project, shotId, input } = handoffFixture();
+    const cutMs = 600;
+    const bounded = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === shotId
+      ? { ...shot, durationMs: cutMs } : shot) });
+    const copied = new ShotService().duplicate(bounded, shotId);
+    const source = copied.shots.find(row => row.id === shotId)!;
+    const next = copied.shots[copied.shots.indexOf(source) + 1]!;
+    const prop = source.layers.find(row => row.id === input.propId)!;
+    const propId = next.layers[source.layers.indexOf(prop)]!.id;
+    const cut = { shotId: next.id, propId, afterFrame: 14, ownerId: null, carry: true as const };
+    const run = (model: typeof project) => planPropHandoff(model, shotId, { ...input, cut });
+    expect(run(copied).transfer).toMatchObject({ propId, carried: true });
+    const countPicture = (model: typeof project, frame: number, expectedLocal: number, ids: string[]) => {
+      const at = mapProjectTime(model, exportFrameTimeMs(frame, model.fps));
+      expect(at.shotLocalTimeMs).toBe(expectedLocal);
+      return evaluateFormalExportFrame(model, at.shot!, at.shotLocalTimeMs, []).evaluatedShot.layers
+        .filter(row => ids.includes(row.id) && row.opacity > 0.01).length;
+    };
+    const duplicate = randomUUID();
+    const fadeIn = ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== next ? row : {
+      ...row, layers: [...row.layers, { ...prop, id: duplicate, opacity: 0 }],
+      timelineEvents: [...row.timelineEvents, { id: randomUUID(), layerId: duplicate, type: 'opacity',
+        startMs: 0, endMs: 42, from: 0, to: 1, easing: 'linear' }],
+    }) });
+    expect(countPicture(fadeIn, 15, 25, [propId, duplicate])).toBe(2);
+    expect(() => run(fadeIn)).toThrow('切镜后必须只有一个可见的道具实例');
+
+    const withLeadIn = ProjectSchema.parse({ ...copied, shots: [
+      { ...source, id: randomUUID(), durationMs: 525, layers: [], backgroundLayerId: null, timelineEvents: [], audioClips: [], dialogues: [] },
+      ...copied.shots.map(row => row !== source ? row : { ...row, timelineEvents: [...row.timelineEvents,
+        { id: randomUUID(), layerId: prop.id, type: 'visibility', startMs: 551, endMs: 551, visible: false },
+        { id: randomUUID(), layerId: prop.id, type: 'visibility', startMs: 570, endMs: 570, visible: true },
+      ] }),
+    ] });
+    expect(countPicture(withLeadIn, 26, 558, [prop.id])).toBe(0);
+    expect(() => run(withLeadIn)).toThrow('切镜前必须只有一个可见的道具实例');
+
+    const doubleGrip = ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== source ? row : {
+      ...row, layers: [...row.layers, { ...prop, id: duplicate, visible: false }],
+      timelineEvents: [...row.timelineEvents,
+        { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs: frameTimeMs(4), endMs: frameTimeMs(4), visible: true },
+        { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs: frameTimeMs(6), endMs: frameTimeMs(6), visible: false },
+      ],
+    }) });
+    expect(countPicture(doubleGrip, 5, exportFrameTimeMs(5), [prop.id, duplicate])).toBe(2);
+    expect(() => run(doubleGrip)).toThrow('共握第 4 帧必须只有一个可见的道具实例');
   });
 
   it('uses a custom bone name only when the rig explicitly and uniquely maps that leaf to a hand', () => {
