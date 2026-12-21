@@ -9,6 +9,8 @@ import { LayerMotionService } from '../../../src/domain/services/LayerMotionServ
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
+import { orderedEffectDefaults } from '../../../src/domain/models/layerEffectStack';
+import type { Layer } from '../../../src/domain/models/layer';
 import { ProjectSchema } from '../../../src/domain/models/project';
 import { planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
 import { upsertCharacterActionEvent } from '../../../src/domain/services/CharacterActionEventService';
@@ -209,12 +211,23 @@ describe('local prop handoff', () => {
     const source = project.shots.find(row => row.id === shotId)!;
     const prop = source.layers.find(row => row.id === input.propId)!;
     const duplicate = randomUUID();
-    const withSpare = (x: number, camera?: typeof source.camera) => ProjectSchema.parse({
+    const withSpare = (x: number, camera?: typeof source.camera, appearance?: Partial<Layer>) => ProjectSchema.parse({
       ...project, shots: project.shots.map(row => row !== source ? row : {
-        ...row, camera, layers: [...row.layers, { ...prop, id: duplicate, x }],
+        ...row, camera, layers: [...row.layers, { ...prop, id: duplicate, x, ...appearance }],
       }),
     });
     expect(planPropHandoff(withSpare(4000), shotId, input).changes).toHaveLength(3);
+    const grade = { effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.grade }] };
+    expect(planPropHandoff(withSpare(4000, undefined, grade), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(prop.x, undefined, grade), shotId, input)).toThrow('只有一个可见的道具');
+    const rotated = { y: 2000, rotationDeg: -45 };
+    expect(planPropHandoff(withSpare(2800, undefined, rotated), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(project.width, undefined, { ...rotated, y: project.height }), shotId, input))
+      .toThrow('只有一个可见的道具');
+    expect(() => planPropHandoff(withSpare(4000, undefined, {
+      effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.shadow }],
+    }), shotId, input)).toThrow('只有一个可见的道具');
+
     expect(() => planPropHandoff(withSpare(project.width + 20), shotId, input)).toThrow('只有一个可见的道具');
     const key = { timeMs: 0, centerX: 500, centerY: prop.y, zoom: 4, rotationDeg: 0, interpolationToNext: 'linear' as const };
     const camera = { mode: 'manual' as const, keys: [key] };
