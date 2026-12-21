@@ -9,7 +9,7 @@ import { BATCH_SHIFTABLE_POINT_EVENT_TYPES } from './TimelineEventBatchService';
 import { snapToFrame } from '../timeline/frame-grid';
 import { materializeSharedSceneIntoShot } from './SharedSceneService';
 import { rehearsalSemanticContext } from './rehearsal-semantic-guards';
-import { animationTargetIdentity, AnimationTargetRefSchema, hasAdaptiveBasis, ShotMotionSchema } from '../models/animationCore';
+import { animationTargetIdentity, AnimationTargetRefSchema, AnimationTrackSchema, hasAdaptiveBasis, ShotMotionSchema } from '../models/animationCore';
 import { resolveCharacterPartVisualSource } from '../models/character';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { captureCharacterPartAnimationBasis } from '../character-part-animation';
@@ -801,7 +801,9 @@ export function rebaseRecordedArtworkInverse(project: Project, change: Rehearsal
   const shotId = idOf(path[1]), layerId = idOf(path[3]);
   if (!layerId || fieldOf(path[0]) !== 'shots' || fieldOf(path[2]) !== 'layers') return change;
   const live = lookup(project, path);
-  if (!live.found || equal(live.value, before) || equal(live.value, after)) return change;
+  const firstAdaptiveBasis = path.length === 6 && fieldOf(path[4]) === 'shotMotion' &&
+    fieldOf(path[5]) === 'adaptiveBasis' && before !== undefined && after === undefined;
+  if (!live.found || !firstAdaptiveBasis && equal(live.value, before) || equal(live.value, after)) return change;
   const bitmapId = (value: unknown) => isRecord(value) && value.kind === 'image' && typeof value.assetId === 'string'
     ? value.assetId : undefined;
   const recorded = (fitted: unknown, restored: unknown) => {
@@ -842,10 +844,12 @@ export function rebaseRecordedArtworkInverse(project: Project, change: Rehearsal
           : Object.keys(current.other).length ? current.other : undefined };
     }
   }
-  if (path.length === 5 && fieldOf(path[4]) === 'shotMotion' && after === undefined) {
-    // The first key originally created the entire native motion envelope.
-    // In a reopened Project it can now hold later independent face edits.
-    const original = ShotMotionSchema.safeParse(before), current = ShotMotionSchema.safeParse(live.value);
+  const firstMotion = path.length === 5 && fieldOf(path[4]) === 'shotMotion' && after === undefined;
+  if (firstMotion || firstAdaptiveBasis) {
+    // The first adaptive key may have initialized either the entire native
+    // envelope or just its basis over already-authored layer-level tracks.
+    const original = ShotMotionSchema.safeParse(firstAdaptiveBasis ? { tracks: [], adaptiveBasis: before } : before);
+    const current = ShotMotionSchema.safeParse(firstAdaptiveBasis ? lookup(project, path.slice(0, 5)).value : live.value);
     if (!original.success || !current.success || !hasAdaptiveBasis(original.data) || !hasAdaptiveBasis(current.data) ||
       !equal(original.data.adaptiveBasis.fixedCharacterCenter, current.data.adaptiveBasis.fixedCharacterCenter)) return change;
     const fitted = original.data, present = current.data;
@@ -890,6 +894,18 @@ export function rebaseRecordedArtworkInverse(project: Project, change: Rehearsal
     if ([...fittedParts.keys()].some(id => !parts.some(part => part.target.partId === id))) return change;
 
     const fittedTracks = new Map(fitted.tracks.map(track => [trackIdentity(track), track]));
+    if (firstAdaptiveBasis) for (const sibling of companions) {
+      const selector = sibling.path[6];
+      if (sibling.path.length !== 7 || !equal(sibling.path.slice(0, 5), path.slice(0, 5)) ||
+          fieldOf(sibling.path[5]) !== 'tracks' || !selector || !('track' in selector) || sibling.after !== undefined ||
+          trackIdentity(sibling.before) !== selector.track) continue;
+      const track = AnimationTrackSchema.safeParse(sibling.before);
+      if (!track.success || !['character-bone', 'character-part'].includes(track.data.target.kind)) continue;
+      // The native track is its own receipt change in an existing envelope;
+      // removing the basis must follow exactly those selected track inverses.
+      fittedTracks.set(selector.track, track.data);
+    }
+    if (firstAdaptiveBasis && !fittedTracks.size) return change;
     const tracks: typeof present.tracks = [];
     for (const track of present.tracks) {
       const prior = fittedTracks.get(trackIdentity(track));
@@ -902,13 +918,13 @@ export function rebaseRecordedArtworkInverse(project: Project, change: Rehearsal
     const adaptiveBasis = { ...present.adaptiveBasis, parts };
     // If no independent keys or frozen geometry remain, return to the
     // native editable base. Never drop a later independent frozen edit.
-    if (!tracks.length) {
+    if (firstAdaptiveBasis ? tracks.every(track => track.target.kind === 'layer') : !tracks.length) {
       try {
         if (equal(adaptiveBasis, captureCharacterPartAnimationBasis(artworkRestored, character, layerId).adaptiveBasis))
           return { ...change, before: live.value, after: undefined };
       } catch { return change; }
     }
-    return { ...change, before: live.value, after: { tracks, adaptiveBasis } };
+    return { ...change, before: live.value, after: firstAdaptiveBasis ? adaptiveBasis : { tracks, adaptiveBasis } };
   }
   if (path.length !== 7 || fieldOf(path[4]) !== 'shotMotion' || fieldOf(path[5]) !== 'adaptiveBasis' ||
       fieldOf(path[6]) !== 'parts' || !Array.isArray(before) || !Array.isArray(after) || !Array.isArray(live.value)) return change;

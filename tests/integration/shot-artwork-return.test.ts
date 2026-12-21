@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { evaluateShotAtTime, LayerService, ProjectSchema, resolveLayerVisualParts, ShotService, type Project } from '../../src/domain';
+import { evaluateShotAtTime, LayerMotionService, LayerService, ProjectSchema, resolveLayerVisualParts, ShotService, type Project } from '../../src/domain';
 import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
+import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
 import { planShotArtworkReturn } from '../../src/domain/services/ShotArtworkReturnService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -431,7 +432,7 @@ it('fits a sleeve and three named hand variants on one existing rig and reverses
   }
 }, 45_000);
 
-it('reverses the first fitted shoulder key and hand artwork after reopening with later head edits', async () => {
+it.each([false, true])('reverses the first fitted shoulder key and hand artwork after reopening with later head edits (prior layer motion: %s)', async walk => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-first-fit-inverse-'));
   try {
     const projects = new ProjectService();
@@ -455,12 +456,25 @@ it('reverses the first fitted shoulder key and hand artwork after reopening with
       return { ...prior, name, id, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
     }));
     const [original, sleeve, replacement, face] = versions;
-    const before = ProjectSchema.parse({ ...project, id: native.project.id,
+    const unanimated = ProjectSchema.parse({ ...project, id: native.project.id,
       assets: [...project.assets.filter(asset => asset.id !== prior.id), ...versions],
       shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === layerId ? {
         ...layer, shotMotion: undefined,
       } : layer) })),
     });
+    const world = (value: Project, timeMs: number) => evaluatedLayerWorldMatrix(
+      evaluateShotAtTime(value.shots.find(row => row.id === shotId)!, timeMs, value).layers.find(row => row.id === layerId)!);
+    const { tx: x, ty: y } = world(unanimated, 0);
+    const before = walk ? new LayerMotionService().applyStagedPositionSamples(unanimated, { shotId, layerId }, [
+      { timeMs: 0, point: { x, y } }, { timeMs: 750, point: { x: x + 15, y } },
+    ], false) : unanimated;
+    if (walk) {
+      expect(readLayer(before).shotMotion?.tracks).toContainEqual(expect.objectContaining({
+        target: { kind: 'layer', layerId }, property: 'transform.offsetX',
+      }));
+      expect(readLayer(before).shotMotion?.adaptiveBasis).toBeUndefined();
+      expect(world(before, 750).tx - world(unanimated, 750).tx).toBeCloseTo(15);
+    }
     const sessionId = randomUUID();
     const key = (base: Project, boneId: string, timeMs: number, angle: number) => applyDesktopBoneKey(base, {
       name: 'character.bone.keyframe', shotId, layerId, boneId, expectedRevision: 0,
@@ -479,6 +493,7 @@ it('reverses the first fitted shoulder key and hand artwork after reopening with
     })));
     expect(receipt.changes).toContainEqual(expect.objectContaining({ path: [
       { field: 'shots' }, { id: shotId }, { field: 'layers' }, { id: layerId }, { field: 'shotMotion' },
+      ...(walk ? [{ field: 'adaptiveBasis' }] : []),
     ] }));
     const retouchFace = (value: Project) => planCharacterAppearance(value, { characterId: actor.id,
       scope: { kind: 'instance', shotId, layerId }, choices: [{ slot: { kind: 'part', partId: facePart }, assetId: face!.id }],
@@ -496,10 +511,14 @@ it('reverses the first fitted shoulder key and hand artwork after reopening with
       await projects.save(native.projectRoot, inverse.project);
       const restored = (await projects.openReadOnly(native.projectRoot)).project;
       expect(readLayer(restored)).toEqual(readLayer(expected));
+      if (walk) expect(world(restored, 750).tx - world(unanimated, 750).tx).toBeCloseTo(15);
     }
     const conflicting = retouchFace(key(fitted, shoulderId, 500, 27));
     const denied = reverseDirectorReview(conflicting, receipt, groups);
     expect(denied.conflicts).not.toHaveLength(0);
     expect(denied.project).toBe(conflicting);
+    const partial = reverseDirectorReview(conflicting, receipt, groups, undefined, true);
+    expect(partial.keptConflicts).not.toHaveLength(0);
+    expect(readLayer(partial.project)).toEqual(readLayer(conflicting));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

@@ -1,3 +1,4 @@
+import { AnimationTrackSchema } from '../../domain/models/animationCore';
 import { artworkReturnShotBlock } from '../../domain/services/ShotArtworkReturnService';
 import type { Project } from '../../domain/models/project';
 import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
@@ -322,12 +323,24 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   const changeFrom = (change: Change) => Boolean(target && change.sources?.some(source => keyFor(source, change) === target));
   const requested = selection ? receipt.changes.filter(changeFrom) : [];
   const isExclusive = (change: Change) => Boolean(change.sources?.length && change.sources.every(source => keyFor(source, change) === target));
-  const artworkCoupling = ({ path }: Change) => {
+  const basisAdditions = new Set(receipt.artworkVersions?.length ? receipt.changes.flatMap(({ path, before, after }) => {
     const shotId = idOf(path[1]), layerId = idOf(path[3]);
-    if (!layerId || fieldOf(path[2]) !== 'layers' || !receipt.artworkVersions?.some(row => row.shotId === shotId)) return undefined;
-    if (fieldOf(path[4]) === 'characterAppearance' || fieldOf(path[4]) === 'shotMotion' &&
-      (path.length === 5 || fieldOf(path[5]) === 'adaptiveBasis' && fieldOf(path[6]) === 'parts'))
-      return ownerKey(shotId!, 'artwork', layerId);
+    return shotId && layerId && fieldOf(path[2]) === 'layers' && path.length === 6 &&
+      fieldOf(path[4]) === 'shotMotion' && fieldOf(path[5]) === 'adaptiveBasis' && before === undefined && after !== undefined
+      ? [ownerKey(shotId, 'artwork', layerId)] : [];
+  }) : []);
+  const artworkCoupling = ({ path, before, after }: Change) => {
+    const shotId = idOf(path[1]), layerId = idOf(path[3]);
+    if (!shotId || !layerId || fieldOf(path[2]) !== 'layers' || !receipt.artworkVersions?.some(row => row.shotId === shotId)) return undefined;
+    const owner = ownerKey(shotId, 'artwork', layerId);
+    if (fieldOf(path[4]) === 'characterAppearance') return owner;
+    if (fieldOf(path[4]) !== 'shotMotion') return undefined;
+    if (path.length === 5 || fieldOf(path[5]) === 'adaptiveBasis' &&
+      (fieldOf(path[6]) === 'parts' || path.length === 6 && basisAdditions.has(owner))) return owner;
+    if (basisAdditions.has(owner) && path.length === 7 && fieldOf(path[5]) === 'tracks' && before === undefined) {
+      const track = AnimationTrackSchema.safeParse(after);
+      if (track.success && ['character-part', 'character-bone'].includes(track.data.target.kind)) return owner;
+    }
     return undefined;
   };
   const coupling = (change: Change) => scopedIds.get(change) ?? (groupFor(change, receipt).kind === 'shared'
