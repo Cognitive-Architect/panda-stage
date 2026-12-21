@@ -30,7 +30,7 @@ import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'e
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
-  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
+  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
@@ -186,6 +186,31 @@ const projectLifecycleNames = new Set(['project.create', 'project.open', 'projec
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : 'series.continuity', schema]),
 );
+const batchEnvelope = DesktopAutomationSocketRequestSchema.extend({
+  command: z.object({ name: z.enum(['batch', 'edit.submit']), operations: z.array(z.unknown()) }),
+});
+
+// Report the first failing instruction without echoing a path, a script or an ID.
+function batchProblem(value: unknown, issue: z.core.$ZodIssue | undefined, secret: Buffer): string | undefined {
+  if (!issue || issue.path[0] !== 'command' || issue.path[1] !== 'operations') return;
+  const request = batchEnvelope.safeParse(value);
+  if (!request.success || !timingSafeEqual(Buffer.from(request.data.credential, 'hex'), secret)) return;
+  const { operations } = request.data.command;
+  const step = issue.path[2];
+  if (step === undefined && issue.code === 'too_big') {
+    return `一次最多提交 ${issue.maximum} 步，这次有 ${operations.length} 步。请按可以独立撤销的修改分组提交。`;
+  }
+  if (typeof step !== 'number') return;
+  const prefix = `第 ${step + 1} 步`;
+  if (issue.path[3] === 'name') {
+    return DesktopRehearsalOperationSchema.safeParse(operations[step]).success
+      ? `${prefix}不支持批量提交，可用 rehearsal 试排后采纳。`
+      : `${prefix}的操作名不支持批量提交，请用 help 核对。`;
+  }
+  const field = issue.path.slice(3, 5).filter(key => typeof key === 'string' && /^[a-z][a-zA-Z]{0,34}$/.test(key)).join('.');
+  return `${prefix}${field ? ' 的 ' + field + ' ' : ''}参数有误，请用 help 核对。`;
+}
+
 type EditorAvailability = DesktopAutomationAvailabilityContext | null | undefined;
 
 function commandAvailability(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
@@ -1279,7 +1304,8 @@ export async function startDesktopAutomation(options: {
       try { value = JSON.parse(line.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
       const parsed = DesktopAutomationSocketRequestSchema.safeParse(value);
       if (!parsed.success || line.subarray(end + 1).toString('utf8').trim()) {
-        const result = failure('INVALID_REQUEST', 'Unknown command or invalid parameters.');
+        const hint = !parsed.success ? batchProblem(value, parsed.error.issues[0], secret) : undefined;
+        const result = failure('INVALID_REQUEST', hint ?? 'Unknown command or invalid parameters.');
         const stream = DesktopAutomationStreamSchema.safeParse(value && typeof value === 'object' && 'stream' in value ? value.stream : undefined);
         socket.end(`${JSON.stringify(stream.success ? { id: stream.data.id, result } : result)}\n`);
         return;

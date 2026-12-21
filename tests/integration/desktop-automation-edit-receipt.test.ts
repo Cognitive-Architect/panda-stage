@@ -57,6 +57,20 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
     const operationId = randomUUID();
     const submit = { name: 'edit.submit', session, operationId, expectedRevision: revision,
       operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头' }] };
+    // Reject at the socket before dispatch, with a useful location but no payload echo.
+    const batch = { name: 'batch', session, expectedRevision: revision };
+    expect(await send({ ...batch, operations: Array(33).fill(submit.operations[0]) }))
+      .toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringContaining('32') });
+    const unsupported = await send({ ...batch, operations: [submit.operations[0],
+      { name: 'layer.temporal.edit', shotId: IDS.shot, layerId: IDS.layerChar,
+        edit: { kind: 'flip.set', timeMs: 125, flipped: true } }] });
+    expect(unsupported).toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringMatching(/第 2 步.*rehearsal/) });
+    const invalid = await send({ ...submit, operations: [submit.operations[0], { name: 'layer.keyframe',
+      shotId: IDS.shot, layerId: IDS.layerChar, edit: { kind: 'upsert', timeMs: '我的台词',
+        values: { 'transform.offsetX': 0 } } }] });
+    expect(invalid).toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringMatching(/第 2 步.*edit.timeMs/) });
+    expect(invalid.message).not.toContain('我的台词');
+    expect(dispatches).toBe(0);
     const status = { name: 'production.status', session, operationId };
     const reconcile = { ...status, name: 'production.reconcile' };
     expect(await send(submit)).toMatchObject({ ok: true, data: { status: 'running', operationId } });
