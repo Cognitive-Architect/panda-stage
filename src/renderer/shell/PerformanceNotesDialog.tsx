@@ -157,15 +157,17 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     if (!seriesId || !episodeId) return;
     let live = true;
     const work = { projectRoot, projectId, revision, openInstanceId, episodeId };
-    const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const, recommendResources: true as const, retainedOffset };
+    const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const,
+      recommendResources: true as const, retainedOffset, ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}) };
     const task = async () => {
-      const data = await send(work, { ...base,
-        ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}),
+      let data = await send(work, { ...base,
         ...(selectionKey ? { resourceRecordId: selectionKey } : {}) });
       let current: RecordRow | undefined = (data.resources as RecordRow[])[0];
       if (!current && legacyKey && legacyKey.length <= 128) {
-        const legacy = await send(work, { ...base, resourceRecordId: legacyKey });
-        current = (legacy.resources as RecordRow[]).find(row => row.episodeId === episodeId &&
+        // Both lookups return an authoritative publication snapshot for this
+        // scope. Never mix the first publication with the later record.
+        data = await send(work, { ...base, resourceRecordId: legacyKey });
+        current = (data.resources as RecordRow[]).find(row => row.episodeId === episodeId &&
           row.resourceId === actionId && row.kind === 'character-action' && row.selection?.shotId === shotId &&
           row.selection?.layerId === layerId && row.selection?.eventId === eventId &&
           row.selection?.startMs === startMs && row.selection?.endMs === endMs);

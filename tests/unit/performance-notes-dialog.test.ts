@@ -23,6 +23,9 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'query') return { ok: true, data: {
       resources: command.resourceRecordId === legacy.id ? [legacy] : [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+      retainedMethods: command.resourceRecordId ? [{ resourceRecordId: 'retained', sourceEpisodeId: 'e1',
+        scope: { kind: 'series' }, sourceEvidence: 'verified',
+        text: command.resourceRecordId === legacy.id ? '同一次结果的正式说明' : '前一次结果的正式说明' }] : [],
     } };
     if (command.action === 'review-performance') return { ok: true, data: {
       definitionHash: 'd'.repeat(64), performanceHash: 'e'.repeat(64), sceneContextHash: 'f'.repeat(64),
@@ -55,6 +58,8 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(host.textContent).toContain('保留 A 的场记');
+    expect(host.textContent).toContain('同一次结果的正式说明');
+    expect(host.textContent).not.toContain('前一次结果的正式说明');
     await render('action-b', 2);
     expect(host.textContent).not.toContain('保留 A 的场记');
     await act(async () => {
