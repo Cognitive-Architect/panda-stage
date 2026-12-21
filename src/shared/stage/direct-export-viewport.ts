@@ -24,15 +24,20 @@ export function hasSimpleEditorialCuts(project: Project) {
 
 // Projected movie frames must not share a drawing key with author-size
 // frames, even when the only unsupported layer is currently invisible.
-export function supportsBitmapProjection(project: Project, shot: Shot) {
+export function supportsBitmapProjection(project: Project, shot: Shot, bitmaps?: ReadonlySet<string>) {
   return (!project.activeEditorialSequenceId || hasSimpleEditorialCuts(project)) &&
     !shot.sharedSceneLink && shot.layers.every(layer => {
     if (layer.visualPlaceholder || layer.particleEmitter || layer.pinWarp || layer.visualEffects || layer.effectStack?.length ||
-        layer.maskTargets?.length || layer.parentAttachment || layer.parentKeys?.some(key => key.parentAttachment)) return false;
+        layer.maskTargets?.length) return false;
     const { source } = layer;
     if (source.kind === 'control' || source.kind === 'asset') return true;
     if (source.kind !== 'character') return false;
     const actor = project.characters.find(item => item.id === source.characterId);
+    // Attachments already have their resolved parent transform. Keep the
+    // character's own flattening, but skip resizing the entire stage.
+    if (actor?.mode === 'adaptive-parts') return !actor.bitmapSkins?.length && !actor.vectorSkins?.length &&
+      actor.parts.every(part => !!part.assetId && (!bitmaps || bitmaps.has(part.assetId))) &&
+      !actor.expressions?.some(expression => expression.visualSource) && !actor.mouthOpenVisualSource;
     return actor?.mode === 'single-image' || actor?.mode === 'composite';
   });
 }
@@ -48,9 +53,9 @@ export function resolveDirectExportViewport(
   if (!request || preference === '0' || drawMode !== 'explicit-sync' || request.outputLayerId || request.observationRegion ||
       request.stageSize || shot.sharedSceneLink || !shot.layers.length) return undefined;
   const { project, renderSettings: settings } = request;
-  if (!settings || !('fit' in settings) || settings.width > project.width || settings.height > project.height ||
-      (settings.width === project.width && settings.height === project.height)) return undefined;
+  if (!settings || !('fit' in settings) || settings.width > project.width || settings.height > project.height) return undefined;
   const movie = 'format' in settings && settings.format === 'mp4';
+  if (settings.width === project.width && settings.height === project.height && (!movie || !request.rgbaAttemptId)) return undefined;
   const opaqueImages = preference !== '1' && !('format' in settings) && !settings.transparent;
   if (!movie && !opaqueImages && (request.cameraMode !== 'static' || shot.camera || shot.dialogues.length ||
       shot.layers.some(layer => layer.source.kind !== 'asset'))) return undefined;
@@ -66,7 +71,7 @@ export function resolveDirectExportViewport(
   if (scale > 1 || ![x, y, fittedWidth, fittedHeight].every(aligned)) return undefined;
   const bitmaps = new Set(request.media.filter(({ mimeType }) => mimeType === 'image/png' || mimeType === 'image/jpeg')
     .map(({ assetId }) => assetId));
-  if (!supportsBitmapProjection(project, shot) || shot.layers.some(({ source }) =>
+  if (!supportsBitmapProjection(project, shot, bitmaps) || shot.layers.some(({ source }) =>
     source.kind === 'asset' && !bitmaps.has(source.assetId))) return undefined;
   return { width, height, x: Math.round(x), y: Math.round(y), scale, fill: transparent ? null : background ?? 'black' };
 }

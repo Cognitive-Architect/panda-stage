@@ -4,6 +4,8 @@ import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, withPresent
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { resolveDirectExportViewport } from '../../src/shared/stage/direct-export-viewport';
 import { buildProject, IDS } from './domain/testProject';
+import { CharacterService, LayerService } from '../../src/domain';
+import { adaptivePartsFixture, adaptivePartsSourceRootTransform } from '../helpers/adaptivePartsFixtures';
 
 const project = buildProject();
 const fixture = project.shots[0]!;
@@ -17,6 +19,40 @@ const setup = (width: number, height: number, overrides: { fit?: 'fit' | 'crop';
 });
 
 describe('formal direct output viewport', () => {
+  it('projects a prop attached to a bitmap hand while preserving the grouped character', () => {
+    const source = new CharacterService().createAdaptiveParts(project, {
+      name: '袖口', sourceRootTransform: adaptivePartsSourceRootTransform(), parts: adaptivePartsFixture(IDS.assetChar),
+    });
+    const actor = source.characters.find(c => c.name === '袖口');
+    if (actor?.mode !== 'adaptive-parts') throw new Error('missing actor');
+    const { project: placed, layer } = new LayerService().createFromAdaptiveCharacter(source, IDS.shot, actor.id,
+      { x: 960, y: 540 });
+    const prop = { ...shot.layers[0]!, id: crypto.randomUUID(), source: { kind: 'asset' as const, assetId: IDS.assetChar },
+      parentLayerId: layer.id, parentAttachment: {
+        target: { kind: 'character-part' as const, partId: actor.parts[0]!.partId },
+        ownerLocalFallback: { a: 1, b: 0, c: 0, d: 1, tx: -50, ty: -70 },
+      } };
+    const scene = { ...placed.shots[0]!, layers: [...placed.shots[0]!.layers, prop] };
+    const input = setup(1280, 720);
+    const movie = { ...input, rgbaAttemptId: input.jobId, project: { ...placed, shots: [scene] },
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720 }, 'mp4') };
+    expect(resolveDirectExportViewport(movie, scene, 'explicit-sync', null)).toMatchObject({ scale: 2 / 3 });
+    expect(resolveDirectExportViewport({ ...movie, media: movie.media.slice(0, 1) }, scene, 'explicit-sync', null)).toBeUndefined();
+  });
+
+  it('projects a same-size opaque bitmap movie without changing the image sequence route', () => {
+    const images = setup(project.width, project.height);
+    const movie = { ...images, rgbaAttemptId: images.jobId,
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        width: project.width, height: project.height }, 'mp4') };
+    expect(resolveDirectExportViewport(movie, shot, 'explicit-sync', null)).toMatchObject({
+      width: project.width, height: project.height, x: 0, y: 0, scale: 1,
+    });
+    expect(resolveDirectExportViewport(images, shot, 'explicit-sync')).toBeUndefined();
+    expect(resolveDirectExportViewport({ ...movie, rgbaAttemptId: undefined }, shot, 'explicit-sync', null)).toBeUndefined();
+    expect(resolveDirectExportViewport(movie, shot, 'explicit-sync', '0')).toBeUndefined();
+  });
+
   it('keeps author placement and letterbox/crop geometry in exact target pixels', () => {
     expect(resolveDirectExportViewport(setup(1280, 720), shot, 'explicit-sync')).toEqual({
       width: 1280, height: 720, x: 0, y: 0, scale: 2 / 3, fill: 'black',
