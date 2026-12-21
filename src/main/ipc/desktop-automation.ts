@@ -2278,7 +2278,20 @@ export async function startDesktopAutomation(options: {
           return;
         }
         if (options.flaInspection.snapshotSession(command.jobId, command.previewId) !== command.inspectionSessionId) {
-          reply(failure('NOT_FOUND', 'The retained FLA snapshot preview expired. Discover and preview it again.'));
+          const expired = failure('NOT_FOUND', 'The retained FLA snapshot preview expired. Preview the selected frame again.');
+          if (!command.refreshExpired) { reply(expired); return; }
+          if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+          const inspections = options.flaInspection;
+          readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            if (socket.destroyed) return;
+            void inspections.refreshSnapshot(command).then(previewId => {
+              if (socket.destroyed) return;
+              if (!previewId) { reply(expired); return; }
+              dispatch(readyWindow, { ...command, previewId }, DESKTOP_AUTOMATION_TIMEOUT_MS, result =>
+                result.ok ? { ...result, data: { ...result.data, previewRefreshed: true } } : result);
+            }, () => { if (!socket.destroyed) reply(expired); });
+          });
           return;
         }
       }

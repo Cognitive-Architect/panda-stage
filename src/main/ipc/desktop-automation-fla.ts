@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { splitSelectedSourceVersion } from '../services/selected-source-version';
 import type { FlaFrameSequenceRange, FlaFrameSequenceRequest, FlaFrameSequenceResponse } from '../../shared/fla-frame-sequence-api';
 import type { FlaFrameSequenceService } from '../services/fla-frame-sequence-service';
-import type { DesktopFlaSequenceManifest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { DesktopFlaSequenceManifest, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import type { FlaVideoPreviewRequest, FlaVideoPreviewResponse } from '../../shared/fla-video-api';
 import type { FlaInspectionResponse } from '../../shared/fla-import-api';
@@ -39,6 +40,7 @@ type SequenceServices = {
   render: (request: FlaFrameSequenceRequest) => Promise<FlaFrameSequenceResponse>;
 };
 
+type SnapshotImport = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.snapshot.import' }>;
 type Job = {
   id: string;
   startedAt: number;
@@ -52,7 +54,7 @@ type Job = {
   video?: { id: string; status: 'running' | 'cancelled' | 'completed' | 'failed'; response?: FlaVideoPreviewResponse };
   targets?: Map<string, FlaRenderTarget>;
   preview?: { id: string; target: FlaRenderTarget; response?: FlaStaticSnapshotPreviewResponse; cancelled?: boolean };
-
+  shown?: Map<string, SnapshotImport['snapshot']>;
 };
 
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
@@ -79,6 +81,15 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   sequences?: SequenceServices,
   videos?: Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>) {
   const jobs = new Map<string, Job>();
+  function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget) {
+    const id = randomUUID();
+    const preview: NonNullable<Job['preview']> = { id, target };
+    job.preview = preview;
+    const done = snapshots!.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: id,
+      sessionId, target }).then(response => { preview.response = response; },
+      () => { preview.response = { ok: false, error: { requestId: id, code: 'RENDER_FAILED', message: 'The formal preview failed.' } }; });
+    return { preview, done };
+  }
   function live(id: string) {
     const job = jobs.get(id);
     const result = job?.result;
@@ -322,14 +333,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!candidate) return { ok: false, code: 'NOT_FOUND', message: 'Read the FLA catalog page again before previewing this candidate.' };
       const selectedFrameIndex = frameIndex ?? candidate.selectedFrameIndex ?? 0;
       if (selectedFrameIndex >= candidate.frameCount) return { ok: false, code: 'INVALID_REQUEST', message: 'The frame is outside the selected source target.' };
-      const previewId = randomUUID();
       const target = { ...candidate, selectedFrameIndex };
-      const preview: NonNullable<Job['preview']> = { id: previewId, target };
-      job.preview = preview;
-      void snapshots.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: previewId,
-        sessionId: result.sessionId, target }).then(response => { preview.response = response; },
-        () => { preview.response = { ok: false, error: { requestId: previewId, code: 'RENDER_FAILED', message: 'The formal preview failed.' } }; });
-      return ok({ jobId: id, previewId, status: 'running' });
+      const { preview } = renderSnapshot(job, result.sessionId, target);
+      return ok({ jobId: id, previewId: preview.id, status: 'running' });
     },
     previewStatus(id: string, previewId: string): DesktopAutomationResult {
       const current = live(id);
@@ -342,9 +348,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       // The formal renderer owns the retained image. Do not offer stale data for commit.
       if (!snapshots?.getConfirmedPreview(previewId)) return missing();
       const { sourceLabel, sourceSha256 } = current.result.details;
+      const snapshot = { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
+        preview: { byteLength: bytes.byteLength, width, height, sha256 } };
+      // Keep small receipts for delivered previews, never an extra PNG.
+      const shown = current.job.shown ??= new Map<string, SnapshotImport['snapshot']>();
+      shown.set(previewId, snapshot);
+      if (shown.size > 64) shown.delete(shown.keys().next().value!);
       return ok({ jobId: id, previewId, status: 'completed',
-        snapshot: { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
-          preview: { byteLength: bytes.byteLength, width, height, sha256 } },
+        snapshot,
         mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
         ...(maskWarning ? { maskWarning } : {}), ...(ikPoseWarning ? { ikPoseWarning } : {}),
         ...(projectionWarning ? { projectionWarning } : {}) });
@@ -363,6 +374,21 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const preview = current?.job.preview;
       return current && !preview?.cancelled && preview?.id === previewId && preview.response?.ok &&
         snapshots?.getConfirmedPreview(previewId) ? current.result.sessionId : null;
+    },
+    async refreshSnapshot(command: SnapshotImport) {
+      const { jobId, previewId, inspectionSessionId, snapshot } = command;
+      const current = live(jobId);
+      if (!command.refreshExpired || !snapshots || !current || current.result.sessionId !== inspectionSessionId) return;
+      const { job } = current;
+      if (job.preview?.id === previewId && !job.preview.cancelled && snapshots.getConfirmedPreview(previewId)) return previewId;
+      const shown = job.shown?.get(previewId);
+      if (!shown || !isDeepStrictEqual(shown, snapshot) || (job.preview && !job.preview.response && !job.preview.cancelled)) return;
+      const { preview, done } = renderSnapshot(job, inspectionSessionId, shown.target);
+      await done;
+      if (live(jobId)?.job.preview !== preview || preview.cancelled || !preview.response?.ok ||
+          preview.response.sha256 !== shown.preview.sha256 || !snapshots.getConfirmedPreview(preview.id)) return;
+      // Commit still checks the full identity, pinned pixels and Project revision.
+      return preview.id;
     },
     startParts(id: string, candidateId: string, purpose: 'parts' | 'graphic-instance', frameIndex?: number,
       pick?: FlaPartPreviewRequest['pick']): DesktopAutomationResult {

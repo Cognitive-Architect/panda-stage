@@ -228,8 +228,9 @@ it('discovers the real FLA render target, polls its preview and commits only the
   });
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const cli = path.resolve('scripts/panda-live.cjs');
+  const jobs = createDesktopFlaInspectionJobs(fla, snapshots, parts);
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null, userData: dir, cliFile: cli,
-    appVersion: '0.1.0', flaInspection: createDesktopFlaInspectionJobs(fla, snapshots, parts) });
+    appVersion: '0.1.0', flaInspection: jobs });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
     const run = async (command: string, params: Record<string, unknown>) => {
@@ -288,6 +289,31 @@ it('discovers the real FLA render target, polls its preview and commits only the
     expect(await readDesktopAssetImage(imageRequest, imageRequest.command, { readCanvasImage: value => imageService.read(value) }))
       .toMatchObject({ ok: true, data: { assetId: asset.id, width: 16, height: 12, bytesBase64: png.toString('base64') } });
     expect(store.getSnapshot()).toBe(beforeRead);
+    // The PNG was released on import. Only the previously displayed metadata
+    // can authorize a fresh render, and a changed raster must not be accepted.
+    expect(jobs.snapshotSession(jobId, previewId)).toBeNull();
+    const retry = { ...request.command, refreshExpired: true, expectedRevision: beforeRead!.revision };
+    expect(await jobs.refreshSnapshot({ ...retry, previewId: randomUUID() })).toBeUndefined();
+    expect(await jobs.refreshSnapshot({ ...retry, inspectionSessionId: randomUUID() })).toBeUndefined();
+    expect(await jobs.refreshSnapshot({ ...retry, snapshot: { ...retry.snapshot,
+      target: { ...retry.snapshot.target, userLabel: 'Changed' } } })).toBeUndefined();
+    expect(await jobs.refreshSnapshot(request.command)).toBeUndefined();
+    expect(rasterize).toHaveBeenCalledTimes(1);
+    rasterize.mockResolvedValueOnce({ pngBytes: Uint8Array.from(encodeRgbaPng({ width: 16, height: 12,
+      data: Buffer.alloc(16 * 12 * 4, 255) })), width: 16, height: 12, pixelCount: 192 });
+    expect(await jobs.refreshSnapshot(retry)).toBeUndefined();
+    const fresh = await jobs.refreshSnapshot(retry);
+    expect(fresh).toBeTruthy();
+    expect(fresh).not.toBe(previewId);
+    expect(jobs.snapshotSession(jobId, fresh!)).toBe(done.sessionId);
+    expect(await jobs.refreshSnapshot({ ...retry, previewId: fresh! })).toBe(fresh);
+    expect(rasterize).toHaveBeenCalledTimes(3);
+    expect(snapshots.getConfirmedPreviewCount(done.sessionId)).toBe(1);
+    const refreshed = DesktopAutomationRendererRequestSchema.parse({ ...request, command: { ...retry, previewId: fresh } });
+    if (refreshed.command.name !== 'fla.snapshot.import') throw new Error('Unexpected command');
+    const reuse = await executeDesktopFlaSnapshot(refreshed, refreshed.command, { staticSnapshotCommit: value => commit.commit(value) },
+      async () => undefined, () => true);
+    expect(reuse).toMatchObject({ ok: true, data: { assetId: asset.id, changed: false } });
     const partStart = await run('fla.inspect.parts', { jobId, purpose: 'graphic-instance', candidateId: scene.target.renderTargetId });
     expect(partStart).toMatchObject({ ok: true, data: { status: 'running' } });
     const { previewId: partId } = partStart.data;

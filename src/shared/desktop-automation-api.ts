@@ -1176,6 +1176,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid().optional(), startTimeMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('fla.snapshot.import'), ...Scene, expectedRevision: TimeMsSchema,
     jobId: z.uuid(), previewId: z.uuid(), inspectionSessionId: z.uuid(),
+    refreshExpired: z.boolean().optional(),
     snapshot: z.strictObject({
       source: FlaStaticSnapshotCommitRequestSchema.shape.source,
       target: FlaStaticSnapshotCommitRequestSchema.shape.target,
