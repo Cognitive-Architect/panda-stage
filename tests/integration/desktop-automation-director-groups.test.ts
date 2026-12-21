@@ -350,7 +350,8 @@ it.each(['direct-lock', 'dialogue-lock', 'unlocked-mix'] as const)(
     expect(timingUndone.audioClips).toEqual([initial.shots[0]!.audioClips[0], adoptedShot.audioClips[1]]);
   });
 
-it.each([1, 49])('withdraws exact native keys after reopening, including a move at step %s', async stepCount => {
+it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore'] as const)(
+  'withdraws exact native keys after reopening, preserving only proven move history (%s)', async mode => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-native-key-'));
   const root = path.join(directory, '同名演出.pandastage');
   const sessionId = randomUUID();
@@ -440,16 +441,21 @@ it.each([1, 49])('withdraws exact native keys after reopening, including a move 
     const move = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
       edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } };
     let movingSetId: unknown, movingCandidateId: string;
-    if (stepCount === 49) {
+    if (mode !== 'ordinary') {
+      const chained = mode === 'chain' || mode === 'overwrite-then-restore';
+      const staging = Array.from({ length: chained ? 47 : 48 }, (_, index) => ({ name: 'camera.edit', shotId: IDS.shot,
+        edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.3 + index / 100 } } }));
+      const operations = [...staging, ...chained ? [
+        { ...move, edit: { ...move.edit, toTimeMs: 625 } },
+        ...mode === 'overwrite-then-restore' ? [99, 10].map(value => ({ ...key(IDS.shot, IDS.layerAsset, value),
+          edit: { kind: 'upsert', timeMs: 625, values: { 'transform.offsetX': value } } })) : [],
+        { ...move, edit: { ...move.edit, fromTimeMs: 625 } },
+      ] : [move]];
       movingSetId = randomUUID();
-      rehearsal({ kind: 'start-sequence', ...plan, planId: movingSetId,
-        variant: { label: '挪动旧键', operations: [
-          ...Array.from({ length: 48 }, (_, index) => ({ name: 'camera.edit', shotId: IDS.shot,
-            edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.3 + index / 100 } } })), move,
-        ] } });
+      rehearsal({ kind: 'start-sequence', ...plan, planId: movingSetId, variant: { label: '挪动旧键', operations } });
       movingCandidateId = await vi.waitFor(() => {
         const status = rehearsal({ kind: 'sequence-status', setId: movingSetId });
-        expect(status).toMatchObject({ status: 'ready', completed: 49 });
+        expect(status).toMatchObject({ status: 'ready', completed: operations.length });
         return (status.candidate as { id: string }).id;
       });
     } else {
@@ -459,7 +465,7 @@ it.each([1, 49])('withdraws exact native keys after reopening, including a move 
     }
     const moved = rehearsal({ kind: 'confirm', setId: movingSetId, candidateId: movingCandidateId, expectedRevision: beforeMove.revision });
     const movedCamera = editor.getSnapshot()!.project.shots[0]!.camera;
-    if (stepCount === 49) expect(movedCamera).not.toEqual(beforeMove.project.shots[0]!.camera);
+    if (mode !== 'ordinary') expect(movedCamera).not.toEqual(beforeMove.project.shots[0]!.camera);
     const movedReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(moved.directorReceipt)!;
     expect(movedReceipt.title).toBe('排练采纳 · 挪动旧键');
     await reviewStore.save(project.id, root, movedReceipt);
@@ -470,6 +476,10 @@ it.each([1, 49])('withdraws exact native keys after reopening, including a move 
     expect(directorReviewLocators(persistedMove).filter(locator => locator.layerId === IDS.layerAsset)
       .map(locator => locator.timeMs).sort()).toEqual([500, 750]);
     const picks = directorSelections(persistedMove);
+    if (mode === 'overwrite-then-restore') {
+      expect(picks).toEqual([]);
+      return;
+    }
     expect(picks).toHaveLength(1);
     expect(picks[0]?.rootKeys?.map(key => key.timeMs).sort()).toEqual([500, 750]);
     const { candidateId: movedId, candidateVersion: movedVersion, selectionId: movedSelection } = picks[0]!;

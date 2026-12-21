@@ -420,6 +420,37 @@ function directRootMove(before: Project, after: Project, operation: Variant['ope
   return changes.map(change => ({ ...change, retimeBundle }));
 }
 
+/** Follow a key only through native, exact moves of the same set of tracks.
+ * A changed intermediate key breaks provenance immediately, even if restored
+ * before the next checkpoint. The stored bundle describes only the two ends. */
+function advanceDirectRootMoves(before: Project, after: Project, operation: Variant['operations'][number],
+  tracked: readonly AttributedChange[]) {
+  if (before === after) return [...tracked];
+  const step = directRootMove(before, after, operation);
+  const sources = new Map(step.filter(row => row.after === undefined).map(row => [pathKey(row.path), row]));
+  const bundles = new Map<string, AttributedChange[]>();
+  for (const row of tracked) {
+    const id = row.retimeBundle!;
+    const bundle = bundles.get(id) ?? [];
+    bundle.push(row);
+    bundles.set(id, bundle);
+  }
+  const predecessor = sources.size ? [...bundles].filter(([, bundle]) => {
+    const destinations = bundle.filter(row => row.before === undefined);
+    return destinations.length === sources.size && destinations.every(row => {
+      const removed = sources.get(pathKey(row.path));
+      return removed && stableReceiptJson(removed.before) === stableReceiptJson(row.after);
+    });
+  }) : [];
+  if (predecessor.length === 1) {
+    const [id, bundle] = predecessor[0]!;
+    bundles.set(id, [...bundle.filter(row => row.after === undefined),
+      ...step.filter(row => row.before === undefined).map(row => ({ ...row, retimeBundle: id }))]);
+  } else if (step.length) bundles.set(step[0]!.retimeBundle!, step);
+  return [...bundles.values()].flatMap(bundle => bundle.every(row =>
+    stableReceiptJson(readRehearsalValue(after, row.path).value) === stableReceiptJson(row.after)) ? bundle : []);
+}
+
 function completeRootMoveOrigins(changes: readonly AttributedChange[], origin: readonly AttributedChange[]) {
   const actual = new Map(changes.map(change => [pathKey(change.path), change]));
   const bundles = new Map<string, AttributedChange[]>();
@@ -589,11 +620,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('一次排练变体只接受一项带声音决定的移拍。可从已有候选继续派生，再单独调整其他细节。');
     }
     const base = parent?.project ?? set.base;
-    const moves: AttributedChange[] = [];
+    let moves: AttributedChange[] = [];
     const direct = variant.operations.reduce((next, operation, index) => {
       try {
         const updated = editor.edit(next, operation);
-        moves.push(...directRootMove(next, updated, operation));
+        moves = advanceDirectRootMoves(next, updated, operation, moves);
         return updated;
       } catch (error) {
         if (!(error instanceof Error) || !variant.operations.some(step => step.name === 'layer.controller.create-and-bind')) throw error;
@@ -1023,7 +1054,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           while (sequence.completed < end) {
             const operation = variant.operations[sequence.completed]!;
             const updated = editor.edit(draft, operation);
-            moves.push(...directRootMove(draft, updated, operation));
+            moves = advanceDirectRootMoves(draft, updated, operation, moves);
             draft = updated;
             sequence.completed++;
           }
