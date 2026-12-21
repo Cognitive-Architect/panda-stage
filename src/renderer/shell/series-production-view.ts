@@ -39,3 +39,13 @@ export function exactSeriesHandoff(receipt: SeriesBatchReceipt | undefined,
       (value.latestRequest?.operationId ?? value.originalOperationId) !== episode.operationId) return undefined;
   return { stamp, value };
 }
+
+
+/** The batch's canonical quota projection is also the handoff's quota display. */
+export function seriesHandoffQuotaMatches(receipt: SeriesBatchReceipt | undefined, value: NonNullable<SeriesBatchReceipt['takeover']>) {
+  const totals = receipt?.quota?.episodes.find(row => row.episodeId === value.episodeId)?.totals;
+  const operations = receipt?.quota?.operations.filter(row => row.episodeId === value.episodeId);
+  const expected = totals ? [totals, operations] : undefined;
+  const observed = value.quota ? [value.quota.totals, value.quota.operations] : undefined;
+  return JSON.stringify(expected) === JSON.stringify(observed);
+}

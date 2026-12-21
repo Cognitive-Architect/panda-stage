@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { exactSeriesHandoff, seriesHandoffStamp } from '../../src/renderer/shell/series-production-view';
+import { exactSeriesHandoff, seriesHandoffQuotaMatches, seriesHandoffStamp } from '../../src/renderer/shell/series-production-view';
 import type { SeriesBatchReceipt } from '../../src/shared/series-production-api';
 
 it('does not keep a handoff attached to a changed receipt in the same batch', () => {
@@ -35,4 +35,23 @@ it('accepts the Main handoff-only envelope and rejects the old operation after a
   } };
   expect(exactSeriesHandoff(receipt, query, response)?.value).toEqual(response.takeover);
   expect(exactSeriesHandoff({ ...receipt, episodes: [{ ...episode, operationId: 'next' }] }, query, response)).toBeUndefined();
+});
+
+it('compares handoff quota with the canonical episode totals and scoped operations', () => {
+  const metric = { kind: 'model-call' as const };
+  const totals = [{ metric, limit: 10, used: 0, reserved: 6, unknown: 0, available: 4, episodeHeadroom: 4 }];
+  const operation = { episodeId: 'episode-1', operationId: 'reservation', executorId: 'other',
+    state: 'reserved' as const, amounts: [{ metric, units: 6 }] };
+  const quota = { authority: 'local-single-main' as const, external: 'paused' as const };
+  const value = { episodeId: 'episode-1', quota: { ...quota, totals, operations: [operation] } } as NonNullable<SeriesBatchReceipt['takeover']>;
+  const batch: SeriesBatchReceipt = { batchId: 'batch', templateVersionId: 'v1', episodes: [], quota: {
+    ...quota, providerInvocations: 0, batch: totals,
+    episodes: [{ episodeId: value.episodeId, authorizedForLocalAllocation: true, totals }],
+    operations: [{ ...operation, episodeId: 'episode-2' }, operation],
+  } };
+  expect(seriesHandoffQuotaMatches(batch, value)).toBe(true);
+  expect(seriesHandoffQuotaMatches(batch, { ...value, quota: { ...value.quota!, operations: [] } })).toBe(false);
+  expect(seriesHandoffQuotaMatches(batch, { ...value, quota: { ...value.quota!, totals: [{
+    ...totals[0]!, reserved: 0, available: 10, episodeHeadroom: 10,
+  }] } })).toBe(false);
 });

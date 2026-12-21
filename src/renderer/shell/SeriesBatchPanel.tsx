@@ -1,6 +1,6 @@
 import { seriesQuotaMetricLabel } from './series-quota-view';
 import { blankSeriesBrief, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
-import { exactSeriesHandoff, seriesHandoffStamp, seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
+import { exactSeriesHandoff, seriesHandoffQuotaMatches, seriesHandoffStamp, seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
 import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
 import { useEffect, useRef, useState } from 'react';
@@ -60,9 +60,41 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           if (response.value.planning) setPreviewPlan({ input: draftPlanInput, plan: response.value.planning });
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
         else if (action.kind === 'takeover') {
+          const sameHandoffTarget = () => receiptRef.current?.batchId === action.batchId &&
+            receiptRef.current.episodes.some(row => row.episodeId === action.episodeId &&
+              row.projectRoot === action.projectRoot && row.projectId === action.projectId);
+          const staleHandoff = () => {
+            if (sameHandoffTarget()) {
+              setHandoff(undefined);
+              setIssue('这一集的接手记录已变化，请重新核对接手。');
+            }
+          };
           if (handoffQuery?.serial === handoffRequest.current) {
             const exact = exactSeriesHandoff(receiptRef.current, action, response.value);
-            if (exact && exact.stamp === handoffQuery.stamp) setHandoff(exact);
+            if (seriesHandoffStamp(receiptRef.current, action.episodeId) !== handoffQuery.stamp) {
+              staleHandoff();
+              return;
+            }
+            if (exact && seriesHandoffQuotaMatches(receiptRef.current, exact.value)) setHandoff(exact);
+            else {
+              setHandoff(undefined);
+              const refreshed = await window.pandaStage.project.seriesProduction({ kind: 'status', batchId: action.batchId });
+              if (handoffQuery.serial !== handoffRequest.current) return;
+              if (seriesHandoffStamp(receiptRef.current, action.episodeId) !== handoffQuery.stamp) {
+                staleHandoff();
+                return;
+              }
+              if (!refreshed.ok || refreshed.value.batchId !== action.batchId) {
+                setIssue('接手记录已变化，未能更新批次，请重新核对。');
+                return;
+              }
+              setReceipt(refreshed.value);
+              const latest = exactSeriesHandoff(refreshed.value, action, response.value);
+              if (exact && latest && seriesHandoffQuotaMatches(refreshed.value, latest.value)) {
+                setHandoff(latest);
+                setIssue('本集的额度记录已变化，已刷新批次。');
+              } else setIssue('这一集的接手版本已变化，已刷新批次，请重新核对接手。');
+            }
           }
         }
         else {
@@ -227,12 +259,6 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         {handoffValue.candidates && <details><summary>保留排练（采纳状态未核对）· {handoffValue.candidates.total}</summary>
           <ul>{handoffValue.candidates.entries.map(item => <li key={item.id}>{item.label} · {item.id}</li>)}</ul>
           {handoffValue.candidates.unreadableCount > 0 && <p>有 {handoffValue.candidates.unreadableCount} 条未能读取。</p>}
-        </details>}
-        {handoffValue.quota && <details><summary>本集本地额度（外部未授权）</summary>
-          <ul>{handoffValue.quota.totals.map(row => {
-            const label = seriesQuotaMetricLabel(row.metric);
-            return <li key={label}>{label}：已用 {row.used}，预留 {row.reserved}，未决 {row.unknown}，可分配 {row.available}</li>;
-          })}</ul>
         </details>}
       </section>}
       {receipt?.quota && <details>
