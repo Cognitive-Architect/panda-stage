@@ -140,6 +140,7 @@ export interface FullProbeMediaAdapter {
   probeAudioFile?(
     audioPath: string,
     signal?: AbortSignal,
+    purpose?: 'mix',
   ): Promise<AudioProbeResult>;
   attachVerifiedSoundtrack?(video: string, source: string, output: string, signal: AbortSignal): Promise<void>;
   renderFormalMp4Soundtrack?(plan: ExportAudioMixPlan, output: string, signal: AbortSignal): Promise<void>;
@@ -2396,6 +2397,7 @@ export class ExportService {
           const probe = await adapter.probeAudioFile(
             sourcePath,
             signal,
+            'mix',
           );
           signal.throwIfAborted();
           if (

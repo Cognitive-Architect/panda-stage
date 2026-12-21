@@ -1,5 +1,6 @@
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
+import { readWaveMetadata } from '../../shared/wave-audio-metadata';
 import type { ReviewWork } from '../../shared/export-review';
 import { processDelivery } from './delivery-review';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -776,7 +777,7 @@ export class FFmpegAdapter {
       await this.assertReadableInput(sourcePath, 'audio');
       let probe = audioProbes.get(sourcePath);
       if (!probe) {
-        probe = await this.probeAudioFile(sourcePath, signal);
+        probe = await this.probeAudioFile(sourcePath, signal, 'mix');
         audioProbes.set(sourcePath, probe);
       }
       if (signal?.aborted) {
@@ -1230,9 +1231,29 @@ export class FFmpegAdapter {
     if (result.code !== 0) throw new Error('The embedded MP3 stream could not be fully decoded.');
   }
 
+  private async readPcmMixSource(file: string): Promise<AudioProbeResult | undefined> {
+    // The chapter's voice takes are ordinary, two-chunk PCM files. Only
+    // need the exact sample clock and channel count, never the audio body.
+    const handle = await open(file, 'r');
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) return;
+      const header = Buffer.alloc(44);
+      if ((await handle.read(header, 0, header.length, 0)).bytesRead !== header.length) return;
+      const wave = readWaveMetadata(header, stat.size);
+      if (!wave?.canonicalPcmChunks || wave.dataOffset !== 44 || header.readUInt32LE(16) !== 16 ||
+          wave.formatCode !== 1 || wave.bitsPerSample !== 16 || wave.channels > 2 ||
+          wave.sampleRate < 8000 || wave.sampleRate > 192000 ||
+          header.readUInt32LE(28) !== wave.sampleRate * wave.blockAlign) return;
+      return { codecName: 'pcm_s16le', channels: wave.channels, sampleRate: wave.sampleRate,
+        durationSeconds: wave.durationSeconds, raw: wave };
+    } finally { await handle.close(); }
+  }
+
   async probeAudioFile(
     audioPath: string,
     signal?: AbortSignal,
+    purpose?: 'mix',
   ): Promise<AudioProbeResult> {
     const resolvedAudioPath = path.resolve(audioPath);
     await this.assertReadableInput(resolvedAudioPath, 'audio');
@@ -1247,6 +1268,11 @@ export class FFmpegAdapter {
     ];
     if (signal?.aborted) {
       throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+    }
+    if (purpose === 'mix' && path.extname(resolvedAudioPath).toLowerCase() === '.wav') {
+      const pcm = await this.readPcmMixSource(resolvedAudioPath).catch(() => undefined);
+      if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+      if (pcm) return pcm;
     }
     const result = await this.runProcess(this.ffprobePath, args, { signal });
     if (signal?.aborted) {

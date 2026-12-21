@@ -1,3 +1,4 @@
+import { readWaveMetadata, type WaveAudioMetadata } from '../../shared/wave-audio-metadata';
 import { editorialMixClips, gainEnvelopeAt, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { editorialClock } from '../../domain/selectors/editorialClock';
@@ -232,19 +233,6 @@ interface DecodedAudioBufferRecord {
 interface WaveProxyRange {
   sourceStartMs: number;
   durationMs: number;
-}
-
-interface WaveAudioMetadata {
-  channels: number;
-  sampleRate: number;
-  blockAlign: number;
-  durationSeconds: number;
-  formatCode: number;
-  bitsPerSample: number;
-  dataBytes: number;
-  dataOffset: number | null;
-  formatChunkEnd: number | null;
-  canonicalPcmChunks: boolean;
 }
 
 interface WaveAudioPreviewProxy {
@@ -1297,7 +1285,7 @@ export class ProductPreviewAudioTransport {
       if (state.cancelWhenComplete || state.epoch !== this.cacheEpoch || this.disposed || state.consumers.size === 0) {
         throw new Error('Obsolete audio read.');
       }
-      const metadata = this.readWaveMetadata(response.bytes);
+      const metadata = readWaveMetadata(response.bytes);
       if (!metadata) throw new Error('WAV source metadata is invalid.');
       const record: WaveSourceRecord = {
         key: state.key,
@@ -1621,69 +1609,13 @@ export class ProductPreviewAudioTransport {
     const sampleRate = context?.sampleRate && Number.isFinite(context.sampleRate) && context.sampleRate > 0
       ? context.sampleRate
       : 48_000;
-    const wave = sourceBytes ? this.readWaveMetadata(sourceBytes) : null;
+    const wave = sourceBytes ? readWaveMetadata(sourceBytes) : null;
     const channels = wave?.channels ?? 2;
     const durationSeconds = sourceBytes
       ? wave?.durationSeconds ?? Math.max(0, selection.asset.durationMs ?? 0) / 1_000
       : proxyRange ? proxyRange.durationMs / 1_000 : Math.max(0, selection.asset.durationMs ?? 0) / 1_000;
     const paddedFrames = Math.ceil((durationSeconds + 1) * sampleRate);
     return paddedFrames * channels * Float32Array.BYTES_PER_ELEMENT;
-  }
-
-  private readWaveMetadata(bytes: Uint8Array): WaveAudioMetadata | null {
-    if (bytes.byteLength < 44 || String.fromCharCode(...bytes.subarray(0, 4)) !== 'RIFF' ||
-        String.fromCharCode(...bytes.subarray(8, 12)) !== 'WAVE') return null;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let channels = 0;
-    let sampleRate = 0;
-    let blockAlign = 0;
-    let formatCode = 0;
-    let bitsPerSample = 0;
-    let dataBytes = 0;
-    let dataOffset: number | null = null;
-    let formatChunkEnd: number | null = null;
-    let dataChunkCount = 0;
-    let chunkCount = 0;
-    let firstChunkId = '';
-    let secondChunkId = '';
-    let dataChunkEnd: number | null = null;
-    let completeChunks = true;
-    for (let offset = 12; offset + 8 <= bytes.byteLength;) {
-      const id = String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
-      const chunkBytes = view.getUint32(offset + 4, true);
-      const contentOffset = offset + 8;
-      chunkCount += 1;
-      if (chunkCount === 1) firstChunkId = id;
-      else if (chunkCount === 2) secondChunkId = id;
-      if (id === 'fmt ' && chunkBytes >= 16 && contentOffset + 16 <= bytes.byteLength) {
-        formatCode = view.getUint16(contentOffset, true);
-        channels = view.getUint16(contentOffset + 2, true);
-        sampleRate = view.getUint32(contentOffset + 4, true);
-        blockAlign = view.getUint16(contentOffset + 12, true);
-        bitsPerSample = view.getUint16(contentOffset + 14, true);
-      } else if (id === 'data') {
-        dataChunkCount += 1;
-        dataOffset ??= contentOffset;
-        dataChunkEnd = contentOffset + chunkBytes + (chunkBytes % 2);
-        dataBytes += Math.min(chunkBytes, Math.max(0, bytes.byteLength - contentOffset));
-      }
-      const next = contentOffset + chunkBytes + (chunkBytes % 2);
-      if (next <= offset || next > bytes.byteLength) {
-        completeChunks = false;
-        break;
-      }
-      if (id === 'fmt ') formatChunkEnd = next;
-      offset = next;
-    }
-    if (channels <= 0 || sampleRate <= 0 || blockAlign <= 0 || dataBytes <= 0) return null;
-    const pcmWidthValid = bitsPerSample > 0 && bitsPerSample % 8 === 0 &&
-      blockAlign === channels * (bitsPerSample / 8);
-    const canonicalPcmChunks = completeChunks && chunkCount === 2 && firstChunkId === 'fmt ' &&
-      secondChunkId === 'data' && dataChunkCount === 1 && dataOffset !== null && formatChunkEnd !== null &&
-      dataChunkEnd === bytes.byteLength && view.getUint32(4, true) + 8 === bytes.byteLength &&
-      (formatCode === 1 || formatCode === 3) && pcmWidthValid && dataBytes % blockAlign === 0;
-    return { channels, sampleRate, blockAlign, durationSeconds: dataBytes / blockAlign / sampleRate,
-      formatCode, bitsPerSample, dataBytes, dataOffset, formatChunkEnd, canonicalPcmChunks };
   }
 
   private waveProxyRange(
@@ -1706,7 +1638,7 @@ export class ProductPreviewAudioTransport {
     range: WaveProxyRange,
     outputSampleRate: number,
   ): WaveAudioPreviewProxy | null {
-    const metadata = this.readWaveMetadata(bytes);
+    const metadata = readWaveMetadata(bytes);
     if (!metadata?.canonicalPcmChunks || !metadata.dataOffset || !metadata.formatChunkEnd ||
         (metadata.formatCode !== 1 && metadata.formatCode !== 3)) return null;
     const totalFrames = metadata.dataBytes / metadata.blockAlign;
