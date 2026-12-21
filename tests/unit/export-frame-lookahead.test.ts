@@ -114,3 +114,32 @@ it('does not reload a snapshot when an export stops during window preparation', 
   expect(load).not.toHaveBeenCalled();
   expect(releaseJob).toHaveBeenCalledExactlyOnceWith('movie');
 });
+
+it('keeps three windows busy, consumes in order and releases both helpers even on a slow middle draw', async () => {
+  const { worker, pair, load } = fixture();
+  pair.close();
+  const middle = deferred();
+  const trace: string[] = [];
+  const window = (name: string) => ({ ...worker, releaseJob: vi.fn(), renderFrame: async (r: ExportRenderFrameRequest) => {
+    trace.push(name + r.frameIndex);
+    if (r.frameIndex === 1) await middle.promise;
+    return worker.renderFrame(r);
+  } });
+  const a = window('A'), b = window('B'), c = window('C');
+  const ahead = new ExportFrameLookahead(b, 'movie', new AbortController().signal, load, c);
+  await setImmediate();
+  expect((await ahead.capture(frame(0), a, frame(1), frame(2))).frameIndex).toBe(0);
+  const second = ahead.capture(frame(1), a, frame(2), frame(3));
+  await setImmediate();
+  expect(trace).toEqual(['A0', 'B1', 'C2', 'A3']);
+  middle.resolve();
+  expect((await second).frameIndex).toBe(1);
+  for (let i = 2; i < 7; i++) {
+    const row = await ahead.capture(frame(i), a, i < 6 ? frame(i + 1) : undefined, i < 5 ? frame(i + 2) : undefined);
+    expect(row.frameIndex).toBe(i);
+  }
+  expect(trace).toEqual(['A0', 'B1', 'C2', 'A3', 'B4', 'C5', 'A6']);
+  ahead.close();
+  for (const helper of [b, c]) expect(helper.releaseJob).toHaveBeenCalledExactlyOnceWith('movie');
+  expect(a.releaseJob).not.toHaveBeenCalled();
+});

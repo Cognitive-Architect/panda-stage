@@ -117,11 +117,12 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
-// This manager stays windowless until a fresh movie segment needs a second
-// draw. IPC still checks the exact live window and its main frame.
-const secondRenderer = new HiddenWindowManager();
-const hiddenForSender = (senderId: number) => secondRenderer.getWindow()?.webContents.id === senderId
-  ? secondRenderer : hiddenWindowManager;
+// These managers stay windowless until a fresh movie segment needs them.
+// IPC still checks the exact live window and its main frame.
+const drawingHelpers = [new HiddenWindowManager(), new HiddenWindowManager()];
+const hiddenForSender = (senderId: number) => drawingHelpers.find(
+  helper => helper.getWindow()?.webContents.id === senderId,
+) ?? hiddenWindowManager;
 let exportService: ExportService | null = null;
 let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
@@ -259,7 +260,7 @@ async function createApplicationWindows(): Promise<void> {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
       hiddenWindowManager.invalidateVisualCache();
-      secondRenderer.invalidateVisualCache();
+      for (const helper of drawingHelpers) helper.invalidateVisualCache();
       idleRendering?.rendererInvalidated();
     });
   }
@@ -320,7 +321,7 @@ async function createApplicationWindows(): Promise<void> {
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
     hiddenWindowManager.close();
-    secondRenderer.close();
+    for (const helper of drawingHelpers) helper.close();
   });
 
   await hiddenWindowManager.prewarmFormal();
@@ -385,7 +386,7 @@ async function initialize(): Promise<void> {
     if (details.type !== 'GPU') return;
     // Chromium may change raster backends for the rest of this process.
     hiddenWindowManager.invalidateVisualCache();
-    secondRenderer.invalidateVisualCache();
+    for (const helper of drawingHelpers) helper.invalidateVisualCache();
     visualIntermediate?.disable();
     idleRendering?.rendererInvalidated();
   });
@@ -393,12 +394,13 @@ async function initialize(): Promise<void> {
   // bounded, proven raster cache, never either service's job/output state.
   const publishedVisuals = new ExportVisualCache();
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
-    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, project => {
-      if (process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS === '1' || availableParallelism() < 4) return;
+    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
+      const limit = Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS);
+      if (limit <= slot || availableParallelism() < 4 * slot) return;
       const decoded = project.assets.reduce((sum, asset) =>
         asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
-      // Room for a second media set, its upload and the window itself.
-      return freemem() > 512 * 1024 * 1024 + 2 * decoded ? secondRenderer : undefined;
+      // Allow for each media set, its upload and the window itself.
+      return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
     });
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
@@ -1412,7 +1414,7 @@ app.on('will-quit', () => {
   unsavedCloseController = null;
   unsavedCloseGuard = null;
   hiddenWindowManager.close();
-  secondRenderer.close();
+  for (const helper of drawingHelpers) helper.close();
   disposeProjectVideoResources();
   assetCanvasImageService = null;
   flaEmbeddedVideoService = null;

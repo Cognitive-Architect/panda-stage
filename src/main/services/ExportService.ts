@@ -316,7 +316,7 @@ export class ExportService {
     private readonly visualIntermediate?: ExportVisualIntermediate,
     private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
     private readonly publishedVisuals = new ExportVisualCache(),
-    private readonly secondRenderer?: (project: FrozenExportInput['candidate']['project']) => FrameRenderer | undefined,
+    private readonly drawingHelper?: (project: FrozenExportInput['candidate']['project'], slot: 1 | 2) => FrameRenderer | undefined,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -2580,8 +2580,9 @@ export class ExportService {
     };
 
     const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
-    const checkHelper = project && schedule?.needsFrame && this.secondRenderer
-      ? scheduleFrameHelper(() => this.secondRenderer?.(project), this.renderer, config.fps) : undefined;
+    const helperFor = (slot: 1 | 2) => project && schedule?.needsFrame && this.drawingHelper
+      ? scheduleFrameHelper(() => this.drawingHelper?.(project, slot), this.renderer, config.fps) : undefined;
+    const checkHelper = helperFor(1);
     let lookahead: ExportFrameLookahead | undefined;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
@@ -2603,7 +2604,8 @@ export class ExportService {
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
-      for (const [frame, nextFrame] of activeVideoSupply || checkHelper ? pairNextFrame(frames) : plainExportFrames(frames)) {
+      for (const [frame, nextFrame, following] of activeVideoSupply || checkHelper
+        ? pairNextFrame(frames, !!checkHelper) : plainExportFrames(frames)) {
         // Only a frame inside the current fresh segment may overlap the
         // preceding write. A boundary, cache hit or handoff still drains first.
         const drawWhileWriting = !writeFailure && !this.foregroundRequest && pendingWrites.size === 1 &&
@@ -2707,8 +2709,10 @@ export class ExportService {
           const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
           if (turn) { await turn; rendererLoaded = false; }
           if (!lookahead && checkHelper) {
-            const helper = checkHelper(record.totalFrames - record.completedFrames);
-            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
+            const remaining = record.totalFrames - record.completedFrames;
+            const helper = checkHelper(remaining);
+            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal,
+              loadProject, helperFor(2)?.(remaining));
           }
           if (!rendererLoaded) {
             await ensureRendererLoaded();
@@ -2716,18 +2720,20 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          let prediction: ExportRenderFrameRequest | undefined;
-          if (lookahead && nextFrame && 'shotId' in nextFrame && nextFrame.shotId === request.shotId &&
-              schedule?.needsFrame?.(nextFrame.frameIndex) && !this.foregroundRequest) {
-            const next = nextFrame as ProjectFrameScheduleEntry;
+          const predict = (future: typeof nextFrame): ExportRenderFrameRequest | undefined => {
+            if (!future || !('shotId' in future) || future.shotId !== request.shotId ||
+                !schedule?.needsFrame?.(future.frameIndex) || this.foregroundRequest) return;
+            const next = future as ProjectFrameScheduleEntry;
             const key = schedule.visualReuse?.keyFor(next.shotId, next.shotLocalTimeMs);
             // Durable images, holds and warm poses use their usual cache lookup.
             if (!key || (key.startsWith('local:') && key !== heldKey && !schedule.visualReuse?.read(key))) {
-              prediction = { ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
+              return { ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
                 shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs };
             }
-          }
-          const capturing = lookahead ? lookahead.capture(request, this.renderer, prediction) : this.renderer.renderFrame(request);
+          };
+          const prediction = lookahead && predict(nextFrame);
+          const capturing = lookahead ? lookahead.capture(request, this.renderer, prediction,
+            prediction && lookahead.canDrawTwoAhead ? predict(following) : undefined) : this.renderer.renderFrame(request);
           if (project && activeVideoSupply && nextFrame && 'shotId' in nextFrame && typeof nextFrame.shotId === 'string' &&
               'shotLocalTimeMs' in nextFrame && typeof nextFrame.shotLocalTimeMs === 'number') {
             const nextShot = videoShots?.get(nextFrame.shotId);
@@ -3041,21 +3047,23 @@ function assertExportPngSize(bytes: Uint8Array, width: number, height: number): 
   }
 }
 
-function* plainExportFrames<T>(frames: Iterable<T>): Iterable<[T, undefined]> {
+function* plainExportFrames<T>(frames: Iterable<T>): Iterable<[T, undefined, undefined?]> {
   for (const frame of frames) yield [frame, undefined];
 }
 
-function* pairNextFrame<T>(frames: Iterable<T>): Iterable<[T, T | undefined]> {
+function* pairNextFrame<T>(frames: Iterable<T>, twoAhead = false): Iterable<[T, T | undefined, T | undefined]> {
   const iterator = frames[Symbol.iterator]();
-  let next = iterator.next();
+  let current = iterator.next();
   try {
-    while (!next.done) {
-      const value = next.value;
-      next = iterator.next();
-      yield [value, next.done ? undefined : next.value];
+    let next = current.done ? current : iterator.next();
+    while (!current.done) {
+      const following = twoAhead && !next.done ? iterator.next() : undefined;
+      yield [current.value, next.done ? undefined : next.value, following?.done ? undefined : following?.value];
+      current = next;
+      if (!current.done) next = following ?? iterator.next();
     }
   } finally {
-    if (!next.done) iterator.return?.();
+    if (!current.done) iterator.return?.();
   }
 }
 

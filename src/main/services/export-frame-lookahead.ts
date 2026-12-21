@@ -13,74 +13,91 @@ export function scheduleFrameHelper(acquire: () => FrameRenderer | undefined, pr
   };
 }
 
-/** At most one extra drawing, always consumed by the ordinary ordered
- * frame writer. A missed prediction or a failed worker costs no output. */
+interface Prediction {
+  index: number;
+  renderer: FrameRenderer;
+  primary: boolean;
+  frame: Promise<ExportFrameReady | undefined>;
+}
+
+/** At most one pending drawing per window. Only the ordered writer consumes
+ * these predictions. A skipped or failed prediction reverts to ordinary draws. */
 export class ExportFrameLookahead {
-  private ready = false;
+  private readonly helpers: FrameRenderer[];
+  private readonly ready = new Set<FrameRenderer>();
+  private readonly pending: Prediction[] = [];
   private closed = false;
-  private pending?: { index: number; primary: boolean; frame: Promise<ExportFrameReady | undefined> };
   private primaryReadback?: Promise<void>;
 
-  constructor(private readonly worker: FrameRenderer, private readonly jobId: string,
-    private readonly signal: AbortSignal, load: (renderer: FrameRenderer) => Promise<unknown>) {
+  constructor(worker: FrameRenderer, private readonly jobId: string,
+    private readonly signal: AbortSignal, load: (renderer: FrameRenderer) => Promise<unknown>, extra?: FrameRenderer) {
+    this.helpers = extra && extra !== worker ? [worker, extra] : [worker];
     signal.addEventListener('abort', this.close, { once: true });
-    void this.prepare(load).catch(this.close);
+    for (const helper of this.helpers) void this.prepare(helper, load).catch(this.close);
   }
 
-  private async prepare(load: (renderer: FrameRenderer) => Promise<unknown>) {
-    await this.worker.prepareJob?.('formal');
+  private async prepare(helper: FrameRenderer, load: (renderer: FrameRenderer) => Promise<unknown>) {
+    await helper.prepareJob?.('formal');
     if (this.closed) return;
-    await load(this.worker);
-    this.ready = !this.closed;
+    await load(helper);
+    if (!this.closed) this.ready.add(helper);
   }
 
-  get holdsPrimary() { return !!(this.pending?.primary || this.primaryReadback); }
+  get holdsPrimary() { return !!this.primaryReadback || this.pending.some(row => row.primary); }
+  get canDrawTwoAhead() { return !this.closed && this.ready.size === 2; }
   drainPrimary() { return this.primaryReadback; }
 
-  /** On the turn that consumes the helper's result, the main window is free
-   * to start another drawing. The writer still receives one frame per turn. */
-  async capture(request: ExportRenderFrameRequest, primary: FrameRenderer, next?: ExportRenderFrameRequest) {
-    const onHelper = this.pending?.primary === false;
+  async capture(request: ExportRenderFrameRequest, primary: FrameRenderer,
+    next?: ExportRenderFrameRequest, following?: ExportRenderFrameRequest) {
+    const currentRenderer = this.pending[0]?.renderer;
     const ahead = this.take(request);
     if (!ahead && this.primaryReadback) await this.primaryReadback;
     this.signal.throwIfAborted();
     const current = ahead ?? primary.renderFrame(request);
-    if (next) this.offer(next, onHelper ? primary : undefined);
+    const busy = ahead ? currentRenderer : primary;
+    if (next) {
+      this.offer(next, primary, busy);
+      if (following && this.canDrawTwoAhead) this.offer(following, primary, busy);
+    }
     const result = await current;
     if (result) return result;
-    // Helper failure can race the following primary capture. Never schedule
+    // A helper failure can race the following primary capture. Never schedule
     // two simultaneous readbacks against the same window.
     if (this.primaryReadback) await this.primaryReadback;
     this.signal.throwIfAborted();
     return primary.renderFrame(request);
   }
 
-  offer(request: ExportRenderFrameRequest, primary?: FrameRenderer) {
-    if (!this.ready || this.pending || this.closed) return;
-    const frame = (primary ?? this.worker).renderFrame(request).catch(() => {
+  offer(request: ExportRenderFrameRequest, primary?: FrameRenderer, busy?: FrameRenderer) {
+    if (this.closed || this.pending.length >= this.ready.size || this.pending.some(p => p.index === request.frameIndex)) return;
+    const free = (window: FrameRenderer) => window !== busy && !this.pending.some(p => p.renderer === window);
+    const renderer = this.helpers.find(helper => this.ready.has(helper) && free(helper))
+      ?? (primary && free(primary) && !this.primaryReadback ? primary : undefined);
+    if (!renderer) return;
+    const frame = renderer.renderFrame(request).catch(() => {
       this.close();
       return undefined;
     });
-    if (primary) this.primaryReadback = frame.then(() => { this.primaryReadback = undefined; });
-    this.pending = { index: request.frameIndex, primary: !!primary, frame };
+    if (renderer === primary) this.primaryReadback = frame.then(() => { this.primaryReadback = undefined; });
+    this.pending.push({ index: request.frameIndex, renderer, primary: renderer === primary, frame });
   }
 
   take(request: ExportRenderFrameRequest) {
-    const pending = this.pending;
-    if (!pending || request.jobId !== this.jobId) return;
+    if (request.jobId !== this.jobId) return;
+    const pending = this.pending.shift();
+    if (!pending) return;
     if (pending.index !== request.frameIndex) {
       this.close();
       return;
     }
-    this.pending = undefined;
     return pending.frame;
   }
 
   close = () => {
     if (this.closed) return;
     this.closed = true;
-    this.pending = undefined;
+    this.pending.length = 0;
     this.signal.removeEventListener('abort', this.close);
-    this.worker.releaseJob?.(this.jobId);
+    for (const helper of this.helpers) helper.releaseJob?.(this.jobId);
   };
 }

@@ -699,8 +699,8 @@ describe('ExportService', () => {
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 5]);
   });
 
-  it('uses the helper for straight editorial cuts while retaining each occurrence and frame in output order', async () => {
-    const [primary, helper] = [0, 1].map(() => {
+  it.each([2, 3])('uses %i renderers for straight cuts and retains each occurrence and frame in order', async count => {
+    const [primary, ...helpers] = Array.from({ length: count }, () => {
       const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
       renderer.renderFrame = async request => {
         renderer.requests.push(request);
@@ -730,14 +730,16 @@ describe('ExportService', () => {
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
       outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
     }, media: [] } as unknown as FrozenExportInput;
-    const service = new ExportService(primary!, fs, adapter, undefined, undefined, undefined, () => helper);
+    const service = new ExportService(primary!, fs, adapter, undefined, undefined, undefined, (_, slot) => helpers[slot - 1]);
     await service.startFormalExport(input, async () => undefined).completion;
     expect(received).toEqual(Array.from({ length: 96 }, (_, i) => i));
-    expect(helper!.requests.length).toBeGreaterThan(0);
-    const requests = [...primary!.requests, ...helper!.requests].sort((a, b) => a.frameIndex - b.frameIndex);
+    for (const helper of helpers) {
+      expect(helper.requests.length).toBeGreaterThan(0);
+      expect(helper.releasedJobs).toHaveLength(1);
+    }
+    const requests = [primary!, ...helpers].flatMap(window => window.requests).sort((a, b) => a.frameIndex - b.frameIndex);
     expect(requests).toHaveLength(96);
     expect(requests[48]).toMatchObject({ frameIndex: 48, shotLocalTimeMs: 500, timeMs: 2000 });
-    expect(helper!.releasedJobs).toHaveLength(1);
   });
 
   it('bounds the raw sink at two 720p frames while consuming in capture order', async () => {
