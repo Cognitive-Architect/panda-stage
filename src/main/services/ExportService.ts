@@ -1545,6 +1545,8 @@ export class ExportService {
     let pipeCompletion: Promise<void> | undefined;
     let pipeError: unknown;
     let rgbaAttemptId: string | undefined;
+    let mixing: Promise<string | undefined> | undefined;
+    const stopMixing = new AbortController();
     const trace = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1';
     let lastMark = startedAt;
     const intervals: Record<string, number> = {};
@@ -1735,6 +1737,20 @@ export class ExportService {
           this.throwIfCancelled(active);
           fallbacks.push('edition-verification');
         }
+      }
+      // The mix reads only frozen audio, independent of picture restore,
+      // rendering and fallback. Do not overwrite a reusable edition here.
+      const soundtrackSource = path.join(mediaDirectory, 'verified-soundtrack.mp4');
+      const hasSoundtrack = !!(audioMixPlan && !restoredEdition && adapter.attachVerifiedSoundtrack &&
+        await currentEdition()?.restoreSoundtrack(soundtrackSource, signal));
+      if (!restoredEdition && !hasSoundtrack && audioMixPlan && currentEdition() && cachePlan?.writable &&
+          adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
+        const mixed = path.join(mediaDirectory, 'independent-soundtrack.m4a');
+        const mixSignal = AbortSignal.any([signal, stopMixing.signal]);
+        const mixStarted = performance.now();
+        mixing = adapter.renderFormalMp4Soundtrack(audioMixPlan, mixed, mixSignal)
+          .then(() => mixed, () => undefined)
+          .finally(() => { intervals.mixSoundtrackMs = Math.round(performance.now() - mixStarted); });
       }
       const retainedTrack = restoredVideo ? undefined : getEncodedCheckpoint();
       if (retainedTrack && await retainedTrack.restore(silentVideoPath, signal, publishesPicture)) {
@@ -2078,11 +2094,9 @@ export class ExportService {
       if (audioMixPlan && !restoredEdition) {
         record.phase = 'muxing';
         this.emit(record);
-        const source = path.join(jobDirectory, 'verified-soundtrack.mp4');
-        let retainedSoundtrackRejected = false;
-        if (adapter.attachVerifiedSoundtrack && await currentEdition()?.restoreSoundtrack(source, signal)) {
+        if (hasSoundtrack && adapter.attachVerifiedSoundtrack && currentEdition()) {
           try {
-            await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, source, deliveryPath, signal));
+            await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrackSource, deliveryPath, signal));
             intervals.attachSoundtrackMs = intervals.muxMs!;
             restoredProbe = await probeDelivery(deliveryPath);
             reusedSoundtrack = true;
@@ -2090,30 +2104,18 @@ export class ExportService {
             this.throwIfCancelled(active);
             await this.fileSystem.cleanupFinalOutputStaging(finalOutputStagingPath);
             fallbacks.push('soundtrack');
-            retainedSoundtrackRejected = true;
           }
         }
         if (!reusedSoundtrack) {
-          let preparedSoundtrack: string | undefined;
-          const recovery = currentEdition();
-          if (!retainedSoundtrackRejected && recovery && cachePlan?.writable &&
-              adapter.renderFormalMp4Soundtrack && adapter.attachVerifiedSoundtrack) {
-            const mixed = path.join(jobDirectory, 'independent-soundtrack.m4a');
-            try {
-              await measure('mixSoundtrackMs', () => adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, signal));
-              if (recovery === currentEdition() && await recovery.retainSoundtrack(mixed, signal)) {
-                preparedSoundtrack = mixed;
-              }
-              this.throwIfCancelled(active);
-            } catch {
-              this.throwIfCancelled(active);
-              fallbacks.push('independent-soundtrack');
-            }
-          }
+          let preparedSoundtrack = await mixing;
+          this.throwIfCancelled(active);
+          if (mixing && !preparedSoundtrack) fallbacks.push('independent-soundtrack');
           if (preparedSoundtrack && adapter.attachVerifiedSoundtrack) {
             // A packaging failure leaves the verified mix and picture in their
             // private cache locations. No user output is touched before final probe.
             const soundtrack = preparedSoundtrack;
+            await currentEdition()?.retainSoundtrack(soundtrack, signal);
+            this.throwIfCancelled(active);
             await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrack, deliveryPath, signal));
             try {
               restoredProbe = await probeDelivery(deliveryPath);
@@ -2206,8 +2208,9 @@ export class ExportService {
         render,
       };
     } catch (error) {
+      stopMixing.abort();
       pipe?.destroy(error instanceof Error ? error : new Error(String(error)));
-      await pipeCompletion;
+      await Promise.all([pipeCompletion, mixing]);
       if (error instanceof ExportReplacementRecoveryError) record.recoveryPath = error.recoveryPath;
       let failure = error;
       if (finalOutputStagingPath) {

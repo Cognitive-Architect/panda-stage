@@ -109,6 +109,7 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     const probeDelayMs = 50_000;
     let probeCount = 0;
     let attached = false;
+    const mix = vi.spyOn(adapter, 'renderFormalMp4Soundtrack');
     const first = await (async () => {
       vi.stubEnv('PANDA_STAGE_EXPORT_FRAME_TIMING', '1');
       if (kind !== 'shot') {
@@ -133,6 +134,8 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       finally { probe.mockRestore(); attach.mockRestore(); clock.mockRestore(); vi.unstubAllEnvs(); }
     })();
     const coldStats = first.result.exportStats!;
+    expect(mix.mock.invocationCallOrder[0]).toBeLessThan(capture.mock.invocationCallOrder[0]!);
+    mix.mockClear();
     expect(first.result.probe).toMatchObject({ hasAudio: true, audioCodecName: 'aac' });
     expect(coldStats).toMatchObject({ route: 'pipe', encodedReuseFrames: 0, soundtrack: 'mixed', avMux: 'performed',
       intervals: { prepareMs: expect.any(Number), mediaPreparationMs: expect.any(Number),
@@ -180,7 +183,11 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       expect(checks.mock.calls.map(args => args[2])).toEqual([30]);
       checks.mockClear();
     }
+    expect(mix).not.toHaveBeenCalled();
     const replacement = await deliver('changed-sfx', project, impact2);
+    expect(mix).toHaveBeenCalledTimes(1);
+    expect(mix.mock.invocationCallOrder[0]).toBeLessThan(checks.mock.invocationCallOrder[0]!);
+    mix.mockRestore();
     // Cached picture and fresh mux have separate evidence. A new session
     // must check the cached picture with a real decode as well.
     expect(checks.mock.calls.map(args => args[2])).toEqual([kind === 'shot' ? 30 : undefined, undefined]);
@@ -220,6 +227,27 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
     expect(verticalAdded).toMatchObject({ captures: 0, launches: 0, result: { probe: { hasAudio: true },
       exportStats: { route: 'track', encodedReuseFrames: total, soundtrack: 'mixed', avMux: 'performed' } } });
     expect(await checkTrack(verticalAdded.outputPath, 'v:0')).toEqual(await checkTrack(vertical.outputPath, 'v:0'));
+    if (kind === 'shot') {
+      let drained = false;
+      const inFlight = vi.spyOn(adapter, 'renderFormalMp4Soundtrack').mockImplementation(async (_plan, _file, signal) => {
+        await new Promise<void>(resolve => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        drained = true;
+        signal.throwIfAborted();
+      });
+      const changed = structuredClone(project);
+      changed.shots[0]!.layers[1]!.x += 42;
+      const failed = vi.spyOn(renderer, 'renderFrame').mockRejectedValue(new Error('lost picture renderer'));
+      try {
+        await expect(deliver('lost-picture', changed, impact1)).rejects.toThrow();
+        expect(failed).toHaveBeenCalled();
+        expect(inFlight).toHaveBeenCalledTimes(1);
+        expect(drained).toBe(true);
+      } finally { inFlight.mockRestore(); failed.mockRestore(); }
+    }
     if (kind === 'sequence') {
       const recut = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences?.map(item => ({
         ...item, occurrences: item.occurrences.map((occurrence, index) => index
