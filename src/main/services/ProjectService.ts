@@ -48,7 +48,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
     project: Project,
     revision?: number,
-    context?: { source: ProjectSaveSource },
+    context?: { source: ProjectSaveSource; previous?: Project },
   ) => void | Promise<void>;
   onProjectOpened?: (
     projectRoot: string,
@@ -103,14 +103,7 @@ export class ProjectService {
   private readonly fileSystem: ProjectFileSystemService;
   private readonly now: () => Date;
   private readonly createId: () => string;
-  private readonly onProjectSaved:
-    | ((
-        projectRoot: string,
-        project: Project,
-        revision?: number,
-        context?: { source: ProjectSaveSource },
-      ) => void | Promise<void>)
-    | null;
+  private readonly onProjectSaved: ProjectServiceOptions['onProjectSaved'];
   private readonly onPostSaveError: (error: unknown) => void;
   private readonly onProjectOpened:
     | ((projectRoot: string, project: Project) => void | Promise<void>)
@@ -128,7 +121,7 @@ export class ProjectService {
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomUUID;
-    this.onProjectSaved = options.onProjectSaved ?? null;
+    this.onProjectSaved = options.onProjectSaved;
     this.onPostSaveError = options.onPostSaveError ?? (() => undefined);
     this.onProjectOpened = options.onProjectOpened ?? null;
     this.coordinator =
@@ -482,7 +475,7 @@ export class ProjectService {
       if (!project) throw stale();
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, request.revision, 'explicit-save',
+        projectRoot, project, request.revision, 'explicit-save', existingDocument.project,
         () => {
           if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
         },
@@ -560,7 +553,7 @@ export class ProjectService {
 
     return this.commitValidatedProject(
       projectRoot, project, revision,
-      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', combinedCommitGuard,
+      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', existingDocument.project, combinedCommitGuard,
     );
   }
 
@@ -579,6 +572,7 @@ export class ProjectService {
     project: Project,
     revision: number | undefined,
     source: ProjectSaveSource,
+    previous: Project,
     commitGuard?: () => void,
     tracked = false,
   ): Promise<ProjectDocument> {
@@ -590,7 +584,7 @@ export class ProjectService {
         commitGuard,
       );
       try {
-        await this.onProjectSaved?.(projectRoot, project, revision, { source });
+        await this.onProjectSaved?.(projectRoot, project, revision, { source, previous });
       } catch (error) {
         this.onPostSaveError(error);
       }

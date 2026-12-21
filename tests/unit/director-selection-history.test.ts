@@ -7,8 +7,70 @@ import type { DesktopDirectorCommandSchema } from '../../src/shared/desktop-auto
 import type { DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
 import { DirectorSelectionHistory } from '../../src/renderer/shell/DirectorSelectionHistory';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { scenePreviewStore } from '../../src/renderer/stores/scenePreviewStore';
+import { prepareDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { buildProject, IDS } from './domain/testProject';
 
 type Command = z.infer<typeof DesktopDirectorCommandSchema>;
+
+it('keeps saved takes separate and drops a pending take when returning to adoptions', async () => {
+  const shotId = IDS.shot;
+  const old = buildProject(), next = structuredClone(old);
+  next.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 25;
+  editorProjectStore.open('/acts', next);
+  const revision = editorProjectStore.getSnapshot()!.revision;
+  const session = { projectId: next.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+  const savedPerformance = { layerId: IDS.layerAsset, savedAt: 1577836800000, kind: 'motion', timeMs: 958 };
+  const receipt = { ...prepareDirectorReview(old, next, [shotId], '麻袋 · 动作'), savedPerformance };
+  const reviewId = receipt.id;
+  const send = vi.fn(async ({ action }: Command): Promise<DesktopAutomationResult> => {
+    if (action.kind === 'list') return { ok: true, data: { reviews: action.savedShotId === shotId ? [{
+      reviewId, title: '麻袋 · 动作', shotIds: [shotId], status: 'recorded',
+      savedPerformance,
+    }] : [] } };
+    if (action.kind === 'reverse' && action.preview) return { ok: true, data: {
+      status: 'preview', revision, reviewId, selections: [], conflicts: [], wouldChange: true, savedTake: receipt,
+    } };
+    throw new Error('unexpected write');
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const click = async (text: string) => act(async () => {
+    const button = [...host.querySelectorAll('button')].find(item => item.textContent === text);
+    expect(button).toBeDefined();
+    button!.click();
+  });
+  try {
+    await act(async () => root.render(createElement(DirectorSelectionHistory, { session, revision, shotId,
+      receiptChecks: createDirectorReceiptChecks(session.instanceId), blocked: false })));
+    await click('已存动作');
+    expect(host.textContent).toContain('麻袋 · 动作');
+    expect(host.textContent).toContain('第 23 帧');
+    await click('查看改前');
+    expect(host.textContent).toContain('取回旧动作');
+    const live = () => scenePreviewStore.getSnapshot()?.previewProject.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x;
+    expect(live()).toBe(500);
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(958);
+    expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(next.shots);
+    await click('看现在');
+    expect(live()).toBe(525);
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="回看下一帧"]')!.click());
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(1000);
+    await click('看改前');
+    expect(live()).toBe(500);
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(1000);
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="回看上一帧"]')!.click());
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(958);
+    await click('采纳历史');
+    expect(live()).toBeUndefined();
+    expect(host.textContent).not.toContain('取回旧动作');
+    expect(host.textContent).not.toContain('麻袋');
+  } finally { await act(async () => root.unmount()); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
 
 it('drops a previous confirmation on failed record switch, page change and a late preview of another Shot scope', async () => {
   const shotId = crypto.randomUUID();

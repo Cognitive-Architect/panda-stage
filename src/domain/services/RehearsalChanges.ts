@@ -109,7 +109,7 @@ function isPartArtworkSlot(path: readonly RehearsalSelector[]): boolean {
     fieldOf(path[5]) === 'partImages' && fieldOf(path[6]) !== undefined;
 }
 
-function structuralChanges(left: unknown, right: unknown, path: RehearsalSelector[]) {
+export function structuralChanges(left: unknown, right: unknown, path: RehearsalSelector[]) {
   const changes: RehearsalChange[] = [];
   function diff(a: unknown, b: unknown, path: RehearsalSelector[]): void {
     if (Object.is(a, b)) return;
@@ -214,6 +214,10 @@ export function rehearsalChanges(
       diff(baseSubtitleStyles, draftSubtitleStyles, [{ field: 'subtitleStyles' }]);
     }
   }
+  return withRehearsalSemantics(base, draft, changes);
+}
+
+export function withRehearsalSemantics(base: Project, draft: Project, changes: RehearsalChange[]) {
   return changes.map(change => {
     const beforeCtx = rehearsalSemanticContext(base, change.path);
     const afterCtx = rehearsalSemanticContext(draft, change.path);

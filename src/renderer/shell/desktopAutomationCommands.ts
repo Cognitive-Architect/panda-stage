@@ -533,6 +533,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             conflicts: result.conflicts };
         });
         return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
+          ...(saved.savedPerformance && reversed.project !== current.project && !reversed.conflicts.length &&
+            { savedTake: saved }),
           ...(selection && { selection }), selections: directorSelections(saved, current.project),
           ...(action.kind === 'reverse' && reversed.conflicts.length && {
             keyConflicts: directorKeyConflictValues(current.project, saved, reversed.conflicts),

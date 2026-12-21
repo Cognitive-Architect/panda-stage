@@ -18,9 +18,64 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
+import { savedPerformances } from '../../src/main/services/saved-performances';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { prepareDirectorReview, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
-import { buildProject } from '../unit/domain/testProject';
+import { buildProject, IDS } from '../unit/domain/testProject';
+
+it('records only a committed save, and a full history disk cannot invalidate the saved project', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-save-'));
+  try {
+    const failures: unknown[] = [];
+    const observed: number[] = [];
+    const project = buildProject();
+    const projects = new ProjectService({ onProjectSaved: (_root, next, _revision, context) => {
+      if (context?.previous && savedPerformances(context.previous, next, 10).length) {
+        observed.push(context.previous.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x);
+        throw new Error('not enough space to save history');
+      }
+    }, onPostSaveError: error => failures.push(error) });
+    const root = path.join(folder, 'landing.pandastage');
+    await mkdir(root);
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(project));
+    const bag = project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+    await projects.save(root, project);
+    bag.x += 37;
+    await projects.save(root, project);
+    expect((await projects.open(root)).project.shots[0]!.layers.find(row => row.id === bag.id)?.x).toBe(537);
+    expect(observed).toEqual([500]);
+    expect(failures).toHaveLength(1);
+    await expect(projects.save(root, { ...project, id: randomUUID() })).rejects.toThrow();
+    expect(observed).toEqual([500]);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('keeps recent saved motion by shot across reopen, separate from rehearsals and from copies', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-performance-'));
+  try {
+    const root = path.join(folder, '手调.pandastage');
+    const sibling = path.join(folder, '副本.pandastage');
+    await mkdir(root);
+    await mkdir(sibling);
+    const before = buildProject();
+    const next = structuredClone(before);
+    next.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.x += 33;
+    const writer = createDirectorReviewStore(folder);
+    for (const time of [1300, 2100, 1700]) {
+      await writer.save(before.id, root, savedPerformances(before, next, time)[0]!);
+    }
+    const reader = createDirectorReviewStore(folder);
+    const list = (cursor?: string) => reader.list(before.id, root, cursor, 2, IDS.shot);
+    const page = await list();
+    expect(page.reviews.map(item => item.status === 'recorded' && item.savedPerformance?.savedAt)).toEqual([2100, 1700]);
+    expect((await list(page.nextReviewId!)).reviews).toMatchObject([{ savedPerformance: { savedAt: 1300 } }]);
+    const id = page.reviews[0]!.reviewId;
+    expect((await reader.get(before.id, root, id)).savedPerformance?.layerId).toEqual(IDS.layerAsset);
+    expect((await reader.list(before.id, root)).reviews).toEqual([]);
+    expect((await reader.list(before.id, root, undefined, 2, randomUUID())).reviews).toEqual([]);
+    await expect(reader.get(before.id, sibling, id)).rejects.toThrow();
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
 
 it('reads a durable review after reopening and reverses only its unchanged fields through native Undo', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-director-'));

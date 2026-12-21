@@ -763,7 +763,7 @@ export function CanvasStage({
     curveDraft?.revision === snapshot?.revision && curveDraft?.shotId === currentShotId &&
     curveDraft?.layerId === selectedLayerId ? curveDraft : null;
   const effectivePreviewTimeMs = activeDirectPropertyPreview ? actionPreviewTimeMs ?? timelineUi.currentTimeMs
-    : activeScenePreview ? 0
+    : activeScenePreview ? (activeScenePreview.followPlayhead ? timelineUi.currentTimeMs : 0)
     : activeCurveDraft?.timeMs ??
       activeCameraCurveDraft?.timeMs ??
       timelineUi.currentTimeMs;
@@ -2891,8 +2891,9 @@ export function CanvasStage({
                   pointerEvents: 'none',
                 }}
               >
-                {activeScenePreview.placeLayer ? '草稿布景' : '自动布景只读预览'} · {activeScenePreview.previewShotName}（
-                {activeScenePreview.shotIndex + 1}/{activeScenePreview.shotCount}）
+                {activeScenePreview.followPlayhead ? activeScenePreview.previewShotName :
+                  <>{activeScenePreview.placeLayer ? '草稿布景' : '自动布景只读预览'} · {activeScenePreview.previewShotName}（
+                    {activeScenePreview.shotIndex + 1}/{activeScenePreview.shotCount}）</>}
               </div>
             ) : null}
             {compositionError ? <p role="alert">{compositionError}</p> : null}
@@ -3657,7 +3658,7 @@ export function CanvasStage({
                             effects={activeEffects?.layerId === layer.id ? activeEffects.effects : layer.visualEffects}
                             pinWarp={pinWarp}
                             pinWarpEditing={pinWarpEditing}
-                            selected={selectedLayerIds.includes(layer.id)}
+                            selected={!activeScenePreview?.followPlayhead && selectedLayerIds.includes(layer.id)}
                             visualSourceKeys={
                               temporalCanvasModel?.visualSourceKeysByLayer.get(
                                 layer.id,

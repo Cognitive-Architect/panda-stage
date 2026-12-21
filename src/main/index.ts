@@ -43,6 +43,8 @@ import { resolveMediaToolPaths } from './services/production-resources';
 import { runPackagedGateA } from './gate-a-runner';
 import { registerProjectIpcHandlers } from './ipc/register-project-ipc-handlers';
 import { ProjectService } from './services/ProjectService';
+import { createDirectorReviewStore } from './ipc/desktop-automation-director';
+import { savedPerformances } from './services/saved-performances';
 import { registerRecoveryIpcHandlers } from './ipc/register-recovery-ipc-handlers';
 import { AutosaveService } from './services/AutosaveService';
 import { RecoveryService } from './services/RecoveryService';
@@ -538,6 +540,7 @@ async function initialize(): Promise<void> {
       }
     },
   });
+  const performances = createDirectorReviewStore(app.getPath('userData'));
   projectService = new ProjectService({
     coordinator: projectOperationCoordinator,
     pathService,
@@ -580,6 +583,12 @@ async function initialize(): Promise<void> {
             project,
             revision,
           );
+        }
+      }
+      if (context?.source === 'explicit-save' && context.previous) {
+        for (const saved of savedPerformances(context.previous, project, Date.now())) {
+          await performances.save(project.id, projectRoot, saved).catch(error =>
+            console.error('Could not save the performance history entry.', error));
         }
       }
     },

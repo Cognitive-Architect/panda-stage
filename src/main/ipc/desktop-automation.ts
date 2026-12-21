@@ -2457,7 +2457,7 @@ export async function startDesktopAutomation(options: {
             return;
           }
           if (action.kind === 'list') {
-            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit).then(
+            void directorReviews.list(command.session.projectId, scope.root, action.afterReviewId, action.limit, action.savedShotId).then(
               data => reply({ ok: true, data }), () => reply(failure('COMMAND_FAILED', 'The Project review list is unavailable.')),
             );
             return;

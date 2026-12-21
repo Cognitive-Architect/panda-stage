@@ -8,6 +8,19 @@
   border-radius: 8px;
 }
 .rehearsal-workbench::backdrop { background: rgb(0 0 0 / 56%); }
+.rehearsal-workbench:has(> [data-saved-history]) {
+  margin: 80px 8px auto auto;
+  padding: 10px;
+  inline-size: min(264px, 38vw);
+  max-block-size: calc(100vh - 96px);
+}
+.rehearsal-workbench:has(> [data-saved-history])::backdrop { background: transparent; }
+.rehearsal-workbench:has(> [data-saved-history]) > :not(header, [data-saved-history]) { display: none; }
+.rehearsal-workbench [data-saved-history] .rehearsal-workbench-row {
+  justify-content: space-between;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--ui-color-border);
+}
 .rehearsal-workbench header, .rehearsal-workbench-row, .rehearsal-workbench-edit {
   display: flex;
   align-items: center;

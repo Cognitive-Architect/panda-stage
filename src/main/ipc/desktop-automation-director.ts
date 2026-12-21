@@ -124,28 +124,36 @@ export function createDirectorReviewStore(userData: string) {
     } finally { await handle.close(); }
   }
   return {
-    async list(projectId: string, root: string, afterReviewId?: string, limit = 10) {
+    async list(projectId: string, root: string, afterReviewId?: string, limit = 10, savedShotId?: string) {
       const base = await directory(projectId, root);
       const names = await readdir(base, { withFileTypes: true }).catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
         throw error;
       });
-      const ids = names.flatMap(entry => {
+      const records = names.flatMap(entry => {
         if (!entry.isFile() || !entry.name.endsWith('.json')) return [];
-        const id = entry.name.slice(0, -5);
-        return reviewIdPattern.test(id) && (!afterReviewId || id > afterReviewId) ? [id] : [];
-      }).sort();
-      const selected = ids.slice(0, limit);
-      const reviews = await Promise.all(selected.map(async reviewId => {
+        const stem = entry.name.slice(0, -5);
+        if (!savedShotId) return reviewIdPattern.test(stem) && (!afterReviewId || stem > afterReviewId)
+          ? [{ id: stem, file: entry.name }] : [];
+        const [shot, date, id, extra] = stem.split('.');
+        return shot === savedShotId && id && reviewIdPattern.test(id) && date && /^\d{16}$/u.test(date) && !extra
+          ? [{ id, file: entry.name }] : [];
+      }).sort((a, b) => a.file < b.file ? -1 : a.file === b.file ? 0 : 1);
+      if (savedShotId) records.reverse();
+      const cursor = savedShotId && afterReviewId ? records.findIndex(row => row.id === afterReviewId) + 1 : 0;
+      const selected = records.slice(cursor, cursor + limit);
+      const reviews = await Promise.all(selected.map(async ({ id: reviewId, file }) => {
         try {
-          const receipt = await readReceipt(path.join(base, reviewId + '.json'), reviewId);
+          const receipt = await readReceipt(path.join(base, file), reviewId);
+          if (savedShotId && !receipt.shotIds.includes(savedShotId)) throw new Error('Wrong shot.');
           return { status: 'recorded' as const, reviewId, title: receipt.title, shotIds: receipt.shotIds,
+            ...(receipt.savedPerformance && { savedPerformance: receipt.savedPerformance }),
             changedProperties: receipt.changes.length, capture: receipt.capture, ...(receipt.revisionOf && { revisionOf: receipt.revisionOf }),
             ...(receipt.confirmedRehearsal && { confirmedRehearsal: receipt.confirmedRehearsal }),
             ...(receipt.deferredRehearsalBeats && { deferredShotIds: [...new Set(receipt.deferredRehearsalBeats.map(row => row.shotId))] }) };
         } catch { return { status: 'unavailable' as const, reviewId }; }
       }));
-      return { reviews, nextReviewId: ids.length > selected.length ? selected.at(-1) ?? null : null };
+      return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null };
     },
     async retainStill(projectId: string, root: string, receipt: DirectorReceipt, comparisonJobId: string,
       input: { shotId: string; shotTimeMs: number; before: Uint8Array; after: Uint8Array }) {
@@ -190,7 +198,13 @@ export function createDirectorReviewStore(userData: string) {
       } catch { return undefined; }
     },
     async save(projectId: string, root: string, receipt: DirectorReceipt) {
-      const file = await filename(projectId, root, receipt.id);
+      const original = await filename(projectId, root, receipt.id);
+      let file = original;
+      if (receipt.savedPerformance) {
+        const shotId = z.uuid().parse(receipt.shotIds[0]);
+        const date = z.int().nonnegative().parse(receipt.savedPerformance.savedAt);
+        file = path.join(path.dirname(original), [shotId, String(date).padStart(16, '0'), path.basename(original)].join('.'));
+      }
       const data = serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES);
       if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new Error('Review receipt is too large.');
       await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -205,7 +219,17 @@ export function createDirectorReviewStore(userData: string) {
       } finally { await unlink(temp).catch(() => undefined); }
     },
     async get(projectId: string, root: string, reviewId: string) {
-      return readReceipt(await filename(projectId, root, reviewId), reviewId);
+      const file = await filename(projectId, root, reviewId);
+      try { return await readReceipt(file, reviewId); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        const base = path.dirname(file);
+        const saved = (await readdir(base)).filter(name => name.endsWith('.' + path.basename(file)));
+        if (saved.length !== 1) throw error;
+        const receipt = await readReceipt(path.join(base, saved[0]!), reviewId);
+        if (!receipt.savedPerformance || !saved[0]!.startsWith(receipt.shotIds[0] + '.')) throw error;
+        return receipt;
+      }
     },
   };
 }
