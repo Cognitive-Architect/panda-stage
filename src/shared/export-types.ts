@@ -9,6 +9,7 @@ import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline
 import { ExportPreparationCameraModeSchema, type ExportScope, type PngSequenceOptions } from './export-preparation-types';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportAudioClipInputSchema } from './audio-mix-types';
+import { IdleModeSchema } from './export-idle';
 import { ExportOutputFpsSchema, ExportRenderSettingsSchema } from './export-output-profile';
 import { EXPORT_VIDEO_FRAME_CACHE_LIMIT } from './export-video-frame-cache';
 import { ExportObservationRegionSchema, observationRegionFits } from './desktop-frame-observation';
@@ -343,6 +344,8 @@ export const ExportCancelResponseSchema = z
 export const ExportJobUpdateSchema = z
   .object({
     jobId: JobIdSchema,
+    drawing: z.strictObject({ mode: IdleModeSchema, workers: z.int().min(1).max(3), drawn: z.int().nonnegative(),
+      fps: z.number().positive().optional(), remainingSeconds: z.int().positive().optional() }).optional(),
     attemptId: z.uuid().optional(),
     snapshotId: z.uuid().optional(),
     status: ExportJobStatusSchema,

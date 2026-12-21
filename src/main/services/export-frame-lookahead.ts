@@ -23,27 +23,35 @@ interface Prediction {
 /** At most one pending drawing per window. Only the ordered writer consumes
  * these predictions. A skipped or failed prediction reverts to ordinary draws. */
 export class ExportFrameLookahead {
-  private readonly helpers: FrameRenderer[];
+  private readonly helpers: FrameRenderer[] = [];
   private readonly ready = new Set<FrameRenderer>();
   private readonly pending: Prediction[] = [];
   private closed = false;
   private primaryReadback?: Promise<void>;
 
   constructor(worker: FrameRenderer, private readonly jobId: string,
-    private readonly signal: AbortSignal, load: (renderer: FrameRenderer) => Promise<unknown>, extra?: FrameRenderer) {
-    this.helpers = extra && extra !== worker ? [worker, extra] : [worker];
+    private readonly signal: AbortSignal, private readonly load: (renderer: FrameRenderer) => Promise<unknown>, extra?: FrameRenderer) {
     signal.addEventListener('abort', this.close, { once: true });
-    for (const helper of this.helpers) void this.prepare(helper, load).catch(this.close);
+    this.addHelper(worker);
+    if (extra) this.addHelper(extra);
   }
 
-  private async prepare(helper: FrameRenderer, load: (renderer: FrameRenderer) => Promise<unknown>) {
+  addHelper(helper: FrameRenderer) {
+    if (this.closed || this.helpers.length >= 2 || this.helpers.includes(helper)) return;
+    this.helpers.push(helper);
+    void this.prepare(helper).catch(this.close);
+  }
+
+  private async prepare(helper: FrameRenderer) {
     await helper.prepareJob?.('formal');
     if (this.closed) return;
-    await load(helper);
+    await this.load(helper);
     if (!this.closed) this.ready.add(helper);
   }
 
   get holdsPrimary() { return !!this.primaryReadback || this.pending.some(row => row.primary); }
+  get hasPending() { return this.pending.length !== 0; }
+  get workers() { return this.closed ? 1 : this.ready.size + 1; }
   get canDrawTwoAhead() { return !this.closed && this.ready.size === 2; }
   drainPrimary() { return this.primaryReadback; }
 

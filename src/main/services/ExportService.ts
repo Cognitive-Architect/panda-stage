@@ -1,5 +1,6 @@
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { ExportFrameLookahead, scheduleFrameHelper } from './export-frame-lookahead';
+import { trackDrawingProgress } from './drawing-progress';
 import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
@@ -158,6 +159,7 @@ export interface FullProbeMediaAdapter {
 
 export interface ExportJobRecord {
   jobId: string;
+  drawing?: ExportJobUpdate['drawing'];
   attemptId?: string;
   snapshotId?: string;
   status: ExportJobStatus;
@@ -541,6 +543,17 @@ export class ExportService {
   subscribe(listener: JobListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  setDrawingMode(jobId: string, mode: NonNullable<ExportJobUpdate['drawing']>['mode']): boolean {
+    const record = this.jobs.get(jobId);
+    if (this.activeJob?.jobId !== jobId || !record?.drawing || record.status !== 'running' ||
+        record.completedFrames >= record.totalFrames) return false;
+    if (mode !== record.drawing.mode) {
+      record.drawing = { mode, workers: record.drawing.workers, drawn: record.drawing.drawn };
+      this.emit(record);
+    }
+    return true;
   }
 
   cancelJob(jobId: string): boolean {
@@ -2554,11 +2567,17 @@ export class ExportService {
     const pendingWrites = new Set<Promise<void>>();
     let lastFrameUpdate = -Infinity;
     let announcedBackpressure = false;
+    const pace = trackDrawingProgress(record.totalFrames);
+    let drawn = 0;
     const frameUpdate = (force = false) => {
       if (!schedule?.coalesceFrameUpdates) { this.emit(record); return; }
       const now = performance.now();
       if (!force && now - lastFrameUpdate < 100) return;
       lastFrameUpdate = now;
+      if (record.drawing) {
+        const { workers, mode } = record.drawing;
+        record.drawing = { workers, mode, drawn, ...pace(now, record.completedFrames, drawn, workers) };
+      }
       this.emit(record);
     };
 
@@ -2582,7 +2601,10 @@ export class ExportService {
     const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
     const helperFor = (slot: 1 | 2) => project && schedule?.needsFrame && this.drawingHelper
       ? scheduleFrameHelper(() => this.drawingHelper?.(project, slot), this.renderer, config.fps) : undefined;
-    const checkHelper = helperFor(1);
+    let checkHelper = helperFor(1);
+    let checkExtra = helperFor(2);
+    let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] = 'full';
+    if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
     let lookahead: ExportFrameLookahead | undefined;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
@@ -2706,14 +2728,32 @@ export class ExportService {
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
+          // Finish queued frames before changing the window count. The
+          // current segment, writer, progress and frozen input stay intact.
+          if (record.drawing && record.drawing.mode !== mode && !lookahead?.hasPending) {
+            lookahead?.close();
+            await lookahead?.drainPrimary();
+            lookahead = undefined;
+            mode = record.drawing.mode;
+            checkHelper = mode === 'quiet' ? undefined : helperFor(1);
+            checkExtra = mode === 'full' ? helperFor(2) : undefined;
+          }
           const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
           if (turn) { await turn; rendererLoaded = false; }
           if (!lookahead && checkHelper) {
             const remaining = record.totalFrames - record.completedFrames;
             const helper = checkHelper(remaining);
-            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal,
-              loadProject, helperFor(2)?.(remaining));
+            if (helper) lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
           }
+          if (lookahead && checkExtra && mode === record.drawing?.mode) {
+            const extra = checkExtra(record.totalFrames - record.completedFrames);
+            if (extra) {
+              lookahead.addHelper(extra);
+              checkExtra = undefined;
+            }
+          }
+          const workers = lookahead?.workers ?? 1;
+          if (record.drawing && record.drawing.workers !== workers) record.drawing = { ...record.drawing, workers };
           if (!rendererLoaded) {
             await ensureRendererLoaded();
             record.phase = 'rendering';
@@ -2731,7 +2771,7 @@ export class ExportService {
                 shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs };
             }
           };
-          const prediction = lookahead && predict(nextFrame);
+          const prediction = lookahead && (!record.drawing || mode === record.drawing.mode) ? predict(nextFrame) : undefined;
           const capturing = lookahead ? lookahead.capture(request, this.renderer, prediction,
             prediction && lookahead.canDrawTwoAhead ? predict(following) : undefined) : this.renderer.renderFrame(request);
           if (project && activeVideoSupply && nextFrame && 'shotId' in nextFrame && typeof nextFrame.shotId === 'string' &&
@@ -2742,6 +2782,7 @@ export class ExportService {
             );
           }
           const rendered = await capturing;
+          drawn++;
           schedule?.captureCompleted?.(request.shotId);
           if (timing) timing.renderRoundTripMs += performance.now() - before;
           this.throwIfCancelled(active);
@@ -2838,6 +2879,7 @@ export class ExportService {
       }
       throw error;
     } finally {
+      delete record.drawing;
       lookahead?.close();
       await lookahead?.drainPrimary();
       await activeVideoSupply?.stopReadAhead();
@@ -3010,6 +3052,7 @@ export class ExportService {
     }
     const update: ExportJobUpdate = {
       jobId: record.jobId,
+      ...(record.drawing && { drawing: record.drawing }),
       ...(record.attemptId ? { attemptId: record.attemptId } : {}),
       ...(record.snapshotId ? { snapshotId: record.snapshotId } : {}),
       status: record.status,

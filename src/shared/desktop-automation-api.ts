@@ -58,7 +58,7 @@ import { ExportCacheActionSchema } from './export-cache';
 import { DerivativeSchema } from './export-review';
 import { QueueActionSchema, QueueSubmissionSchema } from './export-queue';
 import { DeliveryProvenanceActionSchema } from './delivery-provenance';
-import { IdleRenderActionSchema } from './export-idle';
+import { IdleModeSchema, IdleRenderActionSchema } from './export-idle';
 import { DesktopDirectorCommandSchema, DirectorReceiptSchema } from './desktop-automation-director-api';
 import { DesktopSeriesCommandSchema } from './desktop-automation-series-api';
 import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSilhouetteProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
@@ -1619,6 +1619,7 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),
     parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
   z.strictObject({ name: z.literal('export.start'), ...Scene, jobId: z.uuid(), retry: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('export.mode'), ...Scene, jobId: z.uuid(), mode: IdleModeSchema }),
   z.strictObject({ name: z.literal('job.status'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);

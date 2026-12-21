@@ -127,6 +127,12 @@ button.export-task-hide[data-ui-button][data-ui-variant='secondary']:hover:not(:
   animation: export-task-copy-in 140ms ease-out both;
 }
 
+.export-drawing-mode {
+  margin-inline-end: auto;
+  min-width: 72px;
+  font: var(--ui-font-secondary);
+}
+
 .export-task-progress {
   display: grid;
   min-width: 0;

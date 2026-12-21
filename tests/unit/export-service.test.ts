@@ -699,10 +699,14 @@ describe('ExportService', () => {
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 5]);
   });
 
-  it.each([2, 3])('uses %i renderers for straight cuts and retains each occurrence and frame in order', async count => {
+  it.each([[2, false, false], [3, false, false], [3, true, false], [3, false, true]] as const)(
+    'uses %i renderers for straight cuts, live switch %s, late helper %s, in order', async (count, toggle, late) => {
+    const modes: string[] = [];
+    let jobId = '';
     const [primary, ...helpers] = Array.from({ length: count }, () => {
       const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
       renderer.renderFrame = async request => {
+        jobId = request.jobId;
         renderer.requests.push(request);
         return { ...request, width: 2, height: 2, rgbaAttemptId: request.rgbaAttemptId!,
           rgbaBytes: new Uint8Array(16).fill(request.frameIndex) };
@@ -713,7 +717,19 @@ describe('ExportService', () => {
     const received: number[] = [];
     const adapter = Object.assign(new MemoryMediaAdapter(fs), {
       encodeRawVideoStream: vi.fn<NonNullable<FullProbeMediaAdapter['encodeRawVideoStream']>>(async (request, stream) => {
-        for await (const bytes of stream) for (let i = 0; i < bytes.length; i += 16) received.push(bytes[i]);
+        for await (const bytes of stream) for (let i = 0; i < bytes.length; i += 16) {
+          received.push(bytes[i]);
+          if (!toggle) continue;
+          const mode = bytes[i] === 6 ? 'quiet' : bytes[i] === 19 ? 'balanced' : bytes[i] === 34 ? 'full' : undefined;
+          if (mode) {
+            expect(service.setDrawingMode('unrelated', mode)).toBe(false);
+            expect(service.setDrawingMode(jobId, mode)).toBe(true);
+          }
+          if ([14, 29, 44].includes(bytes[i])) {
+            const state = service.getJob(jobId)?.drawing;
+            modes.push(state?.mode + '/' + state?.workers);
+          }
+        }
         fs.stagingFiles.set(request.outputPath, 'encoded');
       }),
     });
@@ -730,12 +746,21 @@ describe('ExportService', () => {
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
       outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
     }, media: [] } as unknown as FrozenExportInput;
-    const service = new ExportService(primary!, fs, adapter, undefined, undefined, undefined, (_, slot) => helpers[slot - 1]);
+    let extraChecks = 0;
+    const service = new ExportService(primary!, fs, adapter, undefined, undefined, undefined, (_, slot) => {
+      if (slot === 2 && late && ++extraChecks === 1) return undefined;
+      return helpers[slot - 1];
+    });
     await service.startFormalExport(input, async () => undefined).completion;
+    if (late) expect(extraChecks).toBe(2);
     expect(received).toEqual(Array.from({ length: 96 }, (_, i) => i));
     for (const helper of helpers) {
       expect(helper.requests.length).toBeGreaterThan(0);
-      expect(helper.releasedJobs).toHaveLength(1);
+      expect(helper.releasedJobs.length).toBeGreaterThan(0);
+    }
+    if (toggle) {
+      expect(modes).toEqual(['quiet/1', 'balanced/2', 'full/3']);
+      expect(service.setDrawingMode(jobId, 'quiet')).toBe(false);
     }
     const requests = [primary!, ...helpers].flatMap(window => window.requests).sort((a, b) => a.frameIndex - b.frameIndex);
     expect(requests).toHaveLength(96);

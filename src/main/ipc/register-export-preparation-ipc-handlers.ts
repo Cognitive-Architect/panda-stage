@@ -20,7 +20,7 @@ interface ExportPreparationIpcDependencies {
   resources?: {
     getCurrentProjectSnapshot: ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
     idle: Pick<IdleRenderService, 'command'>;
-    exporter: Pick<ExportService, 'manageExportCache'>;
+    exporter: Pick<ExportService, 'manageExportCache' | 'setDrawingMode'>;
   };
   queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
   chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
@@ -42,10 +42,15 @@ export function registerExportPreparationIpcHandlers(
     const contract = exportPreparationInvoke.resources;
     assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
     const request = contract.request.parse(raw);
-    const { projectRoot: root, projectId, openInstanceId: instanceId, revision } = request.context;
     const error = (problem: 'STALE' | 'BUSY' | 'UNAVAILABLE') => contract.response.parse({ kind: 'error', problem });
     if (!resources) return error('UNAVAILABLE');
     try {
+      // Like cancellation, this belongs to the frozen job, even after an
+      // edit or a project switch. It cannot alter the open project.
+      if (request.operation === 'drawing') return contract.response.parse({
+        kind: 'drawing', accepted: resources.exporter.setDrawingMode(request.jobId, request.mode),
+      });
+      const { projectRoot: root, projectId, openInstanceId: instanceId, revision } = request.context;
       const current = resources.getCurrentProjectSnapshot(root);
       if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId ||
           current.revision !== revision) return error('STALE');

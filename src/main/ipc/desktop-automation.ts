@@ -2163,7 +2163,8 @@ export async function startDesktopAutomation(options: {
           root => jobs.cache(command.action, root, command.session.projectId));
         return;
       }
-      if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'observe.clip' || command.name === 'project.save-as') {
+      if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'export.mode' ||
+        command.name === 'observe.clip' || command.name === 'project.save-as') {
         const jobs = options.exportJobs;
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,

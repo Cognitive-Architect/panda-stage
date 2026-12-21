@@ -33,8 +33,9 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     return { jobId: randomUUID(), status: 'running' as const };
   });
   const getActiveJobId = vi.fn<() => string | null>(() => null);
+  const setDrawingMode = vi.fn(() => true);
   const jobs = createDesktopExportJobs(preparation,
-    { getActiveJobId, estimateReuse, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, snapshot);
+    { getActiveJobId, setDrawingMode, estimateReuse, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, snapshot);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 4 };
   const parameters = { session, expectedRevision: 3 };
   const request = (raw: unknown) => {
@@ -43,7 +44,7 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     return jobs.request(command, root);
   };
   const status = (jobId: string) => request({ name: 'job.status', jobId });
-  return { root, project, request, status, parameters, session, preparation, start, getActiveJobId,
+  return { root, project, request, status, parameters, session, preparation, start, getActiveJobId, setDrawingMode,
     changeRevision: () => { revision += 1; } };
 }
 
@@ -62,6 +63,11 @@ describe('CLI over formal export preparation (native renderer start observed at 
     expect(h.start).not.toHaveBeenCalled();
     h.request({ name: 'export.start', jobId, session: h.session });
     await vi.waitFor(() => expect(h.start).toHaveBeenCalledTimes(1));
+    const native = await h.start.mock.results[0]!.value;
+    const speed = { name: 'export.mode', jobId, session: h.session, mode: 'quiet' };
+    await vi.waitFor(() => expect(h.request(speed)).toMatchObject({ ok: true, data: { accepted: true } }));
+    expect(h.setDrawingMode).toHaveBeenCalledWith(native.jobId, 'quiet');
+    expect(h.request({ ...speed, session: { ...h.session, instanceId: 8 } })).toMatchObject({ ok: false });
   });
 
   it('keeps optional estimates separate from actual receipts and leaves failures exportable', async () => {

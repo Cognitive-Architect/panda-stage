@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { ProductionCheck } from '../../shared/export-production-check';
 import { Button, IconButton, PanelSurface } from '../ui';
-import type { ExportJobPhase } from '../../shared/export-types';
+import type { ExportJobPhase, ExportJobUpdate } from '../../shared/export-types';
 import type { ExportPreparationCameraMode, PngSequenceOptions } from '../../shared/export-preparation-types';
 import { shouldShowExportFrameProgress } from './exportTaskState';
 
@@ -34,6 +34,7 @@ export interface ExportTaskIssueView {
 
 export interface ExportTaskState {
   status: ExportTaskStatus;
+  drawing?: ExportJobUpdate['drawing'];
   attemptId?: string;
   jobId?: string;
   snapshotId?: string;
@@ -245,13 +246,15 @@ export function ExportTaskSurface({
           <div className="export-task-progress">
             <span
               key={statusKey}
-              aria-live="polite"
+              aria-live={task.drawing?.remainingSeconds ? 'off' : 'polite'}
               className="export-task-status"
               role="status"
             >
-              {statusText}
+              {task.status === 'running' && task.drawing?.remainingSeconds
+                ? `画面约剩 ${task.drawing.remainingSeconds} 秒` : statusText}
             </span>
-            <span className="export-task-progress-count">
+            <span className="export-task-progress-count" title={task.drawing
+              ? `新画 ${task.drawing.drawn} 帧${task.drawing.fps ? ' · ' + task.drawing.fps + ' 帧/秒' : ''}` : undefined}>
               {task.completedFrames.toLocaleString()} /{' '}
               {task.totalFrames.toLocaleString()} 帧 · {progress}%
             </span>
@@ -324,6 +327,16 @@ export function ExportTaskSurface({
         isFailed ||
         isCancelled ? (
           <div className="export-task-actions">
+            {task.status === 'running' && task.jobId && task.drawing && hasFrameProgress && task.completedFrames < task.totalFrames &&
+              <select aria-label="导出速度" className="export-drawing-mode" value={task.drawing.mode}
+                title={`目前使用 ${task.drawing.workers} 路绘制`}
+                onChange={event => {
+                  const mode = event.currentTarget.value as NonNullable<ExportJobUpdate['drawing']>['mode'];
+                  void window.pandaStage.exportPreparation.resources({ operation: 'drawing', jobId: task.jobId!, mode })
+                    .catch(() => undefined);
+                }}>
+                <option value="quiet">安静</option><option value="balanced">均衡</option><option value="full">全速</option>
+              </select>}
             {prepared && <>
               <Button onClick={onCancel} variant="secondary">取消</Button>
               <Button onClick={onRetrySameSnapshot} variant="primary">开始导出</Button>

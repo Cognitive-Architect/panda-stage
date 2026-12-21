@@ -47,7 +47,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
         setCache(reply.data);
         if (command.action.kind === 'clear') setIdle({ phase: 'inactive' });
         if (reply.data.failed) setProblem('部分缓存文件正在使用，请稍后再试。');
-      } else setProblem(problems[reply.problem]);
+      } else if (reply.kind === 'error') setProblem(problems[reply.problem]);
     } catch { if (id === serial.current) setProblem(problems.UNAVAILABLE); }
     finally { if (!poll && id === serial.current) setPending(false); }
   }, [projectRoot, projectId, openInstanceId, revision]);
