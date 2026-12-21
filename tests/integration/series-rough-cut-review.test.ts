@@ -429,12 +429,21 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(repairPlan.continuation).toMatchObject({ hasConflicts: false, changed: true });
     expect(await readFile(file)).toEqual(lostAudioBytes);
     await writeFile(repairPath, spliceBytes); // Existing path alone is not authoritative.
-    await expect(work.command({ kind: 'preview-continue', value: repairValue })).rejects.toThrow('补录文件不可用');
+    expect((await work.command({ kind: 'preview-continue', value: repairValue })).continuation)
+      .toMatchObject({ changed: false, hasConflicts: true, rows: expect.arrayContaining([
+        expect.objectContaining({ targetId: loneSaved.shots[0]!.dialogues[0]!.id, status: 'conflict',
+          details: expect.arrayContaining([expect.stringContaining('补录文件不可用')]) }),
+      ]) });
     expect(await readFile(file)).toEqual(lostAudioBytes);
     await rm(repairPath);
     const unlinked = await inspectVoice();
     expect(unlinked.editing!.recordings).not.toContainEqual(expect.objectContaining({ id: repair.id }));
-    await expect(work.command({ kind: 'preview-continue', value: repairValue })).rejects.toThrow('补录文件不可用');
+    expect((await work.command({ kind: 'preview-continue', value: repairValue })).continuation)
+      .toMatchObject({ changed: false, hasConflicts: true, rows: expect.arrayContaining([
+        expect.objectContaining({ targetId: loneSaved.shots[0]!.dialogues[0]!.id, status: 'conflict',
+          details: expect.arrayContaining([expect.stringContaining('补录文件不可用')]) }),
+      ]) });
+    expect(await readFile(file)).toEqual(lostAudioBytes);
     await work.command({ kind: 'continue', value: repairValue });
     await work.settled(batch.batchId);
     expect(await readFile(file)).toEqual(lostAudioBytes);
