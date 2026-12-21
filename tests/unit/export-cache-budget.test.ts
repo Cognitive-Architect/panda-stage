@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -65,6 +65,24 @@ it('keeps a recent high-numbered slot after shrinking and persists a zero segmen
   await reopened.manage({ kind: 'configure', policy: { ...policy, segmentMiB: 0 } }, 'test');
   expect(await new ExportCacheBudget(root).plan()).toMatchObject({ slotLimit: 0 });
   expect(await recent.available()).toBe(false);
+});
+
+it('keeps a chapter-sized edition without spending the low-space reserve', async () => {
+  const { source, root, cache } = await fixture();
+  const owner = cacheOwner('C:/film', 'chapter');
+  const folder = path.join(root, 'edition');
+  await mkdir(folder, { recursive: true });
+  // 160.875 s at the standard 720p delivery preset on the original episode.
+  const bytes = 89_211_009;
+  await truncate(source, bytes);
+  const entry = new EncodedExportCheckpoint(folder, 'chapter-mix', undefined, owner);
+  expect(await entry.retain(source, new AbortController().signal, true)).toBe(true);
+  expect(await cache.manage({ kind: 'inspect' }, owner)).toMatchObject({ projectBytes: bytes });
+  const plan = planCacheWrites({ profile: 'balanced' }, 512 * 1024 * 1024);
+  expect(plan).toMatchObject({ writable: true, trackWriteBytes: 92 * 1024 * 1024, writes: 0 });
+  const small = planCacheWrites({ profile: 'balanced' }, 456 * 1024 * 1024);
+  expect(await entry.retain(source, new AbortController().signal, true, small.trackWriteBytes)).toBe(false);
+  expect(await entry.available()).toBe(true);
 });
 
 it('keeps published files independent of private cache bytes in both directions', async () => {

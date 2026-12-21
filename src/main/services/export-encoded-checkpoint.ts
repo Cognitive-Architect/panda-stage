@@ -3,7 +3,9 @@ import { constants, createReadStream } from 'node:fs';
 import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
-const limit = 64 * 1024 * 1024;
+// One complete picture track or mixed edition. Individual GOPs have their
+// own, much smaller limit. A three-minute 4.8 Mbit/s delivery fits this slot.
+export const ENCODED_TRACK_BYTES = 128 * 1024 * 1024;
 const ttlMs = 24 * 60 * 60_000;
 const validDigest = /^[0-9a-f]{64}$/u;
 
@@ -34,11 +36,11 @@ async function stageTrack(source: string, destination: string, independent: bool
 
 /** One complete independent video track, never partial GOPs or the final user output. */
 export class EncodedExportCheckpoint {
-  constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = limit,
+  constructor(private readonly directory: string, private readonly identity: string, private readonly byteLimit = ENCODED_TRACK_BYTES,
     private readonly owner?: string, private readonly priority = false) {}
 
   /** Read-only hint for planning. Never authorizes publishing a track. */
-  static async inspect(directory: string, byteLimit = limit, includeExpired = false) {
+  static async inspect(directory: string, byteLimit = ENCODED_TRACK_BYTES, includeExpired = false) {
     const video = path.join(directory, 'silent.track');
     const marker = path.join(directory, 'silent.json');
     try {
@@ -142,7 +144,7 @@ export class EncodedExportCheckpoint {
     await unlink(pending).catch(() => {});
   }
 
-  async retain(source: string, signal: AbortSignal, independent = false): Promise<boolean> {
+  async retain(source: string, signal: AbortSignal, independent = false, writeLimit = this.byteLimit): Promise<boolean> {
     const video = path.join(this.directory, 'silent.track');
     const marker = path.join(this.directory, 'silent.json');
     // Fixed, exclusive names ensure two attempts cannot replace each other's
@@ -153,7 +155,8 @@ export class EncodedExportCheckpoint {
     let ownsMarker = false;
     try {
       const original = await lstat(source);
-      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 || original.size > this.byteLimit) return false;
+      if (!original.isFile() || original.isSymbolicLink() || original.size <= 0 ||
+          original.size > Math.min(this.byteLimit, writeLimit)) return false;
       for (const pending of [temporary, pendingMarker]) {
         const old = await lstat(pending).catch(() => undefined);
         if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);

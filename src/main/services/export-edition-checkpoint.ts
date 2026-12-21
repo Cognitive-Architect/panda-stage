@@ -26,7 +26,7 @@ export function soundtrackKey(plan: ExportAudioMixPlan,
 /** One private, expiring copy. Never open the user's previous delivery or
  * use its filename/overwrite permission. All restores still verify bytes. */
 export async function openEditionCheckpoint(cacheRoot: string, pictureKey: string, mixKey: string, owner: string,
-  writable: boolean) {
+  writable: boolean, writeLimit?: number) {
   const directory = path.join(cacheRoot, 'edition');
   const existing = async (folder: string) => {
     const stat = await lstat(folder).catch(() => undefined);
@@ -51,10 +51,10 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
       return new EncodedExportCheckpoint(directory, prior.key).restore(file, signal);
     },
     async retainSoundtrack(file: string, signal: AbortSignal) {
-      return writable && await soundtrackEntry.retain(file, signal, true);
+      return writable && await soundtrackEntry.retain(file, signal, true, writeLimit);
     },
     async retain(file: string, signal: AbortSignal) {
-      if (writable) await entry.retain(file, signal, true);
+      if (writable) await entry.retain(file, signal, true, writeLimit);
     },
   };
 }

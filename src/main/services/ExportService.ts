@@ -1705,7 +1705,7 @@ export class ExportService {
         ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
       const edition = mix && this.visualIntermediate && picture
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
-          picture.attemptIdentity, mix, owner, cachePlan?.writable === true) : undefined;
+          picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
       let restoredEdition = false;
       let reusedSoundtrack = false;
@@ -2040,7 +2040,7 @@ export class ExportService {
       if (!restoredVideo) {
         if (!segmented && !pipe) mark('encodeMs');
         if (!publishesPicture && this.visualIntermediate?.active && cachePlan?.writable !== false) {
-          await encodedToRetain?.retain(silentVideoPath, signal);
+          await encodedToRetain?.retain(silentVideoPath, signal, false, cachePlan?.trackWriteBytes);
         }
         this.throwIfCancelled(active);
       }
@@ -2124,7 +2124,7 @@ export class ExportService {
         mark('retainEditionMs');
       }
       if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
-        await encodedToRetain?.retain(silentVideoPath, signal, true);
+        await encodedToRetain?.retain(silentVideoPath, signal, true, cachePlan?.trackWriteBytes);
       }
 
       await this.cleanupDirectory(record, jobDirectory);
