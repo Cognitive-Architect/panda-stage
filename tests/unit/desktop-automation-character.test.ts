@@ -488,6 +488,22 @@ it('captures authored part tracks and places the returned shared action as a rea
   expect(apply({ kind: 'remove', eventId: placed.data.eventId })).toMatchObject({ ok: true, data: { changed: true } });
 });
 
+it('uses a source-local elbow for one actor without changing the library or silently moving animated keys', () => {
+  const { project, shotId, layerId, partIds } = buildBoneFixture(2);
+  const session = open(project);
+  const target = { shotId, layerId, partId: partIds[0]! };
+  const apply = (edit: unknown) => run({ name: 'character.part.keyframe', session, ...target,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit });
+  const pivot = { space: 'target-local', x: 162, y: 403 };
+  const read = () => run({ name: 'query', target: { kind: 'part-motion', ...target, timeMs: 0 } });
+  expect(apply({ kind: 'pivot', pivot })).toMatchObject({ ok: true });
+  expect(read()).toMatchObject({ ok: true, data: { pivot } });
+  expect(apply({ kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 79 } })).toMatchObject({ ok: true });
+  expect(apply({ kind: 'pivot', pivot: { ...pivot, x: 130 } })).toMatchObject({ ok: false });
+  expect(read()).toMatchObject({ ok: true, data: { pivot } });
+  expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(project.characters);
+});
+
 it('authors a shot-local part transform and copies a pose without addressing an action source', () => {
   const fixture = buildBoneFixture(2);
   const { shotId, layerId } = fixture;

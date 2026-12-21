@@ -100,7 +100,7 @@ import { ExportOutputConfigurationSchema } from './export-output-profile';
 import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
-import { AnimationTargetRefSchema } from '../domain/models/animationCore';
+import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
 import { SecondShakeReceiptSchema } from '../domain/ordinary-layer-performance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
@@ -814,6 +814,7 @@ const layerVisualEditStep = z.strictObject({ name: z.literal('layer.visual.edit'
   ]) });
 const characterPartKeyframeStep = z.strictObject({ name: z.literal('character.part.keyframe'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(),
   edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('pivot'), pivot: TargetLocalPivotSchema }),
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: z.partialRecord(TransformAnimationPropertySchema,
       z.number()).refine(values => Object.keys(values).length > 0) }),
     z.strictObject({ kind: z.literal('appearance'), timeMs: TimeMsSchema, visible: z.boolean().optional(),
@@ -1222,17 +1223,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('motion.template.apply'), ...MotionTemplateShape }),
   z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, allowPartial: z.boolean().optional() })
     .refine(command => Boolean(command.rules?.length || command.boneRules?.length), 'Choose a Part or Bone mapping before applying.'),
-  z.strictObject({ name: z.literal('character.part.keyframe'), ...GuardedScene, layerId: z.uuid(), partId: z.uuid(),
-    edit: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: z.partialRecord(TransformAnimationPropertySchema,
-        z.number()).refine(values => Object.keys(values).length > 0) }),
-      z.strictObject({ kind: z.literal('appearance'), timeMs: TimeMsSchema, visible: z.boolean().optional(),
-        opacity: z.number().min(0).max(1).optional() }).refine(row => row.visible !== undefined || row.opacity !== undefined),
-      z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
-      z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
-      z.strictObject({ kind: z.literal('move'), fromTimesMs: z.array(TimeMsSchema).min(1).max(100), deltaFrames: z.int() }),
-      z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
-    ]) }),
+  characterPartKeyframeStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('dialogue.schedule.apply'), ...DialogueScheduleShape, extendShotToMs: TimeMsSchema.optional() }),
   z.strictObject({ name: z.literal('mouth.cue'), ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('set'), timeMs: TimeMsSchema, state: MouthCueStateSchema }),
