@@ -1042,8 +1042,8 @@ export function ProductPreviewOverlay({
     displayedShot,
     previewDegraded,
   ]);
-  const previous = lastReadyVisual.current;
-  const heldVisual = assets.status === 'loading' && previous?.project === project && previous.projectRoot === projectRoot &&
+  const previous = assets.status === 'loading' ? lastReadyVisual.current : null;
+  const heldVisual = previous?.project === project && previous.projectRoot === projectRoot &&
     previous.range === range && previous.outputLayerId === outputLayerId ? previous : null;
   const initialReadinessError =
     initialReadiness === 'error' ||
