@@ -293,6 +293,9 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(results).toMatchObject([{ projectId: staged.id, resourceRecordId: resource.id, purpose: '开门表演',
       status: 'verified', source: { characterId: actor.id, identities: [{ identityId: 'shared-actor', label: '原演员' }],
         context: { occurrence: { sourceEpisodeId: 'e1', ...selection } } } }]);
+    const [preparedChoice] = await series.prepareSearchRanges(otherProject, otherRoot);
+    expect(preparedChoice?.range).toEqual(exact);
+    expect(await series.currentPresentations([preparedChoice!.presentation])).toEqual(new Set([preparedChoice!.presentation]));
     const occurrence = results[0]!.source!.context!.occurrence;
     const view = { name: 'series.continuity', seriesId: 'series', action: 'observe-performance',
       episodeId: 'e2', occurrence, timeMs: 200, jobId: randomUUID() } as const;
@@ -315,8 +318,10 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       approvalScope: { kind: 'series' }, performanceUsage: 'example' })).toMatchObject({ withdrawn: true });
     finishStill('data:image/png;base64,fixture');
     expect(await pendingStill).toEqual({ ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' });
+    expect(await series.currentPresentations([preparedChoice!.presentation])).toEqual(new Set());
     expect(await series.searchFrameProof(exact, otherProject, otherRoot)).toBeUndefined();
-    expect(await series.observeSearchFrame(exact, 200, randomUUID(), otherProject, otherRoot)).toMatchObject({ ok: false });
+    expect(await series.observeSearchFrame(exact, 200, randomUUID(), otherProject, otherRoot))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(await series(mainSearch, targetScope)).toMatchObject({ ok: true, data: { rows: [] } });
     readStill = async () => 'data:image/png;base64,fixture';
     await data({ action: 'approve-resource', resourceRecordId: resource.id, ...(await review()),

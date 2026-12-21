@@ -811,7 +811,8 @@ async function initialize(): Promise<void> {
     },
     museSearch: createMuseResourceSearch({
       history: seriesContinuity.searchApprovedRange,
-      historyChoices: seriesContinuity.listSearchRanges,
+      historyChoices: seriesContinuity.prepareSearchRanges,
+      currentPresentations: seriesContinuity.currentPresentations,
       appearance: async (project, projectRoot, assetId, region) => {
         const asset = project.assets.find(row => row.id === assetId && row.kind === 'image');
         if (!asset?.sha256) return undefined;

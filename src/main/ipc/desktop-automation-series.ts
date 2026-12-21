@@ -334,6 +334,12 @@ function savedActionUse(project: Project, source: Project, resource: Resource,
   return persisted;
 }
 type Approval = NonNullable<Resource['approval']>;
+/** Internal Main-only receipt for the exact version and authority that produced a result. */
+export type PerformancePresentation = {
+  seriesId: string; work: Episode; episode: Episode; resource: Resource;
+  saved?: { root: string; version: string };
+};
+type HistoricalSearchChoice = { label: string; range: MuseHistorySelection; presentation: PerformancePresentation };
 type HistoricalActionPin = {
   seriesId: string; resourceRecordId: string; sourceProjectId: string; sourceRoot: string; sourceProjectUpdatedAt: string;
 };
@@ -419,8 +425,10 @@ export function createDesktopAutomationSeries(options: {
   authorizeHistoricalAction(request: HistoricalActionPin, selectedActionId: string,
     target: { projectId: string; root: string }): Promise<boolean>;
   listSearchRanges(project: Project, currentRoot: string): Promise<{ label: string; range: MuseHistorySelection }[]>;
+  prepareSearchRanges(project: Project, currentRoot: string): Promise<HistoricalSearchChoice[]>;
+  currentPresentations(records: readonly PerformancePresentation[]): Promise<Set<PerformancePresentation>>;
   searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<{
-    root: string; project: Project; episodeId: string; resourceId: string; labels: string[];
+    root: string; project: Project; episodeId: string; resourceId: string; labels: string[]; presentation: PerformancePresentation;
   } | null>;
 } {
   const projectService = options.projectService ?? new ProjectService();
@@ -479,14 +487,20 @@ export function createDesktopAutomationSeries(options: {
       ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to update series continuity records.' }));
     tail = run;
     return run;
-  }, { searchApprovedRange, listSearchRanges, observeSearchFrame, searchFrameProof, authorizeHistoricalAction });
+  }, { searchApprovedRange, listSearchRanges, prepareSearchRanges, currentPresentations, observeSearchFrame, searchFrameProof, authorizeHistoricalAction });
 
   async function listSearchRanges(current: Project, currentRoot: string) {
+    const choices = await prepareSearchRanges(current, currentRoot);
+    const allowed = await currentPresentations(choices.map(row => row.presentation));
+    return choices.filter(row => allowed.has(row.presentation)).map(({ label, range }) => ({ label, range }));
+  }
+
+  async function prepareSearchRanges(current: Project, currentRoot: string) {
     await tail;
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return [];
     const { series } = await read();
-    const choices: { label: string; range: MuseHistorySelection }[] = [];
+    const choices: HistoricalSearchChoice[] = [];
     let remaining = 24;
     for (const entry of series) {
       const work = entry.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
@@ -508,31 +522,21 @@ export function createDesktopAutomationSeries(options: {
             performanceEvidence(pinned.project, resource, approved.range) !== approved.hash) return [];
         return [{ ...candidate, root: pinned.root, version: pinned.version }];
       }));
-      const verified = checked.flat();
-      if (verified.length) {
-        const evidence = new Map(verified.map(({ root, version }) => [root, version]));
-        const latest = await latestPerformanceSeries(entry.id, async () => (await Promise.all([...evidence].map(
-          async ([root, version]) => version === await projectFileVersion(root).catch(() => undefined),
-        ))).every(Boolean));
-        for (const { episode, resource, approved } of verified) {
-          if (!latest || !historicalScopeUnchanged(latest, work, episode, resource)) continue;
-          const record = latest.resources.find(item => item.id === resource.id)!;
-          if (record.suitability !== resource.suitability || !searchableApprovals(record, work.episodeId)
-            .some(item => fingerprint(item.approval) === fingerprint(approved.approval))) continue;
-          const { shotId, layerId, eventId, startMs, endMs } = approved.range;
-          choices.push({ label: episode.label + ' · ' + (resource.suitability || approved.approval.note || '已认可表演'),
-            range: { seriesId: entry.id, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs } });
-        }
+      for (const { episode, resource, approved, root, version } of checked.flat()) {
+        const { shotId, layerId, eventId, startMs, endMs } = approved.range;
+        choices.push({ label: episode.label + ' · ' + (resource.suitability || approved.approval.note || '已认可表演'),
+          range: { seriesId: entry.id, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs },
+          presentation: { seriesId: entry.id, work, episode, resource, saved: { root, version } } });
       }
       if (!remaining) break;
     }
     return choices;
   }
 
-  async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string) {
+  async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string): Promise<DesktopAutomationResult> {
     if (frameMs < selection.startMs || frameMs >= selection.endMs) return reject('所选帧不在获准区段。');
     const allowed = await searchApprovedRange(selection, current, currentRoot, true);
-    if (!allowed) return reject('旧作不再获准回看整镜。');
+    if (!allowed) return { ok: false, code: 'REVISION_CONFLICT', message: '旧作认可或保存位置已变化，请重新查找。' };
     const range = allowed.confirmed.range;
     const { shotId, layerId, eventId, startMs, endMs } = range;
     return observePerformance(allowed.series, { name: 'series.continuity', action: 'observe-performance',
@@ -578,6 +582,7 @@ export function createDesktopAutomationSeries(options: {
           .some(row => fingerprint(row.approval) === fingerprint(confirmed.approval))) return null;
     return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
       series, work, version: checked.version,
+      presentation: { seriesId: series.id, work, episode, resource, saved: { root: checked.root, version: checked.version } },
       resourceId: resource.resourceId, labels: [resource.suitability, confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
   }
 
@@ -1187,7 +1192,9 @@ export function createDesktopAutomationSeries(options: {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'The saved project changed while loading the historical frame.' };
     }
     const shot = pinned.project.shots.find(item => item.id === request.shotId);
-    if (!shot || request.timeMs >= shot.durationMs) return reject('Choose a shot and time inside the saved episode.');
+    if (!shot || request.timeMs >= shot.durationMs) return authorizationKey
+      ? { ok: false, code: 'REVISION_CONFLICT', message: '已认可的保存位置已变化，请重新查找。' }
+      : reject('Choose a shot and time inside the saved episode.');
     if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
@@ -1242,6 +1249,32 @@ export function createDesktopAutomationSeries(options: {
       ? { ...verified, version: before } : { status: 'unavailable' as const };
   }
 
+  /** Check the exact evidence of all returned rows together after their reads, not per source in isolation. */
+  async function currentPresentations(records: readonly PerformancePresentation[]) {
+    if (!records.length) return new Set<PerformancePresentation>();
+    const sources = new Set(records.flatMap(row => row.saved ? [row.saved.root] : []));
+    const check = async () => {
+      const precedingWrites = tail;
+      await precedingWrites;
+      const latest = await read();
+      const versions = new Map(await Promise.all([...sources].map(async root =>
+        [root, await projectFileVersion(root).catch(() => undefined)] as const)));
+      return tail === precedingWrites ? { latest, versions } : undefined;
+    };
+    const settled = await check() ?? await check();
+    if (!settled) return new Set<PerformancePresentation>();
+    const { latest, versions } = settled;
+    const series = new Map(latest.series.map(row => [row.id, row]));
+    return new Set(records.filter(({ seriesId, work, episode, resource, saved }) => {
+      if (saved && versions.get(saved.root) !== saved.version) return false;
+      const current = series.get(seriesId);
+      const linked = (expected: Episode) => current?.episodes.some(row => row.episodeId === expected.episodeId &&
+        row.projectId === expected.projectId && samePath(row.projectRoot, expected.projectRoot) && row.label === expected.label);
+      const record = current?.resources.find(row => row.id === resource.id && row.episodeId === episode.episodeId);
+      return !!record && linked(work) && linked(episode) && fingerprint(record) === fingerprint(resource);
+    }));
+  }
+
   async function latestPerformanceSeries(seriesId: string, sourceStillCurrent?: () => Promise<boolean>) {
     const precedingWrites = tail;
     await precedingWrites;
@@ -1271,24 +1304,10 @@ export function createDesktopAutomationSeries(options: {
     const offset = command.offset ?? 0;
     const pageSize = 12;
     let found = 0;
-    const shown: { episode: Episode; resource: Resource; permission: SearchableApproval }[] = [];
-    const liveEvidence = new Map<string, string>();
+    const shown: PerformancePresentation[] = [];
     const finish = async (nextOffset: number | null) => {
-      if (shown.length) {
-        const current = await latestPerformanceSeries(inSeries.id, async () => (await Promise.all(
-          [...liveEvidence].map(async ([root, version]) => version === await projectFileVersion(root).catch(() => undefined)),
-        )).every(Boolean));
-        const stillLinked = (episode: Episode) => current?.episodes.some(row => row.episodeId === episode.episodeId &&
-          row.projectId === episode.projectId && samePath(row.projectRoot, episode.projectRoot) && row.label === episode.label);
-        if (!current || !stillLinked(target) || !shown.every(({ episode, resource, permission }) => {
-          if (!stillLinked(episode)) return false;
-          const row = current.resources.find(item => item.id === resource.id && item.episodeId === episode.episodeId);
-          return row && row.suitability === resource.suitability &&
-            fingerprint(row.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null) &&
-            searchableApprovals(row, target.episodeId).some(item => fingerprint(item.approval) === fingerprint(permission.approval));
-        })) return reject('表演认可已变化，请重新查找。');
-      }
-      return ok({ rows, nextOffset, sourceOffset, nextSourceOffset });
+      const allowed = await currentPresentations(shown);
+      return ok({ rows: rows.filter((_, index) => allowed.has(shown[index]!)), nextOffset, sourceOffset, nextSourceOffset });
     };
     for (const { episode, resource, approvals } of authorized) {
       if (!window.has(episode.episodeId)) continue;
@@ -1342,8 +1361,8 @@ export function createDesktopAutomationSeries(options: {
         if (!matches([...labels, purpose, reason, conditions])) continue;
         if (found++ < offset) continue;
         if (rows.length >= pageSize) return finish(offset + pageSize);
-        shown.push({ episode, resource, permission: approved });
-        if (source && verified.status === 'verified') liveEvidence.set(verified.root, verified.version);
+        shown.push({ seriesId: inSeries.id, work: target, episode, resource,
+          ...(source && verified.status === 'verified' && { saved: { root: verified.root, version: verified.version } }) });
         rows.push({ ...baseRow, purpose, reason, conditions, status, ...(source ? { source } : {}) });
       }
     }
@@ -1358,7 +1377,8 @@ export function createDesktopAutomationSeries(options: {
       return reject('请选择保存片段范围内的时刻。');
     const target = inSeries.episodes.find(item => item.episodeId === command.episodeId);
     const episode = inSeries.episodes.find(item => item.episodeId === selected.sourceEpisodeId);
-    if (!target || !episode || (await verify(target)).status !== 'verified') return reject('无法核对已关联分集。');
+    if (!target || !episode || (await verify(target)).status !== 'verified')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '已关联分集或保存来源已变化，请重新查找。' };
     const matchSavedApproval = async (project: Project, root: string) => {
       if (workbench && !matchedEditor(workbench)) return false;
       const version = await projectFileVersion(root).catch(() => undefined);
@@ -1503,7 +1523,7 @@ export function createDesktopAutomationSeries(options: {
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
     const offset = command.offset ?? 0;
     const page = relevant.slice(offset, offset + (command.limit ?? 12));
-    const examined = new Map<string, ReturnType<typeof verify>>();
+    const examined = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
     const groups = new Map<string, Fact[]>();
     for (const fact of relevant) {
       const key = peerKey(fact);
@@ -1521,7 +1541,7 @@ export function createDesktopAutomationSeries(options: {
         let check = examined.get(episode.episodeId);
         // Bound peer verification for this request; do not scan unopened historical projects.
         if (!check && examined.size >= 24) return { status: 'unavailable' };
-        if (!check) examined.set(episode.episodeId, check = verify(episode));
+        if (!check) examined.set(episode.episodeId, check = pinnedPerformanceEpisode(episode));
         const verified = await check;
         if (verified.status !== 'verified') return { status: verified.status };
         const binding = matchingEvidenceBinding(verified.project, series.bindings, context.episodeId, context.identityId, state.evidence);
@@ -1566,7 +1586,20 @@ export function createDesktopAutomationSeries(options: {
         peerComparisonTruncated: peers.length > 24, projectId: episode.projectId });
     }
     const resources = [];
-    const visiblePerformanceRecords = new Set<string>();
+    const visiblePerformanceRecords = new Map<string, PerformancePresentation>();
+    const livePresentations = new Map<string, PerformancePresentation>();
+    const retainedPresentations = new Map<string, PerformancePresentation>();
+    const remember = (resource: Resource, episode: Episode,
+      source?: Awaited<ReturnType<typeof pinnedPerformanceEpisode>>) => {
+      const records = source?.status === 'verified' ? livePresentations : retainedPresentations;
+      let presentation = records.get(resource.id);
+      if (!presentation) {
+        presentation = { seriesId: series.id, work: current ?? episode, episode, resource,
+          ...(source?.status === 'verified' && { saved: { root: source.root, version: source.version } }) };
+        records.set(resource.id, presentation);
+      }
+      return presentation;
+    };
     let resourceNextOffset: number | null = null;
     if (command.resourceStatus || command.resourceRecordId) {
       const relevantResources = series.resources.filter(item =>
@@ -1577,7 +1610,7 @@ export function createDesktopAutomationSeries(options: {
       for (const resource of pageResources) {
         const episode = byEpisode.get(resource.episodeId)!;
         let check = examined.get(episode.episodeId);
-        if (!check) examined.set(episode.episodeId, check = verify(episode));
+        if (!check) examined.set(episode.episodeId, check = pinnedPerformanceEpisode(episode));
         const verified = await check;
         const source = verified.status === 'verified' && resourceEvidence(verified.project, resource);
         const evidenceStatus = source ? source.status : verified.status;
@@ -1586,7 +1619,7 @@ export function createDesktopAutomationSeries(options: {
           const targetEpisode = byEpisode.get(use.episodeId);
           if (!targetEpisode) { actualUses.push({ ...use, evidenceStatus: 'unavailable' }); continue; }
           let targetCheck = examined.get(use.episodeId);
-          if (!targetCheck && examined.size < 24) examined.set(use.episodeId, targetCheck = verify(targetEpisode));
+          if (!targetCheck && examined.size < 24) examined.set(use.episodeId, targetCheck = pinnedPerformanceEpisode(targetEpisode));
           const target = await targetCheck;
           const actual = verified.status === 'verified' && target?.status === 'verified' &&
             savedActionUse(target.project, verified.project, resource, { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId });
@@ -1618,7 +1651,7 @@ export function createDesktopAutomationSeries(options: {
             ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
         };
         const approval = resource.approval ?? resource.scopedApprovals?.[0];
-        if (resource.kind === 'character-action') visiblePerformanceRecords.add(resource.id);
+        if (resource.kind === 'character-action') visiblePerformanceRecords.set(resource.id, remember(resource, episode, verified));
         resources.push({ ...resource,
           ...(evidenceStatus !== 'verified' && resource.kind === 'character-action' && { suitability: '' }),
           approval: approval && displayApproval(approval),
@@ -1657,7 +1690,7 @@ export function createDesktopAutomationSeries(options: {
     const styleSourceLimit = 24;
     const styleOverflow = styleSources.size > styleSourceLimit;
     // Never reject or rebuild from an arbitrary subset: an old occurrence from outside that subset could look new later.
-    const styleChecked = new Map<string, ReturnType<typeof verify>>();
+    const styleChecked = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
     if (style && !styleOverflow) {
       for (const { resource, approval, performance, choice, purpose, reason } of styleEvidence) {
         const key = styleGroupKey(purpose, performance.conditions);
@@ -1673,7 +1706,7 @@ export function createDesktopAutomationSeries(options: {
         if (resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command))) continue;
         let check = styleChecked.get(resource.episodeId);
         if (!check) {
-          check = examined.get(resource.episodeId) ?? verify(byEpisode.get(resource.episodeId)!);
+          check = examined.get(resource.episodeId) ?? pinnedPerformanceEpisode(byEpisode.get(resource.episodeId)!);
           styleChecked.set(resource.episodeId, check);
         }
         const verified = await check;
@@ -1684,6 +1717,7 @@ export function createDesktopAutomationSeries(options: {
         const display = { resourceRecordId: resource.id, episodeId: resource.episodeId,
           shotId: performance.shotId, reason, reasonAuthor: performance.reasonAuthor,
           ...(choice.exception ? { exception: choice.exception } : {}) };
+        remember(resource, byEpisode.get(resource.episodeId)!, verified);
         group[bucket].set(occurrence, { display, version: fingerprint([occurrence, display, approval.director,
           approval.performanceHash, resource.sourcePin?.definitionHash, performance.startMs, performance.endMs]) });
       }
@@ -1708,7 +1742,7 @@ export function createDesktopAutomationSeries(options: {
         if (!episode) continue;
         let check = examined.get(episode.episodeId);
         if (!check && examined.size >= 24) continue;
-        if (!check) examined.set(episode.episodeId, check = styleChecked.get(episode.episodeId) ?? verify(episode));
+        if (!check) examined.set(episode.episodeId, check = styleChecked.get(episode.episodeId) ?? pinnedPerformanceEpisode(episode));
         const verified = await check;
         if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified') continue;
         const excludedInCurrentWork = resource.recommendationExclusions?.some(scope =>
@@ -1728,40 +1762,19 @@ export function createDesktopAutomationSeries(options: {
           if (!excluded && approval.performance?.styleChoice?.motive === 'constraint') continue;
           const list = excluded ? excludedRecommendations :
             approval.performance?.usage === 'counterexample' ? counterexamples : recommendations;
-          if (list.length < limit) list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
-            episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork });
+          if (list.length < limit) {
+            remember(resource, episode, verified);
+            list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
+              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork });
+          }
         }
       }
     }
-    const rejections = new Map(series.styleRejections?.map(({ key, witnesses }) => [key, new Set(witnesses)]));
-    const styleSuggestions = [...styleGroups.keys()].sort().flatMap(groupKey => {
-      const { head, examples, counterexamples, constraints, declared } = styleGroups.get(groupKey)!;
-      const independent = [...examples].filter(([occurrence]) =>
-        !counterexamples.has(occurrence) && !constraints.has(occurrence));
-      if (independent.length < 2 || !current) return [];
-      const key = fingerprint([current.episodeId, head.style, groupKey]);
-      const positives = independent.map(([occurrence]) => fingerprint(occurrence)).sort();
-      const denied = rejections.get(key);
-      if (denied && positives.every(witness => denied.has(witness))) return [];
-      // Bind the displayed order too: a changed source order can change which 12 rows were reviewed.
-      const positiveVersions = independent.map(([, evidence]) => evidence.version);
-      const negativeVersions = [...counterexamples.values()].map(evidence => evidence.version);
-      const restrictedVersions = [...constraints.values()].map(evidence => evidence.version);
-      const witnesses = [...declared].map(fingerprint).sort();
-      const reviewToken = fingerprint([series.id, key, head.purpose, head.conditions,
-        positiveVersions, negativeVersions, restrictedVersions, witnesses]);
-      // Retain every reviewed occurrence: removing a conflicting constraint or
-      // reclassifying an old example does not create a new independent choice.
-      rejectionCandidates?.set(reviewToken, { key, witnesses });
-      return [{ ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
-        counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
-        constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
-    }).slice(0, command.limit ?? 12);
     const retainedMethods: SeriesRetainedMethod[] = [];
     let retainedNextOffset: number | null = null;
     if (command.recommendResources && current) {
       // Scope and explicit retention belong to the director's approved text. Old media access is never inferred from that text.
-      const checked = new Map<string, ReturnType<typeof verify>>();
+      const checked = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
       const selected = new Set<string>();
       const limit = command.limit ?? 12;
       const retainedOffset = command.retainedOffset ?? offset;
@@ -1787,41 +1800,64 @@ export function createDesktopAutomationSeries(options: {
           else {
             let saved = checked.get(resource.episodeId);
             if (!saved && checked.size < 24) {
-              saved = styleChecked.get(resource.episodeId) ?? examined.get(resource.episodeId) ?? verify(episode);
+              saved = styleChecked.get(resource.episodeId) ?? examined.get(resource.episodeId) ?? pinnedPerformanceEpisode(episode);
               checked.set(resource.episodeId, saved);
             }
             const source = await saved;
+            if (source?.status === 'verified') remember(resource, episode, source);
             sourceEvidence = !source ? 'not-checked' : source.status !== 'verified' ? source.status :
               resourceEvidence(source.project, resource).status !== 'verified' || !row.performanceHash ||
               performanceEvidence(source.project, resource, row.performance) !== row.performanceHash ? 'stale' : 'verified';
           }
+          remember(resource, episode);
           retainedMethods.push({ resourceRecordId: resource.id, sourceEpisodeId: resource.episodeId, scope: row.scope,
             text, sourceEvidence });
         }
       }
     }
-    // A style rejection reconstructs its witness inside the write queue.
-    // Read clients must confirm the permissions behind every delivered row
-    // after all source reads, even when there were no retained methods.
-    if (!rejectionCandidates) {
-      const deliveredIds = new Set([
-        ...visiblePerformanceRecords,
-        ...[...recommendations, ...counterexamples, ...excludedRecommendations, ...retainedMethods,
-          ...styleSuggestions.flatMap(row => [...row.examples, ...row.counterexamples, ...row.constraints]),
-        ].map(row => row.resourceRecordId),
-      ]);
-      if (deliveredIds.size) {
-        const latest = await latestPerformanceSeries(series.id);
-        const original = new Map(series.resources.map(row => [row.id, row]));
-        const delivered = new Map(latest?.resources.map(row => [row.id, row]));
-        if (!latest || ![...deliveredIds].every(id => {
-          const resource = original.get(id);
-          const episode = resource && byEpisode.get(resource.episodeId);
-          return resource && episode && historicalScopeUnchanged(latest, current ?? episode, episode, resource) &&
-            fingerprint(delivered.get(id)) === fingerprint(resource);
-        })) return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保留说明已变化，请重新查找。' };
+    // Rejection reconstruction already runs in the write queue. For a read, publish
+    // only proofs that still match after all saved-source and retained-text reads.
+    const valid = rejectionCandidates ? undefined :
+      await currentPresentations([...livePresentations.values(), ...retainedPresentations.values()]);
+    const live = ({ resourceRecordId }: { resourceRecordId: string }) =>
+      !valid || valid.has(livePresentations.get(resourceRecordId)!);
+    if (valid) {
+      for (const group of styleGroups.values()) {
+        for (const bucket of [group.examples, group.counterexamples, group.constraints]) {
+          for (const [occurrence, row] of bucket) {
+            if (!live(row.display)) bucket.delete(occurrence);
+          }
+        }
       }
     }
+    const visibleResources = valid ? resources.filter(row =>
+      !visiblePerformanceRecords.has(row.id) || valid.has(visiblePerformanceRecords.get(row.id)!)) : resources;
+    const visibleMethods = (valid ? retainedMethods.filter(row => valid.has(retainedPresentations.get(row.resourceRecordId)!)) : retainedMethods)
+      .map(row => row.sourceEvidence === 'verified' && !live(row) ? { ...row, sourceEvidence: 'stale' as const } : row);
+    const rejections = new Map(series.styleRejections?.map(({ key, witnesses }) => [key, new Set(witnesses)]));
+    const styleSuggestions = [...styleGroups.keys()].sort().flatMap(groupKey => {
+      const { head, examples, counterexamples, constraints, declared } = styleGroups.get(groupKey)!;
+      const independent = [...examples].filter(([occurrence]) =>
+        !counterexamples.has(occurrence) && !constraints.has(occurrence));
+      if (independent.length < 2 || !current) return [];
+      const key = fingerprint([current.episodeId, head.style, groupKey]);
+      const positives = independent.map(([occurrence]) => fingerprint(occurrence)).sort();
+      const denied = rejections.get(key);
+      if (denied && positives.every(witness => denied.has(witness))) return [];
+      // Bind the displayed order too: a changed source order can change which 12 rows were reviewed.
+      const positiveVersions = independent.map(([, evidence]) => evidence.version);
+      const negativeVersions = [...counterexamples.values()].map(evidence => evidence.version);
+      const restrictedVersions = [...constraints.values()].map(evidence => evidence.version);
+      const witnesses = [...declared].map(fingerprint).sort();
+      const reviewToken = fingerprint([series.id, key, head.purpose, head.conditions,
+        positiveVersions, negativeVersions, restrictedVersions, witnesses]);
+      // Retain every reviewed occurrence: removing a conflicting constraint or
+      // reclassifying an old example does not create a new independent choice.
+      rejectionCandidates?.set(reviewToken, { key, witnesses });
+      return [{ ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
+        counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
+        constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
+    }).slice(0, command.limit ?? 12);
     const opening = openingResult?.report;
     const describe = (item: Episode) => ({
       episodeId: item.episodeId, projectId: item.projectId, label: item.label,
@@ -1830,7 +1866,10 @@ export function createDesktopAutomationSeries(options: {
     return ok({
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
-      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations, retainedMethods, retainedNextOffset } : {}),
+      facts, resources: visibleResources, ...(command.recommendResources ? {
+        recommendations: recommendations.filter(live), counterexamples: counterexamples.filter(live),
+        excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
+      } : {}),
       ...(style ? { styleSuggestions, ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
