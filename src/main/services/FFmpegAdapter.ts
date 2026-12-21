@@ -1757,9 +1757,12 @@ export class FFmpegAdapter {
   }, signal: AbortSignal): Promise<string> {
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
     const single = expected.keyFrames.length === 1;
+    // A short review fits comfortably in the same 256k response as its
+    // stream header. Keep long tracks on the bounded compact CSV path.
+    const inlinePackets = single || expected.frameCount <= 512;
     const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
       '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range' +
-        (single ? ':packet=pts,dts,duration,flags' : ''),
+        (inlinePackets ? ':packet=pts,dts,duration,flags' : ''),
       '-of', 'json', file], { signal });
     signal.throwIfAborted();
     if (stream.code !== 0 || stream.stderr.trim()) throw new Error('Cannot inspect independent MP4 track.');
@@ -1773,10 +1776,8 @@ export class FFmpegAdapter {
         !/^SHA256:[\da-f]{64}$/iu.test(row.extradata_hash)) {
       throw new Error('Independent MP4 stream configuration or duration did not match.');
     }
-    // A short segment fits in one JSON response. Use compact CSV for the
-    // joined track so a long packet list stays within the process budget.
     let packets = parsed.packets;
-    if (!single) {
+    if (!inlinePackets) {
       const packetProbe = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
         '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal, packetTable: true });
       signal.throwIfAborted();

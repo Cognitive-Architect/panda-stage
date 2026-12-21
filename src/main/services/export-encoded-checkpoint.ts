@@ -11,7 +11,9 @@ const validDigest = /^[0-9a-f]{64}$/u;
 
 async function digestFile(file: string, signal: AbortSignal) {
   const digest = createHash('sha256');
-  for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
+  // Read at most 1 MiB at a time so a full episode needs tens of reads
+  // instead of thousands. Preserve the same byte-for-byte verification.
+  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) digest.update(chunk);
   return digest.digest('hex');
 }
 

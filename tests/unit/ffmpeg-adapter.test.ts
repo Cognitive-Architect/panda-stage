@@ -176,6 +176,20 @@ describe('FFmpegAdapter', () => {
     ]);
   });
 
+  it('checks stream and packet timestamps for a short joined review in one probe', async () => {
+    const stream = { codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/24000', start_pts: 0, duration_ts: 120000, extradata_hash: 'SHA256:' + 'b'.repeat(64) };
+    const packets = Array.from({ length: 120 }, (_, i) => ({
+      pts: i * 1000, dts: i * 1000, duration: 1000, flags: i % 48 ? '___' : 'K__',
+    }));
+    const runner = new FakeRunner([{ code: 0, signal: null, stdout: JSON.stringify({ streams: [stream], packets }), stderr: '' }]);
+    await new FFmpegAdapter({ runner }).inspectIndependentMp4('review.mp4', {
+      fps: 24, width: 16, height: 16, frameCount: 120, keyFrames: [0, 48, 96],
+    }, new AbortController().signal);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.args.join(' ')).toContain('packet=pts,dts,duration,flags');
+  });
+
   it.each([
     ['duplicate presentation slot', [0, 2, 2, 3, 5, 4], -2],
     ['cross-cut reorder', [0, 4, 1, 3, 5, 2], -2],
@@ -183,9 +197,10 @@ describe('FFmpegAdapter', () => {
   ] as const)('rejects an independent track with %s', async (_name, slots, delay) => {
     const stream = { codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', pix_fmt: 'yuv420p',
       width: 16, height: 16, time_base: '1/24000', start_pts: 0, duration_ts: 6000, extradata_hash: 'SHA256:' + 'a'.repeat(64) };
-    const csv = slots.map((pts, i) => [pts * 1000, (i + delay) * 1000, 1000, i % 3 ? '___' : 'K__'].join(',')).join('\n');
-    const runner = new FakeRunner([JSON.stringify({ streams: [stream] }), csv].map(stdout =>
-      ({ stdout, stderr: '', code: 0, signal: null })));
+    const packets = slots.map((pts, i) => ({
+      pts: pts * 1000, dts: (i + delay) * 1000, duration: 1000, flags: i % 3 ? '___' : 'K__',
+    }));
+    const runner = new FakeRunner([{ stdout: JSON.stringify({ streams: [stream], packets }), stderr: '', code: 0, signal: null }]);
     await expect(new FFmpegAdapter({ runner }).inspectIndependentMp4('joined.mp4', {
       fps: 24, width: 16, height: 16, frameCount: 6, keyFrames: [0, 3], reordered: true,
     }, new AbortController().signal)).rejects.toThrow('packet clock');
