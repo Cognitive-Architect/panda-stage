@@ -6,8 +6,8 @@ import { editorialClock } from './editorialClock';
 import { resolveEditorialAudioMix, type EditorialMixClip } from './editorialMix';
 
 type Window = { startMs: number; endMs: number };
-type Timing = Window & { silent: readonly Window[] };
-type Shift = Timing & { clipId: string; dialogueId: string };
+type Timing = Window & { silent: readonly Window[]; assetId: string; sourceStartMs: number; sourceEndMs: number };
+type Shift = Window & Pick<Timing, 'silent' | 'sourceStartMs'> & { clipId: string; dialogueId: string };
 const voiceClock = new WeakMap<Project, ReadonlyMap<string, Timing>>();
 const cache = new WeakMap<Project, ReadonlyMap<string, readonly Shift[]>>();
 const speechShots = new WeakMap<readonly Shift[], WeakMap<Shot, Shot>>();
@@ -26,7 +26,7 @@ export function editorialCrosscutVoice(project: Project) {
   const mix = resolveEditorialAudioMix(project);
   const mixed = new Map<string, EditorialMixClip[]>();
   for (const clip of mix?.clips ?? []) {
-    if (clip.role !== 'dialogue') continue;
+    if (clip.role !== 'dialogue' || clip.bus !== 'dialogue') continue;
     const id = clip.mixSourceClipId ?? clip.id;
     const pieces = mixed.get(id);
     if (pieces) pieces.push(clip);
@@ -46,16 +46,33 @@ export function editorialCrosscutVoice(project: Project) {
       const raw = rawClips.get(line.audioClipId);
       const id = occurrenceId(occurrence.id, [], line.audioClipId);
       const projected = local.get(id);
-      if (!raw || raw.role !== 'dialogue' || !projected || projected.assetId !== raw.assetId ||
-          projected.offsetMs !== raw.offsetMs || projected.endMs - projected.startMs !== raw.endMs - raw.startMs) continue;
-      const startMs = projected.startMs + shift, endMs = projected.endMs + shift;
+      if (!raw || raw.role !== 'dialogue') continue;
+      const sourceIn = Math.max(raw.startMs, span.sourceInMs);
+      const sourceOut = Math.min(raw.endMs, span.sourceOutMs);
+      if (sourceOut > sourceIn && (!projected || projected.assetId !== raw.assetId ||
+          projected.offsetMs !== raw.offsetMs + sourceIn - raw.startMs ||
+          projected.endMs - projected.startMs !== sourceOut - sourceIn)) continue;
+      // The official mix may clip either side at the sequence bounds, even
+      // when the protected occurrence still contains the full recording.
+      const localStart = Math.max(0, Math.min(span.sourceOutMs, sourceIn) - span.sourceInMs);
+      const localEnd = Math.max(localStart, sourceOut - span.sourceInMs);
+      const unclippedStart = localStart + shift, unclippedEnd = localEnd + shift;
+      const startMs = Math.min(durationMs, Math.max(0, unclippedStart));
+      const endMs = Math.min(durationMs, Math.max(startMs, unclippedEnd));
       // A transition touching either the native caption or its proposed
       // alignment still belongs to the existing incoming/outgoing renderer.
-      if (startMs < 0 || endMs > durationMs || transitions.some(row => {
+      if (transitions.some(row => {
         const end = row.startMs + row.transitionMs;
         return startMs < end && row.startMs < endMs ||
-          span.startMs + projected.startMs < end && row.startMs < span.startMs + projected.endMs;
+          span.startMs + localStart < end && row.startMs < span.startMs + localEnd;
       })) continue;
+      const sourceStartMs = raw.offsetMs + Math.min(raw.endMs, Math.max(raw.startMs,
+        span.sourceInMs + localStart + Math.min(localEnd - localStart, Math.max(0, -unclippedStart)))) - raw.startMs;
+      const sourceEndMs = sourceStartMs + endMs - startMs;
+      if (endMs === startMs) {
+        timings.set(id, { startMs, endMs, assetId: raw.assetId, sourceStartMs, sourceEndMs, silent: [] });
+        continue;
+      }
 
       // Gain automation can split the mixer output without changing source
       // timing. Verify that all pieces are still the same contiguous source.
@@ -67,7 +84,7 @@ export function editorialCrosscutVoice(project: Project) {
       } else {
         let cursor = startMs;
         for (const clip of pieces) {
-          if (clip.startMs !== cursor || clip.assetId !== raw.assetId || clip.offsetMs !== raw.offsetMs + cursor - startMs)
+          if (clip.startMs !== cursor || clip.assetId !== raw.assetId || clip.offsetMs !== sourceStartMs + cursor - startMs)
             break;
           const gains = clip.gainEnvelope ?? [];
           for (let i = 1; i < gains.length; i++) {
@@ -78,7 +95,7 @@ export function editorialCrosscutVoice(project: Project) {
         }
         if (cursor !== endMs) continue;
       }
-      timings.set(id, { startMs, endMs, silent });
+      timings.set(id, { startMs, endMs, assetId: raw.assetId, sourceStartMs, sourceEndMs, silent });
     }
   }
   return timings;
@@ -101,6 +118,7 @@ export function editorialSpeechTimings(project: Project) {
       if (!actual) return [];
       const base = span.sourceInMs - span.startMs;
       return [{ clipId: line.audioClipId, dialogueId: line.id, startMs: base + actual.startMs, endMs: base + actual.endMs,
+        sourceStartMs: actual.sourceStartMs,
         silent: actual.silent.map(row => ({ startMs: base + row.startMs, endMs: base + row.endMs })) }];
     });
     if (shifts.length) timings.set(occurrence.id, shifts);
@@ -118,7 +136,7 @@ export function editorialSpeechShot(project: Project, shot: Shot, timeMs: number
     const ids = new Map(shifts.map(shift => [shift.clipId, shift]));
     speech = { ...shot, audioClips: shot.audioClips.map(clip => {
       const timing = ids.get(clip.id);
-      return timing ? { ...clip, startMs: timing.startMs, endMs: timing.endMs } : clip;
+      return timing ? { ...clip, startMs: timing.startMs, endMs: timing.endMs, offsetMs: timing.sourceStartMs } : clip;
     }) };
     byShot.set(shot, speech);
   }

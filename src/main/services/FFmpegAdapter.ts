@@ -1963,8 +1963,12 @@ export class FFmpegAdapter {
     // The bundled FFmpeg predates amix's normalize option. Keep every input
     // alive through the selected mix end, then restore the linear sum after
     // amix's default N-way average.
+    // adelay already supplies exact silence as samples. A short final
+    // packet can leave amix timestamps invalid for AAC/MP4 despite correct
+    // PCM. Rebase timed outputs on the contiguous mixed sample clock.
+    const sampleClock = request.videoPath || aacOnly ? ',asetpts=N/SR/TB' : '';
     filters.push(
-      `${mixedInputs}amix=inputs=${request.audioInputs.length}:duration=longest:dropout_transition=0,volume=${request.audioInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}[mixed]`,
+      `${mixedInputs}amix=inputs=${request.audioInputs.length}:duration=longest:dropout_transition=0,volume=${request.audioInputs.length}${request.exactStereo ? `,atrim=end_sample=${durationSamples}` : ''}${sampleClock}[mixed]`,
     );
     args.push(
       '-filter_complex',

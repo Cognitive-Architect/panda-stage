@@ -4,6 +4,8 @@ import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
 import { EditorialPresentationPanel } from './EditorialPresentationPanel';
 import { EditorialVoiceTrimControl } from './EditorialVoiceTrimControl';
+import { crosscutVoiceTrimImpact } from '../../../domain/services/EditorialVoiceGuard';
+import { useConfirmDialog } from '../../ui';
 import { saveSequencePresentation, saveSequenceSubtitles } from '../../../domain/services/EditorialPresentationService';
 import { EditorialMixerPanel } from './EditorialMixerPanel';
 import { useContext, useState } from 'react';
@@ -27,10 +29,24 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
   const [rangeEnd, setRangeEnd] = useState('');
   const [error, setError] = useState('');
   const preview = useContext(GenesisScriptContext);
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const catchEdit = (action: (model: typeof project) => typeof project, label: string) => {
     try {
       if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重试。');
       editorProjectStore.editProject(action, label); setError('');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+  };
+  const recut = async (action: (model: typeof project) => typeof project, label: string) => {
+    if (!active) return;
+    try {
+      if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重试。');
+      const proposed = action(project);
+      const impact = crosscutVoiceTrimImpact(project, proposed, active.id);
+      if (impact && !await requestConfirm({
+        title: '裁切跨镜原声？', description: impact, confirmLabel: '接受裁切', cancelLabel: '保留原剪法',
+      })) return;
+      // The confirmation commits only the originally inspected proposal.
+      catchEdit(() => proposed, label);
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
   return <details className="editorial-sequence-controls">
@@ -56,29 +72,49 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
         </select></label>
         <button type="button" disabled={!shotId} onClick={() => {
           const shot = project.shots.find(row => row.id === shotId);
-          if (shot) catchEdit(model => replaceEditorialOccurrences(model, active.id, [...active.occurrences,
+          if (shot) void recut(model => replaceEditorialOccurrences(model, active.id, [...active.occurrences,
             { id: crypto.randomUUID(), shotId, sourceInMs: 0, sourceOutMs: shot.durationMs }]), '追加镜头引用');
         }}>追加引用</button>
         <ol>{active.occurrences.map((row, index) => {
-          const change = (patch: Partial<typeof row>) => catchEdit(model => replaceEditorialOccurrences(model, active.id,
+          const change = (patch: Partial<typeof row>) => void recut(model => replaceEditorialOccurrences(model, active.id,
             active.occurrences.map(item => item.id === row.id ? { ...row, ...patch } : item)), '修改引用');
-          const move = (target: number) => catchEdit(model => {
+          const move = (target: number) => void recut(model => {
             const ordered = [...active.occurrences];
             [ordered[index], ordered[target]] = [ordered[target]!, ordered[index]!];
             return replaceEditorialOccurrences(model, active.id, ordered);
           }, '移动引用');
           const shot = project.shots.find(item => item.id === row.shotId);
           return <li key={row.id}>
-            <label>第 {index + 1} 次引用<select value={row.shotId} onChange={event =>
-              catchEdit(model => rebindEditorialOccurrence(model, active.id, row.id, event.target.value), '改绑引用')}>
+            <label>第 {index + 1} 次引用<select value={row.shotId} onChange={event => {
+              const shotId = event.currentTarget.value;
+              void recut(model => rebindEditorialOccurrence(model, active.id, row.id, shotId), '改绑引用');
+            }}>
               {project.shots.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select></label>
             <label>源入点<input key={row.sourceInMs} type="number" defaultValue={row.sourceInMs} min={0}
-              onBlur={event => { if (Number(event.target.value) !== row.sourceInMs) change({ sourceInMs: Number(event.target.value) }); }} /></label>
+              onBlur={event => {
+                const sourceInMs = Number(event.currentTarget.value);
+                if (sourceInMs !== row.sourceInMs) {
+                  event.currentTarget.value = String(row.sourceInMs);
+                  change({ sourceInMs });
+                }
+              }} /></label>
             <label>源出点<input key={row.sourceOutMs} type="number" defaultValue={row.sourceOutMs} max={shot?.durationMs}
-              onBlur={event => { if (Number(event.target.value) !== row.sourceOutMs) change({ sourceOutMs: Number(event.target.value) }); }} /></label>
+              onBlur={event => {
+                const sourceOutMs = Number(event.currentTarget.value);
+                if (sourceOutMs !== row.sourceOutMs) {
+                  event.currentTarget.value = String(row.sourceOutMs);
+                  change({ sourceOutMs });
+                }
+              }} /></label>
             <label>速率<input type="number" min={0.125} max={8} step={0.125} key={row.rate ?? 1} defaultValue={row.rate ?? 1}
-              onBlur={event => { const rate = Number(event.target.value); if (rate !== (row.rate ?? 1)) change({ rate }); }} /></label>
+              onBlur={event => {
+                const rate = Number(event.currentTarget.value);
+                if (rate !== (row.rate ?? 1)) {
+                  event.currentTarget.value = String(row.rate ?? 1);
+                  change({ rate });
+                }
+              }} /></label>
             <label><input type="checkbox" checked={!!row.reverse} onChange={event => change({ reverse: event.target.checked ? true : undefined })} />倒放</label>
             <label>入场过渡<select value={row.transitionIn?.kind ?? 'cut'} disabled={index === 0} onChange={event => {
               const kind = event.target.value as NonNullable<typeof row.transitionIn>['kind'];
@@ -98,7 +134,10 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
             <label>对白前置／延后（毫秒）<input type="number" min={-20000} max={20000}
               key={row.dialogueOffsetMs ?? 0} defaultValue={row.dialogueOffsetMs ?? 0} onBlur={event => {
                 const offset = Number(event.target.value);
-                if (offset !== (row.dialogueOffsetMs ?? 0)) change({ dialogueOffsetMs: offset });
+                if (offset !== (row.dialogueOffsetMs ?? 0)) {
+                  event.currentTarget.value = String(row.dialogueOffsetMs ?? 0);
+                  change({ dialogueOffsetMs: offset });
+                }
               }} /></label>
             <label>演法<select value={row.takeId ?? ''} onChange={event => change({ takeId: event.target.value || undefined, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined })}>
               <option value="">镜头当前演法</option>
@@ -116,7 +155,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
             </details>
             <button type="button" disabled={index === 0} onClick={() => move(index - 1)}>前移</button>
             <button type="button" disabled={index + 1 === active.occurrences.length} onClick={() => move(index + 1)}>后移</button>
-            <button type="button" onClick={() => catchEdit(model => replaceEditorialOccurrences(model, active.id,
+            <button type="button" onClick={() => void recut(model => replaceEditorialOccurrences(model, active.id,
               active.occurrences.filter(item => item.id !== row.id)), '移除引用')}>移除引用</button>
           </li>;
         })}</ol>
@@ -155,5 +194,6 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
       </>}
     </fieldset>
     {error && <p role="alert">{error}</p>}
+    {confirmDialog}
   </details>;
 }

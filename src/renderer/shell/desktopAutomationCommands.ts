@@ -1,6 +1,6 @@
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
-import { assertEditorialVoicePreserved } from '../../domain/services/EditorialVoiceGuard';
+import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
@@ -1140,6 +1140,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
       const preservedVoice = action.kind === 'occurrences' && action.preserveVoice
         ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
+      if (action.kind !== 'select' && !action.allowCrosscutVoiceTrim) {
+        const impact = crosscutVoiceTrimImpact(project, next, action.kind === 'save' ? action.sequence.id : action.sequenceId);
+        if (impact) return fail('INVALID_REQUEST', impact + ' 如已接受裁切，请明确指定 allowCrosscutVoiceTrim:true。');
+      }
       editorProjectStore.editProject(() => next, '编辑作品序列');
       return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });
     }

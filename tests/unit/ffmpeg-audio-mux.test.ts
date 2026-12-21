@@ -685,7 +685,7 @@ describe('FFmpegAdapter single-audio mux', () => {
       '[2:a:0]atrim=start=0.5:duration=0.35,asetpts=PTS-STARTPTS,volume=1.8,aresample=48000,adelay=550|550,apad=whole_len=48000[clip_1]',
     );
     expect(graph).toContain(
-      '[clip_0][clip_1]amix=inputs=2:duration=longest:dropout_transition=0,volume=2[mixed]',
+      '[clip_0][clip_1]amix=inputs=2:duration=longest:dropout_transition=0,volume=2,asetpts=N/SR/TB[mixed]',
     );
     expect(graph).not.toContain('normalize=0');
     expect(args).toContain('[mixed]');

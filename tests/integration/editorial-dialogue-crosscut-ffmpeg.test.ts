@@ -73,7 +73,7 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
 
     let sessionId = randomUUID();
     const mutate = (action: { kind: 'save'; sequence: EditorialSequence } |
-      { kind: 'occurrences'; sequenceId: string; occurrences: EditorialOccurrence[] }) => {
+      { kind: 'occurrences'; sequenceId: string; occurrences: EditorialOccurrence[]; allowCrosscutVoiceTrim?: true }) => {
       const current = editorProjectStore.getSnapshot()!;
       const session = { sessionId, projectId: current.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
       const request = DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId,
@@ -103,7 +103,8 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
     sessionId = randomUUID();
     editorProjectStore.open(root, (await new ProjectService().openReadOnly(root)).project);
 
-    const render = async ({ key, startMs, source: sourceOccurrence, sequence, cuts }: typeof versions[number]) => {
+    const render = async ({ key, startMs, source: sourceOccurrence, sequence, cuts }: typeof versions[number], voiceMs = 900) => {
+      const endMs = startMs + voiceMs;
       const view = editorialView(editorProjectStore.getSnapshot()!.project, sequence.id);
       const selection = resolveExportScope(view, { kind: 'sequence', sequenceId: sequence.id });
       const clips = selectExportAudioGroups(view, selection).flatMap(group => group.clips.map(clip => ({
@@ -112,9 +113,9 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
         offsetMs: clip.offsetMs, volume: clip.volume,
       })));
       expect(clips).toEqual([{ clipId: occurrenceId(sourceOccurrence.id, [], clipId), assetId, role: 'dialogue',
-        sourcePath: source, startMs, endMs: startMs + 900, offsetMs: 100, volume: 1 }]);
+        sourcePath: source, startMs, endMs, offsetMs: 100, volume: 1 }]);
       expect(editorialSubtitles(view, sequence.id)).toEqual([expect.objectContaining({
-        id: occurrenceId(sourceOccurrence.id, [], lineId), text: word, startMs, endMs: startMs + 900,
+        id: occurrenceId(sourceOccurrence.id, [], lineId), text: word, startMs, endMs,
       })]);
       const captionsAt = (timeMs: number) => {
         const frame = mapProjectTime(view, timeMs), shot = frame.shot!;
@@ -124,8 +125,8 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
       };
       expect(captionsAt(startMs - 1)).toEqual([]);
       expect(sequenceSubtitleCaptions(view, startMs)).toMatchObject([{ id: occurrenceId(sourceOccurrence.id, [], lineId), text: word }]);
-      expect(sequenceSubtitleCaptions(view, startMs + 899)).toMatchObject([{ text: word }]);
-      expect(captionsAt(startMs + 900)).toEqual([]);
+      expect(sequenceSubtitleCaptions(view, endMs - 1)).toMatchObject([{ text: word }]);
+      expect(captionsAt(endMs)).toEqual([]);
       const picture = (t: number) => {
         const frame = mapProjectTime(view, t);
         const preview = projectProductPreviewDialogue(view, frame.shot!,
@@ -158,13 +159,13 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
       await adapter.renderObservationSoundtrack(audioMixPlan, wav, new AbortController().signal);
       const pcm = await decode(wav);
       const expected = Buffer.alloc(pcmBytes(selection.durationMs));
-      originalPcm.copy(expected, pcmBytes(startMs), pcmBytes(100), pcmBytes(1000));
+      originalPcm.copy(expected, pcmBytes(startMs), pcmBytes(100), pcmBytes(100 + voiceMs));
       expect(pcm.equals(expected)).toBe(true); // also checks every sample on both sides of each cut and exact silence through the end
       await run(executable, ['-v', 'error', '-y', '-f', 'lavfi', '-i',
         'color=c=black:s=32x32:r=24:d=' + selection.durationMs / 1000, '-pix_fmt', 'yuv420p', video]);
       await adapter.muxAudioMix({ videoPath: video, outputPath: output, audioMixPlan });
       await adapter.muxAudioMix({ videoPath: video, outputPath: independent, audioMixPlan: buildFormalExportAudioMixPlan(selection.durationMs,
-        [{ clipId: randomUUID(), assetId, role: 'dialogue', sourcePath: source, startMs, endMs: startMs + 900, offsetMs: 100, volume: 1 }]) });
+        [{ clipId: randomUUID(), assetId, role: 'dialogue', sourcePath: source, startMs, endMs, offsetMs: 100, volume: 1 }]) });
       const actualAac = await decode(output);
       expect(actualAac.equals(await decode(independent))).toBe(true);
       expect(actualAac.byteLength).toBeGreaterThanOrEqual(expected.byteLength);
@@ -191,6 +192,26 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
       .toMatchObject({ mouthOverrideAssetId: IDS.assetChar2 });
     expect(sequenceSubtitleCaptions(authored, 200)).toEqual([]); // manual mouth motion does not move the voice or caption
 
+    // An ordinary picture-only tail trim would lose exactly 1 ms of
+    // crosscut voice. Refuse before touching native or history unless an
+    // editor expressly accepts that change. The accepted project must still
+    // align subtitles and speech with the remaining PCM on reopen.
+    const shortTail = { ...prior, key: 'short-tail', sequence: { ...prior.sequence, occurrences:
+      prior.sequence.occurrences.map((row, index) => index === 2 ? { ...row, sourceOutMs: 249 } : row) } };
+    const change = { kind: 'occurrences' as const, sequenceId: shortTail.sequence.id,
+      occurrences: shortTail.sequence.occurrences };
+    const before = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot().undoCount;
+    expect(() => mutate(change)).toThrow(/1749–1750 ms/u);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history);
+    mutate({ ...change, allowCrosscutVoiceTrim: true });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history + 1);
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    await render(shortTail, 899);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(dialogue.project.shots);
   } finally {
     editorProjectStore.clear();
     await rm(folder, { recursive: true, force: true });

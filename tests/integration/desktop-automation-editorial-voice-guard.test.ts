@@ -12,7 +12,7 @@ import { editorProjectStore as editor } from '../../src/renderer/stores/EditorPr
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
-it('guards one named native voice and subtitle during picture edits, without changing the legacy path', async () => {
+it('guards one named native voice and subtitle during picture edits and keeps ordinary accepted truncation separate', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'editorial-voice-guard-'));
   const root = path.join(folder, 'voice-lock.pandastage');
   try {
@@ -46,13 +46,13 @@ it('guards one named native voice and subtitle during picture edits, without cha
     }] });
     const selection: EditorialVoiceGuard = { occurrenceId: source.id, dialogueId: adopted.dialogueIds[0]!, clipId: adopted.audioClipIds[0]! };
     const sessionId = randomUUID();
-    const call = (occurrences: EditorialOccurrence[], preserveVoice?: EditorialVoiceGuard) => {
+    const call = (occurrences: EditorialOccurrence[], preserveVoice?: EditorialVoiceGuard, allowTrim = false) => {
       const current = editor.getSnapshot()!;
       const session = { sessionId, projectId: current.project.id, instanceId: editor.getProjectInstanceId()! };
       return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
         command: { name: 'editorial.sequence', session, action: { kind: 'occurrences', expectedRevision: current.revision,
-          sequenceId, occurrences, ...(preserveVoice ? { preserveVoice } : {}) } },
+          sequenceId, occurrences, ...(preserveVoice ? { preserveVoice } : {}), ...(allowTrim ? { allowCrosscutVoiceTrim: true } : {}) } },
       }), () => false);
     };
     const clipped = [lead, { ...source, sourceOutMs: 900 }, tail];
@@ -159,7 +159,12 @@ it('guards one named native voice and subtitle during picture edits, without cha
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
     editor.open(root, reopened);
-    expect(call(clipped)).toMatchObject({ ok: true, data: { changed: true } });
+    const unchanged = editor.getSnapshot();
+    expect(call(clipped)).toMatchObject({ ok: false, message: expect.stringContaining('1700–1900 ms') });
+    expect(call(clipped, selection, true)).toMatchObject({ ok: false, message: expect.stringContaining('应保留源') });
+    expect(editor.getSnapshot()).toBe(unchanged);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    expect(call(clipped, undefined, true)).toMatchObject({ ok: true, data: { changed: true } });
     expect(editorialMixClips(editor.getSnapshot()!.project)).toMatchObject([{ assetId, startMs: 1100, endMs: 1700 }]);
   } finally {
     editor.clear();

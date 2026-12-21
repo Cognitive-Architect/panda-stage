@@ -9,6 +9,7 @@ import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { editorialMixClips } from '../selectors/editorialMix';
+import { editorialCrosscutVoice } from '../selectors/editorialSpeech';
 import { crosscutCaptionVisualInputs } from './EditorialPresentationService';
 import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle } from '../../shared/preview/dialogue-subtitle';
 
@@ -104,6 +105,37 @@ function inspect(project: Project, sequenceId: string, selection: EditorialVoice
     recording: { clip, sha256: native.asset.sha256 }, cue, nativeCaption,
     subtitleOrigin: cue ? hasSequenceCaptions ? 'selected-sequence-cue' as const : 'native-dialogue' as const : 'hidden' as const,
   };
+}
+
+/** Ordinary recuts must surface newly lost source samples from a still
+ * selected native crosscut voice. Changing a take or removing the entire
+ * occurrence is a separate, already explicit decision. */
+export function crosscutVoiceTrimImpact(before: Project, after: Project, sequenceId: string) {
+  const oldSequence = editorialSequence(before, sequenceId), nextSequence = editorialSequence(after, sequenceId);
+  if (!oldSequence || !nextSequence || !oldSequence.occurrences.some(row => row.dialogueOffsetMs)) return;
+  const nextById = new Map(nextSequence.occurrences.map(row => [row.id, row]));
+  const oldView = editorialView(before, sequenceId);
+  const old = editorialCrosscutVoice(oldView);
+  if (!old.size) return;
+  const current = editorialCrosscutVoice(editorialView(after, sequenceId));
+  for (const { occurrence, shot } of editorialClock(oldView).spans) {
+    if (!occurrence?.dialogueOffsetMs) continue;
+    const next = nextById.get(occurrence.id);
+    if (next?.shotId !== occurrence.shotId || next.takeId !== occurrence.takeId) continue;
+    for (const line of shot.dialogues) {
+      if (!line.audioClipId) continue;
+      const id = occurrenceId(occurrence.id, [], line.audioClipId);
+      const a = old.get(id), b = current.get(id);
+      if (!a || !b || a.assetId !== b.assetId || a.sourceEndMs <= a.sourceStartMs) continue;
+      const lostStart = Math.min(a.sourceEndMs, b.sourceStartMs);
+      const lostEnd = Math.max(a.sourceStartMs, b.sourceEndMs);
+      const missing = lostStart >= lostEnd ? [interval(a.startMs, a.endMs)] : [
+        ...(a.sourceStartMs < lostStart ? [interval(a.startMs, a.startMs + lostStart - a.sourceStartMs)] : []),
+        ...(lostEnd < a.sourceEndMs ? [interval(a.endMs - (a.sourceEndMs - lostEnd), a.endMs)] : []),
+      ];
+      if (missing.length) return `改切会裁掉「${shot.name}」的跨镜原声，原作品时间 ${missing.join('、')}。原剪法未改。`;
+    }
+  }
 }
 
 /** A transaction precondition, not a persisted global edit lock or alternate mixer. */
