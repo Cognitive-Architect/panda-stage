@@ -923,7 +923,7 @@ export class SeriesProductionService {
       row.pinnedMediaUnverified = unverifiedCatalog.size ? { count: unverifiedCatalog.size,
         paths: [...unverifiedCatalog].slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
     };
-    let needsProof = needsSaveProof(row), missingPinnedAsset = false;
+    let needsProof = needsSaveProof(row), retryPinnedInput = false;
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
       if (needsProof && (!row.projectRoot || !row.projectId))
@@ -952,13 +952,22 @@ export class SeriesProductionService {
               return {
                 allowMissingAsset: relativePath => {
                   if (pinnedPaths.has(relativePath)) {
-                    missingPinnedAsset = true;
+                    retryPinnedInput = true;
                     return false;
                   }
                   missingCatalog.add(relativePath);
                   return true;
                 },
-                verifyCopy: () => verifyCatalog(copiedRoot, pinnedAssets),
+                verifyCopy: async () => {
+                  try { await verifyCatalog(copiedRoot, pinnedAssets); }
+                  catch (error) {
+                    // The replacement may be a different version. Keep this
+                    // exact failed input eligible for explicit recovery; no
+                    // episode has been published or admitted yet.
+                    retryPinnedInput = true;
+                    throw error;
+                  }
+                },
               };
             },
           })).project;
@@ -1095,7 +1104,7 @@ export class SeriesProductionService {
       await this.write(journal);
     } catch (error) {
       row.state = needsProof ? 'uncertain' : row.sourceId ? 'partial' : 'failed';
-      row.retryMissingPinnedAsset = missingPinnedAsset && !row.projectRoot && !row.projectId ? true : undefined;
+      row.retryMissingPinnedAsset = retryPinnedInput && !row.projectRoot && !row.projectId ? true : undefined;
       if (needsProof) row.uncertainty = message(error);
       else {
         if (row.attempt.input.update) row.voicePickups = priorPickups;

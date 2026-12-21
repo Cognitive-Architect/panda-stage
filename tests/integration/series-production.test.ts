@@ -1189,12 +1189,21 @@ it.each(['current', 'legacy'] as const)(
     }
     const completeProject = path.join(initial[0]!.projectRoot!, 'project.json');
     const completedBytes = await readFile(completeProject);
-    await writeFile(templateAsset, badge);
+    await writeFile(templateAsset, Buffer.from(badge.toString().replace('fill="red"', 'fill="tan"')));
+    const wrongRecovery = new SeriesProductionService(journal, projects);
+    await wrongRecovery.command({ kind: 'recover', batchId });
+    await wrongRecovery.settled(batchId);
+    const wrong = (await wrongRecovery.command({ kind: 'status', batchId })).episodes;
+    expect(wrong[0]).toEqual(initial[0]);
+    expect(wrong[2]).toEqual(initial[2]);
+    expect(wrong[1]).toMatchObject({ state: 'failed', notices: [expect.stringContaining('固定素材与登记内容不一致')] });
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
 
+    await writeFile(templateAsset, badge);
     const restarted = new SeriesProductionService(journal, projects);
     await restarted.command({ kind: 'submit', value });
     await restarted.settled(batchId);
-    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(initial);
+    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(wrong);
     const recreated = vi.spyOn(projects, 'createAt');
     try {
       await restarted.command({ kind: 'recover', batchId });
