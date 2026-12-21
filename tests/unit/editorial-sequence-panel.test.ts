@@ -9,7 +9,7 @@ import { buildProject, IDS } from './domain/testProject';
 
 vi.mock('../../src/domain/services/EditorialVoiceGuard', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/domain/services/EditorialVoiceGuard')>(),
-  crosscutVoiceTrimImpact: () => '此剪法会裁切原声。',
+  crosscutVoiceTrimImpact: () => ({ canAccept: true, message: '此剪法会裁切原声。' }),
 }));
 
 it('restores the saved transition duration after keeping the original cut, with no second prompt on unchanged blur', async () => {
