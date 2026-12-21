@@ -1,6 +1,6 @@
 import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
-import { readWaveMetadata } from '../../shared/wave-audio-metadata';
+import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ReviewWork } from '../../shared/export-review';
 import { processDelivery } from './delivery-review';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -1267,11 +1267,8 @@ export class FFmpegAdapter {
       if (!stat.isFile()) return;
       const header = Buffer.alloc(44);
       if ((await handle.read(header, 0, header.length, 0)).bytesRead !== header.length) return;
-      const wave = readWaveMetadata(header, stat.size);
-      if (!wave?.canonicalPcmChunks || wave.dataOffset !== 44 || header.readUInt32LE(16) !== 16 ||
-          wave.formatCode !== 1 || wave.bitsPerSample !== 16 || wave.channels > 2 ||
-          wave.sampleRate < 8000 || wave.sampleRate > 192000 ||
-          header.readUInt32LE(28) !== wave.sampleRate * wave.blockAlign) return;
+      const wave = readCanonicalPcm16(header, stat.size);
+      if (!wave) return;
       return { codecName: 'pcm_s16le', channels: wave.channels, sampleRate: wave.sampleRate,
         durationSeconds: wave.durationSeconds, raw: wave };
     } finally { await handle.close(); }

@@ -11,6 +11,16 @@ export interface WaveAudioMetadata {
   canonicalPcmChunks: boolean;
 }
 
+/** Only an ordinary two-chunk PCM16 file can skip external probing. */
+export function readCanonicalPcm16(bytes: Uint8Array, fileLength: number): WaveAudioMetadata | undefined {
+  const wave = readWaveMetadata(bytes.subarray(0, 44), fileLength);
+  if (!wave?.canonicalPcmChunks || wave.dataOffset !== 44 || wave.formatCode !== 1 ||
+      wave.bitsPerSample !== 16 || wave.channels > 2 || wave.sampleRate < 8000 || wave.sampleRate > 192000) return;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(16, true) !== 16 || view.getUint32(28, true) !== wave.sampleRate * wave.blockAlign) return;
+  return wave;
+}
+
 /** A complete buffer, or the header and byte length of a plain PCM file. */
 export function readWaveMetadata(bytes: Uint8Array, fileLength = bytes.byteLength): WaveAudioMetadata | null {
   if (bytes.byteLength < 44 || String.fromCharCode(...bytes.subarray(0, 4)) !== 'RIFF' ||

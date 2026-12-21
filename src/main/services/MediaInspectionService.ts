@@ -1,4 +1,5 @@
 import { readId3AudioOffset, readMpegAudioHeader } from './mp3-header';
+import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import { open, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -18,6 +19,7 @@ export interface InspectedMedia {
   kind: SupportedMediaKind;
   width?: number;
   height?: number;
+  pcmDurationMs?: number;
   /** True when the image must be safely converted to a derived internal PNG on import. */
   requiresDerivedPngConversion?: boolean;
 }
@@ -184,7 +186,8 @@ export class MediaInspectionService {
         };
       }
       if (extension === '.wav') {
-        await this.inspectWav(sourcePath, size);
+        const pcmDurationMs = await this.inspectWav(sourcePath, size);
+        if (pcmDurationMs) return { ...definition, pcmDurationMs };
       } else {
         await this.inspectMp3(sourcePath, size);
       }
@@ -264,7 +267,9 @@ export class MediaInspectionService {
     throw new Error('JPEG SOF marker was not found in the inspected header.');
   }
 
-  private async inspectWav(sourcePath: string, size: number): Promise<void> {
+  private async inspectWav(sourcePath: string, size: number): Promise<number | undefined> {
+    const pcm = readCanonicalPcm16(await this.readRange(sourcePath, 0, Math.min(size, 44)), size);
+    if (pcm) return Math.floor((pcm.dataBytes / pcm.blockAlign) * 1000 / pcm.sampleRate);
     const buffer = await this.readRange(
       sourcePath,
       0,

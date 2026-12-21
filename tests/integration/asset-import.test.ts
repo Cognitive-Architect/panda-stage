@@ -320,6 +320,34 @@ describe('asset import integration', () => {
     );
   }, 15_000);
 
+  it('reads canonical PCM durations past the probe budget and fills a missing duration on duplicate import', async () => {
+    const { parent, projectRoot, assetImportService, created, setCurrentProjectSnapshot } = await harness();
+    const candidates = await Promise.all([2205, 2206].map(async samples => {
+      const sourcePath = path.join(parent, `音效-${samples}.wav`);
+      const pcm = Buffer.alloc(44 + samples * 2);
+      pcm.write('RIFF'); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write('WAVEfmt ', 8); pcm.writeUInt32LE(16, 16);
+      pcm.writeUInt16LE(1, 20); pcm.writeUInt16LE(1, 22); pcm.writeUInt32LE(22050, 24); pcm.writeUInt32LE(44100, 28);
+      pcm.writeUInt16LE(2, 32); pcm.writeUInt16LE(16, 34); pcm.write('data', 36); pcm.writeUInt32LE(samples * 2, 40);
+      await writeFile(sourcePath, pcm);
+      return { sourcePath, declaredMimeType: 'audio/wav' };
+    }));
+    const first = await assetImportService.importCandidates({ projectRoot, project: created.project, baseRevision: 0, candidates });
+    expect(first.project.assets).toMatchObject([{ durationMs: 100 }, { durationMs: 100 }]);
+    const old = structuredClone(first.project);
+    const oldSound = old.assets[0]!;
+    if (oldSound.kind !== 'audio') throw new Error('Expected sound');
+    delete oldSound.durationMs;
+    setCurrentProjectSnapshot({ project: old, revision: 2 });
+    const repair = await assetImportService.importCandidates({ projectRoot, project: old, baseRevision: 2, candidates });
+    expect(repair.projectChanged).toBe(true);
+    expect(repair.results[0]).toMatchObject({ status: 'duplicate', asset: { id: oldSound.id, durationMs: 100 } });
+    expect(repair.project.assets).toEqual(first.project.assets);
+    expect(repair.project.shots).toEqual(old.shots);
+    const again = await assetImportService.importCandidates({ projectRoot, project: repair.project, baseRevision: 3, candidates });
+    expect(again.projectChanged).toBe(false);
+    expect((await assetDirectoryEntries(projectRoot)).length).toBe(2);
+  });
+
   it('persists measured audio duration when importing verified media without fabricating missing duration', async () => {
     const { parent, projectRoot, projectService, getCurrentProjectSnapshot, created, nextId } = await harness();
     const wav = await externalCopy(parent, '熊猫 声音.wav');
