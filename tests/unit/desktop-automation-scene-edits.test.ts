@@ -26,6 +26,34 @@ function open(project: Project) {
 
 afterEach(() => editorProjectStore.clear());
 
+it.each([false, true])('pins different contact points through a rotating off-centre controller in one undo (mirror %s)', flipX => {
+  const service = new LayerService();
+  const actor = service.updateTransform(buildProject(), IDS.shot, IDS.layerChar,
+    { x: flipX ? 1510 : 410, y: 600, scale: 1.2, rotationDeg: 0, opacity: 1, flipX });
+  const created = service.createControllerAndBindLayers(actor, IDS.shot, [IDS.layerChar], 0);
+  const before = service.updateTransform(created.project, IDS.shot, created.layer.id,
+    { x: 940, y: 520, scale: 0.94, rotationDeg: 5, opacity: 1, flipX: false });
+  const { edit } = open(before);
+  const keys = [
+    { timeMs: 250, localPoint: { x: 50, y: 275 }, stagePoint: { x: 550, y: 910 }, rotationDeg: -20, scaleX: 0.9, scaleY: 1.1 },
+    { timeMs: 500, localPoint: { x: 50, y: 275 }, stagePoint: { x: 550, y: 910 }, rotationDeg: 25 },
+    { timeMs: 750, localPoint: { x: 80, y: -130 }, stagePoint: { x: 932, y: 964 }, rotationDeg: 82 },
+  ];
+  const place = (anchorLayerId: string) => edit({ name: 'layer.keyframe', shotId: IDS.shot, layerId: created.layer.id,
+    edit: { kind: 'place-points', anchorLayerId, keys } });
+  expect(place(IDS.layerAsset)).toMatchObject({ ok: false });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(place(IDS.layerChar)).toMatchObject({ ok: true, data: { action: 'place-points', requestedKeyCount: 3 } });
+  for (const { timeMs, localPoint, stagePoint } of keys) {
+    const pose = evaluateShotAtTime(projectNow().shots[0]!, timeMs, projectNow()).layers.find(l => l.id === IDS.layerChar)!;
+    const m = evaluatedLayerWorldMatrix(pose);
+    expect(m.tx + m.a * localPoint.x + m.c * localPoint.y).toBeCloseTo(stagePoint.x, 7);
+    expect(m.ty + m.b * localPoint.x + m.d * localPoint.y).toBeCloseTo(stagePoint.y, 7);
+  }
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow().shots).toEqual(before.shots);
+});
+
 it.each([false, true])('binds an off-centre support without moving the actor and reports the moving pivot (mirror %s)', flipX => {
   const target = { x: flipX ? 1510 : 410, y: 930 };
   const base = new LayerService().updateTransform(buildProject(), IDS.shot, IDS.layerChar,

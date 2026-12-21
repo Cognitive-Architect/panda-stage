@@ -101,6 +101,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 对同一正式镜头和图层，可用 `layer.keyframe` 的 `edit:{kind:"upsert-many",keys:[{timeMs,values},...]}` 一次提交最多 100 个不同画格的根属性值。复用单键校验与曲线、对白锚点语义；任一项失败整批不落编辑，合法整批一笔历史，重复净零不写。
 
+要按鞋底、肩或道具握点摆动作，用 `layer.keyframe` 的 `edit:{kind:"place-points",anchorLayerId,keys:[{timeMs,localPoint,stagePoint,rotationDeg?,scaleX?,scaleY?}]}`。动作图层选本层或当帧直接父级。`localPoint` 为相对接触图层原点的像素偏移，向右、向下为正，`stagePoint` 为期望落点，二者均用 `{x,y}`。角度增量和缩放倍率沿用根属性含义，缺省取编辑前该帧的值。每帧都生成可改的五项根属性键，保留镜头与表情。要让鞋底连续几帧踩在同一点，给这些帧传同一落点。未指定的中间帧按原曲线插值。
+
 ## 标定单次落脚
 
 先查工程实例、镜头、图层与修订。时间轴选角色后用入点、出点限定范围，「落脚标定」可选左右脚、发生次与阶段，并在画布点鞋跟和前掌。不可见点可留空。播放头移开时可以回原帧继续；移动已有标记要明确选「移到当前帧重标」，再取点或留空。桌面命令 effects.marker.foot-contact 传 session / expectedRevision / shotId，在 edit 内传 layerId / side / occurrence / phase / origin / source / frame / range 及可选 heel / forefoot。帧号和 range.first / last 从零起且包含两端。显式 frame 使用所选播放头；省略时按来源帧率映射到正式时间轴，可用 alignment: {sourceStartFrame,shotStartFrame} 指定对齐起点。参考来源 source: {version,frame,fps} 保留来源帧率；返回来源毫秒与局部重算范围；同侧鞋跟、前掌分别由其前后可靠点限定。传原 markerId 可校正同一次，保留原始来源和身份；同帧省略点位时保留原坐标，明确传 `clearPoints: true` 才清空未重选的点位。更换帧时不会沿用原坐标。effects.inspect 可读回保存重开的标记。本入口记录或校正事件，不直接改腿部动画键。

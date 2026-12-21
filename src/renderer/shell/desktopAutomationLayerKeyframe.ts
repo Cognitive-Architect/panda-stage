@@ -3,6 +3,7 @@ import {
   LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
 } from '../../domain';
 import { captureSecondShake, planOrdinaryLayerPopShake, planSecondShakeRevision } from '../../domain/ordinary-layer-performance';
+import { planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
 type KeyframeCommand = Extract<ProductionEdit, { name: 'layer.keyframe' }>;
@@ -14,6 +15,11 @@ export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCom
   project: Project; label: string; value: Record<string, unknown>;
 } {
   const { shotId, layerId, edit } = command;
+  if (edit.kind === 'place-points') {
+    const keys = planLayerPointKeys(project, shotId, layerId, edit.anchorLayerId, edit.keys);
+    const next = applyDesktopLayerKeyframe(project, { ...command, edit: { kind: 'upsert-many', keys } });
+    return { ...next, label: '按接触点摆放动作', value: { ...next.value, action: edit.kind, anchorLayerId: edit.anchorLayerId } };
+  }
   if (edit.kind === 'author-pop-shake') {
     const plan = planOrdinaryLayerPopShake(project, shotId, layerId, edit);
     const next = applyDesktopLayerKeyframe(project, { ...command, edit: { kind: 'upsert-many', keys: plan.keys } });
