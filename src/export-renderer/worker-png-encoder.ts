@@ -59,6 +59,8 @@ interface WorkerLike {
 
 interface PendingEncode {
   identity: FrameIdentity;
+  width: number;
+  height: number;
   promiseResolve: (result: WorkerPngEncodeResult) => void;
   promiseReject: (error: Error) => void;
   requestStartedAt: number;
@@ -122,6 +124,8 @@ export class WorkerPngEncoder {
     });
     const pending: PendingEncode = {
       identity: this.identityOf(request),
+      width: canvas.width,
+      height: canvas.height,
       promiseResolve,
       promiseReject,
       requestStartedAt: performance.now(),
@@ -171,8 +175,8 @@ export class WorkerPngEncoder {
       const message: WorkerEncodeRequest = {
         type: 'encode-png',
         ...pending.identity,
-        width: canvas.width,
-        height: canvas.height,
+        width: pending.width,
+        height: pending.height,
         bitmap,
       };
       worker.postMessage(message, [bitmap]);
@@ -222,8 +226,8 @@ export class WorkerPngEncoder {
     }
 
     if (
-      message.width !== 1_920 ||
-      message.height !== 1_080 ||
+      message.width !== pending.width ||
+      message.height !== pending.height ||
       !(message.bytes instanceof ArrayBuffer) ||
       message.bytes.byteLength <= 8 ||
       ![

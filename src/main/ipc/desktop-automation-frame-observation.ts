@@ -1085,6 +1085,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // One batch gets a turn between completed frames (or at the encode
       // tail), never a second renderer or an in-flight capture.
       let releaseRenderer: (() => void) | void = undefined;
+      let finishReview: (() => void) | undefined;
       let completed: Awaited<ReturnType<RendererOwner['startPngSequenceExport']>['completion']>;
       try {
         // Claim even a free Main turn. Testing for availability alone would
@@ -1104,13 +1105,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           throw new Error('The Project identity changed while waiting for the renderer.');
         }
         if (!canLeaseRenderer()) throw new Error('The formal renderer is busy.');
+        // Candidate batches already hold their own reuse scope. Standalone
+        // frame requests commonly follow one another as the director edits.
+        if (!job.rehearsal) finishReview = beginBoundedRendererReuse?.();
         // ExportService owns hidden render exclusivity, PNG capture, and output publication.
         const epoch = job.allowPartialFrames ? readVisualEpoch?.() : undefined;
         const native = exporter.startPngSequenceExport(frozen, () => workspace.assertOutputTargetUnchanged(job.snapshotId!), times, job.region);
         job.nativeJobId = native.jobId;
         completed = await native.completion;
         if (epoch && epoch === readVisualEpoch?.()) job.flatRendererEpoch = epoch;
-      } finally { releaseRenderer?.(); }
+      } finally { finishReview?.(); releaseRenderer?.(); }
       if (completed.outputPath !== outputPath ||
           !sameDirectoryIdentity(await lstat(job.parent, { bigint: true }).catch(() => null), job.parentIdentity)) {
         throw new Error('The completed observation directory does not belong to this capture.');

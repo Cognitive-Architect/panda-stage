@@ -1,4 +1,4 @@
-import type { Shot } from '../../domain';
+import type { Project, Shot } from '../../domain';
 import type { ExportDrawMode } from '../export-draw-mode';
 import { fitExportRectangle } from '../export-output-profile';
 import type { ExportLoadFormalRequest } from '../export-types';
@@ -13,29 +13,49 @@ export interface DirectExportViewport {
   fill: string | null;
 }
 
-/** Text, masks, effects, independently rasterized Graphics and video keep
- * the compatibility surface. Decide from the frozen shot, not its visibility. */
+// Projected movie frames must not share a drawing key with author-size
+// frames, even when the only unsupported layer is currently invisible.
+export function supportsBitmapProjection(project: Project, shot: Shot) {
+  return !project.activeEditorialSequenceId && !shot.sharedSceneLink && shot.layers.every(layer => {
+    if (layer.visualPlaceholder || layer.particleEmitter || layer.pinWarp || layer.visualEffects || layer.effectStack?.length ||
+        layer.maskTargets?.length || layer.parentAttachment || layer.parentKeys?.some(key => key.parentAttachment)) return false;
+    const { source } = layer;
+    if (source.kind === 'control' || source.kind === 'asset') return true;
+    if (source.kind !== 'character') return false;
+    const actor = project.characters.find(item => item.id === source.characterId);
+    return actor?.mode === 'single-image' || actor?.mode === 'composite';
+  });
+}
+
+/** Decide from the frozen shot, never its per-frame visibility. Keep effects,
+ * embedded graphics, video and independent composition stages in author space. */
 export function resolveDirectExportViewport(
   request: ExportLoadFormalRequest | null,
   shot: Shot,
   drawMode: ExportDrawMode,
+  preference: string | null = '1',
 ): DirectExportViewport | undefined {
-  if (!request || drawMode !== 'explicit-sync' || request.outputLayerId || request.observationRegion ||
-      request.cameraMode !== 'static' || shot.camera || shot.sharedSceneLink || !shot.layers.length ||
-      shot.dialogues.length) return undefined;
+  if (!request || preference === '0' || drawMode !== 'explicit-sync' || request.outputLayerId || request.observationRegion ||
+      request.stageSize || shot.sharedSceneLink || !shot.layers.length) return undefined;
   const { project, renderSettings: settings } = request;
   if (!settings || !('fit' in settings) || settings.width > project.width || settings.height > project.height ||
       (settings.width === project.width && settings.height === project.height)) return undefined;
+  const movie = 'format' in settings && settings.format === 'mp4';
+  if (!movie && (request.cameraMode !== 'static' || shot.camera || shot.dialogues.length ||
+      shot.layers.some(layer => layer.source.kind !== 'asset'))) return undefined;
   const { width, height, fit, transparent, background } = settings;
   const { x, y, width: fittedWidth, height: fittedHeight, scale } =
     fitExportRectangle(project.width, project.height, width, height, fit, settings.cropPosition);
+  // Start with conventional, full-frame downscales. Explicit opt-in keeps
+  // the existing image, letterbox and crop experiments available.
+  if (preference !== '1' && (!movie || !request.rgbaAttemptId || scale < 0.5 ||
+      fittedWidth !== width || fittedHeight !== height)) return undefined;
   // Whole-pixel clip and letterbox edges have deterministic placement.
   const aligned = (n: number) => Math.abs(n - Math.round(n)) < 1e-7;
   if (scale > 1 || ![x, y, fittedWidth, fittedHeight].every(aligned)) return undefined;
   const bitmaps = new Set(request.media.filter(({ mimeType }) => mimeType === 'image/png' || mimeType === 'image/jpeg')
     .map(({ assetId }) => assetId));
-  if (shot.layers.some(layer => layer.source.kind !== 'asset' || !bitmaps.has(layer.source.assetId) ||
-      layer.visualPlaceholder || layer.particleEmitter || layer.pinWarp || layer.visualEffects || layer.effectStack?.length || layer.maskTargets || layer.parentAttachment ||
-      layer.parentKeys?.some(key => key.parentAttachment))) return undefined;
+  if (!supportsBitmapProjection(project, shot) || shot.layers.some(({ source }) =>
+    source.kind === 'asset' && !bitmaps.has(source.assetId))) return undefined;
   return { width, height, x: Math.round(x), y: Math.round(y), scale, fill: transparent ? null : background ?? 'black' };
 }

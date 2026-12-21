@@ -67,6 +67,28 @@ function encodedMessage(
 describe('WorkerPngEncoder', () => {
   afterEach(() => vi.useRealTimers());
 
+  it('matches the actual preview dimensions even if the canvas is later resized', async () => {
+    const worker = new FakeWorker();
+    const dimensions = { width: 640, height: 360 };
+    const encoder = new WorkerPngEncoder({
+      workerFactory: () => worker as unknown as Worker,
+      createBitmap: async () => Object.assign(makeBitmap(), dimensions),
+    });
+    const canvas = Object.assign(makeCanvas(), dimensions);
+    const frame = makeFrame();
+    const result = encoder.encode(canvas, frame);
+    await vi.waitFor(() => expect(worker.lastMessage).not.toBeNull());
+    canvas.width = 1920;
+    worker.emit({ ...encodedMessage(frame), ...dimensions });
+    expect((await result).pngBytes.byteLength).toBeGreaterThan(8);
+    const next = makeFrame(5);
+    const stale = encoder.encode(Object.assign(makeCanvas(), dimensions), next);
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledTimes(2));
+    worker.emit(encodedMessage(next));
+    await expect(stale).rejects.toThrow(/invalid frame/);
+    encoder.close();
+  });
+
   it('reuses one Worker sequentially and accepts only the correlated frame', async () => {
     const worker = new FakeWorker();
     const firstBitmap = makeBitmap();

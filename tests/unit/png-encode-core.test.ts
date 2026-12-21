@@ -38,6 +38,19 @@ function makeBitmap(opaque: boolean): ImageBitmap & {
 }
 
 describe('reused PNG Worker canvas', () => {
+  it('encodes the requested review region and still refuses mismatched image dimensions', async () => {
+    const region = { width: 470, height: 410 };
+    const canvas = Object.assign(new FakeCanvas(), region);
+    const encode = createPngFrameEncoder(() => canvas);
+    const bitmap = Object.assign(makeBitmap(true), region);
+    const result = await encode({ ...region, bitmap });
+    expect(result.bytes.byteLength).toBeGreaterThan(8);
+    expect(canvas.context.clearRect).toHaveBeenCalledWith(0, 0, 470, 410);
+    const wrong = makeBitmap(true);
+    await expect(encode({ ...region, bitmap: wrong })).rejects.toThrow(/invalid canvas snapshot/);
+    expect(wrong.close).toHaveBeenCalledOnce();
+  });
+
   it('encodes 108 frames with one canvas and context and clears alternating alpha', async () => {
     const canvas = new FakeCanvas();
     const createCanvas = vi.fn(() => canvas);

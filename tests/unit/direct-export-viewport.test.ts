@@ -39,6 +39,23 @@ describe('formal direct output viewport', () => {
     expect(resolveDirectExportViewport(setup(3840, 2160), shot, 'explicit-sync')).toBeUndefined();
   });
 
+  it('projects bitmap actors and manual camera moves together for an opaque MP4', () => {
+    const scene = { ...fixture, camera: { mode: 'manual' as const, keys: [
+      { centerX: 910, centerY: 520, zoom: 1.05, rotationDeg: 0, timeMs: 0, interpolationToNext: 'linear' as const },
+    ] } };
+    const input = { ...setup(1280, 720), project: { ...project, shots: [scene] },
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720 }, 'mp4') };
+    const raw = { ...input, rgbaAttemptId: input.jobId };
+    expect(resolveDirectExportViewport(raw, scene, 'explicit-sync', null)).toMatchObject({
+      width: 1280, height: 720, x: 0, y: 0, scale: 2 / 3,
+    });
+    expect(resolveDirectExportViewport(raw, scene, 'explicit-sync', '0')).toBeUndefined();
+    expect(resolveDirectExportViewport(input, scene, 'explicit-sync', null)).toBeUndefined();
+    expect(resolveDirectExportViewport({ ...input, stageSize: { width: 1920, height: 1080 } }, scene, 'explicit-sync')).toBeUndefined();
+    expect(resolveDirectExportViewport({ ...input, observationRegion: { x: 0, y: 0, width: 300, height: 250 } },
+      scene, 'explicit-sync')).toBeUndefined();
+  });
+
   it('hands the native target canvas to the encoder without allocating or resizing another surface', () => {
     const request = setup(1280, 720);
     const directOutput = resolveDirectExportViewport(request, shot, 'explicit-sync');

@@ -2,7 +2,7 @@ export const EXPORT_PNG_MODE_QUERY_PARAM = 'pandaStagePngMode';
 
 export type ExportPngMode = 'legacy-blob' | 'worker-png';
 
-export const DEFAULT_FORMAL_EXPORT_PNG_MODE: ExportPngMode = 'legacy-blob';
+export const DEFAULT_FORMAL_EXPORT_PNG_MODE: ExportPngMode = 'worker-png';
 
 export function parseExportPngMode(
   value: string | null | undefined,

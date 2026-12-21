@@ -127,6 +127,31 @@ describe('HiddenWindowManager frame failure correlation', () => {
     vi.useRealTimers();
   });
 
+  it('uses the startup renderer for review and keeps a short replay window after the batch', async () => {
+    vi.useFakeTimers();
+    const manager = new HiddenWindowManager();
+    const startup = manager.prewarmFormal();
+    manager.markReady(42);
+    await startup;
+    for (const jobId of [randomUUID(), randomUUID()]) {
+      const finish = manager.beginBoundedFormalReuse();
+      const ready = manager.prepareJob('formal');
+      manager.markReady(42);
+      await ready;
+      const loading = manager.loadFormal({ jobId, cameraMode: 'static', project: {} as Project, media: [] });
+      manager.markFormalLoaded(42, { jobId, acknowledged: true });
+      await loading;
+      manager.releaseJob();
+      finish();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(manager.getDiagnostics()).toMatchObject({ windowOpen: true, loadedJobId: null });
+      await expect(manager.renderFrame({ jobId, frameIndex: 0, timeMs: 0 })).rejects.toThrow(/has not loaded/);
+    }
+    expect(FakeBrowserWindow.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1501);
+    expect(manager.getDiagnostics().windowOpen).toBe(false);
+  });
+
   it('retains one quiet formal Window between authorized batch turns but releases the previous frame owner', async () => {
     const manager = new HiddenWindowManager();
     const finishBatch = manager.beginBoundedFormalReuse();

@@ -315,7 +315,7 @@ async function createApplicationWindows(): Promise<void> {
     hiddenWindowManager.close();
   });
 
-  await hiddenWindowManager.create();
+  await hiddenWindowManager.prewarmFormal();
 }
 
 async function initialize(): Promise<void> {

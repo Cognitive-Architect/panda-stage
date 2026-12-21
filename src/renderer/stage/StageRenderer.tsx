@@ -1068,6 +1068,9 @@ export function StageRenderer({
     timeMs: displayModel?.timeMs ?? -1,
   });
 
+  const subtitle = displayCaptions
+    ? <SubtitleStack captions={displayCaptions} />
+    : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />;
   return (
     <div
       className="stage-renderer"
@@ -1245,10 +1248,9 @@ export function StageRenderer({
               </CoverageMaskClipGroup>
             );
           })}
+          {directOutput && subtitle}
           </Group>
-          {displayCaptions
-            ? <SubtitleStack captions={displayCaptions} />
-            : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />}
+          {!directOutput && subtitle}
           <Text
             fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"
