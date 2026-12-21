@@ -278,6 +278,7 @@ export async function runIndependentMp4<T>(options: {
   adapter: Adapter; fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>; signal: AbortSignal; verifyRoute: () => boolean;
   render: (io: {
     skip: (index: number) => Promise<boolean>;
+    needsFrame: (index: number) => boolean;
     write: (index: number, bytes: Uint8Array) => Promise<void>;
   }) => Promise<T>;
 }) {
@@ -347,6 +348,10 @@ export async function runIndependentMp4<T>(options: {
   }
   try {
     const renderResult = await render({
+      needsFrame: index => {
+        const chunk = layout[currentIndex];
+        return !!chunk && !restored && index > chunk.from && index < chunk.from + chunk.count;
+      },
       skip: async index => {
         assertRoute();
         if (finishFailure) await drainPrevious();

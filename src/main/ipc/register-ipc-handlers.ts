@@ -21,7 +21,7 @@ import { assertChannelTrustedSender } from './trusted-sender';
 
 interface IpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
-  getHiddenWindow: () => BrowserWindow | null;
+  getHiddenWindow: (senderId: number) => BrowserWindow | null;
   markHiddenReady: (senderId: number) => void;
   markProbeLoaded: (senderId: number, payload: ExportProbeLoaded) => void;
   markFormalLoaded?: (senderId: number, payload: ExportFormalLoaded) => void;
@@ -45,7 +45,7 @@ export function registerIpcHandlers(
   const onProbeLoaded = (event: IpcMainEvent, payload: ExportProbeLoaded) => {
     assertChannelTrustedSender(
       event,
-      dependencies.getHiddenWindow(),
+      dependencies.getHiddenWindow(event.sender.id),
       IPC_CHANNELS.EXPORT_PROBE_LOADED,
     );
     dependencies.markProbeLoaded(event.sender.id, payload);
@@ -53,7 +53,7 @@ export function registerIpcHandlers(
   const onFormalLoaded = (event: IpcMainEvent, payload: ExportFormalLoaded) => {
     assertChannelTrustedSender(
       event,
-      dependencies.getHiddenWindow(),
+      dependencies.getHiddenWindow(event.sender.id),
       IPC_CHANNELS.EXPORT_FORMAL_LOADED,
     );
     if (!dependencies.markFormalLoaded) {
@@ -64,7 +64,7 @@ export function registerIpcHandlers(
   const onFrameReady = (event: IpcMainEvent, payload: ExportFrameTransportReady) => {
     assertChannelTrustedSender(
       event,
-      dependencies.getHiddenWindow(),
+      dependencies.getHiddenWindow(event.sender.id),
       IPC_CHANNELS.EXPORT_FRAME_READY,
     );
     dependencies.markFrameReady(event.sender.id, payload);
@@ -72,7 +72,7 @@ export function registerIpcHandlers(
   const onFrameFailed = (event: IpcMainEvent, payload: ExportFrameFailed) => {
     assertChannelTrustedSender(
       event,
-      dependencies.getHiddenWindow(),
+      dependencies.getHiddenWindow(event.sender.id),
       IPC_CHANNELS.EXPORT_FRAME_FAILED,
     );
     dependencies.markFrameFailed(event.sender.id, payload);
@@ -91,7 +91,7 @@ export function registerIpcHandlers(
   ipc.handle(hiddenInvoke.ready, (event, rawRequest: unknown) => {
     assertChannelTrustedSender(
       event,
-      dependencies.getHiddenWindow(),
+      dependencies.getHiddenWindow(event.sender.id),
       hiddenInvoke.ready.channel,
     );
     const request = hiddenInvoke.ready.request.parse(rawRequest);

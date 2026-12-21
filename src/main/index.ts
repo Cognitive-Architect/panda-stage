@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { availableParallelism, freemem } from 'node:os';
 import { createMuseResourceSearch } from './ipc/muse-resource-search';
 import { createRehearsalDraftStore } from './ipc/desktop-automation-rehearsal-drafts';
 import { LocalOnnxRuntimeService } from './services/autorig/LocalOnnxRuntimeService';
@@ -116,6 +117,11 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 const hiddenWindowManager = new HiddenWindowManager();
+// This manager stays windowless until a fresh movie segment needs a second
+// draw. IPC still checks the exact live window and its main frame.
+const secondRenderer = new HiddenWindowManager();
+const hiddenForSender = (senderId: number) => secondRenderer.getWindow()?.webContents.id === senderId
+  ? secondRenderer : hiddenWindowManager;
 let exportService: ExportService | null = null;
 let frameObservationJobs: ReturnType<typeof createDesktopFrameObservationJobs> | null = null;
 let exportPreparationService: ExportPreparationService | null = null;
@@ -253,6 +259,7 @@ async function createApplicationWindows(): Promise<void> {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
       hiddenWindowManager.invalidateVisualCache();
+      secondRenderer.invalidateVisualCache();
       idleRendering?.rendererInvalidated();
     });
   }
@@ -313,6 +320,7 @@ async function createApplicationWindows(): Promise<void> {
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
     hiddenWindowManager.close();
+    secondRenderer.close();
   });
 
   await hiddenWindowManager.prewarmFormal();
@@ -377,6 +385,7 @@ async function initialize(): Promise<void> {
     if (details.type !== 'GPU') return;
     // Chromium may change raster backends for the rest of this process.
     hiddenWindowManager.invalidateVisualCache();
+    secondRenderer.invalidateVisualCache();
     visualIntermediate?.disable();
     idleRendering?.rendererInvalidated();
   });
@@ -384,7 +393,13 @@ async function initialize(): Promise<void> {
   // bounded, proven raster cache, never either service's job/output state.
   const publishedVisuals = new ExportVisualCache();
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
-    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals);
+    (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, project => {
+      if (process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS === '1' || availableParallelism() < 4) return;
+      const decoded = project.assets.reduce((sum, asset) =>
+        asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
+      // Room for a second media set, its upload and the window itself.
+      return freemem() > 512 * 1024 * 1024 + 2 * decoded ? secondRenderer : undefined;
+    });
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
@@ -464,16 +479,16 @@ async function initialize(): Promise<void> {
   }
   removeIpcHandlers = registerIpcHandlers({
     getMainWindow: () => mainWindow,
-    getHiddenWindow: () => hiddenWindowManager.getWindow(),
-    markHiddenReady: (senderId) => hiddenWindowManager.markReady(senderId),
+    getHiddenWindow: senderId => hiddenForSender(senderId).getWindow(),
+    markHiddenReady: (senderId) => hiddenForSender(senderId).markReady(senderId),
     markProbeLoaded: (senderId, payload) =>
-      hiddenWindowManager.markProbeLoaded(senderId, payload),
+      hiddenForSender(senderId).markProbeLoaded(senderId, payload),
     markFormalLoaded: (senderId, payload) =>
-      hiddenWindowManager.markFormalLoaded(senderId, payload),
+      hiddenForSender(senderId).markFormalLoaded(senderId, payload),
     markFrameReady: (senderId, payload) =>
-      hiddenWindowManager.markFrameReady(senderId, payload),
+      hiddenForSender(senderId).markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
-      hiddenWindowManager.markFrameFailed(senderId, payload),
+      hiddenForSender(senderId).markFrameFailed(senderId, payload),
     startFormalExport,
     cancelExport: (jobId) => {
       const accepted = exportService!.cancelJob(jobId);
@@ -1397,6 +1412,7 @@ app.on('will-quit', () => {
   unsavedCloseController = null;
   unsavedCloseGuard = null;
   hiddenWindowManager.close();
+  secondRenderer.close();
   disposeProjectVideoResources();
   assetCanvasImageService = null;
   flaEmbeddedVideoService = null;

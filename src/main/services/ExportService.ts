@@ -1,4 +1,5 @@
 import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { ExportFrameLookahead } from './export-frame-lookahead';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -310,6 +311,7 @@ export class ExportService {
     private readonly visualIntermediate?: ExportVisualIntermediate,
     private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
     private readonly publishedVisuals = new ExportVisualCache(),
+    private readonly secondRenderer?: (project: FrozenExportInput['candidate']['project']) => FrameRenderer | undefined,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -1734,7 +1736,7 @@ export class ExportService {
         }
       }
       const retainedTrack = restoredVideo ? undefined : getEncodedCheckpoint();
-      if (await retainedTrack?.restore(silentVideoPath, signal, publishesPicture)) {
+      if (retainedTrack && await retainedTrack.restore(silentVideoPath, signal, publishesPicture)) {
         try {
           let silentProbe: VideoProbeResult;
           if (publishesPicture) {
@@ -1826,6 +1828,7 @@ export class ExportService {
       };
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
+        needsFrame: (index: number) => boolean;
         write: (index: number, bytes: Uint8Array) => Promise<void>;
       }, frames: () => Iterable<ProjectFrameScheduleEntry> = frameSchedule) => this.renderFrames(
         active,
@@ -1835,8 +1838,8 @@ export class ExportService {
           ...input.candidate.renderSettings,
         },
         renderDirectory,
-        () =>
-          this.renderer.loadFormal!({
+        (renderer = this.renderer) =>
+          renderer.loadFormal!({
             jobId: active.jobId,
             project: input.candidate.project,
             ...(range ? { initialSourceTimeMs: range.startMs } : {}),
@@ -1852,6 +1855,8 @@ export class ExportService {
         {
           frames: frames(),
           skipFrame: segments?.skip,
+          needsFrame: !idle && rgbaAttemptId && !videoSupply && !project.activeEditorialSequenceId &&
+            rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? segments?.needsFrame : undefined,
           totalFrames: record.totalFrames,
           // A small second frame can render while the sink consumes the
           // first. Never queue more raw payload than the single-HD-frame budget.
@@ -2474,7 +2479,7 @@ export class ExportService {
     record: ExportJobRecord,
     config: { durationMs: number; fps: ExportOutputFps; width?: number; height?: number },
     jobDirectory: string,
-    loadProject: () => Promise<unknown>,
+    loadProject: (renderer?: FrameRenderer) => Promise<unknown>,
     project?: FrozenExportInput['candidate']['project'],
     schedule?: { frames: Iterable<ProjectFrameScheduleEntry>; totalFrames: number; maxPendingWrites: number;
       skipLoad?: boolean;
@@ -2489,6 +2494,7 @@ export class ExportService {
       trace?: boolean;
       idleFrameResume?: number;
       skipFrame?: (frameIndex: number) => Promise<boolean>;
+      needsFrame?: (frameIndex: number) => boolean;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -2549,11 +2555,18 @@ export class ExportService {
     };
 
     const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
+    const secondary = project && schedule?.needsFrame ? this.secondRenderer?.(project) : undefined;
+    const helper = secondary?.loadFormal && secondary.supportsRawRgba &&
+      secondary.visualCacheIdentity === this.renderer.visualCacheIdentity ? secondary : undefined;
+    let lookahead: ExportFrameLookahead | undefined;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
       this.emit(record);
       const before = timing ? performance.now() : 0;
+      if (!lookahead && helper) {
+        lookahead = new ExportFrameLookahead(helper, active.jobId, active.controller.signal, loadProject);
+      }
       await loadProject();
       if (timing) timing.loadMs += performance.now() - before;
       activeVideoSupply?.resetRendererCacheMirror();
@@ -2569,7 +2582,7 @@ export class ExportService {
       const frames = schedule?.frames ?? (project
         ? iterateFormalProjectFrameSchedule(project, config.fps)
         : iterateFormalFrameSchedule(config.durationMs, config.fps));
-      for (const [frame, nextFrame] of activeVideoSupply ? pairNextFrame(frames) : plainExportFrames(frames)) {
+      for (const [frame, nextFrame] of activeVideoSupply || helper ? pairNextFrame(frames) : plainExportFrames(frames)) {
         await waitForWriteSlot();
         // Cached and skipped frames still consume time. An idle job must
         // yield even if the rest of its range needs no more real captures.
@@ -2673,7 +2686,21 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          const capturing = this.renderer.renderFrame(request);
+          const ahead = lookahead?.take(request);
+          const capturing = ahead ? ahead.then(result => {
+            this.throwIfCancelled(active);
+            return result ?? this.renderer.renderFrame(request);
+          }) : this.renderer.renderFrame(request);
+          if (!ahead && lookahead && nextFrame && 'shotId' in nextFrame && nextFrame.shotId === request.shotId &&
+              schedule?.needsFrame?.(nextFrame.frameIndex) && !this.foregroundRequest) {
+            const next = nextFrame as ProjectFrameScheduleEntry;
+            const key = schedule.visualReuse?.keyFor(next.shotId, next.shotLocalTimeMs);
+            // Durable images, holds and warm poses use their usual cache lookup.
+            if (!key || (key.startsWith('local:') && key !== heldKey && !schedule.visualReuse?.read(key))) {
+              lookahead.offer({ ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
+                shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs });
+            }
+          }
           if (project && activeVideoSupply && nextFrame && 'shotId' in nextFrame && typeof nextFrame.shotId === 'string' &&
               'shotLocalTimeMs' in nextFrame && typeof nextFrame.shotLocalTimeMs === 'number') {
             const nextShot = videoShots?.get(nextFrame.shotId);
@@ -2777,6 +2804,7 @@ export class ExportService {
       }
       throw error;
     } finally {
+      lookahead?.close();
       await activeVideoSupply?.stopReadAhead();
     }
 

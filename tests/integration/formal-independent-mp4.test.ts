@@ -279,7 +279,9 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
         },
         cancelJob: () => true,
       };
-      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'));
+      const secondary = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
+      const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'),
+        undefined, undefined, mode === 'value-only' ? () => secondary : undefined);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
         project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
@@ -287,7 +289,7 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
-      return { captures, input, project, service, targetPath };
+      return { captures, input, project, service, targetPath, secondary };
     };
     const warmUp = async (prepared: ReturnType<typeof fixture>, reused: number, signal = new AbortController().signal) => {
       const { input, service, targetPath } = prepared;
@@ -318,6 +320,10 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
       const estimate = await service.estimateReuse(input.candidate);
       expect(captures).toEqual([]);
       const result = await service.startFormalExport(input, async () => {}).completion;
+      if (mode === 'value-only' && captures.length > 24) {
+        expect(prepared.secondary.renderFrame).toHaveBeenCalled();
+        expect(prepared.secondary.releaseJob).toHaveBeenCalledTimes(1);
+      }
       const decoded = (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:v:0', '-f', 'framemd5', '-'])).stdout;
       const audio = retime ? (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:a:0', '-f', 'framemd5', '-'])).stdout : undefined;
       return { captures, result, decoded, estimate, audio, project };
