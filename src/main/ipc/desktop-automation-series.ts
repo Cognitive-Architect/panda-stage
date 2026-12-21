@@ -644,7 +644,11 @@ export function createDesktopAutomationSeries(options: {
     let series = store.series.find(item => item.id === command.seriesId);
     if (workbench) {
       const activeEpisode = series?.episodes.find(episode => episode.episodeId === workbench.episodeId && belongs(episode, workbench));
-      if (!activeEpisode) return reject('当前工程未绑定到所选分集。');
+      if (!activeEpisode) {
+        if (command.action === 'observe-performance')
+          return { ok: false, code: 'REVISION_CONFLICT', message: '当前工程未绑定到所选分集，旧定位已失效。' };
+        return reject('当前工程未绑定到所选分集。');
+      }
       const forTarget = command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
       const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion') &&
         command.episodeId === activeEpisode.episodeId) ||

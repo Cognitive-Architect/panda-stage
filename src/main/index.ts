@@ -795,17 +795,23 @@ async function initialize(): Promise<void> {
     openMuseHistory: async ({ range, frameMs }, snapshot) => {
       if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
       const proof = await seriesContinuity.searchFrameProof(range, snapshot.project, snapshot.projectRoot);
-      if (!proof) throw new Error('旧作不再获准回看整镜。');
+      if (!proof) return { staleReason: '旧作不再获准回看整镜。' };
       const jobId = randomUUID();
       const pending = await seriesContinuity.observeSearchFrame(range, frameMs, jobId, snapshot.project, snapshot.projectRoot);
-      if (!pending.ok) throw new Error(pending.message);
+      if (!pending.ok) {
+        if (pending.code === 'REVISION_CONFLICT' || pending.code === 'STALE_SESSION' || pending.code === 'NOT_FOUND')
+          return { staleReason: pending.message };
+        throw new Error(pending.message);
+      }
       await frameObservationJobs.whenSettled(jobId);
       const currentProof = await seriesContinuity.searchFrameProof(range, snapshot.project, snapshot.projectRoot);
       const ready = await frameObservationJobs.inspectAuthorized({ name: 'job.status', jobId });
       const active = autosaveService?.getProjectSnapshot(snapshot.projectRoot);
       if (active?.revision !== snapshot.revision || active?.openInstanceId !== snapshot.openInstanceId ||
         active?.project.id !== snapshot.project.id || currentProof !== proof)
-        throw new Error('工程或旧作许可范围已改变。');
+        return { staleReason: '工程或旧作许可范围已改变。' };
+      if (!ready.ok && (ready.code === 'REVISION_CONFLICT' || ready.code === 'STALE_SESSION'))
+        return { staleReason: ready.message };
       const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
       if (typeof source !== 'string' || await shell.openPath(source)) throw new Error('旧作原帧不可用。');
     },

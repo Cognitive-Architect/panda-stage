@@ -105,18 +105,39 @@ export function MuseSearchPanel({ snapshot, libraryToken, scope, close, inspectL
   }
 
   async function openHistoric(locator: Extract<MuseSearchRow['locator'], { scope: 'history' }>) {
-    if (!locator.use.layerId || !locator.use.eventId) return;
+    if (!locator.use.layerId || !locator.use.eventId || !binding || !current || working) return;
+    const generation = navigation.current;
+    const bound = () => panel.current?.isConnected && navigation.current === generation &&
+      matchesMuseSearchEditor(binding, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId());
     setWorking(true); setError('');
     try {
       const { seriesId, resourceRecordId, use } = locator;
       const library = window.pandaStage.projectResourceImport.library;
       if (!library) throw new Error('当前环境没有本地素材库入口。');
+      const range = { seriesId, resourceRecordId, shotId: use.shotId, layerId: locator.use.layerId, eventId: locator.use.eventId,
+        startMs: use.startMs, endMs: use.endMs };
       const reply = await library({ kind: 'muse-open-history', libraryToken, scope: scope(),
-        range: { seriesId, resourceRecordId, shotId: use.shotId, layerId: locator.use.layerId, eventId: locator.use.eventId,
-          startMs: use.startMs, endMs: use.endMs }, frameMs: use.frameMs ?? use.startMs });
+        range, frameMs: use.frameMs ?? use.startMs });
+      if (!bound()) return;
+      if (reply.status === 'muse-history-stale') {
+        const matches = (other: MuseHistorySelection) => other.seriesId === range.seriesId &&
+          other.resourceRecordId === range.resourceRecordId && other.shotId === range.shotId &&
+          other.layerId === range.layerId && other.eventId === range.eventId &&
+          other.startMs === range.startMs && other.endMs === range.endMs;
+        setHistory(previous => previous.filter(other => !matches(other)));
+        setResult(previous => previous && { ...previous,
+          rows: previous.rows.filter(row => row.locator.scope !== 'history' || !matches({
+            seriesId: row.locator.seriesId, resourceRecordId: row.locator.resourceRecordId,
+            ...row.locator.use, layerId: row.locator.use.layerId ?? '', eventId: row.locator.use.eventId ?? '',
+          })),
+          historyChoices: previous.historyChoices.filter(choice => !matches(choice.range)),
+        });
+        setError(reply.message);
+        return;
+      }
       if (reply.status !== 'muse-opened') throw new Error(reply.status === 'error' ? reply.message : '无法打开旧作原帧。');
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '无法打开旧作。'); }
-    finally { setWorking(false); }
+    } catch (cause) { if (bound()) setError(cause instanceof Error ? cause.message : '无法打开旧作。'); }
+    finally { if (panel.current?.isConnected) setWorking(false); }
   }
 
   async function openLibraryUse(rowKey: string, useIndex: number, label: string, button: HTMLButtonElement) {

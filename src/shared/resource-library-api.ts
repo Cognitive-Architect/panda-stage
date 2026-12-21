@@ -121,6 +121,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
   z.strictObject({ status: z.literal('catalog'), libraryToken: z.uuid(), directoryName: z.string(),
     entries: z.array(ResourceLibraryEntrySchema) }),
   z.strictObject({ status: z.literal('muse-opened') }),
+  z.strictObject({ status: z.literal('muse-history-stale'), message: z.string().max(1000) }),
   z.strictObject({ status: z.literal('muse-frame'), image: z.string().max(32 * 1024 * 1024)
     .regex(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/u) }),
   z.strictObject({ status: z.literal('muse-search'), museSearch: MuseSearchResultSchema }),

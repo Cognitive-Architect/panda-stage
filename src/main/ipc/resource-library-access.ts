@@ -19,7 +19,7 @@ export interface ResourceLibraryAccess {
   resources: Pick<ProjectResourceImportService, 'selectSourceProject'> & Partial<Pick<ProjectResourceImportService, 'hasActiveLibrarySelection'>>;
   readLibraryProject?: (projectRoot: string) => Promise<AssetImportRevisionSnapshot['project']>;
   openMuseHistory?(input: Extract<ResourceLibraryOperation, { kind: 'muse-open-history' }>,
-    snapshot: AssetImportRevisionSnapshot & { projectRoot: string }): Promise<void>;
+    snapshot: AssetImportRevisionSnapshot & { projectRoot: string }): Promise<void | { staleReason: string }>;
   readMuseLibraryUse?(input: { project: AssetImportRevisionSnapshot['project']; root: string; sourceVersion: string;
     shotId: string; timeMs: number }, assertCurrent: () => Promise<void>): Promise<string>;
   museSearch?: ReturnType<typeof createMuseResourceSearch>;
@@ -48,7 +48,8 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
   }
   if (operation.kind === 'muse-open-history') {
     if (!access.openMuseHistory) throw new Error('当前环境不可查看旧作原帧。');
-    await access.openMuseHistory(operation, snapshot);
+    const reply = await access.openMuseHistory(operation, snapshot);
+    if (reply) return { museHistoryStale: reply.staleReason };
     return { museOpened: true };
   }
   if (operation.kind === 'muse-open-library-use') {

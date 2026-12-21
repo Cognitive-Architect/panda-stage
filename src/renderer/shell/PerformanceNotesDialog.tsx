@@ -306,13 +306,13 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     {link && <>
       {links && links.length > 1 && <label>分集<select value={linkIndex} onChange={e => { selectLink(Number(e.target.value)); setReviewed(undefined); setRemoval(undefined); setRecords(undefined); }}>
         {links.map((row, index) => <option key={row.seriesId} value={index}>{row.label}</option>)}</select></label>}
-      <SeriesPerformanceSearchPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
+      <SeriesPerformanceSearchPanel key={JSON.stringify(['search', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} permissionEpoch={permissionEpoch} />
       <SeriesAssemblyPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision, shotId])}
         project={snapshot.project} shotId={shotId} editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
-      <SeriesIdentityPanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
+      <SeriesIdentityPanel key={JSON.stringify(['identity', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
-      <SeriesVoicePanel key={JSON.stringify([seriesId, episodeId, projectId, openInstanceId, revision])}
+      <SeriesVoicePanel key={JSON.stringify(['voice', seriesId, episodeId, projectId, openInstanceId, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} dirty={snapshot.dirty} />
       <PerformanceHandoff key={JSON.stringify([link.seriesId, link.episodeId, openInstanceId, current?.id, revision])}
         editor={editorScope} seriesId={link.seriesId} episodeId={link.episodeId} selectedId={current?.id} disabled={busy || snapshot.dirty} />
