@@ -216,10 +216,22 @@ async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySe
   });
 }
 
+function assertUnusedEpisodeReworkKey(project: Project, input: Receipt['input'], operationId: string) {
+  const scope = input.update?.scope;
+  if (!input.update || !scope) return;
+  const key = scope.operationId ?? operationId;
+  const source = project.genesisScriptSources?.find(row => row.id === input.update?.sourceId);
+  // The batch journal handles a true retry before admission. A newly admitted
+  // request must not silently alias somebody else's scoped Genesis receipt.
+  if (source?.reworkReceipts?.some(row => row.operationKey === key))
+    throw new Error('此续作编号已关联已保存的局部返工；请使用原批次操作编号核对重试，或用新编号提交本次修改。');
+}
+
 async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
   'project' | 'projectRoot' | 'baseRevision' | 'openInstanceId'>,
   input: Receipt['input'], operationId: string) {
   const { project } = capture;
+  assertUnusedEpisodeReworkKey(project, input, operationId);
   const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
   const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
@@ -554,6 +566,7 @@ export class SeriesProductionService {
         if (project.id !== row.projectId || project.updatedAt !== value.expectedProjectUpdatedAt) throw new Error('已保存工程已变化，请重新核对版本。');
         if (row.sourceId && (value.input.update?.sourceId !== row.sourceId || !value.input.update.scope))
           throw new Error('已有作品的续作必须指定原剧本来源和局部返工范围。');
+        assertUnusedEpisodeReworkKey(project, value.input, value.operationId);
         row.pastOperations.push({ id: row.attempt.operationId, fingerprint: row.attempt.fingerprint,
           result: SettledOperation.parse({ state: row.state, projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId }) });
         row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt };

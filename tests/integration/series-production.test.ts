@@ -22,6 +22,7 @@ import { projectEditorialPresentation } from '../../src/domain/services/Editoria
 import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
 import type { QueueSubmission } from '../../src/shared/export-queue';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
+import type { SeriesBatchAction } from '../../src/shared/series-production-api';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { LayerService } from '../../src/domain/services/LayerService';
@@ -56,12 +57,28 @@ it('saves A→B→A as three distinct continuations without replaying an old ope
     const dialogueId = shot.dialogues[0]!.id;
     const reopen = () => projects.openReadOnly(projectRoot).then(({ project }) => project);
     const versions = ['第一版改词。', '第二版改词。', '第一版改词。'];
-    const operations = [];
-    for (const lineText of versions) {
+    const operations: { value: Extract<SeriesBatchAction, { kind: 'continue' }>['value']; updatedAt: string }[] = [];
+    const recordedInnerId = randomUUID();
+    for (const [index, lineText] of versions.entries()) {
       const value = { batchId, episodeId, operationId: randomUUID(), expectedProjectUpdatedAt: (await reopen()).updatedAt,
         input: { script: script(1).replace('第 1 集开场。', lineText), allowPartial: true,
           update: { sourceId: episode!.sourceId!, blocks: { '1': shot.id }, dialogues: { '1': dialogueId },
-            scope: { shotIds: [shot.id], dialogueIds: [dialogueId], properties: ['dialogue' as const] } } } };
+            scope: { shotIds: [shot.id], dialogueIds: [dialogueId], properties: ['dialogue' as const],
+              ...(index === 0 ? { operationId: recordedInnerId } : {}) } } } };
+      if (index === 1) {
+        const savedA = await readFile(path.join(projectRoot, 'project.json'));
+        for (const collision of [
+          { ...value, operationId: recordedInnerId },
+          { ...value, input: { ...value.input, update: { ...value.input.update,
+            scope: { ...value.input.update.scope, operationId: recordedInnerId } } } },
+        ]) {
+          await expect(worker.command({ kind: 'preview-continue', value: collision })).rejects.toThrow(/续作编号已关联/u);
+          await expect(worker.command({ kind: 'continue', value: collision })).rejects.toThrow(/续作编号已关联/u);
+        }
+        expect(await readFile(path.join(projectRoot, 'project.json'))).toEqual(savedA);
+        expect((await worker.command({ kind: 'status', batchId })).episodes[0])
+          .toMatchObject({ state: 'completed', operationId: operations[0]!.value.operationId });
+      }
       const preview = await worker.command({ kind: 'preview-continue', value });
       expect(preview.continuation).toMatchObject({ changed: true, hasConflicts: false,
         rows: expect.arrayContaining([expect.objectContaining({ kind: 'dialogue', status: 'update', targetId: dialogueId })]) });
