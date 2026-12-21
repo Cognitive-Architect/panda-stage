@@ -2242,10 +2242,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const verified = requirements?.filter(row => !row.error);
         const proof = verified?.length ? RehearsalAdoptionProofSchema.parse(verified) : undefined;
         const aggregate = extendRehearsalAdoptionProof(gate, proof);
-        // An invalid elective note alone does not freeze a valid production
-        // plan. A failing mandatory cue, on the other hand, does not erase
-        // the identities and exact source ranges we could already prove.
-        const keepProductionGate = adoption?.mode === 'produce' && (!invalidNote || missingRequirements) &&
+        // Mandatory cues belong to the exact take regardless of why
+        // production was blocked. Never pin an invalid elective location.
+        const keepProductionGate = adoption?.mode === 'produce' &&
           adoption.required.every(row => set.shotIds.includes(row.shotId));
         if (keepProductionGate && !aggregate.conflict) candidate.adoptionGate = {
           required: adoption.required, proof: aggregate.proof, deferred: gate?.deferred ?? (!invalidNote ? deferred : undefined),

@@ -110,17 +110,17 @@ it('checks without history or retention, and never accepts missing required live
     expect(dry).toMatchObject({ status: 'adoption-checked', changed: false, wouldChange: true,
       requirements: [{ required: required[0], startMs: 100, endMs: 200 }, { required: required[1], startMs: 200, endMs: 300 }],
       deferredRehearsalBeats: deferred });
+    const missingAct = { kind: 'action', shotId: secondId, id: randomUUID() };
+    expect(await rehearsal({ ...confirm, adoption: { mode: 'check', required: [...required, missingAct], deferred } }))
+      .toMatchObject({ status: 'adoption-blocked', requirements: expect.arrayContaining([expect.objectContaining({
+        required: missingAct, error: expect.stringContaining('必要动作'),
+      })]) });
     const wrongNote = { ...deferred[0]!, location: { sequenceId, occurrenceId: otherOccurrenceId } };
     expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required, deferred: [wrongNote] } }))
       .toMatchObject({ status: 'adoption-blocked', invalidDeferredBeat: wrongNote });
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(await readFile(document)).toEqual(original);
     await expect(readdir(path.join(directory, 'rehearsal-drafts'))).rejects.toMatchObject({ code: 'ENOENT' });
-    const missingAct = { kind: 'action', shotId: secondId, id: randomUUID() };
-    expect(await rehearsal({ ...confirm, adoption: { mode: 'check', required: [...required, missingAct], deferred } }))
-      .toMatchObject({ status: 'adoption-blocked', requirements: expect.arrayContaining([expect.objectContaining({
-        required: missingAct, error: expect.stringContaining('必要动作'),
-      })]) });
 
     const retained = await rehearsal({ kind: 'retain', setId: staged.setId, candidateId, expectedRevision: revision });
     expect(retained).toMatchObject({ status: 'retained', pinnedAudioCount: 2 });
@@ -421,6 +421,57 @@ it('checks without history or retention, and never accepts missing required live
       const send = async (action: object) => (await run('rehearsal', { session, action })).data;
       return { snapshot, saved, send, expectedRevision };
     };
+    // An invalid optional position cannot erase mandatory requirements or
+    // the already identified native source interval, even when both required
+    // cues are structurally valid and the crow file is currently missing.
+    const intact = await openMixed(project);
+    const intactCandidate = await intact.send({ kind: 'start', goal: '修正装饰位置前仍保留必要声音',
+      expectedRevision: intact.expectedRevision, shotIds: [first.id, secondId], variants: [{
+        label: '两镜定稿', operations: [{ name: 'shot.rename', shotId: first.id, title: '前镜定稿' },
+          { name: 'shot.rename', shotId: secondId, title: '后镜定稿' }],
+      }] });
+    const intactIdentity = { setId: intactCandidate.setId, candidateId: intactCandidate.candidates[0].id,
+      expectedRevision: intact.expectedRevision };
+    expect(await intact.send({ ...intactIdentity, kind: 'confirm', adoption: { mode: 'check', required } }))
+      .toMatchObject({ status: 'adoption-checked', changed: false });
+    const intactEarly = await intact.send({ ...intactIdentity, kind: 'retain' });
+    await rm(sfxFile);
+    expect(await intact.send({ ...intactIdentity, kind: 'confirm', acceptPartialMedia: true,
+      adoption: { mode: 'produce', required, deferred: [wrongNote] } }))
+      .toMatchObject({ status: 'adoption-blocked', invalidDeferredBeat: wrongNote });
+    const intactLate = await intact.send({ ...intactIdentity, kind: 'retain' });
+    expect(intactEarly).toMatchObject({ status: 'retained' });
+    expect(intactLate).toMatchObject({ status: 'retained' });
+    const confirmIntact = async (model: typeof project, draftId: string) => {
+      const reopened = await openMixed(model);
+      const draft = await reopened.send({ kind: 'resume', draftId, expectedRevision: reopened.expectedRevision });
+      expect(draft).toMatchObject({ status: 'resumed' });
+      const outcome = await reopened.send({ kind: 'confirm', setId: draft.setId, candidateId: draft.candidate.id,
+        expectedRevision: reopened.expectedRevision, acceptPartialMedia: true });
+      return { reopened, outcome };
+    };
+    const expectNoAdoption = async ({ reopened }: Awaited<ReturnType<typeof confirmIntact>>) => {
+      expect(editorProjectStore.getSnapshot()).toBe(reopened.snapshot);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(await readFile(document)).toEqual(reopened.saved);
+    };
+    for (const draft of [intactEarly, intactLate]) {
+      const attempt = await confirmIntact(project, draft.draftId);
+      expect(attempt.outcome).toMatchObject({ status: 'adoption-blocked',
+        requirements: [{ required: required[0] }, { required: required[1], error: expect.stringContaining('当前版本') }] });
+      await expectNoAdoption(attempt);
+    }
+    await writeFile(sfxFile, sfx);
+    for (const draft of [intactEarly, intactLate]) {
+      const attempt = await confirmIntact(silence, draft.draftId);
+      expect(attempt.outcome).toMatchObject({ status: 'adoption-blocked', message: expect.stringContaining('录音版本已变化') });
+      await expectNoAdoption(attempt);
+    }
+    const resolvedIntact = await confirmIntact(project, intactEarly.draftId);
+    expect(resolvedIntact.outcome).toMatchObject({ status: 'confirmed', changed: true });
+    expect(resolvedIntact.outcome).not.toHaveProperty('deferredRehearsalBeats');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
     const mixed = await openMixed();
     const mixedCandidate = await mixed.send({ kind: 'start', goal: '一起核对同期声与乌鸦叫', expectedRevision: mixed.expectedRevision,
       shotIds: [first.id, secondId], variants: [{ label: '后镜定稿', operations: [{ name: 'shot.rename', shotId: secondId, title: '后镜录音已核对' }] }] });
