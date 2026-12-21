@@ -620,7 +620,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       throw new Error('一次排练变体只接受一项带声音决定的移拍。可从已有候选继续派生，再单独调整其他细节。');
     }
     const base = parent?.project ?? set.base;
-    let moves: AttributedChange[] = [];
+    const inheritedMoves = parent && !parent.combined ? survivingDirectRootMoves(parent.changes, parent.changes) : [];
+    const inheritedMoveIds = new Set(inheritedMoves.map(change => change.retimeBundle));
+    let moves = inheritedMoves;
     const direct = variant.operations.reduce((next, operation, index) => {
       try {
         const updated = editor.edit(next, operation);
@@ -664,7 +666,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         artworkVersions, compactId, batchArtwork, { shotId: explicitRetime.shotId, digest });
     }
     const exactMoves = moves.length ? survivingDirectRootMoves(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), moves) : [];
-    const origin = [...parent?.changes ?? [], ...exactMoves];
+    const origin = [...(parent?.changes ?? []).map(change => inheritedMoveIds.has(change.retimeBundle)
+      ? { ...change, retimeBundle: undefined } : change), ...exactMoves];
     if (project === direct && !parent?.followingPaths.length) {
       return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, undefined, artworkVersions, compactId, batchArtwork);
     }

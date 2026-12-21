@@ -350,7 +350,7 @@ it.each(['direct-lock', 'dialogue-lock', 'unlocked-mix'] as const)(
     expect(timingUndone.audioClips).toEqual([initial.shots[0]!.audioClips[0], adoptedShot.audioClips[1]]);
   });
 
-it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore'] as const)(
+it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'derived-overwrite'] as const)(
   'withdraws exact native keys after reopening, preserving only proven move history (%s)', async mode => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-native-key-'));
   const root = path.join(directory, '同名演出.pandastage');
@@ -441,7 +441,20 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore'] as const)(
     const move = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
       edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } };
     let movingSetId: unknown, movingCandidateId: string;
-    if (mode !== 'ordinary') {
+    if (mode === 'derived' || mode === 'derived-overwrite') {
+      const parent = rehearsal({ kind: 'start', ...plan, variants: [{ label: '先挪一次', operations: [
+        { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.77 } } },
+        { ...move, edit: { ...move.edit, toTimeMs: 625 } },
+      ] }] });
+      movingSetId = parent.setId;
+      const parentId = (parent.candidates as Array<{ id: string }>)[0]!.id;
+      const derived = rehearsal({ kind: 'derive', setId: movingSetId, candidateId: parentId, variant: { label: '挪动旧键', operations: [
+        ...mode === 'derived-overwrite' ? [99, 10].map(value => ({ ...key(IDS.shot, IDS.layerAsset, value),
+          edit: { kind: 'upsert', timeMs: 625, values: { 'transform.offsetX': value } } })) : [],
+        { ...move, edit: { ...move.edit, fromTimeMs: 625 } },
+      ] } });
+      movingCandidateId = (derived.candidate as { id: string }).id;
+    } else if (mode !== 'ordinary') {
       const chained = mode === 'chain' || mode === 'overwrite-then-restore';
       const staging = Array.from({ length: chained ? 47 : 48 }, (_, index) => ({ name: 'camera.edit', shotId: IDS.shot,
         edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.3 + index / 100 } } }));
@@ -476,7 +489,7 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore'] as const)(
     expect(directorReviewLocators(persistedMove).filter(locator => locator.layerId === IDS.layerAsset)
       .map(locator => locator.timeMs).sort()).toEqual([500, 750]);
     const picks = directorSelections(persistedMove);
-    if (mode === 'overwrite-then-restore') {
+    if (mode === 'overwrite-then-restore' || mode === 'derived-overwrite') {
       expect(picks).toEqual([]);
       return;
     }
