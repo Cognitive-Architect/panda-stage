@@ -253,6 +253,33 @@ describe('explicitly authored missed hand in the native rebound path', () => {
       missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null } });
   });
 
+  it('checks missed props on the late flight and the frame following landing', () => {
+    const { initial, command } = setup();
+    const shotWithFade = (fromFrame: number, restoredAt?: number) => ProjectSchema.parse({ ...initial,
+      shots: initial.shots.map(shot => shot.id !== command.shotId ? shot : { ...shot,
+        timelineEvents: [...shot.timelineEvents,
+          { id: randomUUID(), layerId: command.layerId, type: 'opacity',
+            startMs: frameTimeMs(fromFrame - 1), endMs: frameTimeMs(fromFrame), from: 1, to: 0, easing: 'linear' },
+          ...(restoredAt === undefined ? [] : [{ id: randomUUID(), layerId: command.layerId, type: 'opacity',
+            startMs: frameTimeMs(restoredAt) - 1, endMs: frameTimeMs(restoredAt), from: 0, to: 1, easing: 'linear' }]),
+        ],
+      }),
+    });
+    const opacityAt = (project: Project, frame: number) => evaluateShotAtTime(
+      project.shots.find(row => row.id === command.shotId)!, frameTimeMs(frame), project,
+    ).layers.find(row => row.id === command.layerId)?.opacity;
+    const gap = shotWithFade(16, command.landingFrame);
+    expect(opacityAt(gap, 16)).toBe(0);
+    expect(opacityAt(gap, command.landingFrame)).toBe(1);
+    expect(() => planPropRebound(gap, command)).toThrow('第 16 帧道具不可见');
+    const afterLanding = shotWithFade(command.landingFrame + 1);
+    expect(opacityAt(afterLanding, command.landingFrame)).toBe(1);
+    expect(opacityAt(afterLanding, command.landingFrame + 1)).toBe(0);
+    expect(() => planPropRebound(afterLanding, command)).toThrow('第 21 帧道具不可见');
+    expect(afterLanding.shots.find(row => row.id === command.shotId)!.layers
+      .find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
+  });
+
   it('uses the same exact miss proof in formal preview and applies as one undoable edit', () => {
     const { initial, command } = setup();
     const { shotId, ...input } = command;

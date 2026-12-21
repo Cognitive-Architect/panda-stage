@@ -10,7 +10,7 @@ import { sampleCubicBezierBySteps, type Point } from '../geometry';
 import { PropReboundInputSchema, type PropReboundInput } from '../models/propRebound';
 import type { Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
-import { frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { pointThroughContactMatrix, projectPointOnContactLine } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
 
@@ -166,20 +166,28 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
   const authored = [...samples].map(([frame, point]) => ({ timeMs: frameTimeMs(frame), point }));
   const next = motion.applyStagedPositionSamples(base, input, authored, input.replaceInside === true);
   const authoredShot = next.shots.find(row => row.id === shot.id)!;
+  const propAt = (timeMs: number) =>
+    projectShotDialogueVisual(next, authoredShot, evaluateShotAtTime(authoredShot, timeMs, next))
+      .layers.find(row => row.id === prop.id);
+  const checkMissVisibility = (timeMs: number, sample: ReturnType<typeof propAt>) => {
+    if (sample?.visible && sample.opacity > minimumMissOpacity) return;
+    const frame = frameIndexForTimeMs(timeMs);
+    throw new Error((frame === input.landingFrame ? '落地帧道具不可见' : '第 ' + frame + ' 帧道具不可见') +
+      '，无法证明漏接后的连续飞行和落点；保留原版。');
+  };
   // A later evaluator (for example, a bound pose) may override ordinary root keys.
   // Never report an achieved lock unless it actually evaluates there.
   for (const { timeMs, point } of authored) {
-    const sample = projectShotDialogueVisual(next, authoredShot, evaluateShotAtTime(authoredShot, timeMs, next))
-      .layers.find(row => row.id === prop.id);
+    const sample = propAt(timeMs);
+    if (miss) checkMissVisibility(timeMs, sample);
     if (!sample?.visible || sample.parentSpaceUnavailable) throw new Error('编排区间内有道具不可见或坐标不可用的帧。');
-    if (miss && timeMs === frameTimeMs(input.landingFrame) && sample.opacity <= minimumMissOpacity) {
-      throw new Error('落地帧道具不可见，无法证明漏接后的落点；保留原版。');
-    }
     const matrix = evaluatedLayerWorldMatrix(sample);
     if (Math.hypot(matrix.tx - point.x, matrix.ty - point.y) > 1e-4) {
       throw new Error('现有控制改变了道具位置，无法保证指定接触或落点。');
     }
   }
+  const nextFrameMs = frameTimeMs(input.landingFrame + 1);
+  if (miss && nextFrameMs < authoredShot.durationMs) checkMissVisibility(nextFrameMs, propAt(nextFrameMs));
   // Contact targets are evaluated on the same candidate as the prop. A
   // target can be its descendant or change parent during the authored span.
   const achieved = (ref: Reference, frame: number, line: boolean) => {
