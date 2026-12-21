@@ -5,6 +5,7 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FlaEmbeddedVideoService } from '../../src/main/services/FlaEmbeddedVideoService';
 import { executeDesktopFlaVideo } from '../../src/renderer/shell/desktopAutomationFlaVideo';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { FLA_PART_PREVIEW_LIMITS } from '../../src/shared/fla-part-preview-api';
 import { renderFlaFrameSequence } from '../../src/main/ipc/register-fla-frame-sequence-ipc-handlers';
 import { FlaFrameSequenceService } from '../../src/main/services/fla-frame-sequence-service';
 import { FlaFrameSequenceCommitService } from '../../src/main/services/FlaFrameSequenceCommitService';
@@ -229,7 +230,8 @@ it('discovers the real FLA render target, polls its preview and commits only the
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const cli = path.resolve('scripts/panda-live.cjs');
   const jobs = createDesktopFlaInspectionJobs(fla, snapshots, parts);
-  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null, userData: dir, cliFile: cli,
+  let window: BrowserWindow | null = null;
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => window, userData: dir, cliFile: cli,
     appVersion: '0.1.0', flaInspection: jobs });
   try {
     const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
@@ -330,9 +332,22 @@ it('discovers the real FLA render target, polls its preview and commits only the
     if (graphicRequest.command.name !== 'fla.graphic.import') throw new Error('Unexpected command');
     const graphics = new FlaGraphicInstanceCommitService({ projectService: projects, partPreviewService: parts,
       getCurrentProjectSnapshot: () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() }) });
-    const graphicResult = await executeDesktopFlaGraphic(graphicRequest, graphicRequest.command,
-      { commitGraphicInstance: value => graphics.commit(value) }, async () => undefined, () => true);
+    let graphicBudget = 0;
+    const senderFrame = { routingId: 2 };
+    const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: async (_channel: string, raw: unknown) => {
+      const received = DesktopAutomationRendererRequestSchema.parse(raw);
+      if (received.command.name !== 'fla.graphic.import') throw new Error('Unexpected command');
+      graphicBudget = received.deadlineMs - Date.now();
+      const result = await executeDesktopFlaGraphic(received, received.command,
+        { commitGraphicInstance: value => graphics.commit(value) }, async () => undefined, () => true);
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: received.requestId, result });
+    } };
+    window = { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow;
+    const { name, ...params } = graphicRequest.command;
+    const graphicResult = await run(name, params);
+    window = null;
     expect(graphicResult).toMatchObject({ ok: true, data: { changed: true, animationId: expect.any(String), editorSynced: true } });
+    expect(graphicBudget).toBeGreaterThan(FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs);
     const native = await projects.open(target.projectRoot);
     expect(native.project.animations).toContainEqual(expect.objectContaining({ id: graphicResult.ok && graphicResult.data.animationId }));
     const nativeParts = await run('fla.inspect.parts', { jobId, purpose: 'parts', candidateId: scene.target.renderTargetId, frameIndex: 0 });

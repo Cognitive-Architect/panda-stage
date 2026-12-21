@@ -9,6 +9,7 @@ import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
 import { compareProductionFeedback } from '../../shared/production-feedback-comparison';
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
+import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
@@ -1311,6 +1312,7 @@ export async function startDesktopAutomation(options: {
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (!stream) { socket.end(`${JSON.stringify(result)}\n`); return; }
+        if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
@@ -3067,6 +3069,14 @@ export async function startDesktopAutomation(options: {
               ? { edit: { ...edit, expectedAssetSha256: matchingSound.assetSha256 } } : {}),
           });
         }, error => reply(queueFailure(error)));
+        return;
+      }
+      // A retained symbol can need a full render batch before the editor
+      // commits its drawings. Keep the same connection for the save receipt.
+      if (command.name === 'fla.graphic.import') {
+        const budget = FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs + DESKTOP_AUTOMATION_TIMEOUT_MS;
+        socket.setTimeout(budget + 1_000);
+        dispatch(readyWindow, command, budget);
         return;
       }
       dispatch(readyWindow, command);
