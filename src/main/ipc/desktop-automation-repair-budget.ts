@@ -1,0 +1,98 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import { RepairCurveFingerprintSchema, type DurableRepairStop } from '../../shared/rehearsal-repair-api';
+import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
+
+const Slot = z.strictObject({ attemptId: z.uuid() });
+const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopped']),
+  candidateId: z.uuid().optional(),
+  curveFingerprint: RepairCurveFingerprintSchema.optional(),
+  terminalStop: z.strictObject({ reason: z.literal('oscillation'), source: z.literal('native-repeated-motion') }).optional(),
+}).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
+  (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)));
+const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: z.enum(['no-gain', 'worse']),
+  source: z.literal('director-judgment') });
+export type LocalRepairReservation = { index: number; claim: z.infer<typeof Slot> };
+type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string };
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+export function createRepairBudgetStore(userData: string) {
+  // Serialize only exact-marker accounting in this Main. Renderer work does
+  // not hold the lock. The on-disk insert remains exclusive across processes.
+  const pending = new Map<string, Promise<void>>();
+  function serialized<T>(directory: string, operation: () => Promise<T>) {
+    const result = (pending.get(directory) ?? Promise.resolve()).then(operation);
+    const next = result.then(() => undefined, () => undefined);
+    pending.set(directory, next);
+    void next.then(() => { if (pending.get(directory) === next) pending.delete(directory); });
+    return result;
+  }
+  const locate = async (key: BudgetKey) => {
+    const actual = await realpath(key.root);
+    const root = process.platform === 'win32' ? actual.toLowerCase() : actual;
+    return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-repair',
+      hash([key.shotId.toLowerCase(), key.markerId.toLowerCase()]));
+  };
+  const slot = (directory: string, index: number) => path.join(directory, String(index) + '.claim');
+  const done = (directory: string, index: number) => path.join(directory, String(index) + '.result');
+  const reviewed = (directory: string, index: number) => path.join(directory, String(index) + '.review');
+  async function readCurrent(directory: string) {
+    const claims = await Promise.all([1, 2, 3].map(async index => {
+      const claim = await readBoundedJsonFile(slot(directory, index), 512, Slot, 'Local repair reservation');
+      const result = await readBoundedJsonFile(done(directory, index), 512, Known, 'Local repair result');
+      if (result && result.attemptId !== claim?.attemptId) throw new Error('Repair result does not match its reservation.');
+      const review = await readBoundedJsonFile(reviewed(directory, index), 512, Reviewed, 'Local repair review');
+      if (review && (review.attemptId !== result?.attemptId || review.candidateId !== result?.candidateId || result.outcome !== 'candidate'))
+        throw new Error('Repair review does not match its candidate.');
+      return { claimed: Boolean(claim), known: Boolean(result), curveFingerprint: result?.curveFingerprint, stopped: result?.terminalStop?.reason ?? review?.reason };
+    }));
+    const stopped: DurableRepairStop | undefined = claims.find(row => row.stopped)?.stopped;
+    return { consumed: claims.filter(row => row.claimed).length, known: claims.filter(row => row.known).length,
+      ...(stopped && { stopped }), curveFingerprints: claims.flatMap(row => row.curveFingerprint ? [row.curveFingerprint] : []) };
+  }
+  async function insert<T>(value: T, targetPath: string) {
+    await writeDurableJsonFile(value, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+      maxBytes: 512, label: 'Local repair accounting', replaceExisting: false });
+  }
+  return { locate, read: (directory: string) => serialized(directory, () => readCurrent(directory)),
+    reserve(directory: string, limit: number) {
+      return serialized(directory, async () => {
+        const status = await readCurrent(directory);
+        if (status.stopped || status.consumed >= limit) return null;
+        for (let index = 1; index <= limit; index++) {
+          const claim = { attemptId: randomUUID() };
+          try { await insert(claim, slot(directory, index)); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+            throw error;
+          }
+          return { claim, index, budget: await readCurrent(directory) };
+        }
+        return null;
+      });
+    },
+    settle(directory: string, reservation: LocalRepairReservation, result: Omit<z.infer<typeof Known>, 'attemptId'>) {
+      return serialized(directory, async () => {
+        await insert(Known.parse({ ...reservation.claim, ...result }), done(directory, reservation.index));
+        return readCurrent(directory);
+      });
+    },
+    recordStop(directory: string, reservation: LocalRepairReservation, candidateId: string, reason: 'no-gain' | 'worse') {
+      return serialized(directory, async () => {
+        const status = await readCurrent(directory);
+        if (status.stopped) return status;
+        const result = await readBoundedJsonFile(done(directory, reservation.index), 512, Known, 'Local repair result');
+        if (result?.attemptId !== reservation.claim.attemptId || result?.candidateId !== candidateId || result?.outcome !== 'candidate')
+          throw new Error('Repair review does not match its settled candidate.');
+        try {
+          await insert(Reviewed.parse({ ...reservation.claim, candidateId, reason, source: 'director-judgment' }), reviewed(directory, reservation.index));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+        return readCurrent(directory);
+      });
+    },
+  };
+}

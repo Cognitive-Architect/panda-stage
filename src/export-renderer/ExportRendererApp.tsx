@@ -165,12 +165,13 @@ export function ExportRendererApp(): React.JSX.Element {
     if (!formalRequest || !outgoingShot) return null;
     const captionShot = { ...outgoingShot, dialogues: resolveCompositionDialogues(project, outgoingShot) };
     const cues = buildDialogueSubtitleCues(captionShot.dialogues);
-    const visual = evaluateFormalExportFrame(project, outgoingShot, outgoingTimeMs, cues, formalRequest.dialogueSilence);
+    const visual = evaluateFormalExportFrame(project, outgoingShot, outgoingTimeMs, cues, formalRequest.dialogueSilence,
+      undefined, undefined, transition?.outgoingOccurrenceId);
     const timeMs = outgoingShot.camera?.mode === 'manual' || outgoingShot.camera?.mode === 'hybrid'
       ? resolveExportFrameAuthoringTime(visual.evaluatedShot.timeMs, outgoingShot.durationMs) : visual.evaluatedShot.timeMs;
     return { ...visual, camera: prepareShotCamera(project, outgoingShot, formalRequest.cameraMode)(timeMs),
       captions: resolveActiveSubtitleCaptions(project.subtitleStyles, cues, visual.evaluatedShot.timeMs, captionShot, project.characters) };
-  }, [formalRequest, outgoingShot, outgoingTimeMs, project]);
+  }, [formalRequest, outgoingShot, outgoingTimeMs, project, transition?.outgoingOccurrenceId]);
   const primaryStage = useRef<Konva.Stage | null>(null), outgoingStage = useRef<Konva.Stage | null>(null);
   const projectShot = formalPosition?.shot ?? project.shots[0];
   if (!projectShot) {
@@ -196,10 +197,15 @@ export function ExportRendererApp(): React.JSX.Element {
       : { ...projectShot, durationMs: probeDurationMs },
     [formalRequest, probeDurationMs, projectShot],
   );
+  const editorialCaptions = formalRequest && !formalRequest.outputLayerId
+    ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
+  const outgoingEditorialCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'outgoing') : undefined;
+  const overlayCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'overlay') : undefined;
+  const hasEditorialText = !!(editorialCaptions?.length || outgoingEditorialCaptions?.length || overlayCaptions?.length);
   const directOutput = useMemo(
-    () => new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
+    () => !hasEditorialText && new URLSearchParams(window.location.search).get(EXPORT_DIRECT_TARGET_QUERY_PARAM) === '1'
       ? resolveDirectExportViewport(formalRequest, shot, exportStageDrawMode) : undefined,
-    [formalRequest, shot],
+    [formalRequest, shot, hasEditorialText],
   );
   const shotLocalTimeMs = formalRequest
     ? formalPosition?.shotLocalTimeMs ?? 0
@@ -235,6 +241,7 @@ export function ExportRendererApp(): React.JSX.Element {
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
         frameRequest?.compositionSampleTimeMs,
+        formalPosition?.occurrenceId,
       );
       return { ...evaluation, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
     }
@@ -247,6 +254,7 @@ export function ExportRendererApp(): React.JSX.Element {
   }, [
     formalRequest,
     frameRequest?.compositionSampleTimeMs,
+    formalPosition?.occurrenceId,
     project,
     shot,
     shotLocalTimeMs,
@@ -265,8 +273,6 @@ export function ExportRendererApp(): React.JSX.Element {
   const captionStyle = formalRequest
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
-  const editorialCaptions = formalRequest && !formalRequest.outputLayerId
-    ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
     resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, captionShot, project.characters),
   [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, captionShot]);
@@ -584,7 +590,7 @@ export function ExportRendererApp(): React.JSX.Element {
       const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
       const priorCanvas = transition && outgoingStage.current ? captureExportStageCanvas(outgoingStage.current).canvas : null;
       if (transition && !priorCanvas) throw new Error('缺少过渡前镜头画面。');
-      const visible = transition && priorCanvas ? compositeEditorialCanvases(priorCanvas, canvas, transition) : canvas;
+      const visible = transition && priorCanvas ? compositeEditorialCanvases(priorCanvas, canvas, transition, stageCapture.subtitleCanvas) : canvas;
       outputCanvas = composeCapturedExportOutput(visible, surfaces, {
         authorWidth: formalRequest?.stageSize?.width ?? project.width,
         authorHeight: formalRequest?.stageSize?.height ?? project.height,
@@ -719,6 +725,7 @@ export function ExportRendererApp(): React.JSX.Element {
         camera={camera}
         captionStyle={captionStyle}
         captions={editorialCaptions ?? captions}
+        overlayCaptions={overlayCaptions}
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
         stageSize={formalRequest?.stageSize}
@@ -736,8 +743,8 @@ export function ExportRendererApp(): React.JSX.Element {
       />
       </div>
       {transition && outgoing && <div data-editorial-outgoing style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none' }}>
-        <CanvasStage assetUrls={exportAssetUrls} caption={editorialCaptions !== undefined ? null : outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
-          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={editorialCaptions !== undefined ? [] : outgoing.captions}
+        <CanvasStage assetUrls={exportAssetUrls} caption={outgoingEditorialCaptions !== undefined ? null : outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
+          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={outgoingEditorialCaptions ?? outgoing.captions}
           showStageLabel={false} solidClear={formalRequest?.solidClear} stageSize={formalRequest?.stageSize}
           drawMode={exportStageDrawMode} directOutput={directOutput} onError={handleStageError}
           onReady={stage => { outgoingStage.current = stage; if (primaryStage.current) handleStageReady(primaryStage.current); }}

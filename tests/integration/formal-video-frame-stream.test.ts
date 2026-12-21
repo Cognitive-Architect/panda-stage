@@ -14,6 +14,7 @@ import { ExportService, type FrameRenderer } from '../../src/main/services/Expor
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { formalFrameCount, frameTimeMs } from '../../src/shared/export-types';
 import { buildProject } from '../unit/domain/testProject';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -357,24 +358,26 @@ it('estimates reuse and exports silent MP4 without expanding nested audio occurr
   }
 }, 15_000);
 
-it('resumes a short scoped idle render from accepted pixels after input and an unrelated later shot edit', async () => {
+it.each([500, 2600])('resumes a %ims scoped idle render from accepted pixels after abort and an unrelated later shot edit', async durationMs => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-scoped-idle-resume-'));
+  vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '0');
   try {
+    const width = 16, height = 16, fps = 24;
+    const frameCount = formalFrameCount(durationMs, fps);
     const base = buildProject();
     const first = base.shots[0]!;
     const shot = ProjectSchema.parse({ ...base, shots: [{
-      ...first, durationMs: 500, dialogues: [], audioClips: [], timelineEvents: [],
+      ...first, durationMs, dialogues: [], audioClips: [], timelineEvents: [],
       layers: first.layers.map(layer => layer.zIndex !== 1 ? layer : {
         ...layer, shotMotion: { tracks: [{
           target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetX',
-          keys: [{ timeMs: 0, value: 0 }, { timeMs: 458, value: 48 }]
+          keys: [{ timeMs: 0, value: 0 }, { timeMs: frameTimeMs(frameCount - 1, fps), value: 48 }]
             .map(key => ({ ...key, interpolationToNext: 'linear' })),
         }] },
       }),
     }] }).shots[0]!;
     const later = { ...shot, id: crypto.randomUUID(), backgroundLayerId: null, layers: [] };
     const project = ProjectSchema.parse({ ...base, shots: [shot, later] });
-    const width = 16, height = 16, fps = 24;
     const pngBytes = encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4) });
     const media = project.assets.filter(asset => asset.kind === 'image').map(asset => ({
       assetId: asset.id, kind: 'image' as const, mimeType: 'image/png', bytes: pngBytes,
@@ -385,10 +388,14 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
     const captures: number[] = [];
     const interrupt = new AbortController();
     let stopAfterPrefix = true;
+    let firstLayerX = 0;
     const renderer: FrameRenderer = {
       supportsRawRgba: true,
       loadProbe: async () => { throw new Error('Expected formal renderer'); },
-      loadFormal: async ({ jobId }) => ({ jobId, acknowledged: true }),
+      loadFormal: async ({ jobId, project: frozen }) => {
+        firstLayerX = frozen.shots.find(row => row.id === shot.id)!.layers[0]!.x;
+        return { jobId, acknowledged: true };
+      },
       renderFrame: async request => {
         if (stopAfterPrefix && request.frameIndex >= 3) {
           // At most one additional capture can be in flight before its predecessor commits.
@@ -400,7 +407,8 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
         }
         captures.push(request.frameIndex);
         return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height,
-          rgbaBytes: Uint8Array.from({ length: width * height * 4 }, (_, i) => i % 4 === 3 ? 255 : request.frameIndex) };
+          rgbaBytes: Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+            i % 4 === 3 ? 255 : (request.frameIndex + firstLayerX) % 256) };
       },
       cancelJob: () => true,
     };
@@ -409,7 +417,8 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
     });
     const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
     adapter.getResumeEncoderIdentity = async () => 'scoped-idle-fixture';
-    const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, 'cache'), 'gpu'));
+    const cacheRoot = path.join(root, 'cache');
+    const service = (cache = cacheRoot) => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(cache, 'gpu'));
     const targetPath = path.join(root, 'never-published.mp4');
     const input = (model: typeof project) => ({ media, candidate: {
       project: model, projectId: model.id, projectRoot: root, openInstanceId: 1, dirtyAtCapture: true,
@@ -419,7 +428,7 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
     } }) as unknown as FrozenExportInput;
 
     let identity: string | undefined;
-    const pending = service.renderIdle(input(project), interrupt.signal, (_completed, _total, retained, resume) => {
+    const pending = service().renderIdle(input(project), interrupt.signal, (_completed, _total, retained, resume) => {
       if (retained === 3) {
         identity = resume?.identity;
         interrupt.abort();
@@ -428,6 +437,8 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
     await expect(pending).rejects.toThrow();
     expect(interrupt.signal.aborted).toBe(true);
     expect(captures).toEqual([0, 1, 2]);
+    const journal = async () => (await readdir(path.join(cacheRoot, 'frames'))).filter(name => name.endsWith('.frame'));
+    expect(await journal()).toHaveLength(3);
     stopAfterPrefix = false;
 
     captures.length = 0;
@@ -435,7 +446,7 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
     expect(identity).toBeTruthy();
     const second = new AbortController();
     let reloaded: { identity: string; limit: number } | undefined;
-    await expect(service.renderIdle(input(unrelated), second.signal, (completed, _total, _retained, resume) => {
+    await expect(service().renderIdle(input(unrelated), second.signal, (completed, _total, _retained, resume) => {
       if (completed === 1) {
         reloaded = resume;
         second.abort();
@@ -444,18 +455,40 @@ it('resumes a short scoped idle render from accepted pixels after input and an u
     expect(second.signal.aborted).toBe(true);
     expect(reloaded).toEqual({ identity, limit: 3 });
     expect(captures).toEqual([]);
-    const resumed = await service.renderIdle(input(unrelated), new AbortController().signal, () => {});
-    expect(resumed).toMatchObject({ status: 'ready', totalFrames: 12, renderedFrames: 9, encoderInputFrames: 12 });
-    expect(captures).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    const resumed = await service().renderIdle(input(unrelated), new AbortController().signal, () => {});
+    expect(resumed).toMatchObject({ status: 'ready', totalFrames: frameCount, renderedFrames: frameCount - 3,
+      encoderInputFrames: frameCount });
+    expect(captures).toEqual(Array.from({ length: frameCount - 3 }, (_, index) => index + 3));
+    expect(await journal()).toHaveLength(Math.min(frameCount, 2 * fps));
+
+    if (durationMs > 2000) {
+      const finish = async (name: string, cache?: string) => {
+        const frozen = input(unrelated);
+        const targetPath = path.join(root, name + '.mp4');
+        const result = await service(cache).startFormalExport({ ...frozen, candidate: { ...frozen.candidate,
+          dirtyAtCapture: false, outputIntent: { targetPath, selectionId: crypto.randomUUID(), fileName: path.basename(targetPath),
+            overwriteApproved: false, targetIdentity: null },
+        } }, async () => {}).completion;
+        const decoded = (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:v:0', '-f', 'framemd5', '-'],
+          { timeout: 5000 })).stdout;
+        return { result, decoded };
+      };
+      const warmed = await finish('warmed');
+      expect(warmed.result.exportStats).toMatchObject({ renderedFrames: 0, encodedReuseFrames: frameCount });
+      const clean = await finish('cold', path.join(root, 'cold-cache'));
+      expect(clean.result.exportStats).toMatchObject({ renderedFrames: frameCount });
+      expect(warmed.decoded).toBe(clean.decoded);
+    }
 
     captures.length = 0;
     const changedShot = { ...shot, layers: shot.layers.map((layer, index) => index === 0 ? { ...layer, x: layer.x + 1 } : layer) };
     const changed = ProjectSchema.parse({ ...project, shots: [changedShot, later] });
-    await expect(service.renderIdle(input(changed), new AbortController().signal, () => {}))
-      .resolves.toMatchObject({ status: 'ready', totalFrames: 12, renderedFrames: 12 });
-    expect(captures).toEqual(Array.from({ length: 12 }, (_, i) => i));
+    await expect(service().renderIdle(input(changed), new AbortController().signal, () => {}))
+      .resolves.toMatchObject({ status: 'ready', totalFrames: frameCount, renderedFrames: frameCount });
+    expect(captures).toEqual(Array.from({ length: frameCount }, (_, i) => i));
     await expect(readFile(targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
   } finally {
+    vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
-}, 15_000);
+}, 20_000);

@@ -19,7 +19,7 @@ import type { DesktopAutomationAvailabilityContext, DesktopAutomationRendererReq
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
-import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
+import type { EditorialPreviewGeometry, GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
 import { executeGenesisScriptCommand, reconcileGenesisProduction } from './desktopAutomationGenesis';
 import { isAutoRigDesktopCommand, runDesktopAutoRigCommand } from './desktopAutomationAutoRig';
@@ -39,7 +39,7 @@ interface EditorTransportState {
   previewOpen: boolean;
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
-type EditorState = { readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: { width: number; height: number; fit: 'contain' | 'cover'; startTimeMs?: number; startPaused?: boolean }, retained?: RetainedRehearsalPreview) => boolean };
+type EditorState = { readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {

@@ -1,3 +1,10 @@
+import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
+import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
+import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
+import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
+import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
+import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
+import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
@@ -12,7 +19,7 @@ import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/Kne
 import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sceneCutPlanDigest } from '../../domain/services/EditorialCameraCutService';
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
-import { planPropHandoff } from '../../domain/services/PropHandoffService';
+import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -60,7 +67,7 @@ import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceL
 import { shotApproval } from '../../domain/services/ShotFinalService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
-import { directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
+import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
 import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
@@ -112,6 +119,11 @@ import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkS
 const dialogue = new DialogueService();
 const shots = new ShotService();
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
+
+function voiceTrimRefusal(impact: ReturnType<typeof crosscutVoiceTrimImpact>, accepted?: boolean) {
+  if (impact && (!impact.canAccept || !accepted))
+    return fail('INVALID_REQUEST', impact.message + (impact.canAccept ? ' 如已接受裁切，请明确指定 allowCrosscutVoiceTrim:true。' : ' 未能核对的原声不能确认裁切。'));
+}
 
 function outcome(beforeRevision: number, data: Record<string, unknown>): DesktopAutomationResult {
   const snapshot = editorProjectStore.getSnapshot()!;
@@ -521,11 +533,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         });
         return outcome(current.revision, { status: 'preview', reviewId: saved.id, groups: descriptions, conflicts: reversed.conflicts,
           ...(selection && { selection }), selections: directorSelections(saved, current.project),
+          ...(action.kind === 'reverse' && reversed.conflicts.length && {
+            keyConflicts: directorKeyConflictValues(current.project, saved, reversed.conflicts),
+          }),
           ...(reversed.keptConflicts.length > 0 && { keptConflicts: reversed.keptConflicts }),
           wouldChange: reversed.project !== current.project });
       }
       if (reversed.conflicts.length) return { ok: true, data: { status: 'conflict', reviewId: saved.id,
-        conflicts: reversed.conflicts, revision: current.revision } };
+        conflicts: reversed.conflicts, revision: current.revision,
+        ...(action.kind === 'reverse' && { keyConflicts: directorKeyConflictValues(current.project, saved, reversed.conflicts) }) } };
       const title = action.kind === 'restore' ? '恢复指定返工' : '撤回指定返工';
       let directorRevisionReceipt: ReturnType<typeof prepareDirectorReview> | undefined;
       const operationId = action.operationId;
@@ -554,7 +570,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const instanceId = editorProjectStore.getProjectInstanceId();
         return snapshot && instanceId !== null ? { ...snapshot, instanceId } : undefined;
       },
-      verifiedDraft: request.rehearsalDraft, prepareConfirmation: request.prepareRehearsalConfirmation, voiceLevelVerified,
+      retainFailedSequence: typeof window !== 'undefined' && window.pandaStage?.desktopAutomation?.rehearsal
+        ? async (setId, expectedRevision) => {
+          const retained = await window.pandaStage.desktopAutomation.rehearsal({
+            name: 'rehearsal', session: command.session, action: { kind: 'sequence-retain', setId, expectedRevision },
+          });
+          return retained.ok && retained.data.status === 'sequence-retained' && retained.data.setId === setId &&
+            retained.data.revision === expectedRevision;
+        } : undefined,
+      verifiedDraft: request.rehearsalDraft, retainedSequence: request.retainedSequence, prepareConfirmation: request.prepareRehearsalConfirmation,
+      confirmationId: request.rehearsalConfirmationId, voiceLevelVerified, mainRepairBudget: request.mainRepairBudget,
       edit: (project, operation) => {
         const scope = { session: command.session, expectedRevision: current.revision };
         const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
@@ -585,6 +610,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return setFootContactMarker(project, operation.shotId, operation.edit).project;
           case 'effects.marker.set':
             return setEffectMarker(project, operation.shotId, { id: operation.markerId, name: operation.title, timeMs: operation.timeMs }).project;
+          case 'effects.retime': {
+            const planned = planEffectCueRetime(project, operation.shotId, operation.cueId, operation.targetTimeMs, operation.audioPolicy);
+            if (planned.receipt.conflicts.length) throw new Error(planned.receipt.conflicts[0]);
+            return planned.project;
+          }
           case 'effects.audio.timing':
             return setEffectCueAudioTiming(project, operation.shotId, operation.cueId, operation.clipId, operation.mode);
           case 'audio.place':
@@ -593,6 +623,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           case 'dialogue.edit':
           case 'mouth.cue':
             return applyDesktopSoundEdit(project, { ...scope, ...operation }, checkAsset).project;
+          case 'layer.controller.create-and-bind': {
+            const { shotId, timeMs, actors, controllerLayerId } = operation;
+            const shot = project.shots.find(row => row.id === shotId);
+            for (const { layerId, characterId } of actors) {
+              const layer = shot?.layers.find(row => row.id === layerId);
+              if (layer?.source.kind !== 'character' || layer.source.characterId !== characterId) {
+                throw new Error(`绑定的角色实例不匹配：${layerId}。`);
+              }
+            }
+            return applyDesktopStagingEdit(project, { ...scope, name: operation.name, shotId, timeMs,
+              childLayerIds: actors.map(actor => actor.layerId) }, checkAsset, controllerLayerId).project;
+          }
           case 'layer.edit':
             return applyDesktopStagingEdit(project, { ...scope, ...operation }, checkAsset).project;
           case 'layer.temporal.edit':
@@ -625,9 +667,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: (project, shotId, retained, range, startPausedAtMs) => previewDraft(project, shotId, range ?? (startPausedAtMs === undefined ? undefined : 'shot'),
-        startPausedAtMs === undefined ? undefined : { width: project.width, height: project.height, fit: 'contain',
-          startTimeMs: startPausedAtMs, startPaused: true }, retained),
+      preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource) => {
+        if (verifyLiveSource && (!canonical || editorProjectStore.getSnapshot() !== canonical)) return false;
+        const geometry: EditorialPreviewGeometry | undefined = startPausedAtMs !== undefined || verifyLiveSource ? {
+          width: project.width, height: project.height, fit: 'contain',
+          ...(startPausedAtMs !== undefined && { startTimeMs: startPausedAtMs, startPaused: true }),
+          ...(verifyLiveSource && canonical && { readOnlySource: canonical.project }),
+        } : undefined;
+        return previewDraft(project, shotId, range ?? (geometry ? 'shot' : undefined), geometry, retained);
+      },
       commit: (project, label) => {
         editorProjectStore.editProject(() => ({ ...project, updatedAt: new Date().toISOString() }), label ?? '确认排练候选');
         return editorProjectStore.getSnapshot()!.revision;
@@ -718,6 +766,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
     }
+    if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
+      const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);
+      if (command.name === 'prop.handoff.catch.plan') {
+        const previewed = command.previewInEditor === true && previewDraft(project, command.shotId, 'shot', {
+          width: project.width, height: project.height, fit: 'contain', startTimeMs: Math.max(0, frameTimeMs(command.input.frame) - 400),
+        });
+        return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '采纳已对齐的道具接住');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
       const { project, ...receipt } = planPropHandoff(current.project, command.shotId, command.input);
       if (command.name === 'prop.handoff.plan') {
@@ -752,7 +811,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const plan = planPropRebound(current.project, { shotId: command.shotId, ...command.input });
       if (plan.status === 'constraint') return { ok: true, data: { ...plan, revision: current.revision } };
       const { project, ...receipt } = plan;
-      if (command.name === 'prop.rebound.plan') return { ok: true, data: { ...receipt, revision: current.revision } };
+      if (command.name === 'prop.rebound.plan') {
+        const previewed = command.previewInEditor && previewDraft(project, command.shotId, 'shot',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.startFrame) });
+        return { ok: true, data: { ...receipt, ...(command.previewInEditor && { previewed }), revision: current.revision } };
+      }
       editorProjectStore.updateProject(project, '编排道具单次接触');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
@@ -826,6 +889,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'dialogue.voice.splice.plan') {
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
+    }
+    if (command.name === 'dialogue.recording-review') {
+      editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
+      return { ok: true, data: { revision: current.revision, ...reviewDialogueRecording(current.project, command) } };
+    }
+    if (command.name === 'dialogue.alignment.inspect') {
+      editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
+      return { ok: true, data: { revision: current.revision, ...inspectDialogueAlignment(current.project, command) } };
     }
     if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
       const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));
@@ -1030,6 +1101,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'pickup.inspect') return outcome(current.revision, inspectPropPickupContinuity(project, action.input));
+      if (action.kind === 'pickup.compare') {
+        const plan = planPropPickupComparison(project, action.input);
+        if (!('candidate' in plan) || !plan.candidate) return outcome(current.revision, plan.receipt);
+        const view = action.preview === 'proposal' ? plan.candidate : action.preview === 'original' ? plan.original : undefined;
+        return outcome(current.revision, { ...plan.receipt, previewed: !!view &&
+          previewDraft(view, plan.receipt.outgoing.shotId, 'project',
+            { width: view.width, height: view.height, fit: 'contain', startTimeMs: plan.startTimeMs, readOnlySource: project }) });
+      }
       if (action.kind === 'inspect') return outcome(current.revision, {
         activeId: project.activeEditorialSequenceId, sequences: action.sequenceId
           ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],
@@ -1038,12 +1118,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (action.kind === 'transition.plan' || action.kind === 'transition.apply') {
         const plan = action.kind === 'transition.plan' ? planEditorialTransitionChoice(project, action.input)
           : { choice: action.choice, ...applyEditorialTransitionChoice(project, action.choice, action.reverse === true) };
-        if (action.kind === 'transition.apply' && !action.preview)
+        const impact = crosscutVoiceTrimImpact(project, plan.project, plan.choice.sequenceId);
+        if (action.kind === 'transition.apply' && !action.preview) {
+          const refusal = voiceTrimRefusal(impact, action.allowCrosscutVoiceTrim);
+          if (refusal) return refusal;
           editorProjectStore.editProject(() => plan.project, action.reverse ? '撤回跨镜转场与声音' : '采用跨镜转场与声音');
+        }
         const play = action.kind === 'transition.plan' && action.play;
         const view = play && editorialView(plan.project, plan.choice.sequenceId);
         const first = view && editorialClock(view).spans[0];
         return outcome(current.revision, { choice: plan.choice, timing: plan.timing,
+          ...(impact && (action.kind === 'transition.plan' || action.preview) && { crosscutVoiceTrim: impact }),
           ...(view && first ? { previewed: previewDraft(view, first.shot.id, 'project',
             { width: view.width, height: view.height, fit: 'contain', startTimeMs: Math.max(0, plan.timing.startMs - 600) }) } : {}) });
       }
@@ -1063,8 +1148,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         : action.kind === 'select' ? switchEditorialSequence(project, action.sequenceId)
         : action.kind === 'rebind' ? rebindEditorialOccurrence(project, action.sequenceId, action.occurrenceId, action.shotId)
         : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
+      const preservedVoice = action.kind === 'occurrences' && action.preserveVoice
+        ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
+      if (action.kind !== 'select') {
+        const impact = crosscutVoiceTrimImpact(project, next, action.kind === 'save' ? action.sequence.id : action.sequenceId);
+        const refusal = voiceTrimRefusal(impact, action.allowCrosscutVoiceTrim);
+        if (refusal) return refusal;
+      }
       editorProjectStore.editProject(() => next, '编辑作品序列');
-      return outcome(current.revision, { activeId: next.activeEditorialSequenceId });
+      return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });
     }
     if (command.name === 'storyboard') {
       const { action } = command;
@@ -1598,14 +1690,43 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '生成并关联特效');
       return outcome(current.revision, { command: command.name, cue: result.value });
     }
+    if (command.name === 'editorial.cue-retime-batch.plan' || command.name === 'editorial.cue-retime-batch.apply') {
+      const plan = planEditorialCueRetimeBatch(current.project, command.input);
+      const ready = plan.receipt.status === 'ready';
+      if (command.name === 'editorial.cue-retime-batch.apply' && ready)
+        editorProjectStore.editProject(() => plan.project, '一次采纳整段接点改时');
+      const mode = command.name === 'editorial.cue-retime-batch.plan' ? command.preview : undefined;
+      const view = mode && (mode === 'original' || ready) ? editorialView(mode === 'original' ? current.project : plan.project, command.input.sequenceId) : undefined;
+      const first = view && editorialClock(view).spans[0];
+      const previewed = !!first && !!view && previewDraft(view, first.shot.id, 'project',
+        plan.receipt.status === 'ready' ? { width: view.width, height: view.height, fit: 'contain',
+          startTimeMs: Math.max(0, Math.min(...plan.receipt.steps.flatMap(step => [step.fromFrame, step.toFrame]))
+            * 1000 / plan.receipt.fps - 600) } : undefined);
+      // Planned Take IDs are transient; only adopted receipts identify saved Takes.
+      const receipt = plan.receipt.status === 'ready' && command.name === 'editorial.cue-retime-batch.plan'
+        ? { ...plan.receipt, takes: undefined } : plan.receipt;
+      return outcome(current.revision, { ...receipt, wouldChange: ready, ...(mode ? { previewed: previewed ? mode : false } : {}) });
+    }
+    if (command.name === 'editorial.cue-retime.plan' || command.name === 'editorial.cue-retime.apply') {
+      const plan = planEditorialCueRetime(current.project, command);
+      if (command.name === 'editorial.cue-retime.apply') editorProjectStore.editProject(() => plan.project, '仅对所选出镜改时');
+      const { changed: wouldChange, ...receipt } = plan.receipt;
+      return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
+        ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
+    }
     if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {
-      const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs);
+      const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs, command.audioPolicy);
       if (command.name === 'effects.retime.apply') {
         if (plan.receipt.conflicts.length) return fail('COMMAND_FAILED', plan.receipt.conflicts[0]!);
         if (plan.receipt.changed) editorProjectStore.editProject(() => plan.project, '移动接点与关联内容');
       }
       const { changed: wouldChange, ...receipt } = plan.receipt;
-      return outcome(current.revision, { command: command.name, ...receipt, wouldChange });
+      const previewed = command.name === 'effects.retime.plan' && command.previewInEditor
+        ? wouldChange && previewDraft(plan.project, command.shotId, 'shot', {
+          width: plan.project.width, height: plan.project.height, fit: 'contain', startTimeMs: Math.max(0, receipt.toMs - 600),
+        }) : undefined;
+      return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
+        ...(previewed !== undefined && { previewed }) });
     }
     if (command.name === 'effects.audio.timing') {
       editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');
@@ -1766,6 +1887,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: next, value: report };
       }, '提取可复用多人表演');
       return outcome(current.revision, { command: command.name, ...result.value });
+    }
+    if (command.name === 'recipe.ensemble.rhythm.plan') {
+      return outcome(current.revision, { command: command.name,
+        plan: planEnsembleRhythm(current.project, command.shotId, command.selection) });
+    }
+    if (command.name === 'recipe.ensemble.rhythm.apply') {
+      const change = editorProjectStore.editProjectWithResult(project => {
+        const { project: next, ...receipt } = applyEnsembleRhythm(project, command.shotId, command.selection);
+        return { project: next, value: receipt };
+      }, '沿用原节奏时间标记');
+      return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'recipe.ensemble.save') {
       const changed = editorProjectStore.editProjectWithResult(project => {

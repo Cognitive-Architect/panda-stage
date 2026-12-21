@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { ProjectSchema, ShotService, mapProjectTime, scanAssetReferences } from '../../src/domain';
+import { DialogueService, evaluateShotAtTime, ProjectSchema, type Project, ShotService, mapProjectTime, scanAssetReferences } from '../../src/domain';
 import { editorialSequence } from '../../src/domain/selectors/editorialClock';
 import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
+import { resolveCompositionDialogues } from '../../src/domain/composition-playback';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
   saveSequenceSubtitles, sequenceSubtitleCaptions, writeSrt } from '../../src/domain/services/EditorialPresentationService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../src/shared/preview/dialogue-subtitle';
 import { buildProject, IDS } from './domain/testProject';
 
 const id = (suffix: string) => 'e0140000-0000-4000-8000-' + suffix.padStart(12, '0');
@@ -26,6 +31,14 @@ function seed() {
   return saveSequencePresentation(withSequence, seq, { id: profile, name: '竖版', width: 1080, height: 1920, fit: 'cover',
     introShotId: credit.id, outroShotId: credit.id, centerX: 0.63, subtitleAnchorY: 0.81,
     watermark: { assetId: IDS.assetBg, opacity: 0.75, scale: 0.1 }, grade: { contrast: 1.1, brightness: 1, saturation: 0.8 } });
+}
+
+function visibleCaptions(project: Project, timeMs: number) {
+  const frame = mapProjectTime(project, timeMs);
+  const shot = frame.shot!;
+  const dialogues = resolveCompositionDialogues(project, shot);
+  return sequenceSubtitleCaptions(project, timeMs) ?? resolveActiveSubtitleCaptions(project.subtitleStyles,
+    buildDialogueSubtitleCues(dialogues), frame.shotLocalTimeMs, { ...shot, dialogues }, project.characters);
 }
 
 describe('editorial subtitle interchange and packaging', () => {
@@ -52,6 +65,136 @@ describe('editorial subtitle interchange and packaging', () => {
     expect(scanAssetReferences(project, IDS.assetBg)).toContainEqual(expect.objectContaining({ kind: 'editorial-watermark' }));
     expect(JSON.stringify(project)).toBe(before);
     expect(ProjectSchema.parse(JSON.parse(before)).editorialSequences?.[0]?.presentations?.[0]).toEqual(selected);
+  });
+
+  it('only follows bound automatic captions; preserves independent dialogue timing and explicit sequence text', () => {
+    const shots = new ShotService();
+    const first = shots.setDuration(buildProject(), IDS.shot, 1000);
+    const project = shots.create(first, { name: '听者', durationMs: 1200 });
+    const source = ProjectSchema.parse({ ...project, assets: [...project.assets, { kind: 'audio', id: audioId,
+      name: '对白', relativePath: 'assets/line.wav', mimeType: 'audio/wav', durationMs: 1200 }] });
+    const created = new DialogueService().createManyTimed(source, { shotId: IDS.shot, lines: [
+      { speakerType: 'narrator', text: '原声字幕', startMs: 100, endMs: 500, offsetMs: 0,
+        audioAssetId: audioId, audioEndMs: 500, durationMode: 'auto' },
+      { speakerType: 'narrator', text: '独立字幕', startMs: 500, endMs: 900, offsetMs: 400,
+        audioAssetId: audioId, audioEndMs: 800, durationMode: 'manual' },
+    ] });
+    const independent = new DialogueService().createManyTimed(created.project, { shotId: project.shots[1]!.id, lines: [
+      { speakerType: 'narrator', text: '较早听者字幕', startMs: 100, endMs: 400, durationMode: 'manual' },
+      { speakerType: 'narrator', text: '较晚听者字幕', startMs: 450, endMs: 650, durationMode: 'manual' },
+    ] });
+    const legacyOverlap = ProjectSchema.parse({ ...independent.project, shots: independent.project.shots.map((shot, index) =>
+      index === 1 ? { ...shot, dialogues: shot.dialogues.map((line, position) => position === 0 ?
+        { ...line, endMs: 600 } : { ...line, startMs: 200, endMs: 500 }) } : shot) });
+    const edit = saveEditorialSequence(legacyOverlap, { id: seq, name: '声音晚出', occurrences: [
+      { id: id('6'), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, dialogueOffsetMs: 600 },
+      { id: id('7'), shotId: project.shots[1]!.id, sourceInMs: 0, sourceOutMs: 1200 },
+    ] });
+    const view = ProjectSchema.parse({ ...edit, activeEditorialSequenceId: seq });
+    expect(editorialSubtitles(view, seq)).toMatchObject([
+      { text: '独立字幕', startMs: 500, endMs: 900 }, { text: '原声字幕', startMs: 700, endMs: 1100 },
+      { text: '较早听者字幕', startMs: 1100, endMs: 1600 }, { text: '较晚听者字幕', startMs: 1200, endMs: 1500 },
+    ]);
+    expect(visibleCaptions(view, 500)).toMatchObject([{ text: '独立字幕' }]);
+    expect(sequenceSubtitleCaptions(view, 800)).toMatchObject([{ text: '原声字幕' }, { text: '独立字幕' }]);
+    expect(sequenceSubtitleCaptions(view, 1050)).toMatchObject([{ text: '原声字幕' }]);
+    expect(visibleCaptions(view, 1100)).toMatchObject([{ text: '较早听者字幕' }]);
+    expect(visibleCaptions(view, 1250)).toMatchObject([{ text: '较晚听者字幕' }, { text: '较早听者字幕' }]);
+    const sequence = view.editorialSequences![0]!;
+    const cropped = saveEditorialSequence(view, { ...sequence, occurrences: sequence.occurrences.map((item, index) =>
+      index === 1 ? { ...item, sourceInMs: 300 } : item) });
+    // Crop gives both visible ranges the same start. The existing native
+    // winner still uses the authored clock (later original start), not the longer tail.
+    expect(visibleCaptions(cropped, 1150)).toMatchObject([{ text: '较晚听者字幕' }, { text: '较早听者字幕' }]);
+    const explicit = saveSequenceSubtitles(view, seq, [{ id: id('8'), text: '外加字幕', startMs: 800, endMs: 900 }]);
+    expect(sequenceSubtitleCaptions(explicit, 850)).toMatchObject([{ text: '外加字幕' }]);
+    expect(sequenceSubtitleCaptions(explicit, 1050)).toEqual([]);
+  });
+
+  it('keeps crosscut captions and automatic mouth on their actual mix clock after unrelated speed or local gain changes', () => {
+    const shots = new ShotService();
+    let project = shots.setDuration(buildProject(), IDS.shot, 1000);
+    for (const durationMs of [500, 750, 1000]) project = shots.create(project, { name: '听者 ' + durationMs, durationMs });
+    project = ProjectSchema.parse({ ...project,
+      assets: [...project.assets, { kind: 'audio', id: audioId, name: '原声',
+        relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+      characters: project.characters.map(character => character.id === IDS.character ?
+        { ...character, mouthOpenAssetId: IDS.assetChar2 } : character),
+    });
+    const spoken = new DialogueService().createManyTimed(project, { shotId: IDS.shot, lines: [
+      { speakerType: 'character', characterId: IDS.character, text: '原声跨镜。', startMs: 100, endMs: 1000,
+        audioAssetId: audioId, offsetMs: 100, audioEndMs: 1000, durationMode: 'auto' },
+    ] }).project;
+    const second = new DialogueService().createManyTimed(spoken, { shotId: spoken.shots[1]!.id, lines: [
+      { speakerType: 'narrator', text: '听者接话', startMs: 101, endMs: 200, durationMode: 'manual' },
+    ] }).project;
+    const listener = new DialogueService().createManyTimed(second, { shotId: second.shots[3]!.id, lines: [
+      { speakerType: 'narrator', text: '第四镜自己的字幕', startMs: 200, endMs: 400, durationMode: 'manual' },
+    ] }).project;
+    const active = { ...listener, activeEditorialSequenceId: seq };
+    const elapsedBeforeLast = 2250;
+    for (const rate of [1, 0.5, 2]) {
+      const view = ProjectSchema.parse(JSON.parse(JSON.stringify(saveEditorialSequence(active, {
+        id: seq, name: '正片', occurrences: listener.shots.map((shot, index) => ({
+          id: id(String(20 + index)), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
+          ...(index === 0 ? { dialogueOffsetMs: 750 } : index === 3 ? { rate } : {}),
+        })),
+        audioMix: { buses: { dialogue: { gain: 1, keys: [
+          { timeMs: 899, gain: 1 }, { timeMs: 900, gain: 0 }, { timeMs: 950, gain: 0 }, { timeMs: 951, gain: 1 },
+          { timeMs: 1199, gain: 1 }, { timeMs: 1200, gain: 0 }, { timeMs: 1400, gain: 0 }, { timeMs: 1401, gain: 1 },
+        ] } } },
+      }))));
+      expect(editorialMixClips(view)).toMatchObject([{ startMs: 850, endMs: 1750 }]);
+      expect(editorialSubtitles(view, seq)).toMatchObject([
+        { text: '原声跨镜。', startMs: 850, endMs: 1750 },
+        { text: '听者接话', startMs: 1101, endMs: 1200 },
+        { text: '第四镜自己的字幕', startMs: elapsedBeforeLast + 200 / rate, endMs: elapsedBeforeLast + 400 / rate },
+      ]);
+      expect(sequenceSubtitleCaptions(view, 200)).toEqual([]);
+      expect(sequenceSubtitleCaptions(view, 850)).toMatchObject([{ text: '原声跨镜。' }]);
+      expect(sequenceSubtitleCaptions(view, 1600)).toMatchObject([{ text: '原声跨镜。' }]);
+      expect(sequenceSubtitleCaptions(view, elapsedBeforeLast + 200 / rate)).toBeUndefined();
+      expect(visibleCaptions(view, elapsedBeforeLast + 200 / rate)).toMatchObject([{ text: '第四镜自己的字幕' }]);
+      const sequence = editorialSequence(view)!;
+      const slowListener = saveEditorialSequence(view, { ...sequence, occurrences: sequence.occurrences.map(
+        (item, index) => index === 1 ? { ...item, rate: 0.5 } : item,
+      ) });
+      // At sequence 1201 the native 0.5× clock rounds to source 101,
+      // even though the exported interchange boundary is sequence 1202.
+      expect(sequenceSubtitleCaptions(slowListener, 1200)).toMatchObject([{ text: '原声跨镜。' }]);
+      expect(sequenceSubtitleCaptions(slowListener, 1201)).toMatchObject([{ text: '听者接话' }, { text: '原声跨镜。' }]);
+      expect(sequenceSubtitleCaptions(slowListener, 1250)).toMatchObject([{ text: '听者接话' }, { text: '原声跨镜。' }]);
+      const crosscutReverse = ProjectSchema.parse({ ...view, shots: view.shots.map((shot, index) => index === 1 ? {
+        ...shot, dialogues: [...shot.dialogues, { ...shot.dialogues[0]!, id: id('25'),
+          text: '倒放镜内仍保留原生优先级', startMs: 150, endMs: 300 }],
+      } : shot), editorialSequences: [{ ...sequence, occurrences: sequence.occurrences.map(
+        (item, index) => index === 1 ? { ...item, reverse: true } : item,
+      ) }] });
+      expect(sequenceSubtitleCaptions(crosscutReverse, 1324)).toMatchObject([
+        { text: '倒放镜内仍保留原生优先级' }, { text: '听者接话' }, { text: '原声跨镜。' },
+      ]);
+      const disjointReverse = ProjectSchema.parse({ ...view, shots: view.shots.map((shot, index) => index === 3 ? {
+        ...shot, dialogues: [...shot.dialogues, { ...shot.dialogues[0]!, id: id('24'),
+          text: '原生较晚起点优先', startMs: 300, endMs: 500 }],
+      } : shot), editorialSequences: [{ ...sequence, occurrences: sequence.occurrences.map(
+        (item, index) => index === 3 ? { ...item, rate: 1, reverse: true } : item,
+      ) }] });
+      const reverseTime = elapsedBeforeLast + 649; // exact native source 350
+      expect(sequenceSubtitleCaptions(disjointReverse, reverseTime)).toBeUndefined();
+      expect(visibleCaptions(disjointReverse, reverseTime)).toMatchObject([
+        { text: '原生较晚起点优先' }, { text: '第四镜自己的字幕' },
+      ]);
+      for (const [timeMs, open] of [[200, false], [849, false], [850, true], [925, false], [951, true]] as const) {
+        const frame = mapProjectTime(view, timeMs);
+        const preview = projectProductPreviewDialogue(view, frame.shot!,
+          evaluateShotAtTime(frame.shot!, frame.shotLocalTimeMs, view), undefined, undefined, frame.occurrenceId);
+        const exported = evaluateExportShotAtTime(view, frame.shot!, frame.shotLocalTimeMs,
+          undefined, undefined, undefined, undefined, frame.occurrenceId);
+        for (const picture of [preview, exported]) {
+          expect(picture.layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId === IDS.assetChar2).toBe(open);
+        }
+      }
+    }
   });
 
   it('reports malformed time and inline styles separately without shifting valid cues', () => {

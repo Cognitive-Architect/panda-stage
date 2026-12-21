@@ -1,9 +1,9 @@
-import { effectDriverTime } from '../models/effectCue';
+import { effectDriverTime, EffectRetimeAudioPolicySchema, normalizeEffectCues, type EffectRetimeAudioPolicy } from '../models/effectCue';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { followEffectCues, setEffectMarker } from './EffectCueService';
+import { followEffectCues, setEffectCueAudioTiming, setEffectMarker } from './EffectCueService';
 import { TimelineEventBatchService } from './TimelineEventBatchService';
 
 type RetimeItem = { kind: 'layer' | 'event' | 'audio' | 'parent-key' | 'camera-key'; id?: string;
@@ -14,7 +14,7 @@ const findEvent = (shot: Shot, id: string) => shot.timelineEvents.find(row => ro
 const findClip = (shot: Shot, id: string) => shot.audioClips.find(row => row.id === id);
 
 /** Reposition one already-bound event or ordinary cue marker and its formal followers. No new assets/events are created. */
-export function planEffectCueRetime(project: Project, shotId: string, cueId: string, targetTimeMs: number) {
+function planNativeCueRetime(project: Project, shotId: string, cueId: string, targetTimeMs: number) {
   const before = project.shots.find(row => row.id === shotId);
   const cue = before?.effectCues?.find(row => row.id === cueId);
   const fromMs = before && cue && effectDriverTime(before, cue.driver);
@@ -140,5 +140,76 @@ export function planEffectCueRetime(project: Project, shotId: string, cueId: str
   } catch (cause) {
     conflicts.push(cause instanceof Error ? cause.message : '无法移动接点与关联内容。');
     return { project, receipt: { ...receipt, changed: false } };
+  }
+}
+
+
+type AudioDecision = EffectRetimeAudioPolicy[number] & {
+  label: string; beforeMs: number; afterMs: number; beforeOffsetMs: number; afterOffsetMs: number | null;
+};
+type Plan = { project: Project; receipt: ReturnType<typeof planNativeCueRetime>['receipt'] & {
+  audioDecisions?: AudioDecision[]; cueRetained?: boolean;
+} };
+
+/** Apply explicit track intentions to a private draft before native settlement.
+ * A detached final follower stays temporarily locked until the selected cue
+ * actually moves, then only that relationship is removed, never its audio. */
+export function planEffectCueRetime(project: Project, shotId: string, cueId: string, targetTimeMs: number,
+  audioPolicy?: EffectRetimeAudioPolicy): Plan {
+  if (!audioPolicy?.length) return planNativeCueRetime(project, shotId, cueId, targetTimeMs);
+  const before = project.shots.find(row => row.id === shotId);
+  const cue = before?.effectCues?.find(row => row.id === cueId);
+  const fromMs = before && cue && effectDriverTime(before, cue.driver);
+  if (!before || !cue || fromMs === undefined) throw new Error('找不到仍有效的接戏关联。');
+  const refused = (message: string): Plan => ({ project, receipt: { cueId, driver: cue.driver, fromMs,
+    toMs: targetTimeMs, fixed: [], following: [], changed: false, conflicts: [message] } });
+  try {
+    const choices = EffectRetimeAudioPolicySchema.parse(audioPolicy);
+    assertShotEditable(project, shotId);
+    // The existing policy setter normalizes stale endpoints. Here that
+    // would silently shrink the scope before native retime validates it.
+    if (normalizeEffectCues(before).effectCues?.find(row => row.id === cueId) !== cue) {
+      throw new Error('这条关联已有失效目标；重新核对关联后再移动。');
+    }
+    if (choices.some(({ clipId }) => !cue.audioClipIds.includes(clipId) || !findClip(before, clipId))) {
+      throw new Error('只能选择此接点直接绑定的确切声音；不按同名或相近帧选取。');
+    }
+    let staged = project;
+    for (const { clipId, mode } of choices) {
+      staged = setEffectCueAudioTiming(staged, shotId, cueId, clipId, mode === 'detach' ? 'lock' : mode);
+    }
+    const settled = planNativeCueRetime(staged, shotId, cueId, targetTimeMs);
+    if (settled.receipt.conflicts.length) return { project, receipt: { ...settled.receipt, fixed: [], following: [] } };
+    let patched = settled.project;
+    for (const { clipId, mode } of choices) {
+      if (mode === 'detach') patched = setEffectCueAudioTiming(patched, shotId, cueId, clipId, 'detach');
+    }
+    const after = patched.shots.find(row => row.id === shotId)!;
+    const afterCue = after.effectCues?.find(row => row.id === cueId);
+    const unrelated = (shot: Shot) => shot.effectCues?.filter(row => row.id !== cueId) ?? [];
+    if (stableReceiptJson(unrelated(before)) !== stableReceiptJson(unrelated(after)) ||
+        stableReceiptJson(before.audioClips.filter(row => !cue.audioClipIds.includes(row.id))) !==
+          stableReceiptJson(after.audioClips.filter(row => !cue.audioClipIds.includes(row.id)))) {
+      throw new Error('另一条关联或未指定的录音意外变化；未采用。');
+    }
+    const audioDecisions = choices.map(({ clipId, mode }) => {
+      const prior = findClip(before, clipId)!, updated = findClip(after, clipId);
+      const shift = mode === 'follow' ? targetTimeMs - fromMs : 0;
+      if (!updated || updated.startMs !== prior.startMs + shift || updated.endMs !== prior.endMs + shift ||
+          (mode === 'detach' ? afterCue?.audioClipIds.includes(clipId) :
+            !afterCue?.audioClipIds.includes(clipId) || !!afterCue.lockedAudioClipIds?.includes(clipId) !== (mode === 'lock'))) {
+        throw new Error('这段声音无法保留所选关系和原时差；未采用。');
+      }
+      return { clipId, mode, label: prior.name, beforeMs: prior.startMs, afterMs: updated.startMs,
+        beforeOffsetMs: prior.startMs - fromMs, afterOffsetMs: mode === 'detach' ? null : updated.startMs - targetTimeMs };
+    });
+    const detached = new Set(audioDecisions.filter(row => row.mode === 'detach').map(row => row.clipId));
+    const changed = staged !== project || settled.receipt.changed || patched !== settled.project;
+    return { project: changed ? { ...project, updatedAt: patched.updatedAt,
+      shots: project.shots.map(row => row.id === shotId ? after : row) } : project,
+    receipt: { ...settled.receipt, changed, audioDecisions, cueRetained: !!afterCue,
+      fixed: settled.receipt.fixed.filter(row => row.kind !== 'audio' || row.id === undefined || !detached.has(row.id)) } };
+  } catch (cause) {
+    return refused(cause instanceof Error ? cause.message : '无法核对声音联动。');
   }
 }

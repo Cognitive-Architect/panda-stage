@@ -1,0 +1,132 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it, vi } from 'vitest';
+import { evaluateShotAtTime, ShotService } from '../../src/domain';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject } from '../unit/domain/testProject';
+
+it('automatically computes 48/49 ordered operations privately and confirms both Shots as one edit', async () => {
+  vi.useFakeTimers();
+  try {
+    const base = buildProject();
+    const project = new ShotService().duplicate(base, base.shots[0]!.id);
+    const first = project.shots[0]!, last = project.shots[1]!;
+    const selected = [first.id, last.id];
+    editorProjectStore.open('ordered-rehearsal.pandastage', project);
+    const initial = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let projection: typeof project | undefined;
+    const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), preview => { projection = preview; return true; });
+    const expectOk = (action: unknown) => {
+      const r = run(action);
+      if (!r.ok) throw new Error(r.message);
+      return r.data;
+    };
+    const controls = [randomUUID(), randomUUID()];
+    const bind = (shot: typeof first, controllerLayerId: string) => {
+      const actor = shot.layers.find(layer => layer.source.kind === 'character')!;
+      if (actor.source.kind !== 'character') throw new Error('Missing actor');
+      return { name: 'layer.controller.create-and-bind', shotId: shot.id, controllerLayerId, timeMs: 0,
+        actors: [{ layerId: actor.id, characterId: actor.source.characterId }] };
+    };
+    const key = (shotId: string, layerId: string, frame: number, x: number) => ({ name: 'layer.keyframe', shotId, layerId,
+      edit: { kind: 'upsert', timeMs: frameTimeMs(frame), values: { 'transform.offsetX': x } } });
+    const first48 = [bind(first, controls[0]!), bind(last, controls[1]!),
+      ...Array.from({ length: 46 }, (_, i) => key(first.id, controls[0]!, i + 1, i + 1))];
+    const reaction = key(last.id, controls[1]!, 12, -30);
+    const start = (planId: string, operations: unknown[]) => ({ kind: 'start-sequence', planId, shotIds: selected,
+      goal: '两镜排演', expectedRevision: initial.revision, variant: { label: '整段', operations } });
+    const status = (setId: string) => expectOk({ kind: 'sequence-status', setId });
+    const preview = (setId: string, candidateId: string) => expectOk({ kind: 'preview', setId, candidateId, shotId: last.id });
+    const readCandidate = (setId: string) => {
+      const response = status(setId);
+      expect(response).toMatchObject({ status: 'ready', candidate: { id: expect.any(String) } });
+      const id = (response.candidate as { id: string }).id;
+      expect(id).not.toBe(setId);
+      return id;
+    };
+    const assertObservation = (setId: string, candidateId: string) => {
+      const observation = { kind: 'observe', setId, shotId: last.id, expectedRevision: initial.revision };
+      const still = expectOk({ ...observation, jobId: randomUUID(), candidateIds: [candidateId],
+        samples: { kind: 'times', timesMs: [frameTimeMs(12)] } }).variants as Array<{ changes: unknown[] }>;
+      expect(still[0]).toMatchObject({ id: candidateId, label: '整段' });
+      expect(still[0]?.changes.length).toBeGreaterThan(0);
+      const continuous = expectOk({ ...observation, jobId: randomUUID(), candidateIds: [setId, candidateId],
+        continuous: { startFrame: 11, endFrame: 13 } });
+      expect(continuous.variants).toEqual([{ id: setId, label: '原版', version: 1, changes: [] }, still[0]]);
+      expect(run({ kind: 'confirm', setId, candidateId: setId, expectedRevision: initial.revision }))
+        .toMatchObject({ ok: false });
+    };
+    const release = (setId: string) => expectOk({ kind: 'release', setId });
+
+    // Same effective 48 operations as the ordinary synchronous candidate.
+    const sync = expectOk({ kind: 'start', shotIds: selected, goal: '两镜排演', expectedRevision: initial.revision,
+      variants: [{ label: '短排基准', operations: first48 }] });
+    preview(sync.setId as string, (sync.candidates as Array<{ id: string }>)[0]!.id);
+    const reference = projection!;
+    release(sync.setId as string);
+    const exact = randomUUID();
+    expect(expectOk(start(exact, first48))).toMatchObject({ status: 'running', completed: 0, total: 48 });
+    await vi.advanceTimersByTimeAsync(24);
+    expect(status(exact)).toMatchObject({ status: 'running', completed: 12, remaining: 36 });
+    await vi.advanceTimersByTimeAsync(24 * 3);
+    expect(status(exact)).toMatchObject({ status: 'ready', completed: 48 });
+    const exactCandidate = readCandidate(exact);
+    assertObservation(exact, exactCandidate);
+    preview(exact, exactCandidate);
+    expect(projection!.shots).toEqual(reference.shots);
+    release(exact);
+
+    const failure = randomUUID();
+    expectOk(start(failure, [...first48, key(last.id, randomUUID(), 12, -30)]));
+    await vi.advanceTimersByTimeAsync(24 * 5);
+    expect(status(failure)).toMatchObject({ status: 'failed', completed: 48, failure: { step: 49, operation: 'layer.keyframe' } });
+    expect(run({ kind: 'preview', setId: failure, candidateId: failure, shotId: last.id })).toMatchObject({ ok: false });
+    release(failure);
+
+    const cancelled = randomUUID();
+    expectOk(start(cancelled, [...first48, reaction]));
+    await vi.advanceTimersByTimeAsync(24);
+    expect(status(cancelled)).toMatchObject({ completed: 12 });
+    release(cancelled);
+    await vi.advanceTimersByTimeAsync(24 * 8);
+    expect(run({ kind: 'sequence-status', setId: cancelled })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    const candidate = randomUUID();
+    expectOk(start(candidate, [...first48, reaction]));
+    await vi.advanceTimersByTimeAsync(24 * 4);
+    expect(status(candidate)).toMatchObject({ status: 'running', completed: 48, remaining: 1 });
+    expect(run({ kind: 'confirm', setId: candidate, candidateId: candidate, expectedRevision: initial.revision }))
+      .toMatchObject({ ok: false });
+    await vi.advanceTimersByTimeAsync(24);
+    expect(status(candidate)).toMatchObject({ status: 'ready', completed: 49, remaining: 0 });
+    const candidateId = readCandidate(candidate);
+    expect(expectOk(start(candidate, [...first48, reaction])))
+      .toMatchObject({ status: 'ready', candidate: { id: candidateId } });
+    assertObservation(candidate, candidateId);
+    preview(candidate, candidateId);
+    const finalShot = projection!.shots.find(shot => shot.id === last.id)!;
+    const projected = evaluateShotAtTime(finalShot, frameTimeMs(12), projection!);
+    expect(projected.layers.find(layer => layer.id === controls[1])?.x).toBeCloseTo(project.width / 2 - 30);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(expectOk({ kind: 'confirm', setId: candidate, candidateId, expectedRevision: initial.revision }))
+      .toMatchObject({ changed: true, revision: initial.revision + 1 });
+    const applied = editorProjectStore.getSnapshot()!.project;
+    expect(applied.shots).toEqual(projection!.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(applied);
+    release(candidate);
+  } finally {
+    vi.useRealTimers();
+  }
+});

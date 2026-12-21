@@ -52,6 +52,12 @@ export const EffectCueSchema = z.strictObject({
   'A timing lock must refer to audio belonging to this cue.');
 export type EffectCue = z.infer<typeof EffectCueSchema>;
 
+export const EffectRetimeAudioPolicySchema = z.array(z.strictObject({
+  clipId: IdSchema, mode: z.enum(['follow', 'lock', 'detach']),
+})).max(16).refine(rows => new Set(rows.map(row => row.clipId)).size === rows.length,
+  'Each sound may have only one timing choice per cue edit.');
+export type EffectRetimeAudioPolicy = z.infer<typeof EffectRetimeAudioPolicySchema>;
+
 export function effectDriverTime(shot: Shot, driver: EffectDriver): number | undefined {
   if (driver.kind === 'marker') return shot.timelineMarkers?.find(row => row.id === driver.id)?.timeMs;
   if (driver.kind === 'dialogue-anchor') {

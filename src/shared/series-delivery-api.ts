@@ -22,10 +22,13 @@ export const SeriesDeliveryPresetSchema = z.strictObject({
   output: ExportOutputConfigurationSchema,
   profileId: Id.optional(), approval: Approval.optional(),
 });
+const TemporaryTake = z.strictObject({
+  occurrenceId: Id, takeId: Id, reason: z.string().trim().min(1).max(180),
+});
 export const SeriesDeliverySourceSchema = z.strictObject({
   projectRoot: Path, projectId: Id, expectedUpdatedAt: z.string().min(1).max(80),
   expectedSourceSignature: Revision.optional(),
-  sequenceId: Id.optional(), selectedRange: z.boolean().optional(),
+  sequenceId: Id.optional(), selectedRange: z.boolean().optional(), temporaryTake: TemporaryTake.optional(),
   presets: z.array(SeriesDeliveryPresetSchema).min(1).max(8)
     .refine(rows => new Set(rows.map(row => row.id)).size === rows.length, '同一个源不能重复提交同一规格。'),
 });
@@ -39,6 +42,7 @@ export const SeriesDeliveryTagSchema = z.strictObject({
   batchId: Id, requestFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
   projectRoot: Path, sourceUpdatedAt: z.string(), sourceSignature: z.string().regex(/^[a-f0-9]{64}$/u),
   bake: z.strictObject({ kind: z.literal('otio-occurrence'), occurrenceId: Id }).optional(),
+  temporaryTake: TemporaryTake.extend({ shotId: Id, takeName: z.string(), status: z.literal('unresolved') }).optional(),
   sequenceId: Id.optional(), sequenceName: z.string(), profileId: Id.optional(), selectedRange: z.boolean().optional(), presetId: Id, presetName: z.string(),
   productionOrder: z.number().int().nonnegative(), priority: z.number().int().nonnegative(),
   output: ExportOutputConfigurationSchema,
@@ -53,6 +57,26 @@ export const SeriesRetargetSchema = z.strictObject({
   expectedSavedAt: z.string().min(1).max(80).optional(),
 });
 export type SeriesRetarget = z.infer<typeof SeriesRetargetSchema>;
+export const OriginalSeriesDeliveryQuerySchema = z.strictObject({
+  episodeId: Id, deliveryBatchId: Id, jobId: Id, expectedSourceSignature: Revision.optional(),
+});
+export type OriginalSeriesDeliveryQuery = z.infer<typeof OriginalSeriesDeliveryQuerySchema>;
+export const OriginalSeriesDeliveryProofSchema = OriginalSeriesDeliveryQuerySchema.omit({ expectedSourceSignature: true }).extend({
+  state: z.enum(['not-started', 'partial', 'completed', 'unknown']),
+  next: z.enum(['inspect-existing', 'skip-completed', 'verify-first']),
+  reason: z.enum(['not-linked', 'queue-unavailable', 'original-version-mismatch', 'target-revised',
+    'pending', 'progress-reported', 'no-terminal-proof', 'file-changed-or-unavailable', 'no-media-proof',
+    'historical-version', 'temporary-sample', 'original-verified']),
+  originalFileVerified: z.boolean(),
+  frames: z.strictObject({ completed: z.int().nonnegative(), total: z.int().positive() }).optional(),
+});
+export type OriginalSeriesDeliveryProof = z.infer<typeof OriginalSeriesDeliveryProofSchema>;
+export function missingOriginalSeriesDelivery(query: OriginalSeriesDeliveryQuery, reason: OriginalSeriesDeliveryProof['reason']):
+  OriginalSeriesDeliveryProof {
+  return { episodeId: query.episodeId, deliveryBatchId: query.deliveryBatchId, jobId: query.jobId,
+    state: 'unknown', next: 'verify-first', reason, originalFileVerified: false };
+}
+
 export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   SeriesAudioDeliveryActionSchema,
   z.strictObject({ kind: z.literal('list-source'), root: Path }),
@@ -63,6 +87,7 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id }),
   z.strictObject({ kind: z.literal('retry-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('cancel-item'), jobId: Id, batchId: Id }),
+  z.strictObject({ kind: z.literal('urgent-item'), jobId: Id, batchId: Id, urgent: z.boolean() }),
   z.strictObject({ kind: z.literal('retarget'), request: SeriesRetargetSchema }),
   z.strictObject({ kind: z.literal('otio.bake'), jobId: Id, projectRoot: Path, projectId: Id,
     expectedSavedAt: z.string(), sequenceId: Id, occurrenceId: Id, outputPath: Path, output: ExportOutputConfigurationSchema }),

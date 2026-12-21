@@ -1,3 +1,4 @@
+import { reviewedLibraryProjectDigest } from './resource-library-review-seal';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
@@ -149,7 +150,7 @@ interface SelectionSession {
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
   appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
-  library?: { entryId: string; versionId: string; characterId: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
+  library?: { entryId: string; versionId: string; characterId: string; reviewedDigest?: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
 function canShareAssetIdentity(project: Project, sourceProject: Project, publication: SelectionSession['library'], source: Asset, target: Asset) {
@@ -275,6 +276,8 @@ export class ProjectResourceImportService {
     let sourceProject: Project;
     try {
       sourceProject = (await this.projectService.openReadOnly(sourceRoot)).project;
+      if (library?.reviewedDigest && reviewedLibraryProjectDigest(sourceProject) !== library.reviewedDigest)
+        throw new Error('已认可的角色包结构已变化。');
     } catch (error) {
       throw this.error(
         'PROJECT_RESOURCE_SOURCE_INVALID',

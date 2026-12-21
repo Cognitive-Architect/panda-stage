@@ -1,14 +1,15 @@
 import { SeriesAudioDeliveryPanel } from './SeriesAudioDeliveryPanel';
 import { queueProblem, queueStateLabels } from './exportTaskState';
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
 import type { SeriesArtifactInspection, SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
 
+type TemporaryTake = NonNullable<Extract<SeriesDeliveryAction, { kind: 'preview' }>['batch']['sources'][number]['temporaryTake']>;
 type Target = { root: SeriesDeliverySourceInfo; sequenceId: string; landscapeId: string; portraitId: string;
-  portraitProfile?: string; landscapeProfile?: string; selectedRange?: boolean };
+  portraitProfile?: string; landscapeProfile?: string; selectedRange?: boolean; temporaryTake?: TemporaryTake };
 function makeTarget(root: SeriesDeliverySourceInfo, sequenceId: string): Target {
   const sequence = root.sequences.find(row => row.id === sequenceId);
   return { root, sequenceId, landscapeId: crypto.randomUUID(), portraitId: crypto.randomUUID(),
@@ -21,12 +22,28 @@ const retargetable = (row: SeriesDeliveryResultRow, batchId: string): QueueRecei
   return receipt?.series?.batchId === batchId && ['attention', 'failed', 'paused'].includes(receipt.state) ? receipt : undefined;
 };
 
-export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
+function checkedAuditions(batch: Extract<SeriesDeliveryAction, { kind: 'preview' }>['batch'], rows: SeriesDeliveryResultRow[]) {
+  return batch.sources.every(source => !source.temporaryTake || source.presets.every(preset => rows.some(row => {
+    if (!('conflict' in row) || row.conflict || row.error || row.projectId !== source.projectId) return false;
+    const tag = row.series, sample = tag.temporaryTake, requested = source.temporaryTake!;
+    return tag.batchId === batch.batchId && tag.projectRoot === source.projectRoot &&
+      tag.sourceSignature === source.expectedSourceSignature && tag.sourceUpdatedAt === source.expectedUpdatedAt &&
+      tag.sequenceId === source.sequenceId && Boolean(tag.selectedRange) === Boolean(source.selectedRange) &&
+      tag.presetId === preset.id && tag.profileId === preset.profileId && tag.approval?.kind === 'rough-cut' && tag.output.audio &&
+      sample?.occurrenceId === requested.occurrenceId && sample.takeId === requested.takeId && sample.reason === requested.reason;
+  })));
+}
+
+export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
+  roots?: string[]; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
+}) {
   const [paths, setPaths] = useState(starter(roots));
   const [targets, setTargets] = useState<Target[]>([]);
   const [directory, setDirectory] = useState('');
   const [pattern, setPattern] = useState('{order}-{episode}-{sequence}-{preset}');
   const [batchId, setBatchId] = useState<string>(() => crypto.randomUUID());
+  const submittedBatch = useRef<string | undefined>(undefined);
+  const [isolatedAudition, setIsolatedAudition] = useState(false);
   const [fps, setFps] = useState<24 | 25 | 30 | 50 | 60>(24);
   const [format, setFormat] = useState<'mp4' | 'webm'>('mp4');
   const [startPaused, setPaused] = useState(false);
@@ -37,13 +54,13 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
   const [landscape, setLandscape] = useState(true);
   const [portrait, setPortrait] = useState(true);
   const [masters, setMasters] = useState<ReadonlySet<string>>(() => new Set());
-  const [inspection, setInspection] = useState<SeriesArtifactInspection>();
+  const [inspections, setInspections] = useState<Record<string, SeriesArtifactInspection>>({});
   const [page, setPage] = useState({ offset: 0, total: 0 });
   const [retargetJob, setRetargetJob] = useState('');
   const [nextPath, setNextPath] = useState('');
   const [retryMode, setRetryMode] = useState<'frozen' | 'reprepare'>('frozen');
-  const retargetMaster = results.some(row => retargetable(row, batchId)?.jobId === retargetJob &&
-    retargetable(row, batchId)?.series?.approval?.kind === 'master');
+  const retargetSeries = results.map(row => retargetable(row, batchId)).find(row => row?.jobId === retargetJob)?.series;
+  const retargetFrozenOnly = retargetSeries?.approval?.kind === 'master' || Boolean(retargetSeries?.temporaryTake);
   const [expectedSavedAt, setExpectedSavedAt] = useState('');
   const retargetAttempt = useRef<{ key: string; operationId: string } | null>(null);
   function clearRetarget() {
@@ -51,10 +68,10 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     retargetAttempt.current = null;
   }
   function replaceResults(rows: SeriesDeliveryResultRow[]) {
-    clearRetarget(); setResults(rows); setInspection(undefined); setPage({ offset: 0, total: 0 });
+    clearRetarget(); setResults(rows); setInspections({}); setPage({ offset: 0, total: 0 });
   }
   function changePaths(next: string) {
-    setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false);
+    setPaths(next); setTargets([]); replaceResults([]); setMasters(new Set()); setPreviewed(false); setIsolatedAudition(false);
   }
   async function run(action: SeriesDeliveryAction) {
     const response = await window.pandaStage.exportPreparation.seriesDelivery(action);
@@ -75,7 +92,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         height: horizontal ? 1080 : 1920, fit: horizontal ? 'fit' as const : 'crop' as const, fps } };
   }
   function approvalKey(target: Target, preset: ReturnType<typeof presetFor>) {
-    return target.root.sourceSignature ? JSON.stringify([target.root.root, target.root.projectId, target.root.sourceSignature,
+    return !target.temporaryTake && target.root.sourceSignature ? JSON.stringify([target.root.root, target.root.projectId, target.root.sourceSignature,
       target.root.updatedAt, target.sequenceId, target.selectedRange ?? false, preset]) : undefined;
   }
   function approvedPreset(target: Target, orientation: 'landscape' | 'portrait') {
@@ -85,11 +102,12 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       ? { kind: 'master' as const, approved: true as const } : { kind: 'rough-cut' as const };
     return { ...preset, approval };
   }
-  function targetFor(kind: 'preview' | 'submit'): SeriesDeliveryAction {
+  function targetFor<K extends 'preview' | 'submit'>(kind: K) {
     return { kind, batch: { batchId, directory, pattern, startPaused, sources: targets.map(target => ({
       projectRoot: target.root.root, projectId: target.root.projectId, expectedUpdatedAt: target.root.updatedAt,
       expectedSourceSignature: target.root.sourceSignature,
       sequenceId: target.sequenceId || undefined, selectedRange: target.selectedRange || undefined,
+      ...(target.temporaryTake ? { temporaryTake: { ...target.temporaryTake, reason: target.temporaryTake.reason.trim() } } : {}),
       presets: [
         ...(landscape ? [approvedPreset(target, 'landscape')] : []),
         ...(portrait ? [approvedPreset(target, 'portrait')] : []),
@@ -104,7 +122,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     const log = attempt && refreshed?.retargets?.find(item => item.operationId === attempt.operationId);
     if (!refreshed || !retargetable(refreshed, batchId) || log?.state === 'applied') clearRetarget();
     else if (log?.state === 'failed') retargetAttempt.current = null;
-    setResults(value.items); setPage({ offset: value.offset, total: value.total }); setInspection(undefined);
+    setResults(value.items); setPage({ offset: value.offset, total: value.total }); setInspections({});
   }
   return <details>
     <summary>跨工程批量交付横版和竖版</summary>
@@ -119,28 +137,56 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           if (!loaded.some(target => target.root.root === model.root))
             loaded.push(makeTarget(model, model.sequences[0]?.id ?? ''));
         }
-        setTargets(loaded); replaceResults([]); setMasters(new Set()); setPreviewed(false);
+        setTargets(loaded); replaceResults([]); setMasters(new Set()); setPreviewed(false); setIsolatedAudition(false);
       })}>读取已保存工程与序列</button>
       {targets.map((target, index) => {
         const used = new Set(targets.filter(item => item !== target && item.root.root === target.root.root).map(item => item.sequenceId));
         const options = target.root.sequences.filter(row => !used.has(row.id));
         const selected = options.find(row => row.id === target.sequenceId);
         const profileOptions = selected?.presentations ?? [];
+        const auditionOptions = target.root.sourceSignature ? selected?.temporaryTakes ?? [] : [];
         const alternative = options.find(row => row.id !== target.sequenceId);
         const canAdd = !!alternative || !!target.sequenceId && !used.has('');
         const patch = (change: Partial<Target>) => { setTargets(targets.map((row, i) => i === index ? { ...row, ...change } : row)); setPreviewed(false); };
+        const auditionChanged = (change: Partial<Target>) => {
+          replaceResults([]);
+          if (submittedBatch.current === batchId) {
+            // The prior batch is immutable. Reconsidering this occurrence
+            // starts only another sample; do not reissue unrelated deliveries.
+            setBatchId(crypto.randomUUID());
+            setTargets([{ ...target, ...change }]);
+            setIsolatedAudition(true);
+            setPreviewed(false);
+          } else patch(change);
+        };
+        const auditionKey = (row: Pick<TemporaryTake, 'occurrenceId' | 'takeId'>) => row.occurrenceId + ':' + row.takeId;
         return <fieldset key={target.landscapeId}><legend>{target.root.name}
           {targets.some(row => row.root.root !== target.root.root && row.root.name === target.root.name) &&
             ` · ${target.root.root.split(/[\\/]/u).filter(Boolean).at(-1)}`}</legend>
-          <label>交付剪法<select value={target.sequenceId} onChange={event => patch({
-            sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined, selectedRange: false,
-          })}>{!used.has('') && <option value="">原镜头顺序</option>}
+          <label>交付剪法<select value={target.sequenceId} onChange={event => {
+            const change = { sequenceId: event.target.value, portraitProfile: undefined, landscapeProfile: undefined,
+              selectedRange: false, temporaryTake: undefined };
+            if (target.temporaryTake) auditionChanged(change); else patch(change);
+          }}>{!used.has('') && <option value="">原镜头顺序</option>}
             {options.map(seq => <option key={seq.id} value={seq.id}>{seq.name}</option>)}
           </select></label>
           {selected?.selectedRange && <label><input type="checkbox" checked={target.selectedRange ?? false}
             onChange={event => patch({ selectedRange: event.target.checked })} />只交付保存的选区（{selected.selectedRange.startMs / 1000}–{selected.selectedRange.endMs / 1000} 秒）</label>}
+          {auditionOptions.length > 0 && <label>未决出镜试映<select
+            value={target.temporaryTake ? auditionKey(target.temporaryTake) : ''} onChange={event => {
+              const option = auditionOptions.find(item => auditionKey(item) === event.target.value);
+              auditionChanged({ temporaryTake: option ? { occurrenceId: option.occurrenceId, takeId: option.takeId, reason: '' } : undefined });
+            }}>
+            <option value="">沿用保存剪法</option>
+            {auditionOptions.map(item => <option key={auditionKey(item)} value={auditionKey(item)}>
+              出镜 {item.occurrenceNumber} · {item.shotName} · {item.takeName}
+            </option>)}
+          </select></label>}
+          {!!selected?.omittedTemporaryTakes && <small>另有 {selected.omittedTemporaryTakes} 个候选未在此面板列出。</small>}
+          {target.temporaryTake && <label>仍待定的原因<input maxLength={180} value={target.temporaryTake.reason} onChange={event =>
+            auditionChanged({ temporaryTake: { ...target.temporaryTake!, reason: event.target.value } })} required /></label>}
           {canAdd && <button type="button" disabled={targets.length >= 30} onClick={() => {
-            setTargets([...targets, makeTarget(target.root, alternative?.id ?? '')]); setPreviewed(false);
+            setTargets([...targets, makeTarget(target.root, alternative?.id ?? '')]); setPreviewed(false); setIsolatedAudition(false);
           }}>再交付本工程另一剪法</button>}
           {used.size > 0 && <button type="button" onClick={() => {
             setTargets(targets.filter(row => row !== target)); setPreviewed(false);
@@ -150,7 +196,8 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
               <option value="">默认画幅和取景</option>
               {profileOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.name} · {opt.width}×{opt.height}</option>)}
             </select></label>)}
-          {(['landscape', 'portrait'] as const).filter(orientation => orientation === 'landscape' ? landscape : portrait)
+          {target.temporaryTake && <span>仅交付带声音的未决试映，不改变剪法或母版。</span>}
+          {!target.temporaryTake && (['landscape', 'portrait'] as const).filter(orientation => orientation === 'landscape' ? landscape : portrait)
             .map(orientation => {
               const preset = presetFor(target, orientation);
               const key = approvalKey(target, preset);
@@ -168,6 +215,7 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
             })}
         </fieldset>;
       })}
+      {isolatedAudition && <small>新批次仅包含本次修改的剪法，不重交上一批其他产物。</small>}
       <label>输出目录<input value={directory} onChange={event => { setDirectory(event.target.value); setPreviewed(false); }} /></label>
       <label>文件名规则<input value={pattern} onChange={event => { setPattern(event.target.value); setPreviewed(false); }} /></label>
       <label>编码格式<select value={format} onChange={event => { setFormat(event.target.value === 'webm' ? 'webm' : 'mp4'); setPreviewed(false); }}>
@@ -177,12 +225,17 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       <label><input type="checkbox" checked={startPaused} onChange={event => { setPaused(event.target.checked); setPreviewed(false); }} />入队后先暂停</label>
       <label><input type="checkbox" checked={landscape} onChange={event => { setLandscape(event.target.checked); setPreviewed(false); }} />输出横版</label>
       <label><input type="checkbox" checked={portrait} onChange={event => { setPortrait(event.target.checked); setPreviewed(false); }} />输出竖版</label>
-      <button type="button" disabled={!directory || !targets.length || !landscape && !portrait} onClick={() => void operate(async () => {
-        const value = await run(targetFor('preview'));
-        if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付预览。');
-        replaceResults(value.results); setPreviewed(true);
+      <button type="button" disabled={!directory || !targets.length || !landscape && !portrait || targets.some(target => target.temporaryTake && !target.temporaryTake.reason.trim())} onClick={() => void operate(async () => {
+        const preview = targetFor('preview');
+        const value = await run(preview);
+        if (!('batchId' in value) || !('results' in value) || value.batchId !== preview.batch.batchId)
+          throw new Error('没有收到本批交付预览。');
+        replaceResults(value.results);
+        setPreviewed(checkedAuditions(preview.batch, value.results));
+
       })}>预览输出路径和冲突</button>
       <button type="button" disabled={!previewed} onClick={() => void operate(async () => {
+        submittedBatch.current = batchId;
         const value = await run(targetFor('submit'));
         if (!('batchId' in value) || !('results' in value)) throw new Error('没有收到交付回执。');
         replaceResults(value.results);
@@ -192,12 +245,16 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
       {page.offset > 0 && <button type="button" onClick={() => void operate(() => refreshBatch(Math.max(0, page.offset - 100)))}>上一页</button>}
       {page.offset + 100 < page.total && <button type="button" onClick={() => void operate(() => refreshBatch(page.offset + 100))}>下一页</button>}
     </fieldset>
-    {targets.filter(target => target.sequenceId).map(target => <SeriesAudioDeliveryPanel
+    {targets.filter(target => target.sequenceId && !target.temporaryTake).map(target => <SeriesAudioDeliveryPanel
       key={[target.landscapeId, target.sequenceId, target.root.sourceSignature, directory, target.selectedRange].join(':')}
       source={target.root} sequenceId={target.sequenceId} directory={directory} selectedRange={target.selectedRange} />)}
     {!!results.length && <ol>{results.map(row => {
       const queue = 'queue' in row ? row.queue : undefined;
       const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;
+      const inspected = receipt && inspections[receipt.jobId];
+      const inspection = receipt && inspected && inspected.outputPath === receipt.outputPath && inspected.state === receipt.state &&
+        inspected.series.sourceSignature === receipt.series?.sourceSignature ? inspected : undefined;
+      const handback = inspection?.handback;
       const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
       const series = 'series' in row ? row.series : receipt?.series;
       const failedSource = 'projectRoot' in row ? targets.find(target => target.root.root === row.projectRoot &&
@@ -211,13 +268,31 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
         {[failedSource?.root.name ?? ('projectName' in row ? row.projectName : undefined), sequenceName, presetName,
           'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
+        {series?.temporaryTake && <span> · 未决试映：{series.temporaryTake.takeName} · {series.temporaryTake.reason}</span>}
         {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
         {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
-        {receipt?.state === 'completed' && <button type="button" disabled={busy} onClick={() => void operate(async () => {
+        {receipt?.series && <button type="button" disabled={busy} onClick={() => void operate(async () => {
+          // Until a new check completes, a previously verified artifact need
+          // not still be there. Clear this row and its locator before I/O.
+          setInspections(previous => {
+            if (!previous[receipt.jobId]) return previous;
+            const remaining = { ...previous };
+            delete remaining[receipt.jobId];
+            return remaining;
+          });
           const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId });
           if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
-          setInspection(value);
-        })}>核对实际成片</button>}
+          setInspections(previous => ({ ...previous, [receipt.jobId]: value }));
+        })}>核对本集交回</button>}
+        {receipt?.seriesUrgentNext && <span> · 下一个同批安全机会优先</span>}
+        {receipt?.series && receipt.state === 'queued' && receipt.snapshotId &&
+          <button type="button" disabled={busy} onClick={() => void operate(async () => {
+            const urgent = !receipt.seriesUrgentNext;
+            const value = await run({ kind: 'urgent-item', jobId: receipt.jobId, batchId, urgent });
+            if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('未收到加急回执。');
+            setResults(previous => previous.map(item => item.jobId === value.jobId ? value
+              : urgent && 'seriesUrgentNext' in item ? { ...item, seriesUrgentNext: undefined } : item));
+          })}>{receipt.seriesUrgentNext ? '取消加急' : '优先此交付项'}</button>}
         {receipt && ['failed', 'attention', 'preparing', 'queued', 'paused', 'running'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
             const value = await run({ kind: 'cancel-item', jobId: receipt.jobId, batchId });
@@ -234,6 +309,22 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
           ? `${inspection.media.width}×${inspection.media.height} · ${inspection.media.fps} fps · ${inspection.media.durationMs / 1000} 秒 · ${inspection.media.frames ?? '未知'} 帧 · ${inspection.media.audio ?? '无音轨'} · 原交付文件身份已核对`
           : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
             : inspection.verification === 'not-completed' ? '此项尚未完成。' : '没有足够的实际媒体证据。'}</p>}
+        {handback && <div aria-label="本机交回检查">
+          <p>原生工程：{{
+            'frozen-version': '可重新打开，保存版与此任务的冻结来源一致。',
+            'different-version': '可重新打开，但当前保存版与影片的冻结来源不同；保留历史影片。',
+            'missing': '缺少原生工程或其保存文件；先恢复这集工程，影片结果单独保留。',
+            'unreadable': '原生工程不可读；检查磁盘或恢复备份，再核对这一集。',
+            'wrong-project': '原目录已换成其他工程；请恢复原工程，不按同名文件认领。',
+            'changed-during-check': '核对期间工程已变化；重新读取本集保存版。',
+          }[handback.savedProject.status]}{handback.savedProject.editorHasUnsavedChanges ? ' 此工程还有未保存的编辑。' : ''}</p>
+          {handback.file === 'missing' && <p>影片文件缺失。可从当前保存版确认新目标补交，不覆盖上版。</p>}
+          {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
+          <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
+            : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}
+            {' '}待决候选请回原工程核对；这份文件回执不证明候选已解决。</p>
+        </div>}
+        {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection)}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}
         {'diagnosticCode' in row && row.diagnosticCode && <details>
@@ -248,8 +339,9 @@ export function SeriesDeliveryPanel({ roots = [] }: { roots?: string[] }) {
     {retargetJob && <fieldset disabled={busy}>
       <legend>更换这一份的输出目标</legend>
       <label>新路径<input value={nextPath} onChange={event => setNextPath(event.target.value)} /></label>
+      {retargetSeries?.temporaryTake && <small>文件名仍须以「-未决试映」结尾，保留原格式。</small>}
       <label>使用源版本<select value={retryMode} onChange={event => setRetryMode(event.target.value === 'reprepare' ? 'reprepare' : 'frozen')}>
-        <option value="frozen">沿用冻结稿</option>{!retargetMaster && <option value="reprepare">重新准备我指定的保存版本</option>}</select></label>
+        <option value="frozen">沿用冻结稿</option>{!retargetFrozenOnly && <option value="reprepare">重新准备我指定的保存版本</option>}</select></label>
       {retryMode === 'reprepare' && <label>已保存版本<input value={expectedSavedAt} onChange={event => setExpectedSavedAt(event.target.value)} /></label>}
       <button type="button" disabled={!nextPath.trim() || retryMode === 'reprepare' && !expectedSavedAt} onClick={() => void operate(async () => {
         const selected = results.find(item => item.jobId === retargetJob);

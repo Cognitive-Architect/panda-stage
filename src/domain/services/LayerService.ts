@@ -715,9 +715,9 @@ export class LayerService {
     );
   }
 
-  createControl(project: Project, shotId: string): CreateLayerResult {
+  createControl(project: Project, shotId: string, requestedId?: string): CreateLayerResult {
     return this.appendLayer(project, this.shot(project, shotId), '控制层', { kind: 'control' },
-      { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 }, 1, false);
+      { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 }, 1, false, requestedId);
   }
 
   createFromAnimation(
@@ -3736,6 +3736,7 @@ export class LayerService {
     shotId: string,
     childIds: readonly string[],
     timeMs: number,
+    requestedId?: string,
   ): CreateLayerResult {
     const uniqueChildIds = Array.from(new Set(childIds));
     const shot = this.shot(project, shotId);
@@ -3744,7 +3745,7 @@ export class LayerService {
       this.assertContentLayer(shot, child);
       this.assertEditable(shot, child);
     }
-    const created = this.createControl(project, shotId);
+    const created = this.createControl(project, shotId, requestedId);
     if (uniqueChildIds.length === 0) return created;
     const bound = this.batchSetParent(
       created.project,
@@ -5851,9 +5852,12 @@ export class LayerService {
     position: Point,
     scale: number,
     flipX: boolean,
+    requestedId?: string,
   ): CreateLayerResult {
+    const usedIds = this.projectIds(project);
+    if (requestedId && usedIds.has(requestedId)) throw new Error('The requested Layer ID already exists.');
     const layer: Layer = {
-      id: this.nextUniqueId(this.projectIds(project)),
+      id: requestedId ?? this.nextUniqueId(usedIds),
       name,
       source,
       anchor: 'center',

@@ -50,3 +50,10 @@ export const EditorialSequenceSchema = z.strictObject({
 });
 export type EditorialSequence = z.infer<typeof EditorialSequenceSchema>;
 export type EditorialOccurrence = z.infer<typeof EditorialOccurrenceSchema>;
+
+
+// Explicit request-scoped protection; never serialized as an occurrence property.
+export const EditorialVoiceGuardSchema = z.strictObject({
+  occurrenceId: IdSchema, dialogueId: IdSchema, clipId: IdSchema, subtitleCueId: IdSchema.optional(),
+});
+export type EditorialVoiceGuard = z.infer<typeof EditorialVoiceGuardSchema>;

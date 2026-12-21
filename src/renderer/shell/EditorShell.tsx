@@ -1,8 +1,10 @@
+import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
+import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
-import { RehearsalWorkbench } from './RehearsalWorkbench';
+import { RehearsalWorkbench, type ActorStanceDraft } from './RehearsalWorkbench';
 import { createDirectorReceiptChecks } from './directorReceiptChecks';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
@@ -141,6 +143,7 @@ import {
 } from './exportTaskState';
 import { CanvasWorkspace } from './CanvasWorkspace';
 import { WorkbenchCommandBar, type ProjectSaveState } from './WorkbenchCommandBar';
+import type { ApprovedArtworkShotPreview } from '../features/assets/approvedArtworkShotPreview';
 import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { ResourceActivityDock } from './ResourceActivityDock';
@@ -327,6 +330,7 @@ interface SessionController {
   switchRecentProject(
     projectRoot: string,
     expectedProjectId: string,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot>;
   closeProject(check?: () => void): Promise<ProjectSessionSnapshot>;
   redetectRecovery?(): Promise<RecoveryDetectResponse>;
@@ -547,19 +551,27 @@ export class EditorShellSession {
   async switchRecentProject(
     projectRoot: string,
     expectedProjectId: string,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     const snapshot = await this.runControllerTransition(() =>
-      this.controller.switchRecentProject(
-        projectRoot,
-        expectedProjectId,
-      ),
+      automation ? this.controller.switchRecentProject(projectRoot, expectedProjectId, automation)
+        : this.controller.switchRecentProject(projectRoot, expectedProjectId),
     );
+    const opened = this.store.getSnapshot();
+    const openedInstanceId = this.store.getProjectInstanceId();
+    if (automation?.verifyOpened && (!opened || opened.dirty || snapshot.trackedProjectRoot !== opened.projectRoot)) {
+      throw new Error('工程在定位过程中已变化，请重新核对粗剪。');
+    }
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
     await this.registerCurrentOpenInstance();
+    if (automation?.verifyOpened && (opened !== this.store.getSnapshot() ||
+      openedInstanceId !== this.store.getProjectInstanceId())) {
+      throw new Error('工程在定位过程中已变化，请重新核对粗剪。');
+    }
     return snapshot;
   }
 
@@ -841,10 +853,11 @@ function createBrowserSession(): EditorShellSession {
     sessionApi: {
       open: (projectRoot) =>
         window.pandaStage.project.open({ projectRoot }),
-      openRecent: (projectRoot, expectedProjectId) =>
+      openRecent: (projectRoot, expectedProjectId, mode) =>
         window.pandaStage.recentProjects.open({
           projectRoot,
           expectedProjectId,
+          ...(mode && { mode }),
         }),
       track: (request) => window.pandaStage.autosave.track(request),
       stop: (projectRoot) => window.pandaStage.autosave.stop(projectRoot),
@@ -1093,8 +1106,14 @@ export function EditorShell(): React.JSX.Element {
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
+  const [stanceDrafts, setStanceDrafts] = useState<ActorStanceDraft[]>([]);
+  useEffect(() => {
+    setStanceDrafts(rows => rows.every(row => row.instanceId === openInstanceId)
+      ? rows : rows.filter(row => row.instanceId === openInstanceId));
+  }, [openInstanceId]);
   const [deliveryDraft, setDeliveryDraft] = useState<(DeliveryDraftLocator & { instanceId: number })>();
   const [impactEntry, setImpactEntry] = useState<(ImpactReworkEntry & { instanceId: number })>();
+  const [approvedArtworkPreviewMedia, setApprovedArtworkPreviewMedia] = useState<ProductPreviewMediaSource>();
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
@@ -1125,6 +1144,7 @@ export function EditorShell(): React.JSX.Element {
   }, [retainedRehearsalPreview]);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
+  const liveEditorialPreviewSource = useRef<LiveEditorialPreviewSource | undefined>(undefined);
   const draftPreviewTime = useRef(0);
   const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
   const draftPreviewPaused = useRef(false);
@@ -1164,21 +1184,26 @@ export function EditorShell(): React.JSX.Element {
   const adaptivePartsActionsRef = useRef<AdaptivePartsAssemblyActionsRef['current']>(null);
   const [productPreviewSurfaceActive, setProductPreviewSurfaceActive] =
     useState(false);
+  const liveEditorialPreview = liveEditorialPreviewSource.current;
+  const staleEditorialPreview = liveEditorialPreview &&
+    !matchesLiveEditorialPreview(liveEditorialPreview, projectSnapshot, openInstanceId);
   const commitProductPreviewSurface = useCallback((): void => {
+    const source = liveEditorialPreviewSource.current;
     if (
       !productPreviewOpenRef.current ||
-      productPreviewSessionRef.current !== productPreviewSessionId
+      productPreviewSessionRef.current !== productPreviewSessionId ||
+      (source && !matchesLiveEditorialPreview(source, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId()))
     ) {
       return;
     }
     setProductPreviewSurfaceActive(true);
   }, [productPreviewSessionId]);
-  const cancelProductPreviewFocusRestore = (): void => {
+  const cancelProductPreviewFocusRestore = useCallback((): void => {
     if (productPreviewFocusRestoreFrameRef.current === null) return;
     window.cancelAnimationFrame(productPreviewFocusRestoreFrameRef.current);
     productPreviewFocusRestoreFrameRef.current = null;
-  };
-  const invalidateProductPreviewSession = (): void => {
+  }, []);
+  const invalidateProductPreviewSession = useCallback((): void => {
     productPreviewSessionRef.current += 1;
     productPreviewOpenRef.current = false;
     productPreviewOpenerRef.current = null;
@@ -1187,12 +1212,21 @@ export function EditorShell(): React.JSX.Element {
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
     setRetainedRehearsalPreview(undefined);
+    setApprovedArtworkPreviewMedia(undefined);
+    liveEditorialPreviewSource.current = undefined;
     genesisPreviewShotRef.current = null;
-  };
+  }, [cancelProductPreviewFocusRestore]);
+  useEffect(() => {
+    const source = liveEditorialPreviewSource.current;
+    if (source && !matchesLiveEditorialPreview(source, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId())) {
+      invalidateProductPreviewSession();
+    }
+  }, [invalidateProductPreviewSession, staleEditorialPreview]);
   useEffect(
     () => () => {
       productPreviewSessionRef.current += 1;
       productPreviewOpenRef.current = false;
+      liveEditorialPreviewSource.current = undefined;
       productPreviewOpenerRef.current = null;
       if (productPreviewFocusRestoreFrameRef.current !== null) {
         window.cancelAnimationFrame(productPreviewFocusRestoreFrameRef.current);
@@ -2211,6 +2245,7 @@ export function EditorShell(): React.JSX.Element {
   const switchToRecentProject = async (
     projectRoot: string,
     expectedProjectId: string,
+    readOnlyGuard?: AutomationProjectSwitchGuard,
   ): Promise<RecentProjectOpenResult> => {
     if (blockSessionChangeDuringExport()) {
       return {
@@ -2224,8 +2259,15 @@ export function EditorShell(): React.JSX.Element {
       const nextSession = await session.switchRecentProject(
         projectRoot,
         expectedProjectId,
+        readOnlyGuard,
       );
+      const openedInstanceId = editorProjectStore.getProjectInstanceId();
+      const opened = editorProjectStore.getSnapshot();
       await clearExportTask();
+      if (readOnlyGuard && (openedInstanceId !== editorProjectStore.getProjectInstanceId() ||
+        opened !== editorProjectStore.getSnapshot())) {
+        return { status: 'blocked', message: '工程在定位过程中已变化，请重新核对粗剪。' };
+      }
       invalidateProductPreviewSession();
       updateSession(
         nextSession,
@@ -2663,6 +2705,7 @@ export function EditorShell(): React.JSX.Element {
   const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
   openGenesisPreview.current = (draft, shotId, range = 'shot', geometry) => {
     const switching = productPreviewOpenRef.current;
+    if (switching && liveEditorialPreviewSource.current) return false;
     if (switching && !genesisPreviewShotRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
     if (switching) {
       const sessionId = ++productPreviewSessionRef.current;
@@ -2680,6 +2723,74 @@ export function EditorShell(): React.JSX.Element {
     openProductPreview();
     return true;
   };
+  const openVerifiedLiveEditorialPreview = (sourceProject: Project, shotId: string, startTimeMs: number, draft = sourceProject,
+    range: 'project' | 'shot' = 'project'): boolean => {
+    const source = editorProjectStore.getSnapshot();
+    const instanceId = editorProjectStore.getProjectInstanceId();
+    if (!source || source.project !== sourceProject || draft.id !== sourceProject.id || instanceId === null || productPreviewOpenRef.current) return false;
+    liveEditorialPreviewSource.current = {
+      projectRoot: source.projectRoot, projectId: draft.id, revision: source.revision, instanceId,
+    };
+    if (!openGenesisPreview.current(draft, shotId, range, { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) {
+      liveEditorialPreviewSource.current = undefined;
+      return false;
+    }
+    draftPreviewPaused.current = true;
+    return true;
+  };
+
+  const openApprovedArtworkShotPreview = ({ source, instanceId, draft, shotId, image }: ApprovedArtworkShotPreview): boolean => {
+    const current = editorProjectStore.getSnapshot();
+    if (current !== source || instanceId !== editorProjectStore.getProjectInstanceId() ||
+        productPreviewOpenRef.current || draft.id !== source.project.id ||
+        draft.shots.length !== 1 || draft.shots[0]?.id !== shotId ||
+        !openGenesisPreview.current(draft, shotId, 'shot')) return false;
+    liveEditorialPreviewSource.current = {
+      projectRoot: source.projectRoot, projectId: source.project.id, revision: source.revision, instanceId,
+    };
+    draftPreviewPaused.current = true;
+    setApprovedArtworkPreviewMedia({
+      audio: { getAudioInfo: request => window.pandaStage.assets.getAudioInfo(request), readAudio: request => window.pandaStage.assets.readAudio(request) },
+      image, missingAudioOrVideo: false,
+    });
+    return true;
+  };
+
+  const openSavedRoughCutAppearance = async (target: SavedSeriesScene) => {
+    const original = editorProjectStore.getSnapshot();
+    const originalInstance = editorProjectStore.getProjectInstanceId();
+    const check = () => {
+      if (original?.dirty || editorProjectStore.getSnapshot() !== original ||
+          editorProjectStore.getProjectInstanceId() !== originalInstance || productPreviewOpenRef.current) {
+        throw new Error('请先结束预览并手动保存编辑；已变动的工程不会被定位操作替换。');
+      }
+    };
+    try {
+      check();
+      cancelNewProject();
+      const opened = await switchToRecentProject(target.projectRoot, target.projectId, {
+        check,
+        verifyOpened: (projectRoot, project) => {
+          if (!resolveSavedSeriesScene({ project, projectRoot, dirty: false }, target)) {
+            throw new Error('保存版本、出镜或演法已变化，未定位；请重新核对粗剪。');
+          }
+        },
+      });
+      if (opened.status !== 'opened') {
+        if (opened.status === 'blocked') setStatus(opened.message);
+        return;
+      }
+      const current = editorProjectStore.getSnapshot();
+      const position = current && resolveSavedSeriesScene(current, target);
+      if (!current || !position || !openVerifiedLiveEditorialPreview(current.project, target.shotId, position.projectTimeMs, position.previewProject)) {
+        setStatus('保存版本、出镜或演法已变化，未定位；请重新核对粗剪。');
+      }
+    } catch (error) {
+      setStatus(projectOpenErrorMessage(error));
+      if (original?.dirty) setNewProjectStatus('请先手动保存编辑，再定位已保存粗剪。');
+    }
+  };
+
   const genesisScriptActions = useMemo<GenesisScriptActions | null>(() =>
     typeof window.pandaStage?.assets?.planGenesisScript === 'function' ? {
       async plan(request) {
@@ -3542,11 +3653,13 @@ export function EditorShell(): React.JSX.Element {
     const sessionId = productPreviewSessionRef.current;
     const opener = productPreviewOpenerRef.current;
     productPreviewOpenRef.current = false;
+    liveEditorialPreviewSource.current = undefined;
     cancelProductPreviewFocusRestore();
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
     setRetainedRehearsalPreview(undefined);
+    setApprovedArtworkPreviewMedia(undefined);
     genesisPreviewShotRef.current = null;
     if (!opener) return;
     productPreviewFocusRestoreFrameRef.current = window.requestAnimationFrame(() => {
@@ -3966,6 +4079,14 @@ export function EditorShell(): React.JSX.Element {
       },
     },
     previewDraft: (project, shotId, range, geometry, retained) => {
+      if (range && geometry?.readOnlySource) {
+        const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range);
+        if (opened && range === 'shot') {
+          draftPreviewPaused.current = geometry.startPaused === true;
+          setRetainedRehearsalPreview(retained);
+        }
+        return opened;
+      }
       if (range === 'project') return openGenesisPreview.current(project, shotId, range, geometry);
       if (range === 'shot') {
         if (productPreviewOpenRef.current || !openGenesisPreview.current(project, shotId, 'shot', geometry)) return false;
@@ -4151,6 +4272,7 @@ export function EditorShell(): React.JSX.Element {
                             key={`resource:${projectSnapshot.projectRoot}`}
                             commandsRef={resourceCommands}
                             onPreviewDraft={openDraftPreview}
+                            onPreviewApprovedArtwork={openApprovedArtworkShotPreview}
                             panelVisible={panelVisibility.assets !== false}
                             playbackActive={editorPlaybackActive}
                             adaptivePartsActionsRef={adaptivePartsActionsRef}
@@ -4288,14 +4410,15 @@ export function EditorShell(): React.JSX.Element {
           </ActionWorkbenchContext.Provider>
           {rehearsalOpen && projectSnapshot.project.shots.find(shot => shot.id === currentShotId) && (
             <RehearsalWorkbench key={`${openInstanceId}:${currentShotId}`} projectId={projectSnapshot.project.id}
-              receiptChecks={directorReceiptChecks} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} assets={projectSnapshot.project.assets} shots={projectSnapshot.project.shots}
+              receiptChecks={directorReceiptChecks} stanceDrafts={stanceDrafts} setStanceDrafts={setStanceDrafts} visible={!productPreviewOpen} characters={projectSnapshot.project.characters} assets={projectSnapshot.project.assets} shots={projectSnapshot.project.shots}
               shot={projectSnapshot.project.shots.find(shot => shot.id === currentShotId)!} revision={projectSnapshot.revision}
               deliveryDraftId={deliveryDraft?.instanceId === openInstanceId && deliveryDraft?.shotId === currentShotId ? deliveryDraft?.draftId : undefined}
               impactEntry={impactEntry?.instanceId === openInstanceId && impactEntry?.locator.shotId === currentShotId ? impactEntry : undefined}
               onImpactPreview={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'project')}
+              onEditorialPreview={openVerifiedLiveEditorialPreview}
               onClose={() => { setRehearsalOpen(false); setDeliveryDraft(undefined); setImpactEntry(undefined); }} />
           )}
-          {productPreviewOpen ? (
+          {productPreviewOpen && !staleEditorialPreview ? (
             <ProductPreviewOverlay
               key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null && !draftPreviewPaused.current}
@@ -4318,12 +4441,12 @@ export function EditorShell(): React.JSX.Element {
               onHandoffReady={commitProductPreviewSurface}
               project={projectSnapshot.project}
               draftProject={productPreviewDraft}
-              mediaSource={retainedPreviewMedia}
+              mediaSource={approvedArtworkPreviewMedia ?? retainedPreviewMedia}
               layerEffectPreview={!productPreviewDraft &&
                 layerEffectPreview?.projectInstanceId === openInstanceId &&
                 layerEffectPreview?.revision === projectSnapshot.revision
                 ? layerEffectPreview : undefined}
-              projectRoot={projectSnapshot.projectRoot}
+              projectRoot={liveEditorialPreview?.projectRoot ?? projectSnapshot.projectRoot}
               shotId={genesisPreviewShotRef.current ?? currentShotId}
               surfaceActive={productPreviewSurfaceActive}
             />
@@ -4457,6 +4580,7 @@ export function EditorShell(): React.JSX.Element {
               </select></label>)}
           </fieldset>
           <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
+            onOpenScene={target => void openSavedRoughCutAppearance(target)}
             onOpen={(root, focus) => {
               cancelNewProject();
               if (!focus) { void switchToProject(root); return; }
@@ -4477,7 +4601,7 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
-        currentProjectId={projectSnapshot?.project.id} openImpact={entry => {
+        currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot} openImpact={entry => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();
           if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||

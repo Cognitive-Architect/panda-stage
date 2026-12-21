@@ -694,3 +694,49 @@ describe('ProjectSessionController transactional switching', () => {
     }
   });
 });
+
+it('refuses a guarded recent-project jump when an unsaved change arrives during target lookup', async () => {
+  const harness = createHarness();
+  await harness.controller.switchProject(PROJECT_A_ROOT);
+  const original = harness.store.getSnapshot()!;
+  const activeInstance = harness.store.getProjectInstanceId();
+  let completeLookup!: () => void;
+  const waiting = new Promise<void>(resolve => { completeLookup = resolve; });
+  harness.openRecent.mockImplementationOnce(async () => {
+    await waiting;
+    return { ok: true, document: { projectRoot: PROJECT_B_ROOT, project: PROJECT_B } };
+  });
+  const check = () => {
+    if (harness.store.getSnapshot() !== original || harness.store.getProjectInstanceId() !== activeInstance) {
+      throw new Error('Source editor changed during jump.');
+    }
+  };
+  const requested = harness.controller.switchRecentProject(PROJECT_B_ROOT, PROJECT_B.id, { check });
+  const outcome = expect(requested).rejects.toThrow('Source editor changed during jump.');
+  harness.store.editProject(project => ({ ...project, name: 'Protected live edit' }), 'manual');
+  completeLookup();
+  await outcome;
+  expect(harness.store.getSnapshot()).toMatchObject({ projectRoot: PROJECT_A_ROOT, dirty: true, project: { name: 'Protected live edit' } });
+  expect(harness.confirmSwitch).not.toHaveBeenCalled();
+  expect(harness.writeRecovery).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('validates the reopened saved document before switching, even on the current path (%s)', async samePath => {
+  const harness = createHarness();
+  await harness.controller.switchProject(PROJECT_A_ROOT);
+  const original = harness.store.getSnapshot()!;
+  const root = samePath ? PROJECT_A_ROOT : PROJECT_B_ROOT, id = samePath ? PROJECT_A.id : PROJECT_B.id;
+  const changed = { ...(samePath ? PROJECT_A : PROJECT_B), name: 'Disk changed after review' };
+  harness.openRecent.mockResolvedValueOnce({ ok: true, document: { projectRoot: root, project: changed } });
+  const verifyOpened = vi.fn((_root: string, project: Project) => {
+    if (project.name === changed.name) throw new Error('Saved cut has changed.');
+  });
+  await expect(harness.controller.switchRecentProject(root, id, { check: () => undefined, verifyOpened }))
+    .rejects.toThrow('Saved cut has changed.');
+  expect(harness.openRecent).toHaveBeenCalledExactlyOnceWith(root, id, 'read-only');
+  expect(verifyOpened).toHaveBeenCalledExactlyOnceWith(root, changed);
+  expect(harness.store.getSnapshot()).toBe(original);
+  expect(harness.track).toHaveBeenCalledTimes(1);
+  expect(harness.confirmSwitch).not.toHaveBeenCalled();
+  expect(harness.stop).not.toHaveBeenCalled();
+});

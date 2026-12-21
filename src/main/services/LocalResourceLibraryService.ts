@@ -1,12 +1,14 @@
+import { checkPackagedImageTransfer, reviewedLibraryProjectDigest, sealReviewedLibraryMedia } from './resource-library-review-seal';
 import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
-import type { Project } from '../../domain/models/project';
+import { ProjectSchema, type Project } from '../../domain/models/project';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind } from '../../shared/resource-library-api';
+import { defaultLibraryVersion, ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind } from '../../shared/resource-library-api';
 import { buildProjectResourceImportCatalog } from '../../domain/services/ProjectResourceImportPlanner';
 import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
+import { assertLibraryImageTransfer } from '../../domain/services/PartSourceEvidenceService';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectService } from './ProjectService';
@@ -131,12 +133,12 @@ export class LocalResourceLibraryService {
   }
 
   async publishCharacter(input: { libraryDirectory: string; sourceProjectRoot: string; characterId: string;
-    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project }) {
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true }) {
     return this.publishResource({ ...input, resource: { kind: 'character', id: input.characterId } });
   }
 
   async publishResource(input: { libraryDirectory: string; sourceProjectRoot: string; resource: { kind: ResourceLibraryResourceKind; id: string };
-    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project }) {
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true }) {
     const sourceRoot = await realpath(input.sourceProjectRoot);
     const parent = await realpath(input.libraryDirectory);
     if (isWithin(sourceRoot, parent)) throw new Error('资源库不能放在正在发布的项目目录内。');
@@ -150,20 +152,29 @@ export class LocalResourceLibraryService {
         (requested.sourceProjectId !== project.id || requested.definitionId !== input.resource.id || requested.kind !== input.resource.kind))) {
         throw new Error('所选版本条目不属于当前项目中的资源。');
       }
+      if (input.pendingReview && input.resource.kind !== 'character') throw new Error('仅支持已保存的角色版本待认可。');
       if (input.requestId) {
         const issued = catalog.entries.find(entry => entry.versions.some(version => version.requestId === input.requestId));
         if (issued) {
           if (issued.id !== requested?.id) throw new Error('发布请求编号已被其他资源使用。');
-          return { entry: issued, version: issued.versions.find(version => version.requestId === input.requestId)! };
+          const prior = issued.versions.find(version => version.requestId === input.requestId)!;
+          if (!!prior.review !== !!input.pendingReview) throw new Error('发布请求编号已用于另一种版本流程。');
+          return { entry: issued, version: prior };
         }
       }
       if (input.expectedProject && JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt })) {
         throw new Error('请先保存当前工程，再发布资源。');
       }
       if (requested?.retired) throw new Error('请先恢复已退役的条目，再发布新版本。');
-      const version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString(), ...(input.requestId ? { requestId: input.requestId } : {}) });
+      const previous = defaultLibraryVersion(requested);
+      let version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString(),
+        ...(input.requestId && { requestId: input.requestId }), ...(input.pendingReview && {
+          review: 'pending', ...(previous && { previousVersionId: previous.id }),
+        }) });
       const snapshot = packLibraryResource(project, input.resource, version.id, version.publishedAt);
-      const entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: input.resource.kind,
+      // Check the actual portable dependencies, including nested Graphic art, before any bytes are copied.
+      assertLibraryImageTransfer(project, snapshot.assets);
+      let entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: input.resource.kind,
         name: requested?.name ?? snapshot.name, category: input.category ?? requested?.category ?? (input.resource.kind === 'character' ? '角色' : ''),
         tags: input.tags ?? requested?.tags ?? [], favorite: requested?.favorite ?? false,
         sourceProjectId: project.id, definitionId: input.resource.id, versions: [...requested?.versions ?? [], version],
@@ -175,7 +186,18 @@ export class LocalResourceLibraryService {
       await this.fileSystem.createProjectTree(versionRoot);
       try {
         await this.fileSystem.copyProjectAssets(sourceRoot, versionRoot, snapshot.assets.map(asset => asset.relativePath), true);
-        await this.fileSystem.writeProjectFileAtomically(versionRoot, JSON.stringify(snapshot));
+        const packaged = input.pendingReview ? await sealReviewedLibraryMedia(versionRoot, snapshot) : snapshot;
+        await checkPackagedImageTransfer(versionRoot, project, packaged, !!input.pendingReview);
+        await this.fileSystem.writeProjectFileAtomically(versionRoot, JSON.stringify(packaged));
+        if (input.pendingReview) {
+          const intendedDigest = reviewedLibraryProjectDigest(ProjectSchema.parse(packaged));
+          const saved = (await this.projectService.openReadOnly(versionRoot)).project;
+          if (reviewedLibraryProjectDigest(saved) !== intendedDigest || saved.assets.some(asset => !asset.sha256))
+            throw new Error('写入后的试装结构与本次发布不符；未登记版本。');
+          await sealReviewedLibraryMedia(versionRoot, saved);
+          version = VersionSchema.parse({ ...version, reviewedDigest: intendedDigest });
+          entry = EntrySchema.parse({ ...entry, versions: [...requested?.versions ?? [], version] });
+        }
         await this.write(root, [...catalog.entries.filter(row => row.id !== entry.id), entry]);
       } catch (error) {
         await this.fileSystem.removeNewProjectRoot(versionRoot).catch(() => undefined);
@@ -183,6 +205,24 @@ export class LocalResourceLibraryService {
       }
       return { entry, version };
     }));
+  }
+
+  async decideVersion(directory: string, entryId: string, versionId: string, decision: 'approved' | 'rejected') {
+    const root = await this.root(directory);
+    return this.operations.runExclusive(root, async () => {
+      const catalog = await this.read(root);
+      const entry = catalog.entries.find(row => row.id === entryId);
+      const version = entry?.versions.find(row => row.id === versionId);
+      if (!entry || entry.retired || entry.kind !== 'character' || !version?.review)
+        throw new Error('找不到可决定的角色试装版本。');
+      if (version.review !== decision && version.review !== 'pending') throw new Error('版本决定已经改变。');
+      if (decision === 'approved') await this.resolveVersion(directory, entryId, versionId);
+      if (version.review === decision) return entry;
+      const updated = EntrySchema.parse({ ...entry,
+        versions: entry.versions.map(row => row.id === versionId ? { ...row, review: decision } : row) });
+      await this.write(root, catalog.entries.map(row => row.id === entryId ? updated : row));
+      return updated;
+    });
   }
 
   async list(directory: string, filters: { search?: string; category?: string; tag?: string; favoriteOnly?: boolean; includeRetired?: boolean } = {}) {
@@ -278,7 +318,7 @@ export class LocalResourceLibraryService {
   async resolveVersion(directory: string, entryId: string, versionId?: string) {
     const root = await this.root(directory);
     const entry = (await this.read(root)).entries.find(candidate => candidate.id === entryId);
-    const version = versionId ? entry?.versions.find(item => item.id === versionId) : entry?.versions.at(-1);
+    const version = versionId ? entry?.versions.find(item => item.id === versionId) : defaultLibraryVersion(entry);
     if (!version || !entry) throw new Error('找不到指定的资源版本。');
     const packages = path.join(root, PACKAGES_DIRECTORY);
     await assertRealDirectory(packages, root, false);
@@ -291,6 +331,11 @@ export class LocalResourceLibraryService {
       !buildProjectResourceImportCatalog(snapshot, snapshot, ['character-action', 'character-pose', 'character-skin'].includes(entry.kind), entry.kind === 'whole-shot')
         .some(row => row.kind === entry.kind && row.id === entry.definitionId && row.supported))
       throw new Error('资源版本内容与目录不匹配。');
-    return { projectRoot, characterId: entry.definitionId, entry, version };
+    if (version.review) {
+      if (!version.reviewedDigest || reviewedLibraryProjectDigest(snapshot) !== version.reviewedDigest ||
+          snapshot.assets.some(asset => !asset.sha256)) throw new Error('待认可角色包的结构已变化，未沿用旧决定。');
+      await sealReviewedLibraryMedia(projectRoot, snapshot);
+    }
+    return { projectRoot, characterId: entry.definitionId, entry, version, ...(version.review && { reviewedProject: snapshot }) };
   }
 }

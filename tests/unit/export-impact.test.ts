@@ -223,7 +223,9 @@ it('reuses an earlier identical segment even if there is no disk allowance', asy
     const { matches } = await matchSegmentSlots(root, await plan(sample()), true, 0);
     expect(matches.map(item => item.hit)).toEqual([false, false, false, true]);
     expect(matches.every(item => item.slot === -1)).toBe(true);
-    expect(matches[3]!.repeatOf).toBe(2);
+    expect(matches[0]).toMatchObject({ miss: 'slot-budget' });
+    expect(matches[3]).toMatchObject({ hit: true, repeatOf: 2 });
+    expect(matches[3]).not.toHaveProperty('miss');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

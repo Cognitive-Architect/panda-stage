@@ -9,7 +9,9 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { LayerMotionService, ShotService } from '../../src/domain';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
@@ -150,7 +152,8 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
     userData: dir, appVersion: 'stream-test', exportJobs,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
-  return { stop, file: path.join(dir, filename), sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
+  const rehearsal = (command: unknown) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame }, command);
+  return { stop, file: path.join(dir, filename), rehearsal, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
 it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
@@ -638,6 +641,21 @@ it('binds native rehearsal start, derive, compare, confirm, and extract over the
       variants: [{ label: '位移', operations: [{ ...key, layerId: IDS.layerAsset }] }],
     })).result).toMatchObject({ ok: true, data: { revision: before.revision + 3, pending: 1 } });
     expect((await send({ kind: 'release', setId: planId })).result.ok).toBe(true);
+    const sequenceId = randomUUID();
+    const startSequence = (id: string) => send({ kind: 'start-sequence', planId: id, goal: '连续试排',
+      shotIds: [IDS.shot], variant: { label: '位移', operations: [{ ...key, layerId: IDS.layerAsset }] } });
+    expect((await startSequence(sequenceId)).result)
+      .toMatchObject({ ok: true, data: { setId: sequenceId, revision: before.revision + 3 } });
+    await vi.waitFor(async () => expect((await send({ kind: 'sequence-status', setId: sequenceId })).result)
+      .toMatchObject({ ok: true, data: { status: 'ready', completed: 1, revision: before.revision + 3 } }));
+    expect((await client.send(rename('D'), true)).result).toMatchObject({ ok: true, data: { revision: before.revision + 4 } });
+    expect((await send({ kind: 'sequence-status', setId: sequenceId })).result)
+      .toMatchObject({ ok: true, data: { status: 'ready', revision: before.revision + 3 } });
+    const followSequence = randomUUID();
+    expect((await startSequence(followSequence)).result)
+      .toMatchObject({ ok: true, data: { setId: followSequence, revision: before.revision + 4 } });
+    expect((await send({ kind: 'release', setId: sequenceId })).result.ok).toBe(true);
+    expect((await send({ kind: 'release', setId: followSequence })).result.ok).toBe(true);
   } finally {
     client.stop();
     wire.stop();
@@ -645,6 +663,239 @@ it('binds native rehearsal start, derive, compare, confirm, and extract over the
     await rm(dir, { force: true, recursive: true });
   }
 });
+
+
+it('recalls retained failed sequences across editor reopen, only from the original root, without installing a candidate', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-sequence-recall-'));
+  const root = path.join(dir, 'original.pandastage');
+  const copyRoot = path.join(dir, 'copy.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '试排留存' });
+  const clone = await projects.create(copyRoot, { name: '试排留存' });
+  const fixture = new ShotService().duplicate(buildProject(), IDS.shot);
+  const sibling = fixture.shots.find(row => row.id !== IDS.shot)!;
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await Promise.all([root, copyRoot].map(scope => writeFile(path.join(scope, relativePath), plate)));
+    return { ...asset, relativePath, width: 16, height: 12, sha256: createHash('sha256').update(plate).digest('hex') };
+  }));
+  const project = { ...fixture, id: created.project.id, assets };
+  expect(clone.project.id).not.toBe(project.id);
+  await projects.save(root, project);
+  // Open the same valid Project bytes at a different real root. Its own
+  // marker need not be rewritten just for this rejection test.
+  const openOriginal = async () => editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  await openOriginal();
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
+  let client = startClient(wire.file);
+  vi.stubGlobal('window', { pandaStage: { desktopAutomation: { rehearsal: wire.rehearsal } } });
+  const approvedProject = await readFile(path.join(root, 'project.json'));
+  const send = async (action: object) => (await client.send({ name: 'rehearsal', action }, true)).result;
+  const bind = async () => expect((await client.send({ name: 'bind', projectId: project.id,
+    instanceId: editorProjectStore.getProjectInstanceId()! })).result.ok).toBe(true);
+  try {
+    await bind();
+    const firstId = randomUUID(), lastId = randomUUID();
+    const short = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 1 } } };
+    const missing = { ...short, layerId: randomUUID() };
+    const steps = Array.from({ length: 48 }, (_, index) => ({ ...short, edit: { ...short.edit,
+      values: { 'transform.offsetX': index + 1 } } }));
+    const start = (planId: string, operations: unknown[], expectedBaseline?: string) => send({
+      kind: 'start-sequence', planId, goal: '连续试排', shotIds: [IDS.shot],
+      variant: { label: '位移', operations }, ...(expectedBaseline && { expectedBaseline }),
+    });
+    const failedAndRetained = (setId: string, completed: number) =>
+      vi.waitFor(async () => expect(await send({ kind: 'sequence-status', setId }))
+        .toMatchObject({ ok: true, data: { status: 'failed', completed, failure: { step: completed + 1 },
+          failureRetention: 'retained' } }));
+    expect(await start(firstId, [missing])).toMatchObject({ ok: true });
+    await failedAndRetained(firstId, 0);
+    expect(await start(lastId, [...steps, missing])).toMatchObject({ ok: true });
+    await failedAndRetained(lastId, 48);
+    // The user did not have to call retain. A later explicit retry must
+    // acknowledge exactly the already-retained receipt, not make a new one.
+    expect(await send({ kind: 'sequence-retain', setId: lastId }))
+      .toMatchObject({ ok: true, data: { status: 'sequence-retained', reused: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(approvedProject);
+
+    client.stop();
+    client = startClient(wire.file);
+    editorProjectStore.clear();
+    editorProjectStore.open(copyRoot, project);
+    await bind();
+    expect(await send({ kind: 'sequence-recall', setId: firstId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    editorProjectStore.clear();
+    await openOriginal();
+    await bind();
+    const listed = await send({ kind: 'sequence-list' });
+    expect(listed).toMatchObject({ ok: true, data: { status: 'sequence-list', unreadable: 0, rows: expect.arrayContaining([
+      expect.objectContaining({ setId: firstId, completed: 0 }),
+      expect.objectContaining({ setId: lastId, completed: 48 }),
+    ]) } });
+    expect(await send({ kind: 'sequence-status', setId: lastId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    const recoveredFirst = await send({ kind: 'sequence-recall', setId: firstId });
+    expect(recoveredFirst).toMatchObject({ ok: true,
+      data: { status: 'sequence-recalled', sequence: { completed: 0, failure: { step: 1 } } } });
+    const recalled = await send({ kind: 'sequence-recall', setId: lastId });
+    expect(recalled).toMatchObject({ ok: true, data: { status: 'sequence-recalled', reusablePrefix: 48,
+      sequence: { completed: 48, failure: { step: 49 }, plan: { goal: '连续试排' } } } });
+    expect(recalled.data.candidate).toBeUndefined();
+    expect(recalled.data.sequence.plan.variant.operations).toHaveLength(49);
+    expect(recalled.data.sequence.checkpoint).toBeUndefined();
+    const { baseline } = recalled.data.sequence;
+    const corrected = randomUUID();
+    const replacement = { ...short, edit: { ...short.edit, timeMs: 542 } };
+    const continueLast = () => send({ kind: 'sequence-continue', planId: corrected, setId: lastId,
+      expectedReceiptId: recalled.data.sequence.receiptId, replacement });
+    expect(await send({ kind: 'sequence-continue', planId: randomUUID(), setId: firstId,
+      expectedReceiptId: recoveredFirst.data.sequence.receiptId, replacement })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    // A different stored tail (even with the exact same saved receipt ID)
+    // must not inherit the old checkpoint. The prefix itself is Main-private.
+    const savedDraftRoot = path.join(dir, 'rehearsal-drafts');
+    const [scopeDirectory] = await readdir(savedDraftRoot);
+    const sequencePath = path.join(savedDraftRoot, scopeDirectory!, `sequence-${lastId}.json`);
+    const originalRecord = await readFile(sequencePath, 'utf8');
+    const changedRecord = JSON.parse(originalRecord);
+    expect(changedRecord.checkpoint).toMatchObject({ assets: [{ id: IDS.assetBg }], changes: [expect.any(Object)] });
+    changedRecord.plan.variant.operations[48] = short;
+    await writeFile(sequencePath, JSON.stringify(changedRecord));
+    expect(await continueLast()).toMatchObject({ ok: false, code: 'REVISION_CONFLICT',
+      message: expect.stringContaining('原排练步骤内容已变') });
+    await writeFile(sequencePath, originalRecord);
+    await bind();
+
+
+    const conflicting = new LayerMotionService().pastePoseSnapshot(editorProjectStore.getSnapshot()!.project,
+      { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500 }, { 'transform.offsetX': 777 });
+    editorProjectStore.open(root, conflicting);
+    await bind();
+    const conflictSnapshot = editorProjectStore.getSnapshot();
+    expect(await continueLast()).toMatchObject({ ok: true, data: { status: 'sequence-prefix-conflict',
+      comparisons: [expect.objectContaining({ current: expect.any(Object), proposed: expect.any(Object) })] } });
+    expect(editorProjectStore.getSnapshot()).toBe(conflictSnapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    const handEdited = (await projects.openReadOnly(root)).project;
+    await projects.save(root, { ...handEdited, shots: handEdited.shots.map(row => row.id === sibling.id
+      ? { ...row, name: '接手人已经手修此镜' } : row) });
+    await openOriginal();
+    await bind();
+    const imagePath = path.join(root, assets.find(row => row.id === IDS.assetBg)!.relativePath);
+    await writeFile(imagePath, 'changed original media during takeover');
+    expect(await continueLast()).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(imagePath, plate);
+    await bind(); // the CLI intentionally invalidates its revision cache after a conflict
+
+    const paste = vi.spyOn(LayerMotionService.prototype, 'pastePoseSnapshot');
+    let correctedCandidateId: string;
+    try {
+      const continued = await continueLast();
+      if (!continued.ok) throw new Error(JSON.stringify(continued));
+      expect(continued).toMatchObject({ ok: true, data: { status: 'running', completed: 48, reusedPrefix: 48 } });
+      correctedCandidateId = await vi.waitFor(async () => {
+        const reply = await send({ kind: 'sequence-status', setId: corrected });
+        expect(reply).toMatchObject({ ok: true, data: { status: 'ready', reusedPrefix: 48, readOnly: true,
+          completed: 49, candidate: { id: expect.any(String) } } });
+        if (!reply.ok) throw new Error(reply.message);
+        const id = reply.data.candidate.id as string;
+        expect(id).not.toBe(corrected);
+        return id;
+      });
+      expect(paste).toHaveBeenCalledTimes(1);
+      expect(paste.mock.calls[0]?.[1]).toMatchObject({ timeMs: 542 });
+    } finally { paste.mockRestore(); }
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await send({ kind: 'compare', setId: corrected, candidateIds: [correctedCandidateId] })).toMatchObject({ ok: true });
+    const beforeConfirmation = editorProjectStore.getSnapshot();
+    await writeFile(imagePath, 'changed original media after ready');
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: correctedCandidateId, acceptPartialMedia: true }))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE', message: expect.stringContaining('只可回看') });
+    await writeFile(imagePath, plate);
+    expect(await send({ kind: 'confirm', setId: corrected, candidateId: correctedCandidateId }))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await send({ kind: 'retain', setId: corrected, candidateId: correctedCandidateId }))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeConfirmation);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === sibling.id)?.name).toBe('接手人已经手修此镜');
+
+    const freshId = randomUUID();
+    const prepare = (overrides: object = {}) => send({ kind: 'sequence-prepare-new', planId: freshId, setId: lastId,
+      expectedReceiptId: recalled.data.sequence.receiptId, replacement, ...overrides });
+    const freshSteps = vi.spyOn(desktopLayerKeys, 'applyDesktopLayerKeyframe');
+    try {
+      expect(await prepare({ replacement: { ...replacement, shotId: sibling.id } }))
+        .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      expect(await prepare({ expectedReceiptId: randomUUID() })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      await bind();
+      const prepared = await prepare();
+      if (!prepared.ok) throw new Error(JSON.stringify(prepared));
+      const command = prepared.data.command;
+      expect(prepared).toMatchObject({ data: { status: 'sequence-prepared-new', sourceReceiptId: recalled.data.sequence.receiptId,
+        replacedStep: 49, startsFromStep: 1, started: false, command: { name: 'rehearsal', session: { projectId: project.id },
+          action: { kind: 'start-sequence', planId: freshId, goal: '连续试排', shotIds: [IDS.shot],
+            expectedBaseline: expect.stringMatching(/^[0-9a-f]{64}$/u), variant: { operations: [...steps, replacement] } } } } });
+      expect(await send({ kind: 'sequence-status', setId: freshId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+      expect(freshSteps).not.toHaveBeenCalled();
+      expect(editorProjectStore.getSnapshot()).toBe(beforeConfirmation);
+
+      const legacy = await prepare({ setId: firstId, planId: randomUUID(), expectedReceiptId: recoveredFirst.data.sequence.receiptId });
+      expect(legacy).toMatchObject({ ok: true, data: { replacedStep: 1, started: false,
+        command: { action: { variant: { operations: [replacement] } } } } });
+
+      expect((await client.send({ name: 'shot.rename', shotId: sibling.id, title: '等待重排时的新手修' }, true)).result)
+        .toMatchObject({ ok: true });
+      expect((await client.send(command)).result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      const revision = editorProjectStore.getSnapshot()!.revision;
+      expect((await client.send({ ...command, action: { ...command.action, expectedRevision: revision } })).result)
+        .toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('工程基准已改变') });
+      expect(freshSteps).not.toHaveBeenCalled();
+      await bind();
+      const refreshed = await prepare();
+      if (!refreshed.ok) throw new Error(JSON.stringify(refreshed));
+      expect((await client.send(refreshed.data.command)).result).toMatchObject({ ok: true,
+        data: { status: 'running', completed: 0, total: 49 } });
+      const freshCandidateId = await vi.waitFor(async () => {
+        const reply = await send({ kind: 'sequence-status', setId: freshId });
+        expect(reply).toMatchObject({ ok: true, data: { status: 'ready', completed: 49, candidate: { id: expect.any(String) } } });
+        if (!reply.ok) throw new Error(reply.message);
+        const id = reply.data.candidate.id as string;
+        expect(id).not.toBe(freshId);
+        return id;
+      });
+      expect(freshSteps).toHaveBeenCalledTimes(49);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(await send({ kind: 'confirm', setId: freshId, candidateId: freshCandidateId }))
+        .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+      expect(editorProjectStore.getSnapshot()!.project.shots.find(row => row.id === sibling.id)?.name).toBe('等待重排时的新手修');
+    } finally { freshSteps.mockRestore(); }
+    expect(await send({ kind: 'sequence-discard', setId: firstId, expectedReceiptId: randomUUID() }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await bind();
+    expect(await send({ kind: 'sequence-discard', setId: firstId, expectedReceiptId: recoveredFirst.data.sequence.receiptId }))
+      .toMatchObject({ ok: true, data: { status: 'sequence-discarded' } });
+    expect(await send({ kind: 'sequence-recall', setId: firstId })).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(await start(randomUUID(), [short], baseline)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  } finally {
+    vi.unstubAllGlobals();
+    client.stop();
+    wire.stop();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 12_000);
 
 it('recovers inside one stream after a desktop restart without replaying an uncertain edit or following another project', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-restart-'));

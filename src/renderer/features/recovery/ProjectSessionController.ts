@@ -1,4 +1,4 @@
-import { migrateProject } from '../../../domain';
+import { migrateProject, type Project } from '../../../domain';
 import type {
   ProjectOperationResponse,
   ProjectSwitchGuardRequest,
@@ -20,6 +20,7 @@ export interface ProjectSessionApi {
   openRecent(
     projectRoot: string,
     expectedProjectId: string,
+    mode?: 'read-only',
   ): Promise<RecentProjectsOpenResponse>;
   track(
     request: AutosaveTrackRequest,
@@ -34,6 +35,8 @@ export interface ProjectSessionApi {
 export interface AutomationProjectSwitchGuard {
   check: () => void;
   choice?: 'save' | 'discard';
+  /** Only for a scoped read of a specific saved target, before any switch. */
+  verifyOpened?: (projectRoot: string, project: Project) => void;
 }
 
 export interface ProjectSessionSnapshot {
@@ -93,10 +96,12 @@ export class ProjectSessionController {
   async switchRecentProject(
     rawProjectRoot: string,
     expectedProjectId: string,
+    automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot> {
-    return this.switchWith(rawProjectRoot, (projectRoot) =>
-      this.api.openRecent(projectRoot, expectedProjectId),
-    );
+    return this.switchWith(rawProjectRoot, projectRoot => automation?.verifyOpened
+      ? this.api.openRecent(projectRoot, expectedProjectId, 'read-only')
+      : this.api.openRecent(projectRoot, expectedProjectId), automation);
+
   }
 
   private async switchWith(
@@ -114,7 +119,7 @@ export class ProjectSessionController {
     const requestedRoot = rawProjectRoot.trim();
     const currentEditor = this.store.getSnapshot();
     if (
-      currentEditor &&
+      currentEditor && !automation?.verifyOpened &&
       this.sameRoot(currentEditor.projectRoot, requestedRoot)
     ) {
       const detected = await this.api.detect(currentEditor.projectRoot);
@@ -151,6 +156,7 @@ export class ProjectSessionController {
       }
       // Validate the opened project document against the current formal schema.
       const preparedProject = migrateProject(opened.document.project);
+      automation?.verifyOpened?.(opened.document.projectRoot, preparedProject);
       if (
         currentEditor &&
         this.sameRoot(

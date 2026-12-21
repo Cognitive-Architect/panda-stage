@@ -46,11 +46,12 @@ export async function writeContinuousComparison(directory: string, fps: number,
   retryId?: string,
   reference?: ReferenceLane,
   prefix?: { endFrame: number; muted?: true },
+  initialFrame?: number,
 ): Promise<string> {
   const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
   const handle = await open(file, 'wx');
   try {
-    await handle.writeFile(comparisonHtml(directory, fps, candidates, reference, prefix));
+    await handle.writeFile(comparisonHtml(directory, fps, candidates, reference, prefix, initialFrame));
   } finally {
     try { register(file, await handle.stat({ bigint: true })); }
     finally { await handle.close(); }
@@ -63,7 +64,7 @@ export function relativePlaybackSource(directory: string, file: string): string 
 }
 
 export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
-  reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true },
+  reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true }, initialFrame?: number,
 ): string {
   const relative = (file: string | null | undefined) =>
     file ? relativePlaybackSource(directory, file) : null;
@@ -187,7 +188,7 @@ function renderLoop(){
   loopRange.hidden=!loop.checked||!length;
   if(!loopRange.hidden)loopFrames.textContent='F'+columns[0].frames[loopStart].frameIndex+'–F'+columns[0].frames[loopEnd].frameIndex;
 }
-let index=0, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
+let index=${Math.max(0, candidates[0]?.frames.findIndex(frame => frame.frameIndex === initialFrame) ?? 0)}, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
 const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box){

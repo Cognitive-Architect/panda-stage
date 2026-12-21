@@ -205,6 +205,13 @@ export class ProjectService {
     templateRoot?: string,
     seriesEpisode?: SeriesEpisodeOptions,
     episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
+    templateEvidence?: {
+      isCurrent: (template: Project) => boolean;
+      prepareCopy: (root: string, planned: ReturnType<typeof planSeriesEpisode>) => {
+        allowMissingAsset: (relativePath: string) => boolean;
+        verifyCopy: (snapshot: Project) => Promise<void>;
+      };
+    },
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveNewProjectRoot(rawParentDirectory, rawProjectName);
     if (!templateRoot) {
@@ -223,6 +230,10 @@ export class ProjectService {
         throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
       }
       try {
+        // Compare on the actual source snapshot used below while the template
+        // coordinator is held; a separate earlier preview is not a write guard.
+        if (templateEvidence && !templateEvidence.isCurrent(template))
+          throw new ProjectServiceError('INVALID_TEMPLATE', source, '模板内容已变化，不能自动替换冻结的模板输入。');
         const { name } = ProjectCreateMetadataSchema.parse(rawMetadata);
         const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode, episodePlanning) : undefined;
         if (planned && !planned.project) throw new ProjectServiceError('INVALID_TEMPLATE', source,
@@ -230,7 +241,9 @@ export class ProjectService {
         if (template.seriesTemplate?.kind === 'template' && !planned)
           throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择分集编号与剧情时段后再创建系列工程。');
         return await this.writeNewProject(projectRoot, () => this.createCopySnapshot(planned?.project ?? template, name),
-          source, planned ? { requireAllAssets: true, commitGuard: () => undefined } : undefined);
+          source, planned ? { requireAllAssets: true, commitGuard: () => undefined,
+            ...templateEvidence?.prepareCopy(projectRoot, planned),
+          } : undefined);
       } catch (error) {
         throw this.mapError('create', projectRoot, error);
       }
@@ -378,13 +391,16 @@ export class ProjectService {
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
-    options?: { requireAllAssets: boolean; commitGuard: () => void }): Promise<ProjectDocument> {
+    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
+      allowMissingAsset?: (relativePath: string) => boolean }): Promise<ProjectDocument> {
     await this.fileSystem.createProjectTree(projectRoot);
     try {
       const project = snapshot();
       if (copyFrom) {
-        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath), options?.requireAllAssets);
+        await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath),
+          options?.requireAllAssets, options?.allowMissingAsset);
       }
+      await options?.verifyCopy?.(project);
       await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
       return this.document(projectRoot, project);
     } catch (error) {

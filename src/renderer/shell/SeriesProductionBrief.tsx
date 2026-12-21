@@ -68,6 +68,15 @@ export function SeriesProductionBrief({ value, change, episodes, saved }: {
   </>;
 }
 
+export const seriesPolicyLabels = { quality: '质量优先', balanced: '均衡', deadline: '截止优先' } as const;
+const nextSteps = {
+  'resolve-required-input': '先补齐必需输入', 'review-timing': '时间尚未确定，先核对',
+  'protect-quality-allow-delay': '保留正式质量，必要时延后交付',
+  'prioritize-key-performance': '保留正式质量，先做关键表演',
+  'cover-story-preview': '先交可检查的剧情样片，保留待精修项',
+  'resolve-production-gaps': '先解决已列缺项', 'continue-refining': '按计划继续精修',
+} as const;
+
 export function SeriesProductionPlanSummary({ plan }: { plan: SeriesProductionPlan }) {
   return <section aria-label="制作计划">
     <p>{plan.brief.goal} · {plan.brief.freedom === 'faithful' ? '忠于原文' : '必留项以外可调整'}</p>
@@ -84,6 +93,8 @@ export function SeriesProductionPlanSummary({ plan }: { plan: SeriesProductionPl
     {plan.commonSlots.length > 0 && <p>共用：{plan.commonSlots.map(slot => slot.label).join('、')}</p>}
     <ol>{plan.episodes.map(episode => <li key={episode.episodeId}>
       {episode.name} · {{ ready: '可做', partial: '可先做粗剪，尚有缺项', blocked: '待补输入' }[episode.status]}
+      {episode.productionPolicy && <span> · {seriesPolicyLabels[episode.productionPolicy]}</span>}
+      {episode.policyNextStep && <p>建议：{nextSteps[episode.policyNextStep]}</p>}
       {episode.shots.length > 0 && <span> · {episode.shots.map(shot => shot.label).join('、')}</span>}
       {episode.notices.length > 0 && <p>{episode.notices.join('；')}</p>}
       {episode.resourceNeeds.some(need => need.status !== 'matched') && <p>待核对：{

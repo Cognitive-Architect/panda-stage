@@ -1,4 +1,4 @@
-import { MuseAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
+import { MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
 import { ScriptReworkReceiptSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
@@ -68,7 +68,7 @@ export const GenesisScriptSourceSchema = z.object({
   roughCutPropFills: z.array(RoughCutPropFillSchema).max(120).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
-  adaptation: MuseAdaptationSchema.optional(),
+  adaptation: MuseRecordedAdaptationSchema.optional(),
   adaptationBindings: MuseSavedBindingsSchema.optional(),
 }).strict().refine(row => !row.adaptationBindings || row.adaptation &&
   row.adaptationBindings.every(link => row.adaptation!.links[link.index] !== undefined) &&

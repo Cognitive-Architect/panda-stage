@@ -8,6 +8,8 @@ const base = { name: z.literal('series.continuity'), seriesId: Id, episodeId: Id
 export const SeriesAssemblySelection = z.strictObject({
   shotId: Id, actorLayerId: Id, propLayerId: Id, eventId: Id, dialogueId: Id,
   startMs: Clock, endMs: Clock, contactMs: Clock,
+  occurrence: z.strictObject({ sequenceId: Id, occurrenceId: Id }).optional(),
+  standIn: z.enum(['repair-part', 'borrow-hand', 'close-up', 'offscreen-handoff', 'occlusion', 'cut']).optional(),
   calibration: z.strictObject({ kind: z.enum(['table-slam', 'kneel', 'grip']), markId: Id, partId: Id,
     humanConfirmed: z.literal(true) }).optional(),
 }).refine(row => row.startMs < row.contactMs && row.contactMs < row.endMs);
@@ -21,6 +23,9 @@ export const SeriesAssemblyList = z.strictObject({ ...base, action: z.literal('l
 export const SeriesAssemblyWithdraw = z.strictObject({ ...base, action: z.literal('withdraw-assembly'), recordId: Id });
 export const SeriesAssemblyObserve = z.strictObject({
   ...base, action: z.literal('observe-assembly'), recordId: Id, alternativeIndex: Clock.max(5).optional(), timeMs: Clock, jobId: z.uuid(),
+});
+export const SeriesAssemblyLocate = z.strictObject({
+  ...base, action: z.literal('locate-assembly'), recordId: Id, alternativeIndex: Clock.max(5).optional(), timeMs: Clock.optional(),
 });
 export const AssemblyPartSchema = z.strictObject({
   kind: z.enum(['actor', 'scene', 'prop', 'action', 'voice']), label: z.string(), id: Id,

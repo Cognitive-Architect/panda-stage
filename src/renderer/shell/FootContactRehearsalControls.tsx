@@ -79,21 +79,26 @@ export function FootContactRehearsalControls({ shot, characters, disabled, start
           onChange={event => setDelayFrames(Number(event.target.value))} /></label>
         <Button disabled={!ready} onClick={() => start(operation)}>{delayFrames > 0 ? '试演原速和延迟' : '试演抬跟'}</Button>
         <details><summary>按限定范围复查或试修</summary>
-          <label>授权<select value={repairTier} onChange={event => setRepairTier(event.target.value as RepairScope['tier'])}>
+          <label>授权<select value={repairTier} onChange={event => {
+            const tier = event.target.value as RepairScope['tier'];
+            setRepairTier(tier);
+            if (tier === 'continuous') setMaxAttempts(value => Math.min(3, value));
+          }}>
             {REPAIR_TIERS.map(tier => <option key={tier} value={tier}>{LEVELS[tier]}</option>)}
           </select></label>
-          <label>可试次数 <input type="number" min={1} max={8} value={maxAttempts}
+          <label>可试次数 <input type="number" min={1} max={repairTier === 'continuous' ? 3 : 8} value={maxAttempts}
             onChange={event => setMaxAttempts(Number(event.target.value))} /></label>
           <label>替代支点<select value={alternateChoice} onChange={event => setAlternateChoice(event.target.value)}>
             <option value="">不授权替代支点</option>
             {supports.filter(item => item.markId && item.value !== supportChoice).map(item =>
               <option key={item.value} value={item.value}>{item.label}</option>)}
           </select></label>
-          <p>限这一次、这一脚，15 分钟内，只做本地试修；脸、切点与其他动作不改。</p>
-          <Button disabled={!ready || !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 8} onClick={() => {
+          <p>限这一次、这一脚，15 分钟内，只做本地试修；脸、切点与其他动作不改。{repairTier === 'continuous' && '本处最多三次，重开不重置。'}</p>
+          <Button disabled={!ready || !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > (repairTier === 'continuous' ? 3 : 8)} onClick={() => {
             if (!ready || !layer || !selected || !landing) return;
             startRepair({ shotId: shot.id, layerId: layer.id, markerId, sourceEventId, footBoneId, tier: repairTier,
               maxAttempts, maxElapsedMs: 900_000, maxCostMinor: 0,
+              ...(repairTier === 'continuous' && { durableLocalBudget: true as const }),
               range: { startFrame: frameIndexForTimeMs(selected.timeMs), endFrame: frameIndexForTimeMs(landing.timeMs) },
               ...(support && { ground: { layerId: support.layerId, markId: support.markId } }),
               ...(alternate?.markId && { alternate: { layerId: alternate.layerId, markId: alternate.markId } }),

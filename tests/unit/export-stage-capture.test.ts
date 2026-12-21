@@ -1,3 +1,4 @@
+import { compositeEditorialCanvases } from '../../src/export-renderer/editorial-transition-canvas';
 import { describe, expect, it, vi } from 'vitest';
 import {
   captureExportStageCanvas,
@@ -43,6 +44,27 @@ describe('captureExportStageCanvas', () => {
       strategy: 'stage-composite',
     });
     expect(toCanvas).toHaveBeenCalledWith({ pixelRatio: 1 });
+  });
+
+  it('draws the sequence subtitle surface at full width and opacity after the picture wipe', () => {
+    const outgoing = makeCanvas(), incoming = makeCanvas(), subtitle = makeCanvas();
+    const stage = { getLayers: () => [makeLayer(incoming), { ...makeLayer(subtitle), name: () => 'sequence-subtitles' }],
+      toCanvas: vi.fn(() => makeCanvas()) };
+    const capture = captureExportStageCanvas(stage);
+    const draws: [HTMLCanvasElement, number, number][] = [];
+    let width = 1920;
+    const context = { globalAlpha: 1, save() {}, restore() { width = 1920; }, beginPath() {}, clip() {},
+      rect(_x: number, _y: number, w: number) { width = w; },
+      drawImage(source: HTMLCanvasElement) { draws.push([source, width, this.globalAlpha]); } };
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+    try {
+      compositeEditorialCanvases(outgoing, capture.canvas, { kind: 'wipe', progress: 0.5 }, capture.subtitleCanvas);
+      expect(draws).toHaveLength(3);
+      expect(draws[1]?.[0]).toBe(incoming);
+      expect(draws[1]?.[1]).toBe(960);
+      expect(draws[2]?.[0]).toBe(subtitle);
+      expect(draws[2]?.slice(1)).toEqual([1920, 1]);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('rejects a Stage with no output layers', () => {

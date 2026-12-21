@@ -932,7 +932,7 @@ export function RightInspector({
       {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} />}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && characterSelected && <AppearanceTurnControl key={"turn:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && characterSelected && <KneeAuditionControl key={"knee:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}

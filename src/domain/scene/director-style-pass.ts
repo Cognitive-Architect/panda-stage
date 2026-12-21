@@ -1,9 +1,10 @@
 import { DirectorStyleSchema, type DirectorStyle, type ScriptDirection } from '../models/directorStyle';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
+import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
-import { frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import type { PlannedScriptDialogueRow } from './scriptPerformancePlanner';
 
 export const BUILTIN_DIRECTOR_STYLES: readonly DirectorStyle[] = [
@@ -63,12 +64,13 @@ function continuityCast(project: Project, shot: Shot, timeMs: number) {
 
 export interface DirectorGeneratedReaction {
   shotId: string; layerId: string; dialogueId: string; ordinal: number;
-  eventId: string; startMs: number; endMs: number; label: string; phase: 'reaction' | 'recover';
+  eventId: string; startMs: number; endMs: number; label: string; phase: 'reaction' | 'recover'; roleKey?: string;
 }
 
 export function applyDirectorStylePass(
   project: Project, createdIds: readonly string[], rawScript: string, direction: ScriptDirection,
   style: DirectorStyle, dialogues: readonly PlannedScriptDialogueRow[], createId: () => string,
+  blocksByShotId?: ReadonlyMap<string, number>,
 ): { project: Project; reactions: DirectorGeneratedReaction[] } {
   const created = new Set(createdIds);
   const reactions: DirectorGeneratedReaction[] = [];
@@ -78,17 +80,27 @@ export function applyDirectorStylePass(
   const rhythmScale = intent?.rhythm === 'snappy' ? 0.75 : intent?.rhythm === 'patient' ? 1.3 : 1;
   const moodScale = intent?.mood === 'comic' ? 1.35 : intent?.mood === 'restrained' ? 0.75 : intent?.mood === 'tense' ? 1.12 : 1;
   const beats = new Map((direction.beats ?? []).map(row => [row.ordinal, row]));
+  const exchanges = new Map((intent?.exchanges ?? []).map(row => [row.ordinal, row]));
+  const addressed = new Set<number>();
   let priorCast: ReturnType<typeof continuityCast> = new Map();
   const edited = project.shots.map((shot): Shot => {
     if (!created.has(shot.id)) return shot;
+    const choices = direction.cameraChoices;
+    const block = blocksByShotId?.get(shot.id);
+    const one = choices?.current?.block === block ? choices?.current : undefined;
+    const shotChoice = choices?.shots?.find(row => row.block === block);
+    const cameraMode = one?.mode ?? shotChoice?.mode ?? choices?.episode ?? 'style';
+    const cameraSource = one ? 'current' as const : shotChoice ? 'shot' as const : choices?.episode ? 'episode' as const : 'style' as const;
     const available = dialogues.filter(line => line.shotId === shot.id && line.dialogueId && line.startMs !== null && line.endMs !== null);
     const belongs = available.filter(line => (!intent?.blocks || intent.blocks.includes(line.blockIndex)) &&
       (!intent?.ordinals || intent.ordinals.includes(line.ordinal)));
     if (intent && (intent.blocks || intent.ordinals) && !belongs.length) {
       priorCast = continuityCast(project, shot, lastValidFrameTime(shot.durationMs - 1, project.fps));
-      return shot;
+      return choices ? { ...shot, direction: { ...(shot.direction ?? { style, sourceKey: sourceKey(rawScript) }),
+        cameraDecision: { mode: cameraMode, source: cameraSource, generated: false } } } : shot;
     }
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
+    const explicitExchange = belongs.some(line => exchanges.has(line.ordinal));
     const roleByLayer = new Map(cast.flatMap(actor => {
       if (actor.source.kind !== 'character') return [];
       const character = project.characters.find(row => row.id === (actor.source.kind === 'character' ? actor.source.characterId : null));
@@ -100,12 +112,12 @@ export function applyDirectorStylePass(
     const castIds = new Set(cast.map(layer => layer.id));
     const directsRole = (layerId: string) => (!intent?.roles?.length || roleByLayer.has(layerId)) &&
       roleByLayer.get(layerId)?.mode !== 'retain';
-    const nextLayers = shot.layers.map(layer => castIds.has(layer.id) && !layer.parentLayerId && directsRole(layer.id) &&
+    const nextLayers = shot.layers.map(layer => !explicitExchange && castIds.has(layer.id) && !layer.parentLayerId && directsRole(layer.id) &&
       !retain.has('blocking') && !intent?.ordinals ? {
       ...layer, x: clamp(midpoint + (layer.x - midpoint) * style.spacing, 0, project.width),
     } : layer);
     const existingEvents: Shot['timelineEvents'] = shot.timelineEvents.map(event => {
-      if (!castIds.has(event.layerId) || intent?.ordinals && !belongs.some(line =>
+      if (explicitExchange || !castIds.has(event.layerId) || intent?.ordinals && !belongs.some(line =>
         event.startMs < line.endMs! && event.endMs > line.startMs!)) return event;
       const role = roleByLayer.get(event.layerId);
       if (!directsRole(event.layerId)) return event;
@@ -125,8 +137,64 @@ export function applyDirectorStylePass(
       return event;
     });
     const directionSources = [];
+    const exchangeWarnings: string[] = [];
+    const exactActor = (reference: string) => {
+      const normalized = reference.normalize('NFKC').toLocaleLowerCase();
+      const id = cast.find(layer => layer.id === reference);
+      if (id) return id;
+      const matching = cast.filter(layer => layer.source.kind === 'character' &&
+        [layer.name, project.characters.find(row => row.id === (layer.source.kind === 'character' && layer.source.characterId))?.name]
+          .some(name => name?.normalize('NFKC').toLocaleLowerCase() === normalized));
+      if (matching.length !== 1) throw new Error(`群戏演员“${reference}”未唯一定位；请使用实际图层身份。`);
+      return matching[0]!;
+    };
+    // Resolve every protected line window before emitting any pulse. An
+    // earlier reaction may be delayed into a later line's deliberate stillness.
+    const stillWindows = explicitExchange ? belongs.flatMap(line =>
+      (exchanges.get(line.ordinal)?.still ?? []).map(reference => ({
+        layerId: exactActor(reference).id, startMs: line.startMs!, endMs: line.endMs!,
+      }))) : [];
     for (const line of belongs) {
       const spoken = shot.dialogues.find(row => row.id === line.dialogueId);
+      const exchange = exchanges.get(line.ordinal);
+      if (explicitExchange) {
+        if (!exchange) continue;
+        addressed.add(line.ordinal);
+        const speaker = spoken && resolveDialogueSpeakerLayer(shot, spoken);
+        if (!speaker || line.speakerType === 'narrator') throw new Error(`第 ${line.ordinal} 句没有明确在场的说话实例。`);
+        const chosen = [{ ...exchange.listener, layer: exactActor(exchange.listener.actor), roleKey: 'listener' },
+          ...(exchange.observers ?? []).map((row, index) => ({ ...row, layer: exactActor(row.actor), roleKey: `observer-${index + 1}` }))];
+        const still = (exchange.still ?? []).map(exactActor);
+        const identities = [speaker.id, ...chosen.map(row => row.layer.id), ...still.map(layer => layer.id)];
+        if (new Set(identities).size !== identities.length) throw new Error(`第 ${line.ordinal} 句的群戏角色重复；请区分说话人、反应和保持不动的实例。`);
+        for (const { layer, delayMs, amount, roleKey } of chosen) {
+          const isListener = roleKey === 'listener';
+          const intended = line.endMs! + (delayMs ?? (isListener ? style.reactionMs : style.reactionMs + 120));
+          const t = frameTimeMs(exportFrameIndexAtOrAfter(intended, project.fps), project.fps);
+          const endMs = t + 160, recoverEnd = endMs + 100;
+          if (layer.locked || roleByLayer.get(layer.id)?.mode === 'retain' || !layer.visible ||
+              intended >= shot.durationMs || recoverEnd > shot.durationMs ||
+              stillWindows.some(window => window.layerId === layer.id && window.startMs < recoverEnd && window.endMs > t) ||
+              existingEvents.some(event => event.layerId === layer.id && event.startMs < recoverEnd && event.endMs > t) ||
+              shot.timelineEvents.some(event => event.layerId === layer.id && event.type === 'scale') ||
+              layer.shotMotion?.tracks.some(track => track.property.startsWith('transform.scale') && track.keys.length)) {
+            if (exchangeWarnings.length < 12) exchangeWarnings.push(`第 ${line.ordinal} 句保留“${layer.name}”原表演：该时段不可安全放入反应。`);
+            continue;
+          }
+          const multiplier = 1 + (amount ?? (isListener ? 0.7 : 0.32)) * style.intensity * 0.09;
+          const from = { x: layer.scaleX, y: layer.scaleY }, to = { x: from.x * multiplier, y: from.y * multiplier };
+          for (const [phase, start, end, src, dest] of [
+            ['reaction', t, endMs, from, to], ['recover', endMs, recoverEnd, to, from],
+          ] as const) {
+            const eventId = createId();
+            existingEvents.push({ id: eventId, layerId: layer.id, type: 'scale', startMs: start, endMs: end,
+              from: src, to: dest, easing: 'ease-in-out' });
+            reactions.push({ shotId: shot.id, layerId: layer.id, dialogueId: line.dialogueId!, ordinal: line.ordinal,
+              eventId, startMs: start, endMs: end, phase, roleKey, label: `${isListener ? '指定听者' : '指定旁观者'} · ${phase === 'reaction' ? '反应' : '归位'}` });
+          }
+        }
+        continue;
+      }
       const speaker = spoken?.speakerLayerId ?? cast.find(actor => actor.source.kind === 'character' && actor.source.characterId === line.characterId)?.id;
       const partners = cast.filter(actor => actor.id !== speaker && roleByLayer.get(actor.id)?.mode !== 'retain');
       const listener = partners.find(actor => roleByLayer.get(actor.id)?.mode === 'accent') ??
@@ -160,10 +228,10 @@ export function applyDirectorStylePass(
         eventId: recoverId, startMs: endMs, endMs: recoverEnd, phase: 'recover', label: `${style.name} · 听者归位` });
       directionSources.push({ timeMs: t, speaker, listener: listener.id, kind: beat?.kind });
     }
-    const durationMs = Math.max(shot.durationMs,
+    const durationMs = explicitExchange ? shot.durationMs : Math.max(shot.durationMs,
       Math.max(0, ...belongs.map(line => line.endMs ?? 0), ...existingEvents.map(event => event.endMs)) + style.tailMs);
     let camera = shot.camera;
-    if (!retain.has('camera') && !camera?.keys.length && directionSources.length) {
+    if (cameraMode === 'style' && !retain.has('camera') && !camera?.keys.length && directionSources.length) {
       const centerX = project.width / 2, centerY = project.height / 2;
       const keys = new Map<number, { timeMs: number; centerX: number; centerY: number; zoom: number; rotationDeg: number }>();
       keys.set(0, { timeMs: 0, centerX, centerY, zoom: 1, rotationDeg: 0 });
@@ -198,8 +266,12 @@ export function applyDirectorStylePass(
     if (crossed.length) continuityWarnings.push(`相邻镜头中${crossed.join('、')}的在画状态改变，请检查出入画衔接。`);
     priorCast = continuityCast(project, evaluatedShot, lastValidFrameTime(durationMs - 1, project.fps));
     return { ...evaluatedShot,
-      direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}), beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
-        continuityWarnings: continuityWarnings.length ? continuityWarnings : undefined } };
+      direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}),
+        ...(choices ? { cameraDecision: { mode: cameraMode, source: cameraSource, generated: camera !== shot.camera } } : {}),
+        beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
+        continuityWarnings: exchangeWarnings.length || continuityWarnings.length
+          ? [...exchangeWarnings, ...continuityWarnings].slice(0, 16) : undefined } };
   });
+  if ([...exchanges.keys()].some(ordinal => !addressed.has(ordinal))) throw new Error('群戏指定了未选中或未排轴的对白；请核对对白编号。');
   return { project: ProjectSchema.parse({ ...project, shots: edited }), reactions };
 }

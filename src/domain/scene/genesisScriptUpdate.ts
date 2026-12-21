@@ -126,6 +126,11 @@ function dialogueSnapshot(shot: Shot, dialogue: Dialogue): string {
   });
 }
 
+/** Read-only ownership proof shared with recording review. */
+export function matchesGenesisDialogueBaseline(shot: Shot, dialogue: Dialogue, baseline: GenesisScriptDialogueBaseline) {
+  return dialogue.id === baseline.dialogueId && dialogueSnapshot(shot, dialogue) === baseline.snapshot;
+}
+
 function speaker(dialogue: Dialogue): Pick<GenesisScriptDialogueBaseline, 'characterId' | 'speakerType' | 'speakerLayerId'> {
   return { characterId: dialogue.characterId ?? null, speakerType: dialogue.speakerType, speakerLayerId: dialogue.speakerLayerId };
 }
@@ -269,8 +274,14 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
     return shot ? [shotBaseline(plan, block, shot, undefined, revisionKey)] : [];
   });
   if (!captured.length) return project;
+  const direction = plan.direction;
+  const choices = direction?.cameraChoices;
+  const persistentDirection = direction && choices?.current ? {
+    ...direction, cameraChoices: choices.episode || choices.shots?.length
+      ? { episode: choices.episode, shots: choices.shots } : undefined,
+  } : direction;
   const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace,
-    ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : plan.direction ? { direction: plan.direction } : {}),
+    ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : persistentDirection ? { direction: persistentDirection } : {}),
     ...(plan.adaptationPreview ? { adaptation: plan.adaptationPreview.adaptation,
       adaptationBindings: plan.adaptationPreview.bindings.filter(binding => captured.some(shot =>
         shot.shotId === binding.shotId && (!binding.dialogueId || shot.dialogues.some(line => line.dialogueId === binding.dialogueId)))) } : {}),
@@ -494,7 +505,8 @@ export type MissingDialogueRecording = { shotId: string; dialogueId: string; cli
 
 /** The candidate can carry in-memory materials; only selected legal generated content may enter the Project. */
 export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerformancePlan,
-  request: GenesisScriptUpdateRequest, missingRecording?: MissingDialogueRecording): GenesisScriptUpdatePlan {
+  request: GenesisScriptUpdateRequest, missingRecording?: MissingDialogueRecording,
+  unavailableRecordings?: ReadonlySet<string>): GenesisScriptUpdatePlan {
   const source = project.genesisScriptSources?.find(item => item.id === request.sourceId);
   const sourceEdit = request.sourceRevision
     ? museSourceDialogueScope(project, request.sourceId, request.sourceRevision) : undefined;
@@ -590,6 +602,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       try {
         if (next.shots.some(item => item.name.toLocaleLowerCase() === temporary.name.toLocaleLowerCase())) {
           throw new Error('已存在同名镜头；请选择已有对应镜头，或给新镜头不同的名字。');
+        }
+        if (temporary.dialogues.some(line => temporary.audioClips.some(clip =>
+          clip.id === line.audioClipId && unavailableRecordings?.has(clip.assetId)))) {
+          throw new Error('所选补录文件不可用，保留镜头待补录。');
         }
         // The existing creation planner owns the entire new Shot. Keep only new
         // Actors referenced by this selected Shot; Main checks/materializes its media.
@@ -740,6 +756,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
               currentShot.layers.some(item => item.id === desiredSpeaker.speakerLayerId && item.locked)))
             throw new Error('录音对应的角色不在返工范围内或已锁定。');
           const audio = scheduledAudio;
+          if (audio && unavailableRecordings?.has(audio.assetId)) throw new Error('所选补录文件不可用，保留本句待补录。');
           const added = dialogues.createManyTimed(next, { shotId: found, lines: [{
             ...timing(desired), text: desired.text, characterId: desiredSpeaker.characterId ?? undefined,
             speakerType: desiredSpeaker.speakerType, speakerLayerId: desiredSpeaker.speakerLayerId,
@@ -769,7 +786,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       }
       claimedDialogues.add(lineId);
       mappedDialogues.set(desired.id, lineId);
-      const guard = baseline.snapshot === dialogueSnapshot(currentShot, actual);
+      const guard = matchesGenesisDialogueBaseline(currentShot, actual, baseline);
       const explicitSpans = fresh.overrides.dialogueDurationByDraftRowId ?? {};
       const explicitSpan = explicitSpans[draft.draftRowId];
       const estimate = request.reestimateDialogueTiming && actual.audioDurationMode !== 'manual' &&
@@ -831,6 +848,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       }
       if (allowed && requestedAudio && (!scope || includesProperty('dialogue'))) {
         try {
+          if (unavailableRecordings?.has(requestedAudio)) throw new Error('所选补录文件不可用，保留本句待补录。');
           if (!scheduledAudio || scheduledAudio.assetId !== requestedAudio)
             throw new Error(draft.issueMessage ?? '所选补录音频未就绪，未写入。');
           const latestShot = shotAt(next, found)!;

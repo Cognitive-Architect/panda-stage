@@ -1,3 +1,4 @@
+import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { queueProblem, queueStateLabels } from './exportTaskState';
@@ -116,7 +117,8 @@ function FrozenSourceDetails({ trace, currentProjectId, openDraft, openImpact }:
 }
 
 function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft, openImpact }: { jobId: string; timeMs: number; disabled: boolean } & DraftNavigation) {
-  const [trace, setTrace] = useState<DeliveryProvenanceResult>();
+  const [lookup, setLookup] = useState<{ jobId: string; timeMs: number; trace: DeliveryProvenanceResult }>();
+  const trace = lookup?.jobId === jobId && lookup.timeMs === timeMs ? lookup.trace : undefined;
   const [problem, setProblem] = useState('');
   const [loading, setLoading] = useState(false);
   const request = useRef(0);
@@ -127,13 +129,15 @@ function ShowFrozenSource({ jobId, timeMs, disabled, currentProjectId, openDraft
       setLoading(true); setProblem('');
       void window.pandaStage.exportPreparation.queue({ kind: 'provenance', jobId, timeMs }).then(reply => {
         if (id !== request.current) return;
-        if (reply.ok && 'status' in reply.data) setTrace(reply.data);
+        if (reply.ok && 'status' in reply.data) setLookup({ jobId, timeMs, trace: reply.data });
         else setProblem(reply.ok ? '无法读取此成片来源。' : queueProblem(reply.problem));
       }, () => { if (id === request.current) setProblem('目前无法读取此成片来源。'); }).finally(() => {
         if (id === request.current) setLoading(false);
       });
     }}>查这一刻的来源</Button>
     {trace && <FrozenSourceDetails trace={trace} currentProjectId={currentProjectId} openDraft={openDraft} openImpact={openImpact} />}
+    {trace?.status === 'frozen' && trace.jobId === jobId && trace.outputTimeMs === timeMs &&
+      <DeliveryPointReview key={[jobId, timeMs, trace.capturedAt, trace.revision].join(':')} trace={trace} disabled={disabled} />}
     {problem && <p role="status">{problem}</p>}
   </>;
 }
@@ -163,7 +167,20 @@ function ReviewTools({ item, previous, choose, run, pending, currentProjectId, o
 }
 
 
-export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openImpact }: { onClose: () => void } & DraftNavigation) {
+function SeriesFrozenSource({ jobId, durationMs, ...navigation }: { jobId: string; durationMs: number } & DraftNavigation) {
+  const [position, setPosition] = useState('0');
+  const timeMs = Math.round(Number(position) * 1000);
+  return <div className="export-review-actions">
+    <label>回查成片秒数<input type="number" value={position} min={0} step={0.01}
+      max={Math.max(0, (durationMs - 1) / 1000)} onChange={event => setPosition(event.target.value)} /></label>
+    <ShowFrozenSource key={String(timeMs)} jobId={jobId} timeMs={timeMs} {...navigation}
+      disabled={!position || !Number.isSafeInteger(timeMs) || timeMs < 0 || timeMs >= durationMs} />
+  </div>;
+}
+
+export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, openDraft, openImpact }: {
+  onClose: () => void; currentProjectRoot?: string;
+} & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [page, setPage] = useState<QueuePage>();
   const [offset, setOffset] = useState(0);
@@ -224,7 +241,14 @@ export function ExportQueueDialog({ onClose, currentProjectId, openDraft, openIm
       <span title={previous.outputPath}>旧版 · {previous.outputPath.split(/[\\/]/u).pop()}</span>
       <IconButton variant="secondary" title="取消选定" aria-label="取消选定" icon={<X size={14} />} onClick={() => setPrevious(undefined)} />
     </div>}
-    <SeriesDeliveryPanel />
+    <SeriesDeliveryPanel renderTrace={inspection => {
+      if (!inspection.media) return null;
+      // Never navigate into a copied project just because it shares a UUID.
+      const sameRoot = !!currentProjectRoot && inspection.series.projectRoot === currentProjectRoot;
+      return <SeriesFrozenSource key={inspection.jobId + ':' + inspection.outputPath} jobId={inspection.jobId}
+        durationMs={inspection.media.durationMs} currentProjectId={sameRoot ? currentProjectId : undefined}
+        openDraft={sameRoot ? openDraft : undefined} openImpact={sameRoot ? openImpact : undefined} />;
+    }} />
     <ol aria-label="导出任务">
       {page?.total === 0 && <li className="export-queue-empty">暂无导出任务</li>}
       {page?.items.slice(start, start + size).map((item, i) => {

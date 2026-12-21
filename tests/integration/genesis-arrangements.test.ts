@@ -99,7 +99,7 @@ async function fixture() {
   ] }).project;
   project = new AudioClipService().create(project, { shotId, assetId: sfx, role: 'sfx', startMs: 1500 });
   return { folder, root, project, projects, shots, shotId, layers, layerId, otherLayerId: second.layer.id,
-    actionId: character.actions![0]!.id, music, sfx };
+    actionId: character.actions![0]!.id, voice, music, sfx };
 }
 
 it('uses actual Shot/Layer lifecycle and formal evaluation, independently binding sound or action and preserving IDs', async () => {
@@ -440,3 +440,53 @@ it('reports every recipe step, applies one accepted transaction, and restores th
   expect(evaluated(1250)?.opacity).toBeLessThan(1);
   expect(f.layers.duplicateLayer(loaded, f.shotId, f.layerId).layer.creativeActionBindings).toBeUndefined();
 });
+
+it.skipIf(!ffmpeg || !ffprobe)('keeps staggered speech and quieter voiced thought audible in the formal MP4 mix', async () => {
+  const f = await fixture();
+  const { AutoSubtitleAudioService } = await import('../../src/domain/services/AutoSubtitleAudioService');
+  const source = f.project.shots[0]!;
+  const draft = ProjectSchema.parse({ ...f.project, shots: [{ ...source, dialogues: [],
+    audioClips: source.audioClips.filter(clip => clip.role !== 'dialogue'),
+    timelineEvents: source.timelineEvents.filter(event => event.type !== 'mouth-pose'),
+  }, ...f.project.shots.slice(1)] });
+  const [a, b] = source.layers.filter(layer => layer.source.kind === 'character');
+  if (!a || !b || a.source.kind !== 'character' || b.source.kind !== 'character') throw new Error('Two fixture instances required.');
+  const schedule = new AutoSubtitleAudioService().apply(draft, { shotId: f.shotId, startMs: 0, overlap: true, rows: [
+    { draftRowId: 'lead', sourceLineNumber: 1, speakerType: 'character', characterId: a.source.characterId,
+      speakerLayerId: a.id, text: '主句', atMs: 200, audioAssetId: f.voice, durationMs: 640, sourceEndMs: 640 },
+    { draftRowId: 'thought', sourceLineNumber: 2, speakerType: 'character', characterId: b.source.characterId,
+      speakerLayerId: b.id, text: '心声', atMs: 520, audioAssetId: f.music, durationMs: 650, sourceEndMs: 650,
+      presentation: { autoSpeechDisabled: true, subtitlePosition: 'top', voiceVolume: 0.35 } },
+  ] });
+  const shot = schedule.project.shots[0]!;
+  const clip = path.join(f.folder, 'two-voice-picture.mp4');
+  const output = path.join(f.folder, 'two-voice-mix.mp4');
+  await exec(ffmpeg!, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=size=64x64:rate=24:duration=2.25',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip]);
+  const mix = buildFormalExportAudioMixPlan(shot.durationMs, shot.audioClips.filter(item => item.role === 'dialogue').map(({ id, name, ...item }) => {
+    void name;
+    return { ...item, clipId: id, sourcePath: path.join(f.root, schedule.project.assets.find(asset => asset.id === item.assetId)!.relativePath) };
+  }));
+  expect(mix.clips).toMatchObject([{ startMs: 200, volume: 1 }, { startMs: 520, volume: 0.35 }]);
+  const adapter = new FFmpegAdapter({ ffmpegPath: ffmpeg!, ffprobePath: ffprobe! });
+  await adapter.muxAudioMix({ videoPath: clip, outputPath: output, audioMixPlan: mix, overwrite: true });
+  const { stdout: pcm } = await exec(ffmpeg!, ['-hide_banner', '-loglevel', 'error', '-i', output, '-map', '0:a:0',
+    '-f', 's16le', '-ac', '1', '-ar', '8000', 'pipe:1'], { encoding: 'buffer' });
+  const strength = (freq: number, ms: number) => {
+    let real = 0, imag = 0;
+    for (let i = ms * 8; i < (ms + 100) * 8; i++) {
+      const phase = 2 * Math.PI * i * freq / 8000;
+      const sample = pcm.readInt16LE(i * 2);
+      real += sample * Math.cos(phase);
+      imag += sample * Math.sin(phase);
+    }
+    return Math.hypot(real, imag) / 400;
+  };
+  expect(strength(210, 300)).toBeGreaterThan(800);
+  expect(strength(430, 300)).toBeLessThan(150);
+  const leading = strength(210, 600), thought = strength(430, 600);
+  expect(thought).toBeGreaterThan(300);
+  expect(leading).toBeGreaterThan(thought * 2);
+  expect(strength(210, 940)).toBeLessThan(150);
+  expect(strength(430, 940)).toBeGreaterThan(300);
+}, 12000);

@@ -1,13 +1,16 @@
 import { z } from 'zod';
+import { ExportVideoOptionsSchema } from '../../shared/export-output-profile';
 import { IdSchema } from './common';
 
 const Frame = z.int().min(0).max(86_400);
 const Grip = z.strictObject({ actorId: IdSchema, handId: IdSchema, markId: IdSchema, graspFrame: Frame, releaseFrame: Frame });
 export const PropHandoffSchema = z.strictObject({
   propId: IdSchema,
+  outputFps: ExportVideoOptionsSchema.shape.fps.optional(),
   first: Grip, second: Grip,
   leadSwitchFrame: Frame.optional(),
   flightEndFrame: Frame,
+  releaseMode: z.literal('place').optional(),
   releasePush: z.strictObject({ x: z.number().min(-100).max(100), y: z.number().min(-100).max(100) }).optional(),
   depthMode: z.enum(['preserve', 'inherit']).default('preserve'),
   editorialCut: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, frame: Frame }).optional(),
@@ -15,4 +18,11 @@ export const PropHandoffSchema = z.strictObject({
 });
 export type PropHandoff = z.input<typeof PropHandoffSchema>;
 
-export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, editorialCut: true, cut: true });
+export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, outputFps: true, editorialCut: true, cut: true });
+
+/** Confirm an existing native flight where a named hand and grip already meet. */
+export const AuthoredPropCatchSchema = z.strictObject({
+  propId: IdSchema, receiverId: IdSchema, handId: IdSchema, markId: IdSchema,
+  frame: Frame.min(1), releaseFrame: Frame,
+});
+export type AuthoredPropCatch = z.infer<typeof AuthoredPropCatchSchema>;

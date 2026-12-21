@@ -1,4 +1,5 @@
 import { useState, useSyncExternalStore } from 'react';
+import type { EffectRetimeAudioPolicy } from '../../../domain/models/effectCue';
 import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
 import { planEffectCueRetime } from '../../../domain/services/EffectCueRetimeService';
@@ -41,8 +42,9 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
   const [markerName, setMarkerName] = useState('');
   const [driverKey, setDriverKey] = useState('');
   const [error, setError] = useState('');
+  const [policyDrafts, setPolicyDrafts] = useState<Record<string, EffectRetimeAudioPolicy>>({});
   const [retime, setRetime] = useState<{ shotId: string; snapshot: EditorProjectSnapshot;
-    result: ReturnType<typeof planEffectCueRetime> }>();
+    result: ReturnType<typeof planEffectCueRetime>; audioPolicy: EffectRetimeAudioPolicy }>();
   const shownRetime = retime?.shotId === shot.id && retime.snapshot === snapshot ? retime.result : undefined;
   const drivers = effectDrivers(shot);
   const driver = drivers.find(row => JSON.stringify(row.driver) === driverKey)?.driver;
@@ -89,7 +91,13 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         setRetime(undefined);
         const live = editorProjectStore.getEditingSnapshot();
         if (!live || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
-        setRetime({ snapshot, shotId: shot.id, result: planEffectCueRetime(live.project, shot.id, cue.id, currentTimeMs) });
+        const currentShot = live.project.shots.find(row => row.id === shot.id);
+        const currentCue = currentShot?.effectCues?.find(row => row.id === cue.id);
+        const bound = new Set(currentCue?.audioClipIds);
+        const actual = new Set(currentShot?.audioClips.map(clip => clip.id));
+        const audioPolicy = (policyDrafts[cue.id] ?? []).filter(({ clipId }) => bound.has(clipId) && actual.has(clipId));
+        setRetime({ snapshot, shotId: shot.id, audioPolicy,
+          result: planEffectCueRetime(live.project, shot.id, cue.id, currentTimeMs, audioPolicy) });
       })}>查看移到播放头的影响</Button>}
       {shownRetime?.receipt.cueId === cue.id && <div aria-label="接点移动预览">
         <p>接点 {shownRetime.receipt.fromMs} → {shownRetime.receipt.toMs} ms</p>
@@ -103,6 +111,11 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
             随动 {shownRetime.receipt.following.length} 项，不变 {shownRetime.receipt.fixed.length} 项
           </li>}
         </ul>}
+        {shownRetime.receipt.audioDecisions?.length ? <ul aria-label="本次声音决定">
+          {shownRetime.receipt.audioDecisions.map(row => <li key={row.clipId}>{row.label}：
+            {({ follow: '从当前偏移跟随', lock: '保留固定关系', detach: '只断开此声音' })[row.mode]}
+            {' · '}{row.beforeMs} → {row.afterMs} ms</li>)}
+        </ul> : null}
         {!shownRetime.receipt.changed && shownRetime.receipt.conflicts.length === 0 && <p>已在目标位置。</p>}
         {shownRetime.receipt.changed && <>
           {onPreview && <Button type="button" variant="secondary" onClick={() => run(() => {
@@ -112,11 +125,12 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
           <Button type="button" variant="secondary" onClick={() => run(() => {
             if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新预览。');
             editorProjectStore.editProject(project => {
-              const plan = planEffectCueRetime(project, shot.id, cue.id, shownRetime.receipt.toMs);
+              const plan = planEffectCueRetime(project, shot.id, cue.id, shownRetime.receipt.toMs, retime?.audioPolicy);
               if (plan.receipt.conflicts.length) throw new Error(plan.receipt.conflicts[0]);
               return plan.project;
             }, '移动接点与关联内容');
             setRetime(undefined);
+            setPolicyDrafts(previous => ({ ...previous, [cue.id]: [] }));
           })}>采用此移动</Button>
         </>}
       </div>}
@@ -125,14 +139,32 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         if (!clip) return [];
         const locked = cue.lockedAudioClipIds?.includes(id) ?? false;
         const offset = clip.startMs - cue.lastDriverMs;
-        const timing = (mode: Parameters<typeof setEffectCueAudioTiming>[4]) => run(() =>
-          editorProjectStore.editProject(project => setEffectCueAudioTiming(project, shot.id, cue.id, id, mode), '设置声音联动'));
+        const timing = (mode: Parameters<typeof setEffectCueAudioTiming>[4]) => run(() => {
+          if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
+          editorProjectStore.editProject(project => setEffectCueAudioTiming(project, shot.id, cue.id, id, mode), '设置声音联动');
+          if (mode === 'detach') {
+            setPolicyDrafts(previous => ({ ...previous, [cue.id]: (previous[cue.id] ?? []).filter(row => row.clipId !== id) }));
+          }
+        });
         const driverMarker = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
         const contact = shot.timelineMarkers?.find(marker => marker.id === driverMarker)?.footContact;
         return [<li key={id}>{clip.name} · {locked ? '时间已锁定' : `偏移 ${offset > 0 ? '+' : ''}${offset} ms`}{' '}
           <Button type="button" variant="secondary" onClick={() => timing(locked ? 'follow' : 'lock')}>
             {locked ? '恢复声音跟随' : '锁定声音时间'}
           </Button>{' '}<Button type="button" variant="secondary" onClick={() => timing('detach')}>仅断开此声音</Button>
+          {!contact && (cue.driver.kind === 'event' || cue.driver.kind === 'marker') && <label>本次移动时怎样处理 {clip.name}
+            <select value={(policyDrafts[cue.id] ?? []).find(row => row.clipId === id)?.mode ?? ''}
+              onChange={event => {
+                const mode = event.target.value;
+                setRetime(undefined);
+                setPolicyDrafts(previous => {
+                  const others = (previous[cue.id] ?? []).filter(row => row.clipId !== id);
+                  if (mode === 'follow' || mode === 'lock' || mode === 'detach') others.push({ clipId: id, mode });
+                  return { ...previous, [cue.id]: others };
+                });
+              }}><option value="">沿用旧关系</option><option value="follow">跟随并保留现有偏移</option>
+              <option value="lock">时间固定，保留关联</option><option value="detach">只断开此声音</option></select>
+          </label>}
           {contact && clip.role === 'sfx' && snapshot && <ContactSoundPicker project={snapshot.project} clip={clip} apply={assetId => run(() =>
             editorProjectStore.editProject(project => {
               const latest = project.shots.find(row => row.id === shot.id);

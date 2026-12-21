@@ -119,6 +119,7 @@ async function executeGenesisScript(
         ...(planned.sharedBackground ? { sharedBackground: planned.sharedBackground } : {}),
         ...(planned.plan.adaptationPreview ? { adaptationPreview: {
           version: planned.plan.adaptationPreview.adaptation.version, provisionalBindings: planned.plan.adaptationPreview.bindings,
+          mode: planned.plan.adaptationPreview.adaptation.mode, outcomeChecks: planned.plan.adaptationPreview.outcomeChecks,
         } } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }

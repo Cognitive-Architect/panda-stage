@@ -1,3 +1,4 @@
+import { recordingTailTrimNotice, resolveRecordingSourceRange } from '../audio-contract';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { occurrenceId } from '../composition-audio-occurrences';
 import { EditorialPresentationSchema, EditorialSubtitleSchema, type EditorialPresentation, type EditorialSubtitle } from '../models/editorialPresentation';
@@ -8,6 +9,11 @@ import type { Shot } from '../models/shot';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { resolveCompositionDialogues } from '../composition-playback';
+import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle } from '../../shared/preview/dialogue-subtitle';
+import { compareSubtitleCuePriority, subtitleTextAtTime, type SubtitleCue } from '../../shared/preview/subtitle-engine';
+import { editorialCrosscutVoice } from '../selectors/editorialSpeech';
+import { editorialAudioInterval } from '../selectors/editorialAudio';
+import { mapProjectTime } from '../selectors/projectTime';
 
 const parseStamp = (text: string) => {
   const match = /^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$/u.exec(text.trim());
@@ -19,7 +25,8 @@ const parseStamp = (text: string) => {
 const formatStamp = (time: number) => [Math.floor(time / 3_600_000), Math.floor(time / 60_000) % 60, Math.floor(time / 1000) % 60]
   .map(value => String(value).padStart(2, '0')).join(':') + ',' + String(time % 1000).padStart(3, '0');
 
-export function inspectSrt(input: string, durationMs: number, styleId?: string) {
+export function inspectSrt(input: string, durationMs: number, styleId?: string,
+  { allowOneMsRecordingTailTrim = false } = {}) {
   if (input.length > 2_000_000) throw new Error('字幕文件过大，单次最多处理 2 MB 文本。');
   const issues: { block: number; message: string }[] = [];
   const cues: EditorialSubtitle[] = [];
@@ -31,23 +38,86 @@ export function inspectSrt(input: string, durationMs: number, styleId?: string) 
     const [head, ...rest] = lines;
     const [left, right] = head?.split(/\s*-->\s*/u) ?? [];
     const startMs = left && parseStamp(left);
-    const endMs = right && parseStamp(right.split(/\s+/u)[0] ?? '');
+    const requestedEndMs = right && parseStamp(right.split(/\s+/u)[0] ?? '');
+    const range = typeof startMs === 'number' && typeof requestedEndMs === 'number'
+      ? resolveRecordingSourceRange(startMs, requestedEndMs, durationMs, allowOneMsRecordingTailTrim) : undefined;
     const text = rest.join('\n').trim();
-    if (typeof startMs !== 'number' || typeof endMs !== 'number' || endMs <= startMs || endMs > durationMs || !text || text.length > 6000) {
+    if (!range || !text || text.length > 6000) {
       if (section) issues.push({ block: index + 1, message: '字幕文字或时间无效，或超出所选作品。' });
       return;
     }
     if (right?.trim().includes(' ') || /<\/?[bui]|<font/iu.test(text))
       issues.push({ block: index + 1, message: 'SRT 的内联样式或位置不能与作品样式无损交换，按纯文本导入。' });
     const plain = text.replace(/<\/?(?:b|u|i|s|font)(?:\s+[^>]+)?>/giu, '').trim();
-    if (plain) cues.push(EditorialSubtitleSchema.parse({ id: crypto.randomUUID(), text: plain, startMs, endMs, styleId }));
+    if (plain) {
+      if (range.sourceTailTrimmedMs) issues.push({ block: index + 1, message: recordingTailTrimNotice });
+      cues.push(EditorialSubtitleSchema.parse({ id: crypto.randomUUID(), text: plain,
+        startMs: range.startMs, endMs: range.endMs, styleId }));
+    }
   });
   return { cues: cues.sort((a, b) => a.startMs - b.startMs), issues };
+}
+
+type ProjectedCaption = { row: EditorialSubtitle; occurrenceId: string;
+  priorityClock: Pick<SubtitleCue, 'id' | 'startMs' | 'endMs'>;
+  textClock: SubtitleCue; sourceCue: SubtitleCue; followsVoice: boolean;
+  style: ReturnType<typeof resolveDialogueSubtitleStyle> };
+const captionProjections = new WeakMap<Project, ProjectedCaption[] | undefined>();
+
+/** The same native caption timings are used by SRT, Preview and hidden
+ * Export. Explicit subtitle tracks and manually authored timing stay separate. */
+function crosscutCaptions(view: Project): ProjectedCaption[] | undefined {
+  if (captionProjections.has(view)) return captionProjections.get(view);
+  const sequence = editorialSequence(view);
+  const voices = editorialCrosscutVoice(view);
+  if (!sequence || sequence.subtitleCues !== undefined || !voices.size) {
+    captionProjections.set(view, undefined);
+    return undefined;
+  }
+  const { spans } = editorialClock(view);
+  let followed = false;
+  const captions = spans.flatMap(span => {
+    const lines = resolveCompositionDialogues(view, span.shot);
+    const byId = new Map(lines.map(line => [line.id, line]));
+    return buildDialogueSubtitleCues(lines).flatMap(cue => {
+      const line = byId.get(cue.id)!;
+      const id = occurrenceId(span.occurrence!.id, [], line.id);
+      const following = line.audioClipId && !line.subtitleWindow && !line.voiceSplice && line.audioDurationMode === 'auto'
+        ? voices.get(occurrenceId(span.occurrence!.id, [], line.audioClipId)) : undefined;
+      if (following) followed = true;
+      const nativeStart = Math.max(span.sourceInMs, cue.startMs), nativeEnd = Math.min(span.sourceOutMs, cue.endMs);
+      if (!following && nativeStart >= nativeEnd) return [];
+      const { localStart, localEnd } = editorialAudioInterval(span, nativeStart, nativeEnd);
+      const startMs = following?.startMs ?? span.startMs + localStart;
+      const endMs = following?.endMs ?? span.startMs + localEnd;
+      const row = { id, text: line.text, startMs, endMs, styleId: line.subtitleStyleId, anchorY: line.subtitleAnchorY };
+      // Sequence time is used only to order a caption against a different
+      // occurrence. Within one shot, the native source precedence wins.
+      const { startMs: spanStart, sourceInMs, sourceOutMs, rate, reverse } = span;
+      const priorityClock = following ? { id: cue.id, startMs, endMs } : { id: cue.id,
+        startMs: spanStart + Math.round((reverse ? sourceOutMs - cue.endMs : cue.startMs - sourceInMs) / rate),
+        endMs: spanStart + Math.round((reverse ? sourceOutMs - cue.startMs : cue.endMs - sourceInMs) / rate),
+      };
+      return [{ row, priorityClock, occurrenceId: span.occurrence!.id,
+        followsVoice: Boolean(following), sourceCue: cue, textClock: following ? { ...cue, id, startMs, endMs } : cue,
+        style: resolveDialogueSubtitleStyle(view.subtitleStyles, span.shot, line, view.characters) }];
+    });
+  }).sort((a, b) => a.row.startMs - b.row.startMs);
+  const result = followed ? captions : undefined;
+  captionProjections.set(view, result);
+  return result;
+}
+
+/** Frozen picture dependencies for native caption projection. */
+export function crosscutCaptionVisualInputs(project: Project) {
+  return crosscutCaptions(project);
 }
 
 export function editorialSubtitles(project: Project, sequenceId: string): EditorialSubtitle[] {
   const view = editorialView(project, sequenceId), sequence = editorialSequence(view)!;
   if (sequence.subtitleCues) return [...sequence.subtitleCues];
+  const projected = crosscutCaptions(view);
+  if (projected) return projected.flatMap(({ row }) => row.startMs < row.endMs ? [row] : []);
   return editorialClock(view).spans.flatMap(span => resolveCompositionDialogues(view, span.shot).flatMap(line => {
     if (line.subtitleHidden) return [];
     const a = Math.max(span.sourceInMs, line.subtitleWindow?.startMs ?? line.startMs);
@@ -66,10 +136,56 @@ export function writeSrt(cues: readonly EditorialSubtitle[]) {
     omittedStyleCount: cues.filter(cue => cue.styleId || cue.anchorY !== undefined).length };
 }
 
-export function sequenceSubtitleCaptions(project: Project, timeMs: number) {
-  return editorialSequence(project)?.subtitleCues?.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
+export function sequenceSubtitleCaptions(project: Project, timeMs: number, side: 'incoming' | 'outgoing' | 'overlay' = 'incoming') {
+  const explicit = editorialSequence(project)?.subtitleCues;
+  const projected = explicit ? undefined : crosscutCaptions(project);
+  if (!explicit && !projected) return undefined;
+  const position = mapProjectTime(project, timeMs);
+  const transition = position.transition;
+  // Wipes clip the picture and fades can hide both sides. Explicit
+  // sequence cues also stay above a dissolve from its first frame.
+  const overlay = transition && transition.kind !== 'cut' && (explicit !== undefined || transition.kind !== 'dissolve');
+  if (side === 'overlay' && !overlay) return undefined;
+  if (explicit) return side !== (overlay ? 'overlay' : 'incoming') ? [] : explicit.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
     id: cue.id, text: cue.text, anchorY: cue.anchorY, style: project.subtitleStyles.find(style => style.id === cue.styleId) ?? project.subtitleStyles[0],
   }));
+  if (!projected || side === 'outgoing' && !transition) return undefined;
+  const occurrence = side === 'outgoing' ? transition!.outgoingOccurrenceId : position.occurrenceId;
+  const localTime = (id: string) => transition && id === transition.outgoingOccurrenceId
+    ? transition.outgoingTimeMs : position.shotLocalTimeMs;
+  const native = (cue: ProjectedCaption, owner: string | undefined) => {
+    if (cue.occurrenceId !== owner) return false;
+    const time = localTime(cue.occurrenceId);
+    return cue.sourceCue.startMs <= time && time < cue.sourceCue.endMs;
+  };
+  // A timing-preserving cut immediately shows the incoming shot.
+  const visibleSide = overlay ? 'overlay'
+    : transition?.kind === 'dissolve' && transition.progress < 0.5 ? 'outgoing' : 'incoming';
+  const active = projected.filter(cue => cue.followsVoice && cue.row.startMs <= timeMs && timeMs < cue.row.endMs);
+  // While a voice is above the transition, lay out both pictures' replies
+  // in that same stack. Otherwise their individual bottom rows collide.
+  if (overlay && active.length && side !== 'overlay') return [];
+  const moved = visibleSide === side ? active : [];
+  // Override only where a moved cue must be shown or its old native display
+  // suppressed. Other frames retain the renderer's exact per-shot behavior.
+  if (!moved.length && (side === 'overlay' || !projected.some(cue => cue.followsVoice && native(cue, occurrence)))) return undefined;
+  // The native stack belongs to the current picture and keeps its source
+  // priority, even in reverse. Moved cues compete by their new absolute
+  // times, including against unmoved captions from their original shot.
+  const stacks = moved.map(cue => [cue]);
+  for (const owner of side === 'overlay' ? [occurrence, transition?.outgoingOccurrenceId] : [occurrence]) {
+    const nativeStack = projected.filter(cue => !cue.followsVoice && native(cue, owner)).sort((a, b) =>
+      compareSubtitleCuePriority(a.sourceCue, b.sourceCue)).reverse();
+    if (nativeStack.length) stacks.push(nativeStack);
+  }
+  const ordered: ProjectedCaption[] = [];
+  while (stacks.length) {
+    stacks.sort((a, b) => compareSubtitleCuePriority(a.at(-1)!.priorityClock, b.at(-1)!.priorityClock));
+    ordered.push(stacks[0]!.pop()!);
+    if (!stacks[0]!.length) stacks.shift();
+  }
+  return ordered.map(({ row, textClock, followsVoice, style, occurrenceId }) => ({ id: row.id, anchorY: row.anchorY,
+    text: subtitleTextAtTime(textClock, followsVoice ? timeMs : localTime(occurrenceId)), style }));
 }
 
 export function saveSequenceSubtitles(project: Project, sequenceId: string, value: EditorialSubtitle[]) {

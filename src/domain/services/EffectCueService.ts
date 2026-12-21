@@ -18,11 +18,12 @@ const available = (shot: Shot, timeMs: number) => {
   return timeMs;
 };
 
-export function setEffectMarker(project: Project, shotId: string, input: { id?: string; name: string; timeMs: number }) {
+export function setEffectMarker(project: Project, shotId: string, input: { id?: string; name: string; timeMs: number },
+  createId: () => string = () => crypto.randomUUID()) {
   const shot = findShot(project, shotId);
   const prior = shot.timelineMarkers?.find(row => row.id === input.id);
   if (prior?.footContact) throw new Error('请用落脚标定来移动或修正此标记。');
-  const marker = { ...prior, ...input, id: input.id ?? crypto.randomUUID(), timeMs: available(shot, input.timeMs) };
+  const marker = { ...prior, ...input, id: input.id ?? createId(), timeMs: available(shot, input.timeMs) };
   if (input.id && !shot.timelineMarkers?.some(row => row.id === input.id)) throw new Error('时间标记已找不到。');
   return { marker, project: update(project, { ...shot, timelineMarkers: [...(shot.timelineMarkers ?? []).filter(row => row.id !== marker.id), marker] }) };
 }

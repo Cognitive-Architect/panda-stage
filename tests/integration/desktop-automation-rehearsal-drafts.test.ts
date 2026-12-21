@@ -2,6 +2,8 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'no
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
+import { createRequire } from 'node:module';
+import { Readable, Writable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -96,11 +98,29 @@ it('explicitly keeps a native Project draft across a server restart without expo
       const { session, revision } = await readState();
       return (await run('rehearsal', { session, action: { ...action, ...('kind' in action && (action.kind === 'derive' || action.kind === 'combine') ? {} : { expectedRevision: revision }) } })).data;
     };
-    const begin = await submit({ kind: 'start', goal: '保留一个草稿', shotIds: [shotId], variants: [
+    const submitTimed = async (action: object) => {
+      const { session, revision } = await readState();
+      const file = path.join(dir, (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!);
+      const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs') as {
+        runDesktopAutomationCli(args: string[], output: Writable, input: Readable): Promise<number>;
+      };
+      let lines = '';
+      const output = new Writable({ write(chunk, _encoding, done) { lines += String(chunk); done(); } });
+      const input = Readable.from([JSON.stringify({ id: 'timed', timings: true,
+        command: { name: 'rehearsal', session, action: { ...action, expectedRevision: revision } },
+      }) + '\n']);
+      expect(await runDesktopAutomationCli(['--session-file', file, 'stream'], output, input)).toBe(0);
+      return JSON.parse(lines);
+    };
+    const started = await submitTimed({ kind: 'start', goal: '保留一个草稿', shotIds: [shotId], variants: [
       { label: '备选标题', operations: [{ name: 'shot.rename', shotId, title: '候选镜头' },
         { name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'manual' } }] },
       { label: '不兼容备选', operations: [{ name: 'shot.rename', shotId, title: '另一标题' }] },
     ] });
+    expect(started).toMatchObject({ result: { ok: true }, timing: {
+      rehearsalPhasesMs: { candidateRendererRoundTrip: expect.any(Number) },
+    } });
+    const begin = started.result.data;
     const browser = (channel: string, command: unknown) => {
       const matches = ipc.handle.mock.calls.filter(([name]) => name === channel);
       return matches.at(-1)![1]({ sender, senderFrame }, command);
@@ -192,8 +212,16 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('不同的人工精修');
     expect(editorProjectStore.undo()).toBe(true);
     const resumedAgain = await submit({ kind: 'resume', draftId: retained.draftId });
-    const confirmed = await submit({ kind: 'confirm', setId: resumedAgain.setId, candidateId: resumedAgain.candidate.id });
-    expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, retainedDraftId: expect.any(String) });
+    const timedConfirm = await submitTimed({ kind: 'confirm', setId: resumedAgain.setId, candidateId: resumedAgain.candidate.id });
+    expect(timedConfirm.result.ok).toBe(true);
+    const phaseNames = ['prepareRendererRoundTrip', 'liveArtworkCheck', 'retainAndVerify', 'commitRendererRoundTrip'];
+    const phases = timedConfirm.timing.rehearsalPhasesMs;
+    expect(Object.keys(phases)).toEqual(phaseNames);
+    for (const phase of phaseNames) expect(phases[phase]).toBeGreaterThanOrEqual(0);
+    expect(phaseNames.reduce((sum, phase) => sum + phases[phase], 0)).toBeLessThanOrEqual(timedConfirm.timing.mainMs);
+    const confirmed = timedConfirm.result.data;
+    expect(confirmed).toMatchObject({ status: 'confirmed', changed: true, retainedDraftId: expect.any(String),
+      directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
     expect(editorProjectStore.getSnapshot()!.project).toMatchObject({ name: later.name, shots: [{ name: '候选镜头', camera: { mode: 'manual' } }] });
     const changedImage = { ...asset, sha256: createHash('sha256').update(newPng).digest('hex') };
     await writeFile(assetFile, newPng);
@@ -534,6 +562,44 @@ it('explicitly keeps a native Project draft across a server restart without expo
       expect.objectContaining({ label: '片段 A', selectionId: expect.any(String) }),
       expect.objectContaining({ label: '片段 B', selectionId: expect.any(String) }),
     ]));
+
+    // No pre-retention: the Director's saved change conflicts first. The
+    // original comparison still survives a desktop and Project reopen.
+    const oldShot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    const unretained = await submit({ kind: 'start', goal: '保存冲突前的候选', shotIds: [shotId], variants: [
+      { label: '冲突候选', operations: [{ name: 'shot.rename', shotId, title: '冲突前原候选' }] },
+    ] });
+    const original = { setId: unretained.setId, candidateId: unretained.candidates[0].id };
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => shot.id === shotId
+      ? { ...shot, name: '后来手修' } : shot) }), '手修镜头');
+    const manuallyEdited = editorProjectStore.getSnapshot()!;
+    await projects.save(root, manuallyEdited.project);
+    const protectedBytes = await readFile(documentFile);
+    const undo = editorProjectStore.history.getSnapshot().undoCount;
+    expect(await submit({ kind: 'confirm', ...original })).toMatchObject({ status: 'conflict' });
+    const conflictDraftId = randomUUID();
+    expect(await byWorkbench({ kind: 'retain', ...original, draftId: conflictDraftId })).toMatchObject({
+      ok: true, data: { status: 'retained', draftId: conflictDraftId, historicalConflict: true, fullScopedBaseline: true },
+    });
+    expect(await submit({ kind: 'retain', ...original, draftId: conflictDraftId }))
+      .toMatchObject({ status: 'retained', reused: true });
+    expect(editorProjectStore.getSnapshot()).toBe(manuallyEdited);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undo);
+    const archive = JSON.parse(await readFile(path.join(draftsDirectory, draftScope!, conflictDraftId + '.json'), 'utf8'));
+    expect(archive.baselineShots[0]).toEqual(oldShot);
+    close();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    run = await connect();
+    const conflict = await submit({ kind: 'resume', draftId: conflictDraftId });
+    expect(conflict).toMatchObject({ status: 'resumed', historicalConflict: true, candidate: { historicalOnly: true, changed: 1 } });
+    const resumedConflict = { setId: conflict.setId, candidateId: conflict.candidate.id };
+    expect(await byWorkbench({ kind: 'preview', ...resumedConflict, shotId })).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(preview?.shots.find(shot => shot.id === shotId)).toEqual({ ...oldShot, name: '冲突前原候选' });
+    await expect(submit({ kind: 'confirm', ...resumedConflict })).rejects.toMatchObject({ stdout: expect.stringContaining('只用于比较') });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('后来手修');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(documentFile)).toEqual(protectedBytes);
   } finally {
     close();
     await rm(dir, { force: true, recursive: true });

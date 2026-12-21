@@ -7,9 +7,14 @@ import { HashService } from '../../src/main/services/HashService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createProductionRecoveryStore, productionRoot } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
+import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
+import { saveEditorialSequence, switchEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
+import { resolveSavedSeriesScene } from '../../src/shared/series-saved-scene';
 import { SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
 
 it('reopens two editable rough cuts, previews a conflicting line without writing, and fills only exact missing assets', async () => {
@@ -83,6 +88,25 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(review.localProviderCalls).toBe(0);
 
     const ep1Saved = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    // A normal first production has not set an active editorial sequence.
+    // Its verified default cut still supports exact paused segment return.
+    expect(ep1Saved.activeEditorialSequenceId).toBeUndefined();
+    const defaultCut = ep1Saved.editorialSequences![0]!;
+    const freshBytes = await readFile(path.join(ep1Cut.projectRoot, 'project.json'));
+    const firstCoverage = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId,
+      sceneEpisodeId: ep1!.episodeId })).review!.episodes[0]!.sceneCoverage!;
+    expect(firstCoverage).toMatchObject({ clock: 'saved-default-cut', audioReview: 'not-listened', sequenceId: defaultCut.id,
+      savedModel: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+    const secondScene = firstCoverage.scenes[1]!;
+    const secondSegment = secondScene.occurrences[0]!;
+    const initialTarget = { ...ep1Cut, ...secondSegment, savedModel: firstCoverage.savedModel!, episodeId: ep1!.episodeId,
+      sequenceId: defaultCut.id, shotId: secondScene.shotId, occurrenceId: defaultCut.occurrences[1]!.id };
+    expect(secondSegment).toMatchObject({ occurrenceId: initialTarget.occurrenceId, startMs: 3000, sourceInMs: 0 });
+    const placement = resolveSavedSeriesScene({ project: ep1Saved, projectRoot: ep1Cut.projectRoot, dirty: false }, initialTarget);
+    expect(placement).toMatchObject({ projectTimeMs: 3000, occurrenceId: initialTarget.occurrenceId,
+      shotLocalTimeMs: 0, previewProject: { activeEditorialSequenceId: defaultCut.id } });
+    expect(ep1Saved.activeEditorialSequenceId).toBeUndefined();
+    expect(await readFile(path.join(ep1Cut.projectRoot, 'project.json'))).toEqual(freshBytes);
     const forkedVoice = editShotTake(ep1Saved, gap.shotId!, { kind: 'fork', name: 'B 版首录' });
     const voiceTakes = forkedVoice.shotTakes!.find(set => set.shotId === gap.shotId)!;
     const voiceTakeA = voiceTakes.takes.find(take => take.id !== voiceTakes.activeId)!.id;
@@ -125,6 +149,68 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(reopenedVoiceB.shots[0]!.dialogues).toEqual(revised.shots[0]!.dialogues);
     expect(reopenedVoiceB.shots[0]!.audioClips).toEqual(revised.shots[0]!.audioClips);
     expect(reopenedVoiceB.shots[0]!.audioClips[0]!.assetId).toBe(voice.id);
+    expect(ep1!.sceneCoverage).toBeUndefined();
+    const sequenceId = randomUUID(), voicedId = randomUUID(), silentId = randomUUID();
+    await projects.save(ep1Cut.projectRoot, { ...reopenedVoiceB, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '实际粗剪', occurrences: [
+        { id: voicedId, shotId: gap.shotId!, takeId: voiceTakes.activeId, sourceInMs: 0, sourceOutMs: 1500 },
+        { id: silentId, shotId: gap.shotId!, takeId: voiceTakeA, sourceInMs: 0, sourceOutMs: 1500, rate: .5 },
+      ] }] });
+    const cutBytes = await readFile(file);
+    const scoped = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId,
+      sceneEpisodeId: ep1!.episodeId })).review!;
+    expect(scoped.episodes[0]!.sceneCoverage).toMatchObject({
+      clock: 'saved-active-cut', audioReview: 'not-listened', sequenceId, omittedOccurrences: 0, savedModel: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      scenes: [
+        { shotId: gap.shotId, status: 'on-cut', occurrences: [
+          { occurrenceId: voicedId, takeId: voiceTakes.activeId, startMs: 0, endMs: 1500, voice: 'positioned', positionedLines: 1 },
+          { occurrenceId: silentId, takeId: voiceTakeA, startMs: 1500, endMs: 4500, voice: 'pending', pendingLineIds: [gap.dialogueId] },
+        ] },
+        { shotId: ep1Cut.shotIds[1], status: 'off-cut', occurrences: [] },
+      ],
+    });
+    expect(scoped.episodes[1]!.sceneCoverage).toBeUndefined();
+    const currentCut = scoped.episodes[0]!;
+    const coverage = currentCut.sceneCoverage!;
+    const appearance = coverage.scenes[0]!.occurrences[1]!;
+    const target = { ...appearance, ...currentCut.cut!, episodeId: ep1!.episodeId, shotId: gap.shotId!,
+      savedModel: coverage.savedModel!, sequenceId, occurrenceId: silentId };
+    const current = { ...(await projects.openReadOnly(ep1Cut.projectRoot)), dirty: false };
+    expect(resolveSavedSeriesScene(current, target)).toMatchObject({
+      occurrenceId: silentId, projectTimeMs: 1500, shotLocalTimeMs: 0,
+    });
+    expect(resolveSavedSeriesScene(current, { ...target, occurrenceId: voicedId })).toBeUndefined();
+    expect(resolveSavedSeriesScene({ ...current, projectRoot: ep2Cut.projectRoot }, target)).toBeUndefined();
+    expect(resolveSavedSeriesScene({ ...current, dirty: true }, target)).toBeUndefined();
+    expect(resolveSavedSeriesScene({ ...current, project: { ...current.project, name: '同一时间戳的手改' } }, target)).toBeUndefined();
+    expect(await readFile(file)).toEqual(cutBytes);
+    const fastId = randomUUID(), gapId = randomUUID();
+    const firstShot = reopenedVoiceB.shots[0]!;
+    const audioEndMs = firstShot.dialogues[0]!.endMs;
+    const fastShot = { ...firstShot, audioClips: firstShot.audioClips.map(clip => ({ ...clip, endMs: audioEndMs })) };
+    // Start on the final source millisecond of the recording: source overlap
+    // exists, but on the 8x occurrence clock its trim rounds to zero.
+    const fastInMs = audioEndMs - 1;
+    const fastOutMs = fastInMs + 160;
+    const secondShotId = ep1Cut.shotIds[1]!;
+    await projects.save(ep1Cut.projectRoot, { ...reopenedVoiceB, shots: [fastShot, ...reopenedVoiceB.shots.slice(1)],
+      activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '极短录音片段与预留空段', occurrences: [
+        { id: fastId, shotId: gap.shotId!, takeId: voiceTakes.activeId, sourceInMs: fastInMs, sourceOutMs: fastOutMs, rate: 8 },
+        { id: gapId, shotId: secondShotId, sourceInMs: 0, sourceOutMs: 500, exchange: { gap: true } },
+      ] }] });
+    const reopenedFast = (await projects.openReadOnly(ep1Cut.projectRoot)).project;
+    expect(reopenedFast.shots[0]!.audioClips[0]!.endMs - fastInMs).toBe(1);
+    expect(reopenedFast.shots[0]!.dialogues[0]!.endMs).toBeGreaterThan(fastInMs);
+    expect(editorialAudioForSpan(reopenedFast, editorialClock(reopenedFast).spans[0]!)).toEqual([]);
+    const fast = SeriesBatchReceiptSchema.parse(await work.command({ kind: 'review-cuts', batchId: batch.batchId,
+      sceneEpisodeId: ep1!.episodeId })).review!;
+    expect(fast.episodes[0]!.sceneCoverage?.scenes).toMatchObject([
+      { status: 'on-cut', occurrences: [{ occurrenceId: fastId, voice: 'pending', positionedLines: 0, pendingLineIds: [gap.dialogueId] }] },
+      { shotId: secondShotId, status: 'gap-only', occurrences: [{ occurrenceId: gapId, voice: 'gap', positionedLines: 0 }] },
+    ]);
+    expect(resolveSavedSeriesScene({ project: reopenedFast, projectRoot: current.projectRoot, dirty: false }, target)).toBeUndefined();
+    await projects.save(ep1Cut.projectRoot, reopenedVoiceB);
+
 
     const ep2Saved = (await projects.openReadOnly(ep2Cut.projectRoot)).project;
     const ep2Dialogue = ep2Saved.shots[0]!.dialogues[0]!;
@@ -343,12 +429,21 @@ it('reopens two editable rough cuts, previews a conflicting line without writing
     expect(repairPlan.continuation).toMatchObject({ hasConflicts: false, changed: true });
     expect(await readFile(file)).toEqual(lostAudioBytes);
     await writeFile(repairPath, spliceBytes); // Existing path alone is not authoritative.
-    await expect(work.command({ kind: 'preview-continue', value: repairValue })).rejects.toThrow('补录文件不可用');
+    expect((await work.command({ kind: 'preview-continue', value: repairValue })).continuation)
+      .toMatchObject({ changed: false, hasConflicts: true, rows: expect.arrayContaining([
+        expect.objectContaining({ targetId: loneSaved.shots[0]!.dialogues[0]!.id, status: 'conflict',
+          details: expect.arrayContaining([expect.stringContaining('补录文件不可用')]) }),
+      ]) });
     expect(await readFile(file)).toEqual(lostAudioBytes);
     await rm(repairPath);
     const unlinked = await inspectVoice();
     expect(unlinked.editing!.recordings).not.toContainEqual(expect.objectContaining({ id: repair.id }));
-    await expect(work.command({ kind: 'preview-continue', value: repairValue })).rejects.toThrow('补录文件不可用');
+    expect((await work.command({ kind: 'preview-continue', value: repairValue })).continuation)
+      .toMatchObject({ changed: false, hasConflicts: true, rows: expect.arrayContaining([
+        expect.objectContaining({ targetId: loneSaved.shots[0]!.dialogues[0]!.id, status: 'conflict',
+          details: expect.arrayContaining([expect.stringContaining('补录文件不可用')]) }),
+      ]) });
+    expect(await readFile(file)).toEqual(lostAudioBytes);
     await work.command({ kind: 'continue', value: repairValue });
     await work.settled(batch.batchId);
     expect(await readFile(file)).toEqual(lostAudioBytes);
@@ -437,3 +532,58 @@ it('separates undisplayed current voice gaps from historical gaps without saved 
     expect(await review()).toMatchObject({ gaps: [], omittedGaps: 0, historicalOmittedGaps: 2 });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it('locates the saved rough cut seeded under a template presentation and does not guess between cuts', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'series-template-cut-return-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(dir, '模板样片', { name: '模板样片' });
+    const cutId = randomUUID();
+    const profile = { id: randomUUID(), name: '横屏', width: 1920, height: 1080, fit: 'contain' as const };
+    const prepared = await projects.save(pilot.projectRoot, saveEditorialSequence(pilot.project,
+      { id: cutId, name: '模板正片', occurrences: [], presentations: [profile] }));
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: prepared.project, revision: 0,
+      parentDirectory: dir, templateName: '保留交付规格', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const batchId = randomUUID(), episodeId = randomUUID(), journal = path.join(dir, 'journal');
+    const service = new SeriesProductionService(journal, projects);
+    await service.command({ kind: 'submit', value: { batchId, parentDirectory: dir, templateRoot: template.projectRoot,
+      episodes: [{ name: '出镜定位正片', episode: { episodeId, operationId: randomUUID(), productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, input: { allowPartial: true,
+        script: '镜头：门外\n时长：1s\n---\n镜头：门内\n时长：2s' } }] } });
+    await service.settled(batchId);
+    const restarted = new SeriesProductionService(journal, projects);
+    const review = async () => SeriesBatchReceiptSchema.parse(await restarted.command({
+      kind: 'review-cuts', batchId, sceneEpisodeId: episodeId,
+    })).review!.episodes[0]!;
+    const checked = await review();
+    const take = checked.cut!;
+    const { project: saved } = await projects.openReadOnly(take.projectRoot);
+    const savedBytes = await readFile(path.join(take.projectRoot, 'project.json'));
+    const sequence = saved.editorialSequences!.find(row => row.id === cutId)!;
+    expect(sequence.occurrences).toHaveLength(2);
+    expect(saved.activeEditorialSequenceId).toBeUndefined();
+    expect(checked.sceneCoverage).toMatchObject({ sequenceId: cutId, savedModel: expect.any(String), clock: 'saved-default-cut' });
+    const scene = checked.sceneCoverage!.scenes[1]!;
+    const segment = scene.occurrences[0]!;
+    expect(segment).toMatchObject({ occurrenceId: sequence.occurrences[1]!.id, startMs: 1000 });
+    const target = { ...take, ...segment, occurrenceId: segment.occurrenceId!, shotId: scene.shotId, episodeId,
+      sequenceId: cutId, savedModel: checked.sceneCoverage!.savedModel! };
+    expect(resolveSavedSeriesScene({ project: saved, projectRoot: take.projectRoot, dirty: false }, target))
+      .toMatchObject({ occurrenceId: target.occurrenceId, projectTimeMs: 1000, shotLocalTimeMs: 0 });
+    expect(await readFile(path.join(take.projectRoot, 'project.json'))).toEqual(savedBytes);
+
+    const alternateId = randomUUID();
+    const ambiguous = saveEditorialSequence(saved, { ...sequence, id: alternateId, name: '另一横屏版',
+      presentations: [{ ...profile, id: randomUUID() }],
+      occurrences: [...sequence.occurrences].reverse().map(row => ({ ...row, id: occurrenceId(alternateId, [], row.shotId) })) });
+    await projects.save(take.projectRoot, ambiguous);
+    expect((await review()).sceneCoverage?.sequenceId).toBeUndefined();
+    await projects.save(take.projectRoot, switchEditorialSequence(ambiguous, alternateId));
+    const explicit = (await review()).sceneCoverage!;
+    expect(explicit).toMatchObject({ sequenceId: alternateId, clock: 'saved-active-cut' });
+    expect(explicit.scenes[1]?.occurrences[0]).toMatchObject({ startMs: 0, occurrenceId: occurrenceId(alternateId, [], scene.shotId) });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

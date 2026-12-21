@@ -1,10 +1,14 @@
+import { savedSeriesCutView, savedSeriesSceneModel } from '../../shared/series-saved-scene';
 import { lstat } from 'node:fs/promises';
 import type { GenesisScriptSource, RoughCutPropFill } from '../../domain/models/genesisScriptSource';
 import type { AudioClip, Dialogue, Shot } from '../../domain/models';
 import type { Project } from '../../domain/models/project';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import type { ScriptPerformancePlan } from '../../domain/scene/scriptPerformancePlanner';
-import type { SeriesCutGap } from '../../shared/series-production-api';
+import { occurrenceId } from '../../domain/composition-audio-occurrences';
+import { editorialAudioForSpan } from '../../domain/selectors/editorialAudio';
+import { editorialClock } from '../../domain/selectors/editorialClock';
+import type { SeriesCutGap, SeriesSceneCoverage } from '../../shared/series-production-api';
 import { resolveProjectAssetPath } from './project-asset-path';
 
 export const MAX_ROUGH_CUT_GAPS = 120;
@@ -192,4 +196,61 @@ export function checkSavedRoughCutGaps(project: Project, gaps: readonly SeriesCu
     }
     return [gap];
   });
+}
+
+export function roughCutSceneSelection(project: Project, source: GenesisScriptSource) {
+  const sources = source.shots.slice(0, 120);
+  const included = new Set(sources.map(row => row.shotId));
+  const view = savedSeriesCutView(project);
+  const all = editorialClock(view).spans.filter(span => included.has(span.shot.id));
+  const onCut = new Set(all.filter(span => !span.occurrence?.exchange?.gap).map(span => span.shot.id));
+  const gapOnly = new Set(all.filter(span => span.occurrence?.exchange?.gap && !onCut.has(span.shot.id)).map(span => span.shot.id));
+  return { view, sources, spans: all.slice(0, 240), onCut, gapOnly, omittedScenes: source.shots.length - sources.length,
+    omittedOccurrences: Math.max(0, all.length - 240) };
+}
+
+export function readRoughCutSceneCoverage(project: Project, selection: ReturnType<typeof roughCutSceneSelection>,
+  hasMedia: RoughCutMediaEvidence): SeriesSceneCoverage {
+  const { view, sources, spans, onCut, gapOnly, omittedScenes, omittedOccurrences } = selection;
+  const presentShots = new Set(project.shots.map(shot => shot.id));
+  const sequenceId = view.activeEditorialSequenceId;
+  return { clock: sequenceId && !project.activeEditorialSequenceId ? 'saved-default-cut' : 'saved-active-cut',
+    audioReview: 'not-listened', sequenceId, ...(sequenceId && { savedModel: savedSeriesSceneModel(project) }),
+    omittedScenes, omittedOccurrences, scenes: sources.map(source => {
+      const appearances = spans.filter(span => span.shot.id === source.shotId);
+      return { shotId: source.shotId, label: source.scriptName.slice(0, 160),
+        status: !presentShots.has(source.shotId) ? 'missing-shot' : onCut.has(source.shotId) ? 'on-cut' :
+          gapOnly.has(source.shotId) ? 'gap-only' : 'off-cut',
+        occurrences: appearances.map(span => {
+          const { occurrence, shot, startMs, endMs, sourceInMs, sourceOutMs } = span;
+          const take = project.shotTakes?.find(set => set.shotId === shot.id);
+          const takeId = occurrence?.takeId ?? take?.activeId;
+          const target = { occurrenceId: occurrence?.id, takeId, startMs, endMs, sourceInMs, sourceOutMs };
+          if (occurrence?.exchange?.gap || takeId && !take?.takes.some(row => row.id === takeId)) {
+            return { ...target, voice: occurrence?.exchange?.gap ? 'gap' : 'take-unavailable', positionedLines: 0,
+              pendingLineIds: [], omittedPendingLines: 0 };
+          }
+          const lines = new Map(shot.dialogues.map(line => [line.id, line]));
+          const clips = new Map(shot.audioClips.map(clip => [clip.id, clip]));
+          const scheduledIds = new Set(editorialAudioForSpan(view, span).map(item => item.id));
+          const pending: string[] = [];
+          let positionedLines = 0;
+          for (const baseline of source.dialogues) {
+            const line = lines.get(baseline.dialogueId);
+            const range = line ?? baseline;
+            if (!range.text.trim() || range.startMs >= sourceOutMs || range.endMs <= sourceInMs) continue;
+            const voice = line && roughCutVoiceEvidence(project, shot, line, hasMedia);
+            const selectedClips = line?.voiceSplice?.clips.map(clip => clip.id) ?? (line?.audioClipId ? [line.audioClipId] : []);
+            const visibleVoice = selectedClips.some(id => {
+              const clip = clips.get(id);
+              const scheduledId = occurrence ? occurrenceId(occurrence.id, [], id) : id;
+              return scheduledIds.has(scheduledId) && clip && clip.startMs < Math.min(sourceOutMs, range.endMs) && clip.endMs > Math.max(sourceInMs, range.startMs);
+            });
+            if (voice?.state === 'playable' && visibleVoice) positionedLines++;
+            else pending.push(baseline.dialogueId);
+          }
+          return { ...target, voice: pending.length ? 'pending' : positionedLines ? 'positioned' : 'no-scripted-lines',
+            positionedLines, pendingLineIds: pending.slice(0, 24), omittedPendingLines: Math.max(0, pending.length - 24) };
+        }) };
+    }) };
 }

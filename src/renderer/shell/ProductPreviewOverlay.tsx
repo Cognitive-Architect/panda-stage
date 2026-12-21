@@ -1,6 +1,7 @@
 import { loadSceneCutComparison, locateSceneCut, sceneCutPreviewAngles, SCENE_ANGLE_LABELS } from '../../domain/services/EditorialCameraCutService';
 import type { SceneAngle, SceneCutEdit } from '../../domain/models/editorialCameraCut';
 import { editorialView } from '../../domain/selectors/editorialClock';
+import { editorialSpeechTimings } from '../../domain/selectors/editorialSpeech';
 import { sequenceSubtitleCaptions } from '../../domain/services/EditorialPresentationService';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { editorialTransitionWeights } from '../../domain/selectors/editorialTiming';
@@ -293,10 +294,13 @@ export function ProductPreviewOverlay({
     const { outgoingShot: model, outgoingTimeMs: time } = transition;
     const captionOwner = { ...model, dialogues: resolveCompositionDialogues(project, model) };
     const cues = buildProductPreviewCues(captionOwner);
-    const evaluated = evaluatePreparedShotAtTime(prepareShotCached(project, model), time);
+    const raw = evaluatePreparedShotAtTime(prepareShotCached(project, model), time);
+    const occurrence = transition.outgoingOccurrenceId;
+    const evaluated = occurrence && editorialSpeechTimings(project).has(occurrence)
+      ? projectProductPreviewDialogue(project, model, raw, undefined, dialogueSilence, occurrence) : raw;
     return { evaluated, camera: prepareShotCamera(project, model, autoCameraEnabled ? 'speaker-focus' : 'static')(time),
       captions: resolveActiveSubtitleCaptions(project.subtitleStyles, cues, time, captionOwner, project.characters) };
-  }, [transition, project, autoCameraEnabled]);
+  }, [transition, project, autoCameraEnabled, dialogueSilence]);
   const captionShot = useMemo(() => shot ? { ...shot, dialogues: resolveCompositionDialogues(project, shot) } : null, [shot, project]);
   const cues = useMemo(() => captionShot ? buildProductPreviewCues(captionShot) : [], [captionShot]);
 
@@ -719,20 +723,25 @@ export function ProductPreviewOverlay({
         evaluatedShot,
         undefined,
         dialogueSilence,
+        range === 'project' ? projectPosition.occurrenceId : undefined,
       );
       recordPreviewDuration('mouth-projection', startedAt, {
         timeMs: evaluatedShot.timeMs,
       });
       return projected;
     },
-    [dialogueSilence, evaluatedShot, outputLayerId, project, shot],
+    [dialogueSilence, evaluatedShot, outputLayerId, project, projectPosition.occurrenceId, range, shot],
   );
   const editorialCaptions = range === 'project' && !outputLayerId ? sequenceSubtitleCaptions(project, displayedTimeMs) : undefined;
+  const outgoingEditorialCaptions = transition && range === 'project' && !outputLayerId
+    ? sequenceSubtitleCaptions(project, displayedTimeMs, 'outgoing') : undefined;
+  const overlayCaptions = transition ? sequenceSubtitleCaptions(project, displayedTimeMs, 'overlay') : undefined;
   const caption = editorialCaptions !== undefined ? null : activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
-  const captions = useMemo(() => !outputLayerId && evaluatedShot ? resolveActiveSubtitleCaptions(
+  const shotCaptions = useMemo(() => !outputLayerId && evaluatedShot ? resolveActiveSubtitleCaptions(
     project.subtitleStyles, cues, evaluatedShot.timeMs, captionShot ?? undefined, project.characters,
   ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, outputLayerId, captionShot]);
+  const captions = editorialCaptions ?? shotCaptions;
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {
@@ -988,6 +997,11 @@ export function ProductPreviewOverlay({
     caption: typeof caption;
     captionStyle: typeof captionStyle;
     captions: typeof captions;
+    overlayCaptions: typeof overlayCaptions;
+    project: Project;
+    projectRoot: string;
+    range: ProductPreviewRange;
+    outputLayerId?: string;
     evaluatedShot: NonNullable<typeof displayedShot>;
     degraded: boolean;
     camera?: CameraView;
@@ -1004,6 +1018,11 @@ export function ProductPreviewOverlay({
       caption,
       captionStyle,
       captions,
+      overlayCaptions,
+      project,
+      projectRoot,
+      range,
+      outputLayerId,
       evaluatedShot: displayedShot,
       degraded: previewDegraded,
       camera,
@@ -1014,12 +1033,18 @@ export function ProductPreviewOverlay({
     caption,
     captionStyle,
     captions,
+    overlayCaptions,
+    project,
+    projectRoot,
+    range,
+    outputLayerId,
     camera,
     displayedShot,
     previewDegraded,
   ]);
-  const heldVisual =
-    assets.status === 'loading' ? lastReadyVisual.current : null;
+  const previous = assets.status === 'loading' ? lastReadyVisual.current : null;
+  const heldVisual = previous?.project === project && previous.projectRoot === projectRoot &&
+    previous.range === range && previous.outputLayerId === outputLayerId ? previous : null;
   const initialReadinessError =
     initialReadiness === 'error' ||
     assets.status === 'error' ||
@@ -1229,7 +1254,7 @@ export function ProductPreviewOverlay({
                     {lenses.map(({ angle, cameraAt }) => <section key={angle} aria-label={SCENE_ANGLE_LABELS[angle]}>
                       <div className="product-preview-angle-stage">
                         <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} camera={cameraAt(activeShotTimeMs)}
-                          caption={caption} captionStyle={captionStyle} captions={editorialCaptions ?? captions}
+                          caption={caption} captionStyle={captionStyle} captions={captions}
                           project={project} onError={() => setAngleComparisonError(true)}
                           onImageResourceFailure={handleImageResourceFailure} />
                       </div>
@@ -1241,20 +1266,22 @@ export function ProductPreviewOverlay({
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
                         <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
-                          captions={editorialCaptions !== undefined ? [] : outgoing.captions} project={project} onError={handleInitialStageError} />
+                          captions={outgoingEditorialCaptions ?? outgoing.captions} project={project} onError={handleInitialStageError} />
                       </div>
                     </div>}
-                    <div style={transitionWeights ? { position: 'absolute', inset: 0, opacity: transitionWeights.to,
-                      clipPath: transitionWeights.wipe === null ? undefined : transition?.direction === 'right'
+                    <div className={transitionWeights ? 'product-preview-incoming' : undefined}
+                      style={transitionWeights ? { position: 'absolute', inset: 0, '--picture-opacity': transitionWeights.to,
+                      '--picture-clip': transitionWeights.wipe === null ? undefined : transition?.direction === 'right'
                         ? `inset(0 0 0 ${100 - transitionWeights.wipe * 100}%)`
-                        : `inset(0 ${100 - transitionWeights.wipe * 100}% 0 0)` } : { display: 'contents' }}>
+                        : `inset(0 ${100 - transitionWeights.wipe * 100}% 0 0)` } as CSSProperties : { display: 'contents' }}>
                     <CanvasStage
                       layerEffectPreview={layerEffectPreview}
                       assetUrls={assets.urls}
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
-                      captions={editorialCaptions ?? captions}
+                      captions={captions}
+                      overlayCaptions={overlayCaptions}
                       evaluatedShot={renderedShot}
                       onDisplayReady={
                         initialReadiness === 'preparing'
@@ -1290,7 +1317,8 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
-                      captions={editorialCaptions ?? captions}
+                      captions={captions}
+                      overlayCaptions={overlayCaptions}
                       degraded
                       evaluatedShot={displayedShot}
                       onDisplayReady={
@@ -1335,6 +1363,7 @@ export function ProductPreviewOverlay({
                     caption={heldVisual.caption}
                     captionStyle={heldVisual.captionStyle}
                     captions={heldVisual.captions}
+                    overlayCaptions={heldVisual.overlayCaptions}
                     degraded={heldVisual.degraded}
                     evaluatedShot={heldVisual.evaluatedShot}
                     project={project}
@@ -1354,7 +1383,8 @@ export function ProductPreviewOverlay({
                     camera={camera}
                     caption={caption}
                     captionStyle={captionStyle}
-                      captions={editorialCaptions ?? captions}
+                    captions={captions}
+                    overlayCaptions={overlayCaptions}
                     degraded={previewDegraded}
                     evaluatedShot={displayedShot}
                     project={project}

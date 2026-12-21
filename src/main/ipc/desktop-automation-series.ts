@@ -8,12 +8,13 @@ import { borrowedActionContentHash } from '../../domain/services/BorrowedCharact
 import { collectPerformanceAppearanceSources, collectProjectResourceClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { collectPerformanceActionMix } from '../../domain/services/CharacterPerformanceEvidence';
 import { evaluateShotAtTime, type EvaluatedShot } from '../../domain/evaluate-shot-at-time';
+import { evaluateManualCamera } from '../../domain/shot-camera';
 import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-grid';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -24,7 +25,7 @@ import { handleSeriesVoice, isVoiceOperation, type SeriesVoiceOperation, type Se
 import { openingShotFacts, suggestOpeningEdits, type LiveSeriesSnapshot } from './desktop-automation-series-opening';
 import { SeriesAssemblyRecordSchema } from '../../shared/series-assembly-api';
 import { LocalResourceLibraryService } from '../services/LocalResourceLibraryService';
-import { assemblyHash, compareAssembly, inspectSavedAssembly, retryAssemblyContact, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
+import { assemblyHash, compareAssembly, inspectSavedAssembly, locateSavedAssembly, retryAssemblyContact, savedAssemblyEvidence, verifySavedAssemblyMedia } from './desktop-automation-series-assembly';
 import { matchingCharacterBindings } from './desktop-automation-series-identity';
 import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 
@@ -50,6 +51,9 @@ const SeriesStoreSchema = z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
     assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
+    styleRejections: z.array(z.strictObject({
+      key: z.string().regex(/^[0-9a-f]{64}$/u), witnesses: z.array(z.string().regex(/^[0-9a-f]{64}$/u)),
+    })).optional(),
   })),
 });
 type Store = z.infer<typeof SeriesStoreSchema>;
@@ -330,6 +334,19 @@ function savedActionUse(project: Project, source: Project, resource: Resource,
   return persisted;
 }
 type Approval = NonNullable<Resource['approval']>;
+/** Internal Main-only receipt for the exact version and authority that produced a result. */
+export type PerformancePresentation = {
+  seriesId: string; work: Episode; episode: Episode; resource: Resource;
+  saved?: { root: string; version: string };
+};
+export type ApprovedHistoryRange = {
+  root: string; project: Project; episodeId: string; resourceId: string; labels: string[]; presentation: PerformancePresentation;
+  occurrence?: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>['occurrence'];
+};
+type HistoricalSearchChoice = { label: string; range: MuseHistorySelection; presentation: PerformancePresentation };
+type HistoricalActionPin = {
+  seriesId: string; resourceRecordId: string; sourceProjectId: string; sourceRoot: string; sourceProjectUpdatedAt: string;
+};
 const approvalsOf = (resource: Resource): Approval[] => [
   ...(resource.approval ? [resource.approval] : []), ...(resource.scopedApprovals ?? []),
 ];
@@ -338,9 +355,18 @@ function archiveApprovals(resource: Resource, approvals: Approval[], outcome: No
   if (!sourcePin || !approvals.length) return resource.approvalHistory;
   return [...(resource.approvalHistory ?? []), ...approvals.map(approval => ({ ...approval, sourcePin, outcome }))];
 }
+function retainablePerformanceNote(approval: Approval): string | undefined {
+  return approval.retainMethodText && approval.note && approval.performance?.usage === 'example' &&
+    approval.performance.styleChoice?.motive !== 'constraint' ? approval.note : undefined;
+}
 function samePerformance(left: Resource['selection'], right: Resource['selection']) {
   return left?.shotId === right?.shotId && left?.layerId === right?.layerId && left?.eventId === right?.eventId &&
     left?.startMs === right?.startMs && left?.endMs === right?.endMs;
+}
+// Suitability on the resource is a mutable review draft. Only the wording
+// captured in this exact approval may travel with its saved performance.
+function reviewedSuitability(approval: Approval) {
+  return approval.performance?.purpose ?? approval.performance?.conditions ?? '';
 }
 const approvalContent = (approval?: Approval) => {
   if (!approval?.performance) return approval ?? null;
@@ -403,11 +429,12 @@ export function createDesktopAutomationSeries(options: {
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
 }): ((command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
-  observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, project: Project, currentRoot: string): Promise<DesktopAutomationResult>;
-  listSearchRanges(project: Project, currentRoot: string): Promise<{ label: string; range: MuseHistorySelection }[]>;
-  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<{
-    root: string; project: Project; episodeId: string; resourceId: string; labels: string[];
-  } | null>;
+  searchFrameProof(selection: MuseHistorySelection, project: Project, currentRoot: string): Promise<string | undefined>;
+  authorizeHistoricalAction(request: HistoricalActionPin, selectedActionId: string,
+    target: { projectId: string; root: string }): Promise<boolean>;
+  prepareSearchRanges(project: Project, currentRoot: string): Promise<HistoricalSearchChoice[]>;
+  currentPresentations(records: readonly PerformancePresentation[]): Promise<Set<PerformancePresentation>>;
+  searchApprovedRange(selection: MuseHistorySelection, current: Project, currentRoot: string): Promise<ApprovedHistoryRange | null>;
 } {
   const projectService = options.projectService ?? new ProjectService();
   const assetGraph = createSavedProjectAssetGraph(options.userData);
@@ -449,12 +476,13 @@ export function createDesktopAutomationSeries(options: {
     const parsed = workbench && raw.action === 'voice-audition' ? WorkbenchVoiceAuditionSchema.safeParse(raw) : DesktopSeriesCommandSchema.safeParse(raw);
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
-    if (command.action === 'query' || command.action === 'prepare-performance-handoff' ||
+    if (command.action === 'query' || command.action === 'search-performances' || command.action === 'observe-performance' ||
+      command.action === 'prepare-performance-handoff' ||
       command.action === 'preview-performance-handoff' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
       command.action === 'identity-list' || command.action === 'preview-identity-split' ||
-      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' ||
+      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' || command.action === 'locate-assembly' ||
       (isVoiceOperation(command) && command.action !== 'voice-approve' && command.action !== 'voice-withdraw' && command.action !== 'voice-audition')) {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command, workbench)).catch(() =>
@@ -464,64 +492,122 @@ export function createDesktopAutomationSeries(options: {
       ({ ok: false, code: 'COMMAND_FAILED', message: 'Unable to update series continuity records.' }));
     tail = run;
     return run;
-  }, { searchApprovedRange, listSearchRanges, observeSearchFrame });
+  }, { searchApprovedRange, prepareSearchRanges, currentPresentations, searchFrameProof, authorizeHistoricalAction });
 
-  async function listSearchRanges(current: Project, currentRoot: string) {
+  async function prepareSearchRanges(current: Project, currentRoot: string) {
     await tail;
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return [];
     const { series } = await read();
-    return series.flatMap(row => {
-      const work = row.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
-      if (!work) return [];
-      const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work.episodeId;
-      return row.resources.flatMap(resource => {
-        if (!resource.sourcePin || resource.recommendationExclusions?.some(scoped)) return [];
-        const episode = row.episodes.find(episode => episode.episodeId === resource.episodeId);
+    const choices: HistoricalSearchChoice[] = [];
+    let remaining = 24;
+    for (const entry of series) {
+      const work = entry.episodes.find(episode => episode.projectId === current.id && samePath(episode.projectRoot, editorRoot));
+      if (!work) continue;
+      const sources = new Map(entry.episodes.map(episode => [episode.episodeId, episode]));
+      const candidates = entry.resources.flatMap(resource => {
+        const episode = sources.get(resource.episodeId);
         if (!episode || episode.projectId === current.id) return [];
-        return approvalsOf(resource).flatMap(approval => {
-          const range = approval.performance;
-          if (!range || !approval.performanceHash || !scoped(approval.scope) || range.usage !== 'example') return [];
-          return [{ label: episode.label + ' · ' + (resource.suitability || approval.note || '已认可表演'),
-            range: { seriesId: row.id, resourceRecordId: resource.id, shotId: range.shotId, layerId: range.layerId,
-              eventId: range.eventId, startMs: range.startMs, endMs: range.endMs } }];
-        });
-      });
-    }).slice(0, 24);
+        return searchableApprovals(resource, work.episodeId).map(approved => ({ episode, resource, approved }));
+      }).slice(0, remaining);
+      remaining -= candidates.length;
+      const reads = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+      const checked = await Promise.all(candidates.map(async candidate => {
+        const { episode, resource, approved } = candidate;
+        let pending = reads.get(episode.episodeId);
+        if (!pending) reads.set(episode.episodeId, pending = pinnedPerformanceEpisode(episode));
+        const pinned = await pending;
+        if (pinned.status !== 'verified' || resourceEvidence(pinned.project, resource).status !== 'verified' ||
+            performanceEvidence(pinned.project, resource, approved.range) !== approved.hash) return [];
+        return [{ ...candidate, root: pinned.root, version: pinned.version }];
+      }));
+      for (const { episode, resource, approved, root, version } of checked.flat()) {
+        const { shotId, layerId, eventId, startMs, endMs } = approved.range;
+        choices.push({ label: episode.label + ' · ' + (reviewedSuitability(approved.approval) || approved.approval.note || '已认可表演'),
+          range: { seriesId: entry.id, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs },
+          presentation: { seriesId: entry.id, work, episode, resource, saved: { root, version } } });
+      }
+      if (!remaining) break;
+    }
+    return choices;
   }
 
-  async function observeSearchFrame(selection: MuseHistorySelection, frameMs: number, jobId: string, current: Project, currentRoot: string) {
-    if (frameMs < selection.startMs || frameMs >= selection.endMs) return reject('所选帧不在获准区段。');
-    const allowed = await searchApprovedRange(selection, current, currentRoot);
-    if (!allowed) return reject('旧作范围已不再可核对。');
-    return observeSaved(allowed.episode, { jobId, shotId: selection.shotId, timeMs: frameMs },
-      project => resourceEvidence(project, allowed.resource).status === 'verified' &&
-        performanceEvidence(project, allowed.resource, allowed.confirmed.performance!) === allowed.confirmed.performanceHash);
+  async function searchFrameProof(selection: MuseHistorySelection, current: Project, currentRoot: string) {
+    const allowed = await searchApprovedRange(selection, current, currentRoot, true);
+    if (!allowed || !await verifySavedAssemblyMedia(allowed.project, allowed.root, selection.shotId)) return undefined;
+    const again = await searchApprovedRange(selection, current, currentRoot, true);
+    return again?.occurrence?.token === allowed.occurrence?.token ? allowed.occurrence?.token : undefined;
   }
 
-  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string) {
-    await tail;
+  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false): Promise<ApprovedHistoryRange | null> {
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return null;
-    const series = (await read()).series.find(item => item.id === request.seriesId);
+    const series = await latestPerformanceSeries(request.seriesId);
     const resource = series?.resources.find(row => row.id === request.resourceRecordId);
     const episode = series?.episodes.find(row => row.episodeId === resource?.episodeId);
     const work = series?.episodes.find(row => row.projectId === current.id && samePath(row.projectRoot, editorRoot));
     if (!series || !resource || !episode || !work || !resource.sourcePin) return null;
-    const scoped = (scope: Approval['scope']) => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === work?.episodeId;
-    if (resource.recommendationExclusions?.some(scoped)) return null;
-    const approved = approvalsOf(resource).filter(row => scoped(row.scope) && row.performanceHash && row.performance &&
-      row.performance.usage === 'example' && row.performance.shotId === request.shotId &&
-      row.performance.layerId === request.layerId && row.performance.eventId === request.eventId &&
-      row.performance.startMs <= request.startMs && row.performance.endMs >= request.endMs);
+    const approved = searchableApprovals(resource, work.episodeId).filter(({ approval, range }) =>
+      (!wholeScene || approval.sceneContextHash) && range.shotId === request.shotId &&
+      range.layerId === request.layerId && range.eventId === request.eventId &&
+      range.startMs <= request.startMs && range.endMs >= request.endMs);
     // Never open an episode merely because someone supplied its name/path.
     if (!approved.length) return null;
-    const checked = await verify(episode);
+    const checked = await pinnedPerformanceEpisode(episode);
     if (checked.status !== 'verified' || resourceEvidence(checked.project, resource).status !== 'verified') return null;
-    const confirmed = approved.find(row => performanceEvidence(checked.project, resource, row.performance!) === row.performanceHash);
+    const shot = checked.project.shots.find(row => row.id === request.shotId);
+    const sceneHash = shot && approved.some(row => row.approval.sceneContextHash)
+      ? approvedSceneEvidence(checked.project, shot, checked.version) : undefined;
+    const matches = (row: SearchableApproval) => performanceEvidence(checked.project, resource, row.range) === row.hash;
+    const scene = sceneHash ? approved.find(row => row.approval.sceneContextHash === sceneHash && matches(row)) : undefined;
+    const confirmed = scene ?? (wholeScene ? undefined : approved.find(matches));
     if (!confirmed) return null;
-    return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
-      resourceId: resource.resourceId, labels: [resource.suitability, confirmed.note ?? '', confirmed.performance?.conditions ?? ''].filter(Boolean) };
+    const latest = await latestPerformanceSeries(request.seriesId,
+      async () => checked.version === await projectFileVersion(checked.root).catch(() => undefined));
+    if (!latest || !historicalScopeUnchanged(latest, work, episode, resource) ||
+        !searchableApprovals(latest.resources.find(row => row.id === resource.id)!, work.episodeId)
+          .some(row => fingerprint(row.approval) === fingerprint(confirmed.approval))) return null;
+    const { shotId, layerId, eventId, startMs, endMs } = confirmed.range;
+    return { root: checked.root, project: checked.project, episodeId: episode.episodeId,
+      occurrence: scene && { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+        token: savedPerformanceToken(series, work, episode, resource, scene, checked.version) },
+      presentation: { seriesId: series.id, work, episode, resource, saved: { root: checked.root, version: checked.version } },
+      resourceId: resource.resourceId, labels: [confirmed.range.purpose ?? '', confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
+  }
+
+  function historicalScopeUnchanged(series: Series, work: Episode, source: Episode, resource: Resource) {
+    const linked = (episode: Episode) => series.episodes.some(row => row.episodeId === episode.episodeId &&
+      row.projectId === episode.projectId && samePath(row.projectRoot, episode.projectRoot));
+    const current = series.resources.find(row => row.id === resource.id && row.episodeId === source.episodeId);
+    return linked(work) && linked(source) && !!current && current.resourceId === resource.resourceId &&
+      current.kind === resource.kind && fingerprint(current.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null);
+  }
+
+  function borrowableAction(project: Project, resource: Resource, targetEpisodeId?: string) {
+    if (resource.kind !== 'character-action' || !resource.sourcePin || resourceEvidence(project, resource).status !== 'verified' ||
+        resource.recommendationExclusions?.some(scope => scopedApproval(scope, targetEpisodeId))) return false;
+    return !!resource.approval && !resource.approval.performance && scopedApproval(resource.approval.scope, targetEpisodeId) ||
+      searchableApprovals(resource, targetEpisodeId).some(({ range, hash }) =>
+        performanceEvidence(project, resource, range) === hash);
+  }
+
+  async function authorizeHistoricalAction(request: HistoricalActionPin,
+    selectedActionId: string, target: { projectId: string; root: string }) {
+    const editorRoot = await canonicalEditorRoot(target.root);
+    if (!editorRoot) return false;
+    const series = await latestPerformanceSeries(request.seriesId);
+    const work = series?.episodes.find(row => row.projectId === target.projectId && samePath(row.projectRoot, editorRoot));
+    const resource = series?.resources.find(row => row.id === request.resourceRecordId);
+    const episode = series?.episodes.find(row => row.episodeId === resource?.episodeId);
+    if (!work || !resource || !episode || resource.kind !== 'character-action' || resource.resourceId !== selectedActionId ||
+        episode.projectId !== request.sourceProjectId || !samePath(episode.projectRoot, request.sourceRoot) ||
+        (await verify(work)).status !== 'verified') return false;
+    const source = await pinnedPerformanceEpisode(episode);
+    if (source.status !== 'verified' || source.project.updatedAt !== request.sourceProjectUpdatedAt) return false;
+    const latest = await latestPerformanceSeries(request.seriesId,
+      async () => source.version === await projectFileVersion(source.root).catch(() => undefined));
+    return !!latest && historicalScopeUnchanged(latest, work, episode, resource) &&
+      borrowableAction(source.project, latest.resources.find(row => row.id === resource.id)!, work.episodeId);
   }
 
   async function execute(command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
@@ -543,9 +629,14 @@ export function createDesktopAutomationSeries(options: {
     let series = store.series.find(item => item.id === command.seriesId);
     if (workbench) {
       const activeEpisode = series?.episodes.find(episode => episode.episodeId === workbench.episodeId && belongs(episode, workbench));
-      if (!activeEpisode) return reject('当前工程未绑定到所选分集。');
-      const forTarget = command.action === 'query' || command.action === 'exclude-resource';
-      const currentScope = (command.action === 'query' && command.episodeId === activeEpisode.episodeId) ||
+      if (!activeEpisode) {
+        if (command.action === 'observe-performance')
+          return { ok: false, code: 'REVISION_CONFLICT', message: '当前工程未绑定到所选分集，旧定位已失效。' };
+        return reject('当前工程未绑定到所选分集。');
+      }
+      const forTarget = command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
+      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion') &&
+        command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
       if (isVoiceOperation(command)) {
@@ -556,10 +647,12 @@ export function createDesktopAutomationSeries(options: {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程检查或更正本集角色绑定。');
         if (editor?.dirty && command.action !== 'identity-list') return reject('请先保存当前工程，再更正系列角色绑定。');
       } else if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
-        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly') {
         if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
           (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
           return reject('请在当前已保存的分集中核对组合。');
+      } else if (command.action === 'search-performances' || command.action === 'observe-performance') {
+        if (command.episodeId !== activeEpisode.episodeId) return reject('只能查找当前分集获准访问的表演。');
       } else if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff') {
         if (command.episodeId !== activeEpisode.episodeId || editor?.dirty) return reject('请在当前已保存的分集中准备或预览交接。');
       } else if (!forTarget) {
@@ -628,12 +721,16 @@ export function createDesktopAutomationSeries(options: {
       });
     }
     if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
-      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly') {
+      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly') {
       const active = series.episodes.find(row => row.episodeId === command.episodeId);
       if (!active) return reject('当前分集未关联系列。');
       const rows = series.assemblies ?? [];
       const prior = 'recordId' in command ? rows.find(row => row.id === command.recordId) : undefined;
-      if (command.action === 'list-assemblies') return ok({ assemblies: rows.slice().reverse() });
+      if (command.action === 'list-assemblies') {
+        const used = new Set(rows.map(row => row.episodeId));
+        return ok({ assemblies: rows.slice().reverse(), episodeLabels: series.episodes
+          .filter(row => used.has(row.episodeId)).map(row => ({ episodeId: row.episodeId, label: row.label })) });
+      }
       if (command.action === 'withdraw-assembly') {
         if (!prior || prior.episodeId !== active.episodeId) return reject('只有原分集可撤回这个组合。');
         if (prior.status !== 'withdrawn') {
@@ -655,6 +752,25 @@ export function createDesktopAutomationSeries(options: {
         return before && checked.status === 'verified' && checked.root === root && before === await projectFileVersion(root).catch(() => undefined)
           ? { ...checked, version: before } : undefined;
       };
+      if (command.action === 'locate-assembly') {
+        const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
+        const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
+        if (!prior || !source || !captured) return reject('找不到所选组合或备选演法。');
+        const timeMs = command.timeMs ?? captured.selection.contactMs;
+        if (timeMs < captured.selection.startMs || timeMs >= captured.selection.endMs) return reject('请选择场记时段内的回拍位置。');
+        const reference = { recordId: prior.id, recordStatus: prior.status, episodeId: source.episodeId, episodeLabel: source.label,
+          projectId: source.projectId, standIn: captured.selection.standIn ?? null, reason: captured.reason, wroteProject: false };
+        const current = await readPinned(source);
+        if (!current) return ok({ ...reference, locationStatus: 'source-unavailable' });
+        const location = locateSavedAssembly(current.project, captured.selection, timeMs);
+        if (!location) return ok({ ...reference, locationStatus: 'location-unavailable' });
+        const shot = current.project.shots.find(row => row.id === location.shotId)!;
+        const evidenceStatus = savedAssemblyEvidence(current.project, shot) !== captured.projection.evidenceHash ? 'changed'
+          : await verifySavedAssemblyMedia(current.project, current.root, shot.id) ? 'matching' : 'media-unavailable';
+        if (current.version !== await projectFileVersion(current.root).catch(() => undefined) || (workbench && !matchedEditor(workbench)))
+          return reject('核对期间工程已变更，请重试。');
+        return ok({ ...reference, locationStatus: 'located', location, evidenceStatus, requiresMatchingOpenProject: true });
+      }
       if (command.action === 'observe-assembly') {
         const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
         const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
@@ -770,7 +886,28 @@ export function createDesktopAutomationSeries(options: {
       if (previousCount !== series.facts.length) await save(store, workbench);
       return ok({ factId: command.factId, withdrawn: previousCount !== series.facts.length });
     }
-    if (command.action === 'query') return query(series, command);
+    if (command.action === 'query') {
+      const result = await query(series, command);
+      return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
+    }
+    if (command.action === 'reject-style-suggestion') {
+      const candidates = new Map<string, { key: string; witnesses: string[] }>();
+      const checked = await query(series, { name: command.name, action: 'query', seriesId: series.id,
+        episodeId: command.episodeId, recommendResources: true, recommendationStyle: command.recommendationStyle, limit: 24 }, candidates);
+      const candidate = candidates.get(command.reviewToken);
+      if (!checked.ok || !candidate) return reject('建议或证据已变化，请刷新后再决定。');
+      const rejections = series.styleRejections ??= [];
+      const prior = rejections.find(({ key }) => key === candidate.key);
+      if (prior) prior.witnesses = [...new Set([...prior.witnesses, ...candidate.witnesses])];
+      else rejections.push(candidate);
+      await save(store, workbench);
+      return ok({ status: 'rejected', episodeId: command.episodeId, affectsSavedProjects: false });
+    }
+    if (command.action === 'search-performances') {
+      const result = await searchPerformances(series, command);
+      return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
+    }
+    if (command.action === 'observe-performance') return observePerformance(series, command, workbench);
     if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff')
       return performanceHandoff(series, command);
     if (command.action === 'locate-evidence' || command.action === 'observe-evidence') {
@@ -799,11 +936,20 @@ export function createDesktopAutomationSeries(options: {
       const resource = series.resources.find(item => item.id === command.resourceRecordId);
       if (!resource) return reject('The selected resource provenance record was not found.');
       const episode = series.episodes.find(item => item.episodeId === resource.episodeId)!;
-      const verified = await verify(episode);
+      const pinned = resource.kind === 'character-action' ? await pinnedPerformanceEpisode(episode) : undefined;
+      const verified = pinned ?? await verify(episode);
       if (verified.status !== 'verified') return ok({ evidenceStatus: verified.status });
       if (resourceEvidence(verified.project, resource).status !== 'verified') return ok({ evidenceStatus: 'stale' });
       const targetEpisode = command.target && series.episodes.find(item => item.episodeId === command.target!.episodeId);
       const targetCheck = targetEpisode && (targetEpisode === episode ? verified : await verify(targetEpisode));
+      if (resource.kind === 'character-action') {
+        if (pinned?.status !== 'verified' || command.target && targetCheck?.status !== 'verified') return ok({ evidenceStatus: 'not-approved' });
+        const current = await latestPerformanceSeries(command.seriesId,
+          async () => pinned.version === await projectFileVersion(pinned.root).catch(() => undefined));
+        const record = current?.resources.find(row => row.id === resource.id && row.episodeId === episode.episodeId);
+        if (!current || !record || !historicalScopeUnchanged(current, targetEpisode ?? episode, episode, resource) ||
+            !borrowableAction(verified.project, record, targetEpisode?.episodeId)) return ok({ evidenceStatus: 'not-approved' });
+      }
       const target = command.target && (targetCheck && targetCheck.status === 'verified'
         ? borrowedTarget(targetCheck.project, command.target.characterId, verified.project, resource)
         : { status: targetCheck?.status ?? 'unavailable' });
@@ -899,7 +1045,7 @@ export function createDesktopAutomationSeries(options: {
         const scope = command.action === 'approve-resource' ? command.approval.scope : undefined;
         if (scope?.kind === 'work' && !series.episodes.some(item => item.episodeId === scope.episodeId)) return reject('Approval scope must identify a linked work.');
         const episode = series.episodes.find(item => item.episodeId === resource.episodeId);
-        const saved = episode && await verify(episode);
+        const saved = episode && await pinnedPerformanceEpisode(episode);
         const reviewed = command.action === 'review-performance' ? resource.selection : command.approval.performance;
         if (resource.selection && !samePerformance(resource.selection, reviewed)) return reject('Review the exact recorded selection before approving.');
         if (!saved || saved.status !== 'verified' || resourceEvidence(saved.project, resource).status !== 'verified') {
@@ -911,15 +1057,20 @@ export function createDesktopAutomationSeries(options: {
           return reject('The approved occurrence no longer matches the current saved and open performance.');
         }
         const definitionHash = resource.sourcePin?.definitionHash;
+        const shot = reviewed && saved.project.shots.find(row => row.id === reviewed.shotId);
+        const sceneContextHash = shot && (command.action === 'review-performance' || command.expectedSceneContextHash)
+          ? approvedSceneEvidence(saved.project, shot, saved.version) : undefined;
         if (command.action === 'review-performance') {
           if (!performanceHash || !definitionHash) return reject('Record a formal saved occurrence before reviewing.');
-          return ok({ resourceRecordId: resource.id, selection: reviewed, definitionHash, performanceHash });
+          return ok({ resourceRecordId: resource.id, selection: reviewed, definitionHash, performanceHash, sceneContextHash });
         }
         if ((command.expectedDefinitionHash && command.expectedDefinitionHash !== definitionHash) ||
           (reviewed && (command.expectedPerformanceHash !== performanceHash || command.expectedDefinitionHash !== definitionHash))) {
           return reject('The saved resource or occurrence changed since it was reviewed.');
         }
-        const approval = { ...command.approval, performanceHash };
+        if (command.expectedSceneContextHash && command.expectedSceneContextHash !== sceneContextHash)
+          return reject('整镜上下文已变化，请重新查看后再允许回看。');
+        const approval = { ...command.approval, performanceHash, sceneContextHash: command.expectedSceneContextHash };
         const match = (row: Approval) => sameScope(row.scope, approval.scope) && row.performance?.usage === approval.performance?.usage;
         const prior = approval.performance ? resource.scopedApprovals?.find(match) : resource.approval;
         if (fingerprint(prior ?? null) !== fingerprint(approval)) {
@@ -1019,7 +1170,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function observeSaved(episode: Episode, request: { jobId: string; shotId: string; timeMs: number },
-    matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>): Promise<DesktopAutomationResult> {
+    matchEvidence?: (project: Project, root: string) => boolean | Promise<boolean>, authorizationKey?: string): Promise<DesktopAutomationResult> {
     if (!options.frameObservation) {
       return { ok: false, code: 'UNAVAILABLE', message: 'The formal frame renderer is unavailable.' };
     }
@@ -1034,16 +1185,225 @@ export function createDesktopAutomationSeries(options: {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'The saved project changed while loading the historical frame.' };
     }
     const shot = pinned.project.shots.find(item => item.id === request.shotId);
-    if (!shot || request.timeMs >= shot.durationMs) return reject('Choose a shot and time inside the saved episode.');
+    if (!shot || request.timeMs >= shot.durationMs) return authorizationKey
+      ? { ok: false, code: 'REVISION_CONFLICT', message: '已认可的保存位置已变化，请重新查找。' }
+      : reject('Choose a shot and time inside the saved episode.');
     if (matchEvidence && !await matchEvidence(pinned.project, root)) {
       return { ok: false, code: 'REVISION_CONFLICT', message: 'Saved frame evidence is stale; recapture it explicitly before observing.' };
     }
-    if (version !== await projectFileVersion(root).catch(() => undefined)) return reject('画面核对期间工程发生变化。');
+    if (version !== await projectFileVersion(root).catch(() => undefined)) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: '画面核对期间工程发生变化。' };
+    }
     if (options.exportUsesJobId?.(request.jobId)) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
     return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
-      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs });
+      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs,
+      ...(authorizationKey && matchEvidence && { authorization: { key: authorizationKey,
+        isCurrent: async () => {
+          const current = await pinnedPerformanceEpisode(episode);
+          return current.status === 'verified' && samePath(current.root, root) && current.version === version &&
+            await matchEvidence(current.project, root);
+        } } }) });
+  }
+
+  function approvedSceneEvidence(project: Project, shot: Project['shots'][number], version: string) {
+    return fingerprint([version, savedAssemblyEvidence(project, shot)]);
+  }
+
+  function scopedApproval(scope: Approval['scope'], targetId?: string) {
+    return scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetId;
+  }
+
+  function searchableApprovals(resource: Resource, targetId?: string) {
+    if (!resource.sourcePin || resource.kind !== 'character-action' ||
+        resource.recommendationExclusions?.some(scope => scopedApproval(scope, targetId))) return [];
+    return approvalsOf(resource).flatMap(approval => {
+      const range = approval.performance;
+      const hash = approval.performanceHash;
+      return range?.usage === 'example' && hash && scopedApproval(approval.scope, targetId)
+        ? [{ approval, range, hash }] : [];
+    });
+  }
+  type SearchableApproval = ReturnType<typeof searchableApprovals>[number];
+
+  function savedPerformanceToken(inSeries: Series, target: Episode, episode: Episode, resource: Resource,
+    approved: SearchableApproval, version: string) {
+    return fingerprint([inSeries.id, target.episodeId, target.projectId, episode.episodeId, episode.projectId,
+      resource.id, resource.sourcePin, approvalContent(approved.approval), version]);
+  }
+
+  async function pinnedPerformanceEpisode(episode: Episode) {
+    const root = await realpath(episode.projectRoot).catch(() => undefined);
+    const before = root && await projectFileVersion(root).catch(() => undefined);
+    const verified = await verify(episode);
+    if (verified.status !== 'verified') return verified;
+    return before && verified.root === root && before === await projectFileVersion(root).catch(() => undefined)
+      ? { ...verified, version: before } : { status: 'unavailable' as const };
+  }
+
+  /** Check the exact evidence of all returned rows together after their reads, not per source in isolation. */
+  async function currentPresentations(records: readonly PerformancePresentation[]) {
+    if (!records.length) return new Set<PerformancePresentation>();
+    const sources = new Set(records.flatMap(row => row.saved ? [row.saved.root] : []));
+    const check = async () => {
+      const precedingWrites = tail;
+      await precedingWrites;
+      const latest = await read();
+      const versions = new Map(await Promise.all([...sources].map(async root =>
+        [root, await projectFileVersion(root).catch(() => undefined)] as const)));
+      return tail === precedingWrites ? { latest, versions } : undefined;
+    };
+    const settled = await check() ?? await check();
+    if (!settled) return new Set<PerformancePresentation>();
+    const { latest, versions } = settled;
+    const series = new Map(latest.series.map(row => [row.id, row]));
+    return new Set(records.filter(({ seriesId, work, episode, resource, saved }) => {
+      if (saved && versions.get(saved.root) !== saved.version) return false;
+      const current = series.get(seriesId);
+      const linked = (expected: Episode) => current?.episodes.some(row => row.episodeId === expected.episodeId &&
+        row.projectId === expected.projectId && samePath(row.projectRoot, expected.projectRoot) && row.label === expected.label);
+      const record = current?.resources.find(row => row.id === resource.id && row.episodeId === episode.episodeId);
+      return !!record && linked(work) && linked(episode) && fingerprint(record) === fingerprint(resource);
+    }));
+  }
+
+  async function latestPerformanceSeries(seriesId: string, sourceStillCurrent?: () => Promise<boolean>) {
+    const precedingWrites = tail;
+    await precedingWrites;
+    const latest = await read();
+    if (sourceStillCurrent && !await sourceStillCurrent()) return undefined;
+    return tail === precedingWrites ? latest.series.find(item => item.id === seriesId) : undefined;
+  }
+
+  async function searchPerformances(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'search-performances' }>): Promise<DesktopAutomationResult> {
+    const target = inSeries.episodes.find(row => row.episodeId === command.episodeId);
+    if (!target || (await verify(target)).status !== 'verified') return reject('请选择可核对的已关联分集。');
+    const fold = (text: string) => text.normalize('NFKC').toLowerCase();
+    const terms = command.terms.map(fold);
+    const matches = (labels: string[]) => terms.every(term => labels.some(value => fold(value).includes(term)));
+    const byEpisode = new Map(inSeries.episodes.map(episode => [episode.episodeId, episode]));
+    const authorized = inSeries.resources.flatMap(resource => {
+      const episode = byEpisode.get(resource.episodeId);
+      const approvals = searchableApprovals(resource, target.episodeId);
+      return episode && approvals.length ? [{ episode, resource, approvals }] : [];
+    });
+    const sourceOffset = command.sourceOffset ?? 0;
+    const sourceIds = [...new Set(authorized.map(row => row.episode.episodeId))].sort();
+    const window = new Set(sourceIds.slice(sourceOffset, sourceOffset + 24));
+    const nextSourceOffset = sourceOffset + window.size < sourceIds.length ? sourceOffset + window.size : null;
+    const pins = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+    const rows: SeriesPerformanceSearchRow[] = [];
+    const offset = command.offset ?? 0;
+    const pageSize = 12;
+    let found = 0;
+    const shown: PerformancePresentation[] = [];
+    const finish = async (nextOffset: number | null) => {
+      const allowed = await currentPresentations(shown);
+      return ok({ rows: rows.filter((_, index) => allowed.has(shown[index]!)), nextOffset, sourceOffset, nextSourceOffset });
+    };
+    for (const { episode, resource, approvals } of authorized) {
+      if (!window.has(episode.episodeId)) continue;
+      let pending = pins.get(episode.episodeId);
+      if (!pending) {
+        pending = pinnedPerformanceEpisode(episode);
+        pins.set(episode.episodeId, pending);
+      }
+      const verified = await pending;
+      for (const approved of approvals) {
+        const { approval, range, hash } = approved;
+        const baseRow = { sourceEpisodeId: episode.episodeId, episodeLabel: episode.label, projectId: episode.projectId,
+          resourceRecordId: resource.id, sourceRecordedAt: resource.sourcePin!.projectUpdatedAt,
+          scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const };
+        const labels = [episode.label];
+        let status: SeriesPerformanceSearchRow['status'] = verified.status;
+        let source: SeriesPerformanceSearchRow['source'];
+        if (verified.status === 'verified' && 'project' in verified) {
+          const { project } = verified;
+          const shot = project.shots.find(item => item.id === range.shotId);
+          const layer = shot?.layers.find(item => item.id === range.layerId);
+          const actorId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+          const actor = project.characters.find(item => item.id === actorId);
+          const action = actor?.actions?.find(item => item.id === resource.resourceId);
+          if (!shot || !layer || !actor || !action ||
+              resourceEvidence(project, resource).status !== 'verified' || performanceEvidence(project, resource, range) !== hash) status = 'stale';
+          else {
+            const identities = matchingCharacterBindings(inSeries.bindings, episode.episodeId, actor.id, layer.id)
+              .map(({ identityId, label }) => ({ identityId, label }));
+            labels.push(shot.name, layer.name, actor.name, action.name, ...identities.map(item => item.label));
+            const { shotId, layerId, eventId, startMs, endMs } = range;
+            source = { currentSavedAt: project.updatedAt, shotName: shot.name, layerName: layer.name, actorName: actor.name, characterId: actor.id,
+              actionName: action.name, identities, startMs, endMs,
+              expressionEventCount: shot.timelineEvents.filter(event => event.type === 'expression' && event.layerId === layer.id &&
+                event.startMs < endMs && event.endMs > startMs).length };
+            if (approval.sceneContextHash && approval.sceneContextHash === approvedSceneEvidence(project, shot, verified.version)) {
+              source.context = { manualCameraAtStart: evaluateManualCamera(shot, startMs),
+                authoredAudio: shot.audioClips.filter(clip => clip.startMs < endMs && clip.endMs > startMs).slice(0, 12)
+                  .map(clip => ({ clipId: clip.id, name: clip.name, role: clip.role, muted: !!clip.muted || clip.volume === 0 })),
+                occurrence: { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+                  token: savedPerformanceToken(inSeries, target, episode, resource, approved, verified.version) } };
+            }
+          }
+        }
+        // A failed occurrence may only contribute the explicitly retained
+        // method text, never the old source's purpose, conditions or locators.
+        const purpose = status === 'verified' ? range.purpose ?? '' : '';
+        const conditions = status === 'verified' ? range.conditions : '';
+        const reason = (status === 'verified' ? approval.note : retainablePerformanceNote(approval)) ?? '';
+        if (status !== 'verified' && !reason) continue;
+        if (!matches([...labels, purpose, reason, conditions])) continue;
+        if (found++ < offset) continue;
+        if (rows.length >= pageSize) return finish(offset + pageSize);
+        shown.push({ seriesId: inSeries.id, work: target, episode, resource,
+          ...(source && verified.status === 'verified' && { saved: { root: verified.root, version: verified.version } }) });
+        rows.push({ ...baseRow, purpose, reason, conditions, status, ...(source ? { source } : {}) });
+      }
+    }
+    return finish(null);
+  }
+
+  async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
+    workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
+    const selected = command.occurrence;
+    const seriesId = inSeries.id;
+    if (command.timeMs < selected.startMs || command.timeMs >= selected.endMs)
+      return reject('请选择保存片段范围内的时刻。');
+    const target = inSeries.episodes.find(item => item.episodeId === command.episodeId);
+    const episode = inSeries.episodes.find(item => item.episodeId === selected.sourceEpisodeId);
+    if (!target || !episode || (await verify(target)).status !== 'verified')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '已关联分集或保存来源已变化，请重新查找。' };
+    const matchSavedApproval = async (project: Project, root: string) => {
+      if (workbench && !matchedEditor(workbench)) return false;
+      const version = await projectFileVersion(root).catch(() => undefined);
+      const shot = project.shots.find(row => row.id === selected.shotId);
+      if (!version || !shot || !await verifySavedAssemblyMedia(project, root, selected.shotId)) return false;
+      // Read the latest authority after the media check. Workbench still reads
+      // can wait; previous approval must not outlive an intervening withdrawal.
+      const current = await latestPerformanceSeries(seriesId,
+        async () => version === await projectFileVersion(root).catch(() => undefined));
+      const currentTarget = current?.episodes.find(item => item.episodeId === target.episodeId);
+      const currentSource = current?.episodes.find(item => item.episodeId === episode.episodeId);
+      const resource = current?.resources.find(item => item.id === selected.resourceRecordId && item.episodeId === episode.episodeId);
+      if (!current || !currentTarget || currentTarget.projectId !== target.projectId || !samePath(currentTarget.projectRoot, target.projectRoot) ||
+          !currentSource || currentSource.projectId !== episode.projectId || !samePath(currentSource.projectRoot, root) || !resource ||
+          (workbench && !matchedEditor(workbench)) || resourceEvidence(project, resource).status !== 'verified') return false;
+      const sceneContextHash = approvedSceneEvidence(project, shot, version);
+      return searchableApprovals(resource, currentTarget.episodeId).some(approved =>
+        approved.approval.sceneContextHash === sceneContextHash && samePerformance(approved.range, selected) &&
+        performanceEvidence(project, resource, approved.range) === approved.hash &&
+        savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);
+    };
+    const observed = await observeSaved(episode, { shotId: selected.shotId, timeMs: command.timeMs, jobId: command.jobId },
+      matchSavedApproval, selected.token);
+    if (!workbench || !observed.ok) return observed;
+    const png = await options.frameObservation?.readSavedStill?.(command.jobId);
+    if (!matchedEditor(workbench)) return { ok: false, code: 'STALE_SESSION', message: '工程已切换，重新打开场记。' };
+    const current = await pinnedPerformanceEpisode(episode);
+    if (current.status !== 'verified' || !await matchSavedApproval(current.project, current.root)) {
+      return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' };
+    }
+    if (!png) return reject('保存的画面暂不可用，仍可阅读获准说明。');
+    return ok({ png });
   }
 
   async function performanceHandoff(series: Series, command: Extract<DesktopSeriesCommand,
@@ -1130,7 +1490,8 @@ export function createDesktopAutomationSeries(options: {
     return ok({ rows, includesMedia: false, wroteProject: false });
   }
 
-  async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>) {
+  async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>,
+    rejectionCandidates?: Map<string, { key: string; witnesses: string[] }>): Promise<DesktopAutomationResult> {
     const current = series.episodes.find(item => item.episodeId === command.episodeId);
     if ((command.episodeId || command.openingShotId) && !current) return reject('The requested episode is not linked.');
     const previous = current ? series.episodes.filter(item => item.episodeId !== current.episodeId && item.story.end <= (command.storyTime ?? current.story.start))
@@ -1155,7 +1516,7 @@ export function createDesktopAutomationSeries(options: {
     ).sort((a, b) => b.context.story.start - a.context.story.start || a.id.localeCompare(b.id));
     const offset = command.offset ?? 0;
     const page = relevant.slice(offset, offset + (command.limit ?? 12));
-    const examined = new Map<string, ReturnType<typeof verify>>();
+    const examined = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
     const groups = new Map<string, Fact[]>();
     for (const fact of relevant) {
       const key = peerKey(fact);
@@ -1173,7 +1534,7 @@ export function createDesktopAutomationSeries(options: {
         let check = examined.get(episode.episodeId);
         // Bound peer verification for this request; do not scan unopened historical projects.
         if (!check && examined.size >= 24) return { status: 'unavailable' };
-        if (!check) examined.set(episode.episodeId, check = verify(episode));
+        if (!check) examined.set(episode.episodeId, check = pinnedPerformanceEpisode(episode));
         const verified = await check;
         if (verified.status !== 'verified') return { status: verified.status };
         const binding = matchingEvidenceBinding(verified.project, series.bindings, context.episodeId, context.identityId, state.evidence);
@@ -1218,6 +1579,20 @@ export function createDesktopAutomationSeries(options: {
         peerComparisonTruncated: peers.length > 24, projectId: episode.projectId });
     }
     const resources = [];
+    const visiblePerformanceRecords = new Map<string, PerformancePresentation>();
+    const livePresentations = new Map<string, PerformancePresentation>();
+    const retainedPresentations = new Map<string, PerformancePresentation>();
+    const remember = (resource: Resource, episode: Episode,
+      source?: Awaited<ReturnType<typeof pinnedPerformanceEpisode>>) => {
+      const records = source?.status === 'verified' ? livePresentations : retainedPresentations;
+      let presentation = records.get(resource.id);
+      if (!presentation) {
+        presentation = { seriesId: series.id, work: current ?? episode, episode, resource,
+          ...(source?.status === 'verified' && { saved: { root: source.root, version: source.version } }) };
+        records.set(resource.id, presentation);
+      }
+      return presentation;
+    };
     let resourceNextOffset: number | null = null;
     if (command.resourceStatus || command.resourceRecordId) {
       const relevantResources = series.resources.filter(item =>
@@ -1228,7 +1603,7 @@ export function createDesktopAutomationSeries(options: {
       for (const resource of pageResources) {
         const episode = byEpisode.get(resource.episodeId)!;
         let check = examined.get(episode.episodeId);
-        if (!check) examined.set(episode.episodeId, check = verify(episode));
+        if (!check) examined.set(episode.episodeId, check = pinnedPerformanceEpisode(episode));
         const verified = await check;
         const source = verified.status === 'verified' && resourceEvidence(verified.project, resource);
         const evidenceStatus = source ? source.status : verified.status;
@@ -1237,14 +1612,73 @@ export function createDesktopAutomationSeries(options: {
           const targetEpisode = byEpisode.get(use.episodeId);
           if (!targetEpisode) { actualUses.push({ ...use, evidenceStatus: 'unavailable' }); continue; }
           let targetCheck = examined.get(use.episodeId);
-          if (!targetCheck && examined.size < 24) examined.set(use.episodeId, targetCheck = verify(targetEpisode));
+          if (!targetCheck && examined.size < 24) examined.set(use.episodeId, targetCheck = pinnedPerformanceEpisode(targetEpisode));
           const target = await targetCheck;
           const actual = verified.status === 'verified' && target?.status === 'verified' &&
             savedActionUse(target.project, verified.project, resource, { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId });
           actualUses.push({ ...use, evidenceStatus: target?.status !== 'verified' ? target?.status ?? 'unavailable' :
             verified.status !== 'verified' ? verified.status : actual && actual.definitionHash === use.definitionHash ? 'verified' : 'stale' });
         }
-        resources.push({ ...resource, approval: resource.approval ?? resource.scopedApprovals?.[0], status: statusOf(resource), statusSource: 'explicit-record', projectId: episode.projectId,
+        const verifiedApproval = (row: Approval, pinned: Resource) => verified.status === 'verified' &&
+          resourceEvidence(verified.project, pinned).status === 'verified' && (!row.performance ||
+            row.performanceHash && performanceEvidence(verified.project, pinned, row.performance) === row.performanceHash);
+        const performanceResource = resource.kind === 'character-action';
+        const receiving = performanceResource && current && current.episodeId !== resource.episodeId;
+        const activeApprovals = performanceResource
+          ? approvalsOf(resource).filter(row => matchesRecommendationScope(row.scope, command) && verifiedApproval(row, resource)) : [];
+        const displayApproval = <T extends Approval>(row: T, pinned = resource) => {
+          if (pinned.kind !== 'character-action') return row;
+          const range = row.performance;
+          const inScope = matchesRecommendationScope(row.scope, command);
+          // A superseded reason can belong to a live review only while the
+          // exact range, source version, scope and usage are still approved.
+          const reviewable = !('outcome' in row) ? activeApprovals.includes(row) : row.outcome === 'superseded' &&
+            fingerprint(pinned.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null) &&
+            activeApprovals.some(active => sameScope(active.scope, row.scope) &&
+              samePerformance(active.performance, range) && active.performance?.usage === range?.usage &&
+              active.performanceHash === row.performanceHash) && verifiedApproval(row, pinned);
+          if (inScope && reviewable) return row;
+          const allowedText = inScope && retainablePerformanceNote(row);
+          // The receiving episode can see the outcome and any explicitly
+          // retained text. Names and the original review belong to the source.
+          if (receiving) return {
+            ...('outcome' in row && { outcome: row.outcome }),
+            ...(allowedText && { note: allowedText, scope: row.scope }),
+          };
+          const { note, ...record } = row;
+          void note;
+          if (!range) return record;
+          const { comparisonId, purpose, styleChoice, ...review } = range;
+          void comparisonId; void purpose;
+          return { ...record, ...(allowedText && { note: allowedText }), performance: { ...review, conditions: '',
+            ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
+        };
+        if (performanceResource) visiblePerformanceRecords.set(resource.id, remember(resource, episode, verified));
+        const { comparisonId: _draftComparison, ...position } = resource.selection ?? {};
+        void _draftComparison;
+        const selectedApprovals = activeApprovals.filter(row => samePerformance(row.performance, resource.selection));
+        const published = selectedApprovals.find(row => row.scope.kind === 'work') ?? selectedApprovals[0];
+        const scopedApprovals = receiving ? resource.scopedApprovals?.filter(row => activeApprovals.includes(row) ||
+          (matchesRecommendationScope(row.scope, command) && retainablePerformanceNote(row))) : resource.scopedApprovals;
+        const approval = published ?? activeApprovals[0] ?? (receiving ? undefined : resource.approval) ?? scopedApprovals?.[0];
+        const comparisonId = published?.performance?.comparisonId;
+        const { id, episodeId, resourceId, kind, sourcePin } = resource;
+        // A withdrawn range remains auditable only for its original audience.
+        // Saving a different selection must not publish even its source position.
+        const visibleSelection = resource.selection && (!receiving || published || resource.approvalHistory?.some(row =>
+          matchesRecommendationScope(row.scope, command) && samePerformance(row.performance, resource.selection) &&
+          fingerprint(row.sourcePin) === fingerprint(sourcePin ?? null))) ? resource.selection : undefined;
+        const pin = sourcePin?.location && (!visibleSelection || sourcePin.location.shotId !== visibleSelection.shotId ||
+          sourcePin.location.timeMs < visibleSelection.startMs || sourcePin.location.timeMs >= visibleSelection.endMs)
+          ? { projectId: sourcePin.projectId, projectUpdatedAt: sourcePin.projectUpdatedAt, definitionHash: sourcePin.definitionHash } : sourcePin;
+        resources.push({ ...(receiving ? { id, episodeId, resourceId, kind, sourcePin: pin } : resource),
+          ...(performanceResource && { suitability: published ? reviewedSuitability(published) : '',
+            ...(visibleSelection && { selection: { ...position, ...(comparisonId && { comparisonId }) } }) }),
+          approval: approval && displayApproval(approval),
+          ...(scopedApprovals && { scopedApprovals: scopedApprovals.map(row => displayApproval(row)) }),
+          ...(resource.approvalHistory && { approvalHistory: resource.approvalHistory.map(row =>
+            displayApproval(row, { ...resource, sourcePin: row.sourcePin })) }),
+          status: statusOf(resource), statusSource: 'explicit-record', projectId: episode.projectId,
           evidenceStatus, name: source && source.status === 'verified' ? source.resource.name : null, actualUses,
           useStatus: actualUses.length ? 'recorded-from-native' : resource.status === 'used' ? 'declared-only' : 'not-recorded' });
       }
@@ -1254,45 +1688,81 @@ export function createDesktopAutomationSeries(options: {
     const recommendations: Recommendation[] = [];
     const counterexamples: Recommendation[] = [];
     const excludedRecommendations: Recommendation[] = [];
-    // Collect only exact, presently verified style-scoped source evidence.
-    // Different resource labels can refer to the same saved occurrence.
+    // Style decisions must not depend on the fact/resource display page or whichever saved project was opened first.
     const style = command.recommendResources && current ? command.recommendationStyle : undefined;
     type StyleEvidence = SeriesStyleSuggestion['examples'][number];
-    type StyleEvidenceGroup = Map<string, StyleEvidence>;
-    const styleGroups = new Map<string, { head: Omit<SeriesStyleSuggestion, 'examples' | 'counterexamples' | 'constraints'>;
-      examples: StyleEvidenceGroup; counterexamples: StyleEvidenceGroup; constraints: StyleEvidenceGroup }>();
-    const collectStyle = (resource: Resource, approval: Approval) => {
-      const performance = approval.performance;
-      const choice = performance?.styleChoice;
-      if (!style || approval.scope.kind !== 'style' || approval.scope.label !== style || !performance || !choice?.purpose || !approval.note) return;
-      const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
-      const key = JSON.stringify([comparable(choice.purpose), comparable(performance.conditions)]);
-      let group = styleGroups.get(key);
-      if (!group) {
-        if (styleGroups.size >= 24) return;
-        group = { head: { status: 'pending-review', style, purpose: choice.purpose, conditions: performance.conditions },
-          examples: new Map(), counterexamples: new Map(), constraints: new Map() };
-        styleGroups.set(key, group);
+    type StyleEvidenceGroup = Map<string, { display: StyleEvidence; version: string }>;
+    const styleGroups = new Map<string, { head: Omit<SeriesStyleSuggestion, 'examples' | 'counterexamples' | 'constraints' | 'reviewToken'>;
+      examples: StyleEvidenceGroup; counterexamples: StyleEvidenceGroup; constraints: StyleEvidenceGroup; declared: Set<string> }>();
+    const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
+    const styleGroupKey = (purpose: string, conditions: string) => JSON.stringify([comparable(purpose), comparable(conditions)]);
+    const styleOccurrence = (episodeId: string, performance: NonNullable<Approval['performance']>) =>
+      JSON.stringify([episodeId, performance.shotId, performance.layerId, performance.eventId]);
+    const styleEvidence = style ? series.resources.flatMap(resource => !resource.sourcePin || !byEpisode.has(resource.episodeId) ? [] :
+      approvalsOf(resource).flatMap(approval => {
+        const performance = approval.performance;
+        const choice = performance?.styleChoice;
+        return approval.scope.kind === 'style' && approval.scope.label === style && performance && choice?.purpose && approval.note ?
+          [{ resource, approval, performance, choice, purpose: choice.purpose, reason: approval.note }] : [];
+      })).sort((a, b) => (byEpisode.get(a.resource.episodeId)!.productionOrder - byEpisode.get(b.resource.episodeId)!.productionOrder) ||
+        a.performance.startMs - b.performance.startMs || a.resource.id.localeCompare(b.resource.id)) : [];
+    const styleSources = new Set(styleEvidence.map(({ resource }) => resource.episodeId));
+    const styleSourceLimit = 24;
+    const styleOverflow = styleSources.size > styleSourceLimit;
+    // Never reject or rebuild from an arbitrary subset: an old occurrence from outside that subset could look new later.
+    const styleChecked = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+    if (style && !styleOverflow) {
+      for (const { resource, approval, performance, choice, purpose, reason } of styleEvidence) {
+        const key = styleGroupKey(purpose, performance.conditions);
+        let group = styleGroups.get(key);
+        if (!group) {
+          group = { head: { status: 'pending-review', style, purpose, conditions: performance.conditions },
+            examples: new Map(), counterexamples: new Map(), constraints: new Map(), declared: new Set() };
+          styleGroups.set(key, group);
+        }
+        const occurrence = styleOccurrence(resource.episodeId, performance);
+        // An old source coming back online or an excluded record being restored isn't a new choice.
+        group.declared.add(occurrence);
+        if (resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command))) continue;
+        let check = styleChecked.get(resource.episodeId);
+        if (!check) {
+          check = examined.get(resource.episodeId) ?? pinnedPerformanceEpisode(byEpisode.get(resource.episodeId)!);
+          styleChecked.set(resource.episodeId, check);
+        }
+        const verified = await check;
+        if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified' ||
+            !approval.performanceHash || approval.performanceHash !== performanceEvidence(verified.project, resource, performance)) continue;
+        const bucket = choice.motive === 'constraint' ? 'constraints' : performance.usage === 'counterexample' ? 'counterexamples' : 'examples';
+        if (group[bucket].has(occurrence)) continue;
+        const display = { resourceRecordId: resource.id, episodeId: resource.episodeId,
+          shotId: performance.shotId, reason, reasonAuthor: performance.reasonAuthor,
+          ...(choice.exception ? { exception: choice.exception } : {}) };
+        remember(resource, byEpisode.get(resource.episodeId)!, verified);
+        group[bucket].set(occurrence, { display, version: fingerprint([occurrence, display, approval.director,
+          approval.performanceHash, resource.sourcePin?.definitionHash, performance.startMs, performance.endMs]) });
       }
-      const occurrence = JSON.stringify([resource.episodeId, performance.shotId, performance.layerId, performance.eventId]);
-      const bucket = choice.motive === 'constraint' ? 'constraints' : performance.usage === 'counterexample' ? 'counterexamples' : 'examples';
-      if (group[bucket].has(occurrence)) return;
-      group[bucket].set(occurrence, { resourceRecordId: resource.id, episodeId: resource.episodeId,
-        shotId: performance.shotId, reason: approval.note, reasonAuthor: performance.reasonAuthor,
-        ...(choice.exception ? { exception: choice.exception } : {}) });
-    };
+      // A withdrawn/superseded saved choice predates the rejection too. It is
+      // never shown as active evidence and cannot become new by re-approval.
+      for (const resource of series.resources) {
+        for (const archived of resource.approvalHistory ?? []) {
+          const performance = archived.performance;
+          const purpose = performance?.styleChoice?.purpose;
+          if (archived.scope.kind !== 'style' || archived.scope.label !== style || !performance || !purpose) continue;
+          styleGroups.get(styleGroupKey(purpose, performance.conditions))?.declared.add(styleOccurrence(resource.episodeId, performance));
+        }
+      }
+    }
     if (command.recommendResources && current) {
       const limit = command.limit ?? 12;
-      // Explicit style queries scan the same verified set, with bounded result groups.
       for (const resource of series.resources) {
-        if (!style && recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
+        if (recommendations.length >= limit && counterexamples.length >= limit && excludedRecommendations.length >= limit) break;
         const approvals = approvalsOf(resource).filter(approval => matchesRecommendationScope(approval.scope, command));
         if (!approvals.length || !resource.sourcePin) continue;
         const episode = byEpisode.get(resource.episodeId);
         if (!episode) continue;
         let check = examined.get(episode.episodeId);
         if (!check && examined.size >= 24) continue;
-        if (!check) examined.set(episode.episodeId, check = verify(episode));
+        if (!check) examined.set(episode.episodeId, check = styleChecked.get(episode.episodeId) ?? pinnedPerformanceEpisode(episode));
         const verified = await check;
         if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified') continue;
         const excludedInCurrentWork = resource.recommendationExclusions?.some(scope =>
@@ -1308,22 +1778,105 @@ export function createDesktopAutomationSeries(options: {
               performanceEvidence(verified.project, resource, approval.performance));
             if (!approval.performanceHash || approval.performanceHash !== reviewedSelections.get(key)) continue;
           }
-          if (!excluded) collectStyle(resource, approval);
           // A constrained choice is evidence of context, not a reusable style default.
           if (!excluded && approval.performance?.styleChoice?.motive === 'constraint') continue;
           const list = excluded ? excludedRecommendations :
             approval.performance?.usage === 'counterexample' ? counterexamples : recommendations;
-          if (list.length < limit) list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
-            episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork });
+          if (list.length < limit) {
+            remember(resource, episode, verified);
+            list.push({ resourceRecordId: resource.id, resourceId: resource.resourceId,
+              episodeId: resource.episodeId, sourcePin: resource.sourcePin, approval, excludedInCurrentWork });
+          }
         }
       }
     }
-    const styleSuggestions = [...styleGroups.values()].flatMap(({ head, examples, counterexamples, constraints }) => {
-      const independent = [...examples].flatMap(([occurrence, evidence]) =>
-        counterexamples.has(occurrence) || constraints.has(occurrence) ? [] : [evidence]);
-      // Cap the display, never the evidence needed to disqualify an occurrence.
-      return independent.length < 2 ? [] : [{ ...head, examples: independent.slice(0, 12),
-        counterexamples: [...counterexamples.values()].slice(0, 12), constraints: [...constraints.values()].slice(0, 12) }];
+    const retainedMethods: SeriesRetainedMethod[] = [];
+    let retainedNextOffset: number | null = null;
+    if (command.recommendResources && current) {
+      // Scope and explicit retention belong to the director's approved text. Old media access is never inferred from that text.
+      const checked = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+      const selected = new Set<string>();
+      const limit = command.limit ?? 12;
+      const retainedOffset = command.retainedOffset ?? offset;
+      let eligible = 0;
+      records: for (const resource of series.resources) {
+        const episode = byEpisode.get(resource.episodeId);
+        if (!episode) continue;
+        const history = (resource.approvalHistory ?? []).filter(row => row.outcome !== 'superseded').reverse();
+        for (const row of [...approvalsOf(resource), ...history]) {
+          const text = retainablePerformanceNote(row);
+          if (!text || !row.performance || !matchesRecommendationScope(row.scope, command)) continue;
+          const methodKey = fingerprint([resource.id, row.scope, text]);
+          if (selected.has(methodKey)) continue;
+          selected.add(methodKey);
+          if (eligible++ < retainedOffset) continue;
+          if (retainedMethods.length >= limit) {
+            retainedNextOffset = retainedOffset + retainedMethods.length;
+            break records;
+          }
+          let sourceEvidence: SeriesRetainedMethod['sourceEvidence'];
+          if ('outcome' in row) sourceEvidence = row.outcome === 'withdrawn' ? 'withdrawn' : 'stale';
+          else if (resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command))) sourceEvidence = 'excluded';
+          else {
+            let saved = checked.get(resource.episodeId);
+            if (!saved && checked.size < 24) {
+              saved = styleChecked.get(resource.episodeId) ?? examined.get(resource.episodeId) ?? pinnedPerformanceEpisode(episode);
+              checked.set(resource.episodeId, saved);
+            }
+            const source = await saved;
+            if (source?.status === 'verified') remember(resource, episode, source);
+            sourceEvidence = !source ? 'not-checked' : source.status !== 'verified' ? source.status :
+              resourceEvidence(source.project, resource).status !== 'verified' || !row.performanceHash ||
+              performanceEvidence(source.project, resource, row.performance) !== row.performanceHash ? 'stale' : 'verified';
+          }
+          remember(resource, episode);
+          retainedMethods.push({ resourceRecordId: resource.id, sourceEpisodeId: resource.episodeId, scope: row.scope,
+            text, sourceEvidence });
+        }
+      }
+    }
+    // Rejection reconstruction already runs in the write queue. For a read, publish
+    // only proofs that still match after all saved-source and retained-text reads.
+    const valid = rejectionCandidates ? undefined :
+      await currentPresentations([...livePresentations.values(), ...retainedPresentations.values()]);
+    const live = ({ resourceRecordId }: { resourceRecordId: string }) =>
+      !valid || valid.has(livePresentations.get(resourceRecordId)!);
+    if (valid) {
+      for (const group of styleGroups.values()) {
+        for (const bucket of [group.examples, group.counterexamples, group.constraints]) {
+          for (const [occurrence, row] of bucket) {
+            if (!live(row.display)) bucket.delete(occurrence);
+          }
+        }
+      }
+    }
+    const visibleResources = valid ? resources.filter(row =>
+      !visiblePerformanceRecords.has(row.id) || valid.has(visiblePerformanceRecords.get(row.id)!)) : resources;
+    const visibleMethods = (valid ? retainedMethods.filter(row => valid.has(retainedPresentations.get(row.resourceRecordId)!)) : retainedMethods)
+      .map(row => row.sourceEvidence === 'verified' && !live(row) ? { ...row, sourceEvidence: 'stale' as const } : row);
+    const rejections = new Map(series.styleRejections?.map(({ key, witnesses }) => [key, new Set(witnesses)]));
+    const styleSuggestions = [...styleGroups.keys()].sort().flatMap(groupKey => {
+      const { head, examples, counterexamples, constraints, declared } = styleGroups.get(groupKey)!;
+      const independent = [...examples].filter(([occurrence]) =>
+        !counterexamples.has(occurrence) && !constraints.has(occurrence));
+      if (independent.length < 2 || !current) return [];
+      const key = fingerprint([current.episodeId, head.style, groupKey]);
+      const positives = independent.map(([occurrence]) => fingerprint(occurrence)).sort();
+      const denied = rejections.get(key);
+      if (denied && positives.every(witness => denied.has(witness))) return [];
+      // Bind the displayed order too: a changed source order can change which 12 rows were reviewed.
+      const positiveVersions = independent.map(([, evidence]) => evidence.version);
+      const negativeVersions = [...counterexamples.values()].map(evidence => evidence.version);
+      const restrictedVersions = [...constraints.values()].map(evidence => evidence.version);
+      const witnesses = [...declared].map(fingerprint).sort();
+      const reviewToken = fingerprint([series.id, key, head.purpose, head.conditions,
+        positiveVersions, negativeVersions, restrictedVersions, witnesses]);
+      // Retain every reviewed occurrence: removing a conflicting constraint or
+      // reclassifying an old example does not create a new independent choice.
+      rejectionCandidates?.set(reviewToken, { key, witnesses });
+      return [{ ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
+        counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
+        constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
     }).slice(0, command.limit ?? 12);
     const opening = openingResult?.report;
     const describe = (item: Episode) => ({
@@ -1333,8 +1886,11 @@ export function createDesktopAutomationSeries(options: {
     return ok({
       seriesId: series.id, episode: current && describe(current), previousEpisode: previous && describe(previous),
       ...(current ? {} : { episodes: series.episodes.slice(offset, offset + (command.limit ?? 12)).map(describe) }),
-      facts, resources, ...(command.recommendResources ? { recommendations, counterexamples, excludedRecommendations } : {}),
-      ...(style ? { styleSuggestions } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+      facts, resources: visibleResources, ...(command.recommendResources ? {
+        recommendations: recommendations.filter(live), counterexamples: counterexamples.filter(live),
+        excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
+      } : {}),
+      ...(style ? { styleSuggestions, ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 

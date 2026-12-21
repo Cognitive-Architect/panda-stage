@@ -1455,3 +1455,72 @@ it('retains bounded Muse evidence through formal Genesis save and reopens versio
     } });
   } finally { editorProjectStore.clear(); }
 });
+
+it('guards an authored hit or miss in all three adaptation modes, with no unannotated guess', async () => {
+  const { root, projects, scripts, sync, capture } = await harness(undefined, false, editorProjectStore);
+  try {
+    const before = capture();
+    const at = { chapter: '第六场', start: 1, end: 1 };
+    const adaptation = { workId: randomUUID(), version: 'v1', title: '动作对照', readThrough: at };
+    const request = (original: 'hit' | 'miss', candidate: 'hit' | 'miss' | undefined, mode?: string, mustKeep?: true) =>
+      GenesisScriptPlanRequestSchema.parse({ ...before, script: TWO_SHOTS, adaptation: { ...adaptation, mode,
+        excerpts: [{ key: 'result', at, text: original === 'hit' ? '小渔踢中了。' : '小渔一脚踢空。' }],
+        links: [{ block: 1, sourceKeys: ['result'], action: 'adapt', reason: '可调整机位',
+          actionOutcome: { label: '踢击结果', original, candidate, mustKeep } }],
+      } });
+    const locked = [
+      request('hit', 'miss', 'faithful'), request('hit', 'miss'), request('miss', 'hit', 'compressed'),
+      request('miss', 'hit', 'free', true), request('hit', undefined, 'faithful'),
+    ];
+    for (const input of locked) {
+      const plan = scripts.plan(input);
+      if (!plan.ok) throw new Error(plan.message);
+      expect(plan.plan.adaptationPreview?.outcomeChecks).toMatchObject([{ blocksCommit: true,
+        original: input.adaptation!.links[0]!.actionOutcome!.original, basis: 'authored-outcome-only' }]);
+      expect(await scripts.commit({ ...before, token: plan.token, allowPartialConfirm: true }))
+        .toMatchObject({ ok: false, message: expect.stringContaining('必须保留') });
+      expect(capture().project).toEqual(before.project);
+    }
+    const free = scripts.plan(request('hit', 'miss', 'free'));
+    if (!free.ok) throw new Error(free.message);
+    expect(free.plan.adaptationPreview?.outcomeChecks).toMatchObject([{ status: 'changed', blocksCommit: false }]);
+    const noEvidence = scripts.plan(GenesisScriptPlanRequestSchema.parse({ ...before, script: TWO_SHOTS, adaptation: {
+      ...adaptation, excerpts: [{ key: 'result', at, text: '小渔一脚踢空。' }],
+    } }));
+    if (!noEvidence.ok) throw new Error(noEvidence.message);
+    expect(noEvidence.plan.adaptationPreview?.outcomeChecks).toEqual([]);
+    const kept = request('miss', 'miss');
+    const duplicate = kept.adaptation!.links[0]!;
+    const twoActions = GenesisScriptPlanRequestSchema.parse({ ...kept, adaptation: {
+      ...kept.adaptation!, links: [duplicate, { ...duplicate,
+        actionOutcome: { ...duplicate.actionOutcome!, label: '第二次踢击' } }],
+    } });
+    const multiple = scripts.plan(twoActions);
+    if (!multiple.ok) throw new Error(multiple.message);
+    expect(multiple.plan.adaptationPreview?.outcomeChecks.map(row => row.label)).toEqual(['踢击结果', '第二次踢击']);
+    expect(GenesisScriptPlanRequestSchema.safeParse({ ...kept, adaptation: {
+      ...kept.adaptation!, links: [duplicate, { ...duplicate, action: 'keep' }],
+    } }).success).toBe(false);
+    const allowed = scripts.plan(twoActions);
+    if (!allowed.ok) throw new Error(allowed.message);
+    expect(allowed.plan.adaptationPreview).toMatchObject({ adaptation: { mode: 'compressed' },
+      outcomeChecks: [{ status: 'kept', blocksCommit: false }, { status: 'kept', blocksCommit: false }] });
+    const controller = new GenesisActorCreationController(editorProjectStore);
+    const saved = await controller.startScript({ ...before, token: allowed.token, allowPartialConfirm: true }, sync,
+      command => scripts.commit(command), '保存原动作结果', () => true);
+    if (!saved.ok) throw new Error(saved.message);
+    const reopened = (await projects.openReadOnly(root)).project;
+    expect(reopened.genesisScriptSources?.[0]).toMatchObject({
+      adaptation: { mode: 'compressed', links: [
+        { actionOutcome: { original: 'miss', candidate: 'miss' } },
+        { actionOutcome: { label: '第二次踢击' } },
+      ] },
+      adaptationBindings: [{ index: 0, shotId: reopened.shots[0]!.id }, { index: 1, shotId: reopened.shots[0]!.id }],
+    });
+    const current = capture();
+    const sourceId = reopened.genesisScriptSources![0]!.id;
+    const updating = { ...twoActions, ...current, update: { sourceId } };
+    expect(scripts.plan(updating)).toMatchObject({ ok: false, message: expect.stringContaining('改编证据只随新排演建立') });
+    expect(scripts.plan({ ...updating, adaptation: undefined })).toMatchObject({ ok: true });
+  } finally { editorProjectStore.clear(); }
+});

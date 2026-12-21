@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import { referencePhaseStillUsable } from './ReferencePhaseSpliceService';
 import type { Project } from '../models/project';
 import type { AnimationInterpolationSchema } from '../models/animationKeys';
@@ -7,7 +9,10 @@ import { BATCH_SHIFTABLE_POINT_EVENT_TYPES } from './TimelineEventBatchService';
 import { snapToFrame } from '../timeline/frame-grid';
 import { materializeSharedSceneIntoShot } from './SharedSceneService';
 import { rehearsalSemanticContext } from './rehearsal-semantic-guards';
-import { animationTargetIdentity, AnimationTargetRefSchema } from '../models/animationCore';
+import { animationTargetIdentity, AnimationTargetRefSchema, AnimationTrackSchema, hasAdaptiveBasis, ShotMotionSchema } from '../models/animationCore';
+import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { captureCharacterPartAnimationBasis } from '../character-part-animation';
 
 type AnimationInterpolation = z.infer<typeof AnimationInterpolationSchema>;
 
@@ -99,10 +104,21 @@ function isSharedDefinitionPath(path: readonly RehearsalSelector[]): boolean {
   return Boolean(root && 'field' in root && SHARED_DEFINITION_FIELDS.has(root.field));
 }
 
+function isPartArtworkSlot(path: readonly RehearsalSelector[]): boolean {
+  return path.length === 7 && fieldOf(path[2]) === 'layers' && fieldOf(path[4]) === 'characterAppearance' &&
+    fieldOf(path[5]) === 'partImages' && fieldOf(path[6]) !== undefined;
+}
+
 function structuralChanges(left: unknown, right: unknown, path: RehearsalSelector[]) {
   const changes: RehearsalChange[] = [];
   function diff(a: unknown, b: unknown, path: RehearsalSelector[]): void {
     if (Object.is(a, b)) return;
+    // A bitmap Part's source and its mapping are one authored value. Do not
+    // let a later correction to the same Part silently merge on inverse.
+    if (isPartArtworkSlot(path)) {
+      if (!equal(a, b)) changes.push({ path, before: a, after: b });
+      return;
+    }
     if (isRecord(a) && isRecord(b)) {
       for (const field of new Set([...Object.keys(a), ...Object.keys(b)])) diff(a[field], b[field], [...path, { field }]);
       return;
@@ -290,6 +306,58 @@ export function rehearsalSharedSceneDependencyConflicts(base: Project, current: 
     if (!definition || !equal(materializeSharedSceneIntoShot(shot, definition), shot)) result.add(shot.id);
   }
   return [...result].map(id => [{ field: 'shots' }, { id }, { field: 'sharedSceneLink' }]);
+}
+
+interface RehearsalFramingBaseline {
+  shotId: string;
+  camera: string;
+  face: string;
+}
+
+function framingContext(project: Project, shot: Shot): RehearsalFramingBaseline {
+  const layers = shot.layers.flatMap(layer => {
+    if (layer.source.kind !== 'character') return [];
+    const { characterId, expressionId } = layer.source;
+    const actor = project.characters.find(item => item.id === characterId);
+    const appearance = layer.characterAppearance;
+    const binding = actor?.mode === 'adaptive-parts' ? actor.faceBinding : undefined;
+    const faceParts = new Set(binding ? [binding.targetPartId, ...binding.replacePartIds] : []);
+    const partFace = [...faceParts].map(id => [id, appearance?.partImages?.[id], layer.characterPartOverrides?.[id],
+      actor?.mode === 'adaptive-parts' ? actor.parts.find(part => part.partId === id) : undefined]);
+    const motion = layer.shotMotion?.tracks.filter(track => track.target.kind === 'character-node' &&
+      (track.target.nodeId === 'face' || track.target.nodeId.startsWith('part:') && faceParts.has(track.target.nodeId.slice(5))));
+    return [{ layerId: layer.id, characterId, expressionId, motion: motion?.length ? motion : undefined, binding, partFace,
+      placement: actor?.mode === 'composite' ? actor.facePlacement : undefined,
+      expressions: actor?.expressions, defaultExpressionId: actor?.defaultExpressionId,
+      mouth: [actor?.mouthOpenAssetId, actor && 'mouthOpenVisualSource' in actor ? actor.mouthOpenVisualSource : undefined],
+      privateFace: [appearance?.expressionImages, appearance?.mouthOpenAssetId, appearance?.whole, appearance?.skinId, appearance?.rigless] }];
+  });
+  return { shotId: shot.id, camera: bytesToHex(sha256(JSON.stringify(shot.camera ?? null))),
+    face: bytesToHex(sha256(JSON.stringify([layers, shot.timelineEvents.filter(event => event.type === 'expression' || event.type === 'mouth-cue')]))) };
+}
+
+export function rehearsalFramingBaseline(project: Project, shotIds: readonly string[]) {
+  return project.shots.filter(shot => shotIds.includes(shot.id)).map(shot => framingContext(project, shot));
+}
+
+// Distinct native addresses need not be visually independent. Old drafts
+// without a reviewed context can still preview, but cannot silently adopt a
+// camera/face edit or reinterpret the current context as their old baseline.
+export function rehearsalFramingContextConflicts(base: Project, current: Project, rebased: Project, shotIds: readonly string[],
+  retainedBaseline?: readonly RehearsalFramingBaseline[]) {
+  if (current === rebased) return [];
+  return shotIds.flatMap(id => {
+    const first = base.shots.find(row => row.id === id);
+    const live = current.shots.find(row => row.id === id);
+    const next = rebased.shots.find(row => row.id === id);
+    if (!live || !next || live === next && live.camera === next.camera && current.characters === rebased.characters) return [];
+    const prior = retainedBaseline ? retainedBaseline.find(row => row.shotId === id)
+      : first && framingContext(base, first);
+    const liveContext = framingContext(current, live);
+    const nextContext = framingContext(rebased, next);
+    return (liveContext.camera !== nextContext.camera && (!prior || prior.face !== liveContext.face) ||
+      liveContext.face !== nextContext.face && (!prior || prior.camera !== liveContext.camera)) ? [id] : [];
+  });
 }
 
 export interface RehearsalChangeScopeFilter {
@@ -721,6 +789,168 @@ function writeAt(value: unknown, [part, ...rest]: RehearsalSelector[], replaceme
   throw new Error('The stable owner is no longer present.');
 }
 
+/** A persisted fit may originally have created the appearance map, or
+ * changed a whole frozen-reference array. Rebase only its proven bitmap Part
+ * slots without touching live siblings. Any other diff uses ordinary conflict
+ * handling and the inverse transaction remains atomic.
+ */
+export function rebaseRecordedArtworkInverse(project: Project, change: RehearsalChange,
+  versions: readonly { shotId: string; before: { id: string }; after: { id: string } }[],
+  companions: readonly RehearsalChange[] = []): RehearsalChange {
+  const { path, before, after } = change;
+  const shotId = idOf(path[1]), layerId = idOf(path[3]);
+  if (!layerId || fieldOf(path[0]) !== 'shots' || fieldOf(path[2]) !== 'layers') return change;
+  const live = lookup(project, path);
+  const firstAdaptiveBasis = path.length === 6 && fieldOf(path[4]) === 'shotMotion' &&
+    fieldOf(path[5]) === 'adaptiveBasis' && before !== undefined && after === undefined;
+  if (!live.found || !firstAdaptiveBasis && equal(live.value, before) || equal(live.value, after)) return change;
+  const bitmapId = (value: unknown) => isRecord(value) && value.kind === 'image' && typeof value.assetId === 'string'
+    ? value.assetId : undefined;
+  const recorded = (fitted: unknown, restored: unknown) => {
+    const fittedId = bitmapId(fitted), restoredId = bitmapId(restored);
+    return fittedId !== undefined && (restored === undefined || restoredId !== undefined) &&
+      versions.some(version => version.shotId === shotId && version.after.id === fittedId &&
+        (restored === undefined || version.before.id === restoredId));
+  };
+  const mergeSlots = (fitted: unknown, restored: unknown, current: unknown) => {
+    if ([fitted, restored, current].some(value => value !== undefined && !isRecord(value))) return;
+    const old = isRecord(fitted) ? fitted : {}, target = isRecord(restored) ? restored : {};
+    const result = { ...(isRecord(current) ? current : {}) };
+    const touched = [...new Set([...Object.keys(old), ...Object.keys(target)])].filter(id => !equal(fieldValue(old, id), fieldValue(target, id)));
+    if (!touched.length) return;
+    for (const id of touched) {
+      const fitted = fieldValue(old, id), original = fieldValue(target, id), present = fieldValue(result, id);
+      if (!recorded(fitted, original) || !equal(present, fitted) && !equal(present, original)) return;
+      if (original === undefined) delete result[id];
+      else Object.defineProperty(result, id, { value: original, enumerable: true });
+    }
+    return { value: Object.keys(result).length ? result : undefined };
+  };
+  if (fieldOf(path[4]) === 'characterAppearance') {
+    if (path.length === 6 && fieldOf(path[5]) === 'partImages') {
+      const rebased = mergeSlots(before, after, live.value);
+      return rebased ? { ...change, before: live.value, after: rebased.value } : change;
+    }
+    if (path.length === 5) {
+      const split = (value: unknown) => {
+        const { partImages, ...other } = isRecord(value) ? value : {};
+        return { partImages, other };
+      };
+      const fitted = split(before), restored = split(after), current = split(live.value);
+      if (!equal(fitted.other, restored.other)) return change;
+      const rebased = mergeSlots(fitted.partImages, restored.partImages, current.partImages);
+      if (rebased) return { ...change, before: live.value,
+        after: rebased.value ? { ...current.other, partImages: rebased.value }
+          : Object.keys(current.other).length ? current.other : undefined };
+    }
+  }
+  const firstMotion = path.length === 5 && fieldOf(path[4]) === 'shotMotion' && after === undefined;
+  if (firstMotion || firstAdaptiveBasis) {
+    // The first adaptive key may have initialized either the entire native
+    // envelope or just its basis over already-authored layer-level tracks.
+    const original = ShotMotionSchema.safeParse(firstAdaptiveBasis ? { tracks: [], adaptiveBasis: before } : before);
+    const current = ShotMotionSchema.safeParse(firstAdaptiveBasis ? lookup(project, path.slice(0, 5)).value : live.value);
+    if (!original.success || !current.success || !hasAdaptiveBasis(original.data) || !hasAdaptiveBasis(current.data) ||
+      !equal(original.data.adaptiveBasis.fixedCharacterCenter, current.data.adaptiveBasis.fixedCharacterCenter)) return change;
+    const fitted = original.data, present = current.data;
+    let artworkRestored = project;
+    const fittedParts = new Map<string, unknown>();
+    for (const sibling of companions) {
+      if (fieldOf(sibling.path[4]) !== 'characterAppearance' || !equal(sibling.path.slice(0, 4), path.slice(0, 4))) continue;
+      const pair = (value: unknown): unknown => sibling.path.length === 5 ? fieldValue(value, 'partImages')
+        : fieldOf(sibling.path[5]) !== 'partImages' ? undefined
+          : sibling.path.length === 6 ? value : sibling.path.length === 7
+            ? { [fieldOf(sibling.path[6]) ?? '']: value } : undefined;
+      const fittedSlots = pair(sibling.before), restoredSlots = pair(sibling.after);
+      if (!isRecord(fittedSlots)) continue;
+      for (const [partId, value] of Object.entries(fittedSlots)) {
+        const restored = fieldValue(restoredSlots, partId);
+        if (equal(value, restored)) continue;
+        if (!recorded(value, restored)) return change;
+        fittedParts.set(partId, value);
+      }
+      const rebased = rebaseRecordedArtworkInverse(artworkRestored, sibling, versions);
+      const slot = lookup(artworkRestored, sibling.path);
+      if (!slot.found || !equal(slot.value, rebased.before) && !equal(slot.value, rebased.after)) return change;
+      artworkRestored = writeAt(artworkRestored, sibling.path, rebased.after) as Project;
+    }
+    if (!fittedParts.size) return change;
+    const layer = artworkRestored.shots.find(shot => shot.id === shotId)?.layers.find(row => row.id === layerId);
+    const character = layer && resolveLayerCharacter(artworkRestored, layer);
+    if (character?.mode !== 'adaptive-parts') return change;
+    const effectiveParts = new Map(character.parts.map(part => [part.partId, resolveCharacterPartVisualSource(part)]));
+    const fittedBasis = new Map(fitted.adaptiveBasis.parts.map(part => [part.target.partId, part]));
+    const parts: typeof present.adaptiveBasis.parts = [];
+    for (const part of present.adaptiveBasis.parts) {
+      const partId = part.target.partId, entry = fittedParts.get(partId);
+      if (!entry) { parts.push(part); continue; }
+      const originalBasis = fittedBasis.get(partId), restored = effectiveParts.get(partId);
+      if (!originalBasis || !restored || !recorded(entry, restored) ||
+        !equal(originalBasis.visualSource, entry) && !equal(originalBasis.visualSource, restored) ||
+        !equal({ ...part, visualSource: originalBasis.visualSource }, originalBasis) ||
+        !equal(part.visualSource, entry) && !equal(part.visualSource, restored)) return change;
+      parts.push({ ...part, visualSource: restored });
+    }
+    if ([...fittedParts.keys()].some(id => !parts.some(part => part.target.partId === id))) return change;
+
+    const fittedTracks = new Map(fitted.tracks.map(track => [trackIdentity(track), track]));
+    if (firstAdaptiveBasis) for (const sibling of companions) {
+      const selector = sibling.path[6];
+      if (sibling.path.length !== 7 || !equal(sibling.path.slice(0, 5), path.slice(0, 5)) ||
+          fieldOf(sibling.path[5]) !== 'tracks' || !selector || !('track' in selector) || sibling.after !== undefined ||
+          trackIdentity(sibling.before) !== selector.track) continue;
+      const track = AnimationTrackSchema.safeParse(sibling.before);
+      if (!track.success || !['character-bone', 'character-part'].includes(track.data.target.kind)) continue;
+      // The native track is its own receipt change in an existing envelope;
+      // removing the basis must follow exactly those selected track inverses.
+      fittedTracks.set(selector.track, track.data);
+    }
+    if (firstAdaptiveBasis && !fittedTracks.size) return change;
+    const tracks: typeof present.tracks = [];
+    for (const track of present.tracks) {
+      const prior = fittedTracks.get(trackIdentity(track));
+      if (!prior) { tracks.push(track); continue; }
+      // When a later edit shares the same track, its protected 0 ms
+      // anchor and interpolation belong to both edits. Keep that conflict
+      // rather than deleting the origin key or changing the later curve.
+      if (!equal(track, prior)) return change;
+    }
+    const adaptiveBasis = { ...present.adaptiveBasis, parts };
+    // If no independent keys or frozen geometry remain, return to the
+    // native editable base. Never drop a later independent frozen edit.
+    if (firstAdaptiveBasis ? tracks.every(track => track.target.kind === 'layer') : !tracks.length) {
+      try {
+        if (equal(adaptiveBasis, captureCharacterPartAnimationBasis(artworkRestored, character, layerId).adaptiveBasis))
+          return { ...change, before: live.value, after: undefined };
+      } catch { return change; }
+    }
+    return { ...change, before: live.value, after: firstAdaptiveBasis ? adaptiveBasis : { tracks, adaptiveBasis } };
+  }
+  if (path.length !== 7 || fieldOf(path[4]) !== 'shotMotion' || fieldOf(path[5]) !== 'adaptiveBasis' ||
+      fieldOf(path[6]) !== 'parts' || !Array.isArray(before) || !Array.isArray(after) || !Array.isArray(live.value)) return change;
+  const identity = (item: unknown) => {
+    if (!isRecord(item)) return undefined;
+    const target = AnimationTargetRefSchema.safeParse(item.target);
+    return target.success && target.data.kind === 'character-part' && target.data.layerId === layerId ? target.data.partId : undefined;
+  };
+  const fittedIds = before.map(identity), restoredIds = after.map(identity), currentIds = live.value.map(identity);
+  if ([fittedIds, restoredIds, currentIds].some(ids => ids.includes(undefined) || new Set(ids).size !== ids.length) ||
+      !equal(fittedIds, restoredIds)) return change;
+  const next = [...live.value];
+  for (const [index, fitted] of before.entries()) {
+    const original = after[index];
+    if (equal(fitted, original)) continue;
+    if (!isRecord(fitted) || !isRecord(original)) return change;
+    const { visualSource, ...other } = fitted;
+    const { visualSource: originalSource, ...originalOther } = original;
+    const at = currentIds.indexOf(fittedIds[index]);
+    if (at < 0 || !equal(other, originalOther) || !recorded(visualSource, originalSource) ||
+        !equal(next[at], fitted) && !equal(next[at], original)) return change;
+    next[at] = original;
+  }
+  return { ...change, before: live.value, after: next };
+}
+
 /** A saved take keeps just its distinct values, never a second Project or a copy of the baseline. */
 export function shotTakeOverrides(current: Shot, alternate: Shot): ShotTake['overrides'] {
   const differences = structuralChanges(current, alternate, []).filter(change => {
@@ -795,6 +1025,22 @@ export function applyRehearsalChanges(current: Project, changes: readonly Rehear
       const layer = shot && shot.layers.find(item => item.id === layerId);
       const unlock = collection === 'layers' && fieldOf(change.path[4]) === 'locked' && change.after === false;
       if (!shot || (shot.sharedSceneLink && !options.allowSharedScenes) || (layer && layer.locked && !unlock)) {
+        conflicts.push(change.path);
+        continue;
+      }
+    }
+    // A native rehearsal can reserve a controller UUID before allocating it.
+    // Recheck ownership against the rebased Project: another Shot can claim
+    // that ID after the candidate was built. Leave legacy IDs and unchanged
+    // controls alone; regular Layer order changes do not reserve a new ID.
+    const ownerId = idOf(change.path[1]);
+    if (change.path.length === 3 && fieldOf(change.path[0]) === 'shots' && ownerId &&
+        fieldOf(change.path[2]) === 'layers' && Array.isArray(change.before) && Array.isArray(change.after)) {
+      const priorIds = keyed(change.before, 'id');
+      const addedControls = new Set(change.after.flatMap(layer => isRecord(layer) && typeof layer.id === 'string' &&
+        !priorIds?.has(layer.id) && isRecord(layer.source) && layer.source.kind === 'control' ? [layer.id] : []));
+      if (addedControls.size && project.shots.some(shot => shot.id !== ownerId &&
+          shot.layers.some(layer => addedControls.has(layer.id)))) {
         conflicts.push(change.path);
         continue;
       }

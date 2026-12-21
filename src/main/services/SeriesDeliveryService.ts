@@ -1,6 +1,7 @@
+import type { z } from 'zod';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
-import type { Project } from '../../domain/models/project';
+import { ProjectSchema, type Project } from '../../domain/models/project';
 import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
@@ -9,11 +10,15 @@ import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { resolveExportScope } from '../../shared/export-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
-import { SeriesDeliveryBatchSchema, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
+import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
+  type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction, type SeriesDeliverySourceSchema } from '../../shared/series-delivery-api';
+import { SERIES_TEMPORARY_TAKE_OPTION_LIMIT, type SeriesArtifactHandback, type SeriesArtifactInspection } from '../../shared/series-delivery-response';
+import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import type { ExportQueue } from './ExportQueue';
 import type { ProjectService } from './ProjectService';
 
+const pathService = new PathService();
 const digest = (raw: string | Uint8Array) => createHash('sha256').update(raw).digest('hex');
 const windowsReserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
 const sanitize = (label: string) => Array.from(label.normalize('NFKC'), character => character.charCodeAt(0) < 32 ? '_' : character).join('').replace(/[<>:"/\\|?*]/gu, '_').trim().replace(/[. ]+$/u, '').slice(0, 74) || '未命名';
@@ -63,9 +68,56 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
   return { project: view, sequenceName: original.name, scope: { kind: 'sequence' as const, sequenceId: id } };
 }
 
+type DeliveryOccurrence = NonNullable<Project['editorialSequences']>[number]['occurrences'][number];
+
+function preventsTemporaryTake(project: Project, occurrence: DeliveryOccurrence) {
+  return Boolean(occurrence.takeId || occurrence.selectionReasonTakeId || occurrence.rehearsalDraft ||
+    project.shotFinals?.some(row => row.shotId === occurrence.shotId));
+}
+
+function availableTemporaryTakes(project: Project, occurrence: DeliveryOccurrence) {
+  if (occurrence.exchange?.gap || preventsTemporaryTake(project, occurrence)) return [];
+  const set = project.shotTakes?.find(row => row.shotId === occurrence.shotId);
+  return set?.takes.filter(take => take.id !== set.activeId) ?? [];
+}
+
+function listTemporaryTakes(project: Project, sequence: NonNullable<Project['editorialSequences']>[number]) {
+  const temporaryTakes = [];
+  let omittedTemporaryTakes = 0;
+  for (const [index, occurrence] of sequence.occurrences.entries()) {
+    const shot = project.shots.find(item => item.id === occurrence.shotId);
+    if (!shot) continue;
+    for (const take of availableTemporaryTakes(project, occurrence)) {
+      if (temporaryTakes.length >= SERIES_TEMPORARY_TAKE_OPTION_LIMIT) { omittedTemporaryTakes++; continue; }
+      temporaryTakes.push({ occurrenceId: occurrence.id, shotId: shot.id, shotName: shot.name,
+        occurrenceNumber: index + 1, takeId: take.id, takeName: take.name });
+    }
+  }
+  return { ...(temporaryTakes.length ? { temporaryTakes } : {}), ...(omittedTemporaryTakes ? { omittedTemporaryTakes } : {}) };
+}
+
+function prepareTemporaryTake(project: Project, sequenceId: string | undefined,
+  selection: NonNullable<z.infer<typeof SeriesDeliverySourceSchema>['temporaryTake']>) {
+  const sequence = sequenceId && editorialSequence(project, sequenceId);
+  const occurrence = sequence && sequence.occurrences.find(row => row.id === selection.occurrenceId);
+  if (!sequence || !occurrence || occurrence.exchange?.gap)
+    throw new Error('试映需要此保存剪法中的确切有效出镜。');
+  if (preventsTemporaryTake(project, occurrence))
+    throw new Error('该出镜已有选版或定稿，不用未决试映替换。');
+  const take = availableTemporaryTakes(project, occurrence).find(row => row.id === selection.takeId);
+  if (!take) throw new Error('找不到该镜头已保存的非现用候选。');
+  const copy = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(row => row !== sequence ? row : {
+    ...row, occurrences: row.occurrences.map(item => item !== occurrence ? item : {
+      ...item, takeId: take.id, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined,
+    }),
+  }) });
+  return { project: copy, tag: { ...selection, shotId: occurrence.shotId, takeName: take.name, status: 'unresolved' as const } };
+}
+
 export class SeriesDeliveryService {
   constructor(private readonly projects: ProjectService, private readonly queue: Pick<ExportQueue, 'command' | 'submitMany' | 'retarget'> &
-    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>) {}
+    Partial<Pick<ExportQueue, 'inspectSeriesArtifact'>>,
+    private readonly hasUnsavedChanges?: (projectRoot: string) => boolean) {}
 
   private async batchItems(batchId: string) {
     const rows = [];
@@ -137,11 +189,124 @@ export class SeriesDeliveryService {
     }) };
   }
 
-  async command(action: SeriesDeliveryAction) {
-    if (action.kind === 'inspect-artifact') {
-      if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
-      return this.queue.inspectSeriesArtifact(action.jobId);
+  /** This projection never supplies a path, a retry instruction, or proof of a provider charge. */
+  async inspectOriginalForEpisode(query: OriginalSeriesDeliveryQuery, episode: {
+    projectRoot: string; projectId: string;
+  }): Promise<OriginalSeriesDeliveryProof> {
+    const unavailable = (reason: OriginalSeriesDeliveryProof['reason']) => missingOriginalSeriesDelivery(query, reason);
+    const updated = (reason: OriginalSeriesDeliveryProof['reason'], state: OriginalSeriesDeliveryProof['state'],
+      next: OriginalSeriesDeliveryProof['next'], originalFileVerified = false): OriginalSeriesDeliveryProof =>
+      ({ ...unavailable(reason), state, next, originalFileVerified });
+    const checkRow = async () => QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: query.jobId }));
+    const root = await realpath(episode.projectRoot).catch(() => undefined);
+    if (!root) return unavailable('not-linked');
+    const row = await checkRow().catch(() => undefined);
+    const series = row?.series;
+    // Do not probe any file unless this exact owner's queue receipt matches
+    // the authorized, saved episode. A copied project ID is not its root.
+    if (!row || !series || row.jobId !== query.jobId || row.projectId !== episode.projectId ||
+        series.batchId !== query.deliveryBatchId || pathService.comparisonKey(series.projectRoot) !== pathService.comparisonKey(root))
+      return unavailable('not-linked');
+    if (query.expectedSourceSignature && series.sourceSignature !== query.expectedSourceSignature)
+      return unavailable('original-version-mismatch');
+    if (row.series?.temporaryTake) return unavailable('temporary-sample');
+    const retargeted = (value: typeof row) => value.retargets?.some(item => item.state === 'applying' || item.state === 'applied');
+    if (retargeted(row)) return unavailable('target-revised');
+    if (row.state !== 'completed') {
+      // Legacy waiting receipts without durable launch evidence are unknown,
+      // not necessarily never started; attempts count settlements, not starts.
+      if (row.hasStarted === false && row.attempts === 0 &&
+          (row.state === 'preparing' || row.state === 'queued' || row.state === 'paused'))
+        return updated('pending', 'not-started', 'inspect-existing');
+      if (row.state === 'running' && row.completedFrames && row.totalFrames && row.completedFrames <= row.totalFrames)
+        return { ...updated('progress-reported', 'partial', 'inspect-existing'),
+          frames: { completed: row.completedFrames, total: row.totalFrames } };
+      return unavailable('no-terminal-proof');
     }
+    if (!this.queue.inspectSeriesArtifact) return unavailable('queue-unavailable');
+    const inspected = await this.queue.inspectSeriesArtifact(query.jobId).catch(() => undefined);
+    const after = await checkRow().catch(() => undefined);
+    if (!inspected || !after) return unavailable('queue-unavailable');
+    if (retargeted(after) || inspected.outputPath !== row.outputPath || after.outputPath !== row.outputPath)
+      return unavailable('target-revised');
+    if (inspected.jobId !== row.jobId || after.jobId !== row.jobId || after.projectId !== row.projectId ||
+        inspected.state !== 'completed' || after.state !== 'completed' || after.attempts !== row.attempts ||
+        after.series?.batchId !== series.batchId || inspected.series.batchId !== series.batchId ||
+        after.series?.projectRoot !== series.projectRoot || inspected.series.projectRoot !== series.projectRoot ||
+        after.series?.requestFingerprint !== series.requestFingerprint || inspected.series.requestFingerprint !== series.requestFingerprint ||
+        after.series?.sourceSignature !== series.sourceSignature || inspected.series.sourceSignature !== series.sourceSignature)
+      return unavailable('original-version-mismatch');
+    if (inspected.verification === 'changed-or-unavailable') return unavailable('file-changed-or-unavailable');
+    if (inspected.verification !== 'verified') return unavailable('no-media-proof');
+    const current = await readSourceSignature(path.join(root, PROJECT_FILE_NAME)).catch(() => undefined);
+    // A sealed old result can still be known to exist without authorizing
+    // acceptance or replacement against a modified edit.
+    return current === series.sourceSignature && !this.hasUnsavedChanges?.(root)
+      ? updated('original-verified', 'completed', 'skip-completed', true)
+      : updated('historical-version', 'unknown', 'verify-first', true);
+  }
+
+  private async checkEditableSource(receipt: ReturnType<typeof QueueReceiptSchema.parse>,
+    series: NonNullable<typeof receipt.series>): Promise<SeriesArtifactHandback['savedProject']> {
+    const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' as const : 'unreadable' as const;
+    try {
+      const root = await realpath(series.projectRoot);
+      if (pathService.comparisonKey(root) !== pathService.comparisonKey(series.projectRoot)) return { status: 'wrong-project' };
+      const file = path.join(root, PROJECT_FILE_NAME);
+      const linked = async () => (await lstat(file)).isFile() &&
+        pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
+      if (!await linked()) return { status: 'unreadable' };
+      const before = digest(await readFile(file));
+      const { project } = await this.projects.openReadOnly(root);
+      if (!await linked() || before !== digest(await readFile(file))) return { status: 'changed-during-check' };
+      if (project.id !== receipt.projectId) return { status: 'wrong-project' };
+      return { status: before === series.sourceSignature ? 'frozen-version' : 'different-version',
+        savedAt: project.updatedAt, ...(this.hasUnsavedChanges && { editorHasUnsavedChanges: this.hasUnsavedChanges(root) }) };
+    } catch (error) {
+      return { status: absent(error) };
+    }
+  }
+
+  private async inspectHandback(jobId: string): Promise<SeriesArtifactInspection> {
+    if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
+    const receipt = () => this.queue.command({ kind: 'status', jobId }).then(QueueReceiptSchema.parse);
+    const row = await receipt();
+    const series = row.series;
+    if (!series || row.jobId !== jobId) throw new Error('找不到指定任务的本机交付回执。');
+    const artifact = await this.queue.inspectSeriesArtifact(jobId);
+    if (artifact.jobId !== jobId || artifact.outputPath !== row.outputPath) {
+      throw new Error('交付任务已变化，请重新核对这一份。');
+    }
+    const fileMissing = artifact.verification === 'changed-or-unavailable' &&
+      await lstat(row.outputPath).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
+    // Check the editable project after file inspection, which may take long enough for a save.
+    const savedProject = await this.checkEditableSource(row, series);
+    const after = await receipt();
+    const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
+      tag.projectRoot === series.projectRoot && tag.requestFingerprint === series.requestFingerprint &&
+      tag.sourceSignature === series.sourceSignature && tag.approval?.kind === series.approval?.kind &&
+      tag.sequenceId === series.sequenceId && tag.presetId === series.presetId;
+    if (after.jobId !== jobId || after.projectId !== row.projectId || after.outputPath !== row.outputPath ||
+      artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
+      !same(artifact.series) || !same(after.series)) throw new Error('交付任务已变化，请重新核对这一份。');
+    const retargeted = after.retargets?.some(change => change.state === 'applied');
+    const handback: SeriesArtifactHandback = {
+      savedProject,
+      file: artifact.verification === 'verified' ? retargeted ? 'retargeted-verified' : 'original-verified'
+        : artifact.verification === 'not-completed' ? 'not-completed' : fileMissing ? 'missing' : 'unverified',
+      disposition: series.approval?.kind === 'master' ? 'local-master' : series.approval?.kind ?? 'unspecified',
+      audioTrack: artifact.verification !== 'verified' ? 'unknown'
+        : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
+      listening: 'unverified', unresolvedAnchors: 'not-certified',
+    };
+    return { ...artifact, handback };
+  }
+
+  async command(action: SeriesDeliveryAction) {
+    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId);
+    if (action.kind === 'urgent-item') return QueueReceiptSchema.parse(await this.queue.command({
+      kind: 'series-urgency', jobId: action.jobId, batchId: action.batchId, urgent: action.urgent,
+    }));
     if (action.kind === 'retry-item' || action.kind === 'cancel-item') {
       const row = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: action.jobId }));
       if (row.series?.batchId !== action.batchId) throw new Error('没有找到这个批次里的指定交付项。');
@@ -180,8 +345,14 @@ export class SeriesDeliveryService {
       const original = row.series;
       if (!original) throw new Error('该任务不是系列交付。');
       if (original.audioStem) throw new Error('WAV 分轨不能更换冻结目标；原任务可在原位置确认后重试。');
+      if (original.temporaryTake && request.mode === 'frozen') {
+        const target = path.parse(request.outputPath);
+        if (target.ext.toLowerCase() !== '.' + row.format || !target.name.endsWith('-未决试映'))
+          throw new Error('试映改目标须维持原格式和「-未决试映」标记，不冒充正式成片。');
+      }
       if (request.mode === 'frozen' || row.retargets?.some(log => log.operationId === request.operationId))
         return this.queue.retarget(request);
+      if (original.temporaryTake) throw new Error('临时试映仅能沿用原冻结稿；更换来源请重新建试映。');
       if (original.approval?.kind === 'master') throw new Error('已确认的母版只可重试原冻结稿；新保存版需另行确认母版。');
       if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
       const root = await readSourceRoot(original.projectRoot);
@@ -227,7 +398,7 @@ export class SeriesDeliveryService {
       const project = document.project;
       return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt, sourceSignature,
         productionOrder: project.seriesTemplate?.episode?.productionOrder, sequences: project.editorialSequences?.map(row => ({
-          id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations,
+          id: row.id, name: row.name, selectedRange: row.range, presentations: row.presentations, ...listTemporaryTakes(project, row),
         })) ?? [] };
     }
     const batch = SeriesDeliveryBatchSchema.parse(action.batch);
@@ -305,7 +476,9 @@ export class SeriesDeliveryService {
         if (sourceSignature !== await readSourceSignature(file) || project.id !== source.projectId ||
           project.updatedAt !== source.expectedUpdatedAt || source.expectedSourceSignature && source.expectedSourceSignature !== sourceSignature) throw new Error('已保存工程版本已变化，请重新预览。');
         if (source.sequenceId && !sequence) throw new Error('找不到交付要求的作品序列，请重新读取工程并选择剪法。');
-        const sourceView = !sequence ? { ...project, activeEditorialSequenceId: undefined } : project;
+        if (source.temporaryTake && !source.expectedSourceSignature) throw new Error('试映需要预览时明确的保存源版本。');
+        const temporary = source.temporaryTake ? prepareTemporaryTake(project, sequence?.id, source.temporaryTake) : undefined;
+        const sourceView = temporary?.project ?? (!sequence ? { ...project, activeEditorialSequenceId: undefined } : project);
         const libraryVersions = [...new Set((project.libraryInstallations ?? []).map(row => row.versionId))].slice(0, 256);
         const assignments: QueueSubmission[] = [];
         for (const [presetIndex, preset] of source.presets.entries()) {
@@ -313,6 +486,8 @@ export class SeriesDeliveryService {
             const jobId = expectedJobs[presetIndex]!;
             const previous = existingById.get(jobId);
             if (previous) { result.push({ existing: true, ...previous }); continue; }
+            if (temporary && (preset.approval?.kind === 'master' || preset.format === 'gif' || !preset.output.audio))
+              throw new Error('未决试映只可输出有声格式的粗剪，不可作为母版。');
             if (preset.approval?.kind === 'master' && !source.expectedSourceSignature)
               throw new Error('确认母版前，必须读取这份已保存内容的指纹。');
             // A missing specification never mixes newly read material into a
@@ -325,11 +500,19 @@ export class SeriesDeliveryService {
               fit: profile.fit === 'cover' ? 'crop' as const : 'fit' as const } : preset.output;
             const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id,
               selectedRange: source.selectedRange, profileId: profile?.id } : { kind: 'project' as const };
-            const inspection = preset.approval ? cutReview(sourceView, scope) : undefined;
+            if (temporary) {
+              const { spans } = resolveExportScope(sourceView, scope);
+              if (!spans.some(span => span.occurrence?.id === temporary.tag.occurrenceId && span.occurrence.takeId === temporary.tag.takeId))
+                throw new Error('所选出镜或候选不在试映输出范围。');
+            }
+            const approval = temporary ? { kind: 'rough-cut' as const } : preset.approval;
+            const inspection = approval ? cutReview(sourceView, scope) : undefined;
             const durationMs = inspection?.durationMs ?? resolveExportScope(sourceView, scope).durationMs;
             const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
               preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
-            const filename = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
+            const selectedName = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
+            const auditionSuffix = temporary && digest(JSON.stringify([batch.batchId, temporary.tag.occurrenceId, temporary.tag.takeId])).slice(0, 12);
+            const filename = auditionSuffix ? `${selectedName}-${auditionSuffix}-未决试映` : selectedName;
             if (windowsReserved.test(filename)) throw new Error('文件名是系统保留名。');
             const outputPath = path.join(directory, `${filename}.${preset.format}`);
             const key = outputPath.normalize('NFKC').toLocaleLowerCase();
@@ -343,7 +526,8 @@ export class SeriesDeliveryService {
             const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
               sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
               profileId: profile?.id, selectedRange: source.selectedRange, presetId: preset.id, presetName: preset.label, libraryVersions, output,
-              ...(preset.approval ? { approval: preset.approval, review: inspection?.review } : {}),
+              ...(approval ? { approval, review: inspection?.review } : {}),
+              ...(temporary ? { temporaryTake: temporary.tag } : {}),
               productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
             const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },
               startPaused: batch.startPaused });

@@ -1,3 +1,4 @@
+import { editorialSpeechShot } from '../domain/selectors/editorialSpeech';
 import {
   evaluatePreparedShotAtTime,
   prepareShotCached,
@@ -26,6 +27,7 @@ export function evaluateExportShotAtTime(
   dialogueSilence?: DialogueSilence,
   outputLayerId?: string,
   compositionSampleTimeMs?: number,
+  occurrenceId?: string,
 ): EvaluatedShot {
   const visual = projectShotDialogueVisual(
     project,
@@ -36,6 +38,7 @@ export function evaluateExportShotAtTime(
     }),
     activeDialogueId,
     dialogueSilence,
+    editorialSpeechShot(project, shot, normalizeShotTimeMs(requestedTimeMs, shot.durationMs), occurrenceId),
   );
   return outputLayerId ? {
     ...visual,
@@ -57,6 +60,7 @@ export function evaluateFormalExportFrame(
   dialogueSilence?: DialogueSilence,
   outputLayerId?: string,
   compositionSampleTimeMs?: number,
+  occurrenceId?: string,
 ): ExportFrameEvaluation {
   const subtitle = evaluateSubtitleAtTime(
     subtitleCues,
@@ -71,6 +75,7 @@ export function evaluateFormalExportFrame(
       dialogueSilence,
       outputLayerId,
       compositionSampleTimeMs,
+      occurrenceId,
     ),
   );
   return { subtitle, evaluatedShot };

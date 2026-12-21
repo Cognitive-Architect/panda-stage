@@ -5,13 +5,15 @@ import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-tim
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { ContactPass, HandoffLink, Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
-import { PropHandoffSchema, PropHandoffTimingSchema, type PropHandoff } from '../models/propHandoff';
+import { AuthoredPropCatchSchema, type AuthoredPropCatch, PropHandoffSchema, PropHandoffTimingSchema, type PropHandoff } from '../models/propHandoff';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
-import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
+import { mapProjectTime, resolveDirectCutOutputSamples, shotOutputSamples } from '../selectors/projectTime';
+import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
-import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { hasVisibleMappedPalm, propCopyOutsideFrame } from './prop-contact-visuals';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
@@ -24,12 +26,49 @@ import type { Point } from '../geometry';
 const layers = new LayerService();
 const motion = new LayerMotionService();
 
-const pose = (project: Project, shot: Shot, timeMs: number) =>
-  projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project)).layers;
-function visible(at: ReturnType<typeof pose>, layer: Layer) {
+const pose = (project: Project, shot: Shot, timeMs: number, outputFrame = false) =>
+  projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project, outputFrame
+    ? { graphicFrameTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs) } : undefined)).layers;
+const propCopies = (shot: Shot, prop: Layer) => new Set(shot.layers.filter(row =>
+  prop.source.kind === 'asset' && row.source.kind === 'asset' && row.source.assetId === prop.source.assetId).map(row => row.id));
+
+function assertSingleVisibleProp(sample: ReturnType<typeof pose>, copies: ReadonlySet<string>, expectedId: string, where: string,
+  view: { project: Project; shot: Shot; timeMs: number; outputFrame?: boolean }) {
+  const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id) &&
+    !propCopyOutsideFrame(view.project, view.shot, view.timeMs, row, view.outputFrame));
+  if (visible.length !== 1 || visible[0]?.id !== expectedId)
+    throw new Error(where + '必须只有一个可见的道具实例。');
+}
+function verifyCutPictures(project: Project, left: EditorialSpan, right: EditorialSpan, prop: Layer, copy: Layer, fps: number = project.fps) {
+  const samples = resolveDirectCutOutputSamples(project, left, right, fps);
+  if (!samples) throw new Error('切点两侧没有独立的正式成片样本，无法核对交接。');
+  const { lastOutgoing, firstIncoming } = samples;
+  assertSingleVisibleProp(pose(project, left.shot, lastOutgoing.shotLocalTimeMs, true),
+    propCopies(left.shot, prop), prop.id, '切镜前', { project, shot: left.shot, timeMs: lastOutgoing.shotLocalTimeMs, outputFrame: true });
+  assertSingleVisibleProp(pose(project, right.shot, firstIncoming.shotLocalTimeMs, true),
+    propCopies(right.shot, copy), copy.id, '切镜后', { project, shot: right.shot, timeMs: firstIncoming.shotLocalTimeMs, outputFrame: true });
+  const incomingFrame = exportFrameIndexAtOrAfter(right.startMs, fps);
+  for (const { span, layer, frame, label } of [
+    { span: left, layer: prop, frame: incomingFrame - 2, label: '切镜前' },
+    { span: right, layer: copy, frame: incomingFrame + 1, label: '切镜后' },
+  ]) {
+    if (frame < 0) continue;
+    const time = exportFrameTimeMs(frame, fps);
+    if (time < span.startMs || time >= span.endMs) continue;
+    const neighbor = mapProjectTime(project, time);
+    // Do not charge a neighboring take/shot or an unrelated blended image
+    // to this specific, authored hard-cut handoff.
+    if (neighbor.shotIndex !== span.index || neighbor.transition) continue;
+    const timeMs = neighbor.shotLocalTimeMs;
+    assertSingleVisibleProp(pose(project, span.shot, timeMs, true), propCopies(span.shot, layer), layer.id,
+      label + '第 ' + frame + ' 帧', { project, shot: span.shot, timeMs, outputFrame: true });
+  }
+}
+
+function visible(at: ReturnType<typeof pose>, layer: Layer, unavailableMessage?: string) {
   const row = at.find(value => value.id === layer.id);
   if (!row?.visible || row.opacity <= 0.01 || row.control || row.parentSpaceUnavailable || row.parentAttachmentFallback || row.effectiveCameraSpace === 'screen') {
-    throw new Error(layer.name + '在接触区间内没有可用的世界姿态。');
+    throw new Error(unavailableMessage ?? (layer.name + '在接触区间内没有可用的世界姿态。'));
   }
   return row;
 }
@@ -83,7 +122,7 @@ export function readHandoffTiming(project: Project, shot: Shot, prop: Layer, pas
   } catch { /* Unverifiable legacy evidence must not become a replacement draft. */ }
 }
 
-function handDefinition(project: Project, actor: Layer, handId: string) {
+function handDefinition(project: Project, actor: Layer, handId: string, allowExistingLock = false) {
   const character = actor.source.kind === 'character'
     ? project.characters.find(row => actor.source.kind === 'character' && actor.source.characterId === row.id)
     : undefined;
@@ -94,10 +133,19 @@ function handDefinition(project: Project, actor: Layer, handId: string) {
   if (!bone) {
     throw new Error(actor.name + '请选择唯一显式标定的左/右手骨末端。');
   }
-  if (actor.endEffectorLocks?.some(lock => lock.boneId === handId)) {
+  if (!allowExistingLock && actor.endEffectorLocks?.some(lock => lock.boneId === handId)) {
     throw new Error(actor.name + '的手已有末端锁，请先移除该手的冲突锁；其余手修不动。');
   }
   return bone;
+}
+
+/** Check authored/evaluated Part visibility, not coverage by other pixels. */
+function assertVisibleMappedPalm(project: Project, shot: Shot, actor: Layer,
+  performer: EvaluatedLayer, partId: string | undefined, timeMs: number) {
+  // Previously supported hand-leaf-only rigs have no mapped palm to inspect.
+  if (partId && !hasVisibleMappedPalm(project, shot, performer, partId, timeMs)) {
+    throw new Error(actor.name + '在第 ' + frameIndexForTimeMs(timeMs) + ' 帧的已标定手掌不可见；请调整手势或显隐，原演法未改动。');
+  }
 }
 
 /** Native owner transitions and child pose continuity, then bounded IK on the
@@ -145,17 +193,20 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     const actor = shot.layers.find(row => row.id === grip.actorId);
     const mark = prop.contactMarks?.find(row => row.id === grip.markId && row.kind === 'grip');
     if (!actor || !mark || grip.graspFrame >= grip.releaseFrame) throw new Error('请给每个人选手、命名握点与有效的松手帧。');
-    handDefinition(project, actor, grip.handId);
-    return { ...grip, actor, mark };
+    const hand = handDefinition(project, actor, grip.handId);
+    return { ...grip, actor, mark, palmPartId: hand.partId };
   });
   const first = grips[0]!, second = grips[1]!;
+  const placeOnRelease = input.releaseMode === 'place';
+  if (placeOnRelease && input.releasePush && (input.releasePush.x !== 0 || input.releasePush.y !== 0))
+    throw new Error('放稳不能同时推出；请移除推出偏移，或改用飞出。');
   const start = Math.min(first.graspFrame, second.graspFrame), release = Math.max(first.releaseFrame, second.releaseFrame);
   const overlapStart = Math.max(first.graspFrame, second.graspFrame), overlapEnd = Math.min(first.releaseFrame, second.releaseFrame);
   if (first.actorId === second.actorId || first.markId === second.markId || overlapEnd <= overlapStart ||
     release - start > 120 || input.flightEndFrame <= release || input.flightEndFrame - release > 24 ||
     frameTimeMs(input.flightEndFrame) > lastValidFrameTime(shot.durationMs) ||
     (input.leadSwitchFrame !== undefined && (input.leadSwitchFrame < overlapStart || input.leadSwitchFrame >= overlapEnd))) {
-    throw new Error('需两人、两个握点和共同争抢区间；主导切换必须在两人都握住时，最后松手后保留飞行区间。');
+    throw new Error('需两人、两个握点和共同握持区间；主导切换必须在两人都握住时，最后松手后保留飞出或放稳区间。');
   }
   const roleAt = (frame: number) => {
     const active = (grip: typeof first) => grip.graspFrame <= frame && grip.releaseFrame > frame;
@@ -172,20 +223,51 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     if (ownerId === previous) continue;
     // Bind to performer layer, and never to a hand part controlled by these targets.
     next = layers.setParentKey(next, shotId, prop.id, frameTimeMs(frame), ownerId, { depthMode: input.depthMode });
-    changes.push({ frame, ownerId, name: lead?.actor.name ?? '自由飞行' });
+    changes.push({ frame, ownerId, name: lead?.actor.name ?? (placeOnRelease ? '放稳' : '自由飞行') });
     previous = ownerId;
   }
   const shotIn = (from: Project) => from.shots.find(row => row.id === shotId)!;
   const propPose = (frame: number) => visible(pose(next, shotIn(next), frameTimeMs(frame)), prop);
   const edge = propPose(release);
   const launch = pivot(edge), before = pivot(propPose(release - 1));
-  const velocity = { x: launch.x - before.x + (input.releasePush?.x ?? 0),
+  const velocity = placeOnRelease ? { x: 0, y: 0 } : { x: launch.x - before.x + (input.releasePush?.x ?? 0),
     y: launch.y - before.y + (input.releasePush?.y ?? 0) };
-  if (Math.hypot(velocity.x, velocity.y) < 0.5) throw new Error('最后脱手没有飞出方向，请保留前一帧施力或输入明确的推出偏移。');
+  if (!placeOnRelease && Math.hypot(velocity.x, velocity.y) < 0.5) throw new Error('最后脱手没有飞出方向，请保留前一帧施力或输入明确的推出偏移。');
   next = motion.applyStagedPositionSamples(next, { shotId, layerId: prop.id }, Array.from(
     { length: input.flightEndFrame - release + 1 }, (_, i) => ({
       timeMs: frameTimeMs(release + i), point: { x: launch.x + velocity.x * i, y: launch.y + velocity.y * i },
     })), false);
+  if (placeOnRelease) {
+    const expected = evaluatedLayerWorldMatrix(edge);
+    const placedShot = shotIn(next);
+    const layer = placedShot.layers.find(row => row.id === prop.id)!;
+    const startMs = frameTimeMs(release), endMs = frameTimeMs(input.flightEndFrame);
+    const times = new Set<number>();
+    const within = (time: number) => { if (time >= startMs && time <= endMs) times.add(time); };
+    // Keep the preview grid checks, but also evaluate native boundaries a
+    // high-fps render can reach between those samples (including short hides).
+    for (let frame = release; frame <= input.flightEndFrame; frame++) {
+      const first = frameTimeMs(frame);
+      within(first);
+      if (frame < input.flightEndFrame) within(Math.floor((first + frameTimeMs(frame + 1)) / 2));
+    }
+    for (const track of prop.shotMotion?.tracks ?? []) for (const key of track.keys) within(key.timeMs);
+    for (const key of layer.parentKeys ?? []) { within(key.timeMs - 1); within(key.timeMs); }
+    for (const event of placedShot.timelineEvents) if ('layerId' in event && event.layerId === layer.id) {
+      for (const edge of [event.startMs, event.endMs]) { within(edge - 1); within(edge); within(edge + 1); }
+    }
+    if (times.size > 128) throw new Error('放稳区间的道具关键点过密；请缩短区间或保留原演法。');
+    for (const time of [...times].sort((a, b) => a - b)) {
+      const failure = `第 ${frameIndexForTimeMs(time)} 帧（${time} ms）道具仍在运动、挂接或不可见，无法在松手位置放稳；原演法未改动。`;
+      const actual = evaluatedLayerWorldMatrix(visible(pose(next, placedShot, time), layer, failure));
+      if (resolveLayerParentBindingAtTime(layer, time).parentLayerId ||
+          Math.hypot(actual.tx - expected.tx, actual.ty - expected.ty) > 0.01 ||
+          Math.max(Math.abs(actual.a - expected.a), Math.abs(actual.b - expected.b),
+            Math.abs(actual.c - expected.c), Math.abs(actual.d - expected.d)) > 0.001) {
+        throw new Error(failure);
+      }
+    }
+  }
 
   const solver = new CharacterEndEffectorLockService({ createId });
   const paths = grips.map(grip => ({
@@ -202,14 +284,19 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     });
   }
   let maxResidual = 0;
+  const solvedShot = shotIn(next);
+  const sameProp = propCopies(solvedShot, prop);
   for (let frame = start; frame < release; frame++) {
     const frameStart = frameTimeMs(frame);
     for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
-      const at = pose(next, shotIn(next), time);
+      const at = pose(next, solvedShot, time);
+      if (frame >= overlapStart && frame < overlapEnd)
+        assertSingleVisibleProp(at, sameProp, prop.id, `共握第 ${frame} 帧`, { project: next, shot: solvedShot, timeMs: time });
       const held = visible(at, prop);
       for (const { grip, center } of paths) {
         if (frame < grip.graspFrame || frame >= grip.releaseFrame) continue;
         const performer = visible(at, grip.actor);
+        assertVisibleMappedPalm(next, solvedShot, grip.actor, performer, grip.palmPartId, time);
         if (Math.abs((performer.effectiveDepth ?? 0) - (held.effectiveDepth ?? 0)) > 1e-6) {
           throw new Error(grip.actor.name + ' · ' + grip.mark.name + '在第 ' + frame + ' 帧不同层深，不算真实接触。');
         }
@@ -225,10 +312,18 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
       }
     }
   }
+  const contactEdges = grips.flatMap(grip => [frameTimeMs(grip.graspFrame), frameTimeMs(grip.releaseFrame)]);
+  for (const sample of shotOutputSamples(next, shotId, {
+    startMs: frameTimeMs(overlapStart), endMs: frameTimeMs(overlapEnd),
+  }, contactEdges, input.outputFps)) {
+    assertSingleVisibleProp(pose(next, sample.shot, sample.timeMs, true),
+      propCopies(sample.shot, prop), prop.id, `成片第 ${sample.frame} 帧`,
+      { project: next, shot: sample.shot, timeMs: sample.timeMs, outputFrame: true });
+  }
   let transfer: ReturnType<typeof verifyCut>['receipt'] | undefined;
   let link: HandoffLink | undefined;
   if (input.cut) {
-    const linked = verifyCut(next, shotIn(next), prop, input.cut, input.flightEndFrame);
+    const linked = verifyCut(next, shotIn(next), prop, input.cut, input.flightEndFrame, input.outputFps);
     const { shotId: rightShotId, propId: rightPropId } = input.cut;
     link = { kind: 'adjacent', rightShotId, rightPropId, frame: input.cut.afterFrame };
     if (input.cut.carry) {
@@ -240,17 +335,17 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     } else next = linked.project;
     transfer = linked.receipt;
   }
-  const { first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releasePush, depthMode } = input;
+  const { first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode } = input;
   return { project: recordGeneratedContactPass(project, next, { ...pass, handoffLink: link, handoffTiming: {
-    first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releasePush, depthMode,
+    first: firstTiming, second: secondTiming, leadSwitchFrame, flightEndFrame, releaseMode, releasePush, depthMode,
   } }),
-    changes, launch, velocity, maxResidual, ...(transfer && { transfer }) };
+    changes, launch, velocity, maxResidual, ...(placeOnRelease && { releaseMode: 'place' as const }), ...(transfer && { transfer }) };
 }
 
 type PassAddress = Pick<ContactPass, 'kind' | 'shotId' | 'layerId' | 'startMs' | 'endMs'>;
 type EditorialLink = Extract<HandoffLink, { kind: 'editorial' }>;
 type HandoffResult = { project: Project; changes: { frame: number; ownerId: string | null; name: string }[];
-  launch: Point; velocity: Point; maxResidual: number; transfer?: ReturnType<typeof verifyCut>['receipt'];
+  launch: Point; velocity: Point; maxResidual: number; releaseMode?: 'place'; transfer?: ReturnType<typeof verifyCut>['receipt'];
   split?: Omit<EditorialLink, 'kind' | 'frame' | 'rightPropId' | 'actorPairs'> };
 
 const carryAddress = (shotId: string, layerId: string): PassAddress => ({
@@ -309,14 +404,17 @@ function planEditorialHandoff(saved: Project, shotId: string, input: PropHandoff
     link = initial.link;
   }
   assertEditorialLink(unsolved, shotId, link);
-  const left = planPropHandoff(unsolved, shotId, local, createId);
+  // Validate the actual requested output even when the caller has not made
+  // that sequence active. Restore the caller's active sequence before saving.
+  const left = planPropHandoff(editorialView(unsolved, link.sequenceId), shotId, local, createId);
   const counterpart = (grip: PropHandoff['first']) => ({
     ...grip, actorId: link.actorPairs.find(pair => pair.left === grip.actorId)!.right,
   });
   const right = planPropHandoff(left.project, link.rightShotId, { ...local, propId: link.rightPropId,
     first: counterpart(local.first), second: counterpart(local.second) }, createId);
-  verifyEditorialHandoff(right.project, shotId, prop, link);
-  const linked = ProjectSchema.parse({ ...right.project, shots: right.project.shots.map(shot => {
+  verifyEditorialHandoff(right.project, shotId, prop, link, input.outputFps);
+  const linked = ProjectSchema.parse({ ...right.project, activeEditorialSequenceId: saved.activeEditorialSequenceId,
+    shots: right.project.shots.map(shot => {
     if (shot.id !== shotId && shot.id !== link.rightShotId) return shot;
     const left = shot.id === shotId;
     return { ...shot, layers: shot.layers.map(layer => layer.id !== (left ? prop.id : link.rightPropId) ? layer : {
@@ -375,13 +473,9 @@ function splitHandoffOccurrence(project: Project, shotId: string, cut: NonNullab
   const made = new ShotService({ createId }).duplicate(project, shotId);
   const right = made.shots[sourceIndex + 1]!;
   const source = made.shots[sourceIndex]!;
-  const originalAt = pose(made, source, sourceAt), rightAt = pose(made, right, sourceAt);
-  const assetId = prop.source.kind === 'asset' ? prop.source.assetId : undefined;
-  const sameAsset = right.layers.filter(layer => layer.source.kind === 'asset' && layer.source.assetId === assetId &&
-    rightAt.some(row => row.id === layer.id && row.visible));
-  const rightProp = sameAsset.length === 1 ? sameAsset[0] : undefined;
-  if (!rightProp) throw new Error('切镜后的道具不是唯一可见实例。');
-  visible(originalAt, prop);
+  const rightProp = right.layers[source.layers.findIndex(layer => layer.id === prop.id)];
+  if (prop.source.kind !== 'asset' || rightProp?.source.kind !== 'asset' || rightProp.source.assetId !== prop.source.assetId)
+    throw new Error('切镜后缺少原道具的实际副本。');
   const actorPairs = actors.map(actor => {
     const copy = right.layers[source.layers.findIndex(layer => layer.id === actor.id)];
     if (!copy) throw new Error('切镜后缺少人物。');
@@ -397,18 +491,19 @@ function splitHandoffOccurrence(project: Project, shotId: string, cut: NonNullab
   return { project: linked, link };
 }
 
-function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, link: EditorialLink) {
+function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, link: EditorialLink, fps?: number) {
   const source = project.shots.find(row => row.id === shotId)!, right = project.shots.find(row => row.id === link.rightShotId)!;
   const rightProp = right.layers.find(row => row.id === link.rightPropId)!;
   const at = frameTimeMs(link.frame);
-  const assetId = prop.source.kind === 'asset' ? prop.source.assetId : undefined;
+  const view = editorialView(project, link.sequenceId);
+  const spans = editorialClock(view).spans;
+  const outgoing = spans.find(span => span.occurrence?.id === link.leftOccurrenceId);
+  const incoming = outgoing && spans[outgoing.index + 1];
+  if (!outgoing || !incoming || prop.source.kind !== 'asset' || rightProp.source.kind !== 'asset' ||
+    rightProp.source.assetId !== prop.source.assetId) throw new Error('切镜道具身份变化，未确认交接。');
+  verifyCutPictures(view, outgoing, incoming, prop, rightProp, fps);
   const leftAt = pose(project, source, at), rightAt = pose(project, right, at);
   const leftPose = visible(leftAt, prop), rightPose = visible(rightAt, rightProp);
-  for (const [shot, sampled, expected] of [[source, leftAt, prop.id], [right, rightAt, rightProp.id]] as const) {
-    const copies = shot.layers.filter(layer => layer.source.kind === 'asset' && layer.source.assetId === assetId &&
-      sampled.some(row => row.id === layer.id && row.visible));
-    if (copies.length !== 1 || copies[0]?.id !== expected) throw new Error('切点两镜须各有唯一可见的原道具实例。');
-  }
   const leftParent = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, at).parentLayerId;
   const rightParent = resolveLayerParentBindingAtTime(rightProp, at).parentLayerId;
   const a = evaluatedLayerWorldMatrix(leftPose), b = evaluatedLayerWorldMatrix(rightPose);
@@ -435,7 +530,7 @@ function verifyEditorialHandoff(project: Project, shotId: string, prop: Layer, l
   }
 }
 
-function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable<PropHandoff['cut']>, lastFrame: number) {
+function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable<PropHandoff['cut']>, lastFrame: number, fps?: number) {
   const sequence = editorialSequence(project);
   if (sequence) {
     const clock = editorialClock(project);
@@ -477,13 +572,12 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
     ], false);
     target = revised.shots.find(row => row.id === next.id)!;
   }
-  const at = pose(revised, target, 0);
-  const right = visible(at, copy);
-  const assetId = copy.source.assetId;
-  const copies = new Set(target.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === assetId).map(row => row.id));
-  if (at.filter(row => row.visible && copies.has(row.id)).length !== 1) {
-    throw new Error('切镜后必须只有一个可见的道具实例。');
-  }
+  const spans = editorialClock(revised).spans;
+  const outgoing = spans.find(span => span.shot.id === source.id);
+  const incoming = outgoing && spans[outgoing.index + 1];
+  if (!outgoing || !incoming || incoming.shot.id !== target.id) throw new Error('切镜镜头已变化，未确认交接。');
+  verifyCutPictures(revised, outgoing, incoming, prop, copy, fps);
+  const right = visible(pose(revised, target, 0), copy);
   const leftOwner = resolveLayerParentBindingAtTime(source.layers.find(row => row.id === prop.id)!, time).parentLayerId;
   const rightOwner = resolveLayerParentBindingAtTime(copy, 0).parentLayerId;
   const leftActor = source.layers.find(row => row.id === leftOwner);
@@ -505,4 +599,111 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
   return { project: revised, receipt: {
     shotId: next.id, propId: copy.id, ownerId: cut.ownerId, throughFrame: cut.afterFrame, carried: cut.carry === true,
   } };
+}
+
+/** Add only native grip ownership to an existing flight; never pull either hand or prop into place. */
+export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch) {
+  return planNativeAlignedGrip(project, shotId, raw);
+}
+
+/** Candidate-only tail hold for a previously authored reach after a proved landing. */
+export function planAuthoredPropTailHold(project: Project, shotId: string, raw: Omit<AuthoredPropCatch, 'releaseFrame'>, lastVisibleSourceMs: number) {
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot || lastVisibleSourceMs >= shot.durationMs) throw new Error('未找到指定落地镜头的有效末帧。');
+  const finalFrame = frameIndexForTimeMs(lastValidFrameTime(lastVisibleSourceMs, project.fps), project.fps);
+  return planNativeAlignedGrip(project, shotId, { ...raw, releaseFrame: finalFrame }, lastVisibleSourceMs);
+}
+
+function planNativeAlignedGrip(project: Project, shotId: string, raw: AuthoredPropCatch, lastVisibleSourceMs?: number) {
+  const input = AuthoredPropCatchSchema.parse(raw);
+  const holdThroughTail = lastVisibleSourceMs !== undefined;
+  assertShotEditable(project, shotId);
+  const shot = project.shots.find(row => row.id === shotId);
+  const prop = shot?.layers.find(row => row.id === input.propId);
+  const actor = shot?.layers.find(row => row.id === input.receiverId);
+  const mark = prop?.contactMarks?.find(row => row.id === input.markId && row.kind === 'grip');
+  if (!shot || !prop || !actor || !mark || shot.sharedSceneLink || prop.locked || prop.id === shot.backgroundLayerId ||
+      prop.source.kind !== 'asset' || prop.maskTargets?.length || prop.contactPasses?.length) {
+    throw new Error('请选择独立镜头内无其他接触编排的可编辑道具及确切握点。');
+  }
+  const { partId } = handDefinition(project, actor, input.handId, true);
+  const startMs = frameTimeMs(input.frame), releaseMs = frameTimeMs(input.releaseFrame);
+  if (!partId || input.releaseFrame <= input.frame || input.releaseFrame - input.frame > 24 ||
+      releaseMs > lastValidFrameTime(shot.durationMs)) throw new Error('握持须是有可挂接分件的真手骨，持续 1–24 帧且在镜头内。');
+  const previousMs = frameTimeMs(input.frame - 1);
+  if (resolveLayerParentBindingAtTime(prop, previousMs).parentLayerId ||
+      resolveLayerParentBindingAtTime(prop, startMs).parentLayerId ||
+      prop.parentKeys?.some(key => key.timeMs >= startMs && (holdThroughTail || key.timeMs <= releaseMs))) {
+    throw new Error('接住前须无人持有，且握持窗口不能覆盖已有归属键。');
+  }
+  const center = createCharacterPartAnimationClip(project, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
+  const position = (source: Project, timeMs: number, checkPalm = false) => {
+    const solvedShot = source.shots.find(row => row.id === shotId)!;
+    const frame = pose(source, solvedShot, timeMs);
+    const receiver = visible(frame, actor), object = visible(frame, prop);
+    if (checkPalm) assertVisibleMappedPalm(source, solvedShot, actor, receiver, partId, timeMs);
+    const bone = receiver.characterBonePose?.find(row => row.boneId === input.handId)?.world;
+    if (!bone || Math.abs((receiver.effectiveDepth ?? 0) - (object.effectiveDepth ?? 0)) > 1e-6) {
+      throw new Error('接住点没有可核对的同深度手骨。');
+    }
+    const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(receiver, center), { x: bone.tx, y: bone.ty });
+    const grip = pointThroughContactMatrix(evaluatedLayerWorldMatrix(object), mark.start);
+    return { grip, gap: Math.hypot(hand.x - grip.x, hand.y - grip.y) };
+  };
+  const previous = position(project, previousMs), crossing = position(project, startMs, true);
+  const tolerance = CHARACTER_END_EFFECTOR_LOCK_TOLERANCE;
+  if (previous.gap <= tolerance || crossing.gap > tolerance) {
+    throw new Error('原轨迹没有在指定帧首次对上手骨；请先手修飞行或手势，不会吸附修正。');
+  }
+  const holding = layers.setParentKey(project, shotId, prop.id, startMs, actor.id,
+    { target: { kind: 'character-part', partId }, depthMode: 'preserve' });
+  const attached = holding.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)!;
+  const heldShot = holding.shots.find(row => row.id === shotId)!;
+  const dependencies = new Set([prop.id, actor.id]);
+  const pending = [...dependencies];
+  for (let i = 0; i < pending.length; i++) {
+    const layer = heldShot.layers.find(row => row.id === pending[i]);
+    if (!layer) continue;
+    for (const parent of [layer.parentLayerId, ...(layer.parentKeys ?? []).map(key => key.parentLayerId)]) {
+      if (parent && !dependencies.has(parent)) { dependencies.add(parent); pending.push(parent); }
+    }
+  }
+  const times = new Set<number>();
+  const verificationEnd = holdThroughTail ? shot.durationMs : releaseMs;
+  const within = (time: number) => { if (time >= startMs && time < verificationEnd) times.add(time); };
+  if (lastVisibleSourceMs !== undefined) { within(releaseMs); within(lastVisibleSourceMs); within(verificationEnd - 1); }
+  const edge = (time: number) => { within(time - 1); within(time); within(time + 1); };
+  for (let frame = input.frame; frame < input.releaseFrame; frame++) {
+    const frameMs = frameTimeMs(frame);
+    within(frameMs);
+    within(Math.floor((frameMs + frameTimeMs(frame + 1)) / 2));
+  }
+  for (const layer of heldShot.layers) if (dependencies.has(layer.id)) {
+    for (const track of layer.shotMotion?.tracks ?? []) for (const key of track.keys) edge(key.timeMs);
+    for (const key of layer.parentKeys ?? []) edge(key.timeMs);
+    for (const lock of layer.endEffectorLocks ?? []) {
+      if (lock.activeRange) { edge(lock.activeRange.startMs); edge(lock.activeRange.endMs); }
+      for (const sample of lock.targetSamples ?? []) edge(sample.timeMs);
+    }
+    for (const controller of layer.proceduralMotion ?? []) { edge(controller.startMs); edge(controller.endMs); }
+  }
+  for (const event of heldShot.timelineEvents) if ('layerId' in event && dependencies.has(event.layerId)) {
+    edge(event.startMs); edge(event.endMs);
+  }
+  if (times.size > 256) throw new Error('握持区间的原生边界过密；请缩短区间。');
+  let maxGap = 0;
+  for (const timeMs of [...times].sort((a, b) => a - b)) {
+    const gap = position(holding, timeMs, true).gap;
+    if (resolveLayerParentBindingAtTime(attached, timeMs).parentLayerId !== actor.id || gap > tolerance)
+      throw new Error('握持期间原有轨迹与手势发生分离；请调整原生关键帧。');
+    maxGap = Math.max(maxGap, gap);
+  }
+  const receipt = { status: 'planned' as const, propId: prop.id, receiverId: actor.id, handId: input.handId,
+    frame: input.frame, releaseFrame: input.releaseFrame, beforeGapPx: previous.gap, contactGapPx: crossing.gap, maxHoldGapPx: maxGap };
+  if (holdThroughTail) return { ...receipt, project: holding };
+  const moved = layers.setParentKey(holding, shotId, prop.id, releaseMs, null);
+  const releaseBefore = position(holding, releaseMs).grip, releaseAfter = position(moved, releaseMs).grip;
+  if (Math.hypot(releaseBefore.x - releaseAfter.x, releaseBefore.y - releaseAfter.y) > 1e-4)
+    throw new Error('放手边界的握点位置无法保持。');
+  return { ...receipt, project: moved };
 }

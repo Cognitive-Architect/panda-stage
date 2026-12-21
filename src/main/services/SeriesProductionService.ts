@@ -1,44 +1,65 @@
-import { inspectGenesisAsset } from './genesis-asset-health';
+import { defaultSeriesCutId } from '../../shared/series-saved-scene';
+import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
+import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
+import { missingOriginalSeriesDelivery } from '../../shared/series-delivery-api';
+import type { SeriesDeliveryService } from './SeriesDeliveryService';
+import { inspectGenesisAsset, inspectGenesisAssetVersion } from './genesis-asset-health';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
 import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
+import { planAutoScenes } from '../../domain/scene/scenePlanner';
+import { parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
 import type { MissingDialogueRecording } from '../../domain/scene/genesisScriptUpdate';
 import { genesisUsesDirectorBaseline } from '../../domain/scene/genesisScriptUpdate';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
 import { ProjectSchema } from '../../domain/models/project';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import { planSeriesEpisode, seriesEpisodeScriptDefaults } from '../../domain/services/SeriesTemplateService';
+import { seriesEpisodeScriptDefaults, planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
+import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
+import { HashService } from './HashService';
+import { selectedSourceVersion } from './selected-source-version';
+import type { Asset } from '../../domain/models/asset';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
-import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema,
-  type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview } from '../../shared/series-production-api';
+import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema, PortableEpisodeCheckPacketSchema,
+  type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
 import { AssetImportService, type AssetImportRevisionSnapshot } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import { ProjectService } from './ProjectService';
 import type { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } from './SeriesProductionPlan';
+import { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-drafts';
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
-import { createProductionRecoveryStore, inspectProductionRestart, productionRoot } from '../ipc/desktop-automation-production-recovery';
+import { createProductionRecoveryStore, inspectProductionRestart, productionOutputIdentity, productionRoot } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
-import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
+import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, roughCutSceneSelection, readRoughCutSceneCoverage, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
+import { claimLocalProfileLease } from './local-profile-lease';
 
 const MAX_RECORD = 4_000_000;
 const Clock = z.string().min(1).max(80);
+// Keep old receipts bounded; do not keep entire mutable episode outputs for each retry.
+const SettledOperation = z.strictObject({ state: z.enum(['partial', 'completed', 'failed']),
+  projectUpdatedAt: Clock.optional(), sourceId: z.uuid().optional() });
 const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), input: SeriesScriptInputSchema,
-  expectedProjectUpdatedAt: Clock.optional() });
+  expectedProjectUpdatedAt: Clock.optional(),
+  legacyRecordings: z.record(z.uuid(), z.string().regex(/^[a-f0-9]{64}$/u)).optional(),
+  changedRecordings: z.array(z.uuid()).optional() });
 const Receipt = z.strictObject({
   ...SeriesEpisodeProductionInputSchema.shape,
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
-  pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string() })).max(32),
+  pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string(), result: SettledOperation.optional() })).max(32),
+  pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
+  retryMissingPinnedAsset: z.literal(true).optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: Clock.optional(),
+  savedManifest: z.string().regex(/^[0-9a-f]{64}$/u).optional(), canonicalRootSignature: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   priorSignature: z.string().optional(), pendingToken: z.uuid().optional(),
   voicePickups: z.array(z.strictObject({ ordinal: z.number().int().min(1).max(4000), label: z.string().max(300),
     shotId: z.uuid().optional(), dialogueId: z.uuid().optional() })).max(64).optional(),
@@ -48,7 +69,7 @@ const Receipt = z.strictObject({
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
-  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), planning: SeriesProductionPlanSchema.optional() });
+  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
 const validId = z.uuid();
@@ -56,17 +77,123 @@ const validId = z.uuid();
 const needsSaveProof = (row: Receipt) => row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-const publicReceipt = ({ batchId, templateVersionId, episodes, planning }: Journal) => ({ batchId, templateVersionId, planning, episodes: episodes.map(row => ({
+const episodeReceiptIdentity = (row: Receipt) => ({
   name: row.name, episodeId: row.episode.episodeId, productionOrder: row.episode.productionOrder, storyStart: row.episode.storyStart,
-  storyEnd: row.episode.storyEnd, operationId: row.attempt.operationId, state: row.state, projectRoot: row.projectRoot, projectId: row.projectId,
+  storyEnd: row.episode.storyEnd, projectRoot: row.projectRoot, projectId: row.projectId,
+  ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
+});
+const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }: Journal) => ({ batchId, templateVersionId, planning,
+  ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodes.map(row => ({
+  ...episodeReceiptIdentity(row), operationId: row.attempt.operationId, state: row.state,
+  ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
   projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
 })) });
 
-async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>) {
+const portablePathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+
+async function inspectPortableAsset(root: string, asset: Asset): Promise<
+  { status: 'verified'; sha256: string } | { status: 'missing' | 'different' | 'not-verified' }> {
+  try {
+    const canonicalRoot = await realpath(root);
+    if (portablePathKey(canonicalRoot) !== portablePathKey(root)) return { status: 'not-verified' };
+    const ownedAssets = path.join(canonicalRoot, 'assets');
+    const assetsInfo = await lstat(ownedAssets);
+    if (!assetsInfo.isDirectory() || assetsInfo.isSymbolicLink() ||
+        portablePathKey(await realpath(ownedAssets)) !== portablePathKey(ownedAssets)) return { status: 'not-verified' };
+    const candidate = path.resolve(canonicalRoot, asset.relativePath);
+    const selected = await resolveProjectAssetPath(canonicalRoot, asset.relativePath, {
+      preserveMissingErrors: true, preservePermissionErrors: true,
+    });
+    if (!selected || portablePathKey(selected) !== portablePathKey(candidate)) return { status: 'not-verified' };
+    const info = await lstat(candidate, { bigint: true });
+    if (!info.isFile() || !asset.sha256) return { status: 'not-verified' };
+    const version = selectedSourceVersion(info);
+    const actual = await new HashService().hashFile(selected, undefined, version);
+    // Recheck project-owned routing after streaming, not just the opened fd.
+    if (portablePathKey(await realpath(ownedAssets)) !== portablePathKey(ownedAssets) ||
+        portablePathKey(await realpath(candidate)) !== portablePathKey(selected) ||
+        portablePathKey(await realpath(root)) !== portablePathKey(canonicalRoot))
+      return { status: 'not-verified' };
+    return actual.hex === asset.sha256 ? { status: 'verified', sha256: actual.hex } : { status: 'different' };
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'not-verified' };
+  }
+}
+
+function mergeEpisodeRecipeBindings(defaults: Readonly<Record<string, string>>, explicit?: Readonly<Record<string, string>>) {
+  const merged = new Map<string, string>();
+  for (const bindings of [defaults, explicit ?? {}])
+    for (const [name, id] of Object.entries(bindings)) merged.set(name.trim().toLocaleLowerCase(), id);
+  return merged;
+}
+
+function episodeDependencyAssets(project: Project, selections: readonly ProjectResourceImportSelection[]) {
+  // Same-version native copies can use media (such as video) that cross-project
+  // import does not support. Capture the dependency before that import filter.
+  const observed = new Map<string, Asset>();
+  collectProjectResourceClosure(project, selections, asset => observed.set(asset.id, asset));
+  return [...observed.values()];
+}
+
+function presentationSelections(project: Project): ProjectResourceImportSelection[] {
+  return project.editorialSequences?.flatMap(sequence => sequence.presentations?.flatMap(profile => [
+    ...(profile.introShotId ? [{ kind: 'whole-shot' as const, id: profile.introShotId }] : []),
+    ...(profile.outroShotId ? [{ kind: 'whole-shot' as const, id: profile.outroShotId }] : []),
+    ...(profile.watermark ? [{ kind: 'image' as const, id: profile.watermark.assetId }] : []),
+  ]) ?? []) ?? [];
+}
+
+function pinnedEpisodeAssets({ project, resolved }: ReturnType<typeof planSeriesEpisode>,
+  input: Receipt['input']) {
+  if (!project?.seriesTemplate) throw new Error('无法核对本集固定素材。');
+  const selections = presentationSelections(project);
+  for (const slot of project.seriesTemplate.spec.slots) {
+    const id = resolved[slot.id];
+    if (!id || slot.kind === 'director' || slot.kind === 'recipe' || slot.kind === 'voice') continue;
+    selections.push({ kind: slot.kind === 'actor' ? 'character' : 'image', id });
+  }
+  // Resolve the same native stages Genesis uses against this frozen episode
+  // catalog. The final stage knows name matches and inherited template media,
+  // including when an explicit override replaces the template's own resource.
+  const { blocks } = parseScriptSceneInput(input.script);
+  const stages = planAutoScenes(project, blocks, input.scene);
+  const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
+  const voiceBindings = new Map<string, string | null>(Object.entries(slotInputs.audioByOrdinal).map(([ordinal, voice]) => [ordinal, voice.audioAssetId]));
+  for (const [ordinal, voice] of Object.entries(input.audioByOrdinal ?? {}))
+    if (voice.audioAssetId !== undefined) voiceBindings.set(ordinal, voice.audioAssetId);
+  for (const id of voiceBindings.values()) if (id) selections.push({ kind: 'audio', id });
+  for (const id of mergeEpisodeRecipeBindings(slotInputs.recipeByName, input.recipeByName).values())
+    selections.push({ kind: 'action-recipe', id });
+  return episodeDependencyAssets(stages.candidateProject ?? project, [
+    ...selections, ...stages.createdShotIds.map(id => ({ kind: 'whole-shot' as const, id })),
+  ]);
+}
+
+async function verifyPinnedEpisodeAssets(root: string, assets: readonly Asset[]) {
+  const unsupported: string[] = [];
+  const hashed = new Map<string, string>();
+  const hash = new HashService();
+  for (const asset of assets) {
+    const copied = await resolveProjectAssetPath(root, asset.relativePath);
+    if (!copied) throw new Error(`找不到固定素材：${asset.relativePath}`);
+    if (!asset.sha256) {
+      unsupported.push(asset.relativePath);
+      continue;
+    }
+    let actual = hashed.get(asset.relativePath);
+    if (!actual) {
+      actual = (await hash.hashFile(copied)).hex;
+      hashed.set(asset.relativePath, actual);
+    }
+    if (actual !== asset.sha256) throw new Error(`固定素材与登记内容不一致：${asset.relativePath}`);
+  }
+  return unsupported;
+}
+
+async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>, occurrenceShots: readonly Project['shots'][number][] = []) {
   const ids = new Set<string>(), missing = new Set<string>(), damaged = new Set<string>();
   const tracked = new Set<string>();
-  for (const shot of project.shots) {
-    if (!shotIds.has(shot.id)) continue;
+  for (const shot of new Set([...project.shots.filter(shot => shotIds.has(shot.id)), ...occurrenceShots])) {
     const recordings = new Set(shot.dialogues.flatMap(line =>
       line.voiceSplice?.clips.map(clip => clip.id) ?? (line.audioClipId ? [line.audioClipId] : [])));
     for (const clip of shot.audioClips) if (recordings.has(clip.id)) tracked.add(clip.assetId);
@@ -91,17 +218,50 @@ async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySe
   });
 }
 
+function assertUnusedEpisodeReworkKey(project: Project, input: Receipt['input'], operationId: string) {
+  const scope = input.update?.scope;
+  if (!input.update || !scope) return;
+  const key = scope.operationId ?? operationId;
+  const source = project.genesisScriptSources?.find(row => row.id === input.update?.sourceId);
+  // The batch journal handles a true retry before admission. A newly admitted
+  // request must not silently alias somebody else's scoped Genesis receipt.
+  if (source?.reworkReceipts?.some(row => row.operationKey === key))
+    throw new Error('此续作编号已关联已保存的局部返工；请使用原批次操作编号核对重试，或用新编号提交本次修改。');
+}
+
+function selectedRecordingIds(input: Receipt['input']) {
+  return Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
+}
+
+async function pinLegacyRecordings(root: string, project: Project, input: Receipt['input']) {
+  if (!input.update) return;
+  const selected = new Set(selectedRecordingIds(input));
+  const versions: Record<string, string> = {};
+  for (const asset of project.assets) {
+    if (asset.kind !== 'audio' || asset.sha256 || !selected.has(asset.id)) continue;
+    const evidence = await inspectGenesisAssetVersion(root, asset, true);
+    if (evidence.health === 'ready' && evidence.sha256) versions[asset.id] = evidence.sha256;
+  }
+  return Object.keys(versions).length ? versions : undefined;
+}
+
 async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Parameters<GenesisScriptService['plan']>[0],
   'project' | 'projectRoot' | 'baseRevision' | 'openInstanceId'>,
-  input: Receipt['input']) {
+  work: Omit<Receipt['attempt'], 'fingerprint'>, phase: 'preview' | 'worker') {
   const { project } = capture;
+  const { input, operationId } = work;
+  assertUnusedEpisodeReworkKey(project, input, operationId);
   const slotInputs = seriesEpisodeScriptDefaults(project, Boolean(input.update));
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
   const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
-  const direction = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
+  const baseDirection: Receipt['input']['direction'] = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
     source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
-  const defaultRecipes = new Map(Object.entries(slotInputs.recipeByName).map(([name, id]) => [name.trim().toLocaleLowerCase(), id]));
-  for (const [name, id] of Object.entries(input.recipeByName ?? {})) defaultRecipes.set(name.trim().toLocaleLowerCase(), id);
+  if (input.episodeCamera && (!baseDirection || input.update))
+    throw new Error('本集机位选项需要一个既有导演风格，且仅用于新排镜头。');
+  const direction = baseDirection && input.episodeCamera ? {
+    ...baseDirection, cameraChoices: { ...baseDirection.cameraChoices, episode: input.episodeCamera },
+  } : baseDirection;
+  const defaultRecipes = mergeEpisodeRecipeBindings(slotInputs.recipeByName, input.recipeByName);
   const audioByOrdinal: NonNullable<typeof input.audioByOrdinal> = { ...slotInputs.audioByOrdinal };
   const episode = project.seriesTemplate;
   const unboundSlots = episode?.spec.slots.flatMap(slot =>
@@ -112,7 +272,19 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
     audioByOrdinal[ordinal] = { ...audioByOrdinal[ordinal], ...override };
   let missingRecording: MissingDialogueRecording | undefined;
   const scope = input.update?.scope;
-  const selectedRecordings = Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
+  const selectedRecordings = selectedRecordingIds(input);
+  const unavailableRecordings = new Set(work.changedRecordings);
+  const selectedLegacyVersions = new Map(Object.entries(work.legacyRecordings ?? {}));
+  if (input.update) for (const id of new Set(selectedRecordings)) {
+    if (unavailableRecordings.has(id)) continue;
+    const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
+    const expected = recording?.sha256 ?? selectedLegacyVersions.get(id);
+    // Preview may inspect today's bytes. A worker must have admission evidence,
+    // including after a restart or if an absent file has since reappeared.
+    if (!recording || (phase === 'worker' && !expected) ||
+      await inspectGenesisAsset(capture.projectRoot, { ...recording, sha256: expected }) !== 'ready')
+      unavailableRecordings.add(id);
+  }
   if (source && scope?.shotIds?.length === 1 && scope.dialogueIds?.length === 1 && selectedRecordings.length === 1) {
     const shot = project.shots.find(row => row.id === scope.shotIds![0]);
     const line = shot?.dialogues.find(row => row.id === scope.dialogueIds![0]);
@@ -120,16 +292,19 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
       const hasMedia = await roughCutMedia(capture.projectRoot, project, new Set([shot.id]));
       const { state, clip } = roughCutVoiceEvidence(project, shot, line, hasMedia);
       if (state === 'repairable' && clip) {
-        const replacement = project.assets.find(asset => asset.id === selectedRecordings[0] && asset.kind === 'audio');
-        if (!replacement || await inspectGenesisAsset(capture.projectRoot, replacement) !== 'ready')
-          throw new Error('所选补录文件不可用，未更改原对白。');
-        missingRecording = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, assetId: clip.assetId, replacementAssetId: replacement.id };
+        const replacementAssetId = selectedRecordings[0]!;
+        if (!unavailableRecordings.has(replacementAssetId))
+          missingRecording = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, assetId: clip.assetId, replacementAssetId };
       }
     }
   }
+  // A new batch continuation stays a new write even when it asks for the
+  // same text as an older edit. Keep explicit Genesis identities intact.
+  const update = input.update && scope && !scope.operationId
+    ? { ...input.update, scope: { ...scope, operationId } } : input.update;
   const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
     direction, audioByOrdinal: Object.keys(audioByOrdinal).length ? audioByOrdinal : undefined,
-    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update: input.update }, missingRecording);
+    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update }, missingRecording, unavailableRecordings, selectedLegacyVersions);
   if (!planned.ok) throw new Error(planned.message);
   return { planned, slotInputs, unboundSlots };
 }
@@ -141,7 +316,8 @@ export class SeriesProductionService {
   constructor(private readonly directory: string, private readonly projects: ProjectService,
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
-    private readonly recoveryProfile?: string) {}
+    private readonly recoveryProfile?: string,
+    private readonly originalDelivery?: () => Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'> | undefined) {}
 
   private file(batchId: string) { return path.join(this.directory, validId.parse(batchId).toLowerCase() + '.json'); }
   private read(batchId: string) { return readBoundedJsonFile(this.file(batchId), MAX_RECORD, Journal, 'Series production journal'); }
@@ -151,6 +327,7 @@ export class SeriesProductionService {
       maxBytes: MAX_RECORD, label: 'Series production journal' });
   }
   private lock<T>(id: string, action: () => Promise<T>): Promise<T> {
+    id = id.toLowerCase();
     const head = this.fileLocks.get(id) ?? Promise.resolve();
     const result = head.catch(() => undefined).then(action);
     this.fileLocks.set(id, result);
@@ -158,36 +335,117 @@ export class SeriesProductionService {
     return result;
   }
 
+  private lockBatch<T>(id: string, action: () => Promise<T>): Promise<T> {
+    return this.lock(id, async () => {
+      await mkdir(this.directory, { recursive: true });
+      const key = portablePathKey(await realpath(this.directory)) + '\0' + id.toLowerCase();
+      const release = await claimLocalProfileLease('series-batch', key).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE')
+          throw new Error('另一桌面实例正在写入此批次；请查询原操作结果，再重试。', { cause: error });
+        throw error;
+      });
+      try { return await action(); }
+      finally { await release(); }
+    });
+  }
+
+  private presetFile(id: string) { return path.join(this.directory, 'presets', validId.parse(id).toLowerCase() + '.json'); }
+  private async loadPreset(id: string, seriesId: string) {
+    const preset = await readBoundedJsonFile(this.presetFile(id), 4096, SeriesProductionPresetSchema, 'Series production preset');
+    if (preset && (preset.id !== id || preset.scope.kind === 'series' && preset.scope.seriesId !== seriesId))
+      throw new Error('该制作预设不属于当前系列。');
+    return preset;
+  }
+
   async command(action: SeriesBatchAction): Promise<SeriesBatchReceipt> {
+    if (action.kind === 'inspect-portable-episode-check') return this.inspectPortableEpisode(action);
+
+    if (action.kind === 'save-preset' || action.kind === 'read-preset') {
+      if (!path.isAbsolute(action.templateRoot)) throw new Error('请给出模板绝对路径。');
+      const spec = (await this.projects.readSeriesTemplate(action.templateRoot)).seriesTemplate!.spec;
+      const id = action.kind === 'save-preset' ? action.preset.id : action.presetId;
+      const preset = await this.lock('preset:' + id.toLowerCase(), async () => {
+        const stored = await this.loadPreset(id, spec.seriesId);
+        if (action.kind === 'read-preset') {
+          if (!stored) throw new Error('制作预设不存在。');
+          return stored;
+        }
+        const requested = SeriesProductionPresetSchema.parse(action.preset);
+        if (requested.scope.kind === 'series' && requested.scope.seriesId !== spec.seriesId)
+          throw new Error('该制作预设不属于当前系列。');
+        if (stored && digest(stored) !== digest(requested))
+          throw new Error('制作预设 ID 已存在，请另存新预设。');
+        if (!stored) {
+          const targetPath = this.presetFile(id);
+          try {
+            await writeDurableJsonFile(requested, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+              maxBytes: 4096, label: 'Series production preset', replaceExisting: false });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            const winner = await this.loadPreset(id, spec.seriesId);
+            if (!winner || digest(winner) !== digest(requested))
+              throw new Error('制作预设 ID 已存在，请另存新预设。', { cause: error });
+            return winner;
+          }
+        }
+        return stored ?? requested;
+      });
+      return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
+    }
+    if (action.kind === 'quota') return this.lockBatch(action.batchId, async () => {
+      const journal = await this.require(action.batchId);
+      if (!journal.quota) throw new Error('此批次没有可操作的本地额度计划。');
+      const quota = reviseSeriesQuota(journal.quota, action.operation);
+      if (quota === journal.quota) return publicReceipt(journal);
+      const next = { ...journal, quota };
+      await this.write(next);
+      return publicReceipt(next);
+    });
     if (action.kind === 'submit' || action.kind === 'plan') {
       const request = SeriesBatchSubmissionSchema.parse(action.value);
       if (!path.isAbsolute(request.parentDirectory) || !path.isAbsolute(request.templateRoot))
         throw new Error('请给出模板和分集存放目录的绝对路径。');
       if (request.brief?.source === 'saved-episodes') throw new Error('此计划应从已保存的原批次读取。');
-      const inspect = (template: Project) => request.brief ? assessSeriesProduction(request.brief,
-        template.seriesTemplate!.spec.slots, [...request.episodes].sort((a, b) => a.episode.productionOrder - b.episode.productionOrder).map(row => {
-          try {
-            return inspectPlannedEpisode(template, row);
-          } catch (error) {
-            return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
-              shots: [], notices: [message(error)], resourceNeeds: [] } };
-          }
-        })) : undefined;
+      const quota = request.quotaPolicy && initializeSeriesQuota(request.quotaPolicy,
+        new Set(request.episodes.map(row => row.episode.episodeId)));
+      const inspect = async (template: Project) => {
+        const spec = template.seriesTemplate!.spec;
+        const preset = request.presetId ? await this.loadPreset(request.presetId, spec.seriesId) : undefined;
+        if (request.presetId && !preset) throw new Error('制作预设不存在。');
+        const episodes = preset ? request.episodes.map(row => ({
+          ...row, productionPolicy: row.productionPolicy ?? preset.choices.productionPolicy,
+        })) : request.episodes;
+        const brief = request.brief ? SeriesProductionBriefSchema.parse({
+          ...request.brief,
+          freedom: request.brief.freedom ?? preset?.choices.freedom,
+          deliverables: request.brief.deliverables ?? preset?.choices.deliverables,
+        }) : undefined;
+        const planning = brief ? assessSeriesProduction(brief, spec.slots,
+          [...episodes].sort((a, b) => a.episode.productionOrder - b.episode.productionOrder).map(row => {
+            try {
+              return inspectPlannedEpisode(template, row);
+            } catch (error) {
+              return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
+                shots: [], notices: [message(error)], resourceNeeds: [], productionPolicy: row.productionPolicy } };
+            }
+          })) : undefined;
+        return { episodes, planning };
+      };
       if (action.kind === 'plan') {
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
-        return { batchId: request.batchId, templateVersionId: template.seriesTemplate!.spec.versionId, episodes: [], planning: inspect(template) };
+        return { batchId: request.batchId, templateVersionId: template.seriesTemplate!.spec.versionId, episodes: [], planning: (await inspect(template)).planning };
       }
-      const journal = await this.lock(request.batchId, async () => {
+      return this.admitBatch(request.batchId, async () => {
         const existing = await this.read(request.batchId), fingerprint = digest(request);
         if (existing) {
           if (existing.fingerprint !== fingerprint) throw new Error('该批次 ID 对应的是另一份输入。');
-          return existing;
+          return { receipt: publicReceipt(existing), admitted: true };
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
-        const planning = inspect(template);
-        const byId = new Map(request.episodes.map(row => [row.episode.episodeId, row]));
-        const ranked = planning ? planning.episodes.map(plan => byId.get(plan.episodeId)!) : request.episodes;
+        const { episodes: effective, planning } = await inspect(template);
+        const byId = new Map(effective.map(row => [row.episode.episodeId, row]));
+        const ranked = planning ? planning.episodes.map(plan => byId.get(plan.episodeId)!) : effective;
         const episodes: Receipt[] = ranked.map((row, index) => {
           const stale = row.episode.templateVersionId !== undefined && row.episode.templateVersionId !== templateVersionId;
           return { ...row, episode: planning ? { ...row.episode, productionOrder: index + 1 } : row.episode,
@@ -196,19 +454,17 @@ export class SeriesProductionService {
             attempt: { operationId: row.episode.operationId, input: row.input, fingerprint: digest(row.input) } };
         });
         const record: Journal = { batchId: request.batchId, fingerprint, parentDirectory: request.parentDirectory,
-          templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes, planning };
+          templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes, planning, quota };
         await this.write(record);
-        return record;
+        return { receipt: publicReceipt(record), admitted: true };
       });
-      this.kick(journal.batchId);
-      return publicReceipt(journal);
     }
     if (action.kind === 'preview-prop' || action.kind === 'fill-prop') {
       const value = action.value;
-      return this.lock(value.batchId, async () => {
+      return this.lockBatch(value.batchId, async () => {
         const journal = await this.require(value.batchId);
         const row = journal.episodes.find(item => item.episode.episodeId === value.episodeId);
-        if (!row?.projectRoot || !row.projectId || !row.sourceId || needsSaveProof(row) || this.workers.has(value.batchId))
+        if (!row?.projectRoot || !row.projectId || !row.sourceId || needsSaveProof(row) || this.workers.has(value.batchId.toLowerCase()))
           throw new Error('请先核对并完成这个分集的后台保存。');
         const root = row.projectRoot, projectId = row.projectId;
         const original = row.gaps?.find(gap => gap.kind === 'prop' && gap.shotId === value.shotId &&
@@ -299,7 +555,8 @@ export class SeriesProductionService {
       const importer = new AssetImportService({ projectService: this.projects, getCurrentProjectSnapshot: snapshot });
       const scripts = new GenesisScriptService({ projects: this.projects, importer, getSnapshot: snapshot, getSavedProject: () => project,
         settleRecoveredSave: () => false });
-      const { planned } = await planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 }, value.input);
+      const { planned } = await planEpisodeScript(scripts, { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 },
+        value, 'preview');
       const update = planned.update;
       if (!update) throw new Error('没有可预览的局部返工。');
       return { ...publicReceipt(journal), continuation: { episodeId: value.episodeId, savedAt: project.updatedAt,
@@ -309,8 +566,7 @@ export class SeriesProductionService {
     }
     if (action.kind === 'continue') {
       const value = SeriesBatchContinueSchema.parse(action.value);
-      if (this.workers.has(value.batchId)) throw new Error('这批分集仍在结算；请先再次查询。');
-      const record = await this.lock(value.batchId, async () => {
+      return this.admitBatch(value.batchId, async () => {
         const journal = await this.require(value.batchId);
         const row = journal.episodes.find(item => item.episode.episodeId === value.episodeId);
         if (!row || !row.projectRoot) throw new Error('该分集没有已保存的工程，无法局部续作。');
@@ -318,29 +574,75 @@ export class SeriesProductionService {
         const previous = row.pastOperations.find(item => item.id === value.operationId);
         if (row.attempt.operationId === value.operationId || previous) {
           if ((previous?.fingerprint ?? row.attempt.fingerprint) !== fingerprint) throw new Error('此操作 ID 的请求内容不同。');
-          return journal;
+          const receipt = publicReceipt(journal);
+          if (!previous) return { receipt, admitted: false };
+          const result = previous.result;
+          if (!result) throw new Error('旧记录没有该操作的保存回执；请核对原工程，不会重复执行。');
+          return { receipt: { ...receipt, episodes: receipt.episodes.map(item => item.episodeId === value.episodeId
+            ? { ...episodeReceiptIdentity(row), operationId: previous.id, ...result } : item) }, admitted: false };
         }
         if (needsSaveProof(row)) throw new Error('上次保存结果待核对，请先恢复待运行分集。');
+        // Admission and the worker read the same lock. A queued admission must
+        // never replace an accepted operation before the worker gets its turn.
+        if (row.state === 'pending' || row.state === 'running' || this.workers.has(journal.batchId.toLowerCase()))
+          throw new Error('这批分集仍在结算；请保留候选，再次查询已保存版本。');
         if (row.pastOperations.length >= 32) throw new Error('此分集续作记录已达上限。');
         if (this.editorOwns(row.projectRoot)) throw new Error('请先保存并关闭这一集的编辑器，再续作同一份工程。');
         const project = (await this.projects.openReadOnly(row.projectRoot)).project;
         if (project.id !== row.projectId || project.updatedAt !== value.expectedProjectUpdatedAt) throw new Error('已保存工程已变化，请重新核对版本。');
         if (row.sourceId && (value.input.update?.sourceId !== row.sourceId || !value.input.update.scope))
           throw new Error('已有作品的续作必须指定原剧本来源和局部返工范围。');
-        row.pastOperations.push({ id: row.attempt.operationId, fingerprint: row.attempt.fingerprint });
-        row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt };
+        assertUnusedEpisodeReworkKey(project, value.input, value.operationId);
+        row.pastOperations.push({ id: row.attempt.operationId, fingerprint: row.attempt.fingerprint,
+          result: SettledOperation.parse({ state: row.state, projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId }) });
+        row.attempt = { operationId: value.operationId, input: value.input, fingerprint, expectedProjectUpdatedAt: value.expectedProjectUpdatedAt,
+          legacyRecordings: await pinLegacyRecordings(row.projectRoot, project, value.input) };
         row.state = 'pending';
         row.pendingToken = undefined;
         row.uncertainty = undefined;
         row.plannedComplete = undefined;
-        row.priorSignature = undefined;
+        row.priorSignature = digest(project);
         await this.write(journal);
-        return journal;
+        return { receipt: publicReceipt(journal), admitted: true };
       });
-      this.kick(record.batchId);
-      return publicReceipt(record);
     }
+    if (action.kind === 'recover') return this.admitBatch(action.batchId, async () => {
+      const journal = await this.require(action.batchId);
+      const uncreated = journal.episodes.filter(row => row.state === 'failed' &&
+        !row.projectRoot && !row.projectId && !row.sourceId && !row.pendingToken);
+      const retryable = uncreated.filter(row => row.retryMissingPinnedAsset);
+      // Legacy journals only recorded prepublication diagnostics. Match
+      // the exact root, frozen template, and an actual required dependency.
+      const destination = (row: Receipt) => path.resolve(journal.parentDirectory.trim(), row.name.trim() + PROJECT_ROOT_EXTENSION);
+      const pinnedFailure = (root: string, diagnostic: string, assetPath: string) =>
+        [`Cannot copy required Project asset: ${assetPath}`,
+          `固定素材与登记内容不一致：${assetPath}`, `找不到固定素材：${assetPath}`]
+          .some(expected => diagnostic === `Cannot create project at ${root}: ${expected}`);
+      const legacy = uncreated.filter(row => !row.retryMissingPinnedAsset && row.notices?.length === 1 &&
+        row.notices[0]?.startsWith(`Cannot create project at ${destination(row)}: `));
+      const template = legacy.length ? await this.projects.readSeriesTemplate(journal.templateRoot).catch(() => null) : null;
+      if (template && digest(template) === journal.templateSignature) for (const row of legacy) {
+        const root = destination(row);
+        const absent = await lstat(root).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+        if (!absent) continue;
+        try {
+          const planned = planSeriesEpisode(template, { ...row.episode,
+            templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId },
+          { deferUnboundVoice: row.attempt.input.allowPartial });
+          if (planned.project && pinnedEpisodeAssets(planned, row.attempt.input).some(asset =>
+            pinnedFailure(root, row.notices![0]!, asset.relativePath))) retryable.push(row);
+        } catch { /* unreadable old evidence cannot authorize a retry */ }
+      }
+      for (const row of retryable) {
+        row.state = 'pending';
+        row.retryMissingPinnedAsset = true;
+      }
+      if (retryable.length) await this.write(journal);
+      return { receipt: publicReceipt(journal), admitted: true };
+    });
     const journal = await this.require(action.batchId);
+    if (action.kind === 'takeover') return this.inspectTakeover(journal, action);
+    if (action.kind === 'prepare-portable-episode-check') return this.preparePortableEpisode(journal, action);
     if (action.kind === 'plan-existing') {
       if (action.brief.source !== 'saved-episodes') throw new Error('请选择从已保存的原批次规划。');
       const parts = await Promise.all(journal.episodes.map(async row => {
@@ -349,10 +651,10 @@ export class SeriesProductionService {
           const state = project?.seriesTemplate;
           if (project?.id === row.projectId && state?.episode?.episodeId === row.episode.episodeId &&
             state.spec.versionId === journal.templateVersionId)
-            return { ...inspectSavedEpisode(project, row.episode.episodeId, row.name), slots: state.spec.slots };
+            return { ...inspectSavedEpisode(project, row.episode.episodeId, row.name, row.productionPolicy), slots: state.spec.slots };
         }
         return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
-          shots: [], notices: ['没有已确认的原分集工程。'], resourceNeeds: [] }, slots: undefined };
+          shots: [], notices: ['没有已确认的原分集工程。'], resourceNeeds: [], productionPolicy: row.productionPolicy }, slots: undefined };
       }));
       return { ...publicReceipt(journal), planning: assessSeriesProduction(action.brief,
         parts.find(row => row.slots)?.slots ?? [], parts) };
@@ -371,14 +673,17 @@ export class SeriesProductionService {
         const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
         const authored = new Set(source?.shots.map(shot => shot.shotId));
         const shotIds = project.shots.filter(shot => authored.has(shot.id)).map(shot => shot.id);
-        if (!source || !shotIds.length) return { ...unverified, recovery };
+        if (!source) return { ...unverified, recovery };
+        const sceneSelection = action.sceneEpisodeId === row.episode.episodeId ? roughCutSceneSelection(project, source) : undefined;
         const targets = savedRoughCutGapTargets(project, row.gaps ?? [], source);
         const hasMedia = await roughCutMedia(document!.projectRoot, project,
-          new Set(targets.flatMap(gap => gap.shotId ? [gap.shotId] : [])));
+          new Set(targets.flatMap(gap => gap.shotId ? [gap.shotId] : [])), sceneSelection?.spans.map(span => span.shot));
+        const sceneCoverage = sceneSelection ? readRoughCutSceneCoverage(project, sceneSelection, hasMedia) : undefined;
+        if (!shotIds.length) return { ...unverified, recovery, ...(sceneCoverage && { sceneCoverage }) };
         const gaps = checkSavedRoughCutGaps(project, targets, hasMedia,
           source.roughCutPropFills?.filter(fill => fill.episodeId === row.episode.episodeId));
         return { ...info, recovery, cut: { kind: 'editable-rough-cut', projectId: project.id, projectRoot: document!.projectRoot,
-          savedAt: project.updatedAt, shotIds }, coverage: row.gaps ? 'tracked' : 'unverified',
+          savedAt: project.updatedAt, shotIds }, ...(sceneCoverage && { sceneCoverage }), coverage: row.gaps ? 'tracked' : 'unverified',
           gaps: gaps.slice(0, MAX_ROUGH_CUT_GAPS),
           omittedGaps: Math.max(0, gaps.length - MAX_ROUGH_CUT_GAPS),
           // Older totals have no kind breakdown. Report their uncertainty
@@ -411,9 +716,16 @@ export class SeriesProductionService {
             })) };
         } catch { return unknown; }
       }));
-      return { ...publicReceipt(journal), review: { episodes, localProviderCalls: 0, untrackedSpend: 'unknown', restart } };
+      const delivery = this.originalDelivery?.();
+      const deliveries = action.deliveries && await Promise.all(action.deliveries.map(async query => {
+        const cut = episodes.find(row => row.episodeId === query.episodeId)?.cut;
+        if (!cut) return missingOriginalSeriesDelivery(query, 'not-linked');
+        if (!delivery) return missingOriginalSeriesDelivery(query, 'queue-unavailable');
+        return delivery.inspectOriginalForEpisode(query, cut).catch(() => missingOriginalSeriesDelivery(query, 'queue-unavailable'));
+      }));
+      return { ...publicReceipt(journal), review: { episodes, localProviderCalls: 0, untrackedSpend: 'unknown', restart,
+        ...(deliveries ? { deliveries } : {}) } };
     }
-    if (action.kind === 'recover') this.kick(action.batchId);
     if (action.kind === 'inspect-episode') {
       const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
       if (!row?.projectRoot || !row.projectId || needsSaveProof(row)) throw new Error('分集没有可续作的已确认版本。');
@@ -442,7 +754,134 @@ export class SeriesProductionService {
     return publicReceipt(journal);
   }
 
-  async settled(batchId: string): Promise<void> { await this.workers.get(batchId); }
+  /** Sender-side authorization remains exactly the local H08 owner check. */
+  private async withOriginalEpisode<T>(journal: Journal,
+    action: Extract<SeriesBatchAction, { kind: 'takeover' | 'prepare-portable-episode-check' }>,
+    read: (project: Project, row: Receipt, root: string) => Promise<T>): Promise<T> {
+    const row = journal.episodes.find(item => item.episode.episodeId === action.episodeId);
+    const root = row?.projectRoot;
+    const denied = () => new Error('无法核对这个分集的原保存位置和工程身份；请恢复原位置后再读取交接。');
+    const pathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+    if (!root || row.projectId !== action.projectId || !path.isAbsolute(action.projectRoot) ||
+        pathKey(root) !== pathKey(action.projectRoot)) throw denied();
+    const canonicalRoot = await productionRoot(root).catch(() => null);
+    const rootInfo = await lstat(root).catch(() => null);
+    if (!canonicalRoot || !rootInfo?.isDirectory() || rootInfo.isSymbolicLink() ||
+        row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot)) throw denied();
+    const projectFile = path.join(root, PROJECT_FILE_NAME);
+    const portableIdentity = action.kind === 'prepare-portable-episode-check' ? await productionOutputIdentity(projectFile) : undefined;
+    const result = await this.projects.withSavedSnapshot(root, async ({ project }) => {
+      const template = project.seriesTemplate;
+      if (project.id !== row.projectId || template?.kind !== 'episode' || template.spec.versionId !== journal.templateVersionId ||
+          template.episode?.episodeId !== action.episodeId || template.episode?.operationId !== row.episode.operationId)
+        throw denied();
+      return read(project, row, root);
+    });
+    // Do not splice a newer batch/operation or retargeted project into an older read.
+    const latest = await this.require(journal.batchId);
+    if (await productionRoot(root).catch(() => null) !== canonicalRoot || digest(latest) !== digest(journal) ||
+        portableIdentity && digest(await productionOutputIdentity(projectFile)) !== digest(portableIdentity))
+      throw new Error('交接记录在读取期间改变，请重新读取。');
+    return result;
+  }
+
+  private async preparePortableEpisode(journal: Journal,
+    action: Extract<SeriesBatchAction, { kind: 'prepare-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
+    if (action.shareMetadata !== true || action.assetIds.length > 32 || new Set(action.assetIds).size !== action.assetIds.length)
+      throw new Error('只允许明确选择要共享的有限元数据。');
+    const portablePacket = await this.withOriginalEpisode(journal, action, async (project, _row, root) => {
+      const template = project.seriesTemplate!;
+      const assets = [];
+      for (const assetId of action.assetIds) {
+        const asset = project.assets.find(item => item.id === assetId);
+        if (!asset) throw new Error('所选素材不属于原分集保存版。');
+        const evidence = await inspectPortableAsset(root, asset);
+        assets.push({ assetId, ...(evidence.status === 'verified' ? { sha256: evidence.sha256 } : {}) });
+      }
+      return PortableEpisodeCheckPacketSchema.parse({ version: 1, packetId: randomUUID(), projectId: project.id,
+        episodeId: action.episodeId, seriesId: template.spec.seriesId, templateId: template.spec.templateId,
+        templateVersionId: template.spec.versionId, savedManifest: digest(project), assets });
+    });
+    return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], portablePacket };
+  }
+
+  private async inspectPortableEpisode(action: Extract<SeriesBatchAction, { kind: 'inspect-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
+    const packet = PortableEpisodeCheckPacketSchema.parse(action.packet);
+    const denied = () => new Error('请明确选择接收设备上同一原生分集的安全本机目录。');
+    if (!path.isAbsolute(action.projectRoot)) throw denied();
+    const root = await productionRoot(action.projectRoot).catch(() => null);
+    const info = await lstat(action.projectRoot).catch(() => null);
+    if (!root || portablePathKey(root) !== portablePathKey(action.projectRoot) || !info?.isDirectory() || info.isSymbolicLink()) throw denied();
+    const file = path.join(root, PROJECT_FILE_NAME);
+    const fileIdentity = await productionOutputIdentity(file);
+    const portableCheck = await this.projects.withSavedSnapshot(root, async ({ project }) => {
+      const template = project.seriesTemplate;
+      if (project.id !== packet.projectId || template?.kind !== 'episode' || template.episode?.episodeId !== packet.episodeId ||
+          template.spec.seriesId !== packet.seriesId || template.spec.templateId !== packet.templateId ||
+          template.spec.versionId !== packet.templateVersionId) throw denied();
+      const assets = [];
+      for (const selected of packet.assets) {
+        const asset = project.assets.find(item => item.id === selected.assetId);
+        if (!asset) { assets.push({ assetId: selected.assetId, status: 'missing' as const }); continue; }
+        const evidence = await inspectPortableAsset(root, asset);
+        const status: NonNullable<SeriesBatchReceipt['portableCheck']>['assets'][number]['status'] =
+          evidence.status === 'missing' ? 'missing' : !selected.sha256 || evidence.status === 'not-verified' ? 'not-verified'
+            : evidence.status === 'verified' && evidence.sha256 === selected.sha256 ? 'verified-bytes' : 'different';
+        assets.push({ assetId: selected.assetId, status });
+      }
+      return { authority: 'metadata-comparison-only' as const, wroteProject: false as const,
+        saved: digest(project) === packet.savedManifest ? 'same-saved-manifest' as const : 'local-saved-version-differs' as const, assets };
+    });
+    if (await productionRoot(action.projectRoot).catch(() => null) !== root ||
+        digest(await productionOutputIdentity(file)) !== digest(fileIdentity))
+      throw new Error('接收目录在核对期间变化，请重新选择。');
+    return { batchId: packet.packetId, templateVersionId: packet.templateVersionId, episodes: [], portableCheck };
+  }
+
+  private async inspectTakeover(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'takeover' }>): Promise<SeriesBatchReceipt> {
+    const takeover = await this.withOriginalEpisode(journal, action, async (project, row, root): Promise<SeriesEpisodeTakeover> => {
+      const template = project.seriesTemplate!;
+      const proofPending = needsSaveProof(row);
+      const source = !proofPending && project.genesisScriptSources?.find(item => item.id === row.sourceId);
+      const ownedShots = new Set(source ? source.shots.map(shot => shot.shotId) : []);
+      const shotIds = project.shots.filter(shot => ownedShots.has(shot.id)).map(shot => shot.id);
+      const savedState = !row.projectUpdatedAt ? 'no-receipt'
+        : row.projectUpdatedAt !== project.updatedAt || row.savedManifest && row.savedManifest !== digest(project) ? 'changed-since-receipt'
+        : row.savedManifest && row.canonicalRootSignature ? 'matches-receipt' : 'legacy-unverified';
+      const next = proofPending ? 'verify-original-first' : row.state === 'running' ? 'await-running'
+        : savedState === 'changed-since-receipt' || row.sourceId && !source ? 'review-saved-edits'
+        : row.state === 'completed' && savedState === 'matches-receipt' && source && shotIds.length ? 'skip-completed'
+        : row.state === 'completed' ? 'verify-original-first'
+        : row.state === 'partial' || row.state === 'failed' ? 'review-local-gaps' : 'review-pending';
+      const brief = journal.planning?.brief;
+      const quota = journal.quota && displaySeriesQuota(journal.quota);
+      const localQuota = quota?.episodes.find(item => item.episodeId === action.episodeId);
+      const drafts = this.recoveryProfile ? await createRehearsalDraftStore(this.recoveryProfile)
+        .list(project.id, root, 0, 20).catch(() => undefined) : undefined;
+      // We cannot prove a candidate against newer unsaved editor revisions here.
+      // Returning a durable draft never implies formal adoption or permission to apply it.
+      return { authority: 'local-desktop', episodeId: action.episodeId, projectId: project.id,
+        originalOperationId: row.episode.operationId, originalInput: row.input,
+        ...(row.attempt.operationId !== row.episode.operationId ? { latestRequest: {
+          operationId: row.attempt.operationId, input: row.attempt.input, expectedProjectUpdatedAt: row.attempt.expectedProjectUpdatedAt,
+        } } : {}),
+        priorOperationIds: row.pastOperations.map(item => item.id), state: row.state, next,
+        ...(brief ? { brief: { source: brief.source, goal: brief.goal, mustKeep: brief.mustKeep, freedom: brief.freedom,
+          deadline: brief.deadline, deliverables: brief.deliverables } } : {}),
+        plan: journal.planning?.episodes.find(item => item.episodeId === action.episodeId), bindings: template.resolved,
+        saved: { updatedAt: project.updatedAt, previousReceiptAt: row.projectUpdatedAt, state: savedState,
+          sourceId: source ? source.id : undefined, shotIds },
+        historicalGaps: row.gaps ?? [],
+        ...(drafts ? { candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: drafts.summaries.map(({ id, label }) => ({ id, label })),
+          total: drafts.total, unreadableCount: drafts.unreadableCount } } : {}),
+        ...(quota && localQuota ? { quota: { authority: quota.authority, external: quota.external, totals: localQuota.totals,
+          operations: quota.operations.filter(item => item.episodeId === action.episodeId) } } : {}),
+      };
+    });
+    return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], takeover };
+  }
+
+  async settled(batchId: string): Promise<void> { await this.workers.get(batchId.toLowerCase()); }
 
   private async require(batchId: string) {
     const result = await this.read(batchId);
@@ -450,17 +889,26 @@ export class SeriesProductionService {
     return result;
   }
 
-  private kick(batchId: string) {
-    if (this.workers.has(batchId)) return;
-    const job = this.lock(batchId, async () => {
-      const journal = await this.require(batchId);
-      for (const row of journal.episodes) {
-        if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
-        await this.perform(journal, row);
-      }
+  private admitBatch(batchId: string, admit: () => Promise<{ receipt: SeriesBatchReceipt; admitted: boolean }>) {
+    const key = batchId.toLowerCase();
+    return new Promise<SeriesBatchReceipt>((resolve, reject) => {
+      const job = this.lockBatch(batchId, async () => {
+        const { receipt, admitted } = await admit();
+        if (admitted) this.workers.set(key, job);
+        resolve(receipt);
+        if (!admitted) return;
+        // Journal admission and its worker use the same ownership interval.
+        // A different process cannot take the lease between ACK and dispatch.
+        const journal = await this.require(batchId);
+        for (const row of journal.episodes) {
+          if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
+          await this.perform(journal, row);
+        }
+      });
+      void job.finally(() => {
+        if (this.workers.get(key) === job) this.workers.delete(key);
+      }).catch(reject);
     });
-    this.workers.set(batchId, job);
-    void job.finally(() => this.workers.delete(batchId)).catch(() => undefined);
   }
 
   private bindPlannedShots(journal: Journal, row: Receipt, source: NonNullable<Project['genesisScriptSources']>[number]) {
@@ -480,7 +928,7 @@ export class SeriesProductionService {
     const shots = project.shots.filter(shot => authored.has(shot.id));
     if (!shots.length || project.editorialSequences?.length && project.editorialSequences.every(row => row.occurrences.length)) return project;
     const cuts = project.editorialSequences?.length ? project.editorialSequences : [{
-      id: occurrenceId(project.id, [], 'episode-default-cut'), name: '本集正片', occurrences: [],
+      id: defaultSeriesCutId(project.id), name: '本集正片', occurrences: [],
     }];
     const actual = await this.projects.transact(root, async transaction => {
       if (this.editorOwns(root) || digest(transaction.existingDocument.project) !== digest(project))
@@ -494,9 +942,21 @@ export class SeriesProductionService {
     return actual.project;
   }
 
-  private async perform(journal: Journal, row: Receipt) {
+  private async perform(journal: Journal, row: Receipt): Promise<void> {
     const priorPickups = row.voicePickups;
-    let needsProof = needsSaveProof(row);
+    const missingCatalog = new Set<string>();
+    const checkedCatalogIds = new Set<string>();
+    const unverifiedCatalog = new Set<string>();
+    const verifyCatalog = async (root: string, assets: readonly Asset[]) => {
+      const unchecked = assets.filter(asset => !checkedCatalogIds.has(asset.id));
+      for (const assetPath of await verifyPinnedEpisodeAssets(root, unchecked)) unverifiedCatalog.add(assetPath);
+      for (const asset of unchecked) checkedCatalogIds.add(asset.id);
+      row.pinnedMediaUnverified = unverifiedCatalog.size ? { count: unverifiedCatalog.size,
+        paths: [...unverifiedCatalog].slice(0, 16).map(item => item.slice(0, 500)) } : undefined;
+    };
+    // Once recognized, a precreation missing/incorrect input stays eligible
+    // even when a subsequent explicit retry finds the template unavailable.
+    let needsProof = needsSaveProof(row), retryPinnedInput = row.retryMissingPinnedAsset === true;
     try {
       const root = row.projectRoot ?? path.join(journal.parentDirectory, row.name.trim() + PROJECT_ROOT_EXTENSION);
       if (needsProof && (!row.projectRoot || !row.projectId))
@@ -510,20 +970,51 @@ export class SeriesProductionService {
       if (existing) {
         if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error('目标不是安全的分集工程目录。');
         project = (await this.projects.openReadOnly(root)).project;
-        if (project.seriesTemplate?.episode?.operationId !== row.episode.operationId || (row.projectId && project.id !== row.projectId))
+        // Another batch can reuse this episode operation ID. Before the first
+        // receipt, only our exact pre-publication snapshot proves ownership.
+        const owned = row.projectId ? project.id === row.projectId : row.priorSignature === digest(project);
+        if (!owned || project.seriesTemplate?.episode?.operationId !== row.episode.operationId)
           throw new Error('同名目录属于另一份工程，未覆盖。');
       } else {
         if (needsProof || row.projectRoot || row.projectId)
           throw new Error('找不到记录中的原分集工程，请恢复原目录再核对；没有重新创建或写入。');
-        const template = await this.projects.readSeriesTemplate(journal.templateRoot);
-        if (digest(template) !== journal.templateSignature) throw new Error('模板内容已变化，不能自动替换冻结的模板输入。');
         const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
         const episodePlanning = { deferUnboundVoice: row.attempt.input.allowPartial };
-        const preview = planSeriesEpisode(template, pinned, episodePlanning);
-        if (!preview.project) throw new Error([...preview.issues, ...preview.missing.map(item => `缺少“${item.label}”`)].join('；'));
-        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot, pinned, episodePlanning)).project;
+        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot,
+          pinned, episodePlanning, { isCurrent: template => digest(template) === journal.templateSignature,
+            prepareCopy: (copiedRoot, planned) => {
+              const pinnedAssets = pinnedEpisodeAssets(planned, row.attempt.input);
+              const pinnedPaths = new Set(pinnedAssets.map(asset => asset.relativePath));
+              return {
+                allowMissingAsset: relativePath => {
+                  if (pinnedPaths.has(relativePath)) {
+                    retryPinnedInput = true;
+                    return false;
+                  }
+                  missingCatalog.add(relativePath);
+                  return true;
+                },
+                verifyCopy: async snapshot => {
+                  try { await verifyCatalog(copiedRoot, pinnedAssets); }
+                  catch (error) {
+                    // The replacement may be a different version. Keep this
+                    // exact failed input eligible for explicit recovery; no
+                    // episode has been published or admitted yet.
+                    retryPinnedInput = true;
+                    throw error;
+                  }
+                  // Covers a crash after project.json lands but before createAt returns.
+                  row.priorSignature = digest(snapshot);
+                  await this.write(journal);
+                },
+              };
+            },
+          })).project;
       }
       // A formal Genesis receipt survives a crash between its Project commit and the batch journal write.
+      const realRootSignature = digest(await productionRoot(root));
+      if (row.canonicalRootSignature && row.canonicalRootSignature !== realRootSignature)
+        throw new Error('记录中的分集根位置已改变，未覆盖。');
       const previous = row.pendingToken && project.genesisScriptSources?.find(source => source.lastOperationId === row.pendingToken || source.id === row.pendingToken);
       if (previous) {
         needsProof = true;
@@ -531,6 +1022,8 @@ export class SeriesProductionService {
         this.bindPlannedShots(journal, row, previous);
         project = await this.seedEditorialCut(root, project, row.resultingShotIds);
         row.projectUpdatedAt = project.updatedAt;
+        // Recovering an operation token does not establish the original saved contents.
+        row.savedManifest = undefined;
         row.state = row.plannedComplete ? 'completed' : 'partial';
         row.uncertainty = undefined;
         await this.write(journal); return;
@@ -544,7 +1037,10 @@ export class SeriesProductionService {
       row.projectRoot = root;
       row.projectId = project.id;
       row.projectUpdatedAt = project.updatedAt;
+      row.canonicalRootSignature ??= realRootSignature;
+      row.savedManifest = undefined;
       row.state = 'running';
+      row.retryMissingPinnedAsset = undefined;
       await this.write(journal);
 
       if (row.priorSignature && row.priorSignature !== digest(project))
@@ -562,16 +1058,36 @@ export class SeriesProductionService {
         formal = saved; active = { ...active, project: saved, revision: revision ?? active.revision + 1 };
       } });
       const importer = new AssetImportService({ projectService: local, getCurrentProjectSnapshot: snapshot });
+      const changedAtSave: string[] = [];
       const scripts = new GenesisScriptService({ projects: local, importer, getSnapshot: snapshot, getSavedProject: () => formal,
+        onContinuationRecordingConflict: ids => changedAtSave.push(...ids),
         settleRecoveredSave: (_root, saved) => { formal = saved; active = { ...active, project: saved, revision: active.revision + 1 }; return true; },
       });
       const input = row.attempt.input;
       const capture = { project, projectRoot: root, baseRevision: 0, openInstanceId: 1 };
-      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, input);
+      const { planned, slotInputs, unboundSlots } = await planEpisodeScript(scripts, capture, row.attempt, 'worker');
+      const changedRecordings = row.attempt.changedRecordings;
+      if (changedRecordings && !planned.update?.changed)
+        throw new Error('所选补录文件在确认前已变化，未更改原对白。');
       const scripted = new Set(planned.plan.dialogues.map(row => String(row.ordinal)));
       const missingVoiceRows = Object.keys(slotInputs.audioByOrdinal).filter(ordinal => !scripted.has(ordinal));
       if (missingVoiceRows.length) throw new Error(`本集剧本没有配音槽所需的对白序号：${missingVoiceRows.join('、')}。`);
       const projected = planned.plan.candidateProject;
+      if (projected && !row.sourceId) {
+        // The final Genesis plan can select copied media (such as numbered
+        // narration) that the scene/slot preflight could not see. Verify
+        // those exact used bytes before committing the generated scenes.
+        // The same check also covers a resumed, already copied base.
+        const catalog = new Map(project.assets.map(asset => [asset.id, asset]));
+        const selected = episodeDependencyAssets(projected, [
+          ...presentationSelections(project),
+          ...planned.plan.createdShotIds.map(id => ({ kind: 'whole-shot' as const, id })),
+        ]).flatMap(asset => {
+          const expected = catalog.get(asset.id);
+          return expected ? [expected] : []; // stand-ins are generated, not copied
+        });
+        await verifyCatalog(root, selected);
+      }
       const voicePickups = input.update ? (priorPickups ?? []).map(pickup => {
         if (pickup.shotId && pickup.dialogueId) return pickup;
         // Learn the formal identity only from a selected addition or from
@@ -593,7 +1109,20 @@ export class SeriesProductionService {
           ? [] : [`第 ${pickup.ordinal} 句缺少“${pickup.label}”配音，保留工程待补录。`];
       });
       row.voicePickups = voicePickups.length ? voicePickups : undefined;
-      row.notices = [...missingPickups, ...(planned.update?.rows.flatMap(item => item.details ?? []) ?? []),
+      const savedLines: string[] = [];
+      const ordinals = changedRecordings && new Map(planned.plan.dialogues.map(draft => ['dialogue:' + draft.draftRowId, draft.ordinal]));
+      const updateNotices = planned.update?.rows.flatMap(item => {
+        const details = item.details ?? [];
+        const ordinal = ordinals?.get(item.key);
+        if (!ordinal) return details;
+        if (item.status === 'update' || item.status === 'add') savedLines.push(`第 ${ordinal} 句已保存。`);
+        const id = input.audioByOrdinal?.[String(ordinal)]?.audioAssetId;
+        return id && changedRecordings?.includes(id)
+          ? [`第 ${ordinal} 句补录文件在确认前已变化。${details.join('')}`] : details;
+      }) ?? [];
+      row.notices = [...missingPickups,
+        ...(missingCatalog.size ? [`已跳过 ${missingCatalog.size} 个缺失的目录素材（本集未使用）。`] : []),
+        ...updateNotices,
         ...planned.plan.dialogues.flatMap(item => item.issueCode && item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.performances.flatMap(item => item.issueMessage ? [item.issueMessage] : []),
         ...planned.plan.parsed.sceneParseIssues.map(item => item.message)].slice(0, 32).map(value => value.slice(0, 1000));
@@ -614,19 +1143,36 @@ export class SeriesProductionService {
       needsProof = true;
       const result = await scripts.commit({ ...capture, token: planned.token, allowPartialConfirm: input.allowPartial,
         updateSourceId: input.update?.sourceId });
-      if (!result.ok) { needsProof = result.uncertain === true; throw new Error(result.message); }
+      if (!result.ok) {
+        needsProof = result.uncertain === true;
+        // Only a declined pre-save recording check with confirmed rollback may
+        // replan once. Keep the accepted inputs and original revision guards.
+        if (!needsProof && input.update && input.allowPartial && !changedRecordings && changedAtSave.length) {
+          row.attempt.changedRecordings = changedAtSave;
+          row.pendingToken = undefined;
+          row.voicePickups = priorPickups;
+          return this.perform(journal, row);
+        }
+        throw new Error(result.message);
+      }
       project = (await this.projects.openReadOnly(root)).project;
       const formalSource = project.genesisScriptSources?.find(source => source.lastOperationId === planned.token || source.id === planned.token ||
         source.id === result.updateSourceId);
+      const sameFormalSave = Boolean(formalSource) && digest(project) === digest(formal);
       if (formalSource) this.bindPlannedShots(journal, row, formalSource);
       row.sourceId = formalSource?.id ?? row.sourceId;
       row.resultingShotIds = formalSource?.shots.map(shot => shot.shotId) ?? result.createdShotIds;
       project = await this.seedEditorialCut(root, project, row.resultingShotIds);
       row.projectUpdatedAt = project.updatedAt;
+      if (sameFormalSave) {
+        row.savedManifest = digest(project);
+        row.notices = [...row.notices, ...savedLines].slice(0, 32);
+      }
       row.state = row.plannedComplete ? 'completed' : 'partial';
       await this.write(journal);
     } catch (error) {
       row.state = needsProof ? 'uncertain' : row.sourceId ? 'partial' : 'failed';
+      row.retryMissingPinnedAsset = retryPinnedInput && !row.projectRoot && !row.projectId ? true : undefined;
       if (needsProof) row.uncertainty = message(error);
       else {
         if (row.attempt.input.update) row.voicePickups = priorPickups;

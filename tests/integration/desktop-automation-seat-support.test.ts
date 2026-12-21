@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { CharacterEndEffectorLockService } from '../../src/domain/services/CharacterEndEffectorLockService';
 import { planSeatSupport } from '../../src/domain/services/SeatSupportService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
@@ -96,4 +97,34 @@ it('plays a read-only seat candidate, applies one Undo entry, saves/reopens and 
     editor.clear();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+it('rejects taking a far seat that breaks a satisfied authored foot lock, without locking intentional free frames', () => {
+  const { project, input, foot } = seatSupportFixture();
+  const layerId = input.layerId;
+  const moveChair = (x: number) => ({ ...project, shots: project.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === SEAT ? { ...layer, x } : layer),
+  })) });
+  const lock = (base: typeof project, start: number, end: number) =>
+    new CharacterEndEffectorLockService().addLock(base, input, { boneId: FOOT, space: 'stage', target: foot,
+      activeRange: { startMs: frameTimeMs(start), endMs: frameTimeMs(end) } });
+  const pose = (base: typeof project, frame: number) => evaluateShotAtTime(base.shots[0]!, frameTimeMs(frame), base)
+    .layers.find(row => row.id === layerId)!;
+  const near = lock(moveChair(401), input.sitFrame, input.releaseFrame);
+  const nearResult = planSeatSupport(near, input).project;
+  expect(pose(nearResult, input.sitFrame).endEffectorResiduals).toBeUndefined();
+  const far = lock(moveChair(1000), input.sitFrame, input.releaseFrame);
+  expect(pose(far, input.sitFrame).endEffectorResiduals).toBeUndefined();
+  const before = JSON.stringify(far);
+  expect(() => planSeatSupport(far, input)).toThrow('入座会破坏原有的手脚锁定');
+  expect(JSON.stringify(far)).toBe(before);
+
+  // The exact same stage move is lawful while the original authored lock is
+  // inactive, without snapping the actor's foot to an invented floor point.
+  const released = lock(moveChair(1000), 0, input.approachFrame);
+  const releasedResult = planSeatSupport(released, input).project;
+  const authored = (base: typeof project) => base.shots[0]!.layers.find(row => row.id === layerId)!.endEffectorLocks;
+  expect(authored(releasedResult)).toEqual(authored(released));
+  expect(pose(releasedResult, input.sitFrame).parentSpace?.tx).toBeGreaterThan(500);
 });

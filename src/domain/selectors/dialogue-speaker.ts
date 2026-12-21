@@ -53,7 +53,9 @@ export function selectDialoguePerformanceBySpeakerLayer(
 ): ReadonlyMap<string, DialoguePerformance> {
   const speakers = new Map<string, DialoguePerformance>();
   for (const line of shot.dialogues) {
-    if (explicitId !== undefined && line.id !== explicitId) continue;
+    // Thought-only lines keep their real voice/caption but cannot mask a
+    // different eligible line speaking through the same on-screen instance.
+    if (line.autoSpeechDisabled || (explicitId !== undefined && line.id !== explicitId)) continue;
     const voice = resolveDialogueVoiceParts(shot, line, id => project.assets.find(asset => asset.id === id))
       .find(part => part.startMs <= timeMs && timeMs < part.endMs && (!line.voiceSplice || !part.clip.muted && part.clip.volume > 0));
     if (line.audioClipId && !voice) continue;

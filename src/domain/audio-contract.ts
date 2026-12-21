@@ -27,3 +27,16 @@ export function audioClipGain(volume: number): number {
   }
   return volume;
 }
+
+/** Source ranges are half-open. Only explicitly opted-in dialogue timing may round a 1 ms tail down. */
+export function resolveRecordingSourceRange(
+  startMs: number, requestedEndMs: number, durationMs: number, allowOneMsTailTrim = false,
+) {
+  const trimTail = allowOneMsTailTrim && requestedEndMs === durationMs + 1;
+  const endMs = trimTail ? durationMs : requestedEndMs;
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+      startMs < 0 || endMs <= startMs || endMs > durationMs) return undefined;
+  return { startMs, endMs, ...(trimTail && { sourceTailTrimmedMs: 1 as const }) };
+}
+
+export const recordingTailTrimNotice = '录音尾端超出 1 ms，已按实际录音终点截齐。';

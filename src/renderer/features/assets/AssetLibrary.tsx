@@ -1,6 +1,8 @@
+import { defaultLibraryVersion } from '../../../shared/resource-library-api';
 import { verifyPartSourceFile } from './verifyPartSourceFile';
 import { PartSourceEvidenceDetails } from './PartSourceEvidenceDetails';
 import { recordPartSourceEvidence } from '../../../domain/services/PartSourceEvidenceService';
+import type { ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { LocalResourceLibraryDialog } from './LocalResourceLibraryDialog';
 import { GenesisCompletionPanel } from './GenesisCompletionPanel';
 import { GenesisVisualControls } from '../properties/GenesisVisualControls';
@@ -178,6 +180,7 @@ export interface AssetLibraryProps {
   localResourceLibraryRequestToken?: number;
   browserRequestToken?: number;
   closeRequestToken?: number;
+  onPreviewApprovedArtwork?: (preview: ApprovedArtworkShotPreview) => boolean;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number, fullProject?: boolean) => void;
   hideHeading?: boolean;
   showFlaAction?: boolean;
@@ -202,6 +205,7 @@ export function AssetLibrary({
   browserRequestToken,
   closeRequestToken,
   onPreviewDraft,
+  onPreviewApprovedArtwork,
   actionLibraryRequest = 0,
   hideHeading = false,
   showFlaAction = true,
@@ -356,7 +360,7 @@ export function AssetLibrary({
       if (!alive || result.status !== 'catalog') return;
       setLibraryUpdates(followers.filter(link => {
         const entry = result.entries.find(item => item.id === link.entryId);
-        return entry && !entry.retired && entry.versions.some(version => version.id === link.versionId) && entry.versions.at(-1)?.id !== link.versionId;
+        return entry && !entry.retired && entry.versions.some(version => version.id === link.versionId) && defaultLibraryVersion(entry)?.id !== link.versionId;
       }).length);
     }).catch(() => undefined);
     return () => { alive = false; };
@@ -1904,6 +1908,11 @@ export function AssetLibrary({
       {snapshot && localLibraryOpen ? <LocalResourceLibraryDialog key={snapshot.project.id} snapshot={snapshot}
         onClose={() => setLocalLibraryOpen(false)}
         onSelect={(session) => { setLocalLibraryOpen(false); setCrossProjectImportSession(session); }}
+        onPreviewApprovedArtwork={onPreviewApprovedArtwork ? preview => {
+          if (!onPreviewApprovedArtwork(preview)) return false;
+          setLocalLibraryOpen(false);
+          return true;
+        } : undefined}
       /> : null}
       {snapshot && crossProjectImportSession ? (
         <ProjectResourceImportDialog

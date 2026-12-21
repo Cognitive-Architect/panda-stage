@@ -1,10 +1,10 @@
 import type { SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { freezeDeliveryProvenance, locateDeliveryProvenance } from './delivery-provenance';
+import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from './delivery-provenance';
 import type { SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { createServer } from 'node:net';
+import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
 import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
@@ -26,17 +26,9 @@ type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortCont
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
 
-/** Windows releases this named pipe even if the owner process is killed.
- * No commands or job data pass through it. A second editor remains usable. */
 export async function claimQueueProfile(profile: string) {
-  const key = createHash('sha256').update(profile.toLowerCase()).digest('hex');
-  const server = createServer(socket => socket.destroy());
-  const pipe = process.platform === 'win32' ? String.raw`\\.\pipe\panda-stage-queue-${key}` : '\0panda-stage-queue-' + key;
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(pipe, () => { server.unref(); resolve(); });
-  });
-  return () => { server.close(); };
+  const release = await claimLocalProfileLease('queue', profile.toLowerCase());
+  return () => { void release(); };
 }
 
 export class QueueCommandError extends Error {}
@@ -61,6 +53,16 @@ function failure(error: unknown) {
 function mediaFingerprint(manifest: FrozenExportInput['candidate']['mediaManifest']) {
   return createHash('sha256').update(JSON.stringify(manifest.map(row => [row.assetId, row.sha256])
     .sort((a, b) => a[0]!.localeCompare(b[0]!)))).digest('hex');
+}
+
+// Urgency substitutes at the next slot already belonging to that batch. It
+// does not move the ordinary queue or jump an unrelated item at its head.
+function nextQueueItem(index: QueueIndex) {
+  const head = index.items.find(item => item.state === 'queued' || item.state === 'preparing');
+  const batch = head?.series;
+  const urgent = batch && index.items.find(item => item.state === 'queued' && item.snapshotId && item.seriesUrgentNext &&
+    item.series?.batchId === batch.batchId && item.series.requestFingerprint === batch.requestFingerprint);
+  return urgent || (head?.state === 'queued' ? head : undefined);
 }
 
 export class ExportQueue {
@@ -92,6 +94,7 @@ export class ExportQueue {
         changed = true;
       }
       if (item.state === 'running') {
+        item.hasStarted = true;
         item.state = 'queued';
         item.reason = 'INTERRUPTED';
         changed = true;
@@ -170,7 +173,7 @@ export class ExportQueue {
       const source = master(sourceJobId);
       const previous = target.kind === 'compare' ? master(target.previousJobId) : undefined;
       const { projectId, projectName, revision, dirty } = find(index, sourceJobId)!;
-      const entry: QueueItem = { jobId, signature, projectId, projectName, revision, dirty, sourceJobId, attempts: 0,
+      const entry: QueueItem = { jobId, signature, projectId, projectName, revision, dirty, sourceJobId, attempts: 0, hasStarted: false,
         capturedAt: new Date().toISOString(), state: 'queued', format: target.kind,
         work: { master: source, previous, target }, outputPath: outputPath ?? source.identity.canonicalPath };
       index.items.push(entry);
@@ -213,7 +216,7 @@ export class ExportQueue {
         if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
         const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
           signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
-          outputPath: outputIntent.targetPath, attempts: 0, state: 'queued' };
+          outputPath: outputIntent.targetPath, attempts: 0, hasStarted: false, state: 'queued' };
         index.items.push(entry);
         return entry;
       });
@@ -265,7 +268,7 @@ export class ExportQueue {
       if (request.series && draft.items.some(item => item.series?.batchId === request.series!.batchId &&
         item.series.requestFingerprint !== request.series!.requestFingerprint))
         throw new QueueCommandError('JOB_ID_CONFLICT');
-      const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0,
+      const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
         dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
         ...(request.series ? { series: request.series } : {}) };
@@ -384,7 +387,7 @@ export class ExportQueue {
     }
   }
 
-  async provenance({ jobId, timeMs }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
+  async provenance({ jobId, timeMs, reviewPoints }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item) throw new QueueCommandError('UNKNOWN_JOB');
@@ -401,6 +404,8 @@ export class ExportQueue {
       ...(rehearsalDraftId && await this.store.locateDeliveryRehearsal?.(archive, source.shotId, rehearsalDraftId)
         ? { rehearsalDraftId } : {}),
     })));
+    if (result.status === 'frozen' && reviewPoints)
+      result.reviewCoverage = locateDeclaredDeliveryReview(archive, reviewPoints, item.media);
     // Verify the current published file last; a slow local draft lookup must
     // not let the UI present old evidence for a replacement written meanwhile.
     const current = await readDeliveryIdentity(item.outputPath).catch(() => null);
@@ -451,13 +456,22 @@ export class ExportQueue {
         const at = action.before ? index.items.findIndex(i => i.jobId === action.before) : index.items.length;
         if (at < 0) throw new QueueCommandError('UNKNOWN_JOB');
         index.items.splice(at, 0, item);
+      } else if (action.kind === 'series-urgency') {
+        if (item.series?.batchId !== action.batchId) throw new QueueCommandError('SERIES_BATCH_MISMATCH');
+        if (item.state !== 'queued' || !item.snapshotId) throw new QueueCommandError('NOT_WAITING');
+        if (action.urgent) {
+          for (const peer of index.items) if (peer.series?.batchId === action.batchId) delete peer.seriesUrgentNext;
+          item.seriesUrgentNext = true;
+        } else delete item.seriesUrgentNext;
       } else if (action.kind === 'cancel') {
         if (finished(item)) return;
         this.interrupt(item.jobId);
         item.state = 'cancelled';
+        delete item.seriesUrgentNext;
       } else if (action.kind === 'pause' && ['queued', 'running'].includes(item.state)) {
         this.interrupt(item.jobId);
         item.state = 'paused';
+        delete item.seriesUrgentNext;
       } else if (action.kind === 'resume' && item.state === 'paused') {
         item.state = 'queued';
       } else if (action.kind === 'retry' && ['failed', 'attention'].includes(item.state)) {
@@ -500,7 +514,7 @@ export class ExportQueue {
 
   private wake(delay = 0) {
     if (this.stopped || this.current || this.index.paused || this.storageError || this.timer ||
-        !this.index.items.some(i => i.state === 'queued')) return;
+        !nextQueueItem(this.index)) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.advance().catch(() => { this.storageError = true; });
@@ -511,8 +525,8 @@ export class ExportQueue {
   private async advance() {
     if (this.stopped || this.current || this.index.paused || this.storageError) return;
     if (this.foregroundBusy() || this.exporter.getActiveJobId()) { this.wake(500); return; }
-    const item = this.index.items.find(i => i.state === 'queued' || i.state === 'preparing');
-    if (item?.state !== 'queued') return;
+    const item = nextQueueItem(this.index);
+    if (!item) return;
     const id = item.jobId;
     const current: Current = { id };
     this.current = current;
@@ -520,8 +534,9 @@ export class ExportQueue {
     try {
       const started = await this.change(index => {
         const entry = find(index, id);
-        if (!entry || entry.state !== 'queued' || index.paused) return false;
+        if (!entry || nextQueueItem(index)?.jobId !== id || index.paused) return false;
         entry.state = 'running';
+        entry.hasStarted = true;
         delete entry.reason;
         return true;
       });
@@ -567,6 +582,7 @@ export class ExportQueue {
           entry.state = 'completed';
           entry.attempts++;
           entry.outputPath = result.outputPath;
+          delete entry.seriesUrgentNext;
           entry.stemMedia = result.media;
           if (identity) entry.sourceIdentity = identity;
           entry.completedAt = new Date().toISOString();
@@ -593,13 +609,14 @@ export class ExportQueue {
         entry.state = 'completed';
         entry.attempts++;
         entry.outputPath = outputPath;
+        delete entry.seriesUrgentNext;
         if (media) entry.media = media;
         if (identity) entry.sourceIdentity = identity;
         entry.completedAt = new Date().toISOString();
         if (record) { entry.totalFrames = record.totalFrames; entry.completedFrames = record.completedFrames; }
         if (record?.exportStats) {
-          const { intervals, renderedByShot, ...summary } = record.exportStats;
-          void intervals; void renderedByShot;
+          const { renderedByShot, ...summary } = record.exportStats;
+          void renderedByShot;
           entry.stats = summary;
         }
       });
@@ -610,6 +627,7 @@ export class ExportQueue {
       await this.change(index => {
         const entry = find(index, id)!;
         if (entry.state !== 'running') return;
+        delete entry.seriesUrgentNext;
         const native = current.nativeId && this.exporter.getJob(current.nativeId);
         if (native && native.status === 'cancelled') { entry.state = 'cancelled'; return; }
         entry.attempts++;

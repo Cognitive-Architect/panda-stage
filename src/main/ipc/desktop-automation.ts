@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 import { createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
 import { feedbackDraftPreview } from '../../shared/production-feedback-draft';
 import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
@@ -10,8 +12,10 @@ import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-im
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalDraftSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
-  RetainedRehearsalImageRequestSchema, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+  RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
+import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
@@ -23,7 +27,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
-  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
+  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
@@ -257,7 +261,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
   if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'production.status' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -313,8 +317,8 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -349,6 +353,33 @@ export async function startDesktopAutomation(options: {
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData);
+  const repairBudget = createRepairBudgetStore(options.userData);
+  function repairBudgetCounts({ consumed, known, stopped }: Awaited<ReturnType<typeof repairBudget.read>>) {
+    return { consumed, known, ...(stopped && { stopped }) };
+  }
+
+  const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
+    limit: number; revision: number; instanceId: number; candidates: Map<string, LocalRepairReservation> }>();
+  // One transient evidence/commit permission per exact marker in this Main.
+  // A competing set can still preview, but cannot dispatch a new trial,
+  // decide a verdict, or commit until this original result has settled.
+  const repairScopeBusy = new Set<string>();
+  // A verified terminal result with failed persistence still forbids another
+  // formal trial or adoption in this Main. Only a verified disk read can clear it.
+  const unconfirmedRepairStops = new Set<string>();
+  const unconfirmedRepairStop = () => failure('UNAVAILABLE',
+    '已得到正式停止依据，但尚未确认保存；本次桌面会话不会继续试修或采纳。');
+  function acquireRepairScope(directory: string) {
+    if (repairScopeBusy.has(directory)) return undefined;
+    repairScopeBusy.add(directory);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      repairScopeBusy.delete(directory);
+    };
+  }
+  const repairBusy = () => failure('UNAVAILABLE', '同一疑点的正式试修或复核仍在结算；等待原回执后再决定。');
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
@@ -360,7 +391,7 @@ export async function startDesktopAutomation(options: {
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; collectRepairScope?: true }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -1200,6 +1231,12 @@ export async function startDesktopAutomation(options: {
       // collector only through the existing deadline, without resending the edit.
       if (request?.collectRehearsalReceipt && [...pending.values()].filter(row =>
         row.collectRehearsalReceipt && row.socket?.destroyed).length <= server.maxConnections) return;
+      if (request?.collectRepairScope) {
+        if ([...pending.values()].filter(row => row.collectRepairScope && row.socket?.destroyed).length <= server.maxConnections) return;
+        complete(activeRequestId, { ok: false, code: 'TIMEOUT', outcomeUnknown: true,
+          message: '原试修连接已断开，未能核对结果。' });
+        return;
+      }
       if (request) clearTimeout(request.timer);
       pending.delete(activeRequestId);
     });
@@ -1261,6 +1298,15 @@ export async function startDesktopAutomation(options: {
       const authenticated = stream?.timings ? performance.now() : undefined;
       let dispatched: number | undefined;
       let rendererReceipt: number | undefined;
+      // A confirmation can visit the Renderer twice. Keep the non-overlapping
+      // rehearsal phases alongside (not added to) the existing request total.
+      const rehearsalPhasesMs: Record<string, number> = {};
+      const timeRehearsal = async <T>(phase: string, work: () => Promise<T>): Promise<T> => {
+        if (authenticated === undefined) return work();
+        const started = performance.now();
+        try { return await work(); }
+        finally { rehearsalPhasesMs[phase] = performance.now() - started; }
+      };
       const reply = (result: DesktopAutomationResult) => {
         activeRequestId = undefined;
         if (socket.destroyed) return;
@@ -1268,6 +1314,7 @@ export async function startDesktopAutomation(options: {
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
           mainMs: now - received, mainAuthenticateMs: authenticated - received,
+          ...(Object.keys(rehearsalPhasesMs).length ? { rehearsalPhasesMs } : {}),
           ...(dispatched === undefined ? {} : { beforeRendererMs: dispatched - received, mainDispatchMs: dispatched - authenticated,
             ...(rendererReceipt === undefined ? { rendererAwaitMs: now - dispatched } :
               { rendererRoundTripMs: rendererReceipt - dispatched, mainReceiptMs: now - rendererReceipt }) }),
@@ -1386,8 +1433,10 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'job.status' || command.name === 'job.cancel') {
-        if (options.frameObservation?.has(command.jobId)) reply(options.frameObservation.inspect(command));
-        else reply(options.exportJobs?.inspect(command) ?? failure('UNAVAILABLE', 'Formal export is unavailable.'));
+        if (options.frameObservation?.has(command.jobId)) {
+          const jobs = options.frameObservation;
+          reply(jobs.inspectAuthorized ? await jobs.inspectAuthorized(command) : jobs.inspect(command));
+        } else reply(options.exportJobs?.inspect(command) ?? failure('UNAVAILABLE', 'Formal export is unavailable.'));
         return;
       }
       const window = options.getWindow();
@@ -2129,11 +2178,22 @@ export async function startDesktopAutomation(options: {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
         }
-        void authorizeDesktopHistoricalSource(command, seriesContinuity).then(accepted => {
-          if (socket.destroyed) return;
-          if (!accepted) reply(failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.'));
-          else dispatch(readyWindow, command);
-        }, () => reply(failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.')));
+        const run = async (targetRoot?: string) => {
+          try {
+            const accepted = await authorizeDesktopHistoricalSource(command, seriesContinuity, targetRoot);
+            if (socket.destroyed) return;
+            if (!accepted) return failure('REVISION_CONFLICT', 'The series resource or saved source changed. Locate the exact resource again.');
+            dispatch(readyWindow, command);
+          } catch {
+            return failure('COMMAND_FAILED', 'Unable to verify the series resource. No import started.');
+          }
+        };
+        if (command.resources[0]?.kind === 'character-action') {
+          dispatch(readyWindow, { name: 'query', target: { kind: 'project' } }, AVAILABILITY_PROBE_TIMEOUT_MS, result => {
+            const scope = checkedProjectRoot(result, command.session, command.expectedRevision);
+            return scope.ok ? run(scope.root) : scope;
+          });
+        } else void run().then(result => { if (result) reply(result); });
         return;
       }
       if (command.name === 'resource.library') {
@@ -2397,9 +2457,13 @@ export async function startDesktopAutomation(options: {
               return;
             }
             if (action.kind === 'detail' && action.receiptMode === 'brief') {
-              reply({ ok: true, data: { receiptMode: 'brief', summary: summarizeDirectorReview(receipt),
-                nextAction: { kind: 'detail', reviewId: receipt.id },
-              } });
+              readObservationScope(readyWindow, command.session, command.expectedRevision, current => {
+                if (!current.ok) { reply(current); return; }
+                if (current.root !== scope.root) { reply(failure('STALE_SESSION', 'The active Project root changed.')); return; }
+                reply({ ok: true, data: { receiptMode: 'brief', summary: summarizeDirectorReview(receipt),
+                  nextAction: { kind: 'detail', reviewId: receipt.id },
+                } });
+              });
               return;
             }
             const comparisonJobId = action.comparisonJobId;
@@ -2458,6 +2522,147 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal') {
+        const action = command.action;
+        const starting = action.kind === 'repair-start' && action.scope.tier === 'continuous' ? action : undefined;
+        const follow = action.kind === 'repair-derive' || action.kind === 'repair-review' ? action : undefined;
+        const tracked = follow && trackedRepairs.get(follow.setId);
+        if (starting || follow && tracked) {
+          if (follow && tracked && (follow.expectedRevision !== tracked.revision || command.session.instanceId !== tracked.instanceId)) {
+            reply(failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。'));
+            return;
+          }
+          if (command.session.sessionId !== sessionId) {
+            reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
+            return;
+          }
+          const expectedRevision = (starting ?? follow)!.expectedRevision;
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            const bound = { root: scope.root, projectId: command.session.projectId };
+            void (async () => {
+              if (socket.destroyed) return;
+              if (starting) {
+                const { shotId, markerId, maxAttempts } = starting.scope;
+                const directory = await repairBudget.locate({ ...bound, shotId, markerId });
+                if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
+                const status = await repairBudget.read(directory);
+                if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
+                const limit = Math.min(3, maxAttempts);
+                // Continuous is the agent-driven scope. Older callers that omit
+                // the flag must not opt out of accounting for the same suspicion.
+                const trackedStart = { ...command, action: { ...starting,
+                  scope: { ...starting.scope, durableLocalBudget: true as const } } };
+                dispatch(readyWindow, trackedStart, undefined, result => {
+                  if (result.ok && result.data.status === 'repair-ready' && typeof result.data.setId === 'string') {
+                    const original = z.object({ shotId: z.uuid(), markerId: z.uuid() }).safeParse(result.data.source);
+                    if (!original.success || original.data.shotId !== shotId || original.data.markerId !== markerId ||
+                        result.data.revision !== starting.expectedRevision)
+                      return failure('REVISION_CONFLICT', '未核对到原脚部试修范围。');
+                    trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit,
+                      revision: starting.expectedRevision, instanceId: command.session.instanceId, candidates: new Map() });
+                    if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
+                  }
+                  return result;
+                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { kind: 'start', ...repairBudgetCounts(status), limit });
+                return;
+              }
+              if (!follow || !tracked) return;
+              const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId });
+              if (directory !== tracked.directory) {
+                reply(failure('REVISION_CONFLICT', '同一疑点的工程位置已变，请重新授权。'));
+                return;
+              }
+              const stop = (status: Awaited<ReturnType<typeof repairBudget.read>>) => ({ ok: true as const, data: {
+                status: 'repair-stopped', reason: status.stopped ?? 'attempt-cap', attempts: status.consumed,
+                durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit },
+              } });
+              if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
+              const release = acquireRepairScope(directory);
+              if (!release) {
+                const status = await repairBudget.read(directory);
+                reply(status.stopped ? stop(status) : unconfirmedRepairStops.has(directory) ? unconfirmedRepairStop() : repairBusy());
+                return;
+              }
+              let dispatched = false;
+              try {
+                if (follow.kind === 'repair-review') {
+                  const status = await repairBudget.read(directory);
+                  if (status.stopped) { reply(stop(status)); return; }
+                  const verdict = follow.verdict;
+                  const settled = tracked.candidates.get(follow.candidateId);
+                  if ((verdict === 'no-gain' || verdict === 'worse') && !settled) {
+                    reply(failure('UNAVAILABLE', '试修结果尚未得到本地确认；不能把它记作已知停止。'));
+                    return;
+                  }
+                  if (socket.destroyed) return;
+                  dispatched = true;
+                  dispatch(readyWindow, command, undefined, async result => {
+                    if (!result.ok || !settled || (verdict !== 'no-gain' && verdict !== 'worse')) return result;
+                    if (result.data.status !== 'repair-stopped' || result.data.reason !== verdict ||
+                        result.data.role !== 'director-judgment' || result.data.setId !== follow.setId ||
+                        result.data.candidateId !== follow.candidateId) return result;
+                    unconfirmedRepairStops.add(directory);
+                    try {
+                      const status = await repairBudget.recordStop(directory, settled, follow.candidateId, verdict);
+                      if (!status.stopped) return unconfirmedRepairStop();
+                      unconfirmedRepairStops.delete(directory);
+                      const response = stop(status);
+                      return status.stopped === verdict ? { ...response, data: { ...result.data, ...response.data } } : response;
+                    } catch {
+                      return unconfirmedRepairStop();
+                    }
+                  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                  { kind: 'checked', action: 'review', setId: follow.setId, ...repairBudgetCounts(status), limit: tracked.limit }, release);
+                  return;
+                }
+                const reservation = await repairBudget.reserve(directory, tracked.limit);
+                if (!reservation || reservation.budget.stopped) {
+                  reply(stop(reservation?.budget ?? await repairBudget.read(directory)));
+                  return;
+                }
+                // A lost dispatch or result never frees a slot and never proves a terminal stop.
+                if (socket.destroyed) return;
+                dispatched = true;
+                dispatch(readyWindow, command, undefined, async result => {
+                  if (!result.ok) return result;
+                  const outcome = result.data.status === 'repair-candidate' ? 'candidate'
+                    : result.data.status === 'repair-no-candidate' ? 'no-candidate'
+                    : result.data.status === 'repair-stopped' ? 'stopped' : undefined;
+                  const candidate = z.object({ id: z.uuid() }).safeParse(result.data.candidate);
+                  const candidateId = outcome === 'candidate' && result.data.setId === follow.setId && candidate.success
+                    ? candidate.data.id : undefined;
+                  const { curveFingerprint: internalFingerprint, ...publicData } = result.data;
+                  const fingerprint = RepairCurveFingerprintSchema.safeParse(internalFingerprint);
+                  const repeats = outcome === 'stopped' && result.data.setId === follow.setId && result.data.reason === 'oscillation';
+                  if (repeats && (!fingerprint.success || !reservation.budget.curveFingerprints.includes(fingerprint.data)))
+                    return failure('COMMAND_FAILED', '未核对到同一处已确认的重复曲线。');
+                  const terminalStop = repeats
+                    ? { reason: 'oscillation' as const, source: 'native-repeated-motion' as const } : undefined;
+                  if (terminalStop) unconfirmedRepairStops.add(directory);
+                  const settled = outcome && (outcome !== 'candidate' || candidateId && fingerprint.success)
+                    ? await repairBudget.settle(directory, reservation, { outcome, candidateId, terminalStop,
+                      ...(candidateId && fingerprint.success && { curveFingerprint: fingerprint.data }) }).catch(() => undefined)
+                    : undefined;
+                  if (terminalStop) {
+                    if (!settled?.stopped) return unconfirmedRepairStop();
+                    unconfirmedRepairStops.delete(directory);
+                  }
+                  if (settled && candidateId) tracked.candidates.set(candidateId, reservation);
+                  if (settled?.stopped) return stop(settled);
+                  const status = settled ?? reservation.budget;
+                  return { ...result, data: { ...publicData, attempts: status.consumed,
+                    durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } };
+                }, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+                { kind: 'reserved', setId: follow.setId, ...reservation.budget, limit: tracked.limit }, release);
+              } finally {
+                if (!dispatched) release();
+              }
+            })().catch(() => reply(failure('COMMAND_FAILED', '无法核对本地试修记录；未继续试修。')));
+          });
+          return;
+        }
+      }
       if (command.name === 'rehearsal' && command.action.kind === 'observe') {
         const action = command.action;
         const requestRehearsal = options.frameObservation?.requestRehearsal;
@@ -2487,6 +2692,84 @@ export async function startDesktopAutomation(options: {
               return failure('UNAVAILABLE', 'The replacement requester disconnected before admission.');
             }
             return requestRehearsal(action, command.session, scope.root, parsed.data.variants);
+          });
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && (command.action.kind === 'sequence-continue' || command.action.kind === 'sequence-prepare-new')) {
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          const projectId = command.session.projectId;
+          void (async () => {
+            const prior = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId).catch(() => undefined);
+            if (!prior) return reply(failure('NOT_FOUND', '当前工程及原目录下没有对应的失败计划。'));
+            if (prior.receiptId !== action.expectedReceiptId || action.planId === action.setId)
+              return reply(failure('REVISION_CONFLICT', '原回执已变或未指定新的续排编号。'));
+            if (action.kind === 'sequence-continue') {
+              if (!prior.checkpoint) return reply(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
+              try { await rehearsalDrafts.assertLiveArtwork(projectId, scope.root, prior.checkpoint.assets); }
+              catch { return reply(failure('REVISION_CONFLICT', '原前缀引用的图片无法按原注册和内容核验；请核对后显式重排。')); }
+            }
+            const current = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId);
+            if (!isDeepStrictEqual(current, prior))
+              return reply(failure('REVISION_CONFLICT', '原续排回执在核对期间已变化。'));
+            if (socket.destroyed) return;
+            readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
+              if (socket.destroyed) return;
+              if (!live.ok) { reply(live); return; }
+              if (live.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
+              dispatch(readyWindow, command, undefined, undefined, undefined, undefined, undefined, undefined,
+                undefined, undefined, undefined, undefined, undefined, prior);
+            });
+          })().catch(() => reply(failure('COMMAND_FAILED', '无法核对原计划回执；未执行任何排练步骤。')));
+        });
+        return;
+      }
+      if (command.name === 'rehearsal' && (command.action.kind === 'sequence-retain' || command.action.kind === 'sequence-recall' ||
+          command.action.kind === 'sequence-list' || command.action.kind === 'sequence-discard')) {
+        const action = command.action;
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          const projectId = command.session.projectId;
+          if (action.kind === 'sequence-discard') {
+            void rehearsalDrafts.discardSequence(projectId, scope.root, action.setId, action.expectedReceiptId).then(
+              removed => reply(removed ? { ok: true, data: { status: 'sequence-discarded', setId: action.setId } } :
+                failure('REVISION_CONFLICT', 'The retained sequence receipt changed.')),
+              () => reply(failure('NOT_FOUND', 'No removable retained sequence belongs to this Project and root.')));
+            return;
+          }
+          if (action.kind === 'sequence-recall' || action.kind === 'sequence-list') {
+            const read = action.kind === 'sequence-recall'
+              ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(({ checkpoint, ...sequence }) =>
+                ({ status: 'sequence-recalled', sequence, reusablePrefix: checkpoint ? sequence.completed : 0 }))
+              : rehearsalDrafts.listSequences(projectId, scope.root).then(list => ({ status: 'sequence-list', ...list }));
+            void read.then(data => {
+              if (socket.destroyed) return;
+              readObservationScope(readyWindow, command.session, action.expectedRevision, live => {
+                if (!live.ok) { reply(live); return; }
+                if (live.root !== scope.root) { reply(failure('STALE_SESSION', 'The Project root changed.')); return; }
+                reply({ ok: true, data: { ...data, revision: action.expectedRevision } });
+              });
+            }, () => reply(failure('NOT_FOUND', 'No retained sequence belongs to this Project and root.')));
+            return;
+          }
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+            if (!result.ok) return result;
+            const receipt = RetainedRehearsalSequenceSchema.safeParse(result.data.sequence);
+            if (!receipt.success || receipt.data.plan.planId !== action.setId || receipt.data.projectId !== projectId ||
+                result.data.revision !== action.expectedRevision)
+              return failure('COMMAND_FAILED', 'The Editor did not provide a verified failed sequence.');
+            try {
+              const retained = await rehearsalDrafts.retainSequence(projectId, scope.root, receipt.data);
+              if (retained === 'collision') return failure('REVISION_CONFLICT', 'This identifier belongs to another retained plan.');
+              return { ok: true, data: { status: 'sequence-retained', setId: action.setId,
+                revision: action.expectedRevision, reused: retained === 'existing' } };
+            } catch {
+              return failure('COMMAND_FAILED', 'Could not retain the sequence. No formal Project edit was made.');
+            }
           });
         });
         return;
@@ -2524,7 +2807,7 @@ export async function startDesktopAutomation(options: {
               drafts => reply({ ok: true, data: { status: 'retained-drafts', ...drafts } }),
               () => reply(failure('COMMAND_FAILED', 'Could not list the retained rehearsal drafts.')));
           } else if (action.kind === 'resume') {
-            void rehearsalDrafts.inspect(command.session.projectId, scope.root, action.draftId).then(draft => {
+            void rehearsalDrafts.resume(command.session.projectId, scope.root, action.draftId).then(draft => {
               if (!socket.destroyed) dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, undefined, undefined, undefined, undefined, draft);
             }, () => reply(failure('NOT_FOUND', 'No readable rehearsal draft belongs to this Project and root.')));
           } else {
@@ -2565,7 +2848,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
-        const { observeAfter, setId, candidateId, acceptPartialMedia } = command.action;
+        const { observeAfter, setId, candidateId, acceptPartialMedia, adoption } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -2574,6 +2857,9 @@ export async function startDesktopAutomation(options: {
         readObservationScope(readyWindow, command.session, beforeRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
+          const tracked = trackedRepairs.get(setId);
+          if (tracked && unconfirmedRepairStops.has(tracked.directory)) { reply(unconfirmedRepairStop()); return; }
+          if (tracked && repairScopeBusy.has(tracked.directory)) { reply(repairBusy()); return; }
           dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async prepared => {
             if (!prepared.ok) return prepared;
             const addObservation = (data: Record<string, unknown>) => {
@@ -2588,27 +2874,91 @@ export async function startDesktopAutomation(options: {
                 return { ...data, observation: { status: 'unavailable', jobId: observeAfter.jobId } };
               }
             };
+            if (prepared.data.status === 'adoption-blocked' && prepared.data.pendingAdoption !== undefined) {
+              const pending = RehearsalPendingAdoptionSchema.safeParse(prepared.data.pendingAdoption);
+              if (!pending.success || pending.data.projectId !== command.session.projectId ||
+                  pending.data.source.candidateId !== candidateId || prepared.data.candidateId !== candidateId ||
+                  prepared.data.revision !== beforeRevision ||
+                  adoption && (adoption.mode !== 'produce' ||
+                    !isDeepStrictEqual(retainedAdoptionRequirements(pending.data.adoptionGate), adoption.required))) {
+                return failure('COMMAND_FAILED', '未能核对这次制作的必要内容；正式工程未改动。');
+              }
+              try { await rehearsalDrafts.retainPendingAdoption(command.session.projectId, scope.root, pending.data); }
+              catch { return failure('COMMAND_FAILED', '未能留存这次制作的必要内容；正式工程未改动。'); }
+              const data = { ...prepared.data };
+              delete data.pendingAdoption;
+              return { ok: true, data };
+            }
+            const proofExpected = !!adoption || prepared.data.adoptionProof !== undefined;
+            const checks = proofExpected && (prepared.data.status === 'adoption-check-ready' || prepared.data.status === 'confirmation-draft-ready')
+              ? RehearsalAdoptionProofSchema.safeParse(prepared.data.adoptionProof) : undefined;
+            if (checks && (!checks.success || prepared.data.candidateId !== candidateId || prepared.data.revision !== beforeRevision ||
+                adoption && !isDeepStrictEqual(checks.data.map(row => row.required), adoption.required))) {
+              return failure('COMMAND_FAILED', '无法核对本段的必要内容。正式工程未改动。');
+            }
+            const checkLiveRequiredAudio = async () => {
+              if (!checks?.success) return [];
+              const missing = new Set(await timeRehearsal('requiredAudioCheck', () => rehearsalDrafts.unavailableLiveAudio(
+                command.session.projectId, scope.root, checks.data.flatMap(row => row.audioParts ?? (row.audio ? [row.audio] : [])))));
+              const targets = z.array(RehearsalAdoptionTargetSchema).max(8).safeParse(prepared.data.adoptionTargets);
+              return checks.data.map(({ audio, audioParts, ...row }, index) => {
+                const missingClipIds = audioParts?.filter(part => missing.has(part.id)).map(part => part.clipId) ?? [];
+                const target = targets.success && targets.data.length === checks.data.length ? targets.data[index] : undefined;
+                return { ...row,
+                  ...(missingClipIds.length > 0 && { missingClipIds }),
+                  ...((audio && missing.has(audio.id) || missingClipIds.length > 0) &&
+                    { error: '所需录音缺失、内容已变，或无法核验当前版本。', ...(target && { target }) }),
+                };
+              });
+            };
+            if (prepared.data.status === 'adoption-check-ready') {
+              if (!checks?.success) return failure('COMMAND_FAILED', '必要内容未得到验证。');
+              const deferred = RehearsalDeferredBeatsSchema.optional().safeParse(prepared.data.deferredRehearsalBeats);
+              if (!deferred.success || adoption && !isDeepStrictEqual(deferred.data, adoption.deferred))
+                return failure('COMMAND_FAILED', '待补说明未得到验证。');
+              const requirements = await checkLiveRequiredAudio();
+              const current = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+                readObservationScope(readyWindow, command.session, beforeRevision, resolve));
+              if (!current.ok) return current;
+              if (current.root !== scope.root) return failure('STALE_SESSION', '排练工程已切换。');
+              if (requirements.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked',
+                candidateId, revision: beforeRevision, requirements, message: '必要录音尚未就绪；正式工程未改动。' } };
+              const data = { status: adoption?.mode === 'check' ? 'adoption-checked' : 'confirmed',
+                candidateId, revision: beforeRevision, requirements, changed: false, wouldChange: prepared.data.wouldChange === true,
+                ...(deferred.data && { deferredRehearsalBeats: deferred.data }) };
+              return { ok: true, data: adoption?.mode === 'check' ? data : addObservation(data) };
+            }
+            if (adoption && prepared.data.status === 'confirmed') return failure('COMMAND_FAILED', '必要内容未得到验证。');
+            if (adoption?.mode === 'check' && prepared.data.status === 'confirmation-draft-ready') {
+              return failure('COMMAND_FAILED', '校对请求不能采纳排练。');
+            }
             if (prepared.data.status !== 'confirmation-draft-ready') {
               return prepared.data.status === 'confirmed'
                 ? { ok: true, data: addObservation(prepared.data) } : prepared;
             }
             const draft = RehearsalDraftSchema.safeParse(prepared.data.retainedDraft);
-            if (!draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
+            const confirmation = z.uuid().safeParse(prepared.data.confirmationId);
+            if (!confirmation.success || !draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
                 draft.data.source.candidateId !== candidateId || draft.data.id !== candidateId ||
-                prepared.data.revision !== beforeRevision) {
+                prepared.data.revision !== beforeRevision ||
+                !isDeepStrictEqual(draft.data.adoptionGate?.proof, checks?.data) ||
+                adoption && !isDeepStrictEqual(draft.data.adoptionGate?.deferred, adoption.deferred)) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
             try {
-              await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
-                draft.data.artworkVersions?.flatMap(version => [version.before, version.after]));
+              await timeRehearsal('liveArtworkCheck', () => rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
+                draft.data.artworkVersions?.flatMap(version => [version.before, version.after])));
             } catch {
               return failure('COMMAND_FAILED', '新画稿缺失、旧画稿不可恢复或入库内容已变；请检查来源后重新试演。');
             }
             let stored: RehearsalDraft;
             try {
-              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
-              if (saved === 'collision') return failure('REVISION_CONFLICT', 'The retained candidate has a different revision. Retain it explicitly or derive a new candidate.');
-              stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
+              const retained = await timeRehearsal('retainAndVerify', async () => {
+                const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+                return saved === 'collision' ? undefined : rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
+              });
+              if (!retained) return failure('REVISION_CONFLICT', 'The retained candidate has a different revision. Retain it explicitly or derive a new candidate.');
+              stored = retained;
             } catch {
               return failure('COMMAND_FAILED', 'Could not retain this candidate. Nothing was applied; the rehearsal is still available.');
             }
@@ -2617,23 +2967,50 @@ export async function startDesktopAutomation(options: {
               asset.id === after.id && asset.sha256 === after.sha256) || coverage.missingImageIds.includes(after.id))) {
               return failure('COMMAND_FAILED', '换源所用的新画稿缺失或内容已变；请重新导入后试演。');
             }
+            const requirements = checks?.success ? await checkLiveRequiredAudio() : undefined;
+            if (requirements?.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked', candidateId,
+              revision: beforeRevision, requirements, retainedDraftId: stored.id,
+              message: '必要录音尚未就绪；不采纳半段表演。' } };
             if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
               return { ok: true, data: { status: 'retention-incomplete', revision: beforeRevision, retainedDraftId: stored.id, ...coverage,
                 message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
             }
             if (socket.destroyed) return;
+            let permit: MainRepairBudget | undefined;
+            let release: (() => void) | undefined;
+            if (tracked) {
+              const directory = await repairBudget.locate({ root: scope.root, projectId: command.session.projectId,
+                shotId: tracked.shotId, markerId: tracked.markerId }).catch(() => undefined);
+              if (directory !== tracked.directory || tracked.instanceId !== command.session.instanceId || tracked.revision !== beforeRevision)
+                return failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。');
+              release = acquireRepairScope(directory);
+              if (!release) return unconfirmedRepairStops.has(directory) ? unconfirmedRepairStop() : repairBusy();
+              if (unconfirmedRepairStops.has(directory)) { release(); return unconfirmedRepairStop(); }
+              const status = await repairBudget.read(directory).catch(() => undefined);
+              if (!status) { release(); return failure('UNAVAILABLE', '无法核对本地停止依据；未采纳试修。'); }
+              if (status.stopped) {
+                release();
+                return { ok: true, data: { status: 'repair-stopped', reason: status.stopped,
+                  attempts: status.consumed, durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } };
+              }
+              permit = { kind: 'checked', action: 'confirm', setId, ...repairBudgetCounts(status), limit: tracked.limit };
+            }
+            if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;
               const { directorReceipt, ...data } = result.data;
               if (data.status !== 'confirmed') return { ok: true, data };
               data.retainedDraftId = draft.data.id;
               Object.assign(data, coverage);
+              if (requirements) data.requirements = requirements;
+              if (stored.adoptionGate?.deferred) data.deferredRehearsalBeats = stored.adoptionGate.deferred;
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
               Object.assign(data, addObservation(data));
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success && data.candidateId === candidateId &&
-                  JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions)) {
+                  JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions) &&
+                  JSON.stringify(verified.data.deferredRehearsalBeats) === JSON.stringify(stored.adoptionGate?.deferred)) {
                 try {
                   const withCapture = DirectorReceiptSchema.parse({ ...verified.data, confirmedRehearsal: {
                     setId, candidateId, candidateVersion: stored.source.candidateVersion,
@@ -2646,7 +3023,7 @@ export async function startDesktopAutomation(options: {
               }
               return { ok: true, data: { ...data, directorReviewStatus: 'unavailable',
                 warning: 'The edit was applied; its review receipt could not be retained. Do not repeat the edit.' } };
-            });
+            }, undefined, undefined, undefined, undefined, confirmation.data, undefined, undefined, permit, release);
             return undefined;
           }, undefined, undefined, undefined, undefined, true);
         });
@@ -2698,11 +3075,12 @@ export async function startDesktopAutomation(options: {
         timeoutMs = DESKTOP_AUTOMATION_TIMEOUT_MS,
         projectResult?: (result: DesktopAutomationResult) => DesktopAutomationResult | Promise<DesktopAutomationResult | undefined>,
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
-        rehearsalDraft?: RehearsalDraft, prepareRehearsalConfirmation?: true,
+        rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
+        const prepareRehearsalConfirmation = rehearsalConfirmation === true;
         const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
         const timer = setTimeout(() => complete(requestId, bindLateDirector
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
@@ -2720,17 +3098,32 @@ export async function startDesktopAutomation(options: {
               ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'No formal reply arrived. Verify the original operation or saved Project before retrying.' }
               : failure('TIMEOUT', 'The editor did not complete this request in time.')), timeoutMs);
         activeRequestId = requestId;
+        const sentAt = dispatched = performance.now();
+        rendererReceipt = undefined;
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
           ...(bindLateDirector && { recoverDirector: true }),
           ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
+          ...(releaseRepairScope && { collectRepairScope: true }),
           onComplete: (result, fromRenderer) => {
-            if (fromRenderer && authenticated !== undefined) rendererReceipt = performance.now();
-            if (!projectResult) { reply(result); return; }
-            void Promise.resolve().then(() => projectResult(result)).then(value => { if (value) reply(value); },
-              () => reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.')));
+            if (fromRenderer && authenticated !== undefined) {
+              rendererReceipt = performance.now();
+              if (command.name === 'rehearsal') {
+                const phase = command.action.kind === 'start' ? 'candidateRendererRoundTrip' : command.action.kind === 'confirm'
+                  ? prepareRehearsalConfirmation ? 'prepareRendererRoundTrip' : 'commitRendererRoundTrip'
+                  : undefined;
+                if (phase) rehearsalPhasesMs[phase] = rendererReceipt - sentAt;
+              }
+            }
+            if (!projectResult) { releaseRepairScope?.(); reply(result); return; }
+            void Promise.resolve().then(() => projectResult(result)).then(value => {
+              releaseRepairScope?.();
+              if (value) reply(value);
+            }, () => {
+              releaseRepairScope?.();
+              reply(failure('COMMAND_FAILED', 'Could not prepare the requested formal receipt.'));
+            });
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
-        dispatched = performance.now();
         bindLateDirector?.(requestId, target.webContents.id);
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
@@ -2739,7 +3132,10 @@ export async function startDesktopAutomation(options: {
             ...(directorReceipt ? { directorReceipt } : {}),
             ...(rehearsalDraft ? { rehearsalDraft } : {}),
             ...(prepareRehearsalConfirmation ? { prepareRehearsalConfirmation } : {}),
+            ...(typeof rehearsalConfirmation === 'string' ? { rehearsalConfirmationId: rehearsalConfirmation } : {}),
             ...(cameraBorrowReference ? { cameraBorrowReference } : {}),
+            ...(mainRepairBudget ? { mainRepairBudget } : {}),
+            ...(retainedSequence ? { retainedSequence } : {}),
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

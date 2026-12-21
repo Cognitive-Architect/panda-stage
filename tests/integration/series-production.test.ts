@@ -18,16 +18,87 @@ import { GenesisScriptService } from '../../src/main/services/GenesisScriptServi
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { projectEditorialPresentation } from '../../src/domain/services/EditorialPresentationService';
 import type { TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
 import type { QueueSubmission } from '../../src/shared/export-queue';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
+import type { SeriesBatchAction } from '../../src/shared/series-production-api';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { LayerService } from '../../src/domain/services/LayerService';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 
 function script(index: number, partial = false, revised = false) {
   return `镜头：第 ${index} 集的门口\n时长：3s\n出场：张三\n对白：\n张三：${revised ? '已修正这句对白。' : '第 ' + index + ' 集开场。'}${partial ? '\n表演：\n1｜角色动作｜不存在的动作' : ''}`;
 }
+
+it('saves A→B→A as three distinct continuations without replaying an old operation', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-continue-edit-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '返工样片', { name: '返工样片' });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: pilot.project, revision: 0,
+      parentDirectory: root, templateName: '返工模板', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const journalDirectory = path.join(root, 'journal');
+    const worker = new SeriesProductionService(journalDirectory, projects);
+    const batchId = randomUUID(), episodeId = randomUUID();
+    await worker.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot,
+      episodes: [{ name: '返工分集', episode: { episodeId, operationId: randomUUID(), productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, input: { script: script(1), allowPartial: true } }] } });
+    await worker.settled(batchId);
+    const [episode] = (await worker.command({ kind: 'status', batchId })).episodes;
+    expect(episode?.state).toBe('completed');
+    const projectRoot = episode!.projectRoot!;
+    const initial = (await projects.openReadOnly(projectRoot)).project;
+    const shot = initial.shots.find(row => row.name === '第 1 集的门口')!;
+    const dialogueId = shot.dialogues[0]!.id;
+    const reopen = () => projects.openReadOnly(projectRoot).then(({ project }) => project);
+    const versions = ['第一版改词。', '第二版改词。', '第一版改词。'];
+    const operations: { value: Extract<SeriesBatchAction, { kind: 'continue' }>['value']; updatedAt: string }[] = [];
+    const recordedInnerId = randomUUID();
+    for (const [index, lineText] of versions.entries()) {
+      const value = { batchId, episodeId, operationId: randomUUID(), expectedProjectUpdatedAt: (await reopen()).updatedAt,
+        input: { script: script(1).replace('第 1 集开场。', lineText), allowPartial: true,
+          update: { sourceId: episode!.sourceId!, blocks: { '1': shot.id }, dialogues: { '1': dialogueId },
+            scope: { shotIds: [shot.id], dialogueIds: [dialogueId], properties: ['dialogue' as const],
+              ...(index === 0 ? { operationId: recordedInnerId } : {}) } } } };
+      if (index === 1) {
+        const savedA = await readFile(path.join(projectRoot, 'project.json'));
+        for (const collision of [
+          { ...value, operationId: recordedInnerId },
+          { ...value, input: { ...value.input, update: { ...value.input.update,
+            scope: { ...value.input.update.scope, operationId: recordedInnerId } } } },
+        ]) {
+          await expect(worker.command({ kind: 'preview-continue', value: collision })).rejects.toThrow(/续作编号已关联/u);
+          await expect(worker.command({ kind: 'continue', value: collision })).rejects.toThrow(/续作编号已关联/u);
+        }
+        expect(await readFile(path.join(projectRoot, 'project.json'))).toEqual(savedA);
+        expect((await worker.command({ kind: 'status', batchId })).episodes[0])
+          .toMatchObject({ state: 'completed', operationId: operations[0]!.value.operationId });
+      }
+      const preview = await worker.command({ kind: 'preview-continue', value });
+      expect(preview.continuation).toMatchObject({ changed: true, hasConflicts: false,
+        rows: expect.arrayContaining([expect.objectContaining({ kind: 'dialogue', status: 'update', targetId: dialogueId })]) });
+      await worker.command({ kind: 'continue', value });
+      await worker.settled(batchId);
+      const [receipt] = (await worker.command({ kind: 'status', batchId })).episodes;
+      const persisted = await reopen();
+      expect(receipt).toMatchObject({ operationId: value.operationId, state: 'completed', projectUpdatedAt: persisted.updatedAt });
+      expect(persisted.shots.find(row => row.id === shot.id)?.dialogues.find(row => row.id === dialogueId)?.text).toBe(lineText);
+      operations.push({ value, updatedAt: persisted.updatedAt });
+    }
+    const bytes = await readFile(path.join(projectRoot, 'project.json'));
+    const restarted = new SeriesProductionService(journalDirectory, projects);
+    for (const { value, updatedAt } of operations) {
+      const [receipt] = (await restarted.command({ kind: 'continue', value })).episodes;
+      expect(receipt).toMatchObject({ operationId: value.operationId, state: 'completed', projectUpdatedAt: updatedAt });
+    }
+    expect(await readFile(path.join(projectRoot, 'project.json'))).toEqual(bytes);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 it('reopens episodes using their actual selected recording, recipe and director, with explicit script input overriding template slots', async () => {
   const parent = await mkdtemp(path.join(tmpdir(), 'series-slot-routing-'));
@@ -73,18 +144,28 @@ it('reopens episodes using their actual selected recording, recipe and director,
       episodes: [input, input, { ...input, direction: { styleId: 'quick' },
         audioByOrdinal: { '1': { audioAssetId: voices[0]!.id, sourceEndMs: 500 } },
         recipeByName: { 本集出场: calmRecipe!.id },
-      }].map((request, index) => ({ name: `Slot episode ${index + 1}`, episode: {
+      }, { ...input, episodeCamera: 'keep-native' as const }].map((request, index) => ({ name: `Slot episode ${index + 1}`, episode: {
         episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId, productionOrder: index + 1,
         storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const, ...(index ? { bindings: switched } : {}),
       }, input: request })) } });
     await worker.settled(batchId);
     const checked = await worker.command({ kind: 'status', batchId });
-    expect(checked.episodes.map(row => [row.state, row.notices])).toEqual(Array(3).fill(['completed', []]));
+    expect(checked.episodes.map(row => [row.state, row.notices])).toEqual(Array(4).fill(['completed', []]));
     const opened = await Promise.all(checked.episodes.map(row => projects.openReadOnly(row.projectRoot!)));
-    const [first, second, override] = opened.map(row => row.project.shots[0]!);
+    const [first, second, override, suppressCamera] = opened.map(row => row.project.shots[0]!);
     expect(first!.direction?.style.id).toBe('restrained');
     expect(second!.direction?.style.id).toBe('exaggerated');
     expect(override!.direction?.style.id).toBe('quick');
+    expect(suppressCamera!.direction).toMatchObject({ style: { id: 'exaggerated' },
+      cameraDecision: { mode: 'keep-native', source: 'episode', generated: false } });
+    expect(suppressCamera!.camera?.keys ?? []).toEqual([]);
+    expect(opened[3]!.project.genesisScriptSources?.[0]?.direction).toMatchObject({
+      styleId: 'exaggerated', cameraChoices: { episode: 'keep-native' },
+    });
+    expect(suppressCamera!.audioClips.map(clip => [clip.assetId, clip.startMs, clip.endMs, clip.offsetMs]))
+      .toEqual(second!.audioClips.map(clip => [clip.assetId, clip.startMs, clip.endMs, clip.offsetMs]));
+    expect(suppressCamera!.timelineEvents.map(event => [event.type, event.startMs, event.endMs]))
+      .toEqual(second!.timelineEvents.map(event => [event.type, event.startMs, event.endMs]));
     expect(first!.camera?.keys.map(key => key.zoom)).toContain(1.14);
     expect(second!.camera?.keys.map(key => key.zoom)).toContain(1.7);
     expect(first!.audioClips[0]).toMatchObject({ assetId: voices[0]!.id, endMs: 600 });
@@ -319,7 +400,70 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       input: { script: script(3, false, true), allowPartial: true, audioByOrdinal: { '1': { audioAssetId: replacementAudio } }, update: { sourceId: three!.sourceId!,
         blocks: { '1': original.id }, dialogues: { '1': original.dialogues[0]!.id },
         scope: { shotIds: [original.id], dialogueIds: [original.dialogues[0]!.id], properties: ['dialogue'], operationId } } } };
-    await recovery.command({ kind: 'continue', value: continuation });
+    const audioPath = path.join(three!.projectRoot!, pathToVoice);
+    const originalEpisodeBytes = await readFile(path.join(three!.projectRoot!, 'project.json'));
+    const wrongVoice = Buffer.from(pcm);
+    wrongVoice[44] = wrongVoice[44]! ^ 1; // another valid WAV with the same name and duration
+    await writeFile(audioPath, wrongVoice);
+    const unavailable = { ...continuation, operationId: randomUUID(), input: {
+      ...continuation.input, script: script(3), update: { ...continuation.input.update,
+        scope: { ...continuation.input.update.scope, operationId: undefined } },
+    } };
+    expect((await recovery.command({ kind: 'preview-continue', value: unavailable })).continuation)
+      .toMatchObject({ changed: false, hasConflicts: true, rows: expect.arrayContaining([
+        expect.objectContaining({ targetId: original.dialogues[0]!.id, status: 'conflict', details: [expect.stringContaining('补录文件不可用')] }),
+      ]) });
+    await recovery.command({ kind: 'continue', value: unavailable });
+    await recovery.settled(batchId);
+    expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
+      .toMatchObject({ state: 'partial', notices: expect.arrayContaining([expect.stringContaining('补录文件不可用')]) });
+    expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(originalEpisodeBytes);
+    expect((await projects.openReadOnly(three!.projectRoot!)).project.shots[0]?.dialogues[0]?.audioClipId).toBeUndefined();
+
+    // The preview may be followed by an external replacement; recheck at the formal write.
+    await writeFile(audioPath, pcm);
+    const beforeWrite = { ...unavailable, operationId: randomUUID() };
+    expect((await recovery.command({ kind: 'preview-continue', value: beforeWrite })).continuation)
+      .toMatchObject({ changed: true, hasConflicts: false });
+    const swapBeforeCommit = vi.spyOn(GenesisScriptService.prototype, 'commit').mockImplementation(
+      async function (this: GenesisScriptService, request) {
+        await writeFile(audioPath, wrongVoice);
+        return commit.call(this, request);
+      });
+    try {
+      await recovery.command({ kind: 'continue', value: beforeWrite });
+      await recovery.settled(batchId);
+    } finally { swapBeforeCommit.mockRestore(); }
+    expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
+      .toMatchObject({ state: 'partial', notices: [expect.stringContaining('确认前已变化')] });
+    expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(originalEpisodeBytes);
+    // Older projects can hold playable audio with no registered digest.
+    // Pin only the bytes selected for this attempt, not a historical claim.
+    await writeFile(audioPath, pcm);
+    const legacyVoice = { id: randomUUID(), kind: 'audio' as const, name: '旧录音补录', relativePath: 'assets/legacy-pickup.wav',
+      mimeType: 'audio/wav' as const, durationMs: 500 };
+    const legacyPath = path.join(three!.projectRoot!, legacyVoice.relativePath);
+    await writeFile(legacyPath, pcm);
+    const legacy = await projects.save(three!.projectRoot!, ProjectSchema.parse({
+      ...edited.project, assets: [...edited.project.assets, legacyVoice],
+    }));
+    const legacyBytes = await readFile(path.join(three!.projectRoot!, 'project.json'));
+    const legacyRepair = { ...beforeWrite, expectedProjectUpdatedAt: legacy.project.updatedAt, operationId: randomUUID(),
+      input: { ...beforeWrite.input, audioByOrdinal: { '1': { audioAssetId: legacyVoice.id } } } };
+    const swapLegacyAtCommit = vi.spyOn(GenesisScriptService.prototype, 'commit').mockImplementation(
+      async function (this: GenesisScriptService, request) {
+        await writeFile(legacyPath, wrongVoice);
+        return commit.call(this, request);
+      });
+    try {
+      await recovery.command({ kind: 'continue', value: legacyRepair });
+      await recovery.settled(batchId);
+    } finally { swapLegacyAtCommit.mockRestore(); }
+    expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
+      .toMatchObject({ state: 'partial', notices: [expect.stringContaining('确认前已变化')] });
+    expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(legacyBytes);
+    await writeFile(audioPath, pcm);
+    await recovery.command({ kind: 'continue', value: { ...continuation, expectedProjectUpdatedAt: legacy.project.updatedAt } });
     await recovery.settled(batchId);
     const completed = await recovery.command({ kind: 'status', batchId });
     expect(completed.episodes.map(row => row.state)).toEqual(Array(5).fill('completed'));
@@ -331,6 +475,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect(original.dialogues[0]?.audioClipId).toBeUndefined();
     const bound = modified.shots[0]?.audioClips.find(clip => clip.id === modified.shots[0]?.dialogues[0]?.audioClipId);
     expect(bound).toMatchObject({ assetId: replacementAudio, role: 'dialogue', startMs: original.dialogues[0]!.startMs });
+    expect(modified.assets.find(asset => asset.id === legacyVoice.id)?.sha256).toBeUndefined();
     expect(await readFile(path.join(three!.projectRoot!, pathToVoice))).toEqual(pcm);
     for (const [index, row] of rest.entries()) {
       const actual = await projects.openReadOnly(row.projectRoot!);
@@ -486,6 +631,36 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       const get = async () => QueuePageSchema.parse(await delivery.command({ kind: 'status', batchId: deliveryBatchId }));
       await vi.waitFor(async () => expect((await get()).counts).toEqual({ paused: 10 }), { timeout: 4000 });
       const page = await get();
+      const pausedDelivery = page.items.find(row => row.state === 'paused')!;
+      const pausedEpisode = completed.episodes.find(row => row.projectId === pausedDelivery.projectId)!;
+      const pausedInput = { episodeId: pausedEpisode.episodeId, deliveryBatchId, jobId: pausedDelivery.jobId };
+      const pausedReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => delivery);
+      expect((await pausedReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
+        .toMatchObject([{ ...pausedInput, state: 'not-started', next: 'inspect-existing', reason: 'pending', originalFileVerified: false }]);
+      expect(neverRender).not.toHaveBeenCalled();
+      const unexpectedProbe = vi.fn<typeof queue.inspectSeriesArtifact>(() => { throw new Error('Nonterminal jobs must not be probed'); });
+      const progressQueue = new SeriesDeliveryService(projects, { command: async () => ({
+        ...pausedDelivery, state: 'running', phase: 'rendering', attempts: 1, completedFrames: 13, totalFrames: 72,
+      }), submitMany: queue.submitMany.bind(queue), retarget: queue.retarget.bind(queue), inspectSeriesArtifact: unexpectedProbe });
+      const runningReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => progressQueue);
+      expect((await runningReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
+        .toMatchObject([{ ...pausedInput, state: 'partial', next: 'inspect-existing', reason: 'progress-reported',
+          frames: { completed: 13, total: 72 }, originalFileVerified: false }]);
+      expect(unexpectedProbe).not.toHaveBeenCalled();
+      for (const prior of [
+        { state: 'paused' as const, hasStarted: true },
+        { state: 'queued' as const, hasStarted: undefined, reason: 'INTERRUPTED' },
+      ]) {
+        const resumed = new SeriesDeliveryService(projects, { command: async () => ({
+          ...pausedDelivery, ...prior, attempts: 0, phase: undefined,
+        }), submitMany: queue.submitMany.bind(queue), retarget: queue.retarget.bind(queue), inspectSeriesArtifact: unexpectedProbe });
+        const priorReview = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => resumed);
+        expect((await priorReview.command({ kind: 'review-cuts', batchId, deliveries: [pausedInput] })).review?.deliveries)
+          .toMatchObject([{ ...pausedInput, state: 'unknown', next: 'verify-first',
+            reason: 'no-terminal-proof', originalFileVerified: false }]);
+      }
+      expect(unexpectedProbe).not.toHaveBeenCalled();
+
       for (const row of page.items) {
         const candidate = await preparedQueue.candidate(row.snapshotId!, row.jobId);
         expect(candidate.project.id).toBe(row.projectId);
@@ -572,8 +747,29 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           expect(started).toHaveLength(9);
           const originalDone = (await view()).items.filter(row => row.state === 'completed').map(row => ({ id: row.jobId, path: row.outputPath, media: row.media }));
           expect(originalDone.every(row => row.media && row.media.width > 0)).toBe(true);
-          const validLandscape = (await view()).items.find(row => row.state === 'completed' && row.series?.presetName === '横版')!;
+          const validLandscape = (await view()).items.find(row => row.state === 'completed' && row.projectId !== modified.id && row.series?.presetName === '横版')!;
           const proven = await worker.command({ kind: 'inspect-artifact', jobId: validLandscape.jobId });
+          const episode = completed.episodes.find(row => row.projectId === validLandscape.projectId)!;
+          const originalQuery = { episodeId: episode.episodeId, deliveryBatchId, jobId: validLandscape.jobId,
+            expectedSourceSignature: validLandscape.series!.sourceSignature };
+          const handoff = new SeriesProductionService(journalDirectory, projects, undefined, undefined, undefined, () => worker);
+          const inquire = async (query = originalQuery) => (await handoff.command({
+            kind: 'review-cuts', batchId, deliveries: [query],
+          })).review!.deliveries![0];
+          expect(await inquire()).toMatchObject({ episodeId: episode.episodeId, jobId: validLandscape.jobId,
+            state: 'completed', next: 'skip-completed', originalFileVerified: true });
+          expect(await inquire()).not.toHaveProperty('outputPath');
+          const probe = vi.spyOn(activeQueue, 'inspectSeriesArtifact');
+          const wrongEpisode = completed.episodes.find(row => row.episodeId !== episode.episodeId)!;
+          expect(await inquire({ ...originalQuery, episodeId: wrongEpisode.episodeId })).toMatchObject({
+            state: 'unknown', reason: 'not-linked', originalFileVerified: false });
+          expect(await inquire({ ...originalQuery, deliveryBatchId: randomUUID() })).toMatchObject({
+            state: 'unknown', reason: 'not-linked', originalFileVerified: false });
+          expect(await inquire({ ...originalQuery, expectedSourceSignature: '0'.repeat(64) })).toMatchObject({
+            state: 'unknown', reason: 'original-version-mismatch', originalFileVerified: false });
+          expect(probe).not.toHaveBeenCalled();
+          probe.mockRestore();
+
           expect(proven).toMatchObject({ verification: 'verified', media: {
             width: 64, height: 36, fps: 24, frames: 72, durationMs: 3000,
           } });
@@ -586,7 +782,10 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           activeQueue.close();
           activeQueue = new ExportQueue(preparedQueue, exporter);
           await activeQueue.open();
+          worker = new SeriesDeliveryService(projects, activeQueue, () => true);
+          expect(await inquire()).toMatchObject({ state: 'unknown', reason: 'historical-version', originalFileVerified: true });
           worker = new SeriesDeliveryService(projects, activeQueue);
+          expect(await inquire()).toMatchObject({ state: 'completed', reason: 'original-verified', originalFileVerified: true });
           const request = { jobId: target.jobId, operationId: randomUUID(), mode: 'frozen' as const,
             outputPath: path.join(parent, '分集3-竖版-安全目标.mp4') };
           expect(await worker.command({ kind: 'retarget', request })).toMatchObject({ retargets: [expect.objectContaining({ state: 'applied' })] });
@@ -602,7 +801,17 @@ it('creates five real projects, durably retains an incomplete third, and resumes
           expect(await worker.command({ kind: 'inspect-artifact', jobId: repaired.jobId })).toMatchObject({
             verification: 'verified', media: { width: 36, height: 64, fps: 24, frames: 72 },
           });
+          const movedEpisode = completed.episodes.find(row => row.projectId === repaired.projectId)!;
+          expect(await inquire({ episodeId: movedEpisode.episodeId, deliveryBatchId, jobId: repaired.jobId,
+            expectedSourceSignature: repaired.series!.sourceSignature }))
+            .toMatchObject({ state: 'unknown', reason: 'target-revised', originalFileVerified: false });
+          const origin = (await projects.openReadOnly(episode.projectRoot!)).project;
+          await projects.save(episode.projectRoot!, { ...origin, name: '人工修过的原分集' });
+          expect(await inquire()).toMatchObject({ state: 'unknown', reason: 'historical-version', originalFileVerified: true });
+          expect(started).toHaveLength(10);
           await writeFile(validLandscape.outputPath, 'not the published artifact');
+          expect(await inquire()).toMatchObject({ state: 'unknown', reason: 'file-changed-or-unavailable', originalFileVerified: false });
+          expect(started).toHaveLength(10);
           const changed = await worker.command({ kind: 'inspect-artifact', jobId: validLandscape.jobId });
           expect(changed).toMatchObject({ verification: 'changed-or-unavailable' });
           expect(changed).not.toHaveProperty('media');
@@ -663,4 +872,415 @@ it('reports a missing line in the first frozen take even when the repeated sourc
       status: 'unverified', silentDialogues: 0,
     } } }] });
   } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
+it('keeps an uncreated episode on its selected template version and refuses a stale same-version disk replacement', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-pinned-source-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '原样例', { name: '原样例' });
+    const backgrounds = ['navy', 'red'].map((color, index) => {
+      const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
+      return { bytes, asset: { id: randomUUID(), kind: 'image' as const, name: '候选布景 ' + index, relativePath: 'assets/backdrop-' + index + '.svg',
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
+        sha256: index === 0 ? createHash('sha256').update(bytes).digest('hex') : undefined } };
+    });
+    for (const { asset, bytes } of backgrounds) await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
+    const pilotProject = (await projects.save(pilot.projectRoot, { ...pilot.project, assets: backgrounds.map(row => row.asset) })).project;
+    const slotId = randomUUID();
+    const slot = { id: slotId, label: '制作布景', kind: 'background' as const, defaultId: backgrounds[0]!.asset.id, required: true };
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [slot],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const saveTemplate = (name: string, spec = series) => projects.saveAsTemplate({ projectRoot: pilot.projectRoot,
+      project: pilotProject, revision: 0, parentDirectory: root, templateName: name, series: spec });
+    const original = await saveTemplate('认可的原版');
+    const originalPath = path.join(original.projectRoot, 'project.json');
+    const originalBytes = await readFile(originalPath);
+    const journal = path.join(root, 'journal');
+    const batchId = randomUUID();
+    const episodes = Array.from({ length: 3 }, (_, index) => ({
+      name: '固定原版 ' + (index + 1), episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
+        productionOrder: index + 1, storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { script: '镜头：镜头 ' + (index + 1) + '\n时长：2s\n背景：制作布景', allowPartial: true },
+    }));
+    const value = { batchId, parentDirectory: root, templateRoot: original.projectRoot, episodes };
+    const service = new SeriesProductionService(journal, projects);
+    const priorCreate = projects.createAt.bind(projects);
+    let newer: Awaited<ReturnType<ProjectService['saveAsTemplate']>> | undefined;
+    const latest = { ...series, versionId: randomUUID(), version: 2, slots: [{ ...slot, defaultId: backgrounds[1]!.asset.id }] };
+    const switchDuringCreate = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) {
+        newer = await saveTemplate('另存认可新版', latest);
+        expect((await readdir(root)).includes(episodes[2]!.name + '.pandastage')).toBe(false);
+        // Simulate another writer replacing the original directory contents
+        // after acceptance while retaining its version ID.
+        const stale = ProjectSchema.parse({ ...JSON.parse(originalBytes.toString()), name: '被替换的同版本内容' });
+        await writeFile(originalPath, JSON.stringify(stale));
+      }
+      if (args[1] === episodes[2]!.name) await writeFile(originalPath, originalBytes);
+      return priorCreate(...args);
+    });
+    try {
+      await service.command({ kind: 'submit', value });
+      await service.settled(batchId);
+    } finally { switchDuringCreate.mockRestore(); }
+
+    const resumed = new SeriesProductionService(journal, projects);
+    const receipt = await resumed.command({ kind: 'status', batchId });
+    expect(receipt).toMatchObject({ templateVersionId: series.versionId, episodes: [
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining('冻结')] }, { state: 'completed' },
+    ] });
+    expect((await readdir(root)).includes(episodes[1]!.name + '.pandastage')).toBe(false);
+    for (const index of [0, 2]) {
+      const row = receipt.episodes[index]!;
+      const saved = await projects.openReadOnly(row.projectRoot!);
+      expect(saved.project.seriesTemplate?.spec.versionId).toBe(series.versionId);
+      const scene = saved.project.shots.find(shot => shot.name === '镜头 ' + (index + 1));
+      expect(scene?.layers.find(layer => layer.id === scene.backgroundLayerId)?.source)
+        .toMatchObject({ kind: 'asset', assetId: backgrounds[0]!.asset.id });
+      expect(await readFile(path.join(saved.projectRoot, backgrounds[0]!.asset.relativePath))).toEqual(backgrounds[0]!.bytes);
+    }
+    const next = { ...episodes[1]!, name: '新开单集明确选新版', episode: { ...episodes[1]!.episode,
+      episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: latest.versionId } };
+    const nextBatchId = randomUUID();
+    expect(newer).toBeDefined();
+    await resumed.command({ kind: 'submit', value: { ...value, batchId: nextBatchId, templateRoot: newer!.projectRoot, episodes: [next] } });
+    await resumed.settled(nextBatchId);
+    const fresh = await resumed.command({ kind: 'status', batchId: nextBatchId });
+    expect(fresh).toMatchObject({ templateVersionId: latest.versionId, episodes: [{ state: 'completed',
+      pinnedMediaUnverified: { count: 1, paths: [backgrounds[1]!.asset.relativePath] },
+    }] });
+    const freshProject = (await projects.openReadOnly(fresh.episodes[0]!.projectRoot!)).project;
+    expect(freshProject.seriesTemplate).toMatchObject({ spec: { versionId: latest.versionId }, resolved: { [slotId]: backgrounds[1]!.asset.id } });
+    expect(await resumed.command({ kind: 'status', batchId })).toEqual(receipt);
+    // Replacing raw bytes alone does not change project.json or version IDs.
+    await writeFile(path.join(original.projectRoot, backgrounds[0]!.asset.relativePath), backgrounds[1]!.bytes);
+    expect(await readFile(originalPath)).toEqual(originalBytes);
+    const differentBinding = { ...episodes[1]!, name: '仍可用的另一背景', episode: { ...episodes[1]!.episode,
+      episodeId: randomUUID(), operationId: randomUUID(), bindings: { [slotId]: backgrounds[1]!.asset.id } } };
+    const rawChangeBatch = randomUUID();
+    await resumed.command({ kind: 'submit', value: { ...value, batchId: rawChangeBatch, episodes: [
+      { ...episodes[0]!, name: '不能读取被替换的原素材', episode: { ...episodes[0]!.episode, episodeId: randomUUID(), operationId: randomUUID() } },
+      differentBinding,
+    ] } });
+    await resumed.settled(rawChangeBatch);
+    const afterRawChange = await new SeriesProductionService(journal, projects).command({ kind: 'status', batchId: rawChangeBatch });
+    expect(afterRawChange.episodes).toMatchObject([
+      { state: 'failed', notices: [expect.stringContaining(backgrounds[0]!.asset.relativePath)] },
+      { state: 'completed', pinnedMediaUnverified: { count: 1, paths: [backgrounds[1]!.asset.relativePath] } },
+    ]);
+    expect((await readdir(root)).includes('不能读取被替换的原素材.pandastage')).toBe(false);
+    expect(await resumed.command({ kind: 'status', batchId })).toEqual(receipt);
+
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('verifies the effective named recipe, not an overridden default dependency', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-recipe-override-pin-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '配方样例', { name: '配方样例' });
+    const relativePath = 'assets/default-effect.svg';
+    const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
+    const asset = { id: randomUUID(), name: '配方原料', kind: 'image' as const, relativePath,
+      mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'uncategorized' as const, keywords: [],
+      sha256: createHash('sha256').update(bytes).digest('hex') };
+    await writeFile(path.join(pilot.projectRoot, relativePath), bytes);
+    let project = saveActionRecipe({ ...pilot.project, assets: [asset] }, { name: '带旧素材的原配方', steps: [], ensemble: {
+      roles: [{ id: 'a', label: '甲', kind: 'actor' }, { id: 'b', label: '乙', kind: 'actor' }], markers: [],
+      steps: [{ id: randomUUID(), kind: 'effect', slot: 'a', offsetMs: 0, durationMs: 200,
+        style: 'burst', radius: 30, templateAssetId: asset.id }],
+    } });
+    project = saveActionRecipe(project, { name: '仅用正式预设', steps: [
+      { id: randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 200 },
+    ] });
+    const [legacy, alternative] = project.actionRecipes!;
+    const saved = await projects.save(pilot.projectRoot, project);
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '可选择配方', series: { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(),
+        version: 1, retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+        slots: [{ id: randomUUID(), label: 'IntroCue', kind: 'recipe', defaultId: legacy!.id, required: true }] },
+    });
+    await writeFile(path.join(template.projectRoot, relativePath), '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>');
+    const batchId = randomUUID();
+    const service = new SeriesProductionService(path.join(root, 'journal'), projects);
+    await service.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot,
+      episodes: ['仅覆盖同名', '不覆盖异名'].map((name, index) => ({
+        name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1, storyStart: index,
+          storyEnd: index + 1, resourceMode: 'frozen' },
+        input: { script: '镜头：开始\n时长：2s', allowPartial: true,
+          recipeByName: { [index === 0 ? ' introCUE ' : 'otherCue']: alternative!.id } },
+      })) } });
+    await service.settled(batchId);
+    expect((await service.command({ kind: 'status', batchId })).episodes).toMatchObject([
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining(relativePath)] },
+    ]);
+    expect((await readdir(root)).includes('不覆盖异名.pandastage')).toBe(false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['changed', 'missing', 'missing-video'] as const)('checks staged background files and isolates a %s template asset', async damage => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-named-background-pin-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '背景示例', { name: '背景示例' });
+    const [natural, fallback] = await Promise.all(['候选布景', '默认布景'].map(async (name, index) => {
+      const bytes = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="${index ? 'blue' : 'red'}"/></svg>`);
+      const asset = { id: randomUUID(), name, kind: 'image' as const, relativePath: `assets/backdrop-${index}.svg`,
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
+        sha256: !index && damage === 'missing' ? undefined : createHash('sha256').update(bytes).digest('hex') };
+      await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
+      return { asset, bytes };
+    }));
+    let prepared: typeof pilot.project = { ...pilot.project, assets: [natural!.asset, fallback!.asset] };
+    const videoPath = 'assets/scene-video.mp4', videoId = randomUUID();
+    if (damage === 'missing-video') {
+      // The native layer/closure only needs registered bytes for this copy
+      // fixture; no decoding or playback is part of admission.
+      const videoBytes = Buffer.from('registered native video bytes');
+      await writeFile(path.join(pilot.projectRoot, videoPath), videoBytes);
+      const shotService = new ShotService();
+      const scene = shotService.create(ProjectSchema.parse({ ...prepared, assets: [...prepared.assets,
+        { id: videoId, kind: 'video', name: '表演视频', relativePath: videoPath, mimeType: 'video/mp4', width: 2, height: 2,
+          sha256: createHash('sha256').update(videoBytes).digest('hex'),
+          videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 2,
+            presentationTicks: [0, 1], hasAudio: false } },
+      ] }), { name: '模板源镜头', durationMs: 2000 });
+      const sourceShot = scene.shots.at(-1)!;
+      const { project: withImage, layer } = new LayerService().createFromAsset(scene, sourceShot.id,
+        { version: 2, type: 'asset-image', assetId: fallback!.asset.id, position: { x: 960, y: 540 } });
+      prepared = shotService.saveShotTemplate(ProjectSchema.parse({ ...withImage, shots: withImage.shots.map(shot => shot.id === sourceShot.id
+        ? { ...shot, layers: [{ ...layer, source: { kind: 'video', assetId: videoId } }] } : shot),
+      }), sourceShot.id, { name: '带视频的结构' });
+    }
+    const saved = await projects.save(pilot.projectRoot, prepared);
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '有两个布景', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true },
+        slots: [{ id: randomUUID(), label: fallback!.asset.name, kind: 'background', defaultId: fallback!.asset.id, required: true }],
+      } });
+    const episodes = ['选名称', '选名称但原素材已变', '明确覆盖', '按名选可用背景'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { allowPartial: true, script: '镜头：实际背景\n时长：2s\n' + (damage === 'missing-video' && index < 2
+        ? '模板：带视频的结构' : '背景：' + (index === 3 ? fallback!.asset.name : natural!.asset.name)),
+        ...(index === 2 ? { scene: { 1: { background: { kind: 'image' as const, assetId: fallback!.asset.id } } } } : {}) },
+    }));
+    const batchId = randomUUID();
+    const service = new SeriesProductionService(path.join(root, 'journal'), projects);
+    const createEpisode = projects.createAt.bind(projects);
+    const swapDuringQueue = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) {
+        const target = path.join(template.projectRoot, damage === 'missing-video' ? videoPath : natural!.asset.relativePath);
+        if (damage === 'changed') await writeFile(target, fallback!.bytes);
+        else await rm(target);
+      }
+      return createEpisode(...args);
+    });
+    try {
+      await service.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes } });
+      await service.settled(batchId);
+    } finally { swapDuringQueue.mockRestore(); }
+    const { episodes: receipts } = await service.command({ kind: 'status', batchId });
+    expect(receipts).toMatchObject([
+      { state: 'completed' }, { state: 'failed', notices: [expect.stringContaining(damage === 'missing-video' ? videoPath : natural!.asset.relativePath)] },
+      { state: 'completed' }, { state: 'completed' },
+    ]);
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
+    for (const [index, selected] of [[0, natural!], [2, fallback!], [3, fallback!]] as const) {
+      if (index !== 0 && damage !== 'changed')
+        expect(receipts[index]!.notices).toContain('已跳过 1 个缺失的目录素材（本集未使用）。');
+      const result = await projects.openReadOnly(receipts[index]!.projectRoot!);
+      const shot = result.project.shots.find(row => row.name === '实际背景');
+      if (index === 0 && damage === 'missing-video') {
+        expect(shot?.layers.map(row => row.source)).toContainEqual({ kind: 'video', assetId: videoId });
+        expect(await readFile(path.join(result.projectRoot, videoPath), 'utf8')).toBe('registered native video bytes');
+      } else {
+        expect(shot?.layers.find(row => row.id === shot.backgroundLayerId)?.source).toEqual({ kind: 'asset', assetId: selected.asset.id });
+        expect(await readFile(path.join(result.projectRoot, selected.asset.relativePath))).toEqual(selected.bytes);
+      }
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('checks numbered narration selected by the final plan against frozen bytes without blocking other episodes', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-pinned-narration-'));
+  const pcm = (amplitude: number) => {
+    const samples = 8000, bytes = Buffer.alloc(44 + samples * 2);
+    bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
+    bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
+    bytes.writeUInt32LE(8000, 24); bytes.writeUInt32LE(16000, 28); bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34);
+    bytes.write('data', 36); bytes.writeUInt32LE(samples * 2, 40);
+    for (let n = 0; n < samples; n++) bytes.writeInt16LE(Math.round(amplitude * Math.sin(n * Math.PI / 10)), 44 + n * 2);
+    return bytes;
+  };
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '旁白样片', { name: '旁白样片' });
+    const original = pcm(1200);
+    const voice = { id: randomUUID(), kind: 'audio' as const, name: '1_旁白', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav' as const, durationMs: 1000, sha256: createHash('sha256').update(original).digest('hex') };
+    await writeFile(path.join(pilot.projectRoot, voice.relativePath), original);
+    const saved = await projects.save(pilot.projectRoot, { ...pilot.project, assets: [...pilot.project.assets, voice] });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '无指定配音槽', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const batchId = randomUUID();
+    const episodes = ['原旁白通过', '旁白已换版', '独立无旁白'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { allowPartial: true, script: '镜头：本集正片\n时长：2s' + (index === 2 ? '' : '\n对白：\n旁白：开场。') },
+    }));
+    const create = projects.createAt.bind(projects);
+    const replaceBeforeCopy = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) await writeFile(path.join(template.projectRoot, voice.relativePath), pcm(2400));
+      return create(...args);
+    });
+    const worker = new SeriesProductionService(path.join(root, 'journal'), projects);
+    try {
+      await worker.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes } });
+      await worker.settled(batchId);
+    } finally { replaceBeforeCopy.mockRestore(); }
+    const { episodes: result } = await worker.command({ kind: 'status', batchId });
+    expect(result).toMatchObject([{ state: 'completed' },
+      { state: 'failed', notices: ['固定素材与登记内容不一致：' + voice.relativePath] }, { state: 'completed' }]);
+
+    const first = await projects.openReadOnly(result[0]!.projectRoot!);
+    const audible = first.project.shots.find(row => row.name === '本集正片');
+    expect(audible?.audioClips).toContainEqual(expect.objectContaining({ assetId: voice.id }));
+    expect(await readFile(path.join(first.projectRoot, voice.relativePath))).toEqual(original);
+    // The failed episode can retain its initial template shell, but no
+    // generated Scene or provenance can claim that unchecked voice as saved.
+    const failed = await projects.openReadOnly(result[1]!.projectRoot!);
+    expect(failed.project.shots.some(row => row.name === '本集正片')).toBe(false);
+    expect(failed.project.genesisScriptSources ?? []).toHaveLength(0);
+    const independent = await projects.openReadOnly(result[2]!.projectRoot!);
+    expect(independent.project.shots.find(row => row.name === '本集正片')?.audioClips).toEqual([]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['current', 'legacy-missing', 'legacy-wrong'] as const)(
+  'treats retained delivery artwork as required and only recovers the uncreated missing-input episode (%s journal)', async format => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-required-presentation-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '包装样片', { name: '包装样片' });
+    const badge = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>');
+    const asset = { id: randomUUID(), kind: 'image' as const, name: '角标', relativePath: 'assets/badge.svg',
+      mimeType: 'image/svg+xml' as const, width: 2, height: 2, sha256: createHash('sha256').update(badge).digest('hex'),
+      usage: 'prop' as const, keywords: [] };
+    const cutId = randomUUID(), presentationId = randomUUID();
+    await writeFile(path.join(pilot.projectRoot, asset.relativePath), badge);
+    const saved = await projects.save(pilot.projectRoot, saveEditorialSequence({
+      ...pilot.project, assets: [...pilot.project.assets, asset],
+    }, { id: cutId, name: '有角标的正片', occurrences: [],
+      presentations: [{ id: presentationId, name: '横屏包装', width: 1920, height: 1080, fit: 'contain',
+        watermark: { assetId: asset.id, opacity: 1, scale: 0.1 } }] }));
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project, revision: 0,
+      parentDirectory: root, templateName: '交付包装模板', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const templateAsset = path.join(template.projectRoot, asset.relativePath);
+    const batchId = randomUUID(), journal = path.join(root, 'journal');
+    const worker = new SeriesProductionService(journal, projects);
+    const episodes = ['保留已有分集', '缺必要角标的分集', '旧模板号不应重试'].map((name, index) => ({
+      name, episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: index + 1,
+        storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const,
+        ...(index === 2 ? { templateVersionId: randomUUID() } : {}) },
+      input: { script: '镜头：本集内容\n时长：2s', allowPartial: true },
+    }));
+    const value = { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes };
+    const wrongBadge = Buffer.from(badge.toString().replace('fill="red"', 'fill="tan"'));
+    const create = projects.createAt.bind(projects);
+    const removeBeforeCopy = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[1]!.name) {
+        if (format === 'legacy-wrong') await writeFile(templateAsset, wrongBadge);
+        else await rm(templateAsset);
+      }
+      return create(...args);
+    });
+    try {
+      await worker.command({ kind: 'submit', value });
+      await worker.settled(batchId);
+    } finally { removeBeforeCopy.mockRestore(); }
+    const initial = (await worker.command({ kind: 'status', batchId })).episodes;
+    expect(initial).toMatchObject([{ state: 'completed' },
+      { state: 'failed', notices: [expect.stringContaining(asset.relativePath)] }, { state: 'failed' }]);
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
+    if (format !== 'current') {
+      const recordPath = path.join(journal, batchId + '.json');
+      const oldRecord = JSON.parse(await readFile(recordPath, 'utf8'));
+      if (format === 'legacy-wrong') expect(oldRecord.episodes[1].notices[0]).toContain('固定素材与登记内容不一致');
+      delete oldRecord.episodes[1].retryMissingPinnedAsset;
+      await writeFile(recordPath, JSON.stringify(oldRecord));
+    }
+    const completeProject = path.join(initial[0]!.projectRoot!, 'project.json');
+    const completedBytes = await readFile(completeProject);
+    await writeFile(templateAsset, wrongBadge);
+    const wrongRecovery = new SeriesProductionService(journal, projects);
+    await wrongRecovery.command({ kind: 'recover', batchId });
+    await wrongRecovery.settled(batchId);
+    const wrong = (await wrongRecovery.command({ kind: 'status', batchId })).episodes;
+    expect(wrong[0]).toEqual(initial[0]);
+    expect(wrong[2]).toEqual(initial[2]);
+    expect(wrong[1]).toMatchObject({ state: 'failed', notices: [expect.stringContaining('固定素材与登记内容不一致')] });
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
+
+    // A recognized failure must remain eligible across a separate retry
+    // while the exact template is temporarily inaccessible.
+    const heldTemplate = template.projectRoot + '.offline';
+    await rename(template.projectRoot, heldTemplate);
+    try {
+      await wrongRecovery.command({ kind: 'recover', batchId });
+      await wrongRecovery.settled(batchId);
+    } finally { await rename(heldTemplate, template.projectRoot); }
+    const offline = (await wrongRecovery.command({ kind: 'status', batchId })).episodes;
+    expect(offline[1]).toMatchObject({ state: 'failed', notices: [expect.stringContaining('无法读取模板')] });
+    expect(await readdir(root)).not.toContain(episodes[1]!.name + '.pandastage');
+    await writeFile(templateAsset, badge);
+    const restarted = new SeriesProductionService(journal, projects);
+    await restarted.command({ kind: 'submit', value });
+    await restarted.settled(batchId);
+    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(offline);
+    if (format === 'legacy-wrong') {
+      // Changing only the batch ID in the workbench retains the per-episode IDs.
+      const otherBatch = randomUUID();
+      await restarted.command({ kind: 'submit', value: { ...value, batchId: otherBatch, episodes: [{
+        ...episodes[1]!, input: { script: '镜头：另一个批次的镜头\n时长：2s', allowPartial: true },
+      }] } });
+      await restarted.settled(otherBatch);
+      const [other] = (await restarted.command({ kind: 'status', batchId: otherBatch })).episodes;
+      expect(other?.state).toBe('completed');
+      const otherRoot = other!.projectRoot!, otherFile = path.join(otherRoot, 'project.json');
+      const before = await readFile(otherFile);
+      await restarted.command({ kind: 'recover', batchId });
+      await restarted.settled(batchId);
+      expect((await projects.openReadOnly(otherRoot)).project.shots.map(shot => shot.name)).toEqual(['另一个批次的镜头']);
+      expect(await readFile(otherFile)).toEqual(before);
+      const blocked = (await restarted.command({ kind: 'status', batchId })).episodes[1]!;
+      expect(blocked).toMatchObject({ state: 'failed', notices: [expect.stringContaining('同名目录')] });
+      expect(blocked.projectId).toBeUndefined();
+      await rename(otherRoot, otherRoot + '.moved');
+    }
+    const recreated = vi.spyOn(projects, 'createAt');
+    try {
+      await restarted.command({ kind: 'recover', batchId });
+      await restarted.settled(batchId);
+      expect(recreated.mock.calls.map(call => call[1])).toEqual([episodes[1]!.name]);
+    } finally { recreated.mockRestore(); }
+
+    const recovered = (await restarted.command({ kind: 'status', batchId })).episodes;
+    expect(recovered[0]).toEqual(initial[0]);
+    expect(await readFile(completeProject)).toEqual(completedBytes);
+    expect(recovered[2]).toEqual(initial[2]);
+    expect(recovered[1]).toMatchObject({ state: 'completed', operationId: episodes[1]!.episode.operationId });
+    const project = await projects.openReadOnly(recovered[1]!.projectRoot!);
+    expect(await readFile(path.join(project.projectRoot, asset.relativePath))).toEqual(badge);
+    expect(projectEditorialPresentation(project.project, cutId, presentationId).project.shots.flatMap(shot => shot.layers))
+      .toContainEqual(expect.objectContaining({ name: '交付水印', source: { kind: 'asset', assetId: asset.id } }));
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

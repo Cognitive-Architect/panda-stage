@@ -14,7 +14,20 @@ export const RepairScopeSchema = z.strictObject({
   maxAttempts: z.int().min(1).max(8), maxElapsedMs: z.int().min(1).max(3_600_000),
   // This capability cannot authorize any paid or remote call.
   maxCostMinor: z.literal(0),
-});
+  durableLocalBudget: z.literal(true).optional(),
+}).refine(scope => !scope.durableLocalBudget || scope.tier === 'continuous',
+  'Durable attempt accounting applies only to explicitly authorized continuous repair.');
+export const DurableRepairStopSchema = z.enum(['no-gain', 'worse', 'oscillation']);
+export type DurableRepairStop = z.infer<typeof DurableRepairStopSchema>;
+export const RepairCurveFingerprintSchema = z.string().regex(/^v1:[0-9a-f]{64}$/u);
+const BudgetCounts = { stopped: DurableRepairStopSchema.optional(), consumed: z.int().min(0).max(3), known: z.int().min(0).max(3), limit: z.int().min(1).max(3) };
+export const MainRepairBudgetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('start'), ...BudgetCounts }),
+  z.strictObject({ kind: z.literal('reserved'), setId: z.uuid(), ...BudgetCounts,
+    curveFingerprints: z.array(RepairCurveFingerprintSchema).max(3) }),
+  z.strictObject({ kind: z.literal('checked'), action: z.enum(['review', 'confirm']), setId: z.uuid(), ...BudgetCounts }),
+]);
+export type MainRepairBudget = z.infer<typeof MainRepairBudgetSchema>;
 export type RepairScope = z.infer<typeof RepairScopeSchema>;
 export const RepairVerdictSchema = z.enum(['improved', 'no-gain', 'worse', 'uncertain']);
 export const RepairAttemptSchema = z.strictObject({

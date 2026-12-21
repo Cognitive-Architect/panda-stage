@@ -102,7 +102,54 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       return JSON.parse(stdout).packets as unknown[];
     };
 
-    const first = await deliver('first', project, impact1);
+    // Insert a deterministic duration into the real final-media probe's
+    // clock without sleeping or touching FFmpeg's subprocess timeout.
+    const probeDelayMs = 50_000;
+    let probeCount = 0;
+    let attached = false;
+    const first = await (async () => {
+      vi.stubEnv('PANDA_STAGE_EXPORT_FRAME_TIMING', '1');
+      if (kind !== 'shot') {
+        try { return await deliver('first', project, impact1); }
+        finally { vi.unstubAllEnvs(); }
+      }
+      let probeElapsedMs = 0;
+      const now = performance.now.bind(performance);
+      const probeVideo = adapter.probeVideo.bind(adapter);
+      const attachSoundtrack = adapter.attachVerifiedSoundtrack.bind(adapter);
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + probeElapsedMs);
+      const attach = vi.spyOn(adapter, 'attachVerifiedSoundtrack').mockImplementation(async (...args) => {
+        await attachSoundtrack(...args);
+        attached = true;
+      });
+      const probe = vi.spyOn(adapter, 'probeVideo').mockImplementation(async (...args) => {
+        const result = await probeVideo(...args);
+        if (attached) { probeCount += 1; probeElapsedMs += probeDelayMs; }
+        return result;
+      });
+      try { return await deliver('first', project, impact1); }
+      finally { probe.mockRestore(); attach.mockRestore(); clock.mockRestore(); vi.unstubAllEnvs(); }
+    })();
+    const coldStats = first.result.exportStats!;
+    expect(first.result.probe).toMatchObject({ hasAudio: true, audioCodecName: 'aac' });
+    expect(coldStats).toMatchObject({ route: 'pipe', encodedReuseFrames: 0, soundtrack: 'mixed', avMux: 'performed',
+      intervals: { prepareMs: expect.any(Number), mediaPreparationMs: expect.any(Number),
+        renderAndStreamMs: expect.any(Number), encoderTailMs: expect.any(Number),
+        muxMs: expect.any(Number), probeMs: expect.any(Number), cleanupAndPublishMs: expect.any(Number) },
+      frameWork: { loadMs: expect.any(Number), mediaSupplyMs: expect.any(Number), renderRoundTripMs: expect.any(Number),
+        sinkBackpressureMs: expect.any(Number), finalDrainMs: expect.any(Number), renderedPayloadBytes: expect.any(Number) } });
+    if (kind === 'shot') {
+      expect(attached).toBe(true);
+      expect(probeCount).toBe(1);
+      expect(coldStats.intervals.mixSoundtrackMs).toBeGreaterThanOrEqual(0);
+      expect(coldStats.intervals.probeMs).toBeGreaterThanOrEqual(probeDelayMs);
+      expect(coldStats.intervals.muxMs).toBeLessThan(probeDelayMs);
+    }
+    expect(coldStats.renderedFrames).toBeGreaterThan(0);
+    expect(coldStats.frameWork!.renderedPayloadBytes).toBeGreaterThan(0);
+    expect(coldStats.intervals.encoderTailMs).toBeGreaterThanOrEqual(0);
+    expect(coldStats.publishedMs).toBeGreaterThanOrEqual(0);
+    expect(coldStats.elapsedMs).toBeGreaterThanOrEqual(coldStats.publishedMs!);
     if (isVoice) {
       const dubbed = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
         audioClips: shot.audioClips.map(clip => ({ ...clip, assetId: alternateSoundId })),

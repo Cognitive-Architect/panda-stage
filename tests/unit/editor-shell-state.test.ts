@@ -255,7 +255,7 @@ describe('EditorShell state boundary', () => {
       /const closeProductPreview = \(\): void => \{[\s\S]*?setProductPreviewSurfaceActive\(false\);\s*setProductPreviewOpen\(false\);[\s\S]*?requestAnimationFrame[\s\S]*?productPreviewSessionRef\.current !== sessionId[\s\S]*?currentIdentity\.projectRoot !== opener\.projectRoot[\s\S]*?opener\.element\.focus\(\{ preventScroll: true \}\);/u,
     );
     expect(shell).toMatch(
-      /const commitProductPreviewSurface = useCallback\(\(\): void => \{\s*if \([\s\S]*?!productPreviewOpenRef\.current[\s\S]*?productPreviewSessionRef\.current !== productPreviewSessionId/u,
+      /const commitProductPreviewSurface = useCallback\(\(\): void => \{\s*const source = liveEditorialPreviewSource\.current;\s*if \(\s*!productPreviewOpenRef\.current \|\|\s*productPreviewSessionRef\.current !== productPreviewSessionId \|\|\s*\(source && !matchesLiveEditorialPreview\(source, editorProjectStore\.getSnapshot\(\), editorProjectStore\.getProjectInstanceId\(\)\)\)\s*\) \{\s*return;\s*\}\s*setProductPreviewSurfaceActive\(true\);/u,
     );
     expect(shell).toContain('invalidateProductPreviewSession();');
     // The overlay never re-enters the session or store layer.

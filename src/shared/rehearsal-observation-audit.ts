@@ -16,6 +16,27 @@ export const AuthoredReviewSourceSchema = z.strictObject({
   kind: z.enum(['dialogue', 'timeline-event', 'audio-clip', 'marker']), id: z.uuid(),
 });
 export type AuthoredReviewSource = z.infer<typeof AuthoredReviewSourceSchema>;
+const EditorialTechnique = z.strictObject({
+  kind: z.literal('intentional-airborne'), startOffsetMs: Frame.max(10000).optional(), endOffsetMs: Frame.positive().max(10000).optional(),
+}).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
+const EditorialTechniqueEvidence = z.strictObject({
+  kind: z.literal('intentional-airborne'), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
+  sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(),
+});
+export const EditorialReviewClueSchema = z.strictObject({
+  occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),
+  expectation: z.string().trim().min(1).max(180), note: z.string().trim().min(1).max(180),
+  layerId: z.uuid().optional(), source: AuthoredReviewSourceSchema.optional(), technique: EditorialTechnique.optional(),
+}).refine(row => !row.technique || Boolean(row.layerId && row.source?.kind === 'timeline-event'),
+  'A declared technique needs the exact actor and timeline event.');
+export type EditorialReviewClue = z.infer<typeof EditorialReviewClueSchema>;
+export const EditorialReviewEvidenceSchema = z.strictObject({
+  position: z.strictObject({ occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().optional(),
+    frame: Frame, timeMs: Frame, sourceTimeMs: Frame }).optional(),
+  authored: z.enum(['matched', 'unavailable', 'not-requested']), technique: EditorialTechniqueEvidence.optional(),
+  picture: z.enum(['retained', 'incomplete']),
+  sound: z.enum(['retained-not-listened', 'unavailable', 'not-captured']),
+});
 const Note = z.strictObject({ candidateId: z.uuid(), category: AuthoredReviewIssueSchema, frame: Frame,
   text: z.string().trim().min(1).max(180), layerId: z.uuid().optional(), region: ReviewPixelRegionSchema.optional(),
   source: AuthoredReviewSourceSchema.optional(), possibleCause: z.string().trim().min(1).max(180).optional() });

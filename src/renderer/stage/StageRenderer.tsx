@@ -103,6 +103,7 @@ interface StageRendererProps {
   caption: string | null;
   captionStyle?: SubtitleStyle;
   captions?: readonly ActiveSubtitleCaption[];
+  overlayCaptions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
   onReady?: (stage: Konva.Stage) => void;
   /** Fires when a complete drawable frame exists, including an intentional Preview fallback. */
@@ -715,6 +716,7 @@ export function StageRenderer({
   caption,
   captionStyle,
   captions,
+  overlayCaptions,
   camera,
   onReady,
   onDisplayReady,
@@ -809,6 +811,7 @@ export function StageRenderer({
         caption,
         captionStyle,
         captions,
+        overlayCaptions,
         camera,
       }
     : null;
@@ -882,6 +885,7 @@ export function StageRenderer({
   const displayCaption = displayFrame?.caption ?? caption;
   const displayCaptionStyle = displayFrame?.captionStyle ?? captionStyle;
   const displayCaptions = displayFrame ? displayFrame.captions : captions;
+  const displayOverlay = displayFrame ? displayFrame.overlayCaptions : overlayCaptions;
   const displayCamera = displayFrame ? displayFrame.camera : camera;
   const imageSizes = useMemo(() => {
     const sizes = new Map<string, { width: number; height: number }>();
@@ -912,7 +916,7 @@ export function StageRenderer({
     [displayCamera, displayModel, imageSizes],
   );
 
-  const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length &&
+  const dirtyEligible = (dirtyRectScope !== undefined || previewDirtyRectScope !== undefined) && !directOutput && !displayCaption && !displayCaptions?.length && !displayOverlay?.length &&
     !layerEffectPreview && !coverageMaskClips.clips.size && !displayModel?.layers.some(layer =>
       layer.visualEffects || layer.effectStack?.length || layer.adjustments?.length || layer.pinWarp?.status === 'valid');
   const dirtyScope = dirtyEligible && !showStageLabel ? dirtyRectScope : undefined;
@@ -968,6 +972,7 @@ export function StageRenderer({
         if (displayCaptions) {
           await Promise.all(displayCaptions.map(({ text, style }) => waitForSubtitleFonts(text, style)));
         } else await waitForSubtitleFonts(displayCaption, displayCaptionStyle);
+        if (displayOverlay?.length) await Promise.all(displayOverlay.map(({ text, style }) => waitForSubtitleFonts(text, style)));
         if (cancelled) return;
         const stage = stageRef.current;
         const stageRenderer = stageRendererRef.current;
@@ -1028,6 +1033,7 @@ export function StageRenderer({
     displayCaption,
     displayCaptionStyle,
     displayCaptions,
+    displayOverlay,
     directOutput,
     dirtyScope,
     drawMode,
@@ -1254,6 +1260,11 @@ export function StageRenderer({
             y={36}
           />
         </Layer>
+        {!!displayOverlay?.length && <Layer listening={false} name="sequence-subtitles" ref={layer => {
+          if (layer) configureKonvaScenePixelRatio(layer, PREVIEW_CANVAS_PIXEL_RATIO, drawMode === 'legacy-raf');
+        }}>
+          <SubtitleStack captions={displayOverlay} />
+        </Layer>}
       </Stage>
     </div>
   );

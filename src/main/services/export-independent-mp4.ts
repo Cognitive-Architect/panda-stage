@@ -25,7 +25,7 @@ import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
 type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean };
-type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; raw?: boolean };
+type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
   constructor(readonly stage: FailureStage, cause: unknown) {
@@ -115,7 +115,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
 export function supportsIndependentMp4(candidate: FrozenExportInput['candidate'], frameCount: number, allowFrozenDraftReuse = false) {
   const { project, renderSettings: settings } = candidate;
   return !project.activeEditorialSequenceId && candidate.projectRoot && project.id === candidate.projectId && (candidate.dirtyAtCapture === false || allowFrozenDraftReuse) &&
-    'format' in settings && settings.format === 'mp4' && !('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) &&
+    'format' in settings && settings.format === 'mp4' &&
     candidate.cameraMode === 'static' && !(settings.width % 2 || settings.height % 2) &&
     frameCount <= settings.fps * 2 * maximumSegments;
 }
@@ -244,16 +244,23 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
     (records[a]?.modified ?? 0) - (records[b]?.modified ?? 0);
   const free = new Set(records.map((_, i) => i)
     .sort((a, b) => compareSlots(b, a)).slice(0, slotLimit));
+  const allowed = new Set(free);
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
     const repeatOf = chunk.shotId ? seen.get(key) : undefined;
     if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
     seen.set(key, index);
-    const slot = records.findIndex((record, index) => free.has(index) && record &&
-      (record.key === key || record.key === chunk.legacyKey));
+    const hasKey = (record: typeof records[number]) => record &&
+      (record.key === key || record.key === chunk.legacyKey);
+    const slot = records.findIndex((record, index) => free.has(index) && hasKey(record));
     free.delete(slot);
-    return { key, hit: slot >= 0, slot };
+    if (slot >= 0) return { key, hit: true, slot };
+    // Describe the preflight evidence only. A missing index entry alone does
+    // not tell us whether a segment was evicted or a render setting changed.
+    const miss = !slotLimit || records.some((record, index) => !allowed.has(index) && hasKey(record))
+      ? 'slot-budget' as const : 'no-indexed-match' as const;
+    return { key, hit: false, slot, miss };
   });
   // Retain previous versions when space permits, evict oldest entries first.
   const unused = [...free].sort(compareSlots);
@@ -376,7 +383,7 @@ export async function runIndependentMp4<T>(options: {
           stream = input;
           encodeError = undefined;
           running = adapter.encodeIndependentMp4Segment({
-            outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, reordered,
+            outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, videoBitrateKbps: profile.videoBitrateKbps, reordered,
             ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
           }, input, signal).catch(error => { encodeError = error; input.destroy(error instanceof Error ? error : new Error(String(error))); });
         }

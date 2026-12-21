@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildEditorTemporalCanvasModel } from '../../src/renderer/features/canvas/editorTemporalCanvasModel';
 import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { resolveTalkingAnimationFace } from '../../src/domain/selectors/characterFaceSource';
+import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
+import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import {
   planCharacterAppearanceSwitch, planCharacterMotionTemplate,
@@ -617,6 +619,27 @@ it('loops a shared talking animation on the clip clock and restores the current 
   expect(at(849, shifted).talkingAnimationElapsedMs).toBe(449);
   expect(at(850, shifted).talkingAnimationElapsedMs).toBe('rest');
   expect(at(1_100, shifted).talkingAnimationElapsedMs).toBe(700);
+
+  // This is a reopened cut that accepted dropping the head of the original
+  // recording. The projected talking character must check actual WAV sample
+  // 950 at output time zero, not the original native clip's sample 600.
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID();
+  const savedCut = ProjectSchema.parse(JSON.parse(JSON.stringify({ ...configuredRest,
+    shots: configuredRest.shots.map(row => row.id === automatic.id ? automatic : row),
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '裁掉录音开头',
+      occurrences: [{ id: occurrenceId, shotId: automatic.id, sourceInMs: 400, sourceOutMs: 1_100, dialogueOffsetMs: -50 }] }],
+  })));
+  expect(editorialMixClips(savedCut)).toMatchObject([{ assetId: AUDIO_ASSET, offsetMs: 950, startMs: 0, endMs: 250 }]);
+  for (const [time, state] of [[0, 'rest'], [149, 'rest'], [150, 150]] as const) {
+    const sample = mapProjectTime(savedCut, time);
+    const nativeShot = sample.shot!, localTime = sample.shotLocalTimeMs;
+    const preview = projectProductPreviewDialogue(savedCut, nativeShot, evaluateShotAtTime(nativeShot, localTime, savedCut),
+      undefined, silence, occurrenceId);
+    const exported = evaluateExportShotAtTime(savedCut, nativeShot, localTime, undefined, silence, undefined, undefined, occurrenceId);
+    for (const frame of [preview, exported]) {
+      expect(frame.layers.find(layer => layer.id === setup.layerId)?.talkingAnimationElapsedMs).toBe(state);
+    }
+  }
 });
 
 it('samples a six-frame talking source in a custom inclusive range and restores the chosen frame', () => {

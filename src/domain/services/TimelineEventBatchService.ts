@@ -156,7 +156,7 @@ export const BATCH_POINT_EVENT_TYPE_LABEL: Record<
   'character-part-attachment': '换件',
 };
 
-const ANY_EVENT_TYPE_LABEL: Record<TimelineEvent['type'], string> = {
+export const ANY_EVENT_TYPE_LABEL: Record<TimelineEvent['type'], string> = {
   ...BATCH_EVENT_TYPE_LABEL,
   ...BATCH_POINT_EVENT_TYPE_LABEL,
   'mouth-cue': '口型点',

@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto';
-import { repairPermits } from '../../src/domain/services/RehearsalRepairPolicy';
-import { REPAIR_TIERS, type RepairScope } from '../../src/shared/rehearsal-repair-api';
+import { createHash, randomUUID } from 'node:crypto';
+import { repairNativeDelta, repairPermits } from '../../src/domain/services/RehearsalRepairPolicy';
+import { REPAIR_TIERS, type MainRepairBudget, type RepairScope } from '../../src/shared/rehearsal-repair-api';
 import { reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { DirectorReceiptSchema } from '../../src/shared/desktop-automation-director-api';
 import { describe, expect, it } from 'vitest';
-import { ProjectSchema, characterEndEffectorLayerStageMatrix, evaluateShotAtTime } from '../../src/domain';
+import { ProjectSchema, ShotService, characterEndEffectorLayerStageMatrix, evaluateShotAtTime } from '../../src/domain';
+import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { editLayerContactMark, pointThroughContactMatrix, projectPointOnContactLine } from '../../src/domain/services/LayerContactMarkService';
@@ -392,4 +393,72 @@ it('stops only the selected item for no gain, disagreement, repeated curves, ela
     expect(attempt(timed)).toMatchObject({ status: 'repair-stopped', reason: 'time-cap', attempts: 0 });
     expect(editorProjectStore.getSnapshot()!.revision).toBe(expectedRevision);
   } finally { Date.now = originalNow; editorProjectStore.clear(); }
+});
+
+it('keeps durable repeated-motion evidence after display renames while retaining actual motion inputs', async () => {
+  const { base: original, input, actorId } = fixture();
+  const toe = original.shots.find(row => row.id === input.shotId)!.timelineMarkers![0]!.footContact!.forefoot!;
+  const base = editLayerContactMark(original, input.shotId, IDS.layerBg, { kind: 'contact.mark', timeMs: times(5),
+    mark: { kind: 'ground', name: '平台地面', start: { x: toe.x - 10, y: toe.y }, end: { x: toe.x + 30, y: toe.y } } });
+  const shot = base.shots.find(row => row.id === input.shotId)!;
+  const ground = { layerId: IDS.layerBg, markId: shot.layers.find(row => row.id === IDS.layerBg)!.contactMarks![0]!.id };
+  const layerId = shot.timelineMarkers!.find(row => row.id === input.markerId)!.footContact!.layerId;
+  const scope: RepairScope = { ground, shotId: input.shotId, layerId, markerId: input.markerId, sourceEventId: input.sourceEventId,
+    footBoneId: input.footBoneId, range: { startFrame: 5, endFrame: 15 }, tier: 'continuous',
+    maxAttempts: 3, maxElapsedMs: 60_000, maxCostMinor: 0, durableLocalBudget: true };
+  const attempt = { cause: 'ground', heelLiftDeg: input.heelLiftDeg, delayFrames: input.delayFrames };
+  const run = (project: Project, previous?: string) => {
+    editorProjectStore.clear();
+    editorProjectStore.open('durable-repair-rename.pandastage', project);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+    const invoke = (action: object, mainRepairBudget: MainRepairBudget) => {
+      const reply = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        requestId: randomUUID(), sessionId: session.sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000,
+        command: { name: 'rehearsal', session, action: { ...action, expectedRevision } }, mainRepairBudget,
+      }), () => true);
+      if (!reply.ok) throw new Error(reply.message);
+      return reply.data;
+    };
+    const prior = previous ? 1 : 0;
+    const ready = invoke({ kind: 'repair-start', scope }, { kind: 'start', consumed: prior, known: prior, limit: 3 });
+    return invoke({ kind: 'repair-derive', setId: ready.setId, attempt }, { kind: 'reserved', setId: ready.setId as string,
+      consumed: prior + 1, known: prior, limit: 3, curveFingerprints: previous ? [previous] : [] });
+  };
+  try {
+    const first = run(base);
+    expect(first).toMatchObject({ status: 'repair-candidate', curveFingerprint: expect.stringMatching(/^v1:/u) });
+    const fingerprint = first.curveFingerprint as string;
+    const renameShot = new ShotService().rename(base, shot.id, '只是镜头改名');
+    const renameActor = { ...base, characters: base.characters.map(actor => actor.id === actorId ? { ...actor, name: '只是演员改名' } : actor) };
+    const renameLayer = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id === scope.layerId ? { ...layer, name: '只是图层标签改名' } : layer),
+    }) };
+    const renameBackground = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id === scope.layerId ? layer : { ...layer, name: '旁边图层改名' }),
+    }) };
+    const renameMarkers = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, timelineMarkers: row.timelineMarkers?.map(marker => ({ ...marker, name: '支撑标签改名' })),
+    }) };
+    const renameGround = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id !== ground.layerId ? layer : { ...layer,
+        contactMarks: layer.contactMarks?.map(mark => ({ ...mark, name: '同一平台改名' })) }),
+    }) };
+    const renameAction = { ...base, characters: base.characters.map(actor => actor.id === actorId && actor.mode === 'adaptive-parts'
+      ? { ...actor, actions: actor.actions?.map(action => ({ ...action, name: '同一动作改名' })) } : actor) };
+    for (const variant of [base, renameShot, renameActor, renameLayer, renameBackground, renameMarkers, renameGround, renameAction]) {
+      expect(run(await saveAndReopenProject(variant), fingerprint)).toMatchObject({
+        status: 'repair-stopped', reason: 'oscillation', attempts: 2,
+      });
+    }
+    const changedTiming = new ShotService().setDuration(base, shot.id, shot.durationMs + 100);
+    expect(run(changedTiming, fingerprint)).toMatchObject({ status: 'repair-candidate', attempts: 2 });
+    const digest = (value: unknown) => createHash('sha256').update(stableReceiptJson(value)).digest('hex');
+    const legacyBasis = digest([shot, base.characters.find(actor => actor.id === actorId),
+      scope.sourceEventId, scope.footBoneId, base.fps, base.width, base.height]);
+    const legacyNative = repairNativeDelta(base, rehearseFootContact(base, {
+      ...input, supportLayerId: ground.layerId, supportMarkId: ground.markId,
+    }), scope);
+    expect(run(base, 'v1:' + digest([legacyBasis, legacyNative]))).toMatchObject({ status: 'repair-stopped', reason: 'oscillation' });
+  } finally { editorProjectStore.clear(); }
 });

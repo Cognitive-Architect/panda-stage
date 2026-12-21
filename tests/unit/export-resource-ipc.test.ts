@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { migrateProject } from '../../src/domain';
@@ -51,4 +52,13 @@ it('controls the same idle job from both clients and rejects stale, untrusted or
     await expect(invoke(event, clear)).resolves.toEqual({ kind: 'error', problem: 'BUSY' });
     expect(exporter.manageExportCache).toHaveBeenCalledWith(clear.action, target.root, project.id);
   } finally { remove(); idle.stop(); await service.dispose(); }
+});
+
+
+it('shares one dirty-aware series delivery service between the desktop workbench and automation', () => {
+  const main = readFileSync('src/main/index.ts', 'utf8');
+  expect(main.match(/new SeriesDeliveryService\(/gu)).toHaveLength(1);
+  expect(main).toMatch(/seriesDelivery = new SeriesDeliveryService\(projectService, queue, root =>\s*autosaveService\?\.getProjectSnapshot\(root\)\?\.dirty === true\)/u);
+  expect(main).toMatch(/registerExportPreparationIpcHandlers\(\{\s*getSeriesDelivery: \(\) => seriesDelivery,/u);
+  expect(main).toMatch(/startDesktopAutomation\(\{[\s\S]*?\n\s*seriesDelivery,/u);
 });

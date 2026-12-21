@@ -1,10 +1,20 @@
+import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
+import { randomUUID } from 'node:crypto';
+import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/character-end-effector-lock';
+import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
+import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
+import { handoffFixture } from '../../helpers/propHandoffFixture';
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
-import { evaluatedLayerWorldMatrix } from '../../../src/domain/layer-parent-space';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
 import { LayerService } from '../../../src/domain/services/LayerService';
-import { ProjectSchema } from '../../../src/domain/models/project';
+import { ProjectSchema, type Project } from '../../../src/domain/models/project';
 import { planPropRebound } from '../../../src/domain/services/PropReboundService';
-import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
+import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
 import { propReboundFixture as fixture, propReboundDraft as draft } from '../../helpers/propReboundFixture';
 
 function point(project: ReturnType<typeof fixture>, frame: number) {
@@ -122,4 +132,252 @@ describe('formal staged prop rebound', () => {
       relaxation: { holdFrames: 1, releaseDelayFrames: 5, reactionDelayFrames: 0 } });
     expect(source.shots[0]!.layers.find(item => item.id === draft.layerId)?.shotMotion).toBeUndefined();
   });
+});
+
+describe('explicitly authored missed hand in the native rebound path', () => {
+  function setup() {
+    const { project, shotId, input, handPart } = handoffFixture();
+    const shot = project.shots.find(row => row.id === shotId)!;
+    const prop = shot.layers.find(row => row.id === input.propId)!;
+    const receiver = shot.layers.find(row => row.id === input.second.actorId)!;
+    const donor = shot.layers.find(row => row.id === input.first.actorId)!;
+    const actor = evaluateShotAtTime(shot, 0, project).layers.find(row => row.id === receiver.id)!;
+    const center = createCharacterPartAnimationClip(project, shot.id, receiver.id).adaptiveBasis.fixedCharacterCenter;
+    const hand = actor.characterBonePose!.find(row => row.boneId === input.second.handId)!.world;
+    const handPoint = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(actor, center), { x: hand.tx, y: hand.ty });
+    const grip = prop.contactMarks!.find(row => row.id === input.first.markId)!;
+    const plate = { layerId: randomUUID(), markId: randomUUID() };
+    const anchor = { x: prop.x + 320, y: prop.y };
+    const source = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : { ...row,
+      layers: [...row.layers.map(layer => layer.id === receiver.id ? {
+        ...layer, x: layer.x + prop.x + 160 + grip.start.x - handPoint.x,
+        y: layer.y + prop.y + grip.start.y + 24 - handPoint.y,
+      } : layer), { ...prop, id: plate.layerId, name: '落地点', ...anchor, zIndex: 19,
+        contactMarks: [{ id: plate.markId, kind: 'grip', name: '落点', start: { x: 0, y: 0 } }] }],
+    }) });
+    const initial = new LayerService().setParent(source, shotId, prop.id, donor.id, 0);
+    const command = { shotId, layerId: prop.id, startFrame: 2, releaseDelayFrames: 2, landingFrame: 20, plate,
+      reaction: 'pass-through' as const, weight: 0.5, elasticity: 0.5, friction: 0.2, holdFrames: 0,
+      intentionalMiss: { receiverLayerId: receiver.id, handId: input.second.handId, gripMarkId: grip.id, passFrame: 12,
+        clearancePx: 8, maxApproachPx: 48, releaseFromActorId: donor.id, liftPx: 0 } };
+    return { initial, command, donor, receiver, anchor, handPart };
+  }
+
+  it('detaches at the chosen beat, measures an actual pass and writes editable keys on just the named prop', () => {
+    const { initial, command, donor, receiver, anchor } = setup();
+    const native = (project: Project, frame: number) => {
+      const shot = project.shots.find(row => row.id === command.shotId)!;
+      const layer = shot.layers.find(row => row.id === command.layerId)!;
+      return { layer, owner: resolveLayerParentBindingAtTime(layer, frameTimeMs(frame)).parentLayerId ?? null,
+        matrix: evaluatedLayerWorldMatrix(evaluateShotAtTime(shot, frameTimeMs(frame), project).layers.find(row => row.id === layer.id)!) };
+    };
+    const plan = planPropRebound(initial, command);
+    expect(plan).toMatchObject({ status: 'planned', releaseFrame: 4, landingFrame: 20, landingPoint: anchor,
+      missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null, receiverLayerId: receiver.id, passFrame: 12 } });
+    if (plan.status !== 'planned' || !plan.missEvidence) throw new Error('miss not verified');
+    expect(plan.missEvidence.clearance.map(row => row.frame)).toEqual([11, 12, 13]);
+    expect(plan.missEvidence.clearance[0]!.alongPx).toBeLessThan(0);
+    expect(plan.missEvidence.clearance[2]!.alongPx).toBeGreaterThan(0);
+    expect(plan.missEvidence.clearance[1]!.clearancePx).toBeGreaterThan(command.intentionalMiss.clearancePx);
+    expect(plan.missEvidence.nearestPx).toBeLessThan(command.intentionalMiss.maxApproachPx);
+    const adopted = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
+    const laterGiverMotion = ProjectSchema.parse({ ...adopted, shots: adopted.shots.map(row => row.id !== command.shotId ? row : { ...row,
+      layers: row.layers.map(layer => layer.id === donor.id ? { ...layer, x: layer.x + 91 } : layer),
+    }) });
+    expect(native(adopted, 3).owner).toBe(donor.id);
+    expect(native(adopted, 3).matrix).toEqual(native(initial, 3).matrix);
+    expect(native(adopted, 4).matrix).toEqual(native(initial, 4).matrix);
+    for (const frame of [21, 20, 13, 12, 11, 5, 4]) {
+      expect(native(adopted, frame).owner).toBeNull();
+      expect(native(laterGiverMotion, frame).matrix).toEqual(native(adopted, frame).matrix);
+    }
+    expect(native(adopted, 20).matrix.tx).toBeCloseTo(anchor.x);
+    expect(native(adopted, 20).matrix.ty).toBeCloseTo(anchor.y);
+    expect(native(adopted, 12).layer.shotMotion?.tracks.find(track => track.property === 'transform.offsetY')?.keys)
+      .toContainEqual(expect.objectContaining({ timeMs: frameTimeMs(12) }));
+    const untouched = (project: Project) => project.shots.find(row => row.id === command.shotId)!.layers
+      .filter(layer => layer.id !== command.layerId);
+    expect(untouched(adopted)).toEqual(untouched(initial));
+    const adjusted = planPropRebound(adopted, { ...command, replaceInside: true,
+      intentionalMiss: { ...command.intentionalMiss, releaseFromActorId: undefined, liftPx: 14 } });
+    expect(adjusted).toMatchObject({ status: 'planned', missEvidence: { ownerAtLanding: null } });
+    if (adjusted.status !== 'planned') throw new Error('reopened adjustment was refused');
+    expect(native(adjusted.project, 10).matrix.ty).toBeLessThan(native(adopted, 10).matrix.ty);
+  });
+
+  it('keeps original on a false miss, wrong giver, or an existing receiver ownership switch', () => {
+    const { initial, command, receiver } = setup();
+    expect(() => planPropRebound(initial, { ...command, intentionalMiss: { ...command.intentionalMiss, passFrame: 5 } }))
+      .toThrow('没有越过该手');
+    expect(() => planPropRebound(initial, { ...command, intentionalMiss: { ...command.intentionalMiss, clearancePx: 30 } }))
+      .toThrow('握点离手不够远');
+    const far = ProjectSchema.parse({ ...initial, shots: initial.shots.map(row => row.id !== command.shotId ? row : { ...row,
+      layers: row.layers.map(layer => layer.id === receiver.id ? { ...layer, y: layer.y + 420 } : layer),
+    }) });
+    expect(() => planPropRebound(far, command)).toThrow('只在投影方向越过不算擦过');
+    const fallback = ProjectSchema.parse({ ...initial, shots: initial.shots.map(row => row.id !== command.shotId ? row : { ...row,
+      layers: row.layers.map(layer => layer.id !== command.layerId ? layer : {
+        ...layer, parentAttachment: { target: { kind: 'character-part', partId: randomUUID() },
+          ownerLocalFallback: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      }),
+    }) });
+    const fallbackLayer = evaluateShotAtTime(fallback.shots.find(row => row.id === command.shotId)!, frameTimeMs(4), fallback).layers
+      .find(row => row.id === command.layerId);
+    expect(fallbackLayer?.parentAttachmentFallback).toBe(true);
+    expect(() => planPropRebound(fallback, command)).toThrow('原始挂接不可精确求值');
+    expect(() => planPropRebound(initial, { ...command, intentionalMiss: { ...command.intentionalMiss, releaseFromActorId: undefined } }))
+      .toThrow('道具尚有持有者');
+    const manual = new LayerService().setParentKey(initial, command.shotId, command.layerId, frameTimeMs(15), receiver.id);
+    expect(() => planPropRebound(manual, command)).toThrow('飞行段已有归属切换');
+    const digest = 'a'.repeat(64);
+    expect(() => planPropRebound({ ...initial, shotFinals: [{ shotId: command.shotId,
+      shot: digest, assets: digest, cast: digest, dialogue: digest, scene: digest }] }, command)).toThrow('已定稿');
+    expect(initial.shots.find(row => row.id === command.shotId)!.layers.find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
+  });
+
+  it('does not certify a missed prop whose authored fade makes its landing invisible', () => {
+    const { initial, command } = setup();
+    const withFade = (to: number) => ProjectSchema.parse({ ...initial,
+      shots: initial.shots.map(shot => shot.id !== command.shotId ? shot : { ...shot,
+        timelineEvents: [...shot.timelineEvents, { id: randomUUID(), layerId: command.layerId, type: 'opacity',
+          startMs: frameTimeMs(14), endMs: frameTimeMs(command.landingFrame), from: 1, to, easing: 'linear' }],
+      }),
+    });
+    const faded = withFade(0);
+    const shot = faded.shots.find(row => row.id === command.shotId)!;
+    const at = (frame: number) => evaluateShotAtTime(shot, frameTimeMs(frame), faded).layers
+      .find(row => row.id === command.layerId);
+    expect(at(13)).toMatchObject({ visible: true, opacity: 1 });
+    expect(at(command.landingFrame)).toMatchObject({ visible: true, opacity: 0 });
+    expect(() => planPropRebound(faded, command)).toThrow('落地帧道具不可见');
+    expect(shot.layers.find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
+    expect(planPropRebound(withFade(0.5), command)).toMatchObject({ status: 'planned',
+      missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null } });
+  });
+
+  it('does not certify a miss across a hidden mapped palm while preserving legacy bone-only play', () => {
+    const { initial, command, receiver, handPart } = setup();
+    const hidden = ProjectSchema.parse({ ...initial, shots: initial.shots.map(shot => shot.id !== command.shotId ? shot : {
+      ...shot, layers: shot.layers.map(layer => layer.id !== receiver.id ? layer : {
+        ...layer, characterPartOverrides: { ...layer.characterPartOverrides, [handPart]: { visible: false } },
+      }),
+    }) });
+    const boneAt = (project: Project) => evaluateShotAtTime(project.shots.find(row => row.id === command.shotId)!,
+      frameTimeMs(command.intentionalMiss.passFrame), project).layers.find(row => row.id === receiver.id)?.characterBonePose
+      ?.find(row => row.boneId === command.intentionalMiss.handId)?.world;
+    expect(boneAt(hidden)).toEqual(boneAt(initial));
+    expect(() => planPropRebound(hidden, command)).toThrow('第 11 帧的已标定手掌不可见');
+    const legacy = ProjectSchema.parse({ ...initial, characters: initial.characters.map(character => character.mode !== 'adaptive-parts' ? character : {
+      ...character, bones: character.bones?.map(bone => bone.id === command.intentionalMiss.handId ? { ...bone, partId: undefined } : bone),
+    }) });
+    expect(planPropRebound(legacy, command)).toMatchObject({ status: 'planned', missEvidence: { outcome: 'intentional-miss' } });
+  });
+
+  it('checks missed props on the late flight and the frame following landing', () => {
+    const { initial, command } = setup();
+    const shotWithFade = (fromFrame: number, restoredAt?: number) => ProjectSchema.parse({ ...initial,
+      shots: initial.shots.map(shot => shot.id !== command.shotId ? shot : { ...shot,
+        timelineEvents: [...shot.timelineEvents,
+          { id: randomUUID(), layerId: command.layerId, type: 'opacity',
+            startMs: frameTimeMs(fromFrame - 1), endMs: frameTimeMs(fromFrame), from: 1, to: 0, easing: 'linear' },
+          ...(restoredAt === undefined ? [] : [{ id: randomUUID(), layerId: command.layerId, type: 'opacity',
+            startMs: frameTimeMs(restoredAt) - 1, endMs: frameTimeMs(restoredAt), from: 0, to: 1, easing: 'linear' }]),
+        ],
+      }),
+    });
+    const opacityAt = (project: Project, frame: number) => evaluateShotAtTime(
+      project.shots.find(row => row.id === command.shotId)!, frameTimeMs(frame), project,
+    ).layers.find(row => row.id === command.layerId)?.opacity;
+    const gap = shotWithFade(16, command.landingFrame);
+    expect(opacityAt(gap, 16)).toBe(0);
+    expect(opacityAt(gap, command.landingFrame)).toBe(1);
+    expect(() => planPropRebound(gap, command)).toThrow('第 16 帧道具不可见');
+    const afterLanding = shotWithFade(command.landingFrame + 1);
+    expect(opacityAt(afterLanding, command.landingFrame)).toBe(1);
+    expect(opacityAt(afterLanding, command.landingFrame + 1)).toBe(0);
+    expect(() => planPropRebound(afterLanding, command)).toThrow('第 21 帧道具不可见');
+    expect(afterLanding.shots.find(row => row.id === command.shotId)!.layers
+      .find(row => row.id === command.layerId)?.shotMotion).toBeUndefined();
+  });
+
+  it('rejects a missing output frame just before landing or after a shifted cut-to-shot grid', () => {
+    const { initial, command } = setup();
+    const authored = initial.shots.find(row => row.id === command.shotId)!;
+    const hide = (model: Project, from: number, to: number) => ProjectSchema.parse({ ...model,
+      shots: model.shots.map(shot => shot.id !== command.shotId ? shot : {
+        ...shot, timelineEvents: [...shot.timelineEvents,
+          { id: randomUUID(), layerId: command.layerId, type: 'visibility', startMs: from, endMs: from, visible: false },
+          { id: randomUUID(), layerId: command.layerId, type: 'visibility', startMs: to, endMs: to, visible: true },
+        ],
+      }),
+    });
+    const assertMissing = (project: Project, frame: number, localMs: number) => {
+      const at = mapProjectTime(project, exportFrameTimeMs(frame, project.fps));
+      expect(at.shotLocalTimeMs).toBe(localMs);
+      const sample = evaluateFormalExportFrame(project, at.shot!, at.shotLocalTimeMs, []).evaluatedShot;
+      expect(sample.layers.some(row => row.id === command.layerId && row.visible)).toBe(false);
+      const snapshot = JSON.stringify(project);
+      expect(() => planPropRebound(project, command)).toThrow(`成片第 ${frame} 帧道具不可见`);
+      expect(JSON.stringify(project)).toBe(snapshot);
+    };
+    const full = ProjectSchema.parse({ ...initial, shots: [authored] });
+    expect(command.landingFrame).toBe(20);
+    expect(frameTimeMs(19)).toBe(792);
+    assertMissing(hide(full, 760, 792), 19, 791);
+    const leader = { ...authored, id: randomUUID(), durationMs: 525, layers: [], backgroundLayerId: null,
+      timelineEvents: [], audioClips: [], dialogues: [] };
+    const shifted = ProjectSchema.parse({ ...full, shots: [leader, authored] });
+    expect(planPropRebound(shifted, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
+    assertMissing(hide(shifted, 848, 852), 33, 850);
+    const sequenceId = randomUUID();
+    const splitAt = (cut: number, rate: number) => ProjectSchema.parse({ ...shifted, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '落地后继续同一个镜头', occurrences: [
+        { id: randomUUID(), shotId: leader.id, sourceInMs: 0, sourceOutMs: 525 },
+        { id: randomUUID(), shotId: authored.id, sourceInMs: 0, sourceOutMs: cut },
+        { id: randomUUID(), shotId: authored.id, sourceInMs: cut, sourceOutMs: authored.durationMs, rate },
+      ] }],
+    });
+    const split = splitAt(875, 1);
+    expect(planPropRebound(split, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
+    assertMissing(hide(split, 881, 909), 34, 891);
+    assertMissing(hide(splitAt(833, 2), 948, 950), 34, 949);
+    const betweenNativeFrames = hide(full, 799, 801);
+    expect(planPropRebound(betweenNativeFrames, command)).toMatchObject({ missEvidence: { outcome: 'intentional-miss' } });
+    for (const outputFps of [30, 60] as const) {
+      const frame = outputFps * 4 / 5;
+      expect(exportFrameTimeMs(frame, outputFps)).toBe(800);
+      expect(() => planPropRebound(betweenNativeFrames, { ...command, outputFps })).toThrow('成片第 ' + frame + ' 帧道具不可见');
+    }
+
+  });
+
+  it('uses the same exact miss proof in formal preview and applies as one undoable edit', () => {
+    const { initial, command } = setup();
+    const { shotId, ...input } = command;
+    editorProjectStore.open('prop-miss.pandastage', initial);
+    try {
+      const snapshot = editorProjectStore.getSnapshot()!;
+      const session = { sessionId: randomUUID(), projectId: initial.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+      let preview: Project | undefined;
+      const run = (name: 'prop.rebound.plan' | 'prop.rebound.apply') =>
+        executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+          requestId: randomUUID(), sessionId: session.sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test',
+          command: { name, session, shotId, expectedRevision: snapshot.revision, input,
+            ...(name === 'prop.rebound.plan' && { previewInEditor: true }) },
+        }), candidate => { preview = candidate; return true; });
+      expect(run('prop.rebound.plan')).toMatchObject({ ok: true, data: { status: 'planned', previewed: true,
+        missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null } } });
+      expect(preview).toBeDefined();
+      expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(run('prop.rebound.apply')).toMatchObject({ ok: true, data: { status: 'applied', revision: snapshot.revision + 1,
+        missEvidence: { outcome: 'intentional-miss', ownerAtLanding: null } } });
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(preview!.shots);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(run('prop.rebound.apply')).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(snapshot.project.shots);
+    } finally { editorProjectStore.clear(); }
+  });
+
 });

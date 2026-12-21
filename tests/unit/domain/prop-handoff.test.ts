@@ -1,11 +1,23 @@
+import { randomUUID } from 'node:crypto';
+import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
+import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/character-end-effector-lock';
+import { createCharacterPartAnimationClip } from '../../../src/domain/character-part-animation';
+import { pointThroughContactMatrix } from '../../../src/domain/services/LayerContactMarkService';
+import { LayerMotionService } from '../../../src/domain/services/LayerMotionService';
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
-import { evaluatedLayerWorldMatrix } from '../../../src/domain/layer-parent-space';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
+import { orderedEffectDefaults } from '../../../src/domain/models/layerEffectStack';
+import type { Layer } from '../../../src/domain/models/layer';
 import { ProjectSchema } from '../../../src/domain/models/project';
-import { planPropHandoff } from '../../../src/domain/services/PropHandoffService';
+import { planAuthoredPropCatch, planPropHandoff } from '../../../src/domain/services/PropHandoffService';
 import { upsertCharacterActionEvent } from '../../../src/domain/services/CharacterActionEventService';
 import { ShotService } from '../../../src/domain/services/ShotService';
-import { frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
+import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
+import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { handoffFixture } from '../../helpers/propHandoffFixture';
 
 describe('local prop handoff', () => {
@@ -74,6 +86,19 @@ describe('local prop handoff', () => {
     expect(() => planPropHandoff(copied, shotId, { ...input, cut })).toThrow('不接续');
     const plan = planPropHandoff(copied, shotId, { ...input, cut: { ...cut, carry: true } });
     expect(plan.transfer).toMatchObject({ propId, carried: true });
+    const originalProp = source.layers.find(row => row.id === input.propId)!;
+    const withCopy = (opacity: number) => {
+      const id = randomUUID(), time = frameTimeMs(cut.afterFrame);
+      return ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== source ? row : {
+        ...row, layers: [...row.layers, { ...originalProp, id, opacity, visible: false }],
+        timelineEvents: [...row.timelineEvents, { id: randomUUID(), type: 'visibility', layerId: id,
+          startMs: time, endMs: time, visible: true }],
+      }) });
+    };
+    expect(() => planPropHandoff(withCopy(1), shotId, { ...input, cut: { ...cut, carry: true } }))
+      .toThrow('切镜前必须只有一个可见的道具实例');
+    expect(planPropHandoff(withCopy(0), shotId, { ...input, cut: { ...cut, carry: true } }).transfer)
+      .toMatchObject({ propId, carried: true });
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
     const target = reopened.shots.find(row => row.id === next.id)!;
     const observe = (frame: number) => evaluatedLayerWorldMatrix(evaluateShotAtTime(target, frameTimeMs(frame), reopened)
@@ -81,6 +106,156 @@ describe('local prop handoff', () => {
     expect(observe(1).tx - observe(0).tx).toBeCloseTo(8);
     expect(observe(1).ty - observe(0).ty).toBeCloseTo(-3);
     expect(target.layers.filter(layer => layer.id !== propId)).toEqual(next.layers.filter(layer => layer.id !== propId));
+  });
+
+  it('counts the selected prop at actual hard-cut samples and while both actors are gripping', () => {
+    const { project, shotId, input } = handoffFixture();
+    const cutMs = 600;
+    const bounded = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === shotId
+      ? { ...shot, durationMs: cutMs } : shot) });
+    const copied = new ShotService().duplicate(bounded, shotId);
+    const source = copied.shots.find(row => row.id === shotId)!;
+    const next = copied.shots[copied.shots.indexOf(source) + 1]!;
+    const prop = source.layers.find(row => row.id === input.propId)!;
+    const propId = next.layers[source.layers.indexOf(prop)]!.id;
+    const cut = { shotId: next.id, propId, afterFrame: 14, ownerId: null, carry: true as const };
+    const run = (model: typeof project) => planPropHandoff(model, shotId, { ...input, cut });
+    expect(run(copied).transfer).toMatchObject({ propId, carried: true });
+    const countPicture = (model: typeof project, frame: number, expectedLocal: number, ids: string[]) => {
+      const at = mapProjectTime(model, exportFrameTimeMs(frame, model.fps));
+      expect(at.shotLocalTimeMs).toBe(expectedLocal);
+      return evaluateFormalExportFrame(model, at.shot!, at.shotLocalTimeMs, []).evaluatedShot.layers
+        .filter(row => ids.includes(row.id) && row.opacity > 0.01).length;
+    };
+    const duplicate = randomUUID();
+    const fadeIn = ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== next ? row : {
+      ...row, layers: [...row.layers, { ...prop, id: duplicate, opacity: 0 }],
+      timelineEvents: [...row.timelineEvents, { id: randomUUID(), layerId: duplicate, type: 'opacity',
+        startMs: 0, endMs: 42, from: 0, to: 1, easing: 'linear' }],
+    }) });
+    expect(countPicture(fadeIn, 15, 25, [propId, duplicate])).toBe(2);
+    expect(() => run(fadeIn)).toThrow('切镜后必须只有一个可见的道具实例');
+
+    const withLeadIn = ProjectSchema.parse({ ...copied, shots: [
+      { ...source, id: randomUUID(), durationMs: 525, layers: [], backgroundLayerId: null, timelineEvents: [], audioClips: [], dialogues: [] },
+      ...copied.shots.map(row => row !== source ? row : { ...row, timelineEvents: [...row.timelineEvents,
+        { id: randomUUID(), layerId: prop.id, type: 'visibility', startMs: 551, endMs: 551, visible: false },
+        { id: randomUUID(), layerId: prop.id, type: 'visibility', startMs: 570, endMs: 570, visible: true },
+      ] }),
+    ] });
+    expect(countPicture(withLeadIn, 26, 558, [prop.id])).toBe(0);
+    expect(() => run(withLeadIn)).toThrow('切镜前必须只有一个可见的道具实例');
+
+    const doubleGrip = ProjectSchema.parse({ ...copied, shots: copied.shots.map(row => row !== source ? row : {
+      ...row, layers: [...row.layers, { ...prop, id: duplicate, visible: false }],
+      timelineEvents: [...row.timelineEvents,
+        { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs: frameTimeMs(4), endMs: frameTimeMs(4), visible: true },
+        { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs: frameTimeMs(6), endMs: frameTimeMs(6), visible: false },
+      ],
+    }) });
+    expect(countPicture(doubleGrip, 5, exportFrameTimeMs(5), [prop.id, duplicate])).toBe(2);
+    expect(() => run(doubleGrip)).toThrow('共握第 4 帧必须只有一个可见的道具实例');
+  });
+
+  it('rejects a second prop on exact output samples of overlap and the frames flanking final release', () => {
+    const { project, shotId, input } = handoffFixture();
+    const source = project.shots.find(row => row.id === shotId)!;
+    const prop = source.layers.find(row => row.id === input.propId)!;
+    const duplicate = randomUUID();
+    const withVisibleWindow = (startMs: number, endMs: number) => ProjectSchema.parse({
+      ...project, shots: project.shots.map(row => row !== source ? row : {
+        ...row, layers: [...row.layers, { ...prop, id: duplicate, x: prop.x + 230, visible: false }],
+        timelineEvents: [
+          ...row.timelineEvents,
+          { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs, endMs: startMs, visible: true },
+          { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs: endMs, endMs, visible: false },
+        ],
+      }),
+    });
+    expect(planPropHandoff(project, shotId, input).changes).toHaveLength(3);
+    expect(exportFrameTimeMs(4)).toBe(166);
+    expect(frameTimeMs(4)).toBe(167);
+    for (const [frame, start, end] of [[4, 150, 167], [9, 374, 376], [11, 457, 459]] as const) {
+      const candidate = withVisibleWindow(start, end);
+      const before = JSON.stringify(candidate);
+      const at = mapProjectTime(candidate, exportFrameTimeMs(frame, candidate.fps));
+      const rendered = evaluateFormalExportFrame(candidate, at.shot!, at.shotLocalTimeMs, []).evaluatedShot;
+      expect(rendered.layers.find(row => row.id === duplicate)?.visible).toBe(true);
+      expect(() => planPropHandoff(candidate, shotId, input)).toThrow(
+        new RegExp('成片第 ' + frame + ' 帧必须只有一个可见的道具实例', 'u'));
+      expect(JSON.stringify(candidate)).toBe(before);
+    }
+    const sequenceId = randomUUID();
+    const split = ProjectSchema.parse({ ...withVisibleWindow(374, 376), activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '同镜头连续剪开', occurrences: [
+        { id: randomUUID(), shotId, sourceInMs: 0, sourceOutMs: 417 },
+        { id: randomUUID(), shotId, sourceInMs: 417, sourceOutMs: source.durationMs },
+      ] }],
+    });
+    expect(planPropHandoff({ ...split, shots: project.shots }, shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(split, shotId, input)).toThrow('成片第 9 帧必须只有一个可见的道具实例');
+
+    const spike = withVisibleWindow(532, 534);
+    const lead = { ...source, id: randomUUID(), durationMs: 525, layers: [], backgroundLayerId: null,
+      timelineEvents: [], audioClips: [], dialogues: [] };
+    const faster = ProjectSchema.parse({ ...spike, shots: [lead, ...spike.shots], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '松手后加速', occurrences: [
+        { id: randomUUID(), shotId: lead.id, sourceInMs: 0, sourceOutMs: lead.durationMs },
+        { id: randomUUID(), shotId, sourceInMs: 0, sourceOutMs: 417 },
+        { id: randomUUID(), shotId, sourceInMs: 417, sourceOutMs: source.durationMs, rate: 2 },
+      ] }],
+    });
+    const next = mapProjectTime(faster, exportFrameTimeMs(24, faster.fps));
+    expect(next.shotLocalTimeMs).toBe(533);
+    expect(evaluateFormalExportFrame(faster, next.shot!, next.shotLocalTimeMs, []).evaluatedShot.layers
+      .filter(row => row.id === prop.id || row.id === duplicate)).toHaveLength(2);
+    expect(() => planPropHandoff(faster, shotId, input)).toThrow('成片第 24 帧必须只有一个可见的道具实例');
+
+    const betweenNativeFrames = withVisibleWindow(199, 201);
+    expect(planPropHandoff(betweenNativeFrames, shotId, input).changes).toHaveLength(3);
+    for (const outputFps of [30, 60] as const) {
+      const frame = outputFps / 5;
+      expect(exportFrameTimeMs(frame, outputFps)).toBe(200);
+      expect(() => planPropHandoff(betweenNativeFrames, shotId, { ...input, outputFps })).toThrow(
+        '成片第 ' + frame + ' 帧必须只有一个可见的道具实例');
+    }
+
+  });
+
+  it('ignores an entirely out-of-frame spare, but still rejects a partly framed or zoomed-in duplicate', () => {
+    const { project, shotId, input } = handoffFixture();
+    const source = project.shots.find(row => row.id === shotId)!;
+    const prop = source.layers.find(row => row.id === input.propId)!;
+    const duplicate = randomUUID();
+    const withSpare = (x: number, camera?: typeof source.camera, appearance?: Partial<Layer>) => ProjectSchema.parse({
+      ...project, shots: project.shots.map(row => row !== source ? row : {
+        ...row, camera, layers: [...row.layers, { ...prop, id: duplicate, x, ...appearance }],
+      }),
+    });
+    expect(planPropHandoff(withSpare(4000), shotId, input).changes).toHaveLength(3);
+    const grade = { effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.grade }] };
+    expect(planPropHandoff(withSpare(4000, undefined, grade), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(prop.x, undefined, grade), shotId, input)).toThrow('只有一个可见的道具');
+    const silhouette = { effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.silhouette }] };
+    expect(planPropHandoff(withSpare(4000, undefined, silhouette), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(1100, undefined, silhouette), shotId, input)).toThrow('只有一个可见的道具');
+    const rotated = { y: 2000, rotationDeg: -45 };
+    expect(planPropHandoff(withSpare(2800, undefined, rotated), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(project.width, undefined, { ...rotated, y: project.height }), shotId, input))
+      .toThrow('只有一个可见的道具');
+    expect(() => planPropHandoff(withSpare(4000, undefined, {
+      effectStack: [{ id: randomUUID(), enabled: true, settings: orderedEffectDefaults.shadow }],
+    }), shotId, input)).toThrow('只有一个可见的道具');
+
+    expect(() => planPropHandoff(withSpare(project.width + 20), shotId, input)).toThrow('只有一个可见的道具');
+    const key = { timeMs: 0, centerX: 500, centerY: prop.y, zoom: 4, rotationDeg: 0, interpolationToNext: 'linear' as const };
+    const camera = { mode: 'manual' as const, keys: [key] };
+    expect(planPropHandoff(withSpare(1850, camera), shotId, input).changes).toHaveLength(3);
+    expect(() => planPropHandoff(withSpare(1850, { ...camera, keys: [{ ...key, centerX: 1500 }] }), shotId, input))
+      .toThrow('只有一个可见的道具');
+    const outside = { ...camera, keys: [{ ...key, centerX: 2400 }] };
+    expect(() => planPropHandoff(withSpare(4000, outside, grade), shotId, input)).toThrow('只有一个可见的道具');
+    expect(() => planPropHandoff(withSpare(2400, outside, grade), shotId, input)).toThrow('只有一个可见的道具');
   });
 
   it('uses a custom bone name only when the rig explicitly and uniquely maps that leaf to a hand', () => {
@@ -105,6 +280,23 @@ describe('local prop handoff', () => {
       }) });
       expect(() => planPropHandoff(changed, shotId, input)).toThrow('opacity' in patch ? '没有可用的世界姿态' : '不同层深');
     }
+  });
+
+  it('rejects a hidden mapped palm for an otherwise valid placement, retaining legacy bone-only grips', () => {
+    const { project, shotId, input, handPart } = handoffFixture();
+    const placement = { ...input, releaseMode: 'place' as const, releasePush: undefined };
+    const hidden = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : {
+      ...shot, layers: shot.layers.map(row => row.id !== input.second.actorId ? row : {
+        ...row, characterPartOverrides: { ...row.characterPartOverrides, [handPart]: { visible: false } },
+      }),
+    }) });
+    expect(() => planPropHandoff(hidden, shotId, placement)).toThrow(/第 2 帧.*手掌不可见/u);
+    const legacy = ProjectSchema.parse({ ...project, characters: project.characters.map(character => character.mode !== 'adaptive-parts' ? character : {
+      ...character, bones: character.bones?.map(bone => bone.id === input.second.handId ? { ...bone, partId: undefined } : bone),
+    }) });
+    expect(planPropHandoff(legacy, shotId, placement).releaseMode).toBe('place');
+    expect(planPropHandoff(project, shotId, placement).releaseMode).toBe('place');
+    expect(hidden.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)?.parentKeys).toBeUndefined();
   });
 
   it('preserves actual instance-private hand work locally but refuses a duplicate that would silently rebind it', () => {
@@ -135,4 +327,80 @@ describe('local prop handoff', () => {
       .toThrow('含私有实例动作');
   });
 
+});
+
+it('catches an already authored flight without snapping and holds the real hand part until release', () => {
+  const { project, shotId, input } = handoffFixture();
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const prop = shot.layers.find(row => row.id === input.propId)!;
+  const grip = prop.contactMarks!.find(row => row.id === input.second.markId)!;
+  const frame = 12, releaseFrame = 16, launchFrame = 8;
+  const center = createCharacterPartAnimationClip(project, shotId, input.second.actorId).adaptiveBasis.fixedCharacterCenter;
+  const getLayer = (at: number, id: string) => evaluateShotAtTime(shot, frameTimeMs(at), project).layers.find(row => row.id === id)!;
+  const receiver = getLayer(frame, input.second.actorId), leaf = receiver.characterBonePose!.find(row => row.boneId === input.second.handId)!.world;
+  const hand = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(receiver, center), { x: leaf.tx, y: leaf.ty });
+  const original = evaluatedLayerWorldMatrix(getLayer(frame, prop.id));
+  const authoredGrip = pointThroughContactMatrix(original, grip.start);
+  const start = evaluatedLayerWorldMatrix(getLayer(launchFrame, prop.id));
+  const endpoint = { x: hand.x - authoredGrip.x + original.tx, y: hand.y - authoredGrip.y + original.ty };
+  const flow = new LayerMotionService().applyStagedPositionSamples(project, { shotId, layerId: prop.id }, [
+    { timeMs: frameTimeMs(launchFrame), point: { x: start.tx, y: start.ty } },
+    { timeMs: frameTimeMs(frame), point: endpoint },
+  ], false);
+  const command = { propId: prop.id, receiverId: input.second.actorId, handId: input.second.handId,
+    markId: grip.id, frame, releaseFrame };
+  expect(() => planAuthoredPropCatch(flow, shotId, { ...command, frame: frame - 1 })).toThrow('没有在指定帧首次对上');
+  const pulseAt = frameTimeMs(13) + 5;
+  const hiddenPulse = ProjectSchema.parse({ ...flow, shots: flow.shots.map(row => row.id !== shotId ? row : { ...row,
+    timelineEvents: [...row.timelineEvents, { id: randomUUID(), type: 'visibility', layerId: prop.id,
+      startMs: pulseAt, endMs: pulseAt + 3, visible: false }],
+  }) });
+  expect(() => planAuthoredPropCatch(hiddenPulse, shotId, command)).toThrow('没有可用的世界姿态');
+  expect(hiddenPulse.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.parentKeys).toBeUndefined();
+  // The catch frame still has visible art and a solved same-depth wrist, but
+  // an existing Character Action hides that exact palm on the next held frame.
+  const character = flow.characters.find(row => row.mode === 'adaptive-parts' &&
+    row.bones?.some(bone => bone.id === command.handId));
+  if (character?.mode !== 'adaptive-parts') throw new Error('Fixture requires a mapped adaptive palm.');
+  const actionId = randomUUID(), partId = character.bones!.find(bone => bone.id === command.handId)!.partId!;
+  const actionProject = ProjectSchema.parse({ ...flow, characters: flow.characters.map(row => row.id !== character.id ? row : {
+    ...row, actions: [{ id: actionId, name: '遮住手掌', kind: 'layered', tracks: [{ partId, property: 'appearance.visible',
+      keys: [{ timeMs: 0, value: 1, interpolationToNext: 'step' }, { timeMs: frameTimeMs(13), value: 0, interpolationToNext: 'step' }],
+    }] }],
+  }) });
+  const hiddenPalm = upsertCharacterActionEvent(actionProject, shotId, command.receiverId, {
+    actionId, startMs: 0, endMs: 1000,
+  });
+  expect(() => planAuthoredPropCatch(hiddenPalm, shotId, command)).toThrow(/第 13 帧.*手掌不可见/u);
+  expect(hiddenPalm.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.parentKeys).toBeUndefined();
+  const result = planAuthoredPropCatch(flow, shotId, command);
+  expect(result).toMatchObject({ status: 'planned', frame, releaseFrame, receiverId: command.receiverId });
+  expect(result.contactGapPx).toBeCloseTo(0);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+  const after = reopened.shots.find(row => row.id === shotId)!;
+  const nextProp = after.layers.find(row => row.id === prop.id)!;
+  expect(after.layers.filter(row => row.id !== prop.id)).toEqual(flow.shots.find(row => row.id === shotId)!.layers.filter(row => row.id !== prop.id));
+  expect(nextProp.shotMotion).toEqual(flow.shots.find(row => row.id === shotId)!.layers.find(row => row.id === prop.id)?.shotMotion);
+  expect([17, 16, 15, 13, 12, 11].map(at => resolveLayerParentBindingAtTime(nextProp, frameTimeMs(at)).parentLayerId ?? null))
+    .toEqual([null, null, command.receiverId, command.receiverId, command.receiverId, null]);
+  expect(nextProp.parentKeys?.[0]?.parentAttachment?.target).toMatchObject({ kind: 'character-part' });
+  editorProjectStore.open('authored-catch.pandastage', flow);
+  try {
+    const before = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: flow.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let preview: typeof flow | undefined;
+    const invoke = (name: 'prop.handoff.catch.plan' | 'prop.handoff.catch.apply') =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId: session.sessionId,
+        requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        command: { name, session, shotId, expectedRevision: before.revision, input: command,
+          ...(name.endsWith('.plan') && { previewInEditor: true }) },
+      }), candidate => { preview = candidate; return true; });
+    expect(invoke('prop.handoff.catch.plan')).toMatchObject({ ok: true, data: { previewed: true } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(invoke('prop.handoff.catch.apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(preview!.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(flow.shots);
+  } finally { editorProjectStore.clear(); }
 });

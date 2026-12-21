@@ -1,7 +1,8 @@
 import type { Project, Shot } from '../models';
-import { editorialSourceTime } from './editorialTiming';
+import { editorialSourceTime, editorialTimeForSource } from './editorialTiming';
 import type { EditorialTransition } from '../models/editorialSequence';
-import { editorialClock } from './editorialClock';
+import { editorialClock, type EditorialSpan } from './editorialClock';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
 
 /**
  * A read-only position in the formal project's continuous time line.
@@ -62,4 +63,88 @@ export function mapProjectTime(
     // half-open even at the last project sample.
     shotLocalTimeMs: span.occurrence ? editorialSourceTime(span, projectTimeMs) : projectTimeMs - span.startMs,
     ...(transition ? { transition } : {}), totalDurationMs };
+}
+
+/** The two delivered project-frame samples around an unblended cut. */
+export function resolveDirectCutOutputSamples(project: Project, left: EditorialSpan, right: EditorialSpan, fps: number = project.fps) {
+  if (left.endMs !== right.startMs || right.transitionMs) return;
+  const incomingFrame = exportFrameIndexAtOrAfter(right.startMs, fps);
+  if (incomingFrame === 0) return;
+  const outgoingTime = exportFrameTimeMs(incomingFrame - 1, fps);
+  const incomingTime = exportFrameTimeMs(incomingFrame, fps);
+  if (outgoingTime < left.startMs || incomingTime >= right.endMs) return;
+  const lastOutgoing = mapProjectTime(project, outgoingTime);
+  const firstIncoming = mapProjectTime(project, incomingTime);
+  if (lastOutgoing.shotIndex !== left.index || firstIncoming.shotIndex !== right.index ||
+    lastOutgoing.shot?.id !== left.shot.id || firstIncoming.shot?.id !== right.shot.id ||
+    lastOutgoing.occurrenceId !== left.occurrence?.id || firstIncoming.occurrenceId !== right.occurrence?.id ||
+    lastOutgoing.transition || firstIncoming.transition) return;
+  return { lastOutgoing, firstIncoming };
+}
+
+/** Exact output-grid samples of the edited Shot, including one delivered
+ * frame on each side of authored contact edges. A prior Shot/trim shifts the
+ * grid; never approximate these with local editing frames or midpoints. */
+export function* shotOutputSamples(project: Project, shotId: string,
+  range: { startMs: number; endMs: number }, contactEdges: readonly number[], fps: number = project.fps) {
+  const { spans } = editorialClock(project);
+  const activeTakeId = project.shotTakes?.find(set => set.shotId === shotId)?.activeId;
+  const timeAt = (frame: number) => exportFrameTimeMs(frame, fps);
+  const runs: EditorialSpan[][] = [];
+  for (const span of spans) {
+    if (span.shot.id !== shotId || span.occurrence?.exchange?.gap ||
+      (span.occurrence?.takeId && span.occurrence.takeId !== activeTakeId)) continue;
+    const run = runs.at(-1), previous = run?.at(-1);
+    // Splitting a single edited native take does not break contact coverage.
+    // Do not borrow across another shot/take, a source jump or a blend.
+    if (run && previous && previous.index + 1 === span.index && previous.endMs === span.startMs &&
+        !span.transitionMs && previous.reverse === span.reverse &&
+        (span.reverse ? previous.sourceInMs === span.sourceOutMs : previous.sourceOutMs === span.sourceInMs)) {
+      run.push(span);
+    } else runs.push([span]);
+  }
+  for (const run of runs) {
+    const head = run[0]!, tail = run.at(-1)!;
+    const first = exportFrameIndexAtOrAfter(head.startMs, fps);
+    const last = exportFrameIndexAtOrAfter(tail.endMs, fps) - 1;
+    if (first > last) continue;
+    const sample = (frame: number) => {
+      const time = timeAt(frame);
+      let low = 0, high = run.length - 1;
+      while (low < high) {
+        const middle = Math.floor((low + high + 1) / 2);
+        if (run[middle]!.startMs <= time) low = middle;
+        else high = middle - 1;
+      }
+      const span = run[low]!;
+      return { frame, shot: span.shot, timeMs: span.occurrence ? editorialSourceTime(span, time) : time - span.startMs };
+    };
+    const order = head.reverse ? -1 : 1;
+    const atOrAfter = (clock: number) => {
+      let low = first, high = last + 1;
+      while (low < high) {
+        const middle = low + Math.floor((high - low) / 2);
+        if (order * sample(middle).timeMs < clock) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    };
+    const frames = new Set<number>();
+    const a = atOrAfter(head.reverse ? -range.endMs + 1 : range.startMs);
+    const b = atOrAfter(head.reverse ? -range.startMs + 1 : range.endMs);
+    for (let frame = a; frame < b; frame++) frames.add(frame);
+    for (const timeMs of contactEdges) {
+      const span = run.find(row => timeMs >= row.sourceInMs && timeMs < row.sourceOutMs);
+      if (!span) continue;
+      // Across a rate change the nearest source sample can be a different
+      // frame from the nearest delivered sample. Compare on the output clock.
+      const edge = editorialTimeForSource(span, timeMs);
+      const after = exportFrameIndexAtOrAfter(edge, fps);
+      const previous = after - 1;
+      const at = after > last || (previous >= first &&
+        edge - timeAt(previous) < timeAt(after) - edge) ? previous : after;
+      for (let frame = Math.max(first, at - 1); frame <= Math.min(last, at + 1); frame++) frames.add(frame);
+    }
+    for (const frame of [...frames].sort((a, b) => a - b)) yield sample(frame);
+  }
 }

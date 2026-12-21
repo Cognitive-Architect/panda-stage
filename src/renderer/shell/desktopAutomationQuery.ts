@@ -1,4 +1,4 @@
-import { readMuseAdaptation } from '../../domain/scene/museAdaptation';
+import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
 import { shotApproval } from '../../domain/services/ShotFinalService';
@@ -15,6 +15,7 @@ import { readDesktopActionSource } from './desktopAutomationActionSource';
 import { readDesktopGraphicShape } from './desktopAutomationGraphicShape';
 import { readDesktopGraphicNodeState } from './desktopAutomationGraphicNodeAuthoring';
 import { summarizeDesktopLayerVisual } from './desktopAutomationLayerVisual';
+import { inspectDesktopActorPerformance } from './desktopAutomationActorPerformance';
 import { listDesktopGraphics, queryDesktopGraphicNodes } from './desktopAutomationGraphic';
 import { CharacterEndEffectorLockService } from '../../domain/services/CharacterEndEffectorLockService';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
@@ -243,6 +244,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   switch (target.kind) {
     case 'script-source': {
       try {
+        if (target.ruleUpgrade) {
+          const preview = previewMuseRuleUpgrade(project, target.sourceId, target.ruleUpgrade);
+          return preview ? ok({ ruleUpgrade: preview }) : { ok: false, code: 'NOT_FOUND', message: 'No retained Script source.' };
+        }
         const source = readMuseAdaptation(project, target);
         return source ? ok(source) : { ok: false, code: 'NOT_FOUND', message: 'No retained adaptation evidence for that Script.' };
       } catch (error) {
@@ -647,6 +652,11 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   }
   const layer = shot.layers.find(({ id }) => id === target.layerId);
   if (!layer) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the specified Shot.' };
+  if (target.kind === 'actor-performance') {
+    if (target.timeMs >= shot.durationMs) return { ok: false, code: 'INVALID_REQUEST', message: 'Choose a playable Shot time.' };
+    const fit = inspectDesktopActorPerformance(project, shot, layer, target);
+    return fit ? ok(fit) : { ok: false, code: 'UNAVAILABLE', message: 'Choose a Character Layer in this Shot.' };
+  }
   if (target.kind === 'layer-visual') {
     if (target.timeMs !== undefined && target.timeMs > shot.durationMs) {
       return { ok: false, code: 'INVALID_REQUEST', message: 'The visual observation time is outside the Shot.' };

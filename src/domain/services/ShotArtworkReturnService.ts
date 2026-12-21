@@ -1,4 +1,4 @@
-import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type CharacterPart } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
@@ -22,6 +22,30 @@ export function artworkReturnShotBlock(project: Project, shot: Project['shots'][
   return project.shotFinals?.some(entry => entry.shotId === shot.id) ? '已定稿'
     : shot.sharedSceneLink ? '共享场景，请在共享场景中检查'
     : project.shotTakes?.some(set => set.shotId === shot.id && set.takes.length > 1) ? '有独立表演方案，请逐方案检查' : undefined;
+}
+
+/** Shared eligibility gate for native swap planning and scoped library reports. */
+export function inspectShotCharacterArtworkSlot(project: Project, shot: Project['shots'][number],
+  layer: Project['shots'][number]['layers'][number], character: AdaptivePartsCharacter, part: CharacterPart,
+  replacementId: string, layerBlock?: string) {
+  const source = resolveCharacterPartVisualSource(part);
+  const slot = { kind: 'part' as const, partId: part.partId };
+  const privateVisual = layer.characterPartOverrides?.[part.partId]?.visual;
+  const hasSwitch = shot.timelineEvents.some(event => event.layerId === layer.id && event.type === 'character-skin');
+  const frozen = layer.shotMotion?.adaptiveBasis?.parts.find(entry => entry.target.partId === part.partId);
+  const blocked = layerBlock ?? (privateVisual ? '保留此处私有画稿'
+    : hasSwitch ? '此处有换装事件，请逐外观检查'
+    : frozen && stableReceiptJson(frozen.visualSource) !== stableReceiptJson(source) ? '冻结动作使用独立画稿'
+    : character.bitmapSkins?.some(skin => skin.partId === part.partId) ? '保留像素绑定；请在蒙皮编辑器检查'
+    : characterAppearanceCandidateProblem(project, character, slot, replacementId));
+  if (blocked) return { blocked };
+  const effect = planCharacterAppearance(project, { characterId: character.id,
+    scope: { kind: 'instance', shotId: shot.id, layerId: layer.id }, choices: [{ slot, assetId: replacementId }] });
+  if (!effect.layerIds.includes(layer.id) || effect.retainedFrozenLayers || effect.legacyFaces.length) {
+    return { blocked: '此部件没有可独立采用的安全替代；原画保留' };
+  }
+  assertCharacterAppearanceConfirmed(effect);
+  return { effect };
 }
 
 /** Only ordinary image instances and exactly matched bitmap parts are editable here.
@@ -63,27 +87,10 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
       for (const part of character.parts) {
         const source = resolveCharacterPartVisualSource(part);
         if (source.kind !== 'image' || source.assetId !== original.id) continue;
-        const slot = { kind: 'part' as const, partId: part.partId };
-        const privateVisual = layer.characterPartOverrides?.[part.partId]?.visual;
-        const hasSwitch = shot.timelineEvents.some(event => event.layerId === layer.id && event.type === 'character-skin');
-        const frozen = layer.shotMotion?.adaptiveBasis?.parts.find(entry => entry.target.partId === part.partId);
-        let blocked = layerBlock ?? (privateVisual ? '保留此处私有画稿'
-          : hasSwitch ? '此处有换装事件，请逐外观检查'
-          : frozen && stableReceiptJson(frozen.visualSource) !== stableReceiptJson(source) ? '冻结动作使用独立画稿'
-          : character.bitmapSkins?.some(skin => skin.partId === part.partId) ? '保留像素绑定；请在蒙皮编辑器检查'
-          : characterAppearanceCandidateProblem(project, character, slot, replacement.id));
-        if (!blocked) {
-          const effect = planCharacterAppearance(project, { characterId: character.id,
-            scope: { kind: 'instance', shotId: shot.id, layerId: layer.id }, choices: [{ slot, assetId: replacement.id }] });
-          if (!effect.layerIds.includes(layer.id) || effect.retainedFrozenLayers || effect.legacyFaces.length) {
-            blocked = '此部件没有可独立采用的安全替代；原画保留';
-          } else {
-            assertCharacterAppearanceConfirmed(effect);
-            if (selectedForEdit(layer.id, part.partId)) {
-              changed.push(part.partId);
-              proposal.set(part.partId, effect);
-            }
-          }
+        const { blocked, effect } = inspectShotCharacterArtworkSlot(project, shot, layer, character, part, replacement.id, layerBlock);
+        if (effect && selectedForEdit(layer.id, part.partId)) {
+          changed.push(part.partId);
+          proposal.set(part.partId, effect);
         }
         rows.push({ ...owner, partId: part.partId, label: layer.name + ' / ' + (part.displayName ?? '部件 ' + (part.drawOrder + 1)), blocked });
       }
@@ -104,4 +111,49 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
     projectShotAssetClosure(project, shot.id)?.assetIds.has(original.id) ? [{ shotId: shot.id, shotName: shot.name }] : []);
   return { project: candidate, rows, referenceOnly, dimensions: { old: [original.width, original.height], new: [replacement.width, replacement.height] },
     referenceCount: references?.length };
+}
+
+/** The impact list and the actual comparison must prove the same single-Part delta. */
+export function shotArtworkComparisonProblem(project: Project, result: Project, shotId: string,
+  target: { layerId: string; partId: string }, artwork: Pick<ShotArtworkReturnInput, 'originalAssetId' | 'replacementAssetId'>) {
+  const shot = project.shots.find(row => row.id === shotId);
+  const layer = shot?.layers.find(row => row.id === target.layerId);
+  const after = result.shots.find(row => row.id === shotId)?.layers.find(row => row.id === target.layerId);
+  const edit = after?.characterAppearance?.partImages?.[target.partId];
+  if (!layer || edit?.kind !== 'image' || edit.assetId !== artwork.replacementAssetId) {
+    return '没有可独立试演的认可版画稿。';
+  }
+  const character = resolveLayerCharacter(project, layer);
+  const part = character?.mode === 'adaptive-parts' && character.parts.find(row => row.partId === target.partId);
+  const original = part && resolveCharacterPartVisualSource(part);
+  if (!original || original.kind !== 'image' || original.assetId !== artwork.originalAssetId) {
+    return '没有可独立试演的认可版画稿。';
+  }
+  const motion = layer.shotMotion;
+  const basis = motion?.adaptiveBasis;
+  const parts = basis?.parts.map(reference =>
+    reference.target.layerId === target.layerId && reference.target.partId === target.partId &&
+    stableReceiptJson(reference.visualSource) === stableReceiptJson(original)
+      ? { ...reference, visualSource: edit } : reference);
+  const expectedLayer = { ...layer,
+    characterAppearance: { ...layer.characterAppearance,
+      partImages: { ...layer.characterAppearance?.partImages, [target.partId]: edit } },
+    ...(motion && basis && parts ? { shotMotion: { ...motion, adaptiveBasis: { ...basis, parts } } } : {}),
+  };
+  const expected = { ...project, updatedAt: result.updatedAt, shots: project.shots.map(row => row !== shot ? row :
+    { ...row, layers: row.layers.map(entry => entry === layer ? expectedLayer : entry) }) };
+  if (stableReceiptJson(expected) !== stableReceiptJson(result)) {
+    return '该画稿会牵连动作或其他部件，不能单独试演。原镜保留。';
+  }
+}
+
+/** A frozen action reference may follow its own replaced Part art, not its
+ * tracks, geometry, other Parts, or independently authored appearance.
+ */
+export function planReadOnlyShotArtworkComparison(project: Project, shotId: string,
+  target: { layerId: string; partId: string }, artwork: Pick<ShotArtworkReturnInput, 'originalAssetId' | 'replacementAssetId'>): Project {
+  const result = planShotArtworkReturn(project, { ...artwork, targets: [target] }, shotId).project;
+  const problem = shotArtworkComparisonProblem(project, result, shotId, target, artwork);
+  if (problem) throw new Error(problem);
+  return result;
 }

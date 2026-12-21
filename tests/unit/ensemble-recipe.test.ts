@@ -1,3 +1,4 @@
+import { snapToFrame } from '../../src/domain/timeline/frame-grid';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +12,7 @@ import { EnsembleRecipeSchema } from '../../src/domain/models/actionRecipe';
 import { applyEnsembleRecipe } from '../../src/domain/actions/ensemble-recipe';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 import { followEffectCues, setEffectMarker } from '../../src/domain/services/EffectCueService';
+import { DialogueService } from '../../src/domain/services/DialogueService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
@@ -249,4 +251,126 @@ it('keeps crossing identities and every original frame when borrowing just one p
     .toMatchObject({ source: { kind: 'control' } });
   expect(() => planEnsembleExtraction(project, { ...base, reference: { ...base.reference, expectedSha256: 'f'.repeat(64) } })).toThrow('可信版本');
   expect(() => planEnsembleExtraction(project, { ...base, reference: { ...base.reference, handoffFrames: [3] } })).toThrow('握点');
+});
+
+it('continues the native recipe at the exact same-clock boundary, exposes the independent camera tail and only carries each page’s sound', () => {
+  const { registered, actors } = setup();
+  const sample = registered.shots[0]!;
+  const first = IDS.layerChar, second = actors[0]!.layerId;
+  const expressions = Array.from({ length: 51 }, (_, index) => ({
+    id: id(500 + index), type: 'expression' as const, layerId: index === 48 ? second : first,
+    expressionId: index === 48 ? actors[0]!.expressionId : IDS.expressionAngry,
+    startMs: index === 48 ? 4700 : index * 100, endMs: index === 48 ? 4742 : index * 100 + 42,
+  }));
+  const clipId = id(751), privateClip = id(752), mutedClip = id(753);
+  const shot = { ...sample, durationMs: 72000, timelineEvents: [...expressions],
+    camera: { mode: 'manual', keys: [{ timeMs: 71000, centerX: 520, centerY: 300, zoom: 1.8,
+      rotationDeg: 0, interpolationToNext: 'linear' }] },
+    audioClips: [{ id: clipId, name: 'tail', assetId: id(9), startMs: 71500, endMs: 71600, role: 'sfx' },
+      { id: privateClip, name: 'unselected', assetId: id(9), startMs: 100, endMs: 142, role: 'sfx' },
+      { id: mutedClip, name: 'selected but muted', assetId: id(9), startMs: 750, endMs: 792, role: 'sfx', muted: true }],
+  };
+  const project = ProjectSchema.parse({ ...registered, shots: [shot] });
+  const input = { name: '长反应', shotId: sample.id, layerIds: [first, second], startMs: 0, endMs: 72000,
+    kinds: ['expression', 'sound'] as const, audioClipIds: [clipId, mutedClip] };
+  const before = JSON.stringify(project);
+  const page = planEnsembleExtraction(project, input);
+  expect(page.ensemble.steps).toHaveLength(48);
+  expect(page.ensemble.steps.every(step => step.kind === 'expression')).toBe(true);
+  expect(page.dependencies).toEqual([]);
+  expect(page.receipt).toMatchObject({ pageStartMs: 0, totalSteps: 52, remaining: { steps: 4, fromMs: 4700 },
+    omissions: [{ kind: 'sound', objectId: mutedClip, fromMs: 750, reason: 'muted-source' },
+      { kind: 'camera-key', objectId: sample.id, fromMs: 71000, reason: 'unportable-key' }],
+  });
+  const firstMark = page.receipt.provenance[0]!;
+  const lastInFirst = page.receipt.provenance[47]!;
+  expect(firstMark).toMatchObject({ ordinal: 0, source: { objectId: expressions[0]!.id } });
+  expect(lastInFirst).toMatchObject({ ordinal: 47, atMs: 4700, source: { objectId: expressions[47]!.id } });
+  const continuation = page.receipt.remaining!.continuation;
+  expect(() => planEnsembleExtraction(project, { ...input, continuation: { ...continuation, offset: 47 } }))
+    .toThrow('不是该来源的精确分批边界');
+  const saved = extractEnsembleRecipe(project, { ...input, expectedSourceHash: page.receipt.sourceHash });
+  expect(saved.project.shots).toEqual(project.shots);
+  expect(JSON.stringify(project)).toBe(before);
+  const draft = ProjectSchema.parse(JSON.parse(JSON.stringify(saved.project)));
+  const resumed = planEnsembleExtraction(draft, { ...input, continuation });
+  expect(resumed.receipt.provenance[0]).toMatchObject({ ordinal: 48, atMs: 4700, source: { objectId: expressions[48]!.id } });
+  expect(resumed.receipt.remaining).toMatchObject({ steps: 1, fromMs: 71500 });
+  expect(resumed.ensemble.steps.map(step => step.offsetMs)).toEqual([0, 200, 300]);
+  const last = extractEnsembleRecipe(draft, { ...input, name: '最后声音', continuation: resumed.receipt.remaining!.continuation });
+  expect(last.receipt).toMatchObject({ pageStartMs: 71500, remaining: null,
+    provenance: [{ ordinal: 51, atMs: 71500, source: { objectId: clipId } }] });
+  expect(last.dependencies).toEqual([{ assetId: id(9), name: 'Tap' }]);
+  expect(last.ensemble.steps).toMatchObject([{ kind: 'sound', offsetMs: 0 }]);
+  expect(last.project.shots).toEqual(project.shots);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(last.project)));
+  const replay = applyEnsembleRecipe(reopened, { shotId: sample.id, recipeId: last.recipeId, startMs: 800,
+    slotBindings: { 'actor-1': first, 'actor-2': second }, tempo: 1, spacing: 1, strength: 1 });
+  expect(replay.steps).toMatchObject([{ kind: 'sound', status: 'applied' }]);
+  expect(replay.project.shots[0]!.camera).toEqual(shot.camera);
+  const snappedStart = snapToFrame(800, project.fps);
+  expect(replay.project.shots[0]!.audioClips.filter(clip => clip.id !== clipId && clip.id !== privateClip && clip.id !== mutedClip)
+    .map(clip => [clip.startMs, clip.endMs])).toEqual([[snappedStart, snapToFrame(snappedStart + 100, project.fps)]]);
+  const changed = ProjectSchema.parse({ ...project, shots: [{ ...shot,
+    camera: { ...shot.camera, keys: [{ ...shot.camera.keys[0]!, zoom: 2 }] } }] });
+  expect(() => planEnsembleExtraction(changed, { ...input, continuation })).toThrow('来源或提取条件已变化');
+  expect(() => planEnsembleExtraction(project, { ...input, kinds: ['sound'], audioClipIds: [] }))
+    .toThrow('没有可提取并保存的步骤');
+});
+
+it('expires a planned selected Action when its same-name native placement or referenced animation changes', () => {
+  const { registered, run, actors } = setup();
+  const source = applyEnsembleRecipe(registered, run).project;
+  const input = { name: '只提动作', shotId: IDS.shot, layerIds: [IDS.layerChar, actors[0]!.layerId],
+    startMs: 0, endMs: 1100, kinds: ['action'] as const };
+  const plan = planEnsembleExtraction(source, input);
+  expect(plan.ensemble.steps).toHaveLength(2);
+  const changedAction = ProjectSchema.parse({ ...source, characters: source.characters.map(actor => actor.id !== IDS.character ? actor : {
+    ...actor, actions: actor.actions?.map(action => action.id === id(12) && 'placement' in action ?
+      { ...action, placement: { ...action.placement, offsetX: 19 } } : action),
+  }) });
+  const changedAnimation = ProjectSchema.parse({ ...source, animations: source.animations.map(animation => animation.id !== IDS.animation ||
+    !('frames' in animation) ? animation : { ...animation, source: { ...animation.source, sha256: 'f'.repeat(64) } }) });
+  for (const changed of [changedAction, changedAnimation]) {
+    expect(changed.shots).toEqual(source.shots);
+    expect(planEnsembleExtraction(changed, input).ensemble.steps.map(step => ({ ...step, id: undefined })))
+      .toEqual(plan.ensemble.steps.map(step => ({ ...step, id: undefined })));
+    expect(() => extractEnsembleRecipe(changed, { ...input, expectedSourceHash: plan.receipt.sourceHash }))
+      .toThrow('来源或提取条件已变化');
+  }
+});
+
+it('never revives a silent, attenuated or short dialogue clip when saving or replaying explicit text and sound', () => {
+  const { registered, actors } = setup();
+  const initial = new DialogueService().createManyTimed(registered, { shotId: IDS.shot, lines: [{
+    speakerLayerId: IDS.layerChar, characterId: IDS.character, text: '这句保留', startMs: 125, endMs: 375,
+    durationMode: 'manual', audioAssetId: id(9), offsetMs: 25,
+  }] }).project;
+  const shot = initial.shots[0]!;
+  const line = shot.dialogues[0]!;
+  const clip = shot.audioClips.find(row => row.id === line.audioClipId)!;
+  const input = { name: '带声音的对白', shotId: IDS.shot, layerIds: [IDS.layerChar, actors[0]!.layerId],
+    startMs: 0, endMs: 750, kinds: ['dialogue', 'sound'] as const, audioClipIds: [clip.id] };
+  const positive = planEnsembleExtraction(initial, input);
+  expect(positive.ensemble.steps).toMatchObject([{ kind: 'dialogue', text: line.text, durationMs: 250,
+    audioAssetId: clip.assetId, sourceOffsetMs: 25 }]);
+  const variants = [{ change: { volume: 0 }, reason: 'muted-source' },
+    { change: { volume: 0.7 }, reason: 'unportable-dialogue-audio' },
+    { change: { endMs: 250 }, reason: 'unportable-dialogue-audio' },
+    { change: { startMs: 83, endMs: 417 }, reason: 'unportable-dialogue-audio' }] as const;
+  for (const variant of variants) {
+    const source = ProjectSchema.parse({ ...initial, shots: [{ ...shot, audioClips: shot.audioClips.map(row =>
+      row.id === clip.id ? { ...row, ...variant.change } : row) }] });
+    const extracted = extractEnsembleRecipe(source, input);
+    expect(extracted.project.shots).toEqual(source.shots);
+    expect(extracted.ensemble.steps).toMatchObject([{ kind: 'dialogue', text: line.text }]);
+    expect(extracted.ensemble.steps[0]).not.toHaveProperty('audioAssetId', clip.assetId);
+    expect(extracted.dependencies).toEqual([]);
+    expect(extracted.receipt.omissions).toMatchObject([{ kind: 'sound', objectId: clip.id, reason: variant.reason }]);
+    const preview = applyEnsembleRecipe(extracted.project, { shotId: IDS.shot, recipeId: extracted.recipeId, startMs: 1250,
+      slotBindings: { 'actor-1': IDS.layerChar, 'actor-2': actors[0]!.layerId }, tempo: 1, spacing: 1, strength: 1 });
+    expect(preview.steps).toMatchObject([{ kind: 'dialogue', status: 'applied' }]);
+    expect(preview.project.shots[0]!.audioClips).toEqual(source.shots[0]!.audioClips);
+    expect(preview.project.shots[0]!.dialogues.at(-1)).toMatchObject({ text: line.text, startMs: 1375 });
+  }
 });

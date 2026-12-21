@@ -61,7 +61,7 @@ import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
 import { LocalResourceLibraryService } from './services/LocalResourceLibraryService';
-import { runLibraryOperation, type ResourceLibraryAccess } from './ipc/resource-library-access';
+import { runDesktopLibraryOperation, type ResourceLibraryAccess } from './ipc/resource-library-access';
 import { createDesktopAutomationResourceSource } from './ipc/desktop-automation-resource-source';
 import { createDesktopAutomationAssetImporter } from './ipc/desktop-automation-asset-import';
 import { GenesisCompletionService } from './services/GenesisCompletionService';
@@ -251,7 +251,10 @@ async function createApplicationWindows(): Promise<void> {
   window.webContents.on('media-started-playing', () => idleRendering?.activity());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
-    window.hookWindowMessage(0x001d, () => hiddenWindowManager.invalidateVisualCache());
+    window.hookWindowMessage(0x001d, () => {
+      hiddenWindowManager.invalidateVisualCache();
+      idleRendering?.rendererInvalidated();
+    });
   }
   if (unsavedCloseController) {
     const guard = new UnsavedCloseGuard({
@@ -375,6 +378,7 @@ async function initialize(): Promise<void> {
     // Chromium may change raster backends for the rest of this process.
     hiddenWindowManager.invalidateVisualCache();
     visualIntermediate?.disable();
+    idleRendering?.rendererInvalidated();
   });
   // The observation service leases the same formal renderer. Share only its
   // bounded, proven raster cache, never either service's job/output state.
@@ -566,8 +570,9 @@ async function initialize(): Promise<void> {
       console.error('Post-save recovery coordination failed.', error);
     },
   });
+  let seriesDelivery: SeriesDeliveryService | undefined;
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'));
+    root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery);
   const seriesContinuity = createDesktopAutomationSeries({
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
@@ -640,6 +645,8 @@ async function initialize(): Promise<void> {
       deliveryProcessor(exportFileSystem, ffmpegAdapter));
     await queue.open();
     productionQueue = queue;
+    seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
+      autosaveService?.getProjectSnapshot(root)?.dirty === true);
   } catch {
     releaseQueueProfile?.();
     releaseQueueProfile = undefined;
@@ -647,7 +654,7 @@ async function initialize(): Promise<void> {
   }
   removeExportPreparationIpcHandlers =
     registerExportPreparationIpcHandlers({
-      getSeriesDelivery: () => projectService && productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
+      getSeriesDelivery: () => seriesDelivery,
       getMainWindow: () => mainWindow,
       service: exportPreparationService,
       queue: productionQueue,
@@ -785,24 +792,12 @@ async function initialize(): Promise<void> {
       if (!image) throw new Error('所选库中原帧不可用。');
       return image;
     },
-    openMuseHistory: async ({ range, frameMs }, snapshot) => {
-      if (!frameObservationJobs) throw new Error('正式帧观察不可用。');
-      const jobId = randomUUID();
-      const pending = await seriesContinuity.observeSearchFrame(range, frameMs, jobId, snapshot.project, snapshot.projectRoot);
-      if (!pending.ok) throw new Error(pending.message);
-      await frameObservationJobs.whenSettled(jobId);
-      const active = autosaveService?.getProjectSnapshot(snapshot.projectRoot);
-      if (active?.revision !== snapshot.revision || active?.openInstanceId !== snapshot.openInstanceId ||
-        active?.project.id !== snapshot.project.id ||
-        !await seriesContinuity.searchApprovedRange(range, snapshot.project, snapshot.projectRoot))
-        throw new Error('工程或旧作许可范围已改变。');
-      const ready = frameObservationJobs.inspect({ name: 'job.status', jobId });
-      const source = ready.ok && Array.isArray(ready.data.frames) ? ready.data.frames[0]?.path : undefined;
-      if (typeof source !== 'string' || await shell.openPath(source)) throw new Error('旧作原帧不可用。');
-    },
+    historyPreview: frameObservationJobs ? { series: seriesContinuity, jobs: frameObservationJobs,
+      openPath: file => shell.openPath(file) } : undefined,
     museSearch: createMuseResourceSearch({
       history: seriesContinuity.searchApprovedRange,
-      historyChoices: seriesContinuity.listSearchRanges,
+      historyChoices: seriesContinuity.prepareSearchRanges,
+      currentPresentations: seriesContinuity.currentPresentations,
       appearance: async (project, projectRoot, assetId, region) => {
         const asset = project.assets.find(row => row.id === assetId && row.kind === 'image');
         if (!asset?.sha256) return undefined;
@@ -1259,7 +1254,7 @@ async function initialize(): Promise<void> {
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
-      seriesDelivery: productionQueue ? new SeriesDeliveryService(projectService, productionQueue) : undefined,
+      seriesDelivery,
       readLiveProjectSnapshot: projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
       flaInspection: createDesktopFlaInspectionJobs(flaImportService, flaSnapshotSession, flaPartPreviewService,
         flaFrameSequenceService ? {
@@ -1271,23 +1266,7 @@ async function initialize(): Promise<void> {
       idleRenderer: idleRendering,
       exportQueue: productionQueue ? { worker: productionQueue, snapshot: preparationOptions.getCurrentProjectSnapshot } : undefined,
       exportJobs: desktopExportJobs,
-      resourceLibrary: async (root, command) => {
-        const target = resourceLibrary.readSnapshot(root);
-        if (!target || target.project.id !== command.session.projectId || target.openInstanceId !== command.session.instanceId ||
-            target.revision !== command.expectedRevision) return { ok: false, code: 'REVISION_CONFLICT', message: '请重新读取当前工程。' };
-        try {
-          const data = await runLibraryOperation(resourceLibrary, command.libraryDirectory, command.operation, {
-            projectRoot: target.projectRoot, project: target.project, baseRevision: target.revision, openInstanceId: command.session.instanceId,
-          });
-          // The installed automation bridge caps each reply at 512 KiB.
-          // Never stream a native-size frame or return an alternate path.
-          if ('museFrame' in data && data.museFrame && data.museFrame.length > 384 * 1024)
-            return { ok: false, code: 'UNAVAILABLE', message: '此原帧超过自动化回传上限，请在素材库面板查看。' };
-          return { ok: true, data };
-        } catch (error) {
-          return { ok: false, code: 'COMMAND_FAILED', message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };
-        }
-      },
+      resourceLibrary: (root, command) => runDesktopLibraryOperation(resourceLibrary, root, command),
       readSavedCameraBorrowSource: (root, token, video) => projectResourceImportService.readSavedCameraBorrowSource(root, token, video),
       selectResourceSource: createDesktopAutomationResourceSource(projectResourceImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),

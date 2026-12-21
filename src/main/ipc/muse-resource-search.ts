@@ -1,3 +1,5 @@
+import type { ApprovedHistoryRange, PerformancePresentation } from './desktop-automation-series';
+import { defaultLibraryVersion } from '../../shared/resource-library-api';
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
@@ -17,12 +19,16 @@ type Use = MuseUse;
 type Hit = Pick<MuseSearchRow, 'key' | 'name' | 'kind' | 'labels' | 'locator'> & {
   media?: { project: Project; root: string; assetId: string };
   marks?: number[];
+  presentation?: PerformancePresentation;
 };
 type Current = { projectRoot: string; project: Project; revision: number; openInstanceId?: number | null };
-type History = { project: Project; root: string; episodeId: string; resourceId: string; labels: string[] };
+type HistoryReceipt = Pick<ApprovedHistoryRange, 'occurrence' | 'labels'> & {
+  range: MuseHistorySelection; episodeId: string; saved: PerformancePresentation['saved'];
+};
 export type MuseSearchReaders = {
-  historyChoices?(project: Project, root: string): Promise<MuseSearchResult['historyChoices']>;
-  history?(range: MuseHistorySelection, project: Project, root: string): Promise<History | null>;
+  historyChoices?(project: Project, root: string): Promise<(MuseSearchResult['historyChoices'][number] & { presentation: PerformancePresentation })[]>;
+  currentPresentations?(records: readonly PerformancePresentation[]): Promise<Set<PerformancePresentation>>;
+  history?(range: MuseHistorySelection, project: Project, root: string): Promise<ApprovedHistoryRange | null>;
   appearance?(project: Project, root: string, assetId: string, region?: ActionReferenceRegion): Promise<{ verified: true; feature?: readonly number[] } | undefined>;
 };
 const fold = (text: string) => text.normalize('NFKC').trim().toLocaleLowerCase();
@@ -244,7 +250,7 @@ const matches = (hit: Hit, filters: MuseSearchRequest['filters']) => matchesText
 
 export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
   type PresentedUse = { row: LibraryRow; sourceVersion: string };
-  const sessions = new Map<string, { scope: string; basis: MuseSearchBasis; presented: Map<string, PresentedUse> }>();
+  const sessions = new Map<string, { scope: string; basis: MuseSearchBasis; presented: Map<string, PresentedUse>; history: Map<string, HistoryReceipt> }>();
   const versionKey = (entryId: string, versionId: string) => JSON.stringify([entryId, versionId]);
   const scopeKey = (directory: string, current: Current) =>
     JSON.stringify([directory, current.projectRoot, current.project.id, current.revision, current.openInstanceId]);
@@ -263,7 +269,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       [entry.name, entry.category, ...entry.tags].some(label => fold(label).includes(fold(term)))));
     let openedVersions = 0, libraryVersionsUnsearched = 0, libraryVersionsUnavailable = 0, libraryTruncated = false;
     for (const entry of candidates.slice(0, MAX_HITS)) {
-      const version = entry.versions.at(-1);
+      const version = defaultLibraryVersion(entry);
       if (!version) continue;
       const parent: Hit = { key: JSON.stringify(['library', entry.id, version.id]), name: entry.name, kind: entry.kind,
         labels: [entry.category, ...entry.tags].filter(Boolean), locator: { scope: 'library', entryId: entry.id, versionId: version.id, definitionId: entry.definitionId, uses: [] } };
@@ -297,6 +303,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
       } catch { libraryVersionsUnavailable++; }
     }
     const historical: Hit[] = [];
+    const receipts = new Map<PerformancePresentation, HistoryReceipt>();
     let historyUnavailable = 0;
     for (const candidate of basis.history ?? []) {
       const verified = await readers.history?.(candidate, current.project, current.projectRoot).catch(() => null);
@@ -314,9 +321,13 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
         const visibleImages = new Set(visual.parts.filter(part => part.visible !== false && part.opacity !== 0).map(part => part.assetId).filter(Boolean));
         if (visibleImages.size === 1) imageId = [...visibleImages][0];
       }
-      historical.push({ key: JSON.stringify(['history', candidate]), name: action.name, kind: 'character-action',
-        labels: [actor.name, shot.name, ...verified.labels], locator: { scope: 'history', seriesId: candidate.seriesId, resourceRecordId: candidate.resourceRecordId,
-          episodeId: verified.episodeId, projectId: verified.project.id,
+      // Continuing a search keeps its id. Give each presentation a fresh key so
+      // a prior row cannot be rebound to a newly approved version of the same range.
+      receipts.set(verified.presentation, { range: candidate, episodeId: verified.presentation.work.episodeId,
+        saved: verified.presentation.saved, occurrence: verified.occurrence, labels: verified.labels });
+      historical.push({ key: randomUUID(), name: action.name, kind: 'character-action',
+        presentation: verified.presentation, labels: [actor.name, shot.name, ...verified.labels], locator: { scope: 'history', seriesId: candidate.seriesId, resourceRecordId: candidate.resourceRecordId,
+          episodeId: verified.episodeId, projectId: verified.project.id, canOpenFrame: !!verified.occurrence,
           use: { startMs: candidate.startMs, endMs: candidate.endMs, shotId: shot.id, layerId: layer.id, layerKind: layer.source.kind, eventId: candidate.eventId,
             frameMs: evaluated?.visible ? candidate.startMs : undefined, shotName: shot.name } },
         ...(imageId ? { media: { project: verified.project, root: verified.root, assetId: imageId } } : {}),
@@ -363,7 +374,7 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     const all: Hit[] = [];
     for (let i = 0; i < Math.max(...groups.map(group => group.length)); i++)
       for (const group of groups) if (group[i]) all.push(group[i]!);
-    const rows: MuseSearchRow[] = [];
+    const rows: (MuseSearchRow & { presentation?: PerformancePresentation })[] = [];
     let sampled = 0;
     const terms = filters.include.map(fold);
     for (const hit of all) {
@@ -395,20 +406,35 @@ export function createMuseResourceSearch(readers: MuseSearchReaders = {}) {
     }
     rows.sort((a, b) => (filters.order === 'text' ? 0 : (b[filters.order].score ?? -1) - (a[filters.order].score ?? -1)) ||
       a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
-    const presented = rows.slice(0, limit);
+    const choices = await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [];
+    const presentedHistory = [...new Set([...rows.flatMap(row => row.presentation ? [row.presentation] : []), ...choices.map(row => row.presentation)])];
+    const allowed = await readers.currentPresentations?.(presentedHistory).catch(() => undefined);
+    const validRows = rows.filter(row => row.locator.scope !== 'history' || !!row.presentation && allowed?.has(row.presentation));
+    historyUnavailable += [...new Set(rows.flatMap(row => row.presentation && !allowed?.has(row.presentation) ? [row.presentation] : []))].length;
+    const history = new Map<string, HistoryReceipt>();
+    const presented = validRows.slice(0, limit).map(({ presentation, ...row }) => {
+      const receipt = presentation && receipts.get(presentation);
+      if (receipt) history.set(row.key, receipt);
+      return row;
+    });
     const previewReceipts = new Map<string, PresentedUse>();
     for (const row of presented.filter(libraryPreviewRow)) {
       const sourceVersion = librarySourceVersions.get(versionKey(row.locator.entryId, row.locator.versionId));
       if (sourceVersion) previewReceipts.set(row.key, { row, sourceVersion });
     }
-    sessions.set(searchId, { scope, basis, presented: previewReceipts });
+    sessions.set(searchId, { scope, basis, presented: previewReceipts, history });
     while (sessions.size > 24) sessions.delete(sessions.keys().next().value!);
     return { searchId, revision: current.revision, filters, rows: presented,
       appearanceMode: !activation ? 'not-requested' : visual?.feature?.length ? 'color-layout' : 'exact-version-only',
       rhythmMode: !basis.rhythm ? 'not-requested' : keys ? 'marked-gaps' : 'not-measured',
-      historyUnavailable, libraryVersionsUnsearched, libraryVersionsUnavailable, historyChoices: await readers.historyChoices?.(current.project, current.projectRoot).catch(() => []) ?? [], truncated: rows.length > limit || projectPool.truncated || libraryTruncated || libraryVersionsUnsearched > 0 || candidates.length > MAX_HITS };
+      historyUnavailable, libraryVersionsUnsearched, libraryVersionsUnavailable, historyChoices: choices.filter(row => allowed?.has(row.presentation)).map(({ label, range }) => ({ label, range })),
+      truncated: validRows.length > limit || projectPool.truncated || libraryTruncated || libraryVersionsUnsearched > 0 || candidates.length > MAX_HITS };
   }
   return Object.assign(search, {
+    findHistoryUse(directory: string, current: Current, request: { searchId: string; rowKey: string }) {
+      const session = sessions.get(request.searchId);
+      return session?.scope === scopeKey(directory, current) ? session.history.get(request.rowKey) : undefined;
+    },
     findLibraryUse(directory: string, current: Current, request: { searchId: string; rowKey: string; useIndex: number }) {
       const session = sessions.get(request.searchId);
       const receipt = session?.scope === scopeKey(directory, current) ? session.presented.get(request.rowKey) : undefined;

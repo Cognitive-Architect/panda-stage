@@ -1,12 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { Window } from 'happy-dom';
-import { DialogueService, saveActionRecipe, type Project } from '../../src/domain';
+import { CharacterService, DialogueService, evaluateShotAtTime, ProjectSchema, saveActionRecipe, type Project } from '../../src/domain';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { IDS, buildProject } from './domain/testProject';
+import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 
 const sessionId = '12900000-0000-4000-8000-000000000001';
 const requestId = '12900000-0000-4000-8000-000000000002';
@@ -217,6 +218,69 @@ it('places existing art and a character in a specified non-current Shot with nat
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.undo()).toBe(true);
   expect(editorProjectStore.getSnapshot()?.project.shots.find(shot => shot.id === shotId)?.layers).toHaveLength(1);
+});
+
+it('places and scales one adaptive character root adjacent to a prop in a single reversible edit', () => {
+  const actorId = '12900000-0000-4000-8000-000000000070';
+  const project = new CharacterService({ createId: () => actorId }).createAdaptiveParts(buildProject(),
+    { name: '林间角色', parts: adaptivePartsFixture(IDS.assetChar).slice(0, 3) });
+  editorProjectStore.open('C:/tmp/cli-creek-fixture.pandastage', project);
+  shotStore.select(IDS.shot);
+  const initial = command({ name: 'state' });
+  if (!initial.ok) throw new Error(initial.message);
+  const session = initial.data.session;
+  const snapshot = () => editorProjectStore.getSnapshot()!;
+  const edit = (data: Record<string, unknown>, revision = snapshot().revision) => command({ session, expectedRevision: revision, shotId: IDS.shot, ...data });
+  const placeActor = { name: 'layer.place', source: { kind: 'character', characterId: actorId } };
+  const sibling = edit({ ...placeActor, position: { x: 810, y: 450 } });
+  if (!sibling.ok) throw new Error(sibling.message);
+  const siblingId = sibling.data.layerId;
+  const before = snapshot();
+  const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+  const options = { ...placeActor, position: { x: 300, y: 450 }, initialScale: 0.7,
+    depth: { side: 'in-front-of', layerId: IDS.layerAsset } };
+  expect(edit({ ...options, depth: { side: 'behind', layerId: IDS.unknownExpression } })).toMatchObject({ ok: false });
+  expect(edit({ ...options, depth: { side: 'behind', layerId: IDS.layerBg } })).toMatchObject({ ok: false });
+  expect(edit({ ...options, initialScale: 0.04 })).toMatchObject({ ok: false });
+  expect(edit(options, before.revision - 1)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(snapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+
+  const placed = edit(options);
+  if (!placed.ok) throw new Error(placed.message);
+  const actorLayerId = placed.data.layerId;
+  const first = snapshot();
+  expect(first.revision).toBe(before.revision + 1);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount + 1);
+  expect(placed).toMatchObject({ data: { transform: { x: 300, y: 450, scaleX: 0.7, scaleY: 0.7 } } });
+  const inShot = first.project.shots[0]!;
+  const actor = inShot.layers.find(layer => layer.id === actorLayerId)!;
+  const prop = inShot.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const peer = inShot.layers.find(layer => layer.id === siblingId)!;
+  expect(actor.source).toEqual({ kind: 'character', characterId: actorId });
+  expect(actor.zIndex).toBe(prop.zIndex + 1);
+  expect(peer.zIndex).toBeGreaterThan(actor.zIndex);
+  expect(inShot.layers.find(layer => layer.id === IDS.layerBg)).toEqual(before.project.shots[0]!.layers.find(layer => layer.id === IDS.layerBg));
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(snapshot().project).toEqual(before.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(snapshot().project).toEqual(first.project);
+
+  // Keep normal base placement bounds; the existing native entrance
+  // preset places the entire character outside the stage at the first frame.
+  const enter = edit({ name: 'preset.apply', layerId: actorLayerId, presetId: 'enter-left',
+    parameters: { startMs: 0, durationMs: 500 } });
+  if (!enter.ok) throw new Error(enter.message);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(snapshot().project)));
+  const shot = reopened.shots[0]!;
+  const at = (timeMs: number, id: unknown) => evaluateShotAtTime(shot, timeMs, reopened).layers.find(row => row.id === id);
+  expect(at(0, actorLayerId)?.x).toBeLessThan(0);
+  expect(at(250, actorLayerId)!.x).toBeGreaterThan(at(0, actorLayerId)!.x);
+  expect(at(250, actorLayerId)!.x).toBeLessThan(300);
+  expect(at(500, actorLayerId)).toMatchObject({ x: 300, y: 450, scaleX: 0.7, scaleY: 0.7 });
+  expect(at(500, siblingId)).toMatchObject({ x: 810, y: 450 });
+  expect(at(500, IDS.layerAsset)?.x).toBe(at(0, IDS.layerAsset)?.x);
+  expect(reopened.characters.find(character => character.id === actorId)).toEqual(before.project.characters.find(character => character.id === actorId));
 });
 
 it('reports shot approvals and protects both direct and atomic CLI edits until explicitly unlocked', () => {

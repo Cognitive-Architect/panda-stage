@@ -1,7 +1,9 @@
+import { prepareApprovedArtworkShotPreview, type ApprovedArtworkBitmap, type ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
+import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ResourceLibraryEntry, ResourceLibraryNativeRequest, ResourceLibraryNativeResponse, ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
+import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
@@ -11,6 +13,9 @@ import { Button, useConfirmDialog } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
 import type { ProjectResourceImportSessionState } from './ProjectResourceImportDialog';
 
+type SyncPlan = Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync'];
+type OldShotImpact = NonNullable<SyncPlan['occurrenceImpact']>;
+type OldShotImpactRow = OldShotImpact['rows'][number];
 type PurgePlan = Extract<ResourceLibraryNativeResponse, { status: 'purge-plan' }>['plan'];
 type PurgeTarget = { libraryToken: string; entryId: string; versionId: string; name: string; versionNumber: number };
 const samePurgeTarget = (a: PurgeTarget | undefined, b: PurgeTarget | undefined) =>
@@ -25,12 +30,15 @@ const resourceNames: Record<ResourceLibraryResourceKind, string> = {
 };
 type NamedResource = { id: string; name: string; kind: ResourceLibraryResourceKind };
 
-export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
+export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPreviewApprovedArtwork }: {
   snapshot: EditorProjectSnapshot;
   onClose(): void;
   onSelect(session: ProjectResourceImportSessionState): void;
+  onPreviewApprovedArtwork?(preview: ApprovedArtworkShotPreview): boolean;
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
+  const liveCatalog = useRef<Catalog | undefined>(undefined);
+  useLayoutEffect(() => { liveCatalog.current = catalog; }, [catalog]);
   const [selected, setSelected] = useState('');
   const [importMode, setImportMode] = useState<ResourceLibraryMode | ''>('');
   const [installation, setInstallation] = useState<Extract<ResourceLibraryNativeResponse, { status: 'installation' }>['installation']>();
@@ -52,6 +60,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const [characterId, setCharacterId] = useState(snapshot.project.characters[0]?.id ?? '');
   const [resourceChoice, setResourceChoice] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
+  const [pendingReview, setPendingReview] = useState(false);
   const [publishTags, setPublishTags] = useState('');
   const [publishCategory, setPublishCategory] = useState('角色');
   const [editName, setEditName] = useState('');
@@ -64,11 +73,25 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [syncResult, setSyncResult] = useState<Extract<ResourceLibraryNativeResponse, { status: 'sync-plan' }>['sync']>();
+  const [syncResult, setSyncResult] = useState<SyncPlan>();
+  const [occurrenceReport, setOccurrenceReport] = useState<{
+    revision: number; projectRoot: string; instanceId: number; catalog: Catalog;
+    impact: OldShotImpact; characterId: string; entryId: string; versionId: string;
+  }>();
+  const [artworkComparison, setArtworkComparison] = useState<ApprovedArtworkComparisonScope & { report: NonNullable<typeof occurrenceReport>; refreshProof: () => Promise<ApprovedArtworkComparisonScope['proof']> }>();
+  const startingArtworkComparison = useRef(false);
+  const artworkPreviewRequest = useRef<object | undefined>(undefined);
+  const [impactShot, setImpactShot] = useState('');
+  const impact = occurrenceReport?.revision === snapshot.revision && occurrenceReport.projectRoot === snapshot.projectRoot &&
+    occurrenceReport.instanceId === editorProjectStore.getProjectInstanceId() && occurrenceReport.catalog === catalog
+    ? occurrenceReport.impact : undefined;
+  const currentComparison = impact && artworkComparison?.report === occurrenceReport && artworkComparison?.stillCurrent()
+    ? artworkComparison : undefined;
   const [syncSelection, setSyncSelection] = useState<ProjectResourceImportSessionState>();
   const [partChoices, setPartChoices] = useState<Record<string, string>>({});
   const pendingPublication = useRef<{ key: string; id: string } | null>(null);
   const currentInstance = useRef(editorProjectStore.getProjectInstanceId()).current;
+  const initialProjectRoot = useRef(snapshot.projectRoot).current;
   const alive = useRef(false);
   const dialog = useRef<HTMLDivElement>(null);
   const dismissMuseStill = useRef<(() => void) | undefined>(undefined);
@@ -94,14 +117,18 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
   const entries = catalog?.entries.filter(item =>
     (!typeFilter || item.kind === typeFilter) && (showRetired || !item.retired) && (!query || [item.name, item.category, ...item.tags].some(value => value.normalize('NFKC').toLowerCase().includes(query))) &&
     (!category || item.category === category) && (!tag || item.tags.includes(tag)) && (!favoriteOnly || item.favorite)) ?? [];
-  const visibleVersion = entry?.versions.findIndex(version => version.id === (versionId || entry.versions.at(-1)?.id)) ?? -1;
+  const activeVersion = entry?.versions.find(row => row.id === versionId) ?? defaultLibraryVersion(entry) ?? entry?.versions.at(-1);
+  const visibleVersion = activeVersion ? entry!.versions.indexOf(activeVersion) : -1;
   const purgeTarget = catalog && entry?.retired && entries.some(item => item.id === entry.id) && visibleVersion >= 0
     ? { libraryToken: catalog.libraryToken, entryId: entry.id, versionId: entry.versions[visibleVersion]!.id,
       name: entry.name, versionNumber: visibleVersion + 1 } : undefined;
   useLayoutEffect(() => { purgeSelection.current = purgeTarget; });
   const purgePlan = samePurgeTarget(checkedPurge?.target, purgeTarget) ? checkedPurge?.plan : undefined;
-  const isCurrent = () => alive.current && editorProjectStore.getProjectInstanceId() === currentInstance &&
-    editorProjectStore.getSnapshot()?.project.id === snapshot.project.id;
+  const isCurrent = () => {
+    const live = editorProjectStore.getSnapshot();
+    return alive.current && live?.projectRoot === initialProjectRoot && live.project.id === snapshot.project.id &&
+      editorProjectStore.getProjectInstanceId() === currentInstance;
+  };
   const scope = () => {
     const current = editorProjectStore.getSnapshot();
     if (!current || currentInstance === null || !isCurrent()) throw new Error('工程已切换，请重新打开资源库。');
@@ -125,7 +152,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
 
   async function operate(build: () => ResourceLibraryNativeRequest) {
     const api = window.pandaStage.projectResourceImport.library;
-    if (!api || busy || !isCurrent()) return;
+    if (!api || busy || startingArtworkComparison.current || !isCurrent()) return;
+    setArtworkComparison(undefined);
     setBusy(true);
     setCheckedPurge(undefined);
     setInstallation(undefined);
@@ -158,10 +186,24 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         } : previous);
         setSelected(updated.id);
         setEditName(updated.name);
-        setVersionId('');
+        setVersionId(request.kind === 'publish' && request.pendingReview
+          ? updated.versions.find(row => row.requestId === request.requestId)?.id ?? '' : '');
       }
       if (response.status === 'sync-plan') {
-        setSyncResult(response.sync);
+        if (request.kind === 'sync' && request.impactScope && response.sync.occurrenceImpact) {
+          const latest = editorProjectStore.getSnapshot();
+          if (!catalog || liveCatalog.current !== catalog || catalog.libraryToken !== request.libraryToken ||
+            latest?.projectRoot !== request.scope.projectRoot || latest.revision !== request.scope.baseRevision ||
+            currentInstance !== request.scope.openInstanceId) return;
+          setOccurrenceReport({ revision: latest.revision, projectRoot: latest.projectRoot,
+            instanceId: request.scope.openInstanceId, catalog, impact: response.sync.occurrenceImpact,
+            characterId: response.sync.characterId, entryId: response.sync.entryId, versionId: response.sync.availableVersionId });
+          setSyncResult(undefined);
+          setSyncSelection(undefined);
+        } else {
+          setOccurrenceReport(undefined);
+          setSyncResult(response.sync);
+        }
         if (response.retired) setNotice('此来源已退役，保持当前版本，不会同步。');
       }
       if (response.status === 'installation') setInstallation(response.installation);
@@ -217,8 +259,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
     if (!catalog || !characterId) return;
     void operate(() => {
       const context = scope();
-      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags]);
-      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId,
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags, Number(pendingReview)]);
+      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId, ...(pendingReview && { pendingReview: true as const }),
         category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] };
     });
   };
@@ -241,6 +283,73 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
         resource: { kind: current.kind, id: current.id }, category: resourceNames[current.kind], requestId };
     });
   };
+
+  async function compareOldShotArtwork(row: OldShotImpactRow, part: OldShotImpactRow['parts'][number]) {
+    const report = impact && occurrenceReport;
+    const artwork = part.artwork;
+    const api = window.pandaStage.projectResourceImport.library;
+    if (!report || !api || busy || startingArtworkComparison.current || part.status !== 'available' ||
+        !artwork || !part.localPartId) return;
+    const stillCurrent = () => isCurrent() && liveCatalog.current === report.catalog &&
+      editorProjectStore.getSnapshot()?.revision === report.revision;
+    if (!stillCurrent()) return;
+    startingArtworkComparison.current = true;
+    setBusy(true);
+    setError('');
+    setArtworkComparison(undefined);
+    const refreshProof = async () => {
+      if (!stillCurrent()) throw new Error('工程或资源库已变化，请重新核对画稿。');
+      const response = await api({ kind: 'sync', libraryToken: report.catalog.libraryToken, scope: scope(),
+        characterId: report.characterId, versionId: report.versionId,
+        impactScope: { kind: 'instance', shotId: row.shotId, layerId: row.layerId }, proposalPartId: part.sourcePartId });
+      if (!stillCurrent()) throw new Error('工程或资源库已变化，请重新核对画稿。');
+      if (response.status === 'error') throw new Error(response.message);
+      const proof = response.status === 'sync-plan' && !response.retired &&
+        response.sync.characterId === report.characterId && response.sync.entryId === report.entryId &&
+        response.sync.availableVersionId === report.versionId ? response.sync.verifiedArtworkProposal : undefined;
+      if (!proof || proof.revision !== report.revision || proof.shotId !== row.shotId || proof.layerId !== row.layerId ||
+          proof.sourcePartId !== part.sourcePartId || proof.localPartId !== part.localPartId ||
+          proof.original.id !== artwork.originalAssetId || proof.replacement.id !== artwork.replacementAssetId) {
+        throw new Error('画稿对应已变化，请重新核对旧镜。');
+      }
+      return proof;
+    };
+    try {
+      const proof = await refreshProof();
+      setArtworkComparison({ report, proof, projectRoot: report.projectRoot, stillCurrent, refreshProof,
+        title: [row.shotName, row.layerName, part.name].join(' · ') });
+    } catch (cause) {
+      if (stillCurrent()) setError(cause instanceof Error ? cause.message : '暂时无法核对画稿。');
+    } finally {
+      startingArtworkComparison.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  }
+
+  async function previewOldShotArtwork(candidate: boolean, bitmaps: readonly ApprovedArtworkBitmap[]) {
+    const selected = currentComparison;
+    if (!selected || !onPreviewApprovedArtwork || busy || startingArtworkComparison.current || !selected.stillCurrent()) return;
+    startingArtworkComparison.current = true;
+    setBusy(true);
+    setError('');
+    const request = {};
+    artworkPreviewRequest.current = request;
+    const requestCurrent = () => artworkPreviewRequest.current === request && selected.stillCurrent();
+    try {
+      const fresh = await selected.refreshProof();
+      const current = editorProjectStore.getSnapshot();
+      if (!current || !requestCurrent()) return;
+      const preview = prepareApprovedArtworkShotPreview(current, selected.report.instanceId, selected.proof, fresh, bitmaps, candidate,
+        request => window.pandaStage.assets.readCanvasImage(request));
+      if (!onPreviewApprovedArtwork(preview)) throw new Error('暂时不能打开所选旧镜的播放器。');
+    } catch (cause) {
+      if (requestCurrent()) setError(cause instanceof Error ? cause.message : '暂时无法在旧镜试看。');
+    } finally {
+      if (artworkPreviewRequest.current === request) artworkPreviewRequest.current = undefined;
+      startingArtworkComparison.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  }
 
   const changeMode = (characterId: string, entryId: string, versionId: string, mode: ResourceLibraryMode) => {
     if (!isCurrent()) return;
@@ -308,14 +417,25 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           </ul>
           {entries.length === 0 && <p>没有匹配的资源。</p>}
           {entry && <div className="animation-curve-fields">
-            <label>版本<select value={versionId || entry.versions.at(-1)?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
-              {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版</option>)}
+            <label>版本<select value={activeVersion?.id} disabled={busy} onChange={event => { invalidatePurge(); setVersionId(event.target.value); }}>
+              {entry.versions.map((version, i) => <option key={version.id} value={version.id}>第 {i + 1} 版{version.review && ({ pending: ' · 待认可', approved: ' · 已认可', rejected: ' · 未采用' })[version.review]}</option>)}
             </select></label>
+            {activeVersion?.review === 'pending' && !entry.retired && <div>
+              <p>发布不会替换已装角色。认可后只改变新选角的默认版本；旧作仍可继续用旧包。</p>
+              <Button type="button" variant="secondary" disabled={busy} onClick={() => void operate(() => ({
+                kind: 'decide-version', libraryToken: catalog.libraryToken, scope: scope(), entryId: entry.id, versionId: activeVersion.id,
+                decision: 'approved',
+              }))}>认可为可选版本</Button>
+              <Button type="button" variant="secondary" disabled={busy} onClick={() => void operate(() => ({
+                kind: 'decide-version', libraryToken: catalog.libraryToken, scope: scope(), entryId: entry.id, versionId: activeVersion.id,
+                decision: 'rejected',
+              }))}>不采用此版本</Button>
+            </div>}
             <label>导入关系<select value={importMode || DEFAULT_RESOURCE_LIBRARY_MODE} disabled={busy || !!entry.retired}
               onChange={event => setImportMode(event.target.value as ResourceLibraryMode)}>
               <option value="follow">跟随</option><option value="frozen">冻结</option><option value="independent">独立</option>
             </select></label>
-            <Button disabled={busy || !!entry.retired} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
+            <Button disabled={busy || !!entry.retired || !activeVersion || !usableLibraryVersion(activeVersion)} onClick={() => void operate(() => ({ kind: 'select', libraryToken: catalog.libraryToken,
               scope: scope(), entryId: entry.id, mode: importMode || DEFAULT_RESOURCE_LIBRARY_MODE, ...(versionId ? { versionId } : {}) }))}>预览并导入</Button>
             <Button variant="secondary" disabled={busy} onClick={() => void operate(() => ({ kind: 'edit', libraryToken: catalog.libraryToken,
               entryId: entry.id, patch: { favorite: !entry.favorite } }))}>{entry.favorite ? '取消收藏' : '收藏'}</Button>
@@ -349,6 +469,8 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
               </select></label>
               <label>分类<input maxLength={80} value={publishCategory} onChange={event => setPublishCategory(event.target.value)} /></label>
               <label>标签（用逗号分隔）<input value={publishTags} onChange={event => setPublishTags(event.target.value)} /></label>
+              <label><input type="checkbox" checked={pendingReview} onChange={event => setPendingReview(event.target.checked)} />
+                发布为待认可角色版本</label>
               <Button type="submit" disabled={busy || !characterId || snapshot.dirty}>发布新版本</Button>
               {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
             </form>
@@ -375,10 +497,21 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           }} />}
         {installed.length > 0 && <details className="animation-key-selection">
           <summary>已安装角色</summary>
+          {catalog?.entries.some(entry => !entry.retired && entry.kind === 'character' &&
+            entry.versions.some(version => version.review === 'approved')) &&
+            <label>旧镜检查范围<select value={impactShot} disabled={busy} onChange={event => {
+              setOccurrenceReport(undefined); setImpactShot(event.target.value);
+            }}>
+              <option value="">本集</option>
+              {project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
+            </select></label>}
           <ul>
             {installed.map(({ character, link }) => {
               const source = catalog?.entries.find(item => item.id === link.entryId);
-              const update = source?.versions.at(-1);
+              const update = defaultLibraryVersion(source);
+              const installedIndex = source?.versions.findIndex(version => version.id === link.versionId) ?? -1;
+              const reviewed = installedIndex < 0 || source?.retired ? undefined : source?.versions.slice(installedIndex + 1)
+                .filter(version => version.review === 'approved').at(-1);
               return <li key={character.id}>
                 <span>{character.name}</span>
                 <label>版本关系<select value={link.mode} disabled={busy || link.mode === 'independent'}
@@ -389,6 +522,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
                   onClick={() => { setPartChoices({}); void operate(() => ({ kind: 'sync', libraryToken: catalog!.libraryToken, scope: scope(), characterId: character.id })); }}>
                   {update?.id !== link.versionId ? '查看新版差异' : '检查版本'}
                 </Button> : <span>来源未挂载，保留本地版本</span>)}
+                {link.mode !== 'independent' && catalog && reviewed && <Button variant="secondary" disabled={busy}
+                  onClick={() => { setOccurrenceReport(undefined); void operate(() => ({
+                    kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(), characterId: character.id,
+                    versionId: reviewed.id, impactScope: impactShot ? { kind: 'shot', shotId: impactShot } : { kind: 'episode' },
+                  })); }}>看认可版对旧镜的影响</Button>}
               </li>;
             })}
           </ul>
@@ -427,6 +565,23 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect }: {
           {installation.canUpgrade && catalog && <Button disabled={busy} onClick={() => void operate(() => ({
             kind: 'sync-installation', libraryToken: catalog.libraryToken, installationId: installation.installationId, scope: scope(),
           }))}>预检新版并同步</Button>}
+        </section>}
+        {impact && <section aria-label="认可版旧镜影响">
+          <p>只检查本集，不同步角色。可试演的图片请在「新画稿回旧镜」选定，只采用所需镜头。</p>
+          {!impact.rows.length && <p>这位角色在所查范围没有实例。</p>}
+          <ul>{impact.rows.map(row => <li key={row.shotId + ':' + row.layerId}>
+            <span>{row.shotName} · {row.layerName} · {row.motionEventCount} 项动作事件{row.block ? ' · ' + row.block : ''}</span>
+            {row.parts.length > 0 && <ul>{row.parts.map(part => <li key={part.sourcePartId + ':' + (part.skinId ?? '')}>
+              {part.name}：{part.artwork ? '可试演 · ' + [part.artwork.originalAssetId, part.artwork.replacementAssetId]
+                .map(id => project.assets.find(asset => asset.id === id)?.name ?? id).join(' → ') +
+                (part.sharedOriginalReferences ? ' · 保留原画的 ' + part.sharedOriginalReferences + ' 个引用' : '') : part.reason}
+              {part.status === 'available' && part.artwork && part.localPartId && <Button
+                variant="secondary" disabled={busy} onClick={() => void compareOldShotArtwork(row, part)}>核对画稿</Button>}
+            </li>)}</ul>}
+          </li>)}</ul>
+          {currentComparison && <ApprovedArtworkComparison scope={currentComparison} busy={busy}
+            onPreviewShot={onPreviewApprovedArtwork ? (candidate, bitmaps) => void previewOldShotArtwork(candidate, bitmaps) : undefined}
+            onClose={() => { artworkPreviewRequest.current = undefined; setArtworkComparison(undefined); }} />}
         </section>}
         {syncResult && <section aria-label="资源版本差异">
           <p>{syncResult.availableVersionId === syncResult.installedVersionId && !syncResult.changes.some(row => row.status !== 'unchanged')

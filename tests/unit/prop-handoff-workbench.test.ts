@@ -109,3 +109,44 @@ it.each([[800, 19], [625, 14]])('extends only the new adjacent continuation to t
     vi.unstubAllGlobals();
   }
 });
+
+it('exposes the exact catch route with only one actor and one grip without exposing two-person handoff', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    const { project, shotId, input } = handoffFixture();
+    const solo = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : { ...shot,
+      layers: shot.layers.filter(row => row.id !== input.first.actorId).map(row => row.id !== input.propId ? row : {
+        ...row, contactMarks: row.contactMarks?.filter(mark => mark.id === input.second.markId),
+      }),
+    }) });
+    editor.open('/single-catch.pandastage', solo);
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([input.propId], input.propId);
+    const snapshot = editor.getEditingSnapshot()!;
+    const shot = snapshot.project.shots.find(row => row.id === shotId)!;
+    const layer = shot.layers.find(row => row.id === input.propId)!;
+    timelineUiStore.seek(frameTimeMs(12), shot.durationMs);
+    await act(async () => root.render(createElement(PropHandoffControl, { snapshot, shot, layer, suspended: false })));
+    expect(container.textContent).toContain('用已编好的飞行接住');
+    expect(container.textContent).not.toContain('从播放头检查握持与脱手');
+    const [hand, grip] = container.querySelectorAll('select');
+    expect(grip?.value).toBe(input.second.markId);
+    expect(hand?.options).toHaveLength(2);
+    await act(async () => {
+      hand!.value = input.second.actorId + ':' + input.second.handId;
+      hand!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const button = [...container.querySelectorAll('button')].find(row => row.textContent === '检查播放头的接住点')!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('不会吸附修正');
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+  } finally {
+    await act(async () => root.unmount());
+    editor.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

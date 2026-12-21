@@ -1,7 +1,7 @@
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { resolveLayerVisualParts } from '../selectors/visualParts';
 import { isFlaGraphicDefinition } from '../models/animation';
-import type { ImageAsset } from '../models/asset';
+import type { Asset, ImageAsset } from '../models/asset';
 import type { CharacterPartVisualSource } from '../models/character';
 import { imageSourceIdentity, PartSourceEvidenceInputSchema, type PartSourceEvidenceInput, type PartSourceUse } from '../models/partSourceEvidence';
 import type { Project } from '../models/project';
@@ -36,6 +36,26 @@ export function readPartSourceEvidence(project: Project, source: CharacterPartVi
       graphicOrigin: graphic.importProvenance,
     } : {}),
   };
+}
+
+/** A portable package uses external-distribution, not the source project's
+ * own use or adaptation permission. Unknown legacy evidence is not a denial.
+ */
+export function assertLibraryImageTransfer(project: Project, assets: readonly Asset[]): void {
+  const notes = project.partSourceEvidence;
+  if (!notes?.length) return;
+  const remaining = new Map(assets.flatMap(asset => asset.kind === 'image' && asset.sha256 ? [[asset.id, asset] as const] : []));
+  for (let index = notes.length - 1; index >= 0 && remaining.size > 0; index -= 1) {
+    const note = notes[index]!;
+    if (note.projectId !== project.id || note.declaration.use !== 'external-distribution') continue;
+    const asset = remaining.get(note.assetId);
+    if (!asset || note.version !== asset.sha256) continue;
+    if (note.declaration.decision === 'restricted') {
+      throw new Error(`画稿“${asset.name}”的当前版本已注明限制转交。请先在选定资源中替换或移除该画稿，再发布。`);
+    }
+    // As in the image evidence reader, only the latest matching decision applies.
+    remaining.delete(asset.id);
+  }
 }
 
 export type PartSourceAddress = { shotId: string; layerId: string; partId: string; timeMs: number };

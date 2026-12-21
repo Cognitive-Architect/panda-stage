@@ -1,4 +1,4 @@
-import { effectEnabledAt, isTemporalLayerEffect } from '../layer-effect-stack';
+import { effectEnabledAt, isSpatialLayerEffect, isTemporalLayerEffect } from '../layer-effect-stack';
 import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { CompositionPlaybackSchema, type CompositionPlayback } from '../models/compositionPlayback';
 import { sampleCompositionSource } from '../composition-source-time';
@@ -388,16 +388,15 @@ export function planCompositionUnwrap(project: Project, shotId: string, layerId:
       const active = outside.adjustment?.enabled && outside.visible ? renderable.filter(effect =>
         effect.enabled && (effectEnabledAt(effect, 0) ||
           effect.keys?.some(key => key.property === 'enabled' && key.value === true && key.timeMs <= shot.durationMs))) : [];
-      const spatial = (effect: (typeof renderable)[number]) => effect.settings.kind !== 'grade' && effect.settings.kind !== 'silhouette';
       if (!redirectGrade && active.length) {
         blockers.add(`调整层「${outside.name}」作用于整个合成，展开后不能保留整体效果。`);
         continue;
       }
-      if (active.some(spatial)) {
+      if (active.some(isSpatialLayerEffect)) {
         blockers.add(`调整层「${outside.name}」的空间效果使用合成坐标；请保留合成，避免展开后改变方向或范围。`);
         continue;
       }
-      if (renderable.some(spatial) || !redirectGrade && renderable.length)
+      if (renderable.some(isSpatialLayerEffect) || !redirectGrade && renderable.length)
         notices.push(`已保留调整层「${outside.name}」的设置；以后启用未生效的空间或整体效果时，请检查作用方向与范围。`);
       replacementIds = redirectGrade ? [redirectGrade] : source.layers.filter(row => row.source.kind !== 'control').map(row => row.id);
     }

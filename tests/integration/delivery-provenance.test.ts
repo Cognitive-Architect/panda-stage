@@ -19,9 +19,10 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { freezeDeliveryProvenance, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
 import { buildProject } from '../unit/domain/testProject';
-import { DeliveryProvenanceResultSchema } from '../../src/shared/delivery-provenance';
+import { DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
+import { QueueReceiptSchema } from '../../src/shared/export-queue';
 import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 
@@ -36,14 +37,14 @@ function pcmWav() {
 
 // The encoder boundary is represented by a published file and a probe.
 // Preparation, reference resolution, queue storage, reopen and socket are real.
-function exporter(hasAudio = true): ConstructorParameters<typeof ExportQueue>[1] {
+function exporter(hasAudio = true, frames = 60): ConstructorParameters<typeof ExportQueue>[1] {
   const start = (({ candidate }: FrozenExportInput) => ({
     jobId: randomUUID(),
     completion: writeFile(candidate.outputIntent.targetPath, 'publisher boundary fixture').then(() => ({
       outputPath: candidate.outputIntent.targetPath, probe: {
-        codecName: 'h264', pixelFormat: 'yuv420p', width: 1920, height: 1080, fps: 24, frameCount: 60,
-        durationSeconds: 2.5, hasAudio, audioCodecName: hasAudio ? 'aac' : null, audioSampleRate: hasAudio ? 48000 : null,
-        audioChannels: hasAudio ? 2 : null, audioDurationSeconds: hasAudio ? 2.5 : null, audioStartSeconds: hasAudio ? 0 : null, formatDurationSeconds: 2.5, raw: null,
+        codecName: 'h264', pixelFormat: 'yuv420p', width: 1920, height: 1080, fps: 24, frameCount: frames,
+        durationSeconds: frames / 24, hasAudio, audioCodecName: null, audioSampleRate: hasAudio ? 48000 : null,
+        audioChannels: hasAudio ? 2 : null, audioDurationSeconds: hasAudio ? 1.2 : null, audioStartSeconds: hasAudio ? .2 : null, videoStartSeconds: 0, formatDurationSeconds: 2.5, raw: null,
       },
     })),
   })) as ExportService['startFormalExport'];
@@ -104,7 +105,7 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
       { timeout: 10_000, interval: 25 });
     queue.close();
-    queue = new ExportQueue(makeStore(), exporter(false));
+    queue = new ExportQueue(makeStore(), exporter(false, 24));
     await queue.open();
     // Dynamic first occurrence points at this new active take in the next
     // export, but its explanation remains occurrence-only, with no draft link.
@@ -141,8 +142,8 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     const session = await send('session.info');
     if (!session.ok) throw new Error(session.message);
     const sessionId = session.data.sessionId as string;
-    const query = async (timeMs: number, targetId = jobId) => {
-      const result = await send('export.queue', { sessionId, action: { kind: 'provenance', jobId: targetId, timeMs } });
+    const query = async (timeMs: number, targetId = jobId, reviewPoints?: DeliveryProvenanceAction['reviewPoints']) => {
+      const result = await send('export.queue', { sessionId, action: { kind: 'provenance', jobId: targetId, timeMs, reviewPoints } });
       if (!result.ok) throw new Error(result.message);
       return DeliveryProvenanceResultSchema.parse(result.data);
     };
@@ -164,6 +165,43 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     });
     if (overlap.status !== 'frozen') throw new Error('Expected valid trace.');
     expect(overlap.picture[0]).not.toHaveProperty('rehearsalDraftId');
+    const notes: NonNullable<DeliveryProvenanceAction['reviewPoints']> = [
+      { timeMs: 958, occurrenceId: repeat, note: '接续故意留白', disposition: 'intentional', pictureViewed: true, soundListened: true },
+      { timeMs: 958, occurrenceId: first, note: '仍需核对出场', disposition: 'unresolved', pictureViewed: false, soundListened: false },
+      { timeMs: 1300, occurrenceId: first, note: '不是同一次出镜', disposition: 'unresolved', pictureViewed: true, soundListened: true },
+      { timeMs: 1650, occurrenceId: repeat, note: '范围之外', disposition: 'unresolved', pictureViewed: true, soundListened: false },
+    ];
+    const coverage = await query(958, jobId, notes);
+    const archive = (await makeStore().readDeliveryProvenance(jobId))!;
+    const media = QueueReceiptSchema.parse(await queue.command({ kind: 'status', jobId })).media!;
+    // A genuine stream can have a missing codec title. Older archives may
+    // instead lack stream proof even when duration metadata is available.
+    expect(media.audio).toBeNull();
+    expect(locateDeclaredDeliveryReview({ ...archive, audioEvidence: 'unverified' }, [notes[0]!], media))
+      .toMatchObject({ points: [{ status: 'bound', soundListened: true, sound: 'audio-extent-unverified' }] });
+    expect(locateDeclaredDeliveryReview(archive, [notes[0]!], { ...media, audioLengthDeltaMs: undefined }))
+      .toMatchObject({ points: [{ status: 'bound', soundListened: true, sound: 'audio-extent-unverified' }] });
+    expect(coverage).toMatchObject({ status: 'frozen', revision: 7, reviewCoverage: { mode: 'director-declared', wholeFilm: 'not-certified',
+      points: [
+        { status: 'bound', picture: 'declared-viewed', sound: 'declared-listened',
+          position: { occurrenceId: repeat, takeId: pinnedTake, role: 'incoming', sourceTimeMs: 2083 } },
+        { status: 'bound', picture: 'unverified', sound: 'unverified', position: { occurrenceId: first, role: 'outgoing' } },
+        { status: 'wrong-occurrence', picture: 'unverified', sound: 'unverified' },
+        { status: 'outside-frozen-range', picture: 'unverified', sound: 'unverified' },
+      ] } });
+    expect(await query(958, jobId, [
+      { ...notes[0]!, timeMs: 100, occurrenceId: first },
+      { ...notes[0]!, timeMs: 1400 },
+    ])).toMatchObject({ reviewCoverage: { points: [
+      { status: 'bound', soundListened: true, sound: 'before-stream' },
+      { status: 'bound', soundListened: true, sound: 'after-stream' },
+    ] } });
+    expect(await query(958, silentJobId, [notes[0]!, { ...notes[0]!, timeMs: 1300 }])).toMatchObject({
+      reviewCoverage: { points: [
+        { status: 'bound', picture: 'declared-viewed', sound: 'stream-absent' },
+        { status: 'outside-recorded-media', picture: 'unverified', sound: 'unverified' },
+      ] },
+    });
     const { session: projectSession, revision } = (await send('query', { target: { kind: 'project' } })).data;
     const resume = await send('rehearsal', { session: projectSession, action: { kind: 'resume',
       draftId: overlap.picture[1]?.rehearsalDraftId, expectedRevision: revision } });
@@ -185,7 +223,7 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     expect(later.picture[1]).toHaveProperty('selectionReason', '第二次露面故意迟一拍');
     await rename(outputPath, path.join(folder, 'replaced-original.mp4'));
     await writeFile(outputPath, 'other file');
-    expect(await query(958)).toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
+    expect(await query(958, jobId, notes)).toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
     await queue.command({ kind: 'dismiss', jobId });
     expect(await makeStore().readDeliveryProvenance(jobId)).toBeUndefined();
   } finally {

@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { LayerService, ProjectSchema, ShotService } from '../../src/domain';
 import { followEffectCues } from '../../src/domain/services/EffectCueService';
-import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
+import { createDirectorReviewStore, directorReviewLocators } from '../../src/main/ipc/desktop-automation-director';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { directorSelections, prepareDirectorReview, recordDirectorSourceSelections, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
@@ -349,3 +349,188 @@ it.each(['direct-lock', 'dialogue-lock', 'unlocked-mix'] as const)(
     expect(timingUndone.dialogues).toEqual(initial.shots[0]!.dialogues);
     expect(timingUndone.audioClips).toEqual([initial.shots[0]!.audioClips[0], adoptedShot.audioClips[1]]);
   });
+
+it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'derived-overwrite', 'combined', 'combined-overwrite'] as const)(
+  'withdraws exact native keys after reopening, preserving only proven move history (%s)', async mode => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-native-key-'));
+  const root = path.join(directory, '同名演出.pandastage');
+  const sessionId = randomUUID();
+  try {
+    const projects = new ProjectService();
+    const { project: created } = await projects.create(root, { name: '原生选键' });
+    const project = { ...buildProject(), id: created.id };
+    const duplicate = new ShotService().duplicate(project, IDS.shot);
+    const second = duplicate.shots[1]!;
+    const secondLayer = second.layers.find(l => l.source.kind === 'asset' && l.id !== second.backgroundLayerId)!;
+    editor.open(root, duplicate);
+    const run = (command: object, directorReceipt?: unknown) =>
+      executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, directorReceipt,
+        command: { ...command, session: { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! } },
+      }), () => false);
+    const ok = (answer: ReturnType<typeof run>) => {
+      if (!answer.ok) throw new Error(answer.message);
+      return answer.data;
+    };
+    const key = (shotId: string, layerId: string, value: number) => ({ name: 'layer.keyframe', shotId, layerId,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': value } } });
+    const reviseKey = (value: number) => ok(run({ ...key(IDS.shot, IDS.layerAsset, value),
+      expectedRevision: editor.getSnapshot()!.revision }));
+    const rehearsal = (action: object) => ok(run({ name: 'rehearsal', action }));
+    reviseKey(10);
+    ok(run({ ...key(second.id, secondLayer.id, 20), expectedRevision: editor.getSnapshot()!.revision }));
+    const original = editor.getSnapshot()!;
+    const started = rehearsal({ kind: 'start', goal: '两镜采用同名演法', expectedRevision: original.revision,
+      shotIds: [IDS.shot, second.id], variants: [{ label: '收腿', operations: [key(IDS.shot, IDS.layerAsset, 40),
+        key(second.id, secondLayer.id, 60), { name: 'camera.edit', shotId: IDS.shot,
+          edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.2 } } }] }] });
+    const candidateId = (started.candidates as Array<{ id: string }>)[0]!.id;
+    const adoption = rehearsal({ kind: 'confirm', setId: started.setId, candidateId,
+      expectedRevision: original.revision, directorNote: '缩脖子与收腿' });
+    const receipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(adoption.directorReceipt)!;
+    const reviewStore = createDirectorReviewStore(directory);
+    await reviewStore.save(project.id, root, receipt);
+    const adopted = editor.getSnapshot()!.project;
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(original.project);
+    expect(editor.redo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(adopted);
+    editor.editProject(current => ProjectSchema.parse({ ...current, shots: current.shots.map(shot => shot.id !== IDS.shot ? shot :
+      { ...shot, layers: shot.layers.map(layer => layer.id !== IDS.layerChar || layer.source.kind !== 'character' ? layer :
+        { ...layer, source: { ...layer.source, expressionId: IDS.expressionAngry } }) }) }), '五湖表情手修');
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.clear();
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const reopened = await createDirectorReviewStore(directory).get(project.id, root, receipt.id);
+    const reopenSnapshot = editor.getSnapshot()!;
+    const review = (action: object) => ok(run({ name: 'director.review', expectedRevision: editor.getSnapshot()!.revision,
+      action: { kind: 'reverse', reviewId: reopened.id, ...action } }, reopened));
+    const inspect = review({ preview: true });
+    const selections = inspect.selections as ReturnType<typeof directorSelections>;
+    expect(selections).toHaveLength(2);
+    const locate = (shotId: string) => selections.find(row => row.rootKeys?.some(loc => loc.shotId === shotId))!;
+    expect(locate(IDS.shot).rootKeys).toMatchObject([{ shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500 }]);
+    expect(locate(second.id).rootKeys).toMatchObject([{ shotId: second.id, layerId: secondLayer.id, timeMs: 500 }]);
+    const { candidateId: sourceId, candidateVersion, selectionId } = locate(IDS.shot);
+    const selection = { candidateId: sourceId, candidateVersion, selectionId };
+    expect(directorReviewLocators(reopened)).toContainEqual(expect.objectContaining({
+      shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500, selections: [selection],
+    }));
+
+    reviseKey(70);
+    expect(review({ preview: true, selection })).toMatchObject({ status: 'preview', wouldChange: false,
+      keyConflicts: [{ current: 70, previouslyAdopted: 40, proposed: 10, location: { shotId: IDS.shot, timeMs: 500 } }] });
+    const conflicted = editor.getSnapshot();
+    expect(review({ selection, operationId: randomUUID() })).toMatchObject({ status: 'conflict' });
+    expect(editor.getSnapshot()).toBe(conflicted);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(reopenSnapshot.project);
+    expect(review({ selection, operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: true });
+    const final = editor.getSnapshot()!.project;
+    expect(final.shots[1]).toEqual(reopenSnapshot.project.shots[1]);
+    expect(final.shots[0]!.camera).toEqual(reopenSnapshot.project.shots[0]!.camera);
+    expect(final.shots[0]!.layers.find(layer => layer.id === IDS.layerChar))
+      .toMatchObject({ source: { expressionId: IDS.expressionAngry } });
+    expect(final.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion)
+      .toEqual(original.project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion);
+    expect(review({ selection, operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: false });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+
+    const beforeMove = editor.getSnapshot()!;
+    const plan = { goal: '收腿延后', expectedRevision: beforeMove.revision, shotIds: [IDS.shot] };
+    const move = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'move', fromTimeMs: 500, toTimeMs: 750 } };
+    let movingSetId: unknown, movingCandidateId: string;
+    const combined = mode === 'combined' || mode === 'combined-overwrite';
+    const overwrite = mode === 'derived-overwrite' || mode === 'combined-overwrite';
+    if (mode === 'derived' || mode === 'derived-overwrite' || combined) {
+      const parent = rehearsal({ kind: 'start', ...plan, variants: [{ label: '先挪一次', operations: [
+        { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.77 } } },
+        { ...move, edit: { ...move.edit, toTimeMs: 625 } },
+      ] }] });
+      movingSetId = parent.setId;
+      const picked = (parent.candidates as Array<{ id: string; paths: unknown }>)[0]!;
+      const parentId = combined ? (rehearsal({ kind: 'combine', setId: movingSetId, label: '完整合版',
+        picks: [{ candidateId: picked.id, paths: picked.paths }] }).candidate as { id: string }).id : picked.id;
+      const derived = rehearsal({ kind: 'derive', setId: movingSetId, candidateId: parentId, variant: { label: '挪动旧键', operations: [
+        ...overwrite ? [99, 10].map(value => ({ ...key(IDS.shot, IDS.layerAsset, value),
+          edit: { kind: 'upsert', timeMs: 625, values: { 'transform.offsetX': value } } })) : [],
+        { ...move, edit: { ...move.edit, fromTimeMs: 625 } },
+      ] } });
+      movingCandidateId = (derived.candidate as { id: string }).id;
+    } else if (mode !== 'ordinary') {
+      const chained = mode === 'chain' || mode === 'overwrite-then-restore';
+      const staging = Array.from({ length: chained ? 47 : 48 }, (_, index) => ({ name: 'camera.edit', shotId: IDS.shot,
+        edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.3 + index / 100 } } }));
+      const operations = [...staging, ...chained ? [
+        { ...move, edit: { ...move.edit, toTimeMs: 625 } },
+        ...mode === 'overwrite-then-restore' ? [99, 10].map(value => ({ ...key(IDS.shot, IDS.layerAsset, value),
+          edit: { kind: 'upsert', timeMs: 625, values: { 'transform.offsetX': value } } })) : [],
+        { ...move, edit: { ...move.edit, fromTimeMs: 625 } },
+      ] : [move]];
+      movingSetId = randomUUID();
+      rehearsal({ kind: 'start-sequence', ...plan, planId: movingSetId, variant: { label: '挪动旧键', operations } });
+      movingCandidateId = await vi.waitFor(() => {
+        const status = rehearsal({ kind: 'sequence-status', setId: movingSetId });
+        expect(status).toMatchObject({ status: 'ready', completed: operations.length });
+        return (status.candidate as { id: string }).id;
+      });
+    } else {
+      const started = rehearsal({ kind: 'start', ...plan, variants: [{ label: '挪动旧键', operations: [move] }] });
+      movingSetId = started.setId;
+      movingCandidateId = (started.candidates as Array<{ id: string }>)[0]!.id;
+    }
+    const moved = rehearsal({ kind: 'confirm', setId: movingSetId, candidateId: movingCandidateId, expectedRevision: beforeMove.revision });
+    const movedCamera = editor.getSnapshot()!.project.shots[0]!.camera;
+    if (mode !== 'ordinary') expect(movedCamera).not.toEqual(beforeMove.project.shots[0]!.camera);
+    const movedReceipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(moved.directorReceipt)!;
+    expect(movedReceipt.title).toBe(combined ? '挪动旧键' : '排练采纳 · 挪动旧键');
+    await reviewStore.save(project.id, root, movedReceipt);
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.clear();
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const persistedMove = await createDirectorReviewStore(directory).get(project.id, root, movedReceipt.id);
+    expect(directorReviewLocators(persistedMove).filter(locator => locator.layerId === IDS.layerAsset)
+      .map(locator => locator.timeMs).sort()).toEqual([500, 750]);
+    const selectionsAfterMove = directorSelections(persistedMove);
+    if (combined) expect(selectionsAfterMove.filter(item => !item.rootKeys)).toHaveLength(1); // 推镜仍可独立撤回
+    const picks = combined ? selectionsAfterMove.filter(item => item.rootKeys) : selectionsAfterMove;
+    if (mode === 'overwrite-then-restore' || overwrite) {
+      expect(picks).toEqual([]);
+      return;
+    }
+    expect(picks).toHaveLength(1);
+    expect(picks[0]?.rootKeys?.map(key => key.timeMs).sort()).toEqual([500, 750]);
+    const { candidateId: movedId, candidateVersion: movedVersion, selectionId: movedSelection } = picks[0]!;
+    const localSelection = { candidateId: movedId, candidateVersion: movedVersion, selectionId: movedSelection };
+    const applyMoveInverse = (action: object) => ok(run({ name: 'director.review', expectedRevision: editor.getSnapshot()!.revision,
+      action: { kind: 'reverse', reviewId: persistedMove.id, selection: localSelection, ...action } }, persistedMove));
+    const authorAt = (timeMs: number, value: number) => ok(run({ ...key(IDS.shot, IDS.layerAsset, value),
+      edit: { kind: 'upsert', timeMs, values: { 'transform.offsetX': value } }, expectedRevision: editor.getSnapshot()!.revision }));
+    authorAt(500, 73);
+    expect(applyMoveInverse({ preview: true })).toMatchObject({ status: 'preview', wouldChange: false,
+      keyConflicts: [{ location: { shotId: IDS.shot, timeMs: 500 } }] });
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'conflict' });
+    expect(editor.undo()).toBe(true);
+    authorAt(750, 77);
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'conflict' });
+    expect(editor.undo()).toBe(true);
+    authorAt(875, 82);
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: true });
+    const locallyReverted = editor.getSnapshot()!.project;
+    expect(locallyReverted.shots[1]).toEqual(beforeMove.project.shots[1]);
+    expect(locallyReverted.shots[0]!.camera).toEqual(movedCamera);
+    expect(locallyReverted.shots[0]!.layers.find(layer => layer.id === IDS.layerChar))
+      .toMatchObject({ source: { expressionId: IDS.expressionAngry } });
+    const nativeKeys = locallyReverted.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks
+      .find(track => track.property === 'transform.offsetX')?.keys;
+    expect(nativeKeys).toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 10 }),
+      expect.objectContaining({ timeMs: 875, value: 82 })]));
+    expect(nativeKeys?.some(key => key.timeMs === 750)).toBe(false);
+    expect(applyMoveInverse({ operationId: randomUUID() })).toMatchObject({ status: 'reversed', changed: false });
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+  } finally {
+    editor.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
