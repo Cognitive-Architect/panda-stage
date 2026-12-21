@@ -76,7 +76,7 @@ it('uses shared confirmation and removes only the originally reviewed retention 
 it('distinguishes a restored adoption blocker from a written edit without an individual reversal receipt', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const model = buildProject();
-  const line = { id: crypto.randomUUID(), speakerType: 'narrator' as const, text: '快走', startMs: 0, endMs: 100,
+  const line = { id: crypto.randomUUID(), speakerType: 'narrator' as const, text: '留步', startMs: 0, endMs: 100,
     subtitleStyleId: model.shots[0]!.defaultSubtitleStyleId };
   const shot = { ...model.shots[0]!, dialogues: [line] };
   const project = { ...model, shots: [shot] };
@@ -88,6 +88,7 @@ it('distinguishes a restored adoption blocker from a written edit without an ind
     const draft = { id: crypto.randomUUID(), label: candidate.label, shotIds: [shot.id],
       source: { candidateId: candidate.id, candidateVersion: 1 }, retainedForConfirmation: true };
     let ready = false;
+    let exact = true;
     const rehearsal = vi.fn(async (command: { name: string; action?: Record<string, unknown> }) => {
       if (command.name === 'query') return { ok: true, data: { session } };
       if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [draft], total: 1 } };
@@ -95,6 +96,7 @@ it('distinguishes a restored adoption blocker from a written edit without an ind
       if (command.action?.kind === 'confirm') {
         if (!ready) return { ok: true, data: { status: 'adoption-blocked', requirements: [{
           required: { kind: 'dialogue', shotId: shot.id, id: line.id }, error: '必要对白没有可核验的同期录音。',
+          ...(exact && { target: { shotName: '确切候选镜头', occurrence: 2, takeName: '旧演法', cueName: '快走' } }),
         }] } };
         editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(item => ({ ...item, name: candidate.label })) }), '采纳');
         return { ok: true, data: { status: 'confirmed', changed: true, directorReviewStatus: 'unavailable',
@@ -113,8 +115,13 @@ it('distinguishes a restored adoption blocker from a written edit without an ind
       [...container!.querySelectorAll('button')].find(button => button.textContent === label)!.click());
     await click('找回');
     await click('采纳');
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain('对白「快走」：必要对白没有可核验的同期录音。');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('「确切候选镜头」 · 第 2 次出镜 · 「旧演法」演法 对白「快走」');
+    expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('留步');
     expect(container.textContent).not.toContain('这版没有需要修改的内容');
+    exact = false;
+    await click('采纳');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('对白：必要对白没有可核验的同期录音。');
+    expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('留步');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     ready = true;

@@ -12,7 +12,7 @@ import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-im
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalAdoptionProofSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
@@ -2900,12 +2900,14 @@ export async function startDesktopAutomation(options: {
               if (!checks?.success) return [];
               const missing = new Set(await timeRehearsal('requiredAudioCheck', () => rehearsalDrafts.unavailableLiveAudio(
                 command.session.projectId, scope.root, checks.data.flatMap(row => row.audioParts ?? (row.audio ? [row.audio] : [])))));
-              return checks.data.map(({ audio, audioParts, ...row }) => {
+              const targets = z.array(RehearsalAdoptionTargetSchema).max(8).safeParse(prepared.data.adoptionTargets);
+              return checks.data.map(({ audio, audioParts, ...row }, index) => {
                 const missingClipIds = audioParts?.filter(part => missing.has(part.id)).map(part => part.clipId) ?? [];
+                const target = targets.success && targets.data.length === checks.data.length ? targets.data[index] : undefined;
                 return { ...row,
                   ...(missingClipIds.length > 0 && { missingClipIds }),
                   ...((audio && missing.has(audio.id) || missingClipIds.length > 0) &&
-                    { error: '所需录音缺失、内容已变，或无法核验当前版本。' }),
+                    { error: '所需录音缺失、内容已变，或无法核验当前版本。', ...(target && { target }) }),
                 };
               });
             };

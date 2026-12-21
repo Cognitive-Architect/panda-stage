@@ -1,6 +1,6 @@
 import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
-import { RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
 import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
@@ -455,13 +455,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       if (typeof row?.error !== 'string') return [];
       const cue = RehearsalRequiredCueSchema.safeParse(row.required);
       if (!cue.success) return [row.error];
-      const target = shots.find(item => item.id === cue.data.shotId);
-      const event = cue.data.kind === 'action' && target?.timelineEvents.find(item => item.id === cue.data.id);
-      const name = cue.data.kind === 'dialogue' ? target?.dialogues.find(item => item.id === cue.data.id)?.text
-        : cue.data.kind === 'sound' ? target?.audioClips.find(item => item.id === cue.data.id)?.name
-          : event && event.type === 'character-action' ? event.name : undefined;
+      const parsed = RehearsalAdoptionTargetSchema.safeParse(row.target);
+      const target = parsed.success ? parsed.data : undefined;
+      const shotName = target?.shotName ?? shots.find(item => item.id === cue.data.shotId)?.name ?? '候选镜头';
+      const location = [`「${shotName}」`, target?.occurrence ? `第 ${target.occurrence} 次出镜` : undefined,
+        target?.takeName ? `「${target.takeName}」演法` : undefined].filter(Boolean).join(' · ');
       const kind = { dialogue: '对白', sound: '音效', action: '动作' }[cue.data.kind];
-      return [`「${target?.name ?? '候选镜头'}」${kind}${name ? `「${name.slice(0, 48)}」` : ''}：${row.error}`];
+      return [`${location} ${kind}${target?.cueName ? `「${target.cueName}」` : ''}：${row.error}`];
     }) : [];
     const note = RehearsalDeferredBeatSchema.safeParse(data.invalidDeferredBeat);
     if (note.success) issues.push(`「${note.data.label}」的待补位置已不适用。`);

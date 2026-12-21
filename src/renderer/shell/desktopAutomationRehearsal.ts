@@ -15,7 +15,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -2202,7 +2202,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         const deferred = adoption?.deferred;
         const invalidNote = deferred && invalidRehearsalDeferredBeat(rebased.project, set.shotIds, deferred);
-        const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required);
+        const adoptionTargets: RehearsalAdoptionTarget[] = [];
+        const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required,
+          (index, target) => { adoptionTargets[index] = target; });
         const missingRequirements = requirements?.some(row => row.error);
         const verified = requirements?.filter(row => !row.error);
         const proof = verified?.length ? RehearsalAdoptionProofSchema.parse(verified) : undefined;
@@ -2224,10 +2226,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (aggregate.conflict) return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
           message: '留存候选的必要内容或录音版本已变化；正式工程未改动。' });
         if (missingRequirements) return result({ status: 'adoption-blocked', candidateId: candidate.id,
-          revision: editor.current.revision, ...pendingAdoption, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
+          revision: editor.current.revision, ...pendingAdoption,
+          requirements: requirements?.map((row, index) => ({ ...row, target: adoptionTargets[index] })), message: '本段有必要内容仍未满足；正式工程未改动。' });
         if (adoption?.mode === 'check' || adoption && editor.prepareConfirmation && rebased.project === current) {
           return result({ status: 'adoption-check-ready', candidateId: candidate.id,
-            revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: proof,
+            revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: proof, adoptionTargets,
             ...(deferred && { deferredRehearsalBeats: deferred }) });
         }
         if (editor.prepareConfirmation) {
@@ -2238,7 +2241,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
           preparedConfirmations.set(candidate, confirmationId);
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
-            ...(proof && { adoptionProof: proof }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
+            ...(proof && { adoptionProof: proof, adoptionTargets }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
         const namedReview = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :

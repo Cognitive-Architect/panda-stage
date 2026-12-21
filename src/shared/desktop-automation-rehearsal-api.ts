@@ -31,6 +31,12 @@ export const RehearsalRequiredCueSchema = z.strictObject({
   location: EditorialCueLocation.optional(),
 });
 export type RehearsalRequiredCue = z.infer<typeof RehearsalRequiredCueSchema>;
+// Presentation only. Names from the checked appearance are not source evidence.
+export const RehearsalAdoptionTargetSchema = z.strictObject({
+  shotName: z.string().min(1).max(120), occurrence: z.number().int().positive().optional(),
+  takeName: z.string().min(1).max(120).optional(), cueName: z.string().min(1).max(48).optional(),
+});
+export type RehearsalAdoptionTarget = z.infer<typeof RehearsalAdoptionTargetSchema>;
 const RehearsalRequiredCuesSchema = z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
   new Set(rows.map(row => [row.kind, row.shotId, row.id, row.location?.sequenceId, row.location?.occurrenceId].join('/'))).size === rows.length);
 const RequiredAudioSource = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });

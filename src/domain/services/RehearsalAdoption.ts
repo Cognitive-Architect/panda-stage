@@ -6,7 +6,7 @@ import { editorialClock, editorialSequence, editorialView, type EditorialSpan } 
 import { editorialAudioInterval } from '../selectors/editorialAudio';
 import { editorialMixClips, gainEnvelopeAt } from '../selectors/editorialMix';
 import { occurrenceId as audioOccurrenceId } from '../composition-audio-occurrences';
-import type { RehearsalDeferredBeat, RehearsalRequiredCue } from '../../shared/desktop-automation-rehearsal-api';
+import type { RehearsalAdoptionTarget, RehearsalDeferredBeat, RehearsalRequiredCue } from '../../shared/desktop-automation-rehearsal-api';
 
 const cueName = (kind: RehearsalRequiredCue['kind']) => kind === 'action' ? '必要动作' : '必要录音';
 const inaudibleCue = '必要录音不在所选出镜的完整可听区间内，或已在作品混音中静音。';
@@ -42,13 +42,16 @@ function audibleEditorialCue(project: Project, span: EditorialSpan, role: 'dialo
 }
 
 /** Check explicit creative requirements, not inferred script intent or a visual quality judgement. */
-export function rehearsalRequiredCues(project: Project, shotIds: readonly string[], required: readonly RehearsalRequiredCue[]) {
+export function rehearsalRequiredCues(project: Project, shotIds: readonly string[], required: readonly RehearsalRequiredCue[],
+  describe?: (index: number, target: RehearsalAdoptionTarget) => void) {
   const scope = new Set(shotIds);
-  return required.map(item => {
+  return required.map((item, index) => {
     const sourceShot = scope.has(item.shotId) && project.shots.find(row => row.id === item.shotId);
     if (!sourceShot) return { required: item, error: '所需内容不属于本段排练。' } as const;
+    describe?.(index, { shotName: sourceShot.name.slice(0, 120) });
     let view = project;
     let span: EditorialSpan | undefined;
+    let takeName: string | undefined;
     let appearance: { sequenceId: string; occurrenceId: string; takeId?: string } | undefined;
     if (item.location || project.activeEditorialSequenceId) {
       const sequence = editorialSequence(project, item.location?.sequenceId);
@@ -58,17 +61,24 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
         row.occurrence && !row.occurrence.exchange?.gap && (!item.location || row.occurrence.id === item.location.occurrenceId));
       if (matches.length !== 1) return { required: item, error: `请定位同一镜头的确切出镜，再核对${cueName(item.kind)}。` } as const;
       span = matches[0]!;
+      describe?.(index, { shotName: sourceShot.name.slice(0, 120), occurrence: span.index + 1 });
       const occurrence = span.occurrence!;
       const takes = project.shotTakes?.find(set => set.shotId === item.shotId);
       if (occurrence.takeId && !takes?.takes.some(take => take.id === occurrence.takeId)) {
         return { required: item, error: `指定出镜的版本已不存在，无法核对${cueName(item.kind)}。` } as const;
       }
       const takeId = occurrence.takeId ?? takes?.activeId;
+      takeName = takes?.takes.find(take => take.id === takeId)?.name;
       appearance = { sequenceId: sequence.id, occurrenceId: occurrence.id, ...(takeId && { takeId }) };
     }
     const shot = span?.shot ?? sourceShot;
+    const describeChecked = (name?: string) => describe?.(index, {
+      shotName: shot.name.slice(0, 120), ...(span && { occurrence: span.index + 1 }),
+      ...(takeName && { takeName: takeName.slice(0, 120) }), ...(name?.trim() && { cueName: name.trim().slice(0, 48) }),
+    });
     if (item.kind === 'action') {
       const event = shot.timelineEvents.find(row => row.id === item.id && row.type === 'character-action');
+      describeChecked(event?.type === 'character-action' ? event.name : undefined);
       if (!event || event.type !== 'character-action' || event.weight === 0 || event.startMs >= Math.min(event.endMs, shot.durationMs)) {
         return { required: item, error: '必要动作不存在于本段正式时间轴。' } as const;
       }
@@ -79,6 +89,10 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
       return { required: item, startMs: event.startMs, endMs, ...(appearance && { appearance }) };
     }
     const line = item.kind === 'dialogue' ? shot.dialogues.find(row => row.id === item.id) : undefined;
+    const clipId = item.kind === 'dialogue' ? line?.audioClipId : item.id;
+    const clip = clipId && shot.audioClips.find(row => row.id === clipId &&
+      row.role === (item.kind === 'dialogue' ? 'dialogue' : 'sfx'));
+    describeChecked(line?.text ?? (item.kind === 'sound' && clip ? clip.name : undefined));
     if (line?.voiceSplice) {
       const splice = line.voiceSplice;
       const startMs = line.startMs, endMs = line.endMs;
@@ -106,9 +120,6 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
         id: asset.id, sha256: asset.sha256!, clipId: clip.id, startMs: clip.startMs, endMs: clip.endMs, sourceStartMs: clip.offsetMs,
       })) };
     }
-    const clipId = item.kind === 'dialogue' ? line?.audioClipId : item.id;
-    const clip = clipId && shot.audioClips.find(row => row.id === clipId &&
-      row.role === (item.kind === 'dialogue' ? 'dialogue' : 'sfx'));
     const asset = clip && project.assets.find(row => row.id === clip.assetId);
     if (!clip || clip.muted || clip.volume <= 0 || !asset || asset.kind !== 'audio' || !asset.sha256 || !asset.durationMs) {
       return { required: item, error: item.kind === 'dialogue' ? '必要对白没有可核验的同期录音。' : '指定音效没有可核验的音源。' } as const;
