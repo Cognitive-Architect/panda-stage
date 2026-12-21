@@ -56,6 +56,25 @@ describe('formal direct output viewport', () => {
       scene, 'explicit-sync')).toBeUndefined();
   });
 
+  it('projects single-camera cuts at delivery size, never an unresolved edit, dissolve or caption overlay', () => {
+    const input = setup(1280, 720);
+    const sequence = { id: input.jobId, name: '机位对比', occurrences: [
+      { id: IDS.layerBg, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
+      { id: IDS.assetBg, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
+    ] };
+    const request = { ...input, project: { ...input.project, activeEditorialSequenceId: sequence.id },
+      rgbaAttemptId: input.jobId,
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720 }, 'mp4') };
+    const projectCut = (timeline: NonNullable<typeof project.editorialSequences>[number]) =>
+      resolveDirectExportViewport({ ...request, project: { ...request.project, editorialSequences: [timeline] } },
+        shot, 'explicit-sync', null);
+    expect(projectCut(sequence)).toMatchObject({ width: 1280, height: 720, scale: 2 / 3 });
+    expect(projectCut({ ...sequence, id: IDS.layerBg })).toBeUndefined();
+    expect(projectCut({ ...sequence, occurrences: [sequence.occurrences[0]!, { ...sequence.occurrences[1]!,
+      transitionIn: { kind: 'dissolve', durationMs: 100 } }] })).toBeUndefined();
+    expect(projectCut({ ...sequence, subtitleCues: [{ id: IDS.assetBg, text: '门！', startMs: 0, endMs: 400 }] })).toBeUndefined();
+  });
+
   it('keeps an opaque full-frame rehearsal at its requested size while retaining the original crop and alpha paths', () => {
     const input = setup(640, 360);
     expect(resolveDirectExportViewport(input, fixture, 'explicit-sync', null)).toMatchObject({

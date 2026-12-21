@@ -1,5 +1,6 @@
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { ExportFrameLookahead, scheduleFrameHelper } from './export-frame-lookahead';
+import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
@@ -1885,8 +1886,12 @@ export class ExportService {
         {
           frames: frames(),
           skipFrame: segments?.skip,
-          needsFrame: !idle && rgbaAttemptId && !videoSupply && !project.activeEditorialSequenceId &&
-            rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES ? segments?.needsFrame : undefined,
+          // Straight cuts have no per-frame reuse. The helper loads the same
+          // frozen sequence and resolves the occurrence at the new source time.
+          needsFrame: !idle && rgbaAttemptId && !videoSupply && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES
+            ? segments?.needsFrame ?? (pipe && (!checkpoint || checkpoint.trackOnly) && hasSimpleEditorialCuts(project)
+              ? () => true : undefined)
+            : undefined,
           totalFrames: record.totalFrames,
           // A small second frame can render while the sink consumes the
           // first. Never queue more raw payload than the single-HD-frame budget.

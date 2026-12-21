@@ -1,4 +1,5 @@
 import type { Project, Shot } from '../../domain';
+import { editorialSequence } from '../../domain/selectors/editorialClock';
 import type { ExportDrawMode } from '../export-draw-mode';
 import { fitExportRectangle } from '../export-output-profile';
 import type { ExportLoadFormalRequest } from '../export-types';
@@ -13,10 +14,19 @@ export interface DirectExportViewport {
   fill: string | null;
 }
 
+/** A straight cut draws a single resolved take. Blends and editorial text
+ * still need the full composition surface. */
+export function hasSimpleEditorialCuts(project: Project) {
+  const sequence = editorialSequence(project);
+  return !!sequence && !sequence.subtitleCues?.length && sequence.occurrences.every(item =>
+    !item.transitionIn && !item.exchange?.gap);
+}
+
 // Projected movie frames must not share a drawing key with author-size
 // frames, even when the only unsupported layer is currently invisible.
 export function supportsBitmapProjection(project: Project, shot: Shot) {
-  return !project.activeEditorialSequenceId && !shot.sharedSceneLink && shot.layers.every(layer => {
+  return (!project.activeEditorialSequenceId || hasSimpleEditorialCuts(project)) &&
+    !shot.sharedSceneLink && shot.layers.every(layer => {
     if (layer.visualPlaceholder || layer.particleEmitter || layer.pinWarp || layer.visualEffects || layer.effectStack?.length ||
         layer.maskTargets?.length || layer.parentAttachment || layer.parentKeys?.some(key => key.parentAttachment)) return false;
     const { source } = layer;

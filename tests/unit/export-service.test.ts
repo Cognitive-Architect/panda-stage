@@ -699,6 +699,47 @@ describe('ExportService', () => {
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 5]);
   });
 
+  it('uses the helper for straight editorial cuts while retaining each occurrence and frame in output order', async () => {
+    const [primary, helper] = [0, 1].map(() => {
+      const renderer = Object.assign(new MemoryRenderer(), { supportsRawRgba: true });
+      renderer.renderFrame = async request => {
+        renderer.requests.push(request);
+        return { ...request, width: 2, height: 2, rgbaAttemptId: request.rgbaAttemptId!,
+          rgbaBytes: new Uint8Array(16).fill(request.frameIndex) };
+      };
+      return renderer;
+    });
+    const fs = new MemoryFileSystem();
+    const received: number[] = [];
+    const adapter = Object.assign(new MemoryMediaAdapter(fs), {
+      encodeRawVideoStream: vi.fn<NonNullable<FullProbeMediaAdapter['encodeRawVideoStream']>>(async (request, stream) => {
+        for await (const bytes of stream) for (let i = 0; i < bytes.length; i += 16) received.push(bytes[i]);
+        fs.stagingFiles.set(request.outputPath, 'encoded');
+      }),
+    });
+    adapter.result = { ...probeResult, width: 2, height: 2, frameCount: 96, durationSeconds: 4,
+      hasAudio: false, audioStreamCount: 0 };
+    const base = buildProject();
+    const shot = { ...base.shots[0]!, durationMs: 3000, dialogues: [], audioClips: [] };
+    const id = crypto.randomUUID();
+    const project = { ...base, shots: [shot], activeEditorialSequenceId: id, editorialSequences: [{
+      id, name: '两次出场', occurrences: [0, 500].map(start => ({ id: crypto.randomUUID(), shotId: shot.id,
+        sourceInMs: start, sourceOutMs: start + 2000 })),
+    }] };
+    const input = { candidate: { project, projectRoot: '/project', cameraMode: 'static',
+      renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    const service = new ExportService(primary!, fs, adapter, undefined, undefined, undefined, () => helper);
+    await service.startFormalExport(input, async () => undefined).completion;
+    expect(received).toEqual(Array.from({ length: 96 }, (_, i) => i));
+    expect(helper!.requests.length).toBeGreaterThan(0);
+    const requests = [...primary!.requests, ...helper!.requests].sort((a, b) => a.frameIndex - b.frameIndex);
+    expect(requests).toHaveLength(96);
+    expect(requests[48]).toMatchObject({ frameIndex: 48, shotLocalTimeMs: 500, timeMs: 2000 });
+    expect(helper!.releasedJobs).toHaveLength(1);
+  });
+
   it('bounds the raw sink at two 720p frames while consuming in capture order', async () => {
     const width = 1280;
     const height = 720;
