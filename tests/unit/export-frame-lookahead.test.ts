@@ -5,6 +5,11 @@ import { ExportFrameLookahead } from '../../src/main/services/export-frame-looka
 import type { FrameRenderer } from '../../src/main/services/ExportService';
 
 const frame = (frameIndex: number) => ({ jobId: 'movie', frameIndex, timeMs: frameIndex * 40 });
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { resolve, promise };
+}
 function fixture() {
   const controller = new AbortController();
   const renderFrame = vi.fn(async (request: ExportRenderFrameRequest) => ({
@@ -14,8 +19,51 @@ function fixture() {
   const worker: FrameRenderer = { loadProbe: vi.fn(), cancelJob: vi.fn(), releaseJob, renderFrame };
   const load = vi.fn(async () => {});
   const pair = new ExportFrameLookahead(worker, 'movie', controller.signal, load);
-  return { pair, renderFrame, load, releaseJob, controller };
+  return { pair, worker, renderFrame, load, releaseJob, controller };
 }
+
+it('starts the third frame on the free renderer while the second frame is still being drawn', async () => {
+  const { pair, worker, renderFrame } = fixture();
+  const primary = { ...worker, renderFrame: vi.fn(renderFrame.getMockImplementation()!) };
+  const wait = deferred();
+  const original = renderFrame.getMockImplementation()!;
+  renderFrame.mockImplementationOnce(async request => { await wait.promise; return original(request); });
+  await setImmediate();
+  expect((await pair.capture(frame(0), primary, frame(1))).frameIndex).toBe(0);
+  const second = pair.capture(frame(1), primary, frame(2));
+  await setImmediate();
+  expect(primary.renderFrame.mock.calls.map(([row]) => row.frameIndex)).toEqual([0, 2]);
+  expect(pair.holdsPrimary).toBe(true);
+  wait.resolve();
+  expect((await second).frameIndex).toBe(1);
+  expect((await pair.capture(frame(2), primary, frame(3))).frameIndex).toBe(2);
+  expect(pair.holdsPrimary).toBe(false);
+  expect((await pair.capture(frame(3), primary)).frameIndex).toBe(3);
+  expect(renderFrame.mock.calls.map(([row]) => row.frameIndex)).toEqual([1, 3]);
+  pair.close();
+});
+
+it('drains a predicted primary frame before retrying a failed helper on that renderer', async () => {
+  const { pair, worker, renderFrame } = fixture();
+  const wait = deferred();
+  const primaryReady = deferred();
+  const original = renderFrame.getMockImplementation()!;
+  const primary = { ...worker, renderFrame: vi.fn(async (request: ExportRenderFrameRequest) => {
+    if (request.frameIndex === 2) await primaryReady.promise;
+    return original(request);
+  }) };
+  await setImmediate();
+  renderFrame.mockImplementationOnce(async () => { await wait.promise; throw new Error('lost window'); });
+  await pair.capture(frame(0), primary, frame(1));
+  const next = pair.capture(frame(1), primary, frame(2));
+  wait.resolve();
+  await setImmediate();
+  expect(primary.renderFrame.mock.calls.map(([row]) => row.frameIndex)).toEqual([0, 2]);
+  primaryReady.resolve();
+  expect((await next).frameIndex).toBe(1);
+  expect(primary.renderFrame.mock.calls.map(([row]) => row.frameIndex)).toEqual([0, 2, 1]);
+  pair.close();
+});
 
 it('accepts a single future frame and falls back on a failed secondary draw without taking another slot', async () => {
   const { pair, renderFrame, releaseJob } = fixture();

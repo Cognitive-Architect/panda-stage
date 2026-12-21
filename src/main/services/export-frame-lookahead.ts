@@ -6,7 +6,8 @@ import type { FrameRenderer } from './ExportService';
 export class ExportFrameLookahead {
   private ready = false;
   private closed = false;
-  private pending?: { index: number; frame: Promise<ExportFrameReady | undefined> };
+  private pending?: { index: number; primary: boolean; frame: Promise<ExportFrameReady | undefined> };
+  private primaryReadback?: Promise<void>;
 
   constructor(private readonly worker: FrameRenderer, private readonly jobId: string,
     private readonly signal: AbortSignal, load: (renderer: FrameRenderer) => Promise<unknown>) {
@@ -21,13 +22,35 @@ export class ExportFrameLookahead {
     this.ready = !this.closed;
   }
 
-  offer(request: ExportRenderFrameRequest) {
+  get holdsPrimary() { return !!(this.pending?.primary || this.primaryReadback); }
+  drainPrimary() { return this.primaryReadback; }
+
+  /** On the turn that consumes the helper's result, the main window is free
+   * to start another drawing. The writer still receives one frame per turn. */
+  async capture(request: ExportRenderFrameRequest, primary: FrameRenderer, next?: ExportRenderFrameRequest) {
+    const onHelper = this.pending?.primary === false;
+    const ahead = this.take(request);
+    if (!ahead && this.primaryReadback) await this.primaryReadback;
+    this.signal.throwIfAborted();
+    const current = ahead ?? primary.renderFrame(request);
+    if (next) this.offer(next, onHelper ? primary : undefined);
+    const result = await current;
+    if (result) return result;
+    // Helper failure can race the following primary capture. Never schedule
+    // two simultaneous readbacks against the same window.
+    if (this.primaryReadback) await this.primaryReadback;
+    this.signal.throwIfAborted();
+    return primary.renderFrame(request);
+  }
+
+  offer(request: ExportRenderFrameRequest, primary?: FrameRenderer) {
     if (!this.ready || this.pending || this.closed) return;
-    const frame = this.worker.renderFrame(request).catch(() => {
+    const frame = (primary ?? this.worker).renderFrame(request).catch(() => {
       this.close();
       return undefined;
     });
-    this.pending = { index: request.frameIndex, frame };
+    if (primary) this.primaryReadback = frame.then(() => { this.primaryReadback = undefined; });
+    this.pending = { index: request.frameIndex, primary: !!primary, frame };
   }
 
   take(request: ExportRenderFrameRequest) {

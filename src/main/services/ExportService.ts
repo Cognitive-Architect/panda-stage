@@ -1856,7 +1856,7 @@ export class ExportService {
           frames: frames(),
           skipFrame: segments?.skip,
           needsFrame: !idle && rgbaAttemptId && !videoSupply && !project.activeEditorialSequenceId &&
-            rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? segments?.needsFrame : undefined,
+            rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES ? segments?.needsFrame : undefined,
           totalFrames: record.totalFrames,
           // A small second frame can render while the sink consumes the
           // first. Never queue more raw payload than the single-HD-frame budget.
@@ -2678,7 +2678,7 @@ export class ExportService {
           reusedVisualFrames += 1;
         } else {
           previousStill = undefined;
-          const turn = activeVideoSupply || active.idleProgress ? undefined : schedule?.beforeCapture?.();
+          const turn = activeVideoSupply || active.idleProgress || lookahead?.holdsPrimary ? undefined : schedule?.beforeCapture?.();
           if (turn) { await turn; rendererLoaded = false; }
           if (!rendererLoaded) {
             await ensureRendererLoaded();
@@ -2686,21 +2686,18 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          const ahead = lookahead?.take(request);
-          const capturing = ahead ? ahead.then(result => {
-            this.throwIfCancelled(active);
-            return result ?? this.renderer.renderFrame(request);
-          }) : this.renderer.renderFrame(request);
-          if (!ahead && lookahead && nextFrame && 'shotId' in nextFrame && nextFrame.shotId === request.shotId &&
+          let prediction: ExportRenderFrameRequest | undefined;
+          if (lookahead && nextFrame && 'shotId' in nextFrame && nextFrame.shotId === request.shotId &&
               schedule?.needsFrame?.(nextFrame.frameIndex) && !this.foregroundRequest) {
             const next = nextFrame as ProjectFrameScheduleEntry;
             const key = schedule.visualReuse?.keyFor(next.shotId, next.shotLocalTimeMs);
             // Durable images, holds and warm poses use their usual cache lookup.
             if (!key || (key.startsWith('local:') && key !== heldKey && !schedule.visualReuse?.read(key))) {
-              lookahead.offer({ ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
-                shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs });
+              prediction = { ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
+                shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs };
             }
           }
+          const capturing = lookahead ? lookahead.capture(request, this.renderer, prediction) : this.renderer.renderFrame(request);
           if (project && activeVideoSupply && nextFrame && 'shotId' in nextFrame && typeof nextFrame.shotId === 'string' &&
               'shotLocalTimeMs' in nextFrame && typeof nextFrame.shotLocalTimeMs === 'number') {
             const nextShot = videoShots?.get(nextFrame.shotId);
@@ -2805,6 +2802,7 @@ export class ExportService {
       throw error;
     } finally {
       lookahead?.close();
+      await lookahead?.drainPrimary();
       await activeVideoSupply?.stopReadAhead();
     }
 
