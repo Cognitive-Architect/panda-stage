@@ -326,7 +326,8 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
     const shotId = idOf(path[1]), layerId = idOf(path[3]);
     if (!layerId || fieldOf(path[2]) !== 'layers' || !receipt.artworkVersions?.some(row => row.shotId === shotId)) return undefined;
     if (fieldOf(path[4]) === 'characterAppearance' || fieldOf(path[4]) === 'shotMotion' &&
-      fieldOf(path[5]) === 'adaptiveBasis' && fieldOf(path[6]) === 'parts') return ownerKey(shotId!, 'artwork', layerId);
+      (path.length === 5 || fieldOf(path[5]) === 'adaptiveBasis' && fieldOf(path[6]) === 'parts'))
+      return ownerKey(shotId!, 'artwork', layerId);
     return undefined;
   };
   const coupling = (change: Change) => scopedIds.get(change) ?? (groupFor(change, receipt).kind === 'shared'
@@ -347,7 +348,7 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
     if (protectedPaths.length) return { project: current, conflicts: protectedPaths, applied: [] };
     const inverse = invertRehearsalChanges(items);
     return applyRehearsalChanges(current, receipt.artworkVersions?.length
-      ? inverse.map(change => rebaseRecordedArtworkInverse(current, change, receipt.artworkVersions!)) : inverse, {
+      ? inverse.map(change => rebaseRecordedArtworkInverse(current, change, receipt.artworkVersions!, inverse)) : inverse, {
       requireSemanticBaseline: true, allowSharedDefinitions: receipt.sharedScope, allowSharedScenes: receipt.sharedScope,
     });
   };

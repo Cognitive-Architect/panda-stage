@@ -7,11 +7,15 @@ import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime, LayerService, ProjectSchema, resolveLayerVisualParts, ShotService, type Project } from '../../src/domain';
 import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
+import { planShotArtworkReturn } from '../../src/domain/services/ShotArtworkReturnService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { prepareDirectorReview, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
+import { applyDesktopBoneKey } from '../../src/renderer/shell/desktopAutomationTimeline';
+import { DirectorReceiptSchema } from '../../src/shared/desktop-automation-director-api';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -426,3 +430,73 @@ it('fits a sleeve and three named hand variants on one existing rig and reverses
     await rm(directory, { recursive: true, force: true });
   }
 }, 45_000);
+
+it('reverses the first fitted shoulder key and hand artwork after reopening with later head edits', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-first-fit-inverse-'));
+  try {
+    const projects = new ProjectService();
+    const native = await projects.createAt(directory, '首个动作', { name: '首个动作' });
+    const { project, shotId, input } = appearanceTurnFixture();
+    const layerId = input.layerId;
+    const readLayer = (value: Project) => value.shots.find(row => row.id === shotId)!.layers.find(row => row.id === layerId)!;
+    const owner = readLayer(project).source;
+    const actor = owner.kind === 'character' && project.characters.find(row => row.id === owner.characterId);
+    if (!actor || actor.mode !== 'adaptive-parts') throw new Error('Expected a native adaptive rig.');
+    const hand = actor.bones!.find(bone => bone.id === input.grip.handBoneId)!;
+    const shoulderId = hand.parentBoneId!, headId = input.look.headBoneId;
+    const sleevePart = actor.parts[1]!.partId, handPart = hand.partId!, facePart = actor.parts[0]!.partId;
+    const prior = project.assets.find(asset => asset.id === IDS.assetChar);
+    if (prior?.kind !== 'image') throw new Error('Expected native original artwork.');
+    const versions = await Promise.all(['旧画稿', '新袖口', '新手势', '后来修脸'].map(async (name, index) => {
+      const id = index ? randomUUID() : prior.id, relativePath = 'assets/' + id + '.png';
+      const bytes = encodeRgbaPng({ width: prior.width, height: prior.height,
+        data: Uint8Array.from({ length: prior.width * prior.height * 4 }, (_, i) => i % 4 === 3 ? 255 : index * 37 + 43) });
+      await writeFile(path.join(native.projectRoot, relativePath), bytes);
+      return { ...prior, name, id, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
+    }));
+    const [original, sleeve, replacement, face] = versions;
+    const before = ProjectSchema.parse({ ...project, id: native.project.id,
+      assets: [...project.assets.filter(asset => asset.id !== prior.id), ...versions],
+      shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === layerId ? {
+        ...layer, shotMotion: undefined,
+      } : layer) })),
+    });
+    const key = (base: Project, boneId: string, timeMs: number, angle: number) => applyDesktopBoneKey(base, {
+      name: 'character.bone.keyframe', shotId, layerId, boneId, edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': angle } },
+    }).project;
+    const art = (base: Project, partId: string, replacementAssetId: string) => planShotArtworkReturn(base, {
+      originalAssetId: original!.id, replacementAssetId, targets: [{ layerId, partId }],
+    }, shotId).project;
+    const fitted = key(art(art(before, sleevePart, sleeve!.id), handPart, replacement!.id), shoulderId, 500, 18);
+    const receipt = DirectorReceiptSchema.parse(JSON.parse(JSON.stringify({
+      ...prepareDirectorReview(before, fitted, [shotId], '首个肩键与手部试装'),
+      artworkVersions: [sleeve!, replacement!].map(asset => ({ shotId,
+        before: { id: original!.id, sha256: original!.sha256 }, after: { id: asset.id, sha256: asset.sha256 },
+      })),
+    })));
+    expect(receipt.changes).toContainEqual(expect.objectContaining({ path: [
+      { field: 'shots' }, { id: shotId }, { field: 'layers' }, { id: layerId }, { field: 'shotMotion' },
+    ] }));
+    const retouchFace = (value: Project) => planCharacterAppearance(value, { characterId: actor.id,
+      scope: { kind: 'instance', shotId, layerId }, choices: [{ slot: { kind: 'part', partId: facePart }, assetId: face!.id }],
+    }).project;
+    const groups = [{ shotId, kind: 'content' as const }];
+    for (const withHeadTrack of [false, true]) {
+      const edited = retouchFace(fitted);
+      const manual = withHeadTrack ? key(edited, headId, 750, 9) : edited;
+      await projects.save(native.projectRoot, manual);
+      const reopened = (await projects.openReadOnly(native.projectRoot)).project;
+      const inverse = reverseDirectorReview(reopened, receipt, groups);
+      expect(inverse.conflicts).toEqual([]);
+      const expected = withHeadTrack ? retouchFace(key(before, headId, 750, 9)) : retouchFace(before);
+      expect(readLayer(inverse.project)).toEqual(readLayer(expected));
+      await projects.save(native.projectRoot, inverse.project);
+      const restored = (await projects.openReadOnly(native.projectRoot)).project;
+      expect(readLayer(restored)).toEqual(readLayer(expected));
+    }
+    const conflicting = retouchFace(key(fitted, shoulderId, 500, 27));
+    const denied = reverseDirectorReview(conflicting, receipt, groups);
+    expect(denied.conflicts).not.toHaveLength(0);
+    expect(denied.project).toBe(conflicting);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
