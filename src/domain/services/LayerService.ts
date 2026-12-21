@@ -2949,6 +2949,33 @@ export class LayerService {
     );
   }
 
+  setVisibilityAtTime(project: Project, shotId: string, layerId: string, requestedMs: number, visible: boolean): Project {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    if (layer.source.kind === 'control') throw new Error('控制层没有可显示的画面。');
+    const timeMs = resolveTimelineFrameTime(requestedMs, shot.durationMs);
+    if (timeMs === undefined || timeMs >= shot.durationMs) throw new Error('请选择镜头内的画格。');
+    const previous = shot.timelineEvents.find(row => row.type === 'visibility' && row.layerId === layerId && row.startMs === timeMs);
+    if (previous?.type === 'visibility' && previous.visible === visible) return project;
+    const event: TimelineEvent = { id: previous?.id ?? this.createId(), type: 'visibility', layerId,
+      startMs: timeMs, endMs: timeMs, visible, switchClock: 'frame' };
+    return this.replaceShot(project, { ...shot, timelineEvents: previous
+      ? shot.timelineEvents.map(row => row.id === previous.id ? event : row)
+      : [...shot.timelineEvents, event] });
+  }
+
+  removeVisibilityEvent(project: Project, shotId: string, layerId: string, eventId: string): Project {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    const entry = shot.timelineEvents.find(row => row.id === eventId);
+    if (entry?.type !== 'visibility' || entry.layerId !== layerId) throw new Error('该图层上找不到指定的显隐帧。');
+    return this.replaceShot(project, { ...shot, timelineEvents: shot.timelineEvents.filter(row => row !== entry) });
+  }
+
   setFlipAtTime(project: Project, shotId: string, layerId: string, requestedMs: number, flipped: boolean): Project {
     const shot = this.shot(project, shotId);
     this.assertEditable(shot, shot.layers[this.layerIndex(shot, layerId)]!);

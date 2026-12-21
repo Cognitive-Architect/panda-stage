@@ -712,6 +712,15 @@ export class LayerStore {
     this.editShot((project, shotId) => this.service.updateLayerAppearance(project, shotId, layerId, { visible }), '图层显隐');
   }
 
+  setVisibleAtTime(layerId: string, timeMs: number, visible: boolean): void {
+    this.editShot((project, shotId) => this.service.setVisibilityAtTime(project, shotId, layerId, timeMs, visible),
+      visible ? '从此帧显示' : '从此帧隐藏');
+  }
+
+  removeVisibilityEvent(layerId: string, eventId: string): void {
+    this.editShot((project, shotId) => this.service.removeVisibilityEvent(project, shotId, layerId, eventId), '删除此帧显隐');
+  }
+
   rename(layerId: string, name: string): void {
     this.editShot((project, shotId) => this.service.renameContentLayers(project, shotId, new Map([[layerId, name]])), '重命名图层');
   }

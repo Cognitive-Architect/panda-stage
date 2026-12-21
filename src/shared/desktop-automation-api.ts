@@ -794,6 +794,8 @@ const layerTemporalEditStep = z.strictObject({ name: z.literal('layer.temporal.e
     z.strictObject({ kind: z.literal('expression.set'), timeMs: TimeMsSchema, expressionId: z.uuid() }),
     z.strictObject({ kind: z.literal('expression.remove'), eventId: z.uuid() }),
     z.strictObject({ kind: z.literal('flip.set'), timeMs: TimeMsSchema, flipped: z.boolean() }),
+    z.strictObject({ kind: z.literal('visibility.set'), timeMs: TimeMsSchema, visible: z.boolean() }),
+    z.strictObject({ kind: z.literal('visibility.remove'), eventId: z.uuid() }),
     z.strictObject({ kind: z.literal('graphic-frame.set'), timeMs: TimeMsSchema, animationId: z.uuid(), sourceFrameIndex: TimeMsSchema }),
     z.strictObject({ kind: z.literal('graphic-frame.remove'), timeMs: TimeMsSchema, animationId: z.uuid(), eventId: z.uuid() }),
     z.strictObject({ kind: z.literal('graphic-playback.sync'), timeMs: TimeMsSchema, endMs: TimeMsSchema, animationId: z.uuid(),

@@ -26,6 +26,29 @@ function open(project: Project) {
 
 afterEach(() => editorProjectStore.clear());
 
+it('switches props exactly on their entry and exit frames without changing scale or base visibility', () => {
+  const base = buildProject();
+  const { edit } = open(base);
+  const change = (data: object, layerId = IDS.layerAsset) =>
+    edit({ name: 'layer.temporal.edit', shotId: IDS.shot, layerId, edit: data });
+  const set = (timeMs: number, visible: boolean) => change({ kind: 'visibility.set', timeMs, visible });
+  const read = (timeMs: number) => evaluateShotAtTime(projectNow().shots[0]!, timeMs, projectNow()).layers
+    .find(layer => layer.id === IDS.layerAsset)!.visible;
+  expect(change({ kind: 'visibility.set', timeMs: 0, visible: false }, IDS.layerBg)).toMatchObject({ ok: false });
+  expect(set(0, false)).toMatchObject({ ok: true, data: { visible: false } });
+  expect(set(375, true)).toMatchObject({ ok: true });
+  expect(set(625, false)).toMatchObject({ ok: true });
+  expect(set(625, false)).toMatchObject({ ok: true, data: { changed: false } });
+  expect([0, 333, 375, 583, 625].map(read)).toEqual([false, false, true, true, false]);
+  expect(layerNow(IDS.layerAsset)).toEqual(base.shots[0]!.layers.find(l => l.id === IDS.layerAsset));
+  const last = projectNow().shots[0]!.timelineEvents.find(e => e.layerId === IDS.layerAsset && e.type === 'visibility' && e.startMs === 625)!;
+  expect(change({ kind: 'visibility.remove', eventId: last.id }, IDS.layerChar)).toMatchObject({ ok: false });
+  expect(change({ kind: 'visibility.remove', eventId: last.id })).toMatchObject({ ok: true });
+  expect(read(625)).toBe(true);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(read(625)).toBe(false);
+});
+
 it.each([false, true])('pins different contact points through a rotating off-centre controller in one undo (mirror %s)', flipX => {
   const service = new LayerService();
   const actor = service.updateTransform(buildProject(), IDS.shot, IDS.layerChar,
