@@ -3530,7 +3530,7 @@ it.each(['direct part', 'nested Graphic'] as const)('keeps restricted %s artwork
 
 it('checks packaged artwork against version-specific transfer decisions', async () => {
   const { checkPackagedImageTransfer, sealReviewedLibraryMedia } = await import('../../src/main/services/resource-library-review-seal');
-  const source = await createSourceFixture(await makeTempDir('panda-package-artwork-decision-'));
+  const source = await createSourceFixture(await realpath(await makeTempDir('panda-package-artwork-decision-')));
   const image = source.sourceProject.assets.find(asset => asset.id === source.propAssetId)!;
   const other = source.sourceProject.assets.find(asset => asset.id === source.bgAssetId)!;
   const project = recordPartSourceEvidence(source.sourceProject, image.id, image.sha256!, {
