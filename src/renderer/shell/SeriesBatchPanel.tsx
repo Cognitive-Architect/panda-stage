@@ -31,7 +31,14 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const visible = rows.slice(0, count);
   const [receipt, setReceipt] = useState<SeriesBatchReceipt>();
   const receiptRef = useRef(receipt);
-  receiptRef.current = receipt;
+  const receiptClock = useRef({ issued: 0, applied: 0 });
+  function applyReceipt(value: SeriesBatchReceipt, order: number) {
+    if (order < receiptClock.current.applied) return false;
+    receiptClock.current.applied = order;
+    receiptRef.current = value;
+    setReceipt(value);
+    return true;
+  }
   const handoffRequest = useRef(0);
   const [handoff, setHandoff] = useState<{ stamp: string; value: SeriesEpisodeTakeover }>();
   const [editing, setEditing] = useState<SeriesEpisodeEditing>();
@@ -44,14 +51,15 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const draftPlanInput = JSON.stringify([count, visible, brief, directory, defaults, template.templateRoot, template.series?.spec.versionId]);
   const [continuation, setContinuation] = useState<{ value: Extract<SeriesBatchAction, { kind: 'continue' }>['value'];
     result: SeriesContinuePreview; draftKey: string }>();
-  async function invoke(action: SeriesBatchAction) {
-    setBusy(true); setIssue('');
+  async function invoke(action: SeriesBatchAction, background = false) {
+    const order = ++receiptClock.current.issued;
+    if (!background) { setBusy(true); setIssue(''); }
     if (action.kind === 'continue' || action.kind === 'recover' || action.kind === 'submit') {
       handoffRequest.current += 1;
       setHandoff(undefined);
     }
     const handoffQuery = action.kind === 'takeover' ? {
-      serial: ++handoffRequest.current, stamp: seriesHandoffStamp(receipt, action.episodeId),
+      serial: ++handoffRequest.current, stamp: seriesHandoffStamp(receiptRef.current, action.episodeId),
     } : undefined;
     try {
       const response = await window.pandaStage.project.seriesProduction(action);
@@ -75,9 +83,12 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
               staleHandoff();
               return;
             }
-            if (exact && seriesHandoffQuotaMatches(receiptRef.current, exact.value)) setHandoff(exact);
-            else {
+            if (exact && seriesHandoffQuotaMatches(receiptRef.current, exact.value)) {
+              receiptClock.current.applied = Math.max(order, receiptClock.current.applied);
+              setHandoff(exact);
+            } else {
               setHandoff(undefined);
+              const refreshOrder = ++receiptClock.current.issued;
               const refreshed = await window.pandaStage.project.seriesProduction({ kind: 'status', batchId: action.batchId });
               if (handoffQuery.serial !== handoffRequest.current) return;
               if (seriesHandoffStamp(receiptRef.current, action.episodeId) !== handoffQuery.stamp) {
@@ -88,7 +99,10 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
                 setIssue('接手记录已变化，未能更新批次，请重新核对。');
                 return;
               }
-              setReceipt(refreshed.value);
+              if (!applyReceipt(refreshed.value, refreshOrder)) {
+                staleHandoff();
+                return;
+              }
               const latest = exactSeriesHandoff(refreshed.value, action, response.value);
               if (exact && latest && seriesHandoffQuotaMatches(refreshed.value, latest.value)) {
                 setHandoff(latest);
@@ -98,21 +112,23 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           }
         }
         else {
-          if (action.kind === 'submit' || action.kind === 'status' && receipt?.batchId !== action.batchId) {
+          const previousBatchId = receiptRef.current?.batchId;
+          if (!applyReceipt(response.value, order)) return;
+          if (action.kind === 'submit' || action.kind === 'status' && previousBatchId !== action.batchId) {
             setPreviewPlan(undefined); setSavedPlan(undefined);
           }
-          setReceipt(response.value);
         }
         return response.value;
       }
-      setIssue(response.message);
-    } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
+      if (!background || order >= receiptClock.current.applied) setIssue(response.message);
+    } catch (error) {
+      if (!background || order >= receiptClock.current.applied) setIssue(error instanceof Error ? error.message : String(error));
+    } finally { if (!background) setBusy(false); }
   }
   const running = receipt?.episodes.some(row => row.state === 'running' || row.state === 'pending');
   useEffect(() => {
     if (!running || !receipt || !expanded) return;
-    const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }), 900);
+    const poll = window.setTimeout(() => void invoke({ kind: 'status', batchId: receipt.batchId }, true), 900);
     return () => window.clearTimeout(poll);
   }, [receipt, running, expanded]);
   const handoffValue = handoff && handoff.stamp === seriesHandoffStamp(receipt, handoff.value.episodeId)
