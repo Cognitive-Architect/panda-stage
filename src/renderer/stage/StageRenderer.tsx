@@ -47,6 +47,7 @@ import {
 import { SubtitleRenderer, SubtitleStack } from '../features/subtitles/SubtitleRenderer';
 import {
   createStageCompositeCacheSignature,
+  needsCompositeRaster,
   shouldReuseStageCompositeCache,
 } from './compositeCacheSignature';
 import {
@@ -1222,11 +1223,7 @@ export function StageRenderer({
                 y={render.y}
               >
                 <PersistentStageParts
-                  composite={
-                    layer.visual.kind === 'composite-character' ||
-                    layer.visual.kind === 'adaptive-parts-character' ||
-                    layer.visual.kind === 'composition'
-                  }
+                  composite={needsCompositeRaster(layer.visual.kind, render.opacity, directOutput)}
                   effects={layerEffectPreview?.shotId === displayModel!.shotId &&
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
                   effectStack={layer.visual.adjustedEffects ?? layer.effectStack}
