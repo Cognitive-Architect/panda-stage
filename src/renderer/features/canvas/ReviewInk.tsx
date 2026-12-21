@@ -151,7 +151,7 @@ export function ReviewInk({ shot, snapshot, instanceId, timeMs, camera, transfor
       </>}
       {current && <>
         <input key={current.id + ':' + (current.text ?? '')} aria-label="批注内容" placeholder="写批注" maxLength={500}
-          title={`第 ${frameIndexForTimeMs(current.timeMs) + 1} 帧 ${current.target?.name ?? ''}`}
+          title={`第 ${frameIndexForTimeMs(current.timeMs)} 帧 ${current.target?.name ?? ''}`}
           defaultValue={current.text} onKeyDown={event => {
             if (isImeComposingEvent(event.nativeEvent)) return;
             if (event.key === 'Enter' || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's')) {
