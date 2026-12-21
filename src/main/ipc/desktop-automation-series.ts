@@ -1250,7 +1250,7 @@ export function createDesktopAutomationSeries(options: {
     return tail === precedingWrites ? latest.series.find(item => item.id === seriesId) : undefined;
   }
 
-  async function searchPerformances(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'search-performances' }>) {
+  async function searchPerformances(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'search-performances' }>): Promise<DesktopAutomationResult> {
     const target = inSeries.episodes.find(row => row.episodeId === command.episodeId);
     if (!target || (await verify(target)).status !== 'verified') return reject('请选择可核对的已关联分集。');
     const fold = (text: string) => text.normalize('NFKC').toLowerCase();
@@ -1351,7 +1351,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
-    workbench?: WorkbenchPerformanceScope) {
+    workbench?: WorkbenchPerformanceScope): Promise<DesktopAutomationResult> {
     const selected = command.occurrence;
     const seriesId = inSeries.id;
     if (command.timeMs < selected.startMs || command.timeMs >= selected.endMs)
@@ -1478,7 +1478,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>,
-    rejectionCandidates?: Map<string, { key: string; witnesses: string[] }>) {
+    rejectionCandidates?: Map<string, { key: string; witnesses: string[] }>): Promise<DesktopAutomationResult> {
     const current = series.episodes.find(item => item.episodeId === command.episodeId);
     if ((command.episodeId || command.openingShotId) && !current) return reject('The requested episode is not linked.');
     const previous = current ? series.episodes.filter(item => item.episodeId !== current.episodeId && item.story.end <= (command.storyTime ?? current.story.start))
