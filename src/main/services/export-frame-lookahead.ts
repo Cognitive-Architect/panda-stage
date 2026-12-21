@@ -13,6 +13,21 @@ export function scheduleFrameHelper(acquire: () => FrameRenderer | undefined, pr
   };
 }
 
+/** Overlap auxiliary startup with the primary load and segment planning. */
+export function startFrameHelpers(options: {
+  jobId: string; signal: AbortSignal; primary: FrameRenderer; remaining: number; fps: number;
+  acquire: (slot: 1 | 2) => FrameRenderer | undefined;
+  load: (renderer: FrameRenderer) => Promise<unknown>;
+}) {
+  if (options.signal.aborted) return;
+  const lookup = (slot: 1 | 2) => scheduleFrameHelper(
+    () => options.acquire(slot), options.primary, options.fps,
+  )(options.remaining);
+  const worker = lookup(1);
+  if (!worker) return;
+  return new ExportFrameLookahead(worker, options.jobId, options.signal, options.load, lookup(2));
+}
+
 interface Prediction {
   index: number;
   renderer: FrameRenderer;

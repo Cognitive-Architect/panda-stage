@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import type { ExportRenderFrameRequest } from '../../src/shared/export-types';
-import { ExportFrameLookahead, scheduleFrameHelper } from '../../src/main/services/export-frame-lookahead';
+import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from '../../src/main/services/export-frame-lookahead';
 import type { FrameRenderer } from '../../src/main/services/ExportService';
 
 const frame = (frameIndex: number) => ({ jobId: 'movie', frameIndex, timeMs: frameIndex * 40 });
@@ -21,6 +21,26 @@ function fixture() {
   const pair = new ExportFrameLookahead(worker, 'movie', controller.signal, load);
   return { pair, worker, renderFrame, load, releaseJob, controller };
 }
+
+it('starts eligible windows together before drawing and retires them if cancelled during planning', async () => {
+  const controller = new AbortController(), init = deferred();
+  const primary: FrameRenderer = { loadFormal: vi.fn(), loadProbe: vi.fn(), renderFrame: vi.fn(),
+    cancelJob: vi.fn(), visualCacheIdentity: 'stable', supportsRawRgba: true };
+  const workers = [1, 2].map(() => ({ ...primary, prepareJob: vi.fn(() => init.promise), releaseJob: vi.fn() }));
+  const acquire = vi.fn((index: 1 | 2) => workers[index - 1]);
+  const load = vi.fn(async () => {});
+  const options = { primary, signal: controller.signal, jobId: 'movie', fps: 24, acquire, load };
+  expect(startFrameHelpers({ ...options, remaining: 21 })).toBeUndefined();
+  expect(acquire).not.toHaveBeenCalled();
+  const group = startFrameHelpers({ ...options, remaining: 120 });
+  for (const worker of workers) expect(worker.prepareJob).toHaveBeenCalledTimes(1);
+  controller.abort();
+  init.resolve();
+  await setImmediate();
+  group?.close();
+  for (const worker of workers) expect(worker.releaseJob).toHaveBeenCalledExactlyOnceWith('movie');
+  expect(load).not.toHaveBeenCalled();
+});
 
 it('reconsiders a busy machine after two seconds of footage, without starting another renderer for the tail', () => {
   const helper: FrameRenderer = { loadFormal: vi.fn(), loadProbe: vi.fn(), renderFrame: vi.fn(),

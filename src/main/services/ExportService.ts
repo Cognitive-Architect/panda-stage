@@ -1,5 +1,5 @@
 import { mapProjectTime } from '../../domain/selectors/projectTime';
-import { ExportFrameLookahead, scheduleFrameHelper } from './export-frame-lookahead';
+import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
 import { trackDrawingProgress } from './drawing-progress';
 import { hasSimpleEditorialCuts } from '../../shared/stage/direct-export-viewport';
 import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-delivery';
@@ -1558,6 +1558,7 @@ export class ExportService {
     let jobDirectory: string | null = null;
     let finalOutputStagingPath: string | null = null;
     let rendererPrepared = false;
+    let startingHelpers: ExportFrameLookahead | undefined;
     let pipe: PassThrough | undefined;
     let pipeCompletion: Promise<void> | undefined;
     let pipeError: unknown;
@@ -1804,6 +1805,26 @@ export class ExportService {
         }
       }
       this.throwIfCancelled(active);
+      const loadDrawing = (renderer = this.renderer) =>
+        renderer.loadFormal!({
+          jobId: active.jobId, project,
+          ...(range ? { initialSourceTimeMs: range.startMs } : {}),
+          ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
+          cameraMode: input.candidate.cameraMode,
+          renderSettings: input.candidate.renderSettings,
+          ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
+          ...(solidClear ? { solidClear: true } : {}),
+          ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
+          media: ExportService.formalImageMedia(input.media),
+        });
+      if (!restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
+          this.drawingHelper && rgbaAttemptId && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES &&
+          process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 !== '0' && adapter.encodeIndependentMp4Segment) {
+        startingHelpers = startFrameHelpers({
+          primary: this.renderer, signal, jobId: active.jobId, fps: settings.fps, remaining: record.totalFrames,
+          acquire: slot => this.drawingHelper?.(project, slot), load: loadDrawing,
+        });
+      }
       if (!restoredVideo && !rendererPrepared) {
         await this.renderer.prepareJob?.('formal');
         rendererPrepared = true;
@@ -1882,22 +1903,11 @@ export class ExportService {
           ...input.candidate.renderSettings,
         },
         renderDirectory,
-        (renderer = this.renderer) =>
-          renderer.loadFormal!({
-            jobId: active.jobId,
-            project: input.candidate.project,
-            ...(range ? { initialSourceTimeMs: range.startMs } : {}),
-            ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
-            cameraMode: input.candidate.cameraMode,
-            renderSettings: input.candidate.renderSettings,
-            ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
-            ...(solidClear ? { solidClear: true } : {}),
-            ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
-            media: ExportService.formalImageMedia(input.media),
-          }),
+        loadDrawing,
         project,
         {
           frames: frames(),
+          startingHelpers: segments ? startingHelpers : undefined,
           skipFrame: segments?.skip,
           // Straight cuts have no per-frame reuse. The helper loads the same
           // frozen sequence and resolves the occurrence at the new source time.
@@ -1992,6 +2002,8 @@ export class ExportService {
           }
         }
       }
+      startingHelpers?.close();
+      startingHelpers = undefined;
       if (!restoredVideo && !segmented && !idleFrameResume && idleShotPrefix && checkpoint?.trackOnly && !h264Encoder) {
         idleFrameResume = idleShotPrefix;
         checkpoint = await openCheckpoint();
@@ -2268,6 +2280,7 @@ export class ExportService {
       );
     } finally {
       try {
+        startingHelpers?.close();
         if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
       } finally {
         this.clearActiveJob(active);
@@ -2533,6 +2546,7 @@ export class ExportService {
       idleFrameResume?: number;
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       needsFrame?: (frameIndex: number) => boolean;
+      startingHelpers?: ExportFrameLookahead;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -2605,7 +2619,7 @@ export class ExportService {
     let checkExtra = helperFor(2);
     let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] = 'full';
     if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
-    let lookahead: ExportFrameLookahead | undefined;
+    let lookahead = schedule?.startingHelpers;
     let rendererLoaded = schedule?.skipLoad === true;
     const ensureRendererLoaded = async () => {
       record.phase = 'preparing';
