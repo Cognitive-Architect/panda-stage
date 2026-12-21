@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, mkdir, open, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { MainProjectAssetReader } from '../services/ExportPreparationService';
@@ -8,7 +8,7 @@ import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordin
 import { ProjectService } from '../services/ProjectService';
 import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import type { Asset } from '../../domain/models/asset';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -316,27 +316,33 @@ export function createRehearsalDraftStore(userData: string) {
       const value = RehearsalPendingAdoptionSchema.parse(input);
       if (projectId !== value.projectId) throw new Error('Pending rehearsal requirements belong to another project.');
       const file = await pendingAdoptionFile(projectId, root, value.source.candidateId, value.source.candidateVersion);
-      const payload = JSON.stringify(value);
-      if (Buffer.byteLength(payload) > MAX_PENDING_ADOPTION_BYTES) throw new Error('Pending rehearsal requirements exceed the storage budget.');
       return writes.runExclusive(path.dirname(file), async () => {
         // A newly retained draft already carries the renderer's guard. Only
         // bridge older saved copies; unretained failed attempts own no file.
         if (!await hasExactDraft(projectId, root, path.dirname(file), value)) return;
+        const prior = await readPendingAdoption(file);
+        if (prior && (prior.projectId !== projectId || !isDeepStrictEqual(prior.source, value.source) ||
+            !isDeepStrictEqual(prior.shotIds, value.shotIds) ||
+            !isDeepStrictEqual(retainedAdoptionRequirements(prior.adoptionGate), retainedAdoptionRequirements(value.adoptionGate)) ||
+            prior.adoptionGate.deferred && value.adoptionGate.deferred &&
+              !isDeepStrictEqual(prior.adoptionGate.deferred, value.adoptionGate.deferred))) {
+          throw new Error('Pending rehearsal requirements no longer match this candidate.');
+        }
+        const aggregate = extendRehearsalAdoptionProof(prior?.adoptionGate, value.adoptionGate.proof);
+        if (aggregate.conflict) throw new Error('Previously verified rehearsal audio or action no longer matches.');
+        const gate = { ...value.adoptionGate, proof: aggregate.proof, deferred: prior?.adoptionGate.deferred ?? value.adoptionGate.deferred };
+        const settled = RehearsalPendingAdoptionSchema.parse({ ...value, adoptionGate: gate });
+        if (isDeepStrictEqual(prior, settled)) return;
+        const payload = JSON.stringify(settled);
+        if (Buffer.byteLength(payload) > MAX_PENDING_ADOPTION_BYTES) throw new Error('Pending rehearsal requirements exceed the storage budget.');
         await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         const temp = file + '.' + randomUUID() + '.tmp';
         const handle = await open(temp, 'wx', 0o600);
         try {
           try { await handle.writeFile(payload); await handle.sync(); }
           finally { await handle.close(); }
-          await link(temp, file).catch(async error => {
-            if (error?.code !== 'EEXIST') throw error;
-            const prior = await readPendingAdoption(file);
-            if (!prior || prior.projectId !== projectId || !isDeepStrictEqual(prior.source, value.source) ||
-                !isDeepStrictEqual(prior.shotIds, value.shotIds) ||
-                !isDeepStrictEqual(retainedAdoptionRequirements(prior.adoptionGate), retainedAdoptionRequirements(value.adoptionGate))) {
-              throw new Error('Pending rehearsal requirements no longer match this candidate.');
-            }
-          });
+          if (prior) await rename(temp, file);
+          else await link(temp, file);
         } finally { await unlink(temp).catch(() => undefined); }
       });
     },
@@ -344,9 +350,8 @@ export function createRehearsalDraftStore(userData: string) {
       const file = await filename(projectId, root, id);
       return writes.runExclusive(path.dirname(file), async () => {
         const draft = await store.inspect(projectId, root, id);
-        if (draft.adoptionGate?.proof) return draft;
-        // Recover only the latest evidence for the exact retained source; a
-        // later guard is never allowed to supply edits, shots or media.
+        // Merge only evidence for the exact retained source; a later guard
+        // cannot supply edits, shots or media, or erase earlier audio proof.
         const { source } = draft;
         const canonical = draft.id === source.candidateId ? draft : await store.get(projectId, root, source.candidateId).catch(error => {
           if (error?.code === 'ENOENT') return undefined;
@@ -356,11 +361,19 @@ export function createRehearsalDraftStore(userData: string) {
         const exact = (record: NonNullable<typeof canonical> | NonNullable<typeof pending>) => record.projectId === projectId &&
           isDeepStrictEqual(record.source, source) && isDeepStrictEqual(record.shotIds, draft.shotIds);
         if (pending && !exact(pending)) throw new Error('Pending rehearsal requirements no longer match this candidate.');
-        const fallback = canonical?.retainedForConfirmation && exact(canonical) && canonical.adoptionGate || pending?.adoptionGate;
-        if (!fallback || draft.adoptionGate && (!isDeepStrictEqual(retainedAdoptionRequirements(draft.adoptionGate),
-              retainedAdoptionRequirements(fallback)) ||
-            draft.adoptionGate.deferred && !isDeepStrictEqual(draft.adoptionGate.deferred, fallback.deferred))) return draft;
-        return RehearsalDraftSchema.parse({ ...draft, adoptionGate: fallback });
+        let gate = draft.adoptionGate;
+        for (const other of [pending?.adoptionGate, canonical?.retainedForConfirmation && exact(canonical) ? canonical.adoptionGate : undefined]) {
+          if (!other) continue;
+          if (!gate) { gate = other; continue; }
+          if (!isDeepStrictEqual(retainedAdoptionRequirements(gate), retainedAdoptionRequirements(other)) ||
+              gate.deferred && other.deferred && !isDeepStrictEqual(gate.deferred, other.deferred)) {
+            throw new Error('Retained rehearsal requirements no longer match this candidate.');
+          }
+          const aggregate = extendRehearsalAdoptionProof(gate, other.proof);
+          if (aggregate.conflict) throw new Error('Previously verified rehearsal audio or action no longer matches.');
+          gate = { required: gate.required ?? other.required, proof: aggregate.proof, deferred: gate.deferred ?? other.deferred };
+        }
+        return gate === draft.adoptionGate ? draft : RehearsalDraftSchema.parse({ ...draft, adoptionGate: gate });
       });
     },
     async inspect(projectId: string, root: string, id: string): Promise<RehearsalDraft> {

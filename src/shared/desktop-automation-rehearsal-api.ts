@@ -1,3 +1,4 @@
+import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { EditorialReviewClueSchema, RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
 import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { VoiceAuditionInputSchema, VoiceSampleSearchSchema } from '../domain/models/voiceAudition';
@@ -62,6 +63,8 @@ export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
   }
   return cursor >= row.endMs;
 })).min(1).max(8);
+type RehearsalAdoptionProof = z.infer<typeof RehearsalAdoptionProofSchema>;
+const cueKey = (cue: RehearsalRequiredCue) => stableReceiptJson(cue);
 // Explicit editorial notes only: none can satisfy or override a required cue.
 export const RehearsalDeferredBeatSchema = z.strictObject({
   kind: z.enum(['decoration', 'secondary-sound']),
@@ -81,10 +84,28 @@ const RehearsalAdoptionGateSchema = z.strictObject({
   required: RehearsalRequiredCuesSchema.optional(),
   proof: RehearsalAdoptionProofSchema.optional(),
   deferred: RehearsalDeferredBeatsSchema.optional(),
-}).refine(gate => !!(gate.required ?? gate.proof));
+}).refine(gate => !!(gate.required ?? gate.proof) &&
+  (!gate.proof || new Set(gate.proof.map(row => cueKey(row.required))).size === gate.proof.length &&
+    (!gate.required || gate.proof.every(row => gate.required?.some(cue => cueKey(cue) === cueKey(row.required))))));
 type RehearsalAdoptionGate = z.infer<typeof RehearsalAdoptionGateSchema>;
 export function retainedAdoptionRequirements(gate: RehearsalAdoptionGate | undefined) {
   return gate?.required ?? gate?.proof?.map(row => row.required);
+}
+
+/** A blocked request may still prove some of its cues. Compare only those
+ * from the earlier verified subset, and never erase them on a later failure. */
+export function extendRehearsalAdoptionProof(gate: RehearsalAdoptionGate | undefined, verified?: RehearsalAdoptionProof) {
+  const pending = new Map(gate?.proof?.map(row => [cueKey(row.required), row]));
+  for (const row of verified ?? []) {
+    const key = cueKey(row.required);
+    const prior = pending.get(key);
+    // Legacy confirmed drafts did not always store the occurrence. Require
+    // a current live proof and compare every field the old format recorded.
+    const comparison = prior && !gate?.required && !prior.appearance ? { ...row, appearance: undefined } : row;
+    if (prior && stableReceiptJson(prior) !== stableReceiptJson(comparison)) return { conflict: true as const };
+    pending.set(key, row);
+  }
+  return { conflict: false as const, proof: pending.size ? [...pending.values()] : undefined };
 }
 
 const RehearsalAdoptionSchema = z.strictObject({

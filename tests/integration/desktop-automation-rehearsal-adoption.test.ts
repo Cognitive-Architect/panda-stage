@@ -406,6 +406,50 @@ it('checks without history or retention, and never accepts missing required live
     ]));
     expect(await confirmAfterReopen(blocked.retainedDraftId, silence)).toMatchObject({ status: 'adoption-blocked',
       message: expect.stringContaining('录音版本已变化') });
+
+    // In a mixed blocked request, the verified crow cue must keep its exact
+    // source range even though this cut cannot yet use the required dialogue.
+    const mixedCut = ProjectSchema.parse({ ...project, editorialSequences: [{ ...sequence, occurrences: [
+      { ...firstAppearance, sourceOutMs: 150 }, secondAppearance,
+    ] }] });
+    const openMixed = async (model = mixedCut) => {
+      await projects.save(root, model);
+      const saved = await readFile(document);
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+      const snapshot = editorProjectStore.getSnapshot();
+      const { session, revision: expectedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      const send = async (action: object) => (await run('rehearsal', { session, action })).data;
+      return { snapshot, saved, send, expectedRevision };
+    };
+    const mixed = await openMixed();
+    const mixedCandidate = await mixed.send({ kind: 'start', goal: '一起核对同期声与乌鸦叫', expectedRevision: mixed.expectedRevision,
+      shotIds: [first.id, secondId], variants: [{ label: '后镜定稿', operations: [{ name: 'shot.rename', shotId: secondId, title: '后镜录音已核对' }] }] });
+    const mixedIdentity = { setId: mixedCandidate.setId, candidateId: mixedCandidate.candidates[0].id, expectedRevision: mixed.expectedRevision };
+    const mixedBlocked = await mixed.send({ ...mixedIdentity, kind: 'confirm', adoption: { mode: 'produce', required } });
+    expect(mixedBlocked).toMatchObject({ status: 'adoption-blocked', requirements: [
+      { required: required[0], error: expect.stringContaining('可听区间') },
+      { required: required[1], audio: { clipId: sfxClipId, sourceStartMs: 0, sourceEndMs: 100 } },
+    ] });
+    const mixedRetained = await mixed.send({ ...mixedIdentity, kind: 'retain' });
+    expect(mixedRetained).toMatchObject({ status: 'retained' });
+    const checkMixed = async (model: typeof project) => {
+      const reopened = await openMixed(model);
+      const take = await reopened.send({ kind: 'resume', draftId: mixedRetained.draftId, expectedRevision: reopened.expectedRevision });
+      expect(take).toMatchObject({ status: 'resumed' });
+      const result = await reopened.send({ kind: 'confirm', setId: take.setId, candidateId: take.candidate.id,
+        expectedRevision: reopened.expectedRevision, acceptPartialMedia: true });
+      return { result, reopened };
+    };
+    const wrongRangeWithRestoredDialogue = ProjectSchema.parse({ ...silence, editorialSequences: project.editorialSequences });
+    const wrong = await checkMixed(wrongRangeWithRestoredDialogue);
+    expect(wrong.result).toMatchObject({ status: 'adoption-blocked', message: expect.stringContaining('录音版本已变化') });
+    expect(editorProjectStore.getSnapshot()).toBe(wrong.reopened.snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(document)).toEqual(wrong.reopened.saved);
+    const repaired = await checkMixed(project);
+    expect(repaired.result).toMatchObject({ status: 'confirmed', changed: true });
+    expect(editorProjectStore.getSnapshot()?.project.shots.find(row => row.id === secondId)?.name).toBe('后镜录音已核对');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     close();
     editorProjectStore.clear();

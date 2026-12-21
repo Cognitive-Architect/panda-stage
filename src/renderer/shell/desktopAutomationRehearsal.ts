@@ -15,7 +15,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -2203,29 +2203,28 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const deferred = adoption?.deferred;
         const invalidNote = deferred && invalidRehearsalDeferredBeat(rebased.project, set.shotIds, deferred);
         const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required);
-        // An invalid optional note alone does not freeze an otherwise valid
-        // plan. If required cues independently fail, however, keep that guard.
-        if (!gate && adoption?.mode === 'produce' && (!invalidNote || requirements?.some(row => row.error)) &&
-            adoption.required.every(row => set.shotIds.includes(row.shotId))) {
-          candidate.adoptionGate = { required: adoption.required, ...(deferred && !invalidNote && { deferred }) };
-        }
+        const missingRequirements = requirements?.some(row => row.error);
+        const verified = requirements?.filter(row => !row.error);
+        const proof = verified?.length ? RehearsalAdoptionProofSchema.parse(verified) : undefined;
+        const aggregate = extendRehearsalAdoptionProof(gate, proof);
+        // An invalid elective note alone does not freeze a valid production
+        // plan. A failing mandatory cue, on the other hand, does not erase
+        // the identities and exact source ranges we could already prove.
+        const keepProductionGate = adoption?.mode === 'produce' && (!invalidNote || missingRequirements) &&
+          adoption.required.every(row => set.shotIds.includes(row.shotId));
+        if (keepProductionGate && !aggregate.conflict) candidate.adoptionGate = {
+          required: adoption.required, proof: aggregate.proof, deferred: gate?.deferred ?? (!invalidNote ? deferred : undefined),
+        };
         const pendingAdoption = adoption?.mode === 'produce' && candidate.adoptionGate ? {
           pendingAdoption: { projectId: session.projectId, source: { candidateId: candidate.id, candidateVersion: candidate.version },
             shotIds: set.shotIds, adoptionGate: candidate.adoptionGate },
         } : {};
         if (invalidNote) return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
           ...pendingAdoption, invalidDeferredBeat: invalidNote, message: '待补的位置不属于此候选的有效镜头／出镜；正式工程未改动。' });
-        if (requirements?.some(row => row.error)) return result({ status: 'adoption-blocked', candidateId: candidate.id,
+        if (aggregate.conflict) return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+          message: '留存候选的必要内容或录音版本已变化；正式工程未改动。' });
+        if (missingRequirements) return result({ status: 'adoption-blocked', candidateId: candidate.id,
           revision: editor.current.revision, ...pendingAdoption, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
-        const proof = requirements && RehearsalAdoptionProofSchema.parse(requirements);
-        const recordedProof = gate?.proof;
-        // Older drafts did not record an effective appearance. Revalidate it
-        // above, compare everything the old proof did record, then upgrade.
-        if (recordedProof && proof && stableReceiptJson(gate?.required ? proof : proof.map((row, index) =>
-          recordedProof[index]?.appearance ? row : { ...row, appearance: undefined })) !== stableReceiptJson(recordedProof)) {
-          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
-            message: '留存候选的必要内容或录音版本已变化；正式工程未改动。' });
-        }
         if (adoption?.mode === 'check' || adoption && editor.prepareConfirmation && rebased.project === current) {
           return result({ status: 'adoption-check-ready', candidateId: candidate.id,
             revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: proof,
