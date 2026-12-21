@@ -47,7 +47,9 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
   const native = { ...first, backgroundLayerId: null, layers: [{ ...layer, x: 10 }], dialogues: [], audioClips: [], timelineEvents: [] };
   const reviewMarker = randomUUID();
   const project = ProjectSchema.parse({ ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: undefined,
-    shots: [{ ...native, timelineEvents: [{ id: reviewMarker, type: 'visibility', layerId: layer.id, startMs: 75, endMs: 75, visible: true }] }, { ...native, id: secondId, name: '听者', timelineMarkers: [], layers: [{ ...layer, x: 20 }] },
+    shots: [{ ...native, audioClips: [{ id: randomUUID(), assetId, name: '开场声', role: 'sfx',
+      startMs: 1000, endMs: 2000, offsetMs: 0, volume: 1 }],
+      timelineEvents: [{ id: reviewMarker, type: 'visibility', layerId: layer.id, startMs: 75, endMs: 75, visible: true }] }, { ...native, id: secondId, name: '听者', timelineMarkers: [], layers: [{ ...layer, x: 20 }] },
       { ...native, id: videoShotId, name: '视频出镜', layers: [{ ...layer, source: { kind: 'video', assetId: videoId } }] }],
     assets: [image, { id: assetId, kind: 'audio', name: '跨切声音', relativePath: 'assets/cut.wav',
       mimeType: 'audio/wav', durationMs: 1000, sha256: hash(wave) }, {
@@ -100,12 +102,14 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
   } };
   let frozen: ExportLoadFormalRequest;
   const dissolved: number[] = [];
+  const projectTimes: number[] = [];
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Expected a formal capture'); },
     loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
       const mapped = mapProjectTime(frozen.project, request.timeMs);
-      expect([sequenceId, dissolveId]).toContain(frozen.project.activeEditorialSequenceId);
+      if (!frozen.project.activeEditorialSequenceId) projectTimes.push(request.timeMs);
+      else expect([sequenceId, dissolveId]).toContain(frozen.project.activeEditorialSequenceId);
       expect([request.shotId, request.shotLocalTimeMs]).toEqual([mapped.shot?.id, mapped.shotLocalTimeMs]);
       const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
       const blend = Math.round((mapped.transition?.progress ?? 1) * 100);
@@ -254,6 +258,28 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     const blocked = (await run('job.status', { jobId: video.jobId })).data;
     expect(blocked).toMatchObject({ status: 'failed', playbackAvailable: false,
       candidates: expect.arrayContaining([expect.objectContaining({ completedFrames: 0, error: expect.stringContaining('嵌入视频') })]) });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    // Five seconds across the native cut, with the selected key pose first.
+    const adjacent = { ...guiRequest, jobId: randomUUID(), candidateIds: [incomplete.candidates[0].id],
+      continuous: { projectTimeline: true, startFrame: 24, endFrame: 143, priorityFrames: [73], previewInitialPlayback: true } };
+    expect((await run('rehearsal', { session, action: adjacent })).ok).toBe(true);
+    await observation.whenSettled(adjacent.jobId);
+    const across = (await run('job.status', { jobId: adjacent.jobId })).data;
+    expect(across, across.candidates[0].error).toMatchObject({ status: 'completed', playbackAvailable: true, projectTimeline: true,
+      priorityFramesReady: true, candidates: [{ completedFrames: 120 }] });
+    // The still opening can reuse pixels. The receipt still needs every frame.
+    expect(across.candidates[0].frames).toHaveLength(120);
+    expect(projectTimes[0]).toBe(3041);
+    const lane = across.candidates[0];
+    expect(lane.frames[47].editorial).toMatchObject({ shotId: first.id, timeMs: 2958 });
+    expect(lane.frames[48].editorial).toMatchObject({ shotId: secondId, timeMs: 3000 });
+    expect(await picture(lane.frames.slice(47, 49))).toEqual([10, 60]);
+    expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(5, 2);
+    const prefix = await readFile(across.prefixPlaybackPath, 'utf8');
+    const src = /"audioSrc":"([^"]+\.wav)"/u.exec(prefix)![1]!;
+    const startAudio = path.resolve(path.dirname(across.prefixPlaybackPath), decodeURIComponent(src));
+    expect((await ff.probeAudioFile(startAudio)).durationSeconds).toBeCloseTo(0.5, 2);
     expect(editorProjectStore.getSnapshot()).toBe(before);
 
     // A new job must not audition a same-name replacement. Frozen results

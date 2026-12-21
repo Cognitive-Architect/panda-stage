@@ -56,6 +56,16 @@ describe('formal direct output viewport', () => {
       scene, 'explicit-sync')).toBeUndefined();
   });
 
+  it('keeps an opaque full-frame rehearsal at its requested size while retaining the original crop and alpha paths', () => {
+    const input = setup(640, 360);
+    expect(resolveDirectExportViewport(input, fixture, 'explicit-sync', null)).toMatchObject({
+      width: 640, height: 360, scale: 1 / 3, x: 0, y: 0,
+    });
+    expect(resolveDirectExportViewport(setup(320, 180), fixture, 'explicit-sync', null)).toBeUndefined();
+    expect(resolveDirectExportViewport(setup(640, 360, { transparent: true }), fixture, 'explicit-sync', null)).toBeUndefined();
+    expect(resolveDirectExportViewport(setup(720, 720, { fit: 'crop' }), fixture, 'explicit-sync', null)).toBeUndefined();
+  });
+
   it('hands the native target canvas to the encoder without allocating or resizing another surface', () => {
     const request = setup(1280, 720);
     const directOutput = resolveDirectExportViewport(request, shot, 'explicit-sync');

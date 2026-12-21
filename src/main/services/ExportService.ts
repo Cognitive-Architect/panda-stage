@@ -699,7 +699,9 @@ export class ExportService {
       const { scope, project } = input.candidate;
       const times = [...observationTimesMs];
       const singleShot = scope?.kind === 'shot' && scope.shotId === settings.shotId;
-      const editorial = scope?.kind === 'range' && project.activeEditorialSequenceId;
+      // A range uses absolute frame times on the native cut or the
+      // selected editorial sequence. Single-shot requests stay local.
+      const editorial = scope?.kind === 'range';
       if ((!singleShot && !editorial) || !scope || settings.spriteSheet || settings.layerId ||
           times.length < 1 || times.length > MAX_OBSERVATION_SAMPLES) {
         throw new Error('Frame observation requires a valid scope and at most twelve samples.');

@@ -10,12 +10,12 @@ import { auditSourceActiveAt, matchesAuditNoteSource } from '../domain/services/
 import type { AuthoredReviewSource, EditorialReviewClue } from './rehearsal-observation-audit';
 import { resolveExportScope } from './export-types';
 
-export function rehearsalEditorialObservation(project: Project, sequenceId: string, startFrame: number, endFrame: number) {
+export function rehearsalEditorialObservation(project: Project, sequenceId: string | undefined, startFrame: number, endFrame: number) {
   const audition = editorialView(project, sequenceId);
   const { durationMs } = editorialClock(audition);
   const startMs = exportFrameTimeMs(startFrame, audition.fps);
   const finalFrameMs = exportFrameTimeMs(endFrame, audition.fps);
-  if (finalFrameMs >= durationMs) throw new Error('选段超出作品序列。');
+  if (finalFrameMs >= durationMs) throw new Error(sequenceId ? '选段超出作品序列。' : '选段超出工程时长。');
   const endMs = Math.min(durationMs, exportFrameTimeMs(endFrame + 1, audition.fps));
   const scope = { kind: 'range' as const, startMs, endMs };
   return { audition, scope, range: resolveExportScope(audition, scope) };

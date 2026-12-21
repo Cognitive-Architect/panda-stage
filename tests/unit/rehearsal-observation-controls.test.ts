@@ -23,6 +23,37 @@ vi.mock('electron', () => ({
 }));
 await import('../../src/preload/index');
 
+it('watches the current beat with neighboring shots at project time, leaving the Shot comparison local', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn(async () => ({ ok: true as const, data: { status: 'completed', revision: 4, candidates: [],
+    playbackAvailable: true } }));
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '睁眼' }],
+      currentFrame: 11, frameCount: 77, projectWindow: { first: 2450, after: 2527, total: 3861, fps: 24 },
+      output: { width: 640, height: 360 }, submit,
+    })));
+    const button = [...host.querySelectorAll('button')].find(row => row.textContent === '连看 5 秒');
+    expect(button).toBeDefined();
+    await act(async () => button!.click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      candidateIds: [setId, candidateId], continuous: { projectTimeline: true, startFrame: 2428,
+        endFrame: 2547, priorityFrames: [2461], previewInitialPlayback: true },
+    }));
+    const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
+    expect([start?.value, end?.value]).toEqual(['11', '29']);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('uses the Timeline F20–F38 range and the same missing F23 in the workbench and Agent request', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div');

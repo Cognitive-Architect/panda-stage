@@ -41,14 +41,15 @@ export function resolveDirectExportViewport(
   if (!settings || !('fit' in settings) || settings.width > project.width || settings.height > project.height ||
       (settings.width === project.width && settings.height === project.height)) return undefined;
   const movie = 'format' in settings && settings.format === 'mp4';
-  if (!movie && (request.cameraMode !== 'static' || shot.camera || shot.dialogues.length ||
+  const opaqueImages = preference !== '1' && !('format' in settings) && !settings.transparent;
+  if (!movie && !opaqueImages && (request.cameraMode !== 'static' || shot.camera || shot.dialogues.length ||
       shot.layers.some(layer => layer.source.kind !== 'asset'))) return undefined;
   const { width, height, fit, transparent, background } = settings;
   const { x, y, width: fittedWidth, height: fittedHeight, scale } =
     fitExportRectangle(project.width, project.height, width, height, fit, settings.cropPosition);
   // Start with conventional, full-frame downscales. Explicit opt-in keeps
   // the existing image, letterbox and crop experiments available.
-  if (preference !== '1' && (!movie || !request.rgbaAttemptId || scale < 0.5 ||
+  if (preference !== '1' && ((opaqueImages ? scale < 1 / 3 : !movie || !request.rgbaAttemptId || scale < 0.5) ||
       fittedWidth !== width || fittedHeight !== height)) return undefined;
   // Whole-pixel clip and letterbox edges have deterministic placement.
   const aligned = (n: number) => Math.abs(n - Math.round(n)) < 1e-7;

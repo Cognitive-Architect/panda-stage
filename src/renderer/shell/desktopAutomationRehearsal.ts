@@ -1720,7 +1720,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!set.shotIds.includes(action.shotId) && !adjacentOriginal) {
           return { ok: false, code: 'INVALID_REQUEST', message: 'The Shot is not in this rehearsal.' };
         }
-        if (action.continuous?.editorialSequenceId) {
+        if (action.continuous?.editorialSequenceId || action.continuous?.projectTimeline) {
           const { editorialSequenceId, editorialReview, startFrame, endFrame } = action.continuous;
           const { audition, range } = rehearsalEditorialObservation(set.base, editorialSequenceId, startFrame, endFrame);
           if (editorialReview) {

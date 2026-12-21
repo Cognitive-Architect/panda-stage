@@ -181,7 +181,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setStanceDrafts?.(rows => rows.filter(row => row.setId !== draft.setId));
   }
   const workingSequence = currentProject?.id === projectId ? editorialSequence(currentProject) : undefined;
-  const workingClock = workingSequence && currentProject ? editorialClock(currentProject) : undefined;
+  const workingClock = currentProject?.id === projectId ? editorialClock(currentProject) : undefined;
+  const nativeSpan = !workingSequence && workingClock?.spans.find(span => span.shot.id === shot.id);
+  const projectWindow = currentProject && workingClock && nativeSpan ? {
+    first: exportFrameIndexAtOrAfter(nativeSpan.startMs, currentProject.fps),
+    after: exportFrameIndexAtOrAfter(nativeSpan.endMs, currentProject.fps),
+    total: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps), fps: currentProject.fps,
+  } : undefined;
   const editorialObservation = workingSequence && currentProject && workingClock?.spans.some(span => span.shot.id === shot.id)
     ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps),
       reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id),
@@ -847,7 +853,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
         session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount}
-        output={{ width: 960, height: 540 }} editorialObservation={editorialObservation}
+        output={{ width: 960, height: 540 }} editorialObservation={editorialObservation} projectWindow={projectWindow}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
         soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {

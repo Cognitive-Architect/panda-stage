@@ -406,6 +406,10 @@ it('validates intermediate and final deliveries before exposing the update to th
   const middle = { ...growth, more: true, lanes: growth.lanes.map(lane => ({ ...lane, audioSrc: null })) };
   expect(parseRehearsalPlaybackTail(middle)).toEqual(middle);
   expect(parseRehearsalPlaybackTail(growth)).toEqual(growth);
+  const extension = (length: number) => ({ afterFrame: 11, lanes: [{ audioSrc: 'complete.wav',
+    frames: Array.from({ length }, (_, i) => ({ frameIndex: i + 12, src: 'frame-' + (i + 12) + '.png', region: null })) }] });
+  expect(parseRehearsalPlaybackTail(extension(108))?.lanes[0]?.frames.at(-1)?.frameIndex).toBe(119);
+  expect(parseRehearsalPlaybackTail(extension(109))).toBeNull();
   for (const malformed of [{}, { ...growth, lanes: [{ audioSrc: null }] }, { ...growth, extra: true }]) {
     expect(parseRehearsalPlaybackTail(malformed)).toBeNull();
   }
