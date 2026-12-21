@@ -25,7 +25,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
-import type { FFmpegAdapter } from './FFmpegAdapter';
+import type { DecodedMp4Segments, FFmpegAdapter } from './FFmpegAdapter';
 import {
   prepareExportVideoFrameSupply,
   type ExportVideoFrameSupply,
@@ -127,6 +127,7 @@ export interface FullProbeMediaAdapter {
   encodeIndependentMp4Segment?: FFmpegAdapter['encodeIndependentMp4Segment'];
   joinIndependentMp4Segments?: FFmpegAdapter['joinIndependentMp4Segments'];
   inspectIndependentMp4?: FFmpegAdapter['inspectIndependentMp4'];
+  checkMp4Revision?: FFmpegAdapter['checkMp4Revision'];
   probeRawH264Encoder?: FFmpegAdapter['probeRawH264Encoder'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
   verifyWebmAlphaDecode?(filePath: string, signal?: AbortSignal): Promise<string>;
@@ -303,6 +304,7 @@ export class ExportService {
   private readonly cacheBudget?: ExportCacheBudget;
   private lastMp4?: { frames: number; edition?: string; picture?: string };
   private readonly verifiedSegments = new Map<string, string>();
+  private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
 
 
@@ -1707,12 +1709,18 @@ export class ExportService {
           ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal);
       };
       let checkedSilentPicture: string | undefined;
+      let closedStarts: number[] | undefined;
+      let inspectedSegments: DecodedMp4Segments | undefined;
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
         const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
           checkedSilentPicture, file, record.totalFrames, signal);
-        const result = copied ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest);
+        const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
+          closedStarts, this.lastDecodedSegments, signal);
+        const result = copied || revision?.decoded
+          ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest);
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
+        inspectedSegments = revision?.candidate;
         return result;
       });
       const fallbacks: string[] = [];
@@ -1942,6 +1950,7 @@ export class ExportService {
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
             });
             const first = schedule.layout[0];
+            closedStarts = schedule.layout.map(chunk => chunk.from).sort((a, b) => a - b);
             if (idle && first?.shotId) firstSegment = { shotId: first.shotId, timeMs: first.localStartMs ?? 0 };
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
               encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames };
@@ -2170,6 +2179,7 @@ export class ExportService {
       // The output was decoded and published. MP4 mux copies the silent
       // H.264 stream. Remember just the last delivery, never persist trust.
       if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
+        if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
       }

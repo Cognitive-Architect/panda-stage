@@ -45,6 +45,12 @@ import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
 
+/** Kept only by the exporting session, after successful delivery. */
+export interface DecodedMp4Segments {
+  starts: number[];
+  rows: string[];
+}
+
 const HARDWARE_H264_ENCODERS = ['h264_nvenc', 'h264_qsv', 'h264_amf'] as const;
 type HardwareH264Encoder = typeof HARDWARE_H264_ENCODERS[number];
 
@@ -1147,31 +1153,75 @@ export class FFmpegAdapter {
     }
   }
 
-  /** These are our own private H.264 files immediately before and after
-   * stream copy. Check the compressed samples, their clocks and decoder
-   * configuration. Missing or truncated output falls back to decoding. */
+  /** Compressed samples, their clocks and decoder configuration. A truncated
+   * response or unfamiliar stream cannot qualify for a shortened check. */
+  private async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+      '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
+      'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
+      '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim() || frames < 1) return;
+    const rows = result.stdout.trim().split(/\r?\n/u);
+    if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
+      !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
+    return rows;
+  }
+
   async matchesMp4Picture(source: string, delivery: string, frames: number, signal: AbortSignal): Promise<boolean> {
-    const table = async (file: string) => {
-      signal.throwIfAborted();
-      const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
-        '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
-        'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
-        '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
-      signal.throwIfAborted();
-      if (result.code !== 0 || result.stderr.trim()) return undefined;
-      return result.stdout.trim();
-    };
     try {
-      const original = await table(source);
-      if (!original || frames < 1) return false;
-      const rows = original.split(/\r?\n/u);
-      const stream = rows.pop()!;
-      if (rows.length !== frames || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(stream) ||
-        !rows.every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return false;
-      return original === await table(delivery);
+      const original = await this.mp4PictureTable(source, frames, signal);
+      if (!original) return false;
+      const copy = await this.mp4PictureTable(delivery, frames, signal);
+      return !!copy && original.every((row, i) => row === copy[i]);
     } catch {
       signal.throwIfAborted();
       return false;
+    }
+  }
+
+  /** Only called after the private, closed-IDR segments and joined packet
+   * clock passed inspection. Decode every changed group from the actual
+   * delivery. Require the exact seek position and all presentation slots. */
+  async checkMp4Revision(file: string, frames: number, fps: number, starts: number[],
+    previous: DecodedMp4Segments | undefined, signal: AbortSignal): Promise<{ decoded: boolean; candidate?: DecodedMp4Segments }> {
+    try {
+      const rows = await this.mp4PictureTable(file, frames, signal);
+      if (!rows || !rows[frames]!.includes('|1/' + fps * 1000 + '|') || starts[0] !== 0 ||
+          starts.some((s, i) => !Number.isInteger(s) || s >= frames || s <= (starts[i - 1] ?? -1) ||
+            !rows[s]!.startsWith('packet|' + s * 1000 + '|') || !rows[s]!.split('|')[5]?.startsWith('K'))) {
+        return { decoded: false };
+      }
+      const candidate = { starts, rows };
+      if (!previous || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames] ||
+          previous.starts.length !== starts.length || starts.some((s, i) => previous.starts[i] !== s)) {
+        return { decoded: false, candidate };
+      }
+      const changed = starts.flatMap((from, i) => {
+        const to = starts[i + 1] ?? frames;
+        return rows.slice(from, to).some((row, j) => row !== previous.rows[from + j]) ? [{ from, count: to - from }] : [];
+      });
+      // For broad edits a single sequential pass is cheaper than many seeks.
+      if (changed.length > 8 || changed.reduce((sum, edit) => sum + edit.count, 0) * 2 >= frames) {
+        return { decoded: false, candidate };
+      }
+      for (const { from, count } of changed) {
+        signal.throwIfAborted();
+        const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+          '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
+          '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
+          'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal });
+        signal.throwIfAborted();
+        if (result.code !== 0 || result.stderr.trim()) return { decoded: false };
+        const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
+        if (decoded?.length !== count || decoded[0]?.key_frame !== 1 ||
+            decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) return { decoded: false };
+      }
+      return { decoded: true, candidate };
+    } catch {
+      signal.throwIfAborted();
+      return { decoded: false };
     }
   }
 

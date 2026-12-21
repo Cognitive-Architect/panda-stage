@@ -107,6 +107,33 @@ describe('FFmpegAdapter', () => {
     expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
   });
 
+  it('decodes the entire changed group and falls back on wrong seeks, missing frames, changed cuts or aborts', async () => {
+    const rows = Array.from({ length: 8 }, (_, i) =>
+      'packet|' + i * 1000 + '|' + (i - 2) * 1000 + '|1000|592|' + (i % 2 ? '___' : 'K__') + '|CRC32:a08fb1ee');
+    rows.push('stream|h264|avc1|1/24000|CRC32:c59384f7');
+    const starts = [0, 2, 4, 6];
+    const signal = new AbortController().signal;
+    const table = rows.map((row, i) => i === 3 ? row.replace('a08fb1ee', 'e0cd1234') : row).join('\n');
+    const check = async (times: number[], cuts = starts, stream = table) => {
+      const frames = times.map((t, i) => ({ key_frame: i === 0 ? 1 : 0, best_effort_timestamp: t * 1000 }));
+      const runner = new FakeRunner([stream, JSON.stringify({ frames })].map(stdout => ({ code: 0, signal: null, stdout, stderr: '' })));
+      const result = await new FFmpegAdapter({ runner }).checkMp4Revision('out.mp4', 8, 24, cuts, { rows, starts }, signal);
+      return { ...result, calls: runner.calls };
+    };
+    const verified = await check([2, 3]);
+    expect(verified.decoded).toBe(true);
+    expect(verified.calls[1]?.args).toContain('0.093750%+#2');
+    expect((await check([0, 1])).decoded).toBe(false);
+    expect((await check([2])).decoded).toBe(false);
+    expect((await check([2, 3], [0, 4, 6])).decoded).toBe(false);
+    expect((await check([2, 3], starts, table.replace('c59384f7', '275a3cd1'))).decoded).toBe(false);
+    expect((await check([2, 3], starts, table.replace('packet|2000|0|1000|592|K', 'packet|2000|0|1000|_'))).decoded).toBe(false);
+    const abort = new AbortController();
+    abort.abort(new Error('Stopped'));
+    await expect(new FFmpegAdapter({ runner: new FakeRunner([]) })
+      .checkMp4Revision('out.mp4', 8, 24, starts, { rows, starts }, abort.signal)).rejects.toThrow('Stopped');
+  });
+
   it('compares copied H.264 packets including timing and decoding parameters before reusing a count', async () => {
     const source = 'packet|0|-2000|1000|251992|K__|CRC32:6be04667\n' +
       'packet|1000|-1000|1000|51292|___|CRC32:a08fb1ee\nstream|h264|avc1|1/24000|CRC32:c59384f7\n';
