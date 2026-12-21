@@ -165,13 +165,16 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     return draft.shotId === shot.id && draft.basis === editorProjectStore.getSnapshot() &&
       draft.instanceId === editorProjectStore.getProjectInstanceId();
   }
-  // Both groups use the same observation pane, keyed to the actual selected
-  // set. Switching side only changes observation, not the candidate owners.
+  // Keep each valid set's observation alive while its controls are hidden.
+  // The set owns its accepted job and cancellation, not the currently shown tab.
   const liveStances = openStances.filter(checkedStance);
   const observedStance = liveStances.find(draft => draft.setId === observedStanceId) ??
     (!setId ? liveStances[0] : undefined);
   const observationSetId = observedStance?.setId ?? setId;
-  const observationCandidates = observedStance ? [observedStance.candidate] : candidates;
+  const observationGroups = [
+    ...(setId && candidates.length ? [{ setId, candidates }] : []),
+    ...liveStances.map(draft => ({ setId: draft.setId, candidates: [draft.candidate] })),
+  ];
   async function releaseStance(draft: ActorStanceDraft) {
     if (!session || session.instanceId !== draft.instanceId) throw Error('工程已切换，无法访问原双人候选。');
     const response = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session,
@@ -297,7 +300,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       setError('已找不到该候选，请重新观察。'); return;
     }
     if (candidateId !== observationSetId) {
-      const candidate = observationCandidates.find(row => row.id === candidateId);
+      const candidate = observationGroups.find(group => group.setId === observationSetId)?.candidates.find(row => row.id === candidateId);
       if (!candidate || (observedStance && !checkedStance(observedStance))) {
         setError('已找不到该候选，请重新观察。'); return;
       }
@@ -842,7 +845,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         </div>
       </section>}
     </section>}
-    {session && observationSetId && observationCandidates.length > 0 && frameCount > 0 && <>
+    {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
       {followBoneGroups.length > 0 && <details><summary>跟拍骨点</summary>
         <select aria-label="跟拍骨点（最多选四个）" multiple size={Math.min(4, followBoneGroups.reduce((count, group) => count + group.bones.length, 0))}
           value={followKeys} onChange={event => setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
@@ -851,8 +854,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           </optgroup>)}
         </select>
       </details>}
-      <RehearsalObservationControls key={observationSetId} setId={observationSetId} shotId={shot.id} revision={revision}
-        session={session} candidates={observationCandidates} currentFrame={currentFrame} frameCount={frameCount}
+      {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
+      <RehearsalObservationControls setId={group.setId} shotId={shot.id} revision={revision}
+        session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount}
         output={{ width: 960, height: 540 }} followTargets={followTargets} editorialObservation={editorialObservation}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
@@ -880,6 +884,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             revision: action.expectedRevision, status: 'running', playbackAvailable: false, candidates: [],
           } } : admitted;
         }} />
+      </div>)}
     </>}
     <section aria-label="已留存候选"><h3>已留存候选</h3>
       {deliveryDraftId && <Button variant="secondary" disabled={pending || !session || !visible}

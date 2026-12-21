@@ -34,12 +34,20 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   const previewBases: Array<Project | undefined> = [];
   let holdPreview: Promise<void> | undefined;
   const requests: Record<string, unknown>[] = [];
+  let observationRunning = true;
+  const observationControls: Record<string, unknown>[] = [];
   let statusPolled!: () => void;
   const observationPolled = new Promise<void>(resolve => { statusPolled = resolve; });
   let directorReceipt: unknown;
   vi.stubGlobal('pandaStage', { desktopAutomation: {
     // The normal workbench polls this bridge for Main's observation receipts.
-    rehearsalObservationControl: async () => {
+    rehearsalObservationControl: async (control: Record<string, unknown>) => {
+      observationControls.push(control);
+      if (control.operation === 'cancel') {
+        observationRunning = false;
+        return { ok: true, data: { revision: initial.revision, status: 'cancelled', playbackAvailable: false, candidates: [] } };
+      }
+      if (observationRunning) return { ok: true, data: { revision: initial.revision, status: 'running', playbackAvailable: false, candidates: [] } };
       statusPolled();
       const request = requests.filter(row => row.kind === 'observe').at(-1)!;
       const [, candidateId] = request.candidateIds as string[];
@@ -97,7 +105,7 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   };
   const stanceSection = () => node.querySelector('[aria-label="已保留的双人候选"]');
   const button = (name: string) => [...((['预览', '采纳'].includes(name) ? stanceSection() : node) ?? node).querySelectorAll('button')]
-    .find(row => row.textContent?.trim() === name)!;
+    .find(row => !row.closest('[hidden]') && row.textContent?.trim() === name)!;
   const click = (name: string) => act(async () => button(name).click());
   const field = (label: string) => [...node.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!;
   const select = (label: string, value: string) => act(async () => {
@@ -160,6 +168,13 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
     const firstCandidateId = requests.find(row => row.kind === 'preview')?.candidateId;
     expect(requests.at(-1)).toMatchObject({ kind: 'observe', setId: firstStanceSet,
       candidateIds: [firstStanceSet, firstCandidateId] });
+    const firstJobId = requests.at(-1)?.jobId;
+    await click('观察当前候选');
+    expect(button('停止取帧')).toBeUndefined();
+    await click('观察双人候选');
+    await click('停止取帧');
+    expect(observationControls).toContainEqual(expect.objectContaining({ operation: 'cancel', jobId: firstJobId }));
+    await click('连续对照');
     await act(async () => { await observationPolled; });
     await click('回跳');
     expect(requests.at(-1)).toMatchObject({ kind: 'preview', setId: firstStanceSet, candidateId: firstCandidateId,
