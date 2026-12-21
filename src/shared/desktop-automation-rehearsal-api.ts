@@ -28,8 +28,10 @@ const EditorialCueLocation = z.strictObject({ sequenceId: z.uuid(), occurrenceId
 export const RehearsalRequiredCueSchema = z.strictObject({
   kind: z.enum(['dialogue', 'sound', 'action']), shotId: z.uuid(), id: z.uuid(),
   location: EditorialCueLocation.optional(),
-}).refine(row => row.kind !== 'action' || !row.location);
+});
 export type RehearsalRequiredCue = z.infer<typeof RehearsalRequiredCueSchema>;
+const RehearsalRequiredCuesSchema = z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
+  new Set(rows.map(row => [row.kind, row.shotId, row.id, row.location?.sequenceId, row.location?.occurrenceId].join('/'))).size === rows.length);
 const RequiredAudioSource = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
 const RequiredAudioPart = RequiredAudioSource.extend({
   clipId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema, sourceStartMs: TimeMsSchema,
@@ -37,6 +39,7 @@ const RequiredAudioPart = RequiredAudioSource.extend({
 export const RehearsalAdoptionProofSchema = z.array(z.strictObject({
   required: RehearsalRequiredCueSchema,
   startMs: TimeMsSchema, endMs: TimeMsSchema,
+  appearance: EditorialCueLocation.extend({ takeId: z.uuid().optional() }).optional(),
   audio: RequiredAudioSource.optional(),
   audioParts: z.array(RequiredAudioPart).min(2).max(3).optional(),
 }).refine(row => {
@@ -67,11 +70,22 @@ export const RehearsalDeferredBeatsSchema = z.array(RehearsalDeferredBeatSchema)
     JSON.stringify([kind, shotId, startMs, endMs, location?.sequenceId, location?.occurrenceId, label]))).size === rows.length,
   'Deferred beats must identify distinct positions.');
 export type RehearsalDeferredBeat = z.infer<typeof RehearsalDeferredBeatSchema>;
+const RehearsalAdoptionGateSchema = z.strictObject({
+  // Old confirmation records only contained successful proof. New ones can
+  // retain what was requested even if no current result proves it yet.
+  required: RehearsalRequiredCuesSchema.optional(),
+  proof: RehearsalAdoptionProofSchema.optional(),
+  deferred: RehearsalDeferredBeatsSchema.optional(),
+}).refine(gate => !!(gate.required ?? gate.proof));
+type RehearsalAdoptionGate = z.infer<typeof RehearsalAdoptionGateSchema>;
+export function retainedAdoptionRequirements(gate: RehearsalAdoptionGate | undefined) {
+  return gate?.required ?? gate?.proof?.map(row => row.required);
+}
+
 const RehearsalAdoptionSchema = z.strictObject({
   mode: z.enum(['check', 'produce']),
   deferred: RehearsalDeferredBeatsSchema.optional(),
-  required: z.array(RehearsalRequiredCueSchema).min(1).max(8).refine(rows =>
-    new Set(rows.map(row => [row.kind, row.shotId, row.id, row.location?.sequenceId, row.location?.occurrenceId].join('/'))).size === rows.length),
+  required: RehearsalRequiredCuesSchema,
 });
 
 const BatchRankWeight = z.number().min(0.01).max(100);
@@ -146,7 +160,7 @@ export const RehearsalDraftSchema = z.strictObject({
   source: DraftSourceSchema,
   retainedForConfirmation: z.literal(true).optional(),
   historicalConflict: z.literal(true).optional(),
-  adoptionGate: z.strictObject({ proof: RehearsalAdoptionProofSchema, deferred: RehearsalDeferredBeatsSchema.optional() }).optional(),
+  adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),
   repairReadOnly: z.literal(true).optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
@@ -171,7 +185,8 @@ export const RehearsalDraftSchema = z.strictObject({
   unfrozenMedia: z.array(z.strictObject({ id: z.uuid(), kind: z.enum(['audio', 'video']), name: z.string().max(240) })).max(128).optional(),
   unfrozenMediaCount: z.int().nonnegative().optional(),
 }).refine(draft => !draft.adoptionGate || [
-  ...draft.adoptionGate.proof.map(row => row.required.shotId), ...draft.adoptionGate.deferred?.map(row => row.shotId) ?? [],
+  ...draft.adoptionGate.required?.map(row => row.shotId) ?? [], ...draft.adoptionGate.proof?.map(row => row.required.shotId) ?? [],
+  ...draft.adoptionGate.deferred?.map(row => row.shotId) ?? [],
 ].every(shotId => draft.shotIds.includes(shotId)), 'Adoption requirements must match the retained Shot scope.')
 .refine(draft => draft.changes.every(change => {
   const [root, target] = change.path;

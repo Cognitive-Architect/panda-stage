@@ -8,6 +8,7 @@ import { editorialMixClips, gainEnvelopeAt } from '../selectors/editorialMix';
 import { occurrenceId as audioOccurrenceId } from '../composition-audio-occurrences';
 import type { RehearsalDeferredBeat, RehearsalRequiredCue } from '../../shared/desktop-automation-rehearsal-api';
 
+const cueName = (kind: RehearsalRequiredCue['kind']) => kind === 'action' ? '必要动作' : '必要录音';
 const inaudibleCue = '必要录音不在所选出镜的完整可听区间内，或已在作品混音中静音。';
 
 function audibleEditorialCue(project: Project, span: EditorialSpan, role: 'dialogue' | 'sfx',
@@ -46,29 +47,37 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
   return required.map(item => {
     const sourceShot = scope.has(item.shotId) && project.shots.find(row => row.id === item.shotId);
     if (!sourceShot) return { required: item, error: '所需内容不属于本段排练。' } as const;
-    if (item.kind === 'action') {
-      const event = sourceShot.timelineEvents.find(row => row.id === item.id && row.type === 'character-action');
-      if (!event || event.type !== 'character-action' || event.weight === 0 || event.startMs >= Math.min(event.endMs, sourceShot.durationMs)) {
-        return { required: item, error: '必要动作不存在于本段正式时间轴。' } as const;
-      }
-      return { required: item, startMs: event.startMs, endMs: Math.min(event.endMs, sourceShot.durationMs) };
-    }
     let view = project;
     let span: EditorialSpan | undefined;
+    let appearance: { sequenceId: string; occurrenceId: string; takeId?: string } | undefined;
     if (item.location || project.activeEditorialSequenceId) {
       const sequence = editorialSequence(project, item.location?.sequenceId);
-      if (!sequence) return { required: item, error: '指定作品序列不存在，无法核对必要录音。' } as const;
+      if (!sequence) return { required: item, error: `指定作品序列不存在，无法核对${cueName(item.kind)}。` } as const;
       view = editorialView(project, sequence.id);
       const matches = editorialClock(view).spans.filter(row => row.shot.id === item.shotId &&
         row.occurrence && !row.occurrence.exchange?.gap && (!item.location || row.occurrence.id === item.location.occurrenceId));
-      if (matches.length !== 1) return { required: item, error: '请定位同一镜头的确切出镜，再核对必要录音。' } as const;
+      if (matches.length !== 1) return { required: item, error: `请定位同一镜头的确切出镜，再核对${cueName(item.kind)}。` } as const;
       span = matches[0]!;
-      const takeId = span.occurrence?.takeId;
-      if (takeId && !project.shotTakes?.find(set => set.shotId === item.shotId)?.takes.some(take => take.id === takeId)) {
-        return { required: item, error: '指定出镜的版本已不存在，无法核对必要录音。' } as const;
+      const occurrence = span.occurrence!;
+      const takes = project.shotTakes?.find(set => set.shotId === item.shotId);
+      if (occurrence.takeId && !takes?.takes.some(take => take.id === occurrence.takeId)) {
+        return { required: item, error: `指定出镜的版本已不存在，无法核对${cueName(item.kind)}。` } as const;
       }
+      const takeId = occurrence.takeId ?? takes?.activeId;
+      appearance = { sequenceId: sequence.id, occurrenceId: occurrence.id, ...(takeId && { takeId }) };
     }
     const shot = span?.shot ?? sourceShot;
+    if (item.kind === 'action') {
+      const event = shot.timelineEvents.find(row => row.id === item.id && row.type === 'character-action');
+      if (!event || event.type !== 'character-action' || event.weight === 0 || event.startMs >= Math.min(event.endMs, shot.durationMs)) {
+        return { required: item, error: '必要动作不存在于本段正式时间轴。' } as const;
+      }
+      const endMs = Math.min(event.endMs, shot.durationMs);
+      if (span && (event.startMs < span.sourceInMs || endMs > span.sourceOutMs)) {
+        return { required: item, error: '必要动作不在所选出镜的完整保留区间内。' } as const;
+      }
+      return { required: item, startMs: event.startMs, endMs, ...(appearance && { appearance }) };
+    }
     const line = item.kind === 'dialogue' ? shot.dialogues.find(row => row.id === item.id) : undefined;
     if (line?.voiceSplice) {
       const splice = line.voiceSplice;
@@ -93,7 +102,7 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
       if (span && parts.some(({ clip, asset, startMs: from, endMs: to }) =>
         from < endMs && to > startMs && !audibleEditorialCue(view, span!, 'dialogue', clip.id, asset.id,
           Math.max(from, startMs), Math.min(to, endMs)))) return { required: item, error: inaudibleCue } as const;
-      return { required: item, startMs, endMs, audioParts: parts.map(({ clip, asset }) => ({
+      return { required: item, startMs, endMs, ...(appearance && { appearance }), audioParts: parts.map(({ clip, asset }) => ({
         id: asset.id, sha256: asset.sha256!, clipId: clip.id, startMs: clip.startMs, endMs: clip.endMs, sourceStartMs: clip.offsetMs,
       })) };
     }
@@ -112,7 +121,7 @@ export function rehearsalRequiredCues(project: Project, shotIds: readonly string
     if (span && !audibleEditorialCue(view, span, clip.role === 'dialogue' ? 'dialogue' : 'sfx', clip.id, asset.id, startMs, endMs)) {
       return { required: item, error: inaudibleCue } as const;
     }
-    return { required: item, startMs, endMs, audio: { id: asset.id, sha256: asset.sha256 } };
+    return { required: item, startMs, endMs, ...(appearance && { appearance }), audio: { id: asset.id, sha256: asset.sha256 } };
   });
 }
 

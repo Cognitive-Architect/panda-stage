@@ -15,7 +15,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -2171,7 +2171,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           });
         }
         const gate = candidate.adoptionGate;
-        const retainedRequired = gate?.proof.map(row => row.required);
+        const retainedRequired = retainedAdoptionRequirements(gate);
         const adoption = action.adoption ?? (gate && retainedRequired
           ? { mode: 'produce' as const, required: retainedRequired, deferred: gate.deferred } : undefined);
         if (gate && adoption && (stableReceiptJson(adoption.required) !== stableReceiptJson(retainedRequired) ||
@@ -2179,18 +2179,28 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
             message: '留存候选的必要内容已固定；如需修改要求，请重新试演。' });
         }
-        const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required);
-        if (requirements?.some(row => row.error)) return result({ status: 'adoption-blocked', candidateId: candidate.id,
-          revision: editor.current.revision, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
-        const proof = requirements && RehearsalAdoptionProofSchema.parse(requirements);
-        if (gate && proof && stableReceiptJson(proof) !== stableReceiptJson(gate.proof)) {
-          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
-            message: '留存候选的必要内容或录音版本已变化；正式工程未改动。' });
-        }
         const deferred = adoption?.deferred;
         const invalidNote = deferred && invalidRehearsalDeferredBeat(rebased.project, set.shotIds, deferred);
         if (invalidNote) return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
           invalidDeferredBeat: invalidNote, message: '待补的位置不属于此候选的有效镜头／出镜；正式工程未改动。' });
+        // A blocked production request is still an authored requirement. A
+        // later manual retention must carry it, even without a successful proof.
+        if (!gate && adoption?.mode === 'produce' &&
+            [...adoption.required, ...deferred ?? []].every(row => set.shotIds.includes(row.shotId))) {
+          candidate.adoptionGate = { required: adoption.required, deferred };
+        }
+        const requirements = adoption && rehearsalRequiredCues(rebased.project, set.shotIds, adoption.required);
+        if (requirements?.some(row => row.error)) return result({ status: 'adoption-blocked', candidateId: candidate.id,
+          revision: editor.current.revision, requirements, message: '本段有必要内容仍未满足；正式工程未改动。' });
+        const proof = requirements && RehearsalAdoptionProofSchema.parse(requirements);
+        const recordedProof = gate?.proof;
+        // Older drafts did not record an effective appearance. Revalidate it
+        // above, compare everything the old proof did record, then upgrade.
+        if (recordedProof && proof && stableReceiptJson(gate?.required ? proof : proof.map((row, index) =>
+          recordedProof[index]?.appearance ? row : { ...row, appearance: undefined })) !== stableReceiptJson(recordedProof)) {
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '留存候选的必要内容或录音版本已变化；正式工程未改动。' });
+        }
         if (adoption?.mode === 'check' || adoption && editor.prepareConfirmation && rebased.project === current) {
           return result({ status: 'adoption-check-ready', candidateId: candidate.id,
             revision: editor.current.revision, wouldChange: rebased.project !== current, adoptionProof: proof,
@@ -2199,7 +2209,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (editor.prepareConfirmation) {
           if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
             revision: editor.current.revision, changed: false });
-          if (!gate && adoption?.mode === 'produce' && proof) candidate.adoptionGate = { proof, deferred };
+          if (adoption?.mode === 'produce' && proof) candidate.adoptionGate = { required: adoption.required, proof, deferred };
           const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
           preparedConfirmations.set(candidate, confirmationId);

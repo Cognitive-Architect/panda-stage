@@ -116,7 +116,7 @@ it('checks without history or retention, and never accepts missing required live
     expect(await readFile(document)).toEqual(original);
     await expect(readdir(path.join(directory, 'rehearsal-drafts'))).rejects.toMatchObject({ code: 'ENOENT' });
     const missingAct = { kind: 'action', shotId: secondId, id: randomUUID() };
-    expect(await rehearsal({ ...confirm, adoption: { mode: 'produce', required: [...required, missingAct], deferred } }))
+    expect(await rehearsal({ ...confirm, adoption: { mode: 'check', required: [...required, missingAct], deferred } }))
       .toMatchObject({ status: 'adoption-blocked', requirements: expect.arrayContaining([expect.objectContaining({
         required: missingAct, error: expect.stringContaining('必要动作'),
       })]) });
@@ -238,6 +238,20 @@ it('checks without history or retention, and never accepts missing required live
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(await readFile(document)).toEqual(exactDisk);
 
+    // Existing confirmation drafts contained only proof and deferred notes, and
+    // successful cue rows had no explicit editorial appearance.
+    const draftsDir = path.join(directory, 'rehearsal-drafts');
+    const [draftProjectKey] = await readdir(draftsDir);
+    const record = path.join(draftsDir, draftProjectKey!, blockedDub.retainedDraftId + '.json');
+    const old = JSON.parse(await readFile(record, 'utf8')) as {
+      adoptionGate: { required?: unknown; proof: { appearance?: unknown }[] };
+    };
+    delete old.adoptionGate.required;
+    for (const row of old.adoptionGate.proof) delete row.appearance;
+    // Build a historical-format fixture without altering the evidence that was
+    // present in that format (including all splice segment source intervals).
+    await writeFile(record, JSON.stringify(old));
+
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     const beforeResume = editorProjectStore.getSnapshot();
     const { session: reopenedSession, revision: reopenedRevision } = (await run('query', { target: { kind: 'project' } })).data;
@@ -285,12 +299,30 @@ it('checks without history or retention, and never accepts missing required live
         kind: 'confirm', setId: cutCandidate.setId, candidateId: cutCandidate.candidates[0].id, expectedRevision: localRevision,
         adoption: { mode, required, deferred }, ...(mode === 'produce' && { acceptPartialMedia: true }),
       });
-      return { appearances, beforeCut, check };
+      return { appearances, beforeCut, check, cutCommand, cutCandidate, localRevision };
     };
     const loneCut = await testCut(150, false, false);
     expect(await loneCut.check([required[1]!])).toMatchObject({ status: 'adoption-blocked',
       requirements: [{ required: required[1], error: expect.stringContaining('可听区间') }] });
     expect(editorProjectStore.getSnapshot()).toBe(loneCut.beforeCut);
+    expect(await loneCut.check([required[1]!], 'produce')).toMatchObject({ status: 'adoption-blocked' });
+    const manual = await loneCut.cutCommand({ kind: 'retain', setId: loneCut.cutCandidate.setId,
+      candidateId: loneCut.cutCandidate.candidates[0].id, expectedRevision: loneCut.localRevision });
+    expect(manual).toMatchObject({ status: 'retained', draftId: expect.any(String) });
+    await projects.save(root, loneCut.appearances);
+    const beforeReopen = await readFile(document);
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const trimmedSnapshot = editorProjectStore.getSnapshot();
+    const { session: trimmedSession, revision: trimmedRevision } = (await run('query', { target: { kind: 'project' } })).data;
+    const trimmedRehearsal = async (action: object) => (await run('rehearsal', { session: trimmedSession, action })).data;
+    const resumedCut = await trimmedRehearsal({ kind: 'resume', draftId: manual.draftId, expectedRevision: trimmedRevision });
+    expect(resumedCut).toMatchObject({ status: 'resumed' });
+    expect(await trimmedRehearsal({ kind: 'confirm', setId: resumedCut.setId, candidateId: resumedCut.candidate.id,
+      expectedRevision: trimmedRevision, acceptPartialMedia: true })).toMatchObject({ status: 'adoption-blocked',
+      requirements: [{ required: required[1], error: expect.stringContaining('可听区间') }] });
+    expect(editorProjectStore.getSnapshot()).toBe(trimmedSnapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await readFile(document)).toEqual(beforeReopen);
     for (const [cutAt, mute] of [[150, false], [250, false], [300, true]] as const) {
       const cut = await testCut(cutAt, mute);
       expect(editorialMixClips(cut.appearances)).toEqual(expect.arrayContaining([
@@ -298,10 +330,10 @@ it('checks without history or retention, and never accepts missing required live
       ]));
       expect(await cut.check([namedCue])).toMatchObject({ status: 'adoption-blocked',
         requirements: [{ required: namedCue, error: expect.stringContaining('可听区间') }] });
-      expect(await cut.check([namedCue], 'produce')).toMatchObject({ status: 'adoption-blocked' });
       expect(await cut.check([required[1]!])).toMatchObject({ status: 'adoption-blocked',
         requirements: [{ error: expect.stringContaining('确切出镜') }] });
       expect(await cut.check([repeatCue])).toMatchObject({ status: 'adoption-checked', changed: false });
+      expect(await cut.check([namedCue], 'produce')).toMatchObject({ status: 'adoption-blocked' });
       expect(editorProjectStore.getSnapshot()).toBe(cut.beforeCut);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     }
