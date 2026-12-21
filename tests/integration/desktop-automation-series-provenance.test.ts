@@ -604,6 +604,41 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
       ]),
     } });
 
+    const rangeRecordId = 'exact-range-approved-action';
+    const recordedSelection = { ...chosen, comparisonId: '旧区间对照备注' };
+    const updateRange = (selection: typeof recordedSelection) =>
+      data({ action: 'save-resource', resource: { ...resource, id: rangeRecordId, selection, suitability: '只用于已核对的表演' } });
+    const approveRange = async (selection: typeof recordedSelection, note: string) => {
+      const proof = await data({ action: 'review-performance', resourceRecordId: rangeRecordId });
+      return data({ action: 'approve-resource', resourceRecordId: rangeRecordId,
+        expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
+        approval: { director: 'Director', scope: { kind: 'series' }, note,
+          performance: { ...performance, ...selection } } });
+    };
+    const rangeRecord = async () => ((await data({ action: 'query', resourceRecordId: rangeRecordId })).resources as
+      { selection: typeof recordedSelection; approvalHistory?: { note?: string; outcome: string }[] }[])[0]!;
+    await updateRange(recordedSelection);
+    await approveRange(recordedSelection, '长区间首条理由');
+    await approveRange(recordedSelection, '长区间现用理由');
+    expect(await rangeRecord()).toMatchObject({ suitability: '只用于已核对的表演',
+      selection: { comparisonId: recordedSelection.comparisonId },
+      approvalHistory: [{ note: '长区间首条理由', outcome: 'superseded' }] });
+
+    const shorterSelection = { ...recordedSelection, startMs: recordedSelection.startMs + 1, comparisonId: '短区间对照备注' };
+    await updateRange(shorterSelection);
+    await approveRange(shorterSelection, '短区间当前理由');
+    const shorterRecord = await rangeRecord();
+    expect(shorterRecord).toMatchObject({ selection: shorterSelection,
+      approval: { note: '短区间当前理由' },
+      approvalHistory: [{ outcome: 'superseded' }, { outcome: 'source-replaced' }] });
+    expect(shorterRecord.approvalHistory?.[0]).not.toHaveProperty('note');
+    expect(shorterRecord.approvalHistory?.[1]).not.toHaveProperty('note');
+
+    await data({ action: 'withdraw-approval', resourceRecordId: rangeRecordId });
+    const withdrawnRecord = await rangeRecord();
+    expect(withdrawnRecord).toMatchObject({ suitability: '', selection: { startMs: shorterSelection.startMs, eventId: chosen.eventId } });
+    expect(withdrawnRecord.selection).not.toHaveProperty('comparisonId');
+
     const legacyId = 'legacy-approved-action';
     await data({ action: 'save-resource', resource: { ...resource, id: legacyId, selection: undefined } });
     for (const note of ['旧审阅理由', '当前审阅理由']) {

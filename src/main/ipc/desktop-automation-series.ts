@@ -359,6 +359,10 @@ function samePerformance(left: Resource['selection'], right: Resource['selection
   return left?.shotId === right?.shotId && left?.layerId === right?.layerId && left?.eventId === right?.eventId &&
     left?.startMs === right?.startMs && left?.endMs === right?.endMs;
 }
+/** The draft's loose description belongs to its exact reviewed selection, not every range on the Action. */
+function reviewedSuitability(resource: Resource, approval: Approval) {
+  return samePerformance(resource.selection, approval.performance) ? resource.suitability : '';
+}
 const approvalContent = (approval?: Approval) => {
   if (!approval?.performance) return approval ?? null;
   const { comparisonId, ...performance } = approval.performance;
@@ -524,7 +528,7 @@ export function createDesktopAutomationSeries(options: {
       }));
       for (const { episode, resource, approved, root, version } of checked.flat()) {
         const { shotId, layerId, eventId, startMs, endMs } = approved.range;
-        choices.push({ label: episode.label + ' · ' + (resource.suitability || approved.approval.note || '已认可表演'),
+        choices.push({ label: episode.label + ' · ' + (reviewedSuitability(resource, approved.approval) || approved.approval.note || '已认可表演'),
           range: { seriesId: entry.id, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs },
           presentation: { seriesId: entry.id, work, episode, resource, saved: { root, version } } });
       }
@@ -583,7 +587,7 @@ export function createDesktopAutomationSeries(options: {
     return { root: checked.root, project: checked.project, episodeId: episode.episodeId, episode, resource, confirmed,
       series, work, version: checked.version,
       presentation: { seriesId: series.id, work, episode, resource, saved: { root: checked.root, version: checked.version } },
-      resourceId: resource.resourceId, labels: [resource.suitability, confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
+      resourceId: resource.resourceId, labels: [reviewedSuitability(resource, confirmed.approval), confirmed.approval.note ?? '', confirmed.range.conditions].filter(Boolean) };
   }
 
   function historicalScopeUnchanged(series: Series, work: Episode, source: Episode, resource: Resource) {
@@ -1354,7 +1358,7 @@ export function createDesktopAutomationSeries(options: {
         }
         // A failed occurrence may only contribute the explicitly retained
         // method text, never the old source's purpose, conditions or locators.
-        const purpose = status === 'verified' ? resource.suitability : '';
+        const purpose = status === 'verified' ? reviewedSuitability(resource, approval) : '';
         const conditions = status === 'verified' ? range.conditions : '';
         const reason = (status === 'verified' ? approval.note : retainablePerformanceNote(approval)) ?? '';
         if (status !== 'verified' && !reason) continue;
@@ -1635,11 +1639,13 @@ export function createDesktopAutomationSeries(options: {
           if (pinned.kind !== 'character-action') return row;
           const range = row.performance;
           const inScope = matchesRecommendationScope(row.scope, command);
-          // A superseded version still belongs to the live review only while
-          // the same scope and use have a verified current approval.
+          // A superseded reason can belong to a live review only while the
+          // exact range, source version, scope and usage are still approved.
           const reviewable = !('outcome' in row) ? activeApprovals.includes(row) : row.outcome === 'superseded' &&
-            activeApprovals.some(active => sameScope(active.scope, row.scope) && active.performance?.usage === range?.usage) &&
-            verifiedApproval(row, pinned);
+            fingerprint(pinned.sourcePin ?? null) === fingerprint(resource.sourcePin ?? null) &&
+            activeApprovals.some(active => sameScope(active.scope, row.scope) &&
+              samePerformance(active.performance, range) && active.performance?.usage === range?.usage &&
+              active.performanceHash === row.performanceHash) && verifiedApproval(row, pinned);
           if (inScope && reviewable) return row;
           const { note, ...record } = row;
           void note;
@@ -1651,9 +1657,14 @@ export function createDesktopAutomationSeries(options: {
             ...(styleChoice && { styleChoice: { motive: styleChoice.motive } }) } };
         };
         const approval = resource.approval ?? resource.scopedApprovals?.[0];
-        if (resource.kind === 'character-action') visiblePerformanceRecords.set(resource.id, remember(resource, episode, verified));
+        const performanceResource = resource.kind === 'character-action';
+        if (performanceResource) visiblePerformanceRecords.set(resource.id, remember(resource, episode, verified));
+        const { comparisonId, ...position } = resource.selection ?? {};
+        const selectedApprovals = activeApprovals.filter(row => samePerformance(row.performance, resource.selection));
+        const authorizedComparison = comparisonId && selectedApprovals.some(row => row.performance?.comparisonId === comparisonId);
         resources.push({ ...resource,
-          ...(evidenceStatus !== 'verified' && resource.kind === 'character-action' && { suitability: '' }),
+          ...(performanceResource && { suitability: selectedApprovals.length ? resource.suitability : '',
+            ...(resource.selection && { selection: { ...position, ...(authorizedComparison && { comparisonId }) } }) }),
           approval: approval && displayApproval(approval),
           ...(resource.scopedApprovals && { scopedApprovals: resource.scopedApprovals.map(row => displayApproval(row)) }),
           ...(resource.approvalHistory && { approvalHistory: resource.approvalHistory.map(row =>
