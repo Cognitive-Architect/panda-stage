@@ -160,6 +160,10 @@ it('plans from an empty project without writes, then creates two editable shots 
   expect(planned.plan.readyPerformanceCount).toBe(2);
   expect(candidate.characters.map(character => character.mode)).toEqual(['adaptive-parts', 'single-image']);
   const provisional = candidate.assets.find(asset => asset.kind === 'image')!;
+  const lookup = vi.spyOn(autosave, 'getProjectSnapshot');
+  expect(scripts.readCandidateImage({ projectRoot: root, assetId: randomUUID(), sha256: provisional.sha256! })).toBeUndefined();
+  expect(lookup).not.toHaveBeenCalled();
+  lookup.mockRestore();
   expect(scripts.readCandidateImage({ projectRoot: root, assetId: provisional.id, sha256: provisional.sha256! }))
     .toMatchObject({ ok: true, assetId: provisional.id, mimeType: 'image/png' });
   expect(await readdir(path.join(root, 'assets'))).toEqual([]);

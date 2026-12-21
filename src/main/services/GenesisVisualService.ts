@@ -112,9 +112,9 @@ export class GenesisVisualService {
 
   readCandidateImage(request: AssetCanvasImageReadRequest): AssetCanvasImageReadResponse | undefined {
     for (const { request: scope, staged } of this.plans.values()) {
-      if (scope.projectRoot !== request.projectRoot || !this.sessionMatches(scope)) continue;
+      if (scope.projectRoot !== request.projectRoot) continue;
       const candidate = staged.find(row => row.image.id === request.assetId && row.image.sha256 === request.sha256);
-      if (!candidate) continue;
+      if (!candidate || !this.sessionMatches(scope)) continue;
       const { bytes, image } = candidate;
       return { ok: true, status: 'ready', assetId: image.id, mimeType: 'image/png', width: image.width,
         height: image.height, bytes: new Uint8Array(bytes), byteLength: bytes.byteLength };
