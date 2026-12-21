@@ -18,7 +18,7 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   const sourceActor = fixture.project.characters.find(row => row.id === fixture.characterId)!;
   if (sourceActor.mode !== 'adaptive-parts') throw new Error('Expected native adaptive actor fixture.');
   const actionId = randomUUID(), sequenceId = randomUUID();
-  const eventId = randomUUID();
+  const eventId = randomUUID(), leftHandId = randomUUID();
   const authored = ProjectSchema.parse({ ...fixture.project, shots: fixture.project.shots.map(shot => shot.id !== fixture.shotId
     ? shot : { ...shot, timelineEvents: [...shot.timelineEvents, {
       id: eventId, type: 'visibility', layerId: fixture.layerId, startMs: 0, endMs: 0, visible: true,
@@ -27,7 +27,10 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
   }], characters: fixture.project.characters.map(row => row.id === sourceActor.id ? { ...row, actions: [{
     id: actionId, name: '已保存的摆臂', kind: 'layered', tracks: [{ partId: sourceActor.parts[0]!.partId, property: 'transform.rotationDeg',
       keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 18, interpolationToNext: 'linear' }] }],
-  }] } : row) });
+  }], bones: [
+    { id: leftHandId, name: '左手', partId: sourceActor.parts[0]!.partId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+    { id: randomUUID(), name: '右手', partId: sourceActor.parts[1]!.partId, parentBoneId: leftHandId, restLocal: { x: 120, y: 0, rotationDeg: 0 } },
+  ] } : row) });
   const existing = reuse ? new LayerService().createControllerAndBindLayers(authored, fixture.shotId, [IDS.layerChar], 0) : undefined;
   const project = new ShotService().duplicate(existing?.project ?? authored, fixture.shotId);
   editor.open('workbench-stance.pandastage', project);
@@ -171,17 +174,31 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
     const nativeTarget = [...node.querySelectorAll('option')].find(option =>
       !option.closest('[hidden]') && option.value === 'timeline-event:' + eventId);
     expect(nativeTarget?.textContent).toMatch(/^显示 · /u);
+    const selectFollowBone = async (index: number) => {
+      const picker = [...node.querySelectorAll<HTMLSelectElement>('select[aria-label="跟拍骨点（最多选四个）"]')]
+        .find(control => !control.closest('[hidden]'))!;
+      const bone = picker.options[index]!.value;
+      await act(async () => {
+        for (const option of picker.options) option.selected = option.value === bone;
+        picker.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      return bone;
+    };
+    const stanceBone = await selectFollowBone(0);
     await click('连续对照');
     const firstCandidateId = requests.find(row => row.kind === 'preview')?.candidateId;
     expect(requests.at(-1)).toMatchObject({ kind: 'observe', setId: firstStanceSet,
       candidateIds: [firstStanceSet, firstCandidateId] });
     const firstJobId = requests.at(-1)?.jobId;
     await click('观察当前候选');
+    expect(await selectFollowBone(1)).not.toBe(stanceBone);
     expect(button('停止取帧')).toBeUndefined();
     await click('观察双人候选');
     await click('停止取帧');
     expect(observationControls).toContainEqual(expect.objectContaining({ operation: 'cancel', jobId: firstJobId }));
     await click('连续对照');
+    const [followLayer, followBone] = stanceBone.split(':');
+    expect(requests.at(-1)).toMatchObject({ continuous: { follow: { targets: [{ layerId: followLayer, boneId: followBone }] } } });
     await act(async () => { await observationPolled; });
     await click('回跳');
     expect(requests.at(-1)).toMatchObject({ kind: 'preview', setId: firstStanceSet, candidateId: firstCandidateId,

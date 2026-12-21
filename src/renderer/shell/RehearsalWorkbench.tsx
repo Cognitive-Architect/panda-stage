@@ -16,7 +16,7 @@ import { ImpactReworkControls, type ImpactReworkEntry } from './ImpactReworkCont
 import type { RepairAttempt, RepairScope } from '../../shared/rehearsal-repair-api';
 import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { ActorStanceRehearsalControls } from './ActorStanceRehearsalControls';
-import { type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type ComponentProps, type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
 import { DirectorSelectionHistory } from './DirectorSelectionHistory';
@@ -153,9 +153,6 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       label: bone.name || bone.semanticSlot || '骨点 ' + (index + 1),
     })) }];
   });
-  const [followKeys, setFollowKeys] = useState<string[]>([]);
-  const followTargets = followBoneGroups.flatMap(group => group.bones).filter(bone => followKeys.includes(bone.key))
-    .map(({ layerId, boneId }) => ({ layerId, boneId }));
   const frameCount = exportFrameIndexAtOrAfter(shot.durationMs);
   const currentFrame = Math.min(frameCount - 1, frameIndexForTimeMs(currentTimeMs));
   const currentSnapshot = editorProjectStore.getSnapshot();
@@ -847,18 +844,10 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       </section>}
     </section>}
     {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
-      {followBoneGroups.length > 0 && <details><summary>跟拍骨点</summary>
-        <select aria-label="跟拍骨点（最多选四个）" multiple size={Math.min(4, followBoneGroups.reduce((count, group) => count + group.bones.length, 0))}
-          value={followKeys} onChange={event => setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
-          {followBoneGroups.map(group => <optgroup label={group.label} key={group.key}>
-            {group.bones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
-          </optgroup>)}
-        </select>
-      </details>}
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
-      <RehearsalObservationControls setId={group.setId} shotId={shot.id} revision={revision}
+      <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
         session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount}
-        output={{ width: 960, height: 540 }} followTargets={followTargets} editorialObservation={editorialObservation}
+        output={{ width: 960, height: 540 }} editorialObservation={editorialObservation}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
         soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {
@@ -916,4 +905,25 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: key => liveDirectorKeyOccurrences(currentProject, key), jump: jumpToDirectorKey } : undefined} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;
+}
+
+type FollowBoneGroup = { label: string; key: string; bones: { label: string; key: string; layerId: string; boneId: string }[] };
+
+function GroupObservation({ boneGroups, ...controls }: Omit<ComponentProps<typeof RehearsalObservationControls>, 'followTargets'> & {
+  boneGroups: FollowBoneGroup[];
+}) {
+  const [followKeys, setFollowKeys] = useState<string[]>([]);
+  const followTargets = boneGroups.flatMap(group => group.bones).filter(bone => followKeys.includes(bone.key))
+    .map(({ layerId, boneId }) => ({ layerId, boneId }));
+  return <>
+    {boneGroups.length > 0 && <details><summary>跟拍骨点</summary>
+      <select aria-label="跟拍骨点（最多选四个）" multiple size={Math.min(4, boneGroups.reduce((count, group) => count + group.bones.length, 0))}
+        value={followKeys} onChange={event => setFollowKeys(Array.from(event.currentTarget.selectedOptions, option => option.value).slice(0, 4))}>
+        {boneGroups.map(group => <optgroup label={group.label} key={group.key}>
+          {group.bones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+        </optgroup>)}
+      </select>
+    </details>}
+    <RehearsalObservationControls {...controls} followTargets={followTargets} />
+  </>;
 }
