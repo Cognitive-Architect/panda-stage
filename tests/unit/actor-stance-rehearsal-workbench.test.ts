@@ -69,7 +69,12 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
       }), (preview, _shot, _range, geometry) => {
         previews.push(preview); previewBases.push(geometry?.readOnlySource); return true;
       });
-      if (command.action?.kind === 'confirm' && result.ok) directorReceipt = result.data.directorReceipt;
+      if (command.action?.kind === 'confirm' && result.ok) {
+        directorReceipt = result.data.directorReceipt;
+        if (result.data.changed === true) return { ok: true, data: {
+          ...result.data, directorReviewStatus: 'unavailable', directorReceipt: undefined,
+        } };
+      }
       return result;
     },
   } });
@@ -203,6 +208,8 @@ it.each([false, true])('stages a separate real two-actor candidate in the workbe
       await click('采纳');
       expect(editor.getSnapshot()!.revision).toBe(initial.revision + 1);
       expect(directorReceipt).toMatchObject({ title: expect.stringContaining('排练采纳'), shotIds: [fixture.shotId] });
+      expect([...node.querySelectorAll('[role="status"]')].map(item => item.textContent))
+        .toContain('已采纳，但未生成可单独撤回的记录。请勿重复采纳。');
       expect(editor.history.getSnapshot().undoCount).toBe(1);
       expect(editor.getSnapshot()!.project.shots[0]!.layers.filter(row => row.source.kind === 'control')).toHaveLength(2);
       await act(async () => { expect(editor.undo()).toBe(true); });

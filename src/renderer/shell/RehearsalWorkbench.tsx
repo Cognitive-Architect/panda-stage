@@ -1,5 +1,5 @@
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
-import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
 import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
@@ -434,7 +434,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     if (offset && offset >= Number(data.total ?? 0)) setOffset(Math.max(0, offset - PAGE_SIZE));
   }
 
-  function reportCoverage(data: Record<string, unknown>) {
+  function reportCoverage(data: Record<string, unknown>, outcome = '') {
     const missing = Array.isArray(data.missingImageIds) ? data.missingImageIds.length : 0;
     const missingAudio = Array.isArray(data.missingAudioIds) ? data.missingAudioIds.length : 0;
     const unpinned = Number(data.unfrozenMediaCount ?? 0);
@@ -444,8 +444,43 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       unpinned ? `${unpinned} 项历史音视频未冻结。` : undefined,
       data.fullScopedBaseline === false ? '本次只留差异；后续有重叠修改时不能完整恢复旧景。' : undefined,
     ].filter(Boolean);
-    if (warnings.length) setNotice(warnings.join(''));
+    if (outcome || warnings.length) setNotice([outcome, ...warnings].filter(Boolean).join(' '));
   }
+  function adoptionBlocked(data: Record<string, unknown>) {
+    const issues = Array.isArray(data.requirements) ? data.requirements.flatMap(row => {
+      if (typeof row?.error !== 'string') return [];
+      const cue = RehearsalRequiredCueSchema.safeParse(row.required);
+      if (!cue.success) return [row.error];
+      const target = shots.find(item => item.id === cue.data.shotId);
+      const event = cue.data.kind === 'action' && target?.timelineEvents.find(item => item.id === cue.data.id);
+      const name = cue.data.kind === 'dialogue' ? target?.dialogues.find(item => item.id === cue.data.id)?.text
+        : cue.data.kind === 'sound' ? target?.audioClips.find(item => item.id === cue.data.id)?.name
+          : event && event.type === 'character-action' ? event.name : undefined;
+      const kind = { dialogue: '对白', sound: '音效', action: '动作' }[cue.data.kind];
+      return [`「${target?.name ?? '候选镜头'}」${kind}${name ? `「${name.slice(0, 48)}」` : ''}：${row.error}`];
+    }) : [];
+    const note = RehearsalDeferredBeatSchema.safeParse(data.invalidDeferredBeat);
+    if (note.success) issues.push(`「${note.data.label}」的待补位置已不适用。`);
+    return issues.length ? '未采纳。' + [...new Set(issues)].join(' ')
+      : typeof data.message === 'string' ? data.message : '必要内容尚未核对，未采纳这版。';
+  }
+
+  function reportConfirmation(data: Record<string, unknown>, applied: string) {
+    if (data.status === 'adoption-blocked') { setError(adoptionBlocked(data)); return false; }
+    if (data.status !== 'confirmed') {
+      const message = typeof data.message === 'string' ? data.message : undefined;
+      if (data.status === 'repair-authorization-required' || data.status === 'repair-stopped') {
+        setNotice(message ?? '试修已停止或需要重新授权，本次没有采纳。');
+      } else {
+        setError(message ?? '无法确认采纳结果，请核对当前工程。');
+      }
+      return false;
+    }
+    reportCoverage(data, data.changed === true ? data.directorReviewStatus === 'unavailable'
+      ? '已采纳，但未生成可单独撤回的记录。请勿重复采纳。' : applied : '这版没有需要修改的内容。');
+    return true;
+  }
+
   function clearComparison() {
     setComparison(undefined);
     setSelectedPicks([]);
@@ -650,9 +685,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             onClick={() => handle(async run => {
               if (!draft.previewed || !checkedStance(draft)) throw Error('须预览同一工程版本；请重新试排。');
               const confirmed = await run({ kind: 'confirm', setId: draft.setId, candidateId: candidate.id, expectedRevision: revision });
-              if (confirmed.status !== 'confirmed') throw Error('未能确认双人候选，正式工程未改动。');
-              setNotice(confirmed.changed ? '已采纳双人试排。' : '这版没有需要修改的内容。');
-              await releaseStance(draft);
+              if (!reportConfirmation(confirmed, '已采纳双人试排。')) return;
+              try { await releaseStance(draft); }
+              catch { setNotice(previous => previous + ' 双人试排尚未关闭，可稍后取消。'); }
             })}>采纳</Button>
         </div>;
       })}
@@ -769,8 +804,6 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
             ...(repair && { repairApproval: true as const }),
             ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}) });
-          if (confirmed.status === 'repair-authorization-required') { setNotice(String(confirmed.message)); return; }
-          if (repair && confirmed.changed) setRepair({ ...repair, stopped: true });
           if (confirmed.status === 'retention-incomplete') {
             setPartialCandidateId(candidate.id);
             reportCoverage(confirmed);
@@ -778,8 +811,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             return;
           }
           setPartialCandidateId(undefined);
-          setNotice(confirmed.changed ? '已采纳；原候选可从留存中找回。' : '这版没有需要修改的内容。');
-          reportCoverage(confirmed);
+          if (reportConfirmation(confirmed, '已采纳；原候选可从留存中找回。') && repair && confirmed.changed === true) {
+            setRepair({ ...repair, stopped: true });
+          } else if (repair && confirmed.status === 'repair-stopped') {
+            setRepair({ ...repair, stopped: true });
+          }
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button></>}
       </div>)}
       {!repair && !repairReadOnly && candidates.length > 1 && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}

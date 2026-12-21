@@ -73,6 +73,62 @@ it('uses shared confirmation and removes only the originally reviewed retention 
   });
 });
 
+it('distinguishes a restored adoption blocker from a written edit without an individual reversal receipt', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const model = buildProject();
+  const line = { id: crypto.randomUUID(), speakerType: 'narrator' as const, text: '快走', startMs: 0, endMs: 100,
+    subtitleStyleId: model.shots[0]!.defaultSubtitleStyleId };
+  const shot = { ...model.shots[0]!, dialogues: [line] };
+  const project = { ...model, shots: [shot] };
+  editorProjectStore.open('workbench-adoption.pandastage', project);
+  try {
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+    const candidate = { id: crypto.randomUUID(), label: '交片前', changed: 1, version: 2 };
+    const draft = { id: crypto.randomUUID(), label: candidate.label, shotIds: [shot.id],
+      source: { candidateId: candidate.id, candidateVersion: 1 }, retainedForConfirmation: true };
+    let ready = false;
+    const rehearsal = vi.fn(async (command: { name: string; action?: Record<string, unknown> }) => {
+      if (command.name === 'query') return { ok: true, data: { session } };
+      if (command.action?.kind === 'list-drafts') return { ok: true, data: { summaries: [draft], total: 1 } };
+      if (command.action?.kind === 'resume') return { ok: true, data: { status: 'resumed', setId: crypto.randomUUID(), candidate } };
+      if (command.action?.kind === 'confirm') {
+        if (!ready) return { ok: true, data: { status: 'adoption-blocked', requirements: [{
+          required: { kind: 'dialogue', shotId: shot.id, id: line.id }, error: '必要对白没有可核验的同期录音。',
+        }] } };
+        editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(item => ({ ...item, name: candidate.label })) }), '采纳');
+        return { ok: true, data: { status: 'confirmed', changed: true, directorReviewStatus: 'unavailable',
+          missingAudioIds: [crypto.randomUUID()] } };
+      }
+      throw new Error('Unexpected rehearsal request.');
+    });
+    vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(RehearsalWorkbench, { projectId: project.id, shot,
+      characters: project.characters, assets: project.assets, shots: project.shots, revision: snapshot.revision, visible: true,
+      onClose: vi.fn(), receiptChecks: createDirectorReceiptChecks(session.instanceId) })));
+    const click = (label: string) => act(async () =>
+      [...container!.querySelectorAll('button')].find(button => button.textContent === label)!.click());
+    await click('找回');
+    await click('采纳');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('对白「快走」：必要对白没有可核验的同期录音。');
+    expect(container.textContent).not.toContain('这版没有需要修改的内容');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    ready = true;
+    await click('采纳');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('已采纳，但未生成可单独撤回的记录。');
+    expect(container.textContent).toContain('1 项历史音频不可用');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe(candidate.label);
+  } finally {
+    editorProjectStore.clear();
+  }
+});
+
 it.each(['pending', 'no-record', 'late-recorded'] as const)(
   'retains the original receipt check across workbench remounts (%s)', async outcome => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
