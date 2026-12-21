@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import { DialogueService, evaluateShotAtTime, ProjectSchema, ShotService } from '../../src/domain';
+import { resolveCompositionDialogues } from '../../src/domain/composition-playback';
 import { occurrenceId } from '../../src/domain/composition-audio-occurrences';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 import type { EditorialOccurrence, EditorialSequence } from '../../src/domain/models/editorialSequence';
@@ -21,6 +22,7 @@ import { projectProductPreviewDialogue } from '../../src/renderer/shell/productP
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../src/shared/preview/dialogue-subtitle';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
 const run = promisify(execFile);
@@ -114,10 +116,16 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
       expect(editorialSubtitles(view, sequence.id)).toEqual([expect.objectContaining({
         id: occurrenceId(sourceOccurrence.id, [], lineId), text: word, startMs, endMs: startMs + 900,
       })]);
-      expect(sequenceSubtitleCaptions(view, startMs - 1)).toEqual([]);
+      const captionsAt = (timeMs: number) => {
+        const frame = mapProjectTime(view, timeMs), shot = frame.shot!;
+        const dialogues = resolveCompositionDialogues(view, shot);
+        return sequenceSubtitleCaptions(view, timeMs) ?? resolveActiveSubtitleCaptions(view.subtitleStyles,
+          buildDialogueSubtitleCues(dialogues), frame.shotLocalTimeMs, { ...shot, dialogues }, view.characters);
+      };
+      expect(captionsAt(startMs - 1)).toEqual([]);
       expect(sequenceSubtitleCaptions(view, startMs)).toMatchObject([{ id: occurrenceId(sourceOccurrence.id, [], lineId), text: word }]);
       expect(sequenceSubtitleCaptions(view, startMs + 899)).toMatchObject([{ text: word }]);
-      expect(sequenceSubtitleCaptions(view, startMs + 900)).toEqual([]);
+      expect(captionsAt(startMs + 900)).toEqual([]);
       const picture = (t: number) => {
         const frame = mapProjectTime(view, t);
         const preview = projectProductPreviewDialogue(view, frame.shot!,

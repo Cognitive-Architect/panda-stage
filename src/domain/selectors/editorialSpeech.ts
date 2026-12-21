@@ -1,59 +1,127 @@
 import { occurrenceId } from '../composition-audio-occurrences';
 import type { Project, Shot } from '../models';
 import { isNarratorDialogue } from '../models/dialogue';
+import { editorialAudioForSpan } from './editorialAudio';
 import { editorialClock } from './editorialClock';
-import { editorialMixClips } from './editorialMix';
+import { resolveEditorialAudioMix, type EditorialMixClip } from './editorialMix';
 
-type Shift = { clipId: string; startMs: number; endMs: number };
+type Window = { startMs: number; endMs: number };
+type Timing = Window & { silent: readonly Window[] };
+type Shift = Timing & { clipId: string; dialogueId: string };
+const voiceClock = new WeakMap<Project, ReadonlyMap<string, Timing>>();
 const cache = new WeakMap<Project, ReadonlyMap<string, readonly Shift[]>>();
 const speechShots = new WeakMap<readonly Shift[], WeakMap<Shot, Shot>>();
 
-/** Only prove the complete, ordinary recording participating in a forward
- * hard cut. Delay is a visual speech clock, not a Shot/animation rewrite. */
+/** A single clock for automatic subtitles and speech visuals on an exact
+ * native crosscut recording. Decisions belong to that occurrence and mix
+ * interval; a different shot's speed never moves it back to the source clock. */
+export function editorialCrosscutVoice(project: Project) {
+  const known = voiceClock.get(project);
+  if (known) return known;
+  const timings = new Map<string, Timing>();
+  voiceClock.set(project, timings);
+  const { spans, durationMs } = editorialClock(project);
+  if (!spans.some(span => span.occurrence?.dialogueOffsetMs)) return timings;
+
+  const mix = resolveEditorialAudioMix(project);
+  const mixed = new Map<string, EditorialMixClip[]>();
+  for (const clip of mix?.clips ?? []) {
+    if (clip.role !== 'dialogue') continue;
+    const id = clip.mixSourceClipId ?? clip.id;
+    const pieces = mixed.get(id);
+    if (pieces) pieces.push(clip);
+    else mixed.set(id, [clip]);
+  }
+  const muted = new Set(mix?.mutedNativeClipIds);
+  const transitions = spans.filter(span => span.transitionMs > 0);
+  for (const span of spans) {
+    const occurrence = span.occurrence;
+    if (!occurrence?.dialogueOffsetMs || span.rate !== 1 || span.reverse || occurrence.exchange?.gap) continue;
+    const local = new Map(editorialAudioForSpan(project, span).map(clip => [clip.id, clip]));
+    const rawClips = new Map(span.shot.audioClips.map(clip => [clip.id, clip]));
+    const shift = span.startMs + occurrence.dialogueOffsetMs;
+    for (const line of span.shot.dialogues) {
+      if (!line.audioClipId || line.voiceSplice || span.shot.dialogues.some(other => other !== line &&
+          (other.audioClipId === line.audioClipId || other.voiceSplice?.clips.some(clip => clip.id === line.audioClipId)))) continue;
+      const raw = rawClips.get(line.audioClipId);
+      const id = occurrenceId(occurrence.id, [], line.audioClipId);
+      const projected = local.get(id);
+      if (!raw || raw.role !== 'dialogue' || !projected || projected.assetId !== raw.assetId ||
+          projected.offsetMs !== raw.offsetMs || projected.endMs - projected.startMs !== raw.endMs - raw.startMs) continue;
+      const startMs = projected.startMs + shift, endMs = projected.endMs + shift;
+      // A transition touching either the native caption or its proposed
+      // alignment still belongs to the existing incoming/outgoing renderer.
+      if (startMs < 0 || endMs > durationMs || transitions.some(row => {
+        const end = row.startMs + row.transitionMs;
+        return startMs < end && row.startMs < endMs ||
+          span.startMs + projected.startMs < end && row.startMs < span.startMs + projected.endMs;
+      })) continue;
+
+      // Gain automation can split the mixer output without changing source
+      // timing. Verify that all pieces are still the same contiguous source.
+      const pieces = mixed.get(id);
+      const silent: Window[] = [];
+      if (!pieces) {
+        if (!muted.has(id) && !raw.muted && raw.volume > 0) continue;
+        silent.push({ startMs, endMs });
+      } else {
+        let cursor = startMs;
+        for (const clip of pieces) {
+          if (clip.startMs !== cursor || clip.assetId !== raw.assetId || clip.offsetMs !== raw.offsetMs + cursor - startMs)
+            break;
+          const gains = clip.gainEnvelope ?? [];
+          for (let i = 1; i < gains.length; i++) {
+            const left = gains[i - 1]!, right = gains[i]!;
+            if (left.gain === 0 && right.gain === 0) silent.push({ startMs: left.timeMs, endMs: right.timeMs });
+          }
+          cursor = clip.endMs;
+        }
+        if (cursor !== endMs) continue;
+      }
+      timings.set(id, { startMs, endMs, silent });
+    }
+  }
+  return timings;
+}
+
 export function editorialSpeechTimings(project: Project) {
   const known = cache.get(project);
   if (known) return known;
   const timings = new Map<string, readonly Shift[]>();
   cache.set(project, timings);
-  const { spans } = editorialClock(project);
-  if (!spans.some(span => span.occurrence?.dialogueOffsetMs) ||
-      spans.some(span => span.transitionMs || span.rate !== 1 || span.reverse || span.occurrence?.exchange?.gap)) return timings;
-  const mix = new Map(editorialMixClips(project)?.filter(row => !row.mixSourceClipId && row.role === 'dialogue')
-    .map(row => [row.id, row]));
-  for (const span of spans) {
+  const voices = editorialCrosscutVoice(project);
+  for (const span of editorialClock(project).spans) {
     const occurrence = span.occurrence;
     if (!occurrence?.dialogueOffsetMs) continue;
     const { shot } = span;
     const shifts = shot.dialogues.flatMap(line => {
-      if (isNarratorDialogue(line) || !line.audioClipId || line.voiceSplice || line.autoSpeechDisabled ||
-          shot.timelineEvents.some(event => event.type === 'mouth-pose' && event.dialogueId === line.id) ||
-          shot.dialogues.some(other => other.id !== line.id && (other.audioClipId === line.audioClipId ||
-            other.voiceSplice?.clips.some(clip => clip.id === line.audioClipId)))) return [];
-      const raw = shot.audioClips.find(clip => clip.id === line.audioClipId && clip.role === 'dialogue');
-      const actual = raw && mix.get(occurrenceId(occurrence.id, [], raw.id));
-      if (!raw || !actual || actual.assetId !== raw.assetId || actual.offsetMs !== raw.offsetMs ||
-          actual.endMs - actual.startMs !== raw.endMs - raw.startMs ||
-          (actual.gainEnvelope?.some((point, index, points) => point.gain === 0 && points[index + 1]?.gain === 0))) return [];
+      if (isNarratorDialogue(line) || !line.audioClipId || line.autoSpeechDisabled ||
+          shot.timelineEvents.some(event => event.type === 'mouth-pose' && event.dialogueId === line.id)) return [];
+      const actual = voices.get(occurrenceId(occurrence.id, [], line.audioClipId));
+      if (!actual) return [];
       const base = span.sourceInMs - span.startMs;
-      return [{ clipId: raw.id, startMs: base + actual.startMs, endMs: base + actual.endMs }];
+      return [{ clipId: line.audioClipId, dialogueId: line.id, startMs: base + actual.startMs, endMs: base + actual.endMs,
+        silent: actual.silent.map(row => ({ startMs: base + row.startMs, endMs: base + row.endMs })) }];
     });
     if (shifts.length) timings.set(occurrence.id, shifts);
   }
   return timings;
 }
 
-export function editorialSpeechShot(project: Project, shot: Shot, occurrence?: string): Shot {
+export function editorialSpeechShot(project: Project, shot: Shot, timeMs: number, occurrence?: string): Shot {
   const shifts = occurrence && editorialSpeechTimings(project).get(occurrence);
   if (!shifts) return shot;
   let byShot = speechShots.get(shifts);
   if (!byShot) { byShot = new WeakMap(); speechShots.set(shifts, byShot); }
-  const known = byShot.get(shot);
-  if (known) return known;
-  const ids = new Map(shifts.map(shift => [shift.clipId, shift]));
-  const speech = { ...shot, audioClips: shot.audioClips.map(clip => {
-    const timing = ids.get(clip.id);
-    return timing ? { ...clip, startMs: timing.startMs, endMs: timing.endMs } : clip;
-  }) };
-  byShot.set(shot, speech);
-  return speech;
+  let speech = byShot.get(shot);
+  if (!speech) {
+    const ids = new Map(shifts.map(shift => [shift.clipId, shift]));
+    speech = { ...shot, audioClips: shot.audioClips.map(clip => {
+      const timing = ids.get(clip.id);
+      return timing ? { ...clip, startMs: timing.startMs, endMs: timing.endMs } : clip;
+    }) };
+    byShot.set(shot, speech);
+  }
+  const silent = shifts.filter(row => row.silent.some(range => range.startMs <= timeMs && timeMs < range.endMs));
+  return silent.length ? { ...speech, dialogues: speech.dialogues.filter(line => !silent.some(row => row.dialogueId === line.id)) } : speech;
 }

@@ -38,7 +38,7 @@ export function evaluateExportShotAtTime(
     }),
     activeDialogueId,
     dialogueSilence,
-    editorialSpeechShot(project, shot, occurrenceId),
+    editorialSpeechShot(project, shot, normalizeShotTimeMs(requestedTimeMs, shot.durationMs), occurrenceId),
   );
   return outputLayerId ? {
     ...visual,

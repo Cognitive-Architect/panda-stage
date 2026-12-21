@@ -585,7 +585,7 @@ export function projectProductPreviewDialogue(
     evaluatedShot,
     activeDialogueId,
     dialogueSilence,
-    editorialSpeechShot(project, shot, occurrenceId),
+    editorialSpeechShot(project, shot, evaluatedShot.timeMs, occurrenceId),
   );
 }
 

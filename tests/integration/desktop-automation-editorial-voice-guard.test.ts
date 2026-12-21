@@ -74,8 +74,6 @@ it('guards one named native voice and subtitle during picture edits, without cha
     const distantView = ProjectSchema.parse({ ...adopted.project,
       editorialSequences: [{ ...originally, occurrences: distantRate }] });
     expect(editorialMixClips(distantView)).toEqual(editorialMixClips(adopted.project));
-    expect(call(distantRate, selection)).toMatchObject({ ok: false,
-      message: expect.stringContaining('指定字幕（1100–1900 ms → 1300–2100 ms）') });
     expect(call(recut, { ...selection, clipId: randomUUID() })).toMatchObject({ ok: false, message: expect.stringContaining('独占') });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
@@ -90,6 +88,10 @@ it('guards one named native voice and subtitle during picture edits, without cha
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project).toEqual(before!.project);
     expect(editor.redo()).toBe(true);
+    expect(call(distantRate, selection)).toMatchObject({ ok: true, data: { changed: true, preservedVoice: { ...proof,
+      subtitle: { origin: 'native-dialogue', startMs: 1100, endMs: 1900 } } } });
+    expect(editor.getSnapshot()!.project.shots).toEqual(adopted.project.shots);
+    expect(editor.undo()).toBe(true);
     await projects.save(root, editor.getSnapshot()!.project);
     const reopened = (await new ProjectService().openReadOnly(root)).project;
     expect(editorialMixClips(reopened)).toMatchObject([{ assetId, startMs: 1100, endMs: 1900, offsetMs: 100 }]);
