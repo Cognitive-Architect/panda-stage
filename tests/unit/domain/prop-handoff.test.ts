@@ -155,6 +155,36 @@ describe('local prop handoff', () => {
     expect(() => run(doubleGrip)).toThrow('共握第 4 帧必须只有一个可见的道具实例');
   });
 
+  it('rejects a second prop on exact output samples of overlap and the frames flanking final release', () => {
+    const { project, shotId, input } = handoffFixture();
+    const source = project.shots.find(row => row.id === shotId)!;
+    const prop = source.layers.find(row => row.id === input.propId)!;
+    const duplicate = randomUUID();
+    const withVisibleWindow = (startMs: number, endMs: number) => ProjectSchema.parse({
+      ...project, shots: project.shots.map(row => row !== source ? row : {
+        ...row, layers: [...row.layers, { ...prop, id: duplicate, visible: false }],
+        timelineEvents: [
+          ...row.timelineEvents,
+          { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs, endMs: startMs, visible: true },
+          { id: randomUUID(), layerId: duplicate, type: 'visibility', startMs: endMs, endMs, visible: false },
+        ],
+      }),
+    });
+    expect(planPropHandoff(project, shotId, input).changes).toHaveLength(3);
+    expect(exportFrameTimeMs(4)).toBe(166);
+    expect(frameTimeMs(4)).toBe(167);
+    for (const [frame, start, end] of [[4, 150, 167], [9, 374, 376], [11, 457, 459]] as const) {
+      const candidate = withVisibleWindow(start, end);
+      const before = JSON.stringify(candidate);
+      const at = mapProjectTime(candidate, exportFrameTimeMs(frame, candidate.fps));
+      const rendered = evaluateFormalExportFrame(candidate, at.shot!, at.shotLocalTimeMs, []).evaluatedShot;
+      expect(rendered.layers.find(row => row.id === duplicate)?.visible).toBe(true);
+      expect(() => planPropHandoff(candidate, shotId, input)).toThrow(
+        new RegExp('成片第 ' + frame + ' 帧必须只有一个可见的道具实例', 'u'));
+      expect(JSON.stringify(candidate)).toBe(before);
+    }
+  });
+
   it('uses a custom bone name only when the rig explicitly and uniquely maps that leaf to a hand', () => {
     const { project, shotId, input } = handoffFixture();
     const relabel = (label: string, semanticSlot: 'hand.R' | 'foot.R' | undefined) => ProjectSchema.parse({

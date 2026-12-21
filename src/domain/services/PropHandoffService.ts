@@ -9,7 +9,7 @@ import { AuthoredPropCatchSchema, type AuthoredPropCatch, PropHandoffSchema, Pro
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
-import { resolveDirectCutOutputSamples } from '../selectors/projectTime';
+import { resolveDirectCutOutputSamples, shotOutputSamples } from '../selectors/projectTime';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { hasVisibleMappedPalm } from './prop-contact-visuals';
@@ -294,6 +294,13 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
       }
     }
   }
+  const contactEdges = grips.flatMap(grip => [frameTimeMs(grip.graspFrame), frameTimeMs(grip.releaseFrame)]);
+  for (const sample of shotOutputSamples(next, shotId, {
+    startMs: frameTimeMs(overlapStart), endMs: frameTimeMs(overlapEnd),
+  }, contactEdges)) {
+    assertSingleVisibleProp(pose(next, sample.shot, sample.timeMs, true),
+      propCopies(sample.shot, prop), prop.id, `成片第 ${sample.frame} 帧`);
+  }
   let transfer: ReturnType<typeof verifyCut>['receipt'] | undefined;
   let link: HandoffLink | undefined;
   if (input.cut) {
@@ -378,14 +385,17 @@ function planEditorialHandoff(saved: Project, shotId: string, input: PropHandoff
     link = initial.link;
   }
   assertEditorialLink(unsolved, shotId, link);
-  const left = planPropHandoff(unsolved, shotId, local, createId);
+  // Validate the actual requested output even when the caller has not made
+  // that sequence active. Restore the caller's active sequence before saving.
+  const left = planPropHandoff(editorialView(unsolved, link.sequenceId), shotId, local, createId);
   const counterpart = (grip: PropHandoff['first']) => ({
     ...grip, actorId: link.actorPairs.find(pair => pair.left === grip.actorId)!.right,
   });
   const right = planPropHandoff(left.project, link.rightShotId, { ...local, propId: link.rightPropId,
     first: counterpart(local.first), second: counterpart(local.second) }, createId);
   verifyEditorialHandoff(right.project, shotId, prop, link);
-  const linked = ProjectSchema.parse({ ...right.project, shots: right.project.shots.map(shot => {
+  const linked = ProjectSchema.parse({ ...right.project, activeEditorialSequenceId: saved.activeEditorialSequenceId,
+    shots: right.project.shots.map(shot => {
     if (shot.id !== shotId && shot.id !== link.rightShotId) return shot;
     const left = shot.id === shotId;
     return { ...shot, layers: shot.layers.map(layer => layer.id !== (left ? prop.id : link.rightPropId) ? layer : {
