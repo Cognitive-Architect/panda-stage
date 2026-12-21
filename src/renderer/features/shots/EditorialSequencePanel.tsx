@@ -123,8 +123,13 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               <option value="flash">闪白</option><option value="wipe">擦除</option></select></label>
             {row.transitionIn && row.transitionIn.kind !== 'cut' && <>
               <label>过渡时长<input key={row.transitionIn.durationMs} type="number" min={0} max={30000}
-                defaultValue={row.transitionIn.durationMs} onBlur={event => change({ transitionIn: { ...row.transitionIn!,
-                  durationMs: Number(event.target.value) } })} /></label>
+                defaultValue={row.transitionIn.durationMs} onBlur={event => {
+                  const transition = row.transitionIn!;
+                  const durationMs = event.currentTarget.valueAsNumber;
+                  event.currentTarget.value = String(transition.durationMs);
+                  if (Number.isFinite(durationMs) && durationMs !== transition.durationMs)
+                    change({ transitionIn: { ...transition, durationMs } });
+                }} /></label>
               {clock.spans[index]?.transitionMs !== row.transitionIn.durationMs && <span>素材允许重叠 {clock.spans[index]?.transitionMs ?? 0}ms</span>}
               {row.transitionIn.kind === 'wipe' && <label>擦除方向<select value={row.transitionIn.direction ?? 'left'}
                 onChange={event => change({ transitionIn: { ...row.transitionIn!, direction: event.target.value === 'right' ? 'right' : 'left' } })}>
