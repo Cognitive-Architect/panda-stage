@@ -461,8 +461,11 @@ it('reverses the first fitted shoulder key and hand artwork after reopening with
         ...layer, shotMotion: undefined,
       } : layer) })),
     });
+    const sessionId = randomUUID();
     const key = (base: Project, boneId: string, timeMs: number, angle: number) => applyDesktopBoneKey(base, {
-      name: 'character.bone.keyframe', shotId, layerId, boneId, edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': angle } },
+      name: 'character.bone.keyframe', shotId, layerId, boneId, expectedRevision: 0,
+      session: { sessionId, projectId: base.id, instanceId: 1 },
+      edit: { kind: 'upsert', timeMs, values: { 'transform.rotationDeg': angle } },
     }).project;
     const art = (base: Project, partId: string, replacementAssetId: string) => planShotArtworkReturn(base, {
       originalAssetId: original!.id, replacementAssetId, targets: [{ layerId, partId }],
