@@ -42,8 +42,9 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
       if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重试。');
       const proposed = action(project);
       const impact = crosscutVoiceTrimImpact(project, proposed, active.id);
+      if (impact && !impact.canAccept) { setError(impact.message); return; }
       if (impact && !await requestConfirm({
-        title: '裁切跨镜原声？', description: impact, confirmLabel: '接受裁切', cancelLabel: '保留原剪法',
+        title: '裁切跨镜原声？', description: <span style={{ whiteSpace: 'pre-line' }}>{impact.message}</span>, confirmLabel: '接受裁切', cancelLabel: '保留原剪法',
       })) return;
       // The confirmation commits only the originally inspected proposal.
       catchEdit(() => proposed, label);

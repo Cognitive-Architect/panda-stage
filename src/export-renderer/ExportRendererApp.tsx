@@ -165,12 +165,13 @@ export function ExportRendererApp(): React.JSX.Element {
     if (!formalRequest || !outgoingShot) return null;
     const captionShot = { ...outgoingShot, dialogues: resolveCompositionDialogues(project, outgoingShot) };
     const cues = buildDialogueSubtitleCues(captionShot.dialogues);
-    const visual = evaluateFormalExportFrame(project, outgoingShot, outgoingTimeMs, cues, formalRequest.dialogueSilence);
+    const visual = evaluateFormalExportFrame(project, outgoingShot, outgoingTimeMs, cues, formalRequest.dialogueSilence,
+      undefined, undefined, transition?.outgoingOccurrenceId);
     const timeMs = outgoingShot.camera?.mode === 'manual' || outgoingShot.camera?.mode === 'hybrid'
       ? resolveExportFrameAuthoringTime(visual.evaluatedShot.timeMs, outgoingShot.durationMs) : visual.evaluatedShot.timeMs;
     return { ...visual, camera: prepareShotCamera(project, outgoingShot, formalRequest.cameraMode)(timeMs),
       captions: resolveActiveSubtitleCaptions(project.subtitleStyles, cues, visual.evaluatedShot.timeMs, captionShot, project.characters) };
-  }, [formalRequest, outgoingShot, outgoingTimeMs, project]);
+  }, [formalRequest, outgoingShot, outgoingTimeMs, project, transition?.outgoingOccurrenceId]);
   const primaryStage = useRef<Konva.Stage | null>(null), outgoingStage = useRef<Konva.Stage | null>(null);
   const projectShot = formalPosition?.shot ?? project.shots[0];
   if (!projectShot) {
@@ -269,6 +270,7 @@ export function ExportRendererApp(): React.JSX.Element {
     : undefined;
   const editorialCaptions = formalRequest && !formalRequest.outputLayerId
     ? sequenceSubtitleCaptions(project, requestedTimeMs) : undefined;
+  const outgoingEditorialCaptions = transition ? sequenceSubtitleCaptions(project, requestedTimeMs, 'outgoing') : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
     resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, captionShot, project.characters),
   [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, captionShot]);
@@ -738,8 +740,8 @@ export function ExportRendererApp(): React.JSX.Element {
       />
       </div>
       {transition && outgoing && <div data-editorial-outgoing style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none' }}>
-        <CanvasStage assetUrls={exportAssetUrls} caption={editorialCaptions !== undefined ? null : outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
-          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={editorialCaptions !== undefined ? [] : outgoing.captions}
+        <CanvasStage assetUrls={exportAssetUrls} caption={outgoingEditorialCaptions !== undefined ? null : outgoing.subtitle?.text ?? null} evaluatedShot={outgoing.evaluatedShot}
+          camera={outgoing.camera} captionStyle={resolveProductPreviewSubtitleStyle(project, outgoing.subtitle)} captions={outgoingEditorialCaptions ?? outgoing.captions}
           showStageLabel={false} solidClear={formalRequest?.solidClear} stageSize={formalRequest?.stageSize}
           drawMode={exportStageDrawMode} directOutput={directOutput} onError={handleStageError}
           onReady={stage => { outgoingStage.current = stage; if (primaryStage.current) handleStageReady(primaryStage.current); }}

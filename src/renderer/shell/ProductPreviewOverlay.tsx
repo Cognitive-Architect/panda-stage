@@ -1,6 +1,7 @@
 import { loadSceneCutComparison, locateSceneCut, sceneCutPreviewAngles, SCENE_ANGLE_LABELS } from '../../domain/services/EditorialCameraCutService';
 import type { SceneAngle, SceneCutEdit } from '../../domain/models/editorialCameraCut';
 import { editorialView } from '../../domain/selectors/editorialClock';
+import { editorialSpeechTimings } from '../../domain/selectors/editorialSpeech';
 import { sequenceSubtitleCaptions } from '../../domain/services/EditorialPresentationService';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { editorialTransitionWeights } from '../../domain/selectors/editorialTiming';
@@ -293,10 +294,13 @@ export function ProductPreviewOverlay({
     const { outgoingShot: model, outgoingTimeMs: time } = transition;
     const captionOwner = { ...model, dialogues: resolveCompositionDialogues(project, model) };
     const cues = buildProductPreviewCues(captionOwner);
-    const evaluated = evaluatePreparedShotAtTime(prepareShotCached(project, model), time);
+    const raw = evaluatePreparedShotAtTime(prepareShotCached(project, model), time);
+    const occurrence = transition.outgoingOccurrenceId;
+    const evaluated = occurrence && editorialSpeechTimings(project).has(occurrence)
+      ? projectProductPreviewDialogue(project, model, raw, undefined, dialogueSilence, occurrence) : raw;
     return { evaluated, camera: prepareShotCamera(project, model, autoCameraEnabled ? 'speaker-focus' : 'static')(time),
       captions: resolveActiveSubtitleCaptions(project.subtitleStyles, cues, time, captionOwner, project.characters) };
-  }, [transition, project, autoCameraEnabled]);
+  }, [transition, project, autoCameraEnabled, dialogueSilence]);
   const captionShot = useMemo(() => shot ? { ...shot, dialogues: resolveCompositionDialogues(project, shot) } : null, [shot, project]);
   const cues = useMemo(() => captionShot ? buildProductPreviewCues(captionShot) : [], [captionShot]);
 
@@ -729,6 +733,8 @@ export function ProductPreviewOverlay({
     [dialogueSilence, evaluatedShot, outputLayerId, project, projectPosition.occurrenceId, range, shot],
   );
   const editorialCaptions = range === 'project' && !outputLayerId ? sequenceSubtitleCaptions(project, displayedTimeMs) : undefined;
+  const outgoingEditorialCaptions = transition && range === 'project' && !outputLayerId
+    ? sequenceSubtitleCaptions(project, displayedTimeMs, 'outgoing') : undefined;
   const caption = editorialCaptions !== undefined ? null : activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
   const captions = useMemo(() => !outputLayerId && evaluatedShot ? resolveActiveSubtitleCaptions(
@@ -1242,7 +1248,7 @@ export function ProductPreviewOverlay({
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
                         <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
-                          captions={editorialCaptions !== undefined ? [] : outgoing.captions} project={project} onError={handleInitialStageError} />
+                          captions={outgoingEditorialCaptions ?? outgoing.captions} project={project} onError={handleInitialStageError} />
                       </div>
                     </div>}
                     <div style={transitionWeights ? { position: 'absolute', inset: 0, opacity: transitionWeights.to,

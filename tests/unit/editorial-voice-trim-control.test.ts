@@ -8,6 +8,8 @@ import { editorialClock, editorialSequence } from '../../src/domain/selectors/ed
 import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { EditorialVoiceTrimControl } from '../../src/renderer/features/shots/EditorialVoiceTrimControl';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -106,6 +108,80 @@ it('keeps the selected Take voice and caption, refuses destructive cuts and make
     expect(editor.getSnapshot()?.projectRoot).toBe('same-id-copied-project.pandastage');
     expect(editorialSequence(editor.getSnapshot()!.project)?.occurrences).toEqual([lead, voiced, tail]);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+    editor.clear();
+    node.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('reports every lost voice in the desktop command and asks before trimming a different line in the protected workbench', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const node = document.createElement('div');
+  document.body.append(node);
+  const root = createRoot(node);
+  const shots = new ShotService();
+  const base = shots.duplicate(shots.setDuration(buildProject(), IDS.shot, 1000), IDS.shot);
+  const sequenceId = randomUUID(), assetId = randomUUID(), sessionId = randomUUID();
+  const voice = { id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, dialogueOffsetMs: 750 };
+  const tail = { id: randomUUID(), shotId: base.shots.find(row => row.id !== IDS.shot)!.id, sourceInMs: 0, sourceOutMs: 800 };
+  const created = new DialogueService().createManyTimed(ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, kind: 'audio', name: '原始录音', relativePath: 'assets/editorial-voice.wav', mimeType: 'audio/wav',
+    durationMs: 1200, sha256: 'a'.repeat(64),
+  }] }), { shotId: IDS.shot, lines: [
+    { text: '受保护的第一句', speakerType: 'narrator', audioAssetId: assetId, startMs: 100, endMs: 500, audioEndMs: 500, offsetMs: 0 },
+    { text: '也须提示的第二句', speakerType: 'narrator', audioAssetId: assetId, startMs: 600, endMs: 1000, audioEndMs: 1000, offsetMs: 500 },
+  ] });
+  const project = ProjectSchema.parse({ ...created.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '两句原声', occurrences: [voice, tail] }],
+  });
+  const Harness = () => {
+    const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot)!;
+    return createElement(EditorialVoiceTrimControl, { snapshot, sequence: editorialSequence(snapshot.project)!,
+      clock: editorialClock(snapshot.project), disabled: false });
+  };
+  const click = (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+  async function choose(label: string, value: string) {
+    const select = [...node.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
+    await act(async () => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); });
+  }
+  try {
+    editor.open('two-voice-trim.pandastage', project);
+    const before = editor.getSnapshot()!;
+    const session = { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! };
+    const cli = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'editorial.sequence', session, action: { kind: 'occurrences', sequenceId,
+        expectedRevision: before.revision, occurrences: [voice, { ...tail, sourceOutMs: 249 }] } },
+    }), () => false);
+    expect(cli).toMatchObject({ ok: false, message: expect.stringMatching(/受保护的第一句.*1249–1250 ms[\s\S]*也须提示的第二句.*1350–1750 ms/u) });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+
+    await act(async () => root.render(createElement(Harness)));
+    const details = node.querySelector('details')!;
+    await act(async () => { details.open = true; details.dispatchEvent(new Event('toggle', { bubbles: true })); });
+    await choose('改切哪次出镜', tail.id);
+    await choose('保留哪次出镜的原声', voice.id);
+    await choose('保留哪句对白', created.dialogueIds[0]!);
+    const input = [...node.querySelectorAll('label')].find(row => row.textContent?.startsWith('改切源出点'))!.querySelector('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '500');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const apply = () => act(async () => [...node.querySelectorAll('button')].find(row => row.textContent === '保留原声并改切')!.click());
+    await apply();
+    expect(document.querySelector('[data-testid="confirm-dialog"]')?.textContent).toMatch(/也须提示的第二句.*1500–1750 ms/u);
+    await click('[data-testid="confirm-dialog-cancel"]');
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    await apply();
+    await click('[data-testid="confirm-dialog-confirm"]');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editorialMixClips(editor.getSnapshot()!.project)).toMatchObject([
+      { startMs: 850, endMs: 1250, offsetMs: 0 }, { startMs: 1350, endMs: 1500, offsetMs: 500 },
+    ]);
   } finally {
     await act(async () => root.unmount());
     editor.clear();

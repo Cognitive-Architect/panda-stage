@@ -1140,9 +1140,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
       const preservedVoice = action.kind === 'occurrences' && action.preserveVoice
         ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
-      if (action.kind !== 'select' && !action.allowCrosscutVoiceTrim) {
+      if (action.kind !== 'select') {
         const impact = crosscutVoiceTrimImpact(project, next, action.kind === 'save' ? action.sequence.id : action.sequenceId);
-        if (impact) return fail('INVALID_REQUEST', impact + ' 如已接受裁切，请明确指定 allowCrosscutVoiceTrim:true。');
+        if (impact && (!impact.canAccept || !action.allowCrosscutVoiceTrim))
+          return fail('INVALID_REQUEST', impact.message + (impact.canAccept ? ' 如已接受裁切，请明确指定 allowCrosscutVoiceTrim:true。' : ' 未能核对的原声不能确认裁切。'));
       }
       editorProjectStore.editProject(() => next, '编辑作品序列');
       return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });

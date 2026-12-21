@@ -64,7 +64,7 @@ type ProjectedCaption = { row: EditorialSubtitle; occurrenceId: string;
   style: ReturnType<typeof resolveDialogueSubtitleStyle> };
 const captionProjections = new WeakMap<Project, ProjectedCaption[] | undefined>();
 
-/** The same ordinary hard-cut captions are used by SRT, Preview and hidden
+/** The same native caption timings are used by SRT, Preview and hidden
  * Export. Explicit subtitle tracks and manually authored timing stay separate. */
 function crosscutCaptions(view: Project): ProjectedCaption[] | undefined {
   if (captionProjections.has(view)) return captionProjections.get(view);
@@ -108,7 +108,7 @@ function crosscutCaptions(view: Project): ProjectedCaption[] | undefined {
   return result;
 }
 
-/** Frozen picture dependencies for the scoped hard-cut caption projection. */
+/** Frozen picture dependencies for native caption projection. */
 export function crosscutCaptionVisualInputs(project: Project) {
   return crosscutCaptions(project);
 }
@@ -136,21 +136,26 @@ export function writeSrt(cues: readonly EditorialSubtitle[]) {
     omittedStyleCount: cues.filter(cue => cue.styleId || cue.anchorY !== undefined).length };
 }
 
-export function sequenceSubtitleCaptions(project: Project, timeMs: number) {
+export function sequenceSubtitleCaptions(project: Project, timeMs: number, side: 'incoming' | 'outgoing' = 'incoming') {
   const explicit = editorialSequence(project)?.subtitleCues;
-  if (explicit) return explicit.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
+  if (explicit) return side === 'outgoing' ? [] : explicit.filter(cue => cue.startMs <= timeMs && timeMs < cue.endMs).map(cue => ({
     id: cue.id, text: cue.text, anchorY: cue.anchorY, style: project.subtitleStyles.find(style => style.id === cue.styleId) ?? project.subtitleStyles[0],
   }));
   const projected = crosscutCaptions(project);
   if (!projected) return undefined;
   const position = mapProjectTime(project, timeMs);
-  // A crosscut voice is only promoted outside transitions. Keep the native
-  // incoming/outgoing subtitle compositing on unrelated transition frames.
-  if (position.transition) return undefined;
-  const localTime = position.shotLocalTimeMs;
-  const native = (cue: ProjectedCaption) => cue.occurrenceId === position.occurrenceId &&
+  const transition = position.transition;
+  if (side === 'outgoing' && !transition) return undefined;
+  const localTime = side === 'outgoing' ? transition!.outgoingTimeMs : position.shotLocalTimeMs;
+  const occurrence = side === 'outgoing' ? transition!.outgoingOccurrenceId : position.occurrenceId;
+  const native = (cue: ProjectedCaption) => cue.occurrenceId === occurrence &&
     cue.sourceCue.startMs <= localTime && localTime < cue.sourceCue.endMs;
-  const moved = projected.filter(({ row, followsVoice }) => followsVoice && row.startMs <= timeMs && timeMs < row.endMs);
+  // Keep unrelated cues on their original fade surfaces. An audible
+  // crosscut caption belongs to the sequence, not the fading speaker:
+  // show it once on the foreground side (never a zero-opacity stage).
+  const visibleSide = transition && transition.progress < 0.5 ? 'outgoing' : 'incoming';
+  const moved = projected.filter(cue => cue.followsVoice && visibleSide === side &&
+    cue.row.startMs <= timeMs && timeMs < cue.row.endMs);
   // Override only where a moved cue must be shown or its old native display
   // suppressed. Other frames retain the renderer's exact per-shot behavior.
   if (!moved.length && !projected.some(cue => cue.followsVoice && native(cue))) return undefined;

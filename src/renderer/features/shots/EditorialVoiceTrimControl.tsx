@@ -2,7 +2,8 @@ import { useState, type FormEvent } from 'react';
 import type { EditorialSequence, EditorialVoiceGuard } from '../../../domain/models/editorialSequence';
 import type { editorialClock } from '../../../domain/selectors/editorialClock';
 import { replaceEditorialOccurrences } from '../../../domain/services/EditorialSequenceService';
-import { assertEditorialVoicePreserved } from '../../../domain/services/EditorialVoiceGuard';
+import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../../domain/services/EditorialVoiceGuard';
+import { useConfirmDialog } from '../../ui';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 
 type Trim = {
@@ -25,6 +26,7 @@ export function EditorialVoiceTrimControl({ snapshot, sequence, clock, disabled 
   const [expanded, setExpanded] = useState(false);
   const [draft, setDraft] = useState<Trim>();
   const [error, setError] = useState('');
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const stale = draft && (draft.snapshot !== snapshot || draft.instanceId !== editorProjectStore.getProjectInstanceId());
   const spans = expanded ? clock.spans.filter(span => span.occurrence && !span.occurrence.exchange?.gap) : [];
   const target = spans.find(span => span.occurrence?.id === draft?.targetId);
@@ -50,7 +52,7 @@ export function EditorialVoiceTrimControl({ snapshot, sequence, clock, disabled 
     setDraft(current => current && { ...current, ...patch });
   };
   const clear = () => { setDraft(undefined); setError(''); };
-  const apply = (event: FormEvent<HTMLFormElement>) => {
+  const apply = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!ready || !draft || !target?.occurrence || !source?.occurrence || !line?.audioClipId) return;
     const sourceInMs = Number(draft.sourceIn), sourceOutMs = Number(draft.sourceOut);
@@ -62,8 +64,16 @@ export function EditorialVoiceTrimControl({ snapshot, sequence, clock, disabled 
     const selection: EditorialVoiceGuard = { occurrenceId: source.occurrence.id, dialogueId: line.id, clipId: line.audioClipId,
       ...(captionId && { subtitleCueId: captionId }) };
     try {
-      editorProjectStore.editProject(project => replaceEditorialOccurrences(project, sequence.id,
-        sequence.occurrences.map(row => row.id === draft.targetId ? { ...row, sourceInMs, sourceOutMs } : row)), {
+      const before = draft.snapshot.project;
+      const proposed = replaceEditorialOccurrences(before, sequence.id,
+        sequence.occurrences.map(row => row.id === draft.targetId ? { ...row, sourceInMs, sourceOutMs } : row));
+      assertEditorialVoicePreserved(before, proposed, sequence.id, selection);
+      const impact = crosscutVoiceTrimImpact(before, proposed, sequence.id);
+      if (impact && !impact.canAccept) { setError(impact.message); return; }
+      if (impact && !await requestConfirm({
+        title: '裁切其他跨镜原声？', description: <span style={{ whiteSpace: 'pre-line' }}>{impact.message}</span>, confirmLabel: '接受裁切', cancelLabel: '保留原剪法',
+      })) return;
+      editorProjectStore.editProject(() => proposed, {
         label: '保护原声改切',
         guard: { snapshot: draft.snapshot, projectInstanceId: draft.instanceId, onStale: () => new Error('工程已变化；请重新选择本次改切。') },
         beforeCommit: (current, proposed) => { assertEditorialVoicePreserved(current, proposed, sequence.id, selection); },
@@ -72,7 +82,7 @@ export function EditorialVoiceTrimControl({ snapshot, sequence, clock, disabled 
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
 
-  return <details onToggle={event => setExpanded(event.currentTarget.open)}>
+  return <><details onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>本次改切保护原声／字幕</summary>
     {expanded && (stale ? <>
       <p role="alert">工程已变化；请重新选择本次改切。</p>
@@ -108,5 +118,5 @@ export function EditorialVoiceTrimControl({ snapshot, sequence, clock, disabled 
         <button type="button" onClick={clear}>取消改切</button>
       </>}
     </form>)}
-  </details>;
+  </details>{confirmDialog}</>;
 }

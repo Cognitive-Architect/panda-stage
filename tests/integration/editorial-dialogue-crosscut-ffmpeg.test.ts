@@ -212,6 +212,38 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('keeps one exact native voic
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
     await render(shortTail, 899);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(dialogue.project.shots);
+
+    // A dissolve shortens the work while retaining the same source Take.
+    // Warn from the real mix, then restore the same clock on reopen.
+    for (const targetIndex of [1, 2]) {
+      const basic = { ...prior.sequence, id: randomUUID(), name: '叠化裁尾 ' + targetIndex,
+        occurrences: prior.sequence.occurrences.map((row, index) => index === 2 ? { ...row, sourceOutMs: 250 } : row) };
+      mutate({ kind: 'save', sequence: basic });
+      const faded = { ...basic, occurrences: basic.occurrences.map((row, index) => index === targetIndex
+        ? { ...row, transitionIn: { kind: 'dissolve' as const, durationMs: 100 } } : row) };
+      const fade = { kind: 'occurrences' as const, sequenceId: faded.id, occurrences: faded.occurrences };
+      const beforeFade = editorProjectStore.getSnapshot();
+      const historyBeforeFade = editorProjectStore.history.getSnapshot().undoCount;
+      expect(() => mutate(fade)).toThrow(/1650–1750 ms/u);
+      expect(editorProjectStore.getSnapshot()).toBe(beforeFade);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBeforeFade);
+      mutate({ ...fade, allowCrosscutVoiceTrim: true });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBeforeFade + 1);
+      await projects.save(root, editorProjectStore.getSnapshot()!.project);
+      editorProjectStore.clear();
+      sessionId = randomUUID();
+      editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+      await render({ ...prior, key: 'dissolve-' + targetIndex, sequence: faded,
+        cuts: targetIndex === 1 ? [900, 1400] : [1000, 1400] }, 800);
+
+      const view = editorialView(editorProjectStore.getSnapshot()!.project, faded.id);
+      const fadeTime = targetIndex === 1 ? 900 : 1400;
+      expect(mapProjectTime(view, fadeTime).transition).toBeDefined();
+      expect(sequenceSubtitleCaptions(view, fadeTime, 'outgoing')).toMatchObject([{ text: word }]);
+      expect(sequenceSubtitleCaptions(view, fadeTime) ?? []).toEqual([]);
+      expect(sequenceSubtitleCaptions(view, fadeTime + 51)).toMatchObject([{ text: word }]);
+      expect(sequenceSubtitleCaptions(view, fadeTime + 51, 'outgoing') ?? []).toEqual([]);
+    }
   } finally {
     editorProjectStore.clear();
     await rm(folder, { recursive: true, force: true });

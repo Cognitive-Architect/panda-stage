@@ -33,7 +33,6 @@ export function editorialCrosscutVoice(project: Project) {
     else mixed.set(id, [clip]);
   }
   const muted = new Set(mix?.mutedNativeClipIds);
-  const transitions = spans.filter(span => span.transitionMs > 0);
   for (const span of spans) {
     const occurrence = span.occurrence;
     if (!occurrence?.dialogueOffsetMs || span.rate !== 1 || span.reverse || occurrence.exchange?.gap) continue;
@@ -59,13 +58,7 @@ export function editorialCrosscutVoice(project: Project) {
       const unclippedStart = localStart + shift, unclippedEnd = localEnd + shift;
       const startMs = Math.min(durationMs, Math.max(0, unclippedStart));
       const endMs = Math.min(durationMs, Math.max(startMs, unclippedEnd));
-      // A transition touching either the native caption or its proposed
-      // alignment still belongs to the existing incoming/outgoing renderer.
-      if (transitions.some(row => {
-        const end = row.startMs + row.transitionMs;
-        return startMs < end && row.startMs < endMs ||
-          span.startMs + localStart < end && row.startMs < span.startMs + localEnd;
-      })) continue;
+      // A picture dissolve changes sequence placement, not the verified audio clock.
       const sourceStartMs = raw.offsetMs + Math.min(raw.endMs, Math.max(raw.startMs,
         span.sourceInMs + localStart + Math.min(localEnd - localStart, Math.max(0, -unclippedStart)))) - raw.startMs;
       const sourceEndMs = sourceStartMs + endMs - startMs;
