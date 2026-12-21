@@ -2013,10 +2013,9 @@ export class FlaPartPreviewService {
       const frame0Resolved = resolveFrameForStructure(0);
       if (frame0Resolved) {
         const frame0HasFilteredLayer = frame0Resolved.displayList.layers.some((layer) => Boolean(layer.frameFilter));
-        const shouldCaptureAllFrames =
-          frameCount > 1 &&
-          frameCount <= 256 &&
-          (anyFrameHasPartialFidelityFeatures || frame0HasFilteredLayer);
+        // A held parent can contain a cycling walk. Keep its selected child
+        // definition on each frame, even when no effects need isolating.
+        const shouldCaptureAllFrames = frameCount > 1 && frameCount <= FLA_GRAPHIC_MAX_FRAMES;
         const capturedFrames: Array<{
           readonly ordinal: number;
           readonly displayList: FlaResolvedDisplayList;
@@ -2028,13 +2027,16 @@ export class FlaPartPreviewService {
 
         if (shouldCaptureAllFrames) {
           for (let ordinal = 1; ordinal < frameCount; ordinal += 1) {
+            await execution.yieldToEventLoop();
             if (!execution.shouldContinue()) {
               partialIsolationFailed = true;
               break;
             }
             const resolvedFrame = resolveFrameForStructure(ordinal);
             if (!resolvedFrame) {
-              partialIsolationFailed = true;
+              // Preserve the usable prefix of ordinary artwork. Later
+              // frames still have their own complete source images.
+              partialIsolationFailed = anyFrameHasPartialFidelityFeatures || hasFilteredLayer;
               break;
             }
             if (resolvedFrame.displayList.layers.some((layer) => Boolean(layer.frameFilter))) {
@@ -2363,8 +2365,18 @@ export class FlaPartPreviewService {
             if (pathData?.length) clipPathShapePathData.set(shapeId, pathData);
           }
 
-          structure = captureFlaGraphicStructureFrames(
-            capturedFrames.map((capturedFrame) => capturedFrame.displayList),
+          // The selected frame is part of a nested shape's address. Its
+          // local XML, however, often stays identical for the whole walk.
+          const isolatedShapes = new Map<string, { bounds: SubtreeBounds; art: FlaGraphicBatchFallback }>();
+          const shapeCoverage = new Map<string, ReturnType<typeof extractFlaGraphicShapeCoverage>>();
+          // Additional coverage paths only paint positive alpha offsets.
+          // Do not repeat the contours of an ordinary fully opaque costume
+          // in every frame. Keep them for the existing single-pose path,
+          // effects and any occurrence with a per-channel transformation.
+          const needsCoverage = frameCount === 1 || anyFrameHasPartialFidelityFeatures || hasFilteredLayer ||
+            plan.units.some(candidate => candidate.instanceColor?.rgbaTransform);
+          const capture = (count: number) => captureFlaGraphicStructureFrames(
+            capturedFrames.slice(0, count).map(frame => frame.displayList),
             {
               resolveSubtreeBounds,
               resolveIsolatedShape: (node) => {
@@ -2372,6 +2384,15 @@ export class FlaPartPreviewService {
                 // masks remain in the structural evaluator, rather than baking
                 // sibling occlusion or a world-space pose into the reusable part.
                 const nodeShapeBlocks = shapeBlocksByNode.get(node) ?? allShapeBlocks;
+                const xml = nodeShapeBlocks.get(node.shapeId);
+                if (!xml || xml !== allShapeBlocks.get(node.shapeId)) return undefined;
+                const cached = isolatedShapes.get(xml);
+                if (cached) {
+                  if (!isolatedFallbacks.has(node.shapeId)) {
+                    isolatedFallbacks.set(node.shapeId, { ...cached.art, sourceRef: node.shapeId });
+                  }
+                  return cached.bounds;
+                }
                 const rendered = buildSvgForResolvedDisplayList({
                   displayList: {
                     kind: 'graphic', sourceName: node.shapeId, frameIndex: 0, resolvedNodeCount: 1,
@@ -2396,18 +2417,24 @@ export class FlaPartPreviewService {
                     width: rendered.width, height: rendered.height,
                   });
                 }
-                return { scope: 'subtree', viewBox: { ...rendered.composition.framing.viewBox } };
+                const bounds: SubtreeBounds = { scope: 'subtree', viewBox: { ...rendered.composition.framing.viewBox } };
+                isolatedShapes.set(xml, { bounds, art: isolatedFallbacks.get(node.shapeId)! });
+                return bounds;
               },
               resolveShapeCoverage: (node) => {
+                if (!needsCoverage) return undefined;
                 const nodeShapeBlocks = shapeBlocksByNode.get(node) ?? allShapeBlocks;
                 const shapeBlock = nodeShapeBlocks.get(node.shapeId);
                 if (!shapeBlock) return undefined;
-                return extractFlaGraphicShapeCoverage({
+                if (shapeCoverage.has(shapeBlock)) return shapeCoverage.get(shapeBlock);
+                const coverage = extractFlaGraphicShapeCoverage({
                   shapeBlock,
                   shapeId: node.shapeId,
                   renderTargetId,
                   frameIndex: 0,
                 });
+                shapeCoverage.set(shapeBlock, coverage);
+                return coverage;
               },
               resolveIsolatedSubtree: (node) => isolatedSubtreeByNode.get(node),
               resolveStaticText: (node) => staticTextByNode.get(node),
@@ -2416,6 +2443,12 @@ export class FlaPartPreviewService {
               clipPathShapePathData,
             },
           );
+          structure = capture(capturedFrames.length);
+          // A long cycle may exhaust the aggregate structure budget. Keep
+          // the original editable first pose instead of losing it too.
+          if (!structure && capturedFrames.length > 1 && !anyFrameHasPartialFidelityFeatures && !hasFilteredLayer) {
+            structure = capture(1);
+          }
         }
 
         if ((anyFrameHasPartialFidelityFeatures || hasFilteredLayer) && (partialIsolationFailed || !structure)) {

@@ -598,6 +598,42 @@ describe('F1-02 Main part preview service', () => {
     },
   );
 
+  it('retains editable nested poses throughout an ordinary looping walk with one held parent frame', async () => {
+    const archive = await JSZip.loadAsync(await buildTwoInstanceNestedGraphicFla());
+    const inner = await archive.file('LIBRARY/MyGraphic.xml')!.async('string');
+    // The last foot pose uses the same art as the first one. It must
+    // still be separately addressable without another copy of the SVG.
+    archive.file('LIBRARY/Foot.xml', inner.replaceAll('MyGraphic', 'Foot').replace('#120008', '#120000'));
+    archive.file('LIBRARY/MyGraphic.xml', inner.replace(/<frames>[\s\S]*?<\/frames>/u,
+      '<frames><DOMFrame index="0" duration="9"><elements>' +
+      '<DOMSymbolInstance libraryItemName="Foot" symbolType="graphic" loop="loop" firstFrame="0"/>' +
+      '</elements></DOMFrame></frames>'));
+    const bytes = await archive.generateAsync({ type: 'uint8array' });
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, false, bytes);
+    const { previewService } = rasterizerFor(data);
+    try {
+      const response = await previewService.preview({ ...request(1), purpose: 'graphic-instance',
+        target: { renderTargetId: data.targetId, selectedFrameIndex: 0 } });
+      if (!response.ok || response.capability !== 'GRAPHIC_INSTANCES_READY') throw new Error('Expected walk');
+      const built = await previewService.buildGraphicDefinitionFrameBatch({
+        sessionId: SESSION_ID, planId: response.planId, generation: 1, poseIdentity: response.poseIdentity,
+        unitId: response.partPreviews[0]!.unitId,
+      });
+      if (!built.ok) throw new Error(built.message);
+      expect(built.batch.frames).toHaveLength(9);
+      const structure = built.batch.structure!;
+      expect(structure.frames).toHaveLength(9);
+      const poses = structure.frames.map(frame => {
+        const node = frame.layers[0]!.nodes[0]!;
+        if (node.type !== 'symbol' || !node.nestedDefinitionId) throw new Error('Missing editable foot');
+        expect(structure.symbolDefinitions?.[node.nestedDefinitionId]?.children).toHaveLength(1);
+        return node.nestedDefinitionId;
+      });
+      expect(new Set(poses).size).toBe(9);
+      expect(new Set(built.batch.fallbacks?.map(item => item.sha256)).size).toBe(8);
+    } finally { previewService.close(); }
+  });
+
   it('uses each explicit nested Graphic firstFrame in native, isolated, and PartPlan output', async () => {
     const sourceBytes = await buildTwoInstanceNestedGraphicFla();
     const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, false, sourceBytes);
@@ -1037,7 +1073,7 @@ describe('F1-02 Main part preview service', () => {
         const built = await previewService.buildGraphicDefinitionFrameBatch(plan);
         if (!built.ok) throw new Error(built.message);
         expect(built.batch.unit.occurrenceId).toBe(unit.occurrenceId);
-        expect(built.batch.structure?.frames).toHaveLength(1);
+        expect(built.batch.structure?.frames).toHaveLength(scenario === 'missing-loop' ? 2 : 1);
         expect(built.batch.frames).toHaveLength(scenario === 'missing-loop' ? 2 : 1);
         for (const { svg } of built.batch.frames) {
           expect(svg).toContain('#f03a55');
