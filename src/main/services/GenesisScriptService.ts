@@ -29,6 +29,7 @@ type Prepared = {
   arts: ReadonlyMap<string, Art>;
   update?: GenesisScriptUpdatePlan;
   missingRecording?: MissingDialogueRecording;
+  selectedLegacyVersions?: ReadonlyMap<string, string>;
   sharedBackgroundShotIds?: readonly string[];
 };
 type Options = {
@@ -90,7 +91,7 @@ export class GenesisScriptService {
   constructor(private readonly options: Options) {}
 
   plan(request: GenesisScriptPlanRequest, missingRecording?: MissingDialogueRecording,
-    unavailableRecordings?: ReadonlySet<string>): GenesisScriptPlanResponse {
+    unavailableRecordings?: ReadonlySet<string>, selectedLegacyVersions?: ReadonlyMap<string, string>): GenesisScriptPlanResponse {
     const active = this.options.getSnapshot(request.projectRoot);
     if (!active || active.openInstanceId !== request.openInstanceId || active.project.id !== request.project.id) {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
@@ -218,7 +219,7 @@ export class GenesisScriptService {
           ? JSON.stringify([request.script, request.direction, request.recipeByName])
           : request.direction ? JSON.stringify([request.script, request.direction]) : request.script).digest('hex'),
       }, missingRecording, unavailableRecordings) : undefined;
-      this.plans.set(token, { request, plan, arts, update, missingRecording, sharedBackgroundShotIds });
+      this.plans.set(token, { request, plan, arts, update, missingRecording, selectedLegacyVersions, sharedBackgroundShotIds });
       // Bound the ephemeral in-memory candidates; never evict a save being
       // reconciled. Each plan is valid only for the original formal revision.
       for (const old of this.plans.keys()) {
@@ -316,7 +317,11 @@ export class GenesisScriptService {
 
   private async save(prepared: Prepared, candidate: Project, token: string,
     settle: (project: Project) => boolean): Promise<Project | { ok: false; message: string }> {
-    const { request, plan, update, missingRecording } = prepared;
+    const { request, plan, update, missingRecording, selectedLegacyVersions } = prepared;
+    const withExpectedVersion = (asset: Project['assets'][number]) => {
+      const pinned = selectedLegacyVersions?.get(asset.id);
+      return pinned ? { ...asset, sha256: pinned } : asset;
+    };
     const shotIds = new Set(update ? [...update.createdShotIds, ...update.changedShotIds] : plan.createdShotIds);
     const authored = candidate;
     const createdShots = authored.shots.filter(shot => shotIds.has(shot.id));
@@ -360,7 +365,7 @@ export class GenesisScriptService {
         async apply(project, imports) {
           for (const id of newRecordings) {
             const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
-            if (!recording || await inspectGenesisAsset(request.projectRoot, recording) !== 'ready')
+            if (!recording || await inspectGenesisAsset(request.projectRoot, withExpectedVersion(recording)) !== 'ready')
               throw new Error('所选补录文件在确认前已变化，未更改原对白。');
           }
           if (missingRecording) {
@@ -368,7 +373,7 @@ export class GenesisScriptService {
             if (!original || !await roughCutVoiceFileMissing(request.projectRoot, original.relativePath))
               throw new Error('原录音状态已经变化，未覆盖，请重新核对。');
             const replacement = project.assets.find(asset => asset.id === missingRecording.replacementAssetId);
-            if (!replacement || !newRecordings.has(replacement.id) && await inspectGenesisAsset(request.projectRoot, replacement) !== 'ready')
+            if (!replacement || !newRecordings.has(replacement.id) && await inspectGenesisAsset(request.projectRoot, withExpectedVersion(replacement)) !== 'ready')
               throw new Error('所选补录文件不可用，未更改原对白。');
           }
           const assetIds = new Map<string, string>();

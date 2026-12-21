@@ -437,8 +437,33 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
       .toMatchObject({ state: 'partial', notices: [expect.stringContaining('确认前已变化')] });
     expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(originalEpisodeBytes);
+    // Older projects can hold playable audio with no registered digest.
+    // Pin only the bytes selected for this attempt, not a historical claim.
     await writeFile(audioPath, pcm);
-    await recovery.command({ kind: 'continue', value: continuation });
+    const legacyVoice = { id: randomUUID(), kind: 'audio' as const, name: '旧录音补录', relativePath: 'assets/legacy-pickup.wav',
+      mimeType: 'audio/wav' as const, durationMs: 500 };
+    const legacyPath = path.join(three!.projectRoot!, legacyVoice.relativePath);
+    await writeFile(legacyPath, pcm);
+    const legacy = await projects.save(three!.projectRoot!, ProjectSchema.parse({
+      ...edited.project, assets: [...edited.project.assets, legacyVoice],
+    }));
+    const legacyBytes = await readFile(path.join(three!.projectRoot!, 'project.json'));
+    const legacyRepair = { ...beforeWrite, expectedProjectUpdatedAt: legacy.project.updatedAt, operationId: randomUUID(),
+      input: { ...beforeWrite.input, audioByOrdinal: { '1': { audioAssetId: legacyVoice.id } } } };
+    const swapLegacyAtCommit = vi.spyOn(GenesisScriptService.prototype, 'commit').mockImplementation(
+      async function (this: GenesisScriptService, request) {
+        await writeFile(legacyPath, wrongVoice);
+        return commit.call(this, request);
+      });
+    try {
+      await recovery.command({ kind: 'continue', value: legacyRepair });
+      await recovery.settled(batchId);
+    } finally { swapLegacyAtCommit.mockRestore(); }
+    expect((await recovery.command({ kind: 'status', batchId })).episodes[2])
+      .toMatchObject({ state: 'partial', notices: [expect.stringContaining('确认前已变化')] });
+    expect(await readFile(path.join(three!.projectRoot!, 'project.json'))).toEqual(legacyBytes);
+    await writeFile(audioPath, pcm);
+    await recovery.command({ kind: 'continue', value: { ...continuation, expectedProjectUpdatedAt: legacy.project.updatedAt } });
     await recovery.settled(batchId);
     const completed = await recovery.command({ kind: 'status', batchId });
     expect(completed.episodes.map(row => row.state)).toEqual(Array(5).fill('completed'));
@@ -450,6 +475,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
     expect(original.dialogues[0]?.audioClipId).toBeUndefined();
     const bound = modified.shots[0]?.audioClips.find(clip => clip.id === modified.shots[0]?.dialogues[0]?.audioClipId);
     expect(bound).toMatchObject({ assetId: replacementAudio, role: 'dialogue', startMs: original.dialogues[0]!.startMs });
+    expect(modified.assets.find(asset => asset.id === legacyVoice.id)?.sha256).toBeUndefined();
     expect(await readFile(path.join(three!.projectRoot!, pathToVoice))).toEqual(pcm);
     for (const [index, row] of rest.entries()) {
       const actual = await projects.openReadOnly(row.projectRoot!);

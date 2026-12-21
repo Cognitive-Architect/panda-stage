@@ -3,7 +3,7 @@ import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
 import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
 import { missingOriginalSeriesDelivery } from '../../shared/series-delivery-api';
 import type { SeriesDeliveryService } from './SeriesDeliveryService';
-import { inspectGenesisAsset } from './genesis-asset-health';
+import { inspectGenesisAsset, inspectGenesisAssetVersion } from './genesis-asset-health';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { LayerService } from '../../domain/services/LayerService';
 import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
@@ -255,9 +255,12 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   const scope = input.update?.scope;
   const selectedRecordings = Object.values(input.audioByOrdinal ?? {}).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []);
   const unavailableRecordings = new Set<string>();
+  const selectedLegacyVersions = new Map<string, string>();
   if (input.update) for (const id of new Set(Object.values(audioByOrdinal).flatMap(row => row.audioAssetId ? [row.audioAssetId] : []))) {
     const recording = project.assets.find(asset => asset.id === id && asset.kind === 'audio');
-    if (!recording || await inspectGenesisAsset(capture.projectRoot, recording) !== 'ready') unavailableRecordings.add(id);
+    const evidence = recording && await inspectGenesisAssetVersion(capture.projectRoot, recording, true);
+    if (!evidence || evidence.health !== 'ready') unavailableRecordings.add(id);
+    else if (evidence.sha256 && !recording?.sha256) selectedLegacyVersions.set(id, evidence.sha256);
   }
   if (source && scope?.shotIds?.length === 1 && scope.dialogueIds?.length === 1 && selectedRecordings.length === 1) {
     const shot = project.shots.find(row => row.id === scope.shotIds![0]);
@@ -278,7 +281,7 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
     ? { ...input.update, scope: { ...scope, operationId } } : input.update;
   const planned = scripts.plan({ ...capture, script: input.script, scene: input.scene,
     direction, audioByOrdinal: Object.keys(audioByOrdinal).length ? audioByOrdinal : undefined,
-    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update }, missingRecording, unavailableRecordings);
+    recipeByName: defaultRecipes.size ? Object.fromEntries(defaultRecipes) : undefined, update }, missingRecording, unavailableRecordings, selectedLegacyVersions);
   if (!planned.ok) throw new Error(planned.message);
   return { planned, slotInputs, unboundSlots };
 }
