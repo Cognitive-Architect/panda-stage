@@ -1,4 +1,5 @@
 import { AnimationTrackSchema } from '../../domain/models/animationCore';
+import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { artworkReturnShotBlock } from '../../domain/services/ShotArtworkReturnService';
 import type { Project } from '../../domain/models/project';
 import { dialogueAnchorTargetTimes } from '../../domain/models/dialogueAnchor';
@@ -42,7 +43,7 @@ export function prepareDirectorReview(
     ...(revision && { revisionOf: revision.revisionOf }),
     ...(impact && { sharedScope, sharedShotIds: impact.affectedShotIds, coupledSceneShotIds }),
   });
-  if (new TextEncoder().encode(JSON.stringify(receipt)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
+  if (new TextEncoder().encode(serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
     throw new Error('The review unit is too large. Split the work into smaller meaningful units before committing.');
   }
   return receipt;

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -117,7 +118,7 @@ export function createDirectorReviewStore(userData: string) {
       if (bytesRead !== Number(stat.size) || after.ctimeNs !== stat.ctimeNs || after.mtimeNs !== stat.mtimeNs) {
         throw new Error('Review receipt changed during read.');
       }
-      const value = DirectorReceiptSchema.parse(JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')));
+      const value = DirectorReceiptSchema.parse(parseRehearsalRecord(bytes.subarray(0, bytesRead).toString('utf8')));
       if (value.id !== reviewId) throw new Error('Review receipt identity changed.');
       return value;
     } finally { await handle.close(); }
@@ -190,7 +191,7 @@ export function createDirectorReviewStore(userData: string) {
     },
     async save(projectId: string, root: string, receipt: DirectorReceipt) {
       const file = await filename(projectId, root, receipt.id);
-      const data = JSON.stringify(receipt);
+      const data = serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES);
       if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new Error('Review receipt is too large.');
       await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
       const temp = file + '.' + randomUUID() + '.tmp';
