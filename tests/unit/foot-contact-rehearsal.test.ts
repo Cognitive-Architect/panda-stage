@@ -430,7 +430,13 @@ it('keeps durable repeated-motion evidence after display renames while retaining
     const renameLayer = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
       ...row, layers: row.layers.map(layer => layer.id === scope.layerId ? { ...layer, name: '只是图层标签改名' } : layer),
     }) };
-    for (const variant of [base, renameShot, renameActor, renameLayer]) {
+    const renameBackground = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, layers: row.layers.map(layer => layer.id === scope.layerId ? layer : { ...layer, name: '旁边图层改名' }),
+    }) };
+    const renameMarkers = { ...base, shots: base.shots.map(row => row.id !== shot.id ? row : {
+      ...row, timelineMarkers: row.timelineMarkers?.map(marker => ({ ...marker, name: '支撑标签改名' })),
+    }) };
+    for (const variant of [base, renameShot, renameActor, renameLayer, renameBackground, renameMarkers]) {
       expect(run(await saveAndReopenProject(variant), fingerprint)).toMatchObject({
         status: 'repair-stopped', reason: 'oscillation', attempts: 2,
       });

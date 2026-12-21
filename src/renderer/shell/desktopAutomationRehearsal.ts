@@ -703,7 +703,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // exact legacy forms when their old recorded values still match.
         const shotWithoutName = { ...context.shot, name: undefined };
         const actorWithoutName = actor ? { ...actor, name: undefined } : undefined;
-        set.repair!.curveBases = [basis({ ...shotWithoutName, layers: context.shot.layers.map(layer =>
+        set.repair!.curveBases = [basis({ ...shotWithoutName, layers: context.shot.layers.map(layer => ({ ...layer, name: undefined })),
+          timelineMarkers: context.shot.timelineMarkers?.map(marker => ({ ...marker, name: undefined })) }, actorWithoutName),
+          basis({ ...shotWithoutName, layers: context.shot.layers.map(layer =>
           layer.id === context.layer.id ? { ...layer, name: undefined } : layer) }, actorWithoutName),
           basis(shotWithoutName, actorWithoutName), basis(context.shot, actor)];
       }
