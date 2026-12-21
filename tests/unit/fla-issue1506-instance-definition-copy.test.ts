@@ -21,7 +21,7 @@ import {
   definitionOf,
   type FrameFixture,
 } from '../helpers/nativeFrameTargetFixtures';
-import { placeGraphicLayer } from '../helpers/nativeGraphicProject';
+import { buildSourceGraphicFixture, placeGraphicLayer } from '../helpers/nativeGraphicProject';
 
 /**
  * Issue #1506 fourth group (#1488 entry) — instance mode offers an explicit
@@ -126,6 +126,24 @@ afterEach(() => {
 });
 
 describe('issue #1506 #1488 entry: independent Definition copy for one instance', () => {
+  it('offers an editable copy of a fully structured FLA instance without enabling shared source edits', () => {
+    const { project, shotId, definitionId } = buildSourceGraphicFixture();
+    const first = placeGraphicLayer(project, shotId, definitionId);
+    const second = placeGraphicLayer(first.project, shotId, definitionId);
+    const definition = definitionOf(second.project, definitionId);
+    const container = mountTree({ project: second.project, shotId, animationId: definitionId,
+      layerId: first.layerId, secondLayerId: second.layerId, definition }, { definitionEditing: false });
+    expect(container.querySelector('[data-testid="native-enter-shared-edit"]')).toBeNull();
+    clickTestId(container, 'native-definition-copy-for-instance');
+    clickTestId(container, 'native-definition-confirm-copy');
+    const result = editorProjectStore.getSnapshot()!.project;
+    const source = layerOf(result, first.layerId).source;
+    if (source.kind !== 'animation') throw new Error('No copy');
+    expect(definitionOf(result, source.animationId).source.origin).toBe('native');
+    expect(definitionOf(result, definitionId)).toEqual(definition);
+    expect(layerOf(result, second.layerId).source).toMatchObject({ animationId: definitionId });
+  });
+
   it('duplicates the Definition and re-points only the current instance in one undoable step', () => {
     const fixture = buildTwoInstanceFixture();
     const originalDefinition = definitionOf(fixture.project, fixture.animationId);

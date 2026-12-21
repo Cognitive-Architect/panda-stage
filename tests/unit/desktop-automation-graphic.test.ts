@@ -46,6 +46,43 @@ function nodes(animationId: string, frameOrdinal: number, extra: Record<string, 
 
 afterEach(() => editorProjectStore.clear());
 
+it('takes a private editable copy of a structured imported walk and holds one step without touching the original', () => {
+  const { project, shotId, definitionId } = buildSourceGraphicFixture();
+  const first = placeGraphicLayer(project, shotId, definitionId);
+  const second = placeGraphicLayer(first.project, shotId, definitionId);
+  const base = ProjectSchema.parse({ ...second.project, shots: second.project.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, timelineEvents: [...shot.timelineEvents, {
+      id: crypto.randomUUID(), type: 'graphic-frame', layerId: first.layerId, animationId: definitionId,
+      startMs: 0, endMs: 0, sourceFrameIndex: 0,
+    }],
+  }) });
+  editorProjectStore.open('C:/tmp/private-walk.pandastage', base);
+  const detached = write({ name: 'graphic.instance.detach', shotId, layerId: first.layerId, animationId: definitionId, title: '走路停顿' });
+  const animationId = detached.animationId;
+  expect(animationId).not.toBe(definitionId);
+  const once = editorProjectStore.getSnapshot()!.project;
+  const current = once.animations.find(a => a.id === animationId)!;
+  const source = base.animations.find(a => a.id === definitionId)!;
+  expect(isNativeFlaGraphicDefinition(current)).toBe(true);
+  expect(current.source).not.toHaveProperty('basename');
+  expect(current.frames[0]).not.toHaveProperty('assetId');
+  expect(current.source.anchor).toEqual(source.source.anchor);
+  expect(current).toMatchObject({ structure: isFlaGraphicDefinition(source) && source.structure });
+  expect(once.assets).toEqual(base.assets);
+  expect(once.shots[0]!.timelineEvents.at(-1)).toMatchObject({ animationId });
+  expect(once.shots[0]!.layers.find(l => l.id === second.layerId)?.source).toMatchObject({ animationId: definitionId });
+  expect(edit({ name: 'graphic.edit', scope: 'definition', animationId: definitionId, edit: { kind: 'frame.insert-hold', frameOrdinal: 0, count: 2 } })).toMatchObject({ ok: false });
+  expect(write({ name: 'graphic.edit', scope: 'definition', animationId, edit: { kind: 'frame.insert-hold', frameOrdinal: 0, count: 2 } }))
+    .toMatchObject({ addedFrames: 2, insertedAtOrdinal: 1, authoredFrameOrdinal: 0 });
+  const after = editorProjectStore.getSnapshot()!.project;
+  expect(after.animations.find(a => a.id === definitionId)).toEqual(source);
+  expect(after.animations.find(a => a.id === animationId)).toMatchObject({ structure: {
+    frames: [{ ordinal: 0 }, { ordinal: 1, holdFromOrdinal: 0 }, { ordinal: 2, holdFromOrdinal: 0 }],
+  } });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(once);
+});
+
 it('discovers Graphic nodes, creates a formal definition, places it, and detaches only the requested instance', () => {
   const fixture = buildSourceGraphicFixture();
   const withSecond = new ShotService({ createId: () => secondShotId }).create(fixture.project, { name: 'Other', durationMs: 2400 });

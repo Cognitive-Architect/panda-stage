@@ -1208,19 +1208,43 @@ export function duplicateNativeGraphicDefinition(
   input: DuplicateNativeGraphicInput,
 ): CreateNativeGraphicResult {
   const { definition } = resolveNativeEditableDefinition(project, input.animationId);
-  const createId = input.createId ?? (() => crypto.randomUUID());
-  const name = uniqueDefinitionName(project, input.name?.trim() || `${definition.name} 副本`);
-  const clone = JSON.parse(JSON.stringify(definition)) as FlaGraphicDefinition;
-  const copy = FlaGraphicDefinitionSchema.parse({
-    ...clone,
-    id: createId(),
-    name,
-  });
+  const copy = independentDefinition(project, definition, input);
   const nextProject = ProjectSchema.parse({
     ...project,
     animations: [...project.animations, copy],
   });
-  return { project: nextProject, animationId: copy.id, name };
+  return { project: nextProject, animationId: copy.id, name: copy.name };
+}
+
+export function canCopyGraphicStructure(definition: FlaGraphicDefinition): boolean {
+  const frames = definition.structure?.frames;
+  return Boolean(frames && frames.length === definition.frames.length &&
+    frames.every((frame, index) => frame.ordinal === index));
+}
+
+function independentDefinition(
+  project: Project, definition: FlaGraphicDefinition, input: DuplicateNativeGraphicInput,
+): FlaGraphicDefinition {
+  if (!canCopyGraphicStructure(definition)) {
+    throw new LayerServiceError('NATIVE_GRAPHIC_SOURCE_REQUIRED', '有些帧只有原图。请先重新导入完整动作，再建立可编辑副本。');
+  }
+  const name = uniqueDefinitionName(project, input.name?.trim() || `${definition.name} 副本`);
+  const copy = { ...definition, id: input.createId?.() ?? crypto.randomUUID(), name };
+  if (definition.source.origin === 'native') return copy;
+
+  // The original owns the FLA and rendered frame media. The private definition
+  // plays the same structured parts, registration and timing on every frame.
+  const source = { ...definition.source, origin: 'native' as const, targetKind: 'graphic-symbol' as const, targetName: name };
+  delete source.basename;
+  delete source.sha256;
+  delete source.renderTargetId;
+  const frames = definition.frames.map(frame => {
+    const geometry = { ...frame, createdBySequenceImport: false };
+    delete geometry.assetId;
+    delete geometry.sha256;
+    return geometry;
+  });
+  return { ...copy, source, frames };
 }
 
 export interface DuplicateNativeGraphicDefinitionForInstanceInput {
@@ -1242,11 +1266,8 @@ export interface DuplicateNativeGraphicDefinitionForInstanceResult {
 /**
  * Explicit "make this instance independent" operation (#1506 / #1488 entry).
  *
- * Duplicates the current native Definition through the existing independent
- * copy capability and re-points *only the selected instance layer* to the copy.
- * Every other layer keeps sharing the original Definition, so no shared
- * instance is changed implicitly. Instance-only overrides, the layer chain and
- * its selection remain untouched because the copy starts byte-identical.
+ * Point the instance and its playback keys to a private native copy.
+ * Keep the shared definition and the other instances on the original.
  */
 export function duplicateNativeGraphicDefinitionForInstance(
   project: Project,
@@ -1270,12 +1291,9 @@ export function duplicateNativeGraphicDefinitionForInstance(
   if (layer.locked) {
     throw new LayerServiceError('LAYER_LOCKED', '当前实例图层已锁定，无法建立独立副本。');
   }
-  const duplicated = duplicateNativeGraphicDefinition(project, {
-    animationId: input.animationId,
-    ...(input.name ? { name: input.name } : {}),
-    ...(input.createId ? { createId: input.createId } : {}),
-  });
-  const nextShots = duplicated.project.shots.map((candidate) =>
+  const { definition } = resolveNativeDefinition(project, input.animationId);
+  const copy = independentDefinition(project, definition, input);
+  const nextShots = project.shots.map((candidate) =>
     candidate.id !== input.shotId
       ? candidate
       : {
@@ -1287,19 +1305,23 @@ export function duplicateNativeGraphicDefinitionForInstance(
                   ...entry,
                   source: {
                     ...entry.source,
-                    animationId: duplicated.animationId,
+                    animationId: copy.id,
                   },
                 },
           ),
+          timelineEvents: candidate.timelineEvents.map(event =>
+            event.layerId === input.layerId && (event.type === 'graphic-frame' || event.type === 'graphic-playback') &&
+            event.animationId === input.animationId ? { ...event, animationId: copy.id } : event),
         },
   );
   return {
     project: ProjectSchema.parse({
-      ...duplicated.project,
+      ...project,
+      animations: [...project.animations, copy],
       shots: nextShots,
     }),
-    animationId: duplicated.animationId,
-    name: duplicated.name,
+    animationId: copy.id,
+    name: copy.name,
     layerId: input.layerId,
   };
 }

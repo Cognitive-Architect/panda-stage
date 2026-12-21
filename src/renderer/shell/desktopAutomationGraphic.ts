@@ -14,6 +14,7 @@ import {
   duplicateNativeGraphicDefinition,
   duplicateNativeGraphicDefinitionForInstance,
   extendNativeGraphicExposure,
+  insertNativeGraphicExposureFrames,
   moveNativeGraphicNode,
   removeNativeGraphicNode,
   replaceNativeGraphicNode,
@@ -153,6 +154,11 @@ export function applyDesktopGraphicEdit(project: Project, command: GraphicComman
     case 'frame.extend': {
       const result = extendNativeGraphicExposure(project, { animationId, count: edit.count });
       return change(result.project, '延长曝光', { animationId, addedFrames: result.addedFrames, authoredFrameOrdinal: result.authoredOrdinal });
+    }
+    case 'frame.insert-hold': {
+      const result = insertNativeGraphicExposureFrames(project, { animationId, atOrdinal: edit.frameOrdinal, count: edit.count });
+      return change(result.project, '插入停留帧', { animationId, addedFrames: result.addedFrames,
+        insertedAtOrdinal: result.insertedAtOrdinal, authoredFrameOrdinal: result.authoredOrdinal });
     }
   }
 }

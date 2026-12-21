@@ -227,6 +227,7 @@ const GraphicDefinitionEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('frame.blank'), frameOrdinal: TimeMsSchema }),
   z.strictObject({ kind: z.literal('frame.copy'), frameOrdinal: TimeMsSchema }),
   z.strictObject({ kind: z.literal('frame.extend'), count: z.number().int().positive() }),
+  z.strictObject({ kind: z.literal('frame.insert-hold'), frameOrdinal: TimeMsSchema, count: z.number().int().positive() }),
 ]);
 const QueryPage = {
   offset: TimeMsSchema.max(1_000_000).optional(),
