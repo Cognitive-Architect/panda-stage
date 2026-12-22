@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, opendir, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { assetPathIdentity } from '../../shared/asset-path-identity';
 import type { Asset } from '../../domain/models/asset';
 import { ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT, type AssetCanvasImageSourceChanges } from '../../shared/asset-canvas-image-api';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
@@ -22,20 +23,7 @@ const inside = (root: string, file: string) => {
   const relative = path.relative(root, file);
   return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 };
-// Windows treats both separators, case, repeated separators and trailing dots/spaces
-// as path aliases. Compare catalogue identities even on non-Windows test hosts.
-const pathIdentity = (asset: Asset) => {
-  const parts: string[] = [];
-  for (const raw of asset.relativePath.replaceAll('\\', '/').split('/')) {
-    const segment = raw.trimEnd();
-    if (!segment || segment === '.') continue;
-    if (segment === '..') { if (!parts.length) return undefined; parts.pop(); continue; }
-    const normalized = segment.replace(/[. ]+$/u, '').toLowerCase();
-    if (!normalized) return undefined;
-    parts.push(normalized);
-  }
-  return parts.join('/');
-};
+const pathIdentity = (asset: Asset) => assetPathIdentity(asset.relativePath);
 const possibleShortName = (name: string) => /~[0-9]+(?:\.|$)/iu.test(name);
 const aliasesAgree = (asset: Asset, catalogue: readonly Asset[]) => {
   const target = pathIdentity(asset);
@@ -178,6 +166,16 @@ export class AssetFolderRelinkService {
       if (doc.project.id !== request.projectId || !this.current(request)) return { ok: false, message: '工程已变化，请重新检查。' };
       const rows: Extract<AssetFolderRelinkApplyResponse, { ok: true }>['rows'] = [];
       const restored = new Map<string, AssetCanvasImageSourceChanges[number]>();
+      const notifyReadyImages = (asset: Asset) => {
+        // In particular, if the original assets directory did not exist at
+        // mount time, a watcher may not be attached even for a file restored
+        // externally between planning and confirmation.
+        for (const row of this.current(request)?.project.assets ?? []) {
+          if (row.kind === 'image' && row.sha256 && row.sha256 === asset.sha256 && pathIdentity(row) === pathIdentity(asset)) {
+            restored.set(row.id, { projectRoot: request.projectRoot, assetId: row.id, sha256: row.sha256 });
+          }
+        }
+      };
       for (const choice of request.choices) {
         const asset = plan.assets.get(choice.assetId)!, candidate = plan.candidates.get(choice.candidateId)!;
         try {
@@ -196,6 +194,7 @@ export class AssetFolderRelinkService {
             const unchanged = details.isFile() && await realpath(target) === target &&
               (await this.hashes.hashFile(target, undefined, selectedSourceVersion(details))).hex === asset.sha256;
             rows.push({ assetId: asset.id, status: unchanged ? 'already-available' : 'unavailable' });
+            if (unchanged) notifyReadyImages(asset);
             continue;
           }
           await this.hashes.hashFile(candidate.filename, undefined, candidate.version);
@@ -205,14 +204,7 @@ export class AssetFolderRelinkService {
             await assertScope(false);
           });
           rows.push({ assetId: asset.id, status: 'restored' });
-          // If the entire assets directory was absent, no file watcher could be
-          // attached. Wake exactly the restored image identities, including
-          // their same-content catalogue aliases, without changing Project data.
-          for (const row of this.current(request)?.project.assets ?? []) {
-            if (row.kind === 'image' && row.sha256 && row.sha256 === asset.sha256 && pathIdentity(row) === pathIdentity(asset)) {
-              restored.set(row.id, { projectRoot: request.projectRoot, assetId: row.id, sha256: row.sha256 });
-            }
-          }
+          notifyReadyImages(asset);
         } catch { rows.push({ assetId: asset.id, status: 'unavailable' }); }
       }
       const changes = [...restored.values()];

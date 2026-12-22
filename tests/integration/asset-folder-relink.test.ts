@@ -1,3 +1,7 @@
+import { affectedAssetPathIds } from '../../src/shared/asset-path-identity';
+import { GenesisCompletionService } from '../../src/main/services/GenesisCompletionService';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { HashService } from '../../src/main/services/HashService';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -126,6 +130,32 @@ it('keeps a moved-away assets directory absent during preview and recreates it o
       { projectRoot: root, assetId: first.id, sha256: first.sha256 },
       { projectRoot: root, assetId: alias.id, sha256: alias.sha256 },
     ]);
+    const getSnapshot = () => ({ project, revision: 1, openInstanceId: 1 });
+    const completion = new GenesisCompletionService({ projects,
+      importer: new AssetImportService({ projectService: projects, getCurrentProjectSnapshot: getSnapshot }),
+      getSnapshot, getSavedProject: () => project, settleRecoveredSave: () => false });
+    const hashSpy = vi.spyOn(HashService.prototype, 'hashFile');
+    try {
+      const ids = affectedAssetPathIds(project.assets, result.ok ? result.rows.map(row => row.assetId) : []);
+      expect(ids).toEqual([first.id, alias.id]);
+      const health = await completion.health({ projectRoot: root, projectId: project.id, openInstanceId: 1, assetIds: ids });
+      expect(health).toEqual({ ok: true, health: { [first.id]: 'ready', [alias.id]: 'ready' } });
+      expect(hashSpy.mock.calls.map(call => call[0])).toEqual([path.join(root, first.relativePath), path.join(root, first.relativePath)]);
+    } finally { hashSpy.mockRestore(); }
+    // An externally restored file can become available while the original
+    // absent-directory watch was never attached. Publish it and its aliases.
+    await rm(path.join(root, first.relativePath));
+    const second = await service.plan(scope, source);
+    if (!second.ok) throw Error(second.message);
+    await writeFile(path.join(root, first.relativePath), contents);
+    notify.mockClear();
+    const already = await service.apply({ ...scope, token: second.token, choices: [{ assetId: first.id, candidateId: second.rows[0]!.candidates[0]!.id }] });
+    expect(already.ok && already.rows).toEqual([{ assetId: first.id, status: 'already-available' }]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith([
+      { projectRoot: root, assetId: first.id, sha256: first.sha256 },
+      { projectRoot: root, assetId: alias.id, sha256: alias.sha256 },
+    ]);
+
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

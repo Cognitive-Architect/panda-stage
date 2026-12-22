@@ -67,7 +67,7 @@ it('defaults to exact matching copies, while allowing source changes and cancell
     { assetId: IDS.assetBg, name: '背景', status: 'matched' as const, candidates: [{ id: first, label: 'bg.png' }], sameNameConflicts: 1 },
     { assetId: IDS.assetChar, name: '手型', status: 'matched' as const, candidates: [{ id: second, label: 'a.png' }, { id: third, label: 'b.png' }], sameNameConflicts: 0 },
   ] }));
-  const applyFolderRelink = vi.fn(async () => ({ ok: true as const, rows: [{ assetId: IDS.assetBg, status: 'restored' as const }] }));
+  const applyFolderRelink = vi.fn(async () => ({ ok: true as const, rows: [{ assetId: IDS.assetChar, status: 'restored' as const }] }));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', { assets: { genesisHealth: vi.fn(async () => ({ ok: true, health: {} })) } });
   const element = document.createElement('div');
@@ -96,4 +96,59 @@ it('defaults to exact matching copies, while allowing source changes and cancell
   await click('确认重连所选素材');
   expect(applyFolderRelink).toHaveBeenCalledWith(expect.objectContaining({ token, choices: [{ assetId: IDS.assetChar, candidateId: third }] }));
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
+
+it.each([false,true])('rechecks only the chosen physical path plus aliases and retains unrelated missing/damaged health (initial check: %s)', async (initialCheck) => {
+  const project = buildProject();
+  const chosen = project.assets.find(asset => asset.id === IDS.assetChar)!;
+  chosen.relativePath = 'assets/hand.png';
+  const alias = { ...chosen, id: crypto.randomUUID(), name: '同路径手型', relativePath: 'assets/./HAND.PNG' };
+  const other = project.assets.find(asset => asset.id === IDS.assetChar2)!;
+  other.name = '未选缺失原画'; other.relativePath = 'assets/other.png';
+  const damaged = project.assets.find(asset => asset.id === IDS.assetBg)!;
+  damaged.name = '既有损坏背景'; damaged.relativePath = 'assets/bg.png';
+  const extras = Array.from({ length: 43 }, (_, i) => ({ ...chosen, id: crypto.randomUUID(), name: '无关素材 ' + i, relativePath: `assets/other-${i}.png` }));
+  const model = ProjectSchema.parse({ ...project, assets: [...project.assets, alias, ...extras] });
+  editorProjectStore.open('/test/relink-scoped', model);
+  const before = editorProjectStore.getSnapshot()!;
+  let restored = false;
+  const health = vi.fn(async ({ assetIds }: { assetIds: string[] }) => ({
+    ok: true, health: Object.fromEntries(assetIds.map(id => [id,
+      id === other.id ? 'missing' : id === damaged.id ? 'damaged' : id === chosen.id || id === alias.id ? restored ? 'ready' : 'missing' : 'ready'])),
+  }));
+  const first = crypto.randomUUID(), token = crypto.randomUUID();
+  const planFolderRelink = vi.fn(async () => ({ ok: true as const, token, scanLimited: false, rows: [
+    { assetId: chosen.id, name: chosen.name, status: 'matched' as const, candidates: [{ id: first, label: 'hand.png' }], sameNameConflicts: 0 },
+    { assetId: alias.id, name: alias.name, status: 'matched' as const, candidates: [{ id: first, label: 'hand.png' }], sameNameConflicts: 0 },
+    { assetId: other.id, name: other.name, status: 'missing' as const, candidates: [], sameNameConflicts: 0 },
+  ] }));
+  const applyFolderRelink = vi.fn(async () => { restored = true; return { ok: true as const, rows: [{ assetId: chosen.id, status: 'restored' as const }] }; });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { genesisHealth: health } });
+  const element = document.createElement('div'); document.body.append(element);
+  const root = createRoot(element);
+  detach = () => { act(() => root.unmount()); element.remove(); detach = undefined; };
+  await act(() => root.render(createElement(GenesisScriptContext.Provider, {
+    value: { plan: vi.fn(), commit: vi.fn(), preview: vi.fn(), planFolderRelink, applyFolderRelink },
+  }, createElement(GenesisCompletionPanel))));
+  const click = (name: string) => act(async () => { [...element.querySelectorAll('button')].find(row => row.textContent === name)!.click(); });
+  await click('完善素材');
+  if (initialCheck) {
+    await click('检查文件');
+    expect(health).toHaveBeenCalledTimes(2);
+    expect(element.textContent).toContain('既有损坏背景');
+  }
+  health.mockClear();
+  await click('从目录重连缺失素材');
+  const aliasInput = element.querySelector<HTMLSelectElement>('select[aria-label="同路径手型的原文件"]')!;
+  act(() => { aliasInput.value = ''; aliasInput.dispatchEvent(new Event('change', { bubbles: true })); });
+  await click('确认重连所选素材');
+  expect(applyFolderRelink).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ choices: [{ assetId: chosen.id, candidateId: first }] }));
+  expect(health).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ assetIds: [chosen.id, alias.id] }));
+  expect(element.textContent).toContain('未选缺失原画');
+  expect([...element.querySelectorAll('li > strong')].map(row => row.textContent)).not.toContain('同路径手型');
+  if (initialCheck) expect(element.textContent).toContain('既有损坏背景');
+  expect(element.textContent).toContain('恢复 1 项原文件');
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });

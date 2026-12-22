@@ -1,3 +1,4 @@
+import { affectedAssetPathIds } from '../../../shared/asset-path-identity';
 import type { AssetFolderRelinkResponse } from '../../../shared/genesis-completion-api';
 import { CreativeActionBindingDetails } from '../timeline/CreativeActionBindingDetails';
 import { summarizeCreativeActionBinding } from '../../../domain/services/CreativeIntentService';
@@ -138,10 +139,23 @@ export function GenesisCompletionPanel() {
             if (!result.ok) throw Error(result.message);
             const restored = result.rows.filter(row => row.status === 'restored').length;
             const unresolved = result.rows.filter(row => row.status === 'unavailable').map(row => current.project.assets.find(asset => asset.id === row.assetId)?.name ?? row.assetId);
-            setRelink(undefined); setPreview(undefined); setChecked(undefined);
-            const checked = await inspectGenesisFiles(current, instance, current.project.assets.map(row => row.id)).catch(() => undefined);
-            if (checked) setChecked({ base: current, health: checked.health });
-            setStatus(`恢复 ${restored} 项原文件，未改变素材引用。${unresolved.length ? `未恢复：${unresolved.join('、')}，可重新检查。` : ''}`);
+            if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+            setRelink(undefined); setPreview(undefined);
+            // The directory preview already established these files were missing.
+            // Preserve prior health for all unrelated assets (including damage
+            // and unavailable files), and only invalidate the attempted files.
+            const merged: CompletionHealth = { ...health };
+            for (const row of currentRelink.plan.rows) merged[row.assetId] = 'missing';
+            setChecked({ base: current, health: merged });
+            const affected = affectedAssetPathIds(current.project.assets, result.rows.map(row => row.assetId));
+            const rechecked = await inspectGenesisFiles(current, instance, affected).catch(() => undefined);
+            if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+            if (rechecked) {
+              const next = { ...merged, ...rechecked.health };
+              for (const id of rechecked.ready) delete next[id];
+              setChecked({ base: current, health: next });
+            }
+            setStatus(`恢复 ${restored} 项原文件，未改变素材引用。${unresolved.length ? `未恢复：${unresolved.join('、')}，可重新检查。` : ''}${rechecked ? '' : '本次文件复查未完成，可重新检查。'}`);
           })}>确认重连所选素材</Button>
         </section>}
       </>}
