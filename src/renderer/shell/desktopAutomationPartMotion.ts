@@ -82,14 +82,17 @@ export function prepareMotionMapping(project: Project, command: Extract<Command,
   const layer = project.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId);
   const id = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
   const target = project.characters.find(item => item.id === id);
-  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || !action || !('kind' in action) ||
-      ('instanceScope' in action && action.instanceScope)) throw new Error('Choose a shared layered action and target character.');
+  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || !action || !('kind' in action)) throw new Error('Choose a layered action and target character.');
   const saved = target.motionMappings?.find(row => row.sourceCharacterId === source.id && row.sourceActionId === action.id);
   const rules = command.rules ?? saved?.rules ?? suggestCharacterMotionMapping(source, action, target);
   // Legacy Part-only placement omits this side from application, not persistence.
   const applyBones = command.rules === undefined || command.boneRules !== undefined;
   const { project: next, ...plan } = planMappedCharacterMotion(project, shotId, layerId, startMs,
-    { sourceCharacterId, sourceActionId, rules, boneRules: command.boneRules, applyBones });
+    { sourceCharacterId, sourceActionId, sourceOccurrence: command.sourceOccurrence, sourceRange: command.sourceRange,
+      rules, boneRules: command.boneRules, applyBones });
+  if (command.name === 'motion.mapping.apply' && plan.sourcePivotRecalibrations.length && command.confirmRecalibratedPivot !== true) {
+    throw new Error('源动作的手调支点不能直接套给不同身材，请确认目标支点校准再采纳。');
+  }
   if (command.name === 'motion.mapping.apply' && !command.allowPartial && plan.skippedSourceBoneProperties.length) {
     const properties = [...new Set(plan.skippedSourceBoneProperties.map(row => row.property))].join(', ');
     throw new Error(`Requested bone channels were skipped (${properties}). ${plan.boneMappingWarnings.join(' ')}`);

@@ -354,7 +354,10 @@ const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
 const EditorialCueRetimeShape = { ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
   cueId: z.uuid(), deltaFrames: z.int().min(-240).max(240), audioPolicy: EffectRetimeAudioPolicySchema.optional() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
-  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).optional(),
+  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
+  sourceOccurrence: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid() }).optional(),
+  sourceRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
+  rules: z.array(CharacterMotionMappingRuleSchema).optional(),
   boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional() };
 const MotionTemplateShape = { ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.enum(['teleport', 'shake', 'sway', 'nod', 'head-shake', 'look-up', 'look-down', 'smooth-head-shake']),
@@ -1288,7 +1291,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),
   z.strictObject({ name: z.literal('motion.template.plan'), ...MotionTemplateShape }),
   z.strictObject({ name: z.literal('motion.template.apply'), ...MotionTemplateShape }),
-  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, allowPartial: z.boolean().optional() })
+  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, allowPartial: z.boolean().optional(),
+    confirmRecalibratedPivot: z.boolean().optional() })
     .refine(command => Boolean(command.rules?.length || command.boneRules?.length), 'Choose a Part or Bone mapping before applying.'),
   characterPartKeyframeStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('dialogue.schedule.apply'), ...DialogueScheduleShape, extendShotToMs: TimeMsSchema.optional() }),

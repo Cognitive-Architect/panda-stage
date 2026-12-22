@@ -4,6 +4,11 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   LayerService,
+  frameTimeMs,
+  duplicateCharacterActionForInstance,
+  upsertCharacterActionEvent,
+  applyCharacterActionEventSourceMapping,
+  calibrateCharacterActionInstancePivot,
   ProjectSchema,
   resolveCharacterArmAssemblyParts,
   setGraphicFrameAtTime,
@@ -731,12 +736,21 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         },
       ],
     };
-    const project = ProjectSchema.parse({
+    const sourceProject = ProjectSchema.parse({
       ...fixture.project,
       voiceProfiles: [...fixture.project.voiceProfiles, sourceVoice],
       characters: [...fixture.project.characters, sourceChar],
     });
 
+    const sourcePlacement = new LayerService().createFromAdaptiveCharacter(sourceProject, fixture.shotId, sourceCharId, { x: 400, y: 400 });
+    const sourceWithEvent = upsertCharacterActionEvent(sourcePlacement.project, fixture.shotId, sourcePlacement.layer.id,
+      { actionId: sourceActionId, startMs: 1000, endMs: 1500 });
+    const address = { shotId: fixture.shotId, layerId: sourcePlacement.layer.id,
+      eventId: sourceWithEvent.shots[0]!.timelineEvents.at(-1)!.id };
+    const privateCopy = duplicateCharacterActionForInstance(sourceWithEvent, address);
+    const project = applyCharacterActionEventSourceMapping(
+      calibrateCharacterActionInstancePivot(privateCopy.project, address, fixture.partIds[0]!, { x: 10, y: 5 }),
+      address, { sourceStartMs: frameTimeMs(4), sourceEndMs: frameTimeMs(12) });
     editorProjectStore.open('D:/issue1595-r06', project);
     shotStore.select(fixture.shotId);
     timelineUiStore.seek(0, project.shots[0]!.durationMs);
@@ -773,11 +787,18 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
       });
 
       // Edit a mapping rule (mirror direction) so we also verify legitimate rule drafts survive seek
-      const mirrorCheckbox = () => mappingHost().querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      const mirrorCheckbox = () => [...mappingHost().querySelectorAll('label')]
+        .find(label => label.textContent === '镜像方向')!.querySelector<HTMLInputElement>('input')!;
       await act(async () => {
         mirrorCheckbox().click();
       });
       expect(mirrorCheckbox().checked).toBe(true);
+      const rangeCheckbox = [...mappingHost().querySelectorAll('label')]
+        .find(label => label.textContent === '仅借用指定帧段')!.querySelector<HTMLInputElement>('input')!;
+      await act(async () => rangeCheckbox.click());
+      const rangeStartInput = [...mappingHost().querySelectorAll('label')]
+        .find(label => label.textContent === '起始源帧')!.querySelector<HTMLInputElement>('input')!;
+      await act(async () => reactProps(rangeStartInput).onChange!({ target: { valueAsNumber: 4 } }));
 
       // Time A (0ms): preview mapping -> canvas preview active & apply button shown
       await act(async () => findMappingButton('预览映射')!.click());
@@ -805,13 +826,43 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
       await act(async () => applyBtn.click());
       expect(editorProjectStore.getSnapshot()!.revision).toBe(1);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.at(-1)).toMatchObject({
+        sourceStartMs: frameTimeMs(4), sourceEndMs: frameTimeMs(12), endMs: frameTimeMs(8),
+      });
       expect(onPreview).toHaveBeenLastCalledWith(null);
       expect(findMappingButton('应用到当前实例')).toBeUndefined();
 
       await act(async () => {
         editorProjectStore.undo();
       });
-      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toHaveLength(0);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+
+      // The separately edited occurrence is selectable by its exact source identity.
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sourceSelect,
+          `${sourceCharId}:${privateCopy.actionId}:${address.shotId}:${address.eventId}`);
+        sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(mappingHost().textContent).toContain('当前出场 F4–F12');
+      await act(async () => findMappingButton('预览映射')!.click());
+      expect(findMappingButton('应用到当前实例')!.disabled).toBe(true);
+      expect(mappingHost().textContent).toContain('源动作的手调支点未自动迁移');
+      const pivotCheckbox = [...mappingHost().querySelectorAll('label')]
+        .find(label => label.textContent === '已核对上述目标支点')!.querySelector<HTMLInputElement>('input')!;
+      await act(async () => pivotCheckbox.click());
+      expect(findMappingButton('应用到当前实例')!.disabled).toBe(false);
+      await act(async () => findMappingButton('取消预览')!.click());
+      await act(async () => findMappingButton('预览映射')!.click());
+      expect(findMappingButton('应用到当前实例')!.disabled).toBe(true);
+      const recheck = [...mappingHost().querySelectorAll('label')]
+        .find(label => label.textContent === '已核对上述目标支点')!.querySelector<HTMLInputElement>('input')!;
+      await act(async () => recheck.click());
+      await act(async () => findMappingButton('应用到当前实例')!.click());
+      const after = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents;
+      expect(after.slice(0, -1)).toEqual(project.shots[0]!.timelineEvents);
+      expect(after.at(-1)).toMatchObject({
+        sourceStartMs: frameTimeMs(4), sourceEndMs: frameTimeMs(12), endMs: 500,
+      });
     } finally {
       await act(async () => root.unmount());
       host.remove();

@@ -7,18 +7,62 @@ import {
   type AdaptivePartsCharacter, type CharacterBoneMotionMappingRule, type CharacterMotionMappingRule, type LayeredCharacterAction,
 } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
-import { frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
+import { frameTimeMs, isValidFrameTime, lastValidFrameTime } from '../timeline/frame-grid';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
+import { applyCharacterActionEventSourceMapping, type CharacterActionInstanceAddress } from './CharacterActionCopyService';
+import { characterActionSourceExtentMs, characterActionSourceFrameIndexForTimeMs, resolveCharacterActionSourceMapping } from '../character-action-source-time';
+import type { CharacterActionEvent } from '../models/timeline-event';
 import { retargetCharacterBoneChannels } from './UniversalMotionService';
 
 type MappingInput = {
   sourceCharacterId: string;
   sourceActionId: string;
+  /** An instance-private copy may only be borrowed from its exact authored occurrence. */
+  sourceOccurrence?: CharacterActionInstanceAddress;
+  /** A selected interval on the source action's editable frame clock, not the Shot clock. */
+  sourceRange?: { startMs: number; endMs: number };
   rules: readonly CharacterMotionMappingRule[];
   boneRules?: readonly CharacterBoneMotionMappingRule[];
   /** Older Part-only callers omit the Bone side without erasing saved pairs. */
   applyBones?: boolean;
 };
+
+
+type MotionSourceRange = { startMs: number; endMs: number };
+/** The exact source frames actually traversed by a normal forward occurrence.
+ * If it holds the last pose for longer, retain that longer placement duration
+ * separately. A definition-only selection still permits any of its source frames.
+ */
+export function describeCharacterMotionSourceWindow(action: LayeredCharacterAction, event?: CharacterActionEvent):
+  { range: MotionSourceRange; occurrenceDurationFrames?: number; blockedReason?: string } {
+  const extent = characterActionSourceExtentMs(action);
+  const definition = { startMs: 0, endMs: lastValidFrameTime(extent) };
+  if (!event) return { range: definition };
+  const unavailable = (blockedReason: string) => ({ range: definition, blockedReason });
+  const result = resolveCharacterActionSourceMapping(event, action);
+  if (!result.supported) return unavailable(result.reason);
+  const { mapping } = result;
+  if (mapping.playbackRate !== 1 || mapping.reverse || mapping.loop || mapping.sourceEndBehavior === 'release') {
+    return unavailable('此出场使用变速、倒放、循环或交回底层，暂不能按原样试装；请先选普通正放片段。');
+  }
+  if (event.directionSign === -1) return unavailable('此出场反转了运动方向，不能直接试装为正向动作。');
+  if ((event.amplitudeScale ?? 1) !== 1 || (event.weight ?? 1) !== 1 || event.blendMode === 'additive' ||
+    event.mask || (event.fadeInMs ?? 0) || (event.fadeOutMs ?? 0)) {
+    return unavailable('此出场使用混合、遮罩或淡入淡出，不能把动作轨当作原演法试装。');
+  }
+  if (!isValidFrameTime(event.startMs) || !isValidFrameTime(event.endMs)) {
+    return unavailable('此出场的起止不在源帧网格，不能准确借用。');
+  }
+  const occurrenceDurationFrames = characterActionSourceFrameIndexForTimeMs(event.endMs) -
+    characterActionSourceFrameIndexForTimeMs(event.startMs);
+  const sourceStartFrame = mapping.sourceStartFrameIndex;
+  const elapsedEndFrame = sourceStartFrame + occurrenceDurationFrames;
+  const endFrame = mapping.usesAuthoredSource ? Math.min(elapsedEndFrame, mapping.sourceEndFrameIndex) : elapsedEndFrame;
+  if (endFrame <= sourceStartFrame || (mapping.usesAuthoredSource && mapping.sourceEndMs > extent)) {
+    return unavailable('此出场的有效源帧范围不可用，请重新选择。');
+  }
+  return { range: { startMs: frameTimeMs(sourceStartFrame), endMs: frameTimeMs(endFrame) }, occurrenceDurationFrames };
+}
 
 function usableParts(character: AdaptivePartsCharacter) {
   const protectedParts = characterFaceAndMouthPartIds(character);
@@ -132,9 +176,32 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const targetId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
   const target = project.characters.find(({ id }) => id === targetId);
   const source = project.characters.find(({ id }) => id === input.sourceCharacterId);
-  const sourceAction = source?.actions?.find(({ id }) => id === input.sourceActionId);
+  const selectedAction = source?.actions?.find(({ id }) => id === input.sourceActionId);
   if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || source.id === target.id ||
-    !sourceAction || !('kind' in sourceAction) || !shot || !layer || layer.locked) throw new Error('请选择另一分件角色的可用身体动作。');
+    !selectedAction || !('kind' in selectedAction) || !shot || !layer || layer.locked) throw new Error('请选择另一分件角色的可用身体动作。');
+  const sourceAction: LayeredCharacterAction = selectedAction;
+  let sourceEvent: CharacterActionEvent | undefined;
+  if (sourceAction.instanceScope || input.sourceOccurrence) {
+    const address = input.sourceOccurrence;
+    const sourceShot = project.shots.find(row => row.id === address?.shotId);
+    const sourceLayer = sourceShot?.layers.find(row => row.id === address?.layerId);
+    const candidateEvent = sourceShot?.timelineEvents.find(row => row.id === address?.eventId);
+    if (!address || sourceLayer?.source.kind !== 'character' || sourceLayer.source.characterId !== source.id ||
+      candidateEvent?.type !== 'character-action' || candidateEvent.layerId !== sourceLayer.id || candidateEvent.actionId !== sourceAction.id ||
+      (sourceAction.instanceScope && sourceAction.instanceScope.layerId !== sourceLayer.id)) {
+      throw new Error('请选择停步副本所属的确切出场。');
+    }
+    sourceEvent = candidateEvent;
+  }
+  const window = describeCharacterMotionSourceWindow(sourceAction, sourceEvent);
+  if (window.blockedReason) throw new Error(window.blockedReason);
+  // An explicitly chosen sub-window cannot escape the selected occurrence's
+  // actual source range. Default borrowing also preserves its terminal hold.
+  const sourceRange = input.sourceRange ?? (sourceEvent ? window.range : undefined);
+  if (sourceRange && (!isValidFrameTime(sourceRange.startMs) || !isValidFrameTime(sourceRange.endMs) ||
+    sourceRange.startMs >= sourceRange.endMs || sourceRange.startMs < window.range.startMs || sourceRange.endMs > window.range.endMs)) {
+    throw new Error(sourceEvent ? '所选源帧超出这次出场的有效范围。' : '请选择源动作帧范围内的起止帧。');
+  }
   if (!isValidFrameTime(startMs) || startMs >= shot.durationMs) throw new Error('请在镜头结束前选择一个有效帧。');
   const records = target.motionMappings ?? [];
   const previous = records.find(entry => entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
@@ -173,11 +240,32 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const bones = input.applyBones === false ? { boneTracks: [], missingSourceBoneIds: [], skippedSourceBoneProperties: [], warnings: [] }
     : retargetNativeActionBoneTracks(source, sourceAction, target, checked.data.boneRules ?? [], project.fps);
   if (!tracks.length && !bones.boneTracks.length) throw new Error(bones.warnings.join('；') || '没有可应用的身体部件或骨骼属性。');
+  const extent = [...tracks, ...bones.boneTracks].reduce((duration, track) =>
+    Math.max(duration, track.keys.at(-1)?.timeMs ?? 0), 0);
+  if (sourceRange && extent < sourceRange.endMs) {
+    // A missing late-moving part must not shorten the explicitly selected interval.
+    // The remaining pose already holds after its last key; materialise that hold
+    // so the ordinary editable source-window contract can retain this timing.
+    const track = tracks[0] ?? bones.boneTracks[0]!;
+    const last = track.keys.at(-1)!;
+    track.keys = [...track.keys.slice(0, -1),
+      { timeMs: last.timeMs, value: last.value, interpolationToNext: 'step' },
+      { timeMs: sourceRange.endMs, value: last.value, interpolationToNext: 'step' }];
+  }
   const mappedAnchor = sourceAction.headAnchorPartId ? bySource.get(sourceAction.headAnchorPartId)?.targetPartId : undefined;
   const headAnchorPartId = tracks.some(track => track.partId === mappedAnchor) ? mappedAnchor : undefined;
   const partPivotOffsets = rules.flatMap(({ targetPartId, pivotOffset }) => targetPartId && (pivotOffset.x || pivotOffset.y) &&
     tracks.some(track => track.partId === targetPartId && track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY')
     ? [{ partId: targetPartId, offset: pivotOffset }] : []);
+  const sourcePivotRecalibrations = (sourceAction.partPivotOffsets ?? []).flatMap(({ partId, offset }) => {
+    const rule = bySource.get(partId);
+    if (!rule?.targetPartId || !tracks.some(track => track.partId === rule.targetPartId &&
+      (track.property === 'transform.rotationDeg' || track.property === 'transform.scaleX' || track.property === 'transform.scaleY'))) return [];
+    // Local source coordinates are not a trustworthy target contact point
+    // when the artwork or rig proportions differ. Keep the selected target
+    // calibration and make this explicit during confirmation.
+    return [{ sourcePartId: partId, targetPartId: rule.targetPartId, sourceOffset: offset, targetOffset: rule.pivotOffset }];
+  });
   const actions = target.actions ?? [];
   const reusable = actions.find(action => action.id === previous?.generatedActionId && 'kind' in action);
   const matches = reusable && 'kind' in reusable && JSON.stringify(reusable.tracks) === JSON.stringify(tracks) &&
@@ -200,8 +288,22 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   }) });
   const durationMs = [...tracks, ...bones.boneTracks].reduce((duration, track) =>
     Math.max(duration, track.keys.at(-1)?.timeMs ?? 0), frameTimeMs(1));
-  const endMs = Math.min(shot.durationMs, startMs + durationMs);
-  return { project: upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, createId),
+  const selectedFrames = sourceRange ? characterActionSourceFrameIndexForTimeMs(sourceRange.endMs) -
+    characterActionSourceFrameIndexForTimeMs(sourceRange.startMs) : undefined;
+  const placementFrames = input.sourceRange ? selectedFrames : window.occurrenceDurationFrames ?? selectedFrames;
+  const endMs = placementFrames !== undefined
+    ? frameTimeMs(characterActionSourceFrameIndexForTimeMs(startMs) + placementFrames)
+    : Math.min(shot.durationMs, startMs + durationMs);
+  if (endMs > shot.durationMs) throw new Error('所选源片段放不进当前镜头，请缩短片段或调整起点。');
+  const eventId = createId();
+  const placed = upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, () => eventId);
+  const projectWithRange = sourceRange ? applyCharacterActionEventSourceMapping(placed,
+    { shotId, layerId, eventId, expectedActionId: actionId },
+    { sourceStartMs: sourceRange.startMs, sourceEndMs: sourceRange.endMs }) : placed;
+  return { project: projectWithRange,
+    ...(input.sourceOccurrence ? { sourceOccurrence: input.sourceOccurrence } : {}),
+    ...(sourceRange ? { sourceRange } : {}),
+    sourcePivotRecalibrations,
     missingSourcePartIds: [...missingSourcePartIds], missingSourceBoneIds: bones.missingSourceBoneIds,
     boneRules, skippedSourceBoneProperties: bones.skippedSourceBoneProperties, boneMappingWarnings: bones.warnings, startMs, endMs };
 }
