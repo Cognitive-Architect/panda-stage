@@ -406,7 +406,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   'Project playback uses the native cut and full composed frames.')
   .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
     Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialOccurrenceId', 'editorialReview', 'startFrame', 'endFrame',
-      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback'])].includes(key))),
+      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'reuseOf'])].includes(key))),
   'Editorial comparison uses a bounded sequence range, not individual Shot probes or partial retries.')
   .refine(a => !a.continuous?.editorialOccurrenceId || Boolean(a.continuous.editorialSequenceId && !a.continuous.editorialReview),
   'Selecting an editorial occurrence requires a non-review editorial sequence range.')
