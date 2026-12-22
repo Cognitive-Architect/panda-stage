@@ -5,6 +5,9 @@ import { expect, it, vi } from 'vitest';
 import { ExportOptionsDialog } from '../../src/renderer/shell/ExportOptionsDialog';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../src/domain/models/exportPreferences';
 import { buildProject, IDS } from './domain/testProject';
+import { actorSegment, projectActorDelivery, type ActorDeliveryBatch } from '../../src/shared/actor-delivery';
+import { formalFrameCount } from '../../src/shared/export-types';
+import { exportFrameTimeMs } from '../../src/domain/timeline/frame-grid';
 
 vi.mock('../../src/renderer/shell/ProductPreviewOverlay', () => ({
   ProductPreviewOverlay: (props: { previewClip?: { startMs: number; endMs: number }; suppressAudio?: boolean;
@@ -41,6 +44,56 @@ it('uses the actual export options to review both disjoint actor ranges and subm
     expect(onExport.mock.calls[0]).toMatchObject([{ format: 'webm' }, undefined, { kind: 'shot', shotId: IDS.shot },
       { transparent: true, audio: false, fps: 24, width: 1920, height: 1080 },
       { actorBatch: { layerId: IDS.layerChar, ranges: [{ startMs: 0, endMs: 750 }, { startMs: 2250, endMs: 3000 }] } }]);
+    expect(JSON.stringify(project)).toBe(original);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+
+it.each([
+  { durationMs: 1083, exclusiveFrame: 26, tailSamples: [1041] },
+  { durationMs: 1082, exclusiveFrame: 26, tailSamples: [1041] },
+  { durationMs: 1084, exclusiveFrame: 27, tailSamples: [1041, 1083] },
+])('lets the actor clip end at the actual shot tail ($durationMs ms)', async ({ durationMs, exclusiveFrame, tailSamples }) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), shot = project.shots[0]!;
+  shot.durationMs = durationMs;
+  const original = JSON.stringify(project);
+  const onExport = vi.fn();
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find(row => row.textContent === label)!;
+  try {
+    await act(() => root.render(createElement(ExportOptionsDialog, { project, shot, selectedLayerId: IDS.layerChar,
+      initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
+      onCancel: () => undefined, onExport })));
+    await act(() => button('另存选中角色的两段透明素材').click());
+    const inputs = [...host.querySelectorAll<HTMLInputElement>('fieldset input[type=number]')];
+    const start = inputs[2]!, end = inputs[3]!;
+    expect(start.max).toBe(String(exclusiveFrame - 1));
+    expect(end.max).toBe(String(exclusiveFrame));
+    expect(end.value).toBe(String(exclusiveFrame));
+    const edit = (input: HTMLInputElement, value: number) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, String(value));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Exercise editing the out-point back to the end, not merely the default.
+    await edit(end, 25);
+    expect(end.value).toBe('25');
+    await edit(end, exclusiveFrame);
+    expect(end.value).toBe(String(exclusiveFrame));
+    await edit(start, 25);
+    const reviews = [...host.querySelectorAll<HTMLButtonElement>('button')].filter(el => el.textContent === '回看片段');
+    await act(() => reviews[1]!.click());
+    expect(JSON.parse(host.querySelector('[data-testid="actor-preview"]')!.getAttribute('data-range')!)).toMatchObject({
+      startMs: 1041, endMs: durationMs,
+    });
+    await act(() => button('另存两段并排队').click());
+    expect(onExport).toHaveBeenCalledTimes(1);
+    const batch = onExport.mock.calls[0]![4].actorBatch as ActorDeliveryBatch;
+    const projected = projectActorDelivery(project, actorSegment(batch, 1));
+    expect(projected.scope).toMatchObject({ startMs: 1041, endMs: durationMs });
+    const count = formalFrameCount(projected.scope.endMs - projected.scope.startMs, project.fps, projected.scope.sampleDurationMs);
+    expect(Array.from({ length: count }, (_, i) => exportFrameTimeMs(projected.firstFrame + i, project.fps))).toEqual(tailSamples);
     expect(JSON.stringify(project)).toBe(original);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

@@ -1,4 +1,4 @@
-import { exportFrameTimeMs, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { actorOutput, actorSegment, ActorDeliveryBatchSchema, projectActorDelivery, type ActorDeliveryBatch } from '../../shared/actor-delivery';
 import { withPresentationViewport } from '../../shared/export-output-profile';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
@@ -257,6 +257,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   }
 
   if (actorBatch) {
+    const actorDurationMs = project.shots.find(row => row.id === actorBatch.shotId)?.durationMs ?? 0;
+    const actorEndFrame = exportFrameIndexAtOrAfter(actorDurationMs, project.fps);
     const valid = ActorDeliveryBatchSchema.safeParse(actorBatch);
     const config = actorPreview ? actorOutput(freeOutput, project, actorPreview.selection) : undefined;
     const patch = (value: Partial<ActorDeliveryBatch>) => { setActorBatch({ ...actorBatch, ...value }); setActorProblem(''); };
@@ -283,8 +285,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
             {actorBatch.ranges.map((range, index) => <fieldset key={index}>
               <legend>片段 {index + 1}</legend>
               {(['startMs', 'endMs'] as const).map(key => <label key={key}>{key === 'startMs' ? '入点帧' : '出点帧（不含）'}
-                <input type="number" min={0} max={Math.floor((shot?.durationMs ?? 0) * project.fps / 1000)} value={frameIndexForTimeMs(range[key], project.fps)} onChange={event => {
-                  const ranges: ActorDeliveryBatch['ranges'] = actorBatch.ranges.map((row, i) => i === index ? { ...row, [key]: exportFrameTimeMs(Number(event.target.value), project.fps) } : row) as ActorDeliveryBatch['ranges'];
+                <input type="number" min={0} max={key === 'endMs' ? actorEndFrame : Math.max(0, actorEndFrame - 1)}
+                  value={key === 'endMs' && range.endMs === actorDurationMs ? actorEndFrame : frameIndexForTimeMs(range[key], project.fps)} onChange={event => {
+                  const frame = Number(event.target.value);
+                  // The exclusive tail is the real shot duration, including a possible partial frame.
+                  const timeMs = key === 'endMs' && frame === actorEndFrame ? actorDurationMs : exportFrameTimeMs(frame, project.fps);
+                  const ranges: ActorDeliveryBatch['ranges'] = actorBatch.ranges.map((row, i) => i === index ? { ...row, [key]: timeMs } : row) as ActorDeliveryBatch['ranges'];
                   patch({ ranges });
                 }} /></label>)}
               <p>{range.startMs}–{range.endMs}ms</p>
@@ -317,7 +323,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
       {actor && shot && shot.durationMs >= 125 && <button type="button" onClick={() => setActorBatch({
         shotId: shot.id, layerId: actor.id, audio: true, subtitle: true, ranges: [
           { startMs: 0, endMs: exportFrameTimeMs(Math.max(1, Math.floor(shot.durationMs * project.fps / 4000)), project.fps) },
-          { startMs: exportFrameTimeMs(Math.floor(shot.durationMs * .75 * project.fps / 1000), project.fps), endMs: exportFrameTimeMs(Math.floor(shot.durationMs * project.fps / 1000), project.fps) },
+          { startMs: exportFrameTimeMs(Math.floor(shot.durationMs * .75 * project.fps / 1000), project.fps), endMs: shot.durationMs },
         ],
       })}>另存选中角色的两段透明素材</button>}
 

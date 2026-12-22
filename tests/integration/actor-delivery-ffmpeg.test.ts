@@ -41,7 +41,7 @@ it('delivers real independent transparent WebMs; missing second voice leaves fir
     for (const [file, freq] of [[wav1, 350], [wav2, 970]]) await run(ffmpegPath,
       ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=' + freq + ':duration=0.25', String(file)]);
     const audioA = await readFile(wav1), audioB = await readFile(wav2);
-    const seeded = ProjectSchema.parse({ ...base, assets: [...imageAssets,
+    const seeded = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 1083 })), assets: [...imageAssets,
       { kind: 'audio', id: firstAudio, relativePath: 'assets/first.wav', name: '第一段声音', mimeType: 'audio/wav', durationMs: 250, sha256: sha(audioA) },
       { kind: 'audio', id: secondAudio, relativePath: 'assets/second.wav', name: '第二段声音', mimeType: 'audio/wav', durationMs: 250, sha256: sha(audioB) },
     ] });
@@ -49,12 +49,12 @@ it('delivers real independent transparent WebMs; missing second voice leaves fir
       { text: '第一段', speakerType: 'character', characterId: IDS.character, speakerLayerId: IDS.layerChar,
         startMs: 0, endMs: 250, audioAssetId: firstAudio, offsetMs: 0, audioEndMs: 250 },
       { text: '第二段', speakerType: 'character', characterId: IDS.character, speakerLayerId: IDS.layerChar,
-        startMs: 541, endMs: 791, audioAssetId: secondAudio, offsetMs: 0, audioEndMs: 791 },
+        startMs: 833, endMs: 1083, audioAssetId: secondAudio, offsetMs: 0, audioEndMs: 1083 },
     ] }).project;
     await disk.writeProjectFileAtomically(root, JSON.stringify(project));
     const original = JSON.stringify(project);
     const batch: ActorDeliveryBatch = { shotId: IDS.shot, layerId: IDS.layerChar, audio: true, subtitle: false,
-      ranges: [{ startMs: 0, endMs: 250 }, { startMs: 541, endMs: 791 }], crop: { x: 400, y: 500, width: 32, height: 32 } };
+      ranges: [{ startMs: 0, endMs: 250 }, { startMs: 833, endMs: 1083 }], crop: { x: 400, y: 500, width: 32, height: 32 } };
     let loaded: ExportLoadFormalRequest;
     const calls: number[] = [];
     // Real encoder/mixer/queue with a deterministic frame transport fixture.
@@ -96,7 +96,9 @@ it('delivers real independent transparent WebMs; missing second voice leaves fir
     await queue.submit(root, snapshot, retry);
     await vi.waitFor(async () => expect(await state(retry.jobId)).toMatchObject({ state: 'completed', media: { width: 32, height: 32, frames: 6, audio: 'opus' } }), { timeout: 15000 });
     expect(await readFile(orders[0]!.outputPath)).toEqual(prior);
-    expect(calls.filter(t => t >= 541)).toEqual([541, 583, 625, 666, 708, 750]);
+    // The final exclusive boundary is F26 (1083ms). Actual output retains F25
+    // (1041ms) and never renders an extra F26.
+    expect(calls.filter(t => t >= 833)).toEqual([833, 875, 916, 958, 1000, 1041]);
     await adapter.verifyWebmAlphaDecode(orders[0]!.outputPath);
     await adapter.verifyWebmAlphaDecode(retry.outputPath);
     const pcm = async (file: string) => (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:a:0', '-f', 's16le', '-'], { encoding: 'buffer' })).stdout;
