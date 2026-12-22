@@ -12,14 +12,16 @@ import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../.
 import { iterateFormalProjectFrameSchedule, iterateScopedExportFrames, resolveExportScope } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 
-function exportSegments(badSegment?: string) {
+function exportSegments(badSegment?: string, drawingWorkers?: () => number) {
   const finished: string[] = [];
   const started: string[] = [];
   let peak = 0;
+  let encoding = 0;
+  let peakEncoders = 0;
   const layout = ['a', 'b', 'c'].map((name, from) => ({ from, name, count: 1, cacheKey: name }));
   const join = vi.fn(async () => { finished.push('join'); });
   const result = runIndependentMp4({
-    layout, directory: '.', cacheRoot: '.', outputPath: 'result',
+    layout, directory: '.', cacheRoot: '.', outputPath: 'result', drawingWorkers,
     cachePlan: { slotLimit: 0, writes: 0 },
     profile: { width: 2, height: 2, fps: 24, raw: true },
     signal: new AbortController().signal, verifyRoute: () => true,
@@ -28,11 +30,14 @@ function exportSegments(badSegment?: string) {
       async encodeIndependentMp4Segment({ outputPath }, stream) {
         started.push(path.basename(outputPath));
         peak = Math.max(peak, started.length - finished.length);
+        peakEncoders = Math.max(peakEncoders, ++encoding);
         stream.resume();
         await setImmediate();
+        encoding--;
       },
       async inspectIndependentMp4(file) {
         const name = path.basename(file);
+        await setImmediate();
         finished.push(name);
         if (name === badSegment) throw new Error('Invalid packet clock');
         return 'same decoder';
@@ -46,12 +51,21 @@ function exportSegments(badSegment?: string) {
       }
     },
   });
-  return { result, finished, join, peak: () => peak };
+  return { result, finished, join, peak: () => peak, peakEncoders: () => peakEncoders };
 }
 
 it('renders the next segment while the last one drains, keeping at most two in flight', async () => {
   const run = exportSegments();
   await run.result;
+  expect(run.peak()).toBe(2);
+  expect(run.finished).toEqual(['a', 'b', 'c', 'join', 'result']);
+});
+
+it('limits overlapping encoders when all three drawing windows are in use', async () => {
+  const run = exportSegments(undefined, () => 3);
+  await run.result;
+  expect(run.peakEncoders()).toBe(1);
+  // Verification and retention can still overlap the following encoder.
   expect(run.peak()).toBe(2);
   expect(run.finished).toEqual(['a', 'b', 'c', 'join', 'result']);
 });

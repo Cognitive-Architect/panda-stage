@@ -162,6 +162,7 @@ export const ExportRenderFrameRequestSchema = z
     compositionSampleTimeMs: z.number().finite().nonnegative().optional(),
     rgbaAttemptId: JobIdSchema.optional(),
     rgbaBaseFrameIndex: FrameIndexSchema.optional(),
+    readCanvas: z.literal(true).optional(),
     videoFrames: z.array(ExportVideoFrameMediaSchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
     videoFrameCacheTouches: z.array(ExportVideoFrameKeySchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
   })
@@ -176,6 +177,9 @@ export const ExportRenderFrameRequestSchema = z
         code: 'custom',
         message: 'Shot identity and Shot-local time must be supplied together.',
       });
+    }
+    if (frame.readCanvas && (!frame.rgbaAttemptId || !frame.shotId)) {
+      context.addIssue({ code: 'custom', message: 'Canvas readback requires a negotiated RGBA shot frame.' });
     }
     if (frame.rgbaBaseFrameIndex !== undefined &&
         (!frame.rgbaAttemptId || !frame.shotId || frame.rgbaBaseFrameIndex >= frame.frameIndex)) {
@@ -383,6 +387,9 @@ export type ExportRenderFrameRequest = z.infer<
 >;
 export type ExportFrameReady = z.infer<typeof ExportFrameReadySchema>;
 export type ExportFrameTransportReady = z.infer<typeof ExportFrameTransportReadySchema>;
+// Only the isolated preload sees the canvas. Main still receives validated bytes.
+export type ExportFrameCapture<Canvas> = ExportFrameTransportReady |
+  (Omit<Extract<ExportFrameTransportReady, { rgbaBytes: Uint8Array }>, 'rgbaBytes'> & { rgbaCanvas: Canvas });
 export type ExportFrameFailed = z.infer<typeof ExportFrameFailedSchema>;
 export type ExportJobStatus = z.infer<typeof ExportJobStatusSchema>;
 export type ExportJobPhase = z.infer<typeof ExportJobPhaseSchema>;

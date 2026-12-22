@@ -67,6 +67,37 @@ const preparationRequest = {
 };
 
 describe('preload adapters validate a request once per trust boundary', () => {
+  it('sends one exact RGBA frame from a canvas and rejects conflicting bytes or invalid dimensions before readback', async () => {
+    await import('../../src/preload/hidden');
+    const hidden = preloadMocks.exposed.pandaStageHidden as { frameReady: (payload: unknown) => void };
+    const data = new Uint8ClampedArray([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
+    const getImageData = vi.fn(() => ({ data }));
+    class Canvas {
+      constructor(readonly width = 2, readonly height = 2) {}
+      getContext() { return { getImageData }; }
+    }
+    vi.stubGlobal('HTMLCanvasElement', Canvas);
+    try {
+      preloadMocks.send.mockClear();
+      const frame = {
+        jobId: preparationRequest.attemptId, rgbaAttemptId: preparationRequest.selectionId,
+        shotId: validProject.shots[0]!.id, shotLocalTimeMs: 0, frameIndex: 0, timeMs: 0, width: 2, height: 2,
+      };
+      const rgbaCanvas = new Canvas();
+      expect(() => hidden.frameReady({ ...frame, rgbaCanvas, rgbaBytes: new Uint8Array(16) })).toThrow();
+      expect(() => hidden.frameReady({ ...frame, rgbaCanvas: new Canvas(4, 2) })).toThrow();
+      expect(() => hidden.frameReady({ ...frame, width: 4096, height: 4096, rgbaCanvas: new Canvas(4096, 4096) })).toThrow();
+      expect(getImageData).not.toHaveBeenCalled();
+      expect(preloadMocks.send).not.toHaveBeenCalled();
+
+      hidden.frameReady({ ...frame, rgbaCanvas });
+      expect(getImageData).toHaveBeenCalledWith(0, 0, 2, 2);
+      expect(preloadMocks.send).toHaveBeenCalledExactlyOnceWith('export:frame-ready', { ...frame, rgbaBytes: new Uint8Array(data) });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('validates the dropped-asset request exactly once and still builds paths in the preload', async () => {
     const droppedParse = vi.spyOn(AssetImportDroppedRequestSchema, 'parse');
     preloadMocks.invoke.mockResolvedValueOnce({ ok: true, status: 'cancelled' });

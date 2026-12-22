@@ -1945,6 +1945,7 @@ export class ExportService {
         renderedFrames = encoderInputFrames = 0;
         renderedByShot?.forEach((_, id) => renderedByShot.set(id, 0));
       };
+      const shortDelivery = record.totalFrames <= 5 * settings.fps;
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
         needsFrame: (index: number) => boolean;
@@ -1962,6 +1963,10 @@ export class ExportService {
         {
           frames: frames(),
           startingHelpers: segments ? startingHelpers : undefined,
+          // With two drawing windows and overlapping encoders, sustained
+          // preload readback raised peak commit. Keep the original transfer
+          // in that case and for routes outside independent MP4 delivery.
+          readCanvas: segments && !idle ? workers => shortDelivery || workers !== 2 : undefined,
           skipFrame: segments?.skip,
           // Straight cuts have no per-frame reuse. The helper loads the same
           // frozen sequence and resolves the occurrence at the new source time.
@@ -2020,6 +2025,7 @@ export class ExportService {
           try {
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
             const result = await runIndependentMp4({
+              drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
               verifiedSegments: this.verifiedSegments,
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
@@ -2608,6 +2614,7 @@ export class ExportService {
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       needsFrame?: (frameIndex: number) => boolean;
       startingHelpers?: ExportFrameLookahead;
+      readCanvas?: (workers: number) => boolean;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -2835,6 +2842,7 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
+          if (request.rgbaAttemptId && schedule?.readCanvas?.(workers)) request.readCanvas = true;
           const predict = (future: typeof nextFrame): ExportRenderFrameRequest | undefined => {
             if (!future || !('shotId' in future) || future.shotId !== request.shotId ||
                 !schedule?.needsFrame?.(future.frameIndex) || this.foregroundRequest) return;

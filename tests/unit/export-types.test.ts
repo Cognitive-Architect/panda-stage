@@ -120,6 +120,15 @@ describe('export frame schedule', () => {
     expect(() => migrateProject({ ...changed, exportPreferences: { ...changed.exportPreferences, directory: 'D:/output' } })).toThrow();
   });
 
+  it('accepts canvas readback only for a negotiated raw shot frame', () => {
+    const frame = {
+      jobId: '57100000-0000-4000-8000-000000000901', frameIndex: 11, timeMs: 458,
+      shotId: '50000000-0000-4000-8000-000000000001', shotLocalTimeMs: 17, readCanvas: true,
+    };
+    expect(ExportRenderFrameRequestSchema.safeParse(frame).success).toBe(false);
+    expect(ExportRenderFrameRequestSchema.safeParse({ ...frame, rgbaAttemptId: frame.jobId }).success).toBe(true);
+  });
+
   it('requires formal Shot identity and local time to travel together', () => {
     const base = {
       jobId: '57100000-0000-4000-8000-000000000901',

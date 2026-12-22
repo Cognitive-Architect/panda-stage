@@ -616,23 +616,29 @@ export function ExportRendererApp(): React.JSX.Element {
     const encoding = rgbaAttemptId
       ? Promise.resolve().then(() => {
           const readStartedAt = performance.now();
-          const context = outputCanvas.getContext('2d');
-          if (!context) throw new Error('Cannot read the composed video frame.');
           const rgbaBaseFrameIndex = activeFrame.rgbaBaseFrameIndex;
           if (canvas === outputCanvas && rgbaBaseFrameIndex !== undefined && stage.dataset.stageRasterPatch &&
               stage.dataset.stagePreviousDrawnRenderToken === exportFrameRenderToken({
                 jobId: activeFrame.jobId, frameIndex: rgbaBaseFrameIndex,
               })) {
+            const context = outputCanvas.getContext('2d');
+            if (!context) throw new Error('Cannot read the composed video frame.');
             const bounds = JSON.parse(stage.dataset.stageRasterPatch) as { x: number; y: number; width: number; height: number } | null;
             const patch = bounds ? context.getImageData(bounds.x, bounds.y, bounds.width, bounds.height).data : null;
             return { payload: { rgbaAttemptId, rgbaBaseFrameIndex, rgbaPatch: bounds && patch
               ? { ...bounds, bytes: new Uint8Array(patch.buffer, patch.byteOffset, patch.byteLength) } : null },
               timing: null, readbackMs: performance.now() - readStartedAt };
           }
-          // ImageData is unpremultiplied sRGB RGBA8, in top-to-bottom row order.
-          const pixels = context.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
-          return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) },
-            timing: null, readbackMs: performance.now() - readStartedAt };
+          if (!activeFrame.readCanvas) {
+            const context = outputCanvas.getContext('2d');
+            if (!context) throw new Error('Cannot read the composed video frame.');
+            const pixels = context.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data;
+            return { payload: { rgbaAttemptId, rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) },
+              timing: null, readbackMs: performance.now() - readStartedAt };
+          }
+          // Let preload read the same surface synchronously, avoiding a full
+          // RGBA clone through contextBridge before the IPC send.
+          return { payload: { rgbaAttemptId, rgbaCanvas: outputCanvas }, timing: null, readbackMs: null };
         })
       : pngEncoder
         ? pngEncoder.encode(outputCanvas, activeFrame)
@@ -656,6 +662,21 @@ export function ExportRendererApp(): React.JSX.Element {
         ) {
           return;
         }
+        const readyAt = exportFrameTimingEnabled ? performance.now() : 0;
+        const canvasReadMs = window.pandaStageHidden.frameReady({
+          jobId: activeFrame.jobId,
+          frameIndex: activeFrame.frameIndex,
+          timeMs: activeFrame.timeMs,
+          ...(activeFrame.shotId === undefined
+            ? {}
+            : {
+                shotId: activeFrame.shotId,
+                shotLocalTimeMs: activeFrame.shotLocalTimeMs,
+              }),
+          width: outputCanvas.width,
+          height: outputCanvas.height,
+          ...payload,
+        });
         if (exportFrameTimingEnabled) {
           const stageDuration = (key: string): number | null => {
             const value = Number(stage.dataset[key]);
@@ -683,11 +704,11 @@ export function ExportRendererApp(): React.JSX.Element {
                 pngMode: activePngMode,
                 framePayload: 'rgbaPatch' in payload ? 'rgba8-patch' : rgbaAttemptId ? 'rgba8' : 'png',
                 transportBytes: 'rgbaPatch' in payload ? payload.rgbaPatch?.bytes.byteLength ?? 0 :
-                  'rgbaBytes' in payload ? payload.rgbaBytes.byteLength : payload.pngBytes.byteLength,
-                pixelReadbackMs: readbackMs,
+                  'pngBytes' in payload ? payload.pngBytes.byteLength : outputCanvas.width * outputCanvas.height * 4,
+                pixelReadbackMs: canvasReadMs ?? readbackMs,
                 requestToPayloadMs: activeFrameStartedAtRef.current === null ? null
-                  : performance.now() - activeFrameStartedAtRef.current,
-                pngEncodeMs: rgbaAttemptId ? null : timing?.workerEncodeMs ?? performance.now() - pngEncodingStartedAt,
+                  : readyAt + (canvasReadMs ?? 0) - activeFrameStartedAtRef.current,
+                pngEncodeMs: rgbaAttemptId ? null : timing?.workerEncodeMs ?? readyAt - pngEncodingStartedAt,
                 pngSnapshotMs: timing?.snapshotMs ?? null,
                 pngTransferDispatchMs: timing?.transferDispatchMs ?? null,
                 workerDrawMs: timing?.workerDrawMs ?? null,
@@ -699,24 +720,10 @@ export function ExportRendererApp(): React.JSX.Element {
                 requestToPngMs:
                   rgbaAttemptId || activeFrameStartedAtRef.current === null
                     ? null
-                    : performance.now() - activeFrameStartedAtRef.current,
+                    : readyAt - activeFrameStartedAtRef.current,
               }),
           );
         }
-        window.pandaStageHidden.frameReady({
-          jobId: activeFrame.jobId,
-          frameIndex: activeFrame.frameIndex,
-          timeMs: activeFrame.timeMs,
-          ...(activeFrame.shotId === undefined
-            ? {}
-            : {
-                shotId: activeFrame.shotId,
-                shotLocalTimeMs: activeFrame.shotLocalTimeMs,
-              }),
-          width: outputCanvas.width,
-          height: outputCanvas.height,
-          ...payload,
-        });
         activeFrameRef.current = null;
         activeFrameStartedAtRef.current = null;
         captureInFlightRef.current = false;
