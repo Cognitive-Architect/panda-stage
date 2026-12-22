@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { drawStageLayersSynchronously } from '../../src/renderer/stage/stage-draw-completion';
+import { drawStageLayersSynchronously, ownSynchronousStageDraws } from '../../src/renderer/stage/stage-draw-completion';
 
 describe('synchronous export Stage drawing', () => {
   it('draws every output layer before returning the completed layer count', () => {
@@ -19,4 +19,24 @@ describe('synchronous export Stage drawing', () => {
       'no scene layers to draw',
     );
   });
+});
+
+it('accepts only explicit draws on the export layer until it is detached', () => {
+  const scene = () => ({
+    draw: vi.fn(),
+    batchDraw() { this.draw(); return this; },
+  });
+  const movie = scene();
+  const preview = scene();
+  const detach = ownSynchronousStageDraws(movie);
+  // react-konva submits a batch on changed props even with autoDrawEnabled off.
+  expect(movie.batchDraw()).toBe(movie);
+  preview.batchDraw();
+  expect(movie.draw).not.toHaveBeenCalled();
+  expect(preview.draw).toHaveBeenCalledOnce();
+  drawStageLayersSynchronously([movie]);
+  expect(movie.draw).toHaveBeenCalledOnce();
+  detach();
+  movie.batchDraw();
+  expect(movie.draw).toHaveBeenCalledTimes(2);
 });

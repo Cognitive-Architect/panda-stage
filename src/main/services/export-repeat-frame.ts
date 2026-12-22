@@ -27,9 +27,12 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
   const cameraAt = prepareShotCamera(project, shot, candidate.cameraMode);
   const projected = supportsBitmapProjection(project, shot);
   const authoringClock = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid';
-  let last: { time: number; key: string } | undefined;
+  // The ordered writer can revisit the current time after predicting two
+  // more frames. Keep their keys only, scoped to this frozen shot.
+  const recent: { time: number; key: string }[] = [];
   return (time: number) => {
-    if (last?.time === time) return last.key;
+    const hit = recent.find(entry => entry.time === time);
+    if (hit) return hit.key;
     const { evaluatedShot } = evaluateFormalExportFrame(project, shot, time, cues, candidate.dialogueSilence);
     if (evaluatedShot.layers.some(layer => layer.characterAction || layer.layeredCharacterAction || layer.animationFrame)) return;
     const { timeMs } = evaluatedShot;
@@ -57,7 +60,8 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
     const key = 'local:pose:' + createHash('sha256').update(JSON.stringify([
       projected, camera, layers, text, captions.length ? fontEnvironment : null,
     ])).digest('hex');
-    last = { time, key };
+    if (recent.length === 3) recent.shift();
+    recent.push({ time, key });
     return key;
   };
 }

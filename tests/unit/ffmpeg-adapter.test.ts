@@ -102,7 +102,8 @@ describe('FFmpegAdapter', () => {
     await adapter.encodeIndependentMp4Segment({ outputPath, fps: 24, frameCount: 48, quality, videoBitrateKbps,
       reordered: true, rawVideo: { width: 1280, height: 720 } }, Readable.from([]), new AbortController().signal);
     const args = runner.calls.at(-1)!.args;
-    expect(args).toEqual(expect.arrayContaining(['libx264', 'yuv420p', 'open-gop=0:scenecut=0',
+    expect(args).toEqual(expect.arrayContaining(['libx264', 'yuv420p',
+      preset ? 'open-gop=0:scenecut=0:sync-lookahead=0' : 'open-gop=0:scenecut=0',
       videoBitrateKbps ? '4800k' : '-crf']));
     expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
   });

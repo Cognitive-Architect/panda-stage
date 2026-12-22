@@ -218,9 +218,10 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
   }
 }, 45_000);
 
-it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
+it.each(['value-only', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
-  const retime = mode !== 'value-only';
+  const held = mode === 'held-pose';
+  const retime = !held && mode !== 'value-only';
   const root = await mkdtemp(path.join(tmpdir(), 'panda-shot-segments-'));
   try {
     const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
@@ -257,7 +258,7 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
       const project = ProjectSchema.parse({ ...base,
         assets: [...base.assets, firstImage, ...(retime ? [{ id: audioAssetId, kind: 'audio', name: '固定落脚声',
           relativePath: 'assets/tail.wav', mimeType: 'audio/wav', durationMs: 200, sha256: audioHash }] : [])],
-        shots: [{ ...first, layers: movingMarker(1000).map(layer => layer.id === first.backgroundLayerId
+        shots: [{ ...first, layers: movingMarker(held ? 958 : 1000).map(layer => layer.id === first.backgroundLayerId
           ? { ...layer, source: { kind: 'asset', assetId: firstImage.id } } : layer) }, {
           ...first, id: secondId, durationMs: 4250,
           audioClips: retime ? [{ id: clipId, name: '固定落脚声', assetId: audioAssetId, role: 'sfx',
@@ -313,13 +314,14 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
           const x = pose.layers.find(layer => layer.id === character.id)!.x;
           return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height,
             rgbaBytes: Uint8Array.from({ length: width * height * 4 }, (_, i) =>
-              [Math.round(x) % 256, request.frameIndex, shot.id === first.id ? openingColour : 127, 255][i % 4]!) };
+              [Math.round(x) % 256, held && request.frameIndex === 24 ? 23 : request.frameIndex, shot.id === first.id ? openingColour : 127, 255][i % 4]!) };
         },
         cancelJob: () => true,
       };
       const secondary = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
+      const third = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'),
-        undefined, undefined, mode === 'value-only' ? () => secondary : undefined);
+        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third : mode === 'value-only' ? () => secondary : undefined);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
         project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
@@ -327,7 +329,7 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
       } } as unknown as FrozenExportInput;
-      return { captures, input, project, service, targetPath, secondary };
+      return { captures, input, project, service, targetPath, secondary, third };
     };
     const warmUp = async (prepared: ReturnType<typeof fixture>, reused: number, signal = new AbortController().signal) => {
       const { input, service, targetPath } = prepared;
@@ -372,6 +374,7 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
       }
       if (mode === 'value-only' && captures.length > 24) {
         expect(prepared.secondary.renderFrame).toHaveBeenCalled();
+        expect(prepared.secondary.renderFrame.mock.calls.every(([r]) => r.readCanvas)).toBe(true);
         expect(prepared.secondary.releaseJob).toHaveBeenCalledTimes(1);
       }
       const decoded = (await run(ffmpegPath, ['-v', 'error', '-i', targetPath, '-map', '0:v:0', '-f', 'framemd5', '-'])).stdout;
@@ -379,6 +382,19 @@ it.each(['value-only', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
       return { captures, result, decoded, estimate, audio, project };
     };
     vi.stubEnv('PANDA_STAGE_EXPORT_H264_ENCODER', '');
+    if (held) {
+      // The last two opening frames share a pose. No window should draw it
+      // twice or retire just because the ordered writer reused the first.
+      vi.stubEnv('PANDA_STAGE_EXPORT_FRAME_WORKERS', '3');
+      const { service, input, captures, secondary, third } = fixture('held', 0, 'reuse');
+      const result = await service.startFormalExport(input, async () => {}).completion;
+      expect(result.exportStats).toMatchObject({ visualReuseFrames: 1, encoderInputFrames: totalFrames });
+      expect(captures).not.toContain(24);
+      for (const helper of [secondary, third]) {
+        expect(helper.renderFrame.mock.calls.some(([r]) => r.frameIndex > 60)).toBe(true);
+      }
+      return;
+    }
     if (mode === 'idle-reopen-with-audio') {
       const abort = new AbortController();
       const interrupted = fixture('interrupted-private', 0, 'resume-cache', { abort });

@@ -1,4 +1,5 @@
 import { isGeometricParticleAppearance } from '../../domain/models/particleEmitter';
+import { exportImageSource } from './export-image-scale';
 import type { StageHistoryGroup } from '../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../domain/models/layerEffectStack';
 import { ParticleSprites } from './ParticleSprites';
@@ -80,7 +81,7 @@ import type { LayerVisualEffects } from '../../domain/models/layerVisualEffects'
 import type { LayerEffectPreview } from './LayerEffectPreview';
 import { cacheLayerVisualEffects, drawWithLayerEffectBackdrop, layerEffectPadding, needsLayerEffectBackdrop,
   resetLayerVisualEffects, type TemporalEffectUnderlay } from './layerVisualEffects';
-import { drawStageLayersSynchronously } from './stage-draw-completion';
+import { drawStageLayersSynchronously, ownSynchronousStageDraws } from './stage-draw-completion';
 import { StageDirtyRectPainter } from './stage-dirty-rects';
 import { attachProductPreviewDirtyCanvas } from './product-preview-dirty-canvas';
 import { PinWarpImage } from './PinWarpImage';
@@ -210,6 +211,7 @@ function groupedStageSources(groups: readonly StageHistoryGroup[]): StageRenderR
 function buildStagePartSources(
   layers: readonly StageRenderLayer[],
   projectId: string,
+  imageScale?: (layer: StageRenderLayer) => number,
 ): StageImageLayerSource[] {
   return layers.flatMap((layer) => [
     ...layer.parts
@@ -219,7 +221,8 @@ function buildStagePartSources(
         assetId: asset.id,
         projectId,
         sha256: asset.sha256,
-        sourceUrl,
+        sourceUrl: imageScale && layer.visual?.kind === 'ordinary-image' && !layer.parentSpace && !layer.pinWarp
+          ? exportImageSource(sourceUrl, imageScale(layer)) : sourceUrl,
       })),
     ...groupedStageSources([...(layer.historyGroups ?? []), ...layer.parts.flatMap(part => part.nestedGroup ? [part.nestedGroup] : [])])
       .filter(row => row.sourceUrl).map(({ id, asset, sourceUrl }) => ({
@@ -764,6 +767,7 @@ export function StageRenderer({
           return result;
         }) as Konva.Layer['drawScene'];
       }
+      if (drawMode === 'explicit-sync') return ownSynchronousStageDraws(layer);
       if (previewDirtyRectScope && drawMode === 'legacy-raf') {
         detachPreviewDirtyCanvas.current = attachProductPreviewDirtyCanvas(layer, () => currentPreviewDirtyScope.current, paint => {
           const surface = stageRendererRef.current;
@@ -774,6 +778,11 @@ export function StageRenderer({
       }
     }
   }, [directOutput, drawMode, previewDirtyRectScope]);
+  const configureSubtitleLayer = useCallback((layer: Konva.Layer | null) => {
+    if (!layer) return;
+    configureKonvaScenePixelRatio(layer, PREVIEW_CANVAS_PIXEL_RATIO, drawMode === 'legacy-raf');
+    if (drawMode === 'explicit-sync') return ownSynchronousStageDraws(layer);
+  }, [drawMode]);
   const modelResult = useMemo(() => {
     const startedAt = previewDiagnosticNow();
     try {
@@ -800,9 +809,15 @@ export function StageRenderer({
   }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project, stageSize]);
   const layers = modelResult.model?.layers ?? [];
   const { sources, imageSourceKey } = useMemo(() => {
-    const sources = buildStagePartSources(modelResult.model?.layers ?? [], project.id);
+    const model = modelResult.model;
+    const imageScale = model && directOutput && drawMode === 'explicit-sync' ? (layer: StageRenderLayer) => {
+      const projection = resolveLayerCameraTransform(layer, camera, model.width, model.height);
+      return directOutput.scale * (projection?.scaleX ?? 1) *
+        Math.max(Math.abs(layer.render.scaleX), Math.abs(layer.render.scaleY));
+    } : undefined;
+    const sources = buildStagePartSources(model?.layers ?? [], project.id, imageScale);
     return { sources, imageSourceKey: buildStageImageSourceKey(sources) };
-  }, [modelResult.model, project.id]);
+  }, [modelResult.model, project.id, directOutput, drawMode, camera]);
   const prewarmSources = useMemo(
     () => buildStagePrewarmSources(project, assetUrls, prewarmAssetIds),
     [assetUrls, prewarmAssetIds, project],
@@ -1263,9 +1278,7 @@ export function StageRenderer({
             y={36}
           />
         </Layer>
-        {!!displayOverlay?.length && <Layer listening={false} name="sequence-subtitles" ref={layer => {
-          if (layer) configureKonvaScenePixelRatio(layer, PREVIEW_CANVAS_PIXEL_RATIO, drawMode === 'legacy-raf');
-        }}>
+        {!!displayOverlay?.length && <Layer listening={false} name="sequence-subtitles" ref={configureSubtitleLayer}>
           <SubtitleStack captions={displayOverlay} />
         </Layer>}
       </Stage>

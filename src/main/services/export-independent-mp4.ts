@@ -461,8 +461,8 @@ export async function runIndependentMp4<T>(options: {
         const file = path.join(directory, chunk.name);
         if (!stream) {
           // The next frame can already draw while the previous segment drains.
-          // With three active windows avoid stacking two x264 working sets.
-          if (drainingEncoder && options.drawingWorkers?.() === 3) {
+          // While drawing in parallel avoid stacking two x264 working sets.
+          if (drainingEncoder && (options.drawingWorkers?.() ?? 1) > 1) {
             // The decoder check and cache write still run in parallel. Their
             // errors are observed in order by drainPrevious before joining.
             await drainingEncoder;
