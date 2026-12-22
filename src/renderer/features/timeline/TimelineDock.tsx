@@ -1380,13 +1380,28 @@ export function TimelineDock({
           onClose={() => setSpacerOpen(false)}
         />
       ) : null}
-      {batchTimeOpen && !productPreviewOpen && snapshot && shot ? (
+      {batchTimeOpen && snapshot && shot ? (
         <BatchTimeEditPanel
           key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
           project={snapshot.project}
           shot={shot}
           timeSelection={batchTimeSelection}
-          suspended={playbackActive || !panelVisible || !ui.expanded}
+          auditionMiddleSound={(clipId, atMs) => {
+            if (!scrubAudio || productPreviewOpen || playbackActive) return false;
+            const clip = shot.audioClips.find(row => row.id === clipId);
+            const lease = clip && timelineAudio.waveform(clip);
+            if (lease?.status !== 'ready') return false;
+            void lease.samples.audition(atMs).catch(() => undefined);
+            return true;
+          }}
+          stopMiddleSound={() => {
+            for (const item of batchTimeSelection ?? []) if (item.kind === 'clip' && item.clipKind === 'sfx') {
+              const clip = shot.audioClips.find(row => row.id === item.clipId);
+              const lease = clip && timelineAudio.waveform(clip);
+              if (lease?.status === 'ready') lease.samples.stop();
+            }
+          }}
+          suspended={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded}
           onClose={() => {
             setBatchTimeOpen(false);
             batchTimeButton.current?.focus();

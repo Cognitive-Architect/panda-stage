@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertTriangle, Volume2, X } from 'lucide-react';
 import {
   BATCH_EVENT_TYPE_LABEL,
@@ -30,8 +30,9 @@ import { shotStore } from '../../stores/shotStore';
 import { dialogueSpeakerName } from '../dialogue/dialogueSpeaker';
 import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLinkStore';
 import { useTimelineUi } from './timelineUiStore';
-import { applyMixedTimelineShift, planMixedTimelineShift, type MixedTimelineShiftPlan } from './timelineMixedShift';
+import { applyMixedTimelineShift, planMixedTimelineShift, previewMiddleBeat, type MixedTimelineShiftPlan } from './timelineMixedShift';
 import { selectRemappedDiscreteKeys } from './dopeSheetEditing';
+import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { expandLayerSummaryKeyToLeafRefs } from './dopeSheetSelection';
 
 export interface BatchTimeEditPanelProps {
@@ -40,6 +41,8 @@ export interface BatchTimeEditPanelProps {
   suspended?: boolean;
   timeSelection?: readonly TimelineTimeSelectionRef[];
   onClose: () => void;
+  auditionMiddleSound?: (clipId: string, sourceShotTimeMs: number) => boolean;
+  stopMiddleSound?: () => void;
 }
 
 type BatchTimeMode = 'shift' | 'unify-duration' | 'insert-gap';
@@ -243,6 +246,8 @@ export function BatchTimeEditPanel({
   suspended = false,
   timeSelection,
   onClose,
+  auditionMiddleSound,
+  stopMiddleSound,
 }: BatchTimeEditPanelProps): React.JSX.Element {
   const selectedDialogueIds = useSyncExternalStore(
     dialogueSelectionStore.subscribe,
@@ -310,6 +315,12 @@ export function BatchTimeEditPanel({
   const [mode, setMode] = useState<BatchTimeMode>('shift');
   const [useFormalSelection, setUseFormalSelection] = useState(Boolean(timeSelection?.length) && !inheritsRootSummary);
   const inheritSelection = mode === 'shift' && useFormalSelection && Boolean(timeSelection?.length);
+  const [middleBeat, setMiddleBeat] = useState(false);
+  const lastMiddleAudition = useRef<number | null>(null);
+  const [dragMiddleMs, setDragMiddleMs] = useState<number | null>(null);
+  const audition = useContext(GenesisScriptContext);
+  const localSelection = inheritSelection && !!timeSelection?.some(item => item.kind === 'property-key') &&
+    timeSelection.every(item => item.kind === 'property-key' || item.kind === 'clip' && item.clipKind === 'sfx');
   const [deltaInput, setDeltaInput] = useState('0.50');
   const [durationInput, setDurationInput] = useState('1.00');
   const [sharedClipPolicy, setSharedClipPolicy] =
@@ -490,7 +501,7 @@ export function BatchTimeEditPanel({
     );
   }, [mode, shot.dialogues, gapAtMs]);
 
-  const parsedDeltaMs = parseSecondsToMs(deltaInput);
+  const parsedDeltaMs = dragMiddleMs ?? parseSecondsToMs(deltaInput);
   const parsedDurationMs = parseSecondsToMs(durationInput);
   const parsedGapDurationMs = parseSecondsToMs(gapDurationInput);
 
@@ -697,6 +708,11 @@ export function BatchTimeEditPanel({
     timeSelection,
   ]);
 
+  const middle = useMemo(() => {
+    if (!middleBeat || !localSelection || !timeSelection || parsedDeltaMs === null) return null;
+    try { return { ok: true as const, value: previewMiddleBeat(project, shot.id, timeSelection, parsedDeltaMs, { sharedClipPolicy }) }; }
+    catch (cause) { return { ok: false as const, error: cause instanceof Error ? cause.message : String(cause) }; }
+  }, [middleBeat, localSelection, timeSelection, parsedDeltaMs, project, shot.id, sharedClipPolicy]);
   const previewChangedCount = preview?.ok
     ? preview.mode === 'insert-gap'
       ? preview.plan.changedCount
@@ -725,9 +741,11 @@ export function BatchTimeEditPanel({
   }, [confirmedGapExtensionToMs, previewGapExtensionToMs, gapExtensionConfirmed]);
   const canApply =
     !suspended &&
+    dragMiddleMs === null &&
     draftCurrent &&
     Boolean(preview?.ok) &&
     previewChangedCount > 0 &&
+    (!middleBeat || !localSelection || middle?.ok === true) &&
     (mode !== 'insert-gap' || gapExtensionConfirmed);
 
   const handleApply = (): void => {
@@ -757,7 +775,7 @@ export function BatchTimeEditPanel({
       if (preview.mode === 'shift') {
         if (preview.mixedPlan && timeSelection) {
           const result = applyMixedTimelineShift(timeSelection, preview.requestedDeltaMs, {
-            sharedClipPolicy,
+            sharedClipPolicy, preserveMiddleBeat: middleBeat && localSelection,
             expectedSession: { snapshot: snapshotBefore, instanceId: renderContext.instanceId, shotId: shot.id },
           });
           const moves = result.discreteKeyPlan?.moves;
@@ -940,7 +958,27 @@ export function BatchTimeEditPanel({
               step={0.1}
               value={deltaInput}
               testId="batch-time-delta-input"
-              onCommit={value => setDeltaInput(String(value))}
+              onPreview={value => {
+                if (!middleBeat || !localSelection || !timeSelection || !auditionMiddleSound || suspended ||
+                  editorProjectStore.getSnapshot() !== renderContext.snapshot || liveContext.current !== renderContext) return;
+                const ms = Math.round(value * 1000);
+                setDragMiddleMs(ms);
+                try {
+                  const draft = previewMiddleBeat(project, shot.id, timeSelection, ms, { sharedClipPolicy });
+                  if (draft.plan.effectiveDeltaMs === lastMiddleAudition.current) return;
+                  lastMiddleAudition.current = draft.plan.effectiveDeltaMs;
+                  stopMiddleSound?.();
+                  const sound = draft.sound[0];
+                  // The retained source snippet uses the original clip clock.
+                  // The candidate clock is shown in the impact list and used by full preview.
+                  if (sound) auditionMiddleSound(sound.id, sound.fromMs);
+                } catch { stopMiddleSound?.(); }
+              }}
+              onCancel={() => { stopMiddleSound?.(); setDragMiddleMs(null); lastMiddleAudition.current = null; }}
+              onCommit={value => {
+                stopMiddleSound?.(); setDragMiddleMs(null); lastMiddleAudition.current = null;
+                setDeltaInput(String(value));
+              }}
               onTextChange={(value) => {
                 setDeltaInput(value);
                 setCommitError(null);
@@ -1256,6 +1294,26 @@ export function BatchTimeEditPanel({
       </div>
       </> : null}
 
+      {localSelection && <label className="batch-time-note">
+        <input type="checkbox" checked={middleBeat} onChange={event => { setMiddleBeat(event.target.checked); setCommitError(null); }} />
+        固定前后关键姿势，只改中间一拍
+      </label>}
+      {middle && (middle.ok ? <div className="batch-time-preview">
+        <div>受影响区间：{formatSeconds(middle.value.impactStartMs)} – {formatSeconds(middle.value.impactEndMs)}</div>
+        <ul>{middle.value.fixed.slice(0, 12).map((row, index) => <li key={index}>固定 · {row.label} · {formatSeconds(row.atMs)}</li>)}</ul>
+        {middle.value.fixed.length > 12 && <div>固定共 {middle.value.fixed.length} 个关键姿势</div>}
+        {middle.value.sound.map((row, index) => <div key={index}>随动 · {row.name} · {formatSeconds(row.fromMs)} → {formatSeconds(row.toMs)}
+          {row.overlaps.length > 0 && <span role="status">；新增或增加重叠对白：{row.overlaps.join('、')}。可缩小偏移或取消选择此音效。</span>}</div>)}
+        <div>未选配音、配乐、动作和其他镜头保持原位。拖动偏移可试听已载入的首个所选音效片段；完整声画落点用下方试播核对。</div>
+        {audition && <Button variant="secondary" disabled={!middle.value.plan.changed || suspended || !draftCurrent || dragMiddleMs !== null}
+          onClick={() => {
+            if (liveContext.current !== renderContext || editorProjectStore.getSnapshot() !== renderContext.snapshot ||
+              editorProjectStore.getProjectInstanceId() !== renderContext.instanceId || shotStore.getCurrentShotId() !== shot.id) return;
+            if (!audition.preview(middle.value.project, shot.id, 'shot', { width: project.width, height: project.height,
+              fit: 'contain', startTimeMs: Math.max(0, middle.value.impactStartMs - 500) }))
+              setCommitError('不能打开正式试听，请先结束其他预览。');
+          }}>带声试播中间一拍</Button>}
+      </div> : <div className="batch-time-error" role="alert">{middle.error}</div>)}
       {preview ? (
         preview.ok ? (
           <div

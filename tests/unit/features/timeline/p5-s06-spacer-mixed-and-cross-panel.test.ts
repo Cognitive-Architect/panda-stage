@@ -21,6 +21,7 @@ import { timelineUiStore } from '../../../../src/renderer/features/timeline/time
 import {
   applyMixedTimelineShift,
   planMixedTimelineShift,
+  previewMiddleBeat,
 } from '../../../../src/renderer/features/timeline/timelineMixedShift';
 import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
@@ -729,4 +730,55 @@ describe('P5-S06 Cross-panel TimelineKeyframeInspector (#1602)', () => {
     });
     expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(500);
   });
+});
+
+it('previews a middle pose with a real SFX placement, fixes the neighboring keys, and adopts once', () => {
+  const fixture = buildMixedProject();
+  const sound = new AudioClipService().create(fixture.project, { shotId: IDS.shot, assetId: AUDIO_ASSET_ID,
+    role: 'sfx', startMs: 475, endMs: 560, offsetMs: 0 });
+  const clip = sound.shots[0]!.audioClips.find(row => row.role === 'sfx')!;
+  const items: TimelineTimeSelectionRef[] = [
+    { kind: 'property-key', layerId: fixture.propLayerId, target: { kind: 'layer', layerId: fixture.propLayerId },
+      property: 'transform.offsetX', timeMs: 500 },
+    { kind: 'clip', clipKind: 'sfx', clipId: clip.id },
+  ];
+  editorProjectStore.open('F:/tmp/middle-beat', sound);
+  shotStore.select(IDS.shot);
+  const before = editorProjectStore.getSnapshot()!;
+  const preview = previewMiddleBeat(before.project, IDS.shot, items, 125);
+  const track = (p: Project) => p.shots[0]!.layers.find(row => row.id === fixture.propLayerId)!
+    .shotMotion!.tracks.find(row => row.property === 'transform.offsetX')!;
+  expect(preview.fixed.map(row => row.atMs)).toEqual([0, 1000]);
+  expect(preview).toMatchObject({ impactStartMs: 0, impactEndMs: 1000 });
+  expect(preview.sound[0]).toMatchObject({ fromMs: 475, toMs: 600, endMs: 685, overlaps: ['混合移动测试对白'] });
+  expect(track(preview.project).keys).toEqual(track(before.project).keys.map(row =>
+    row.timeMs === 500 ? { ...row, timeMs: 625 } : row));
+  expect(preview.project.shots[0]!.dialogues).toEqual(before.project.shots[0]!.dialogues);
+  expect(preview.project.shots[0]!.audioClips.find(row => row.id === fixture.bgmClipId)).toEqual(
+    before.project.shots[0]!.audioClips.find(row => row.id === fixture.bgmClipId));
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(() => previewMiddleBeat(before.project, IDS.shot, items, 750)).toThrow('越过固定关键帧');
+  // Ordinary group movements remain available, even when crossing a neighbor was intentional.
+  expect(planMixedTimelineShift(before.project, IDS.shot, items, 750).changed).toBe(true);
+  expect(applyMixedTimelineShift(items, 125, { preserveMiddleBeat: true }).changed).toBe(true);
+  const adopted = editorProjectStore.getSnapshot()!.project;
+  expect(adopted.shots).toEqual(preview.project.shots);
+  expect(ProjectSchema.parse(JSON.parse(JSON.stringify(adopted))).shots).toEqual(adopted.shots);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  expect(editorProjectStore.undo()).toBe(false);
+  expect(editorProjectStore.redo()).toBe(true);
+});
+
+it('reports increased existing dialogue overlap, not just newly intersecting clips', () => {
+  const fixture = buildMixedProject();
+  const project = new AudioClipService().create(fixture.project, { shotId: IDS.shot, assetId: AUDIO_ASSET_ID,
+    role: 'sfx', startMs: 550, endMs: 610, offsetMs: 0 });
+  const clip = project.shots[0]!.audioClips.find(row => row.role === 'sfx')!;
+  const items: TimelineTimeSelectionRef[] = [
+    { kind: 'property-key', layerId: fixture.propLayerId, target: { kind: 'layer', layerId: fixture.propLayerId },
+      property: 'transform.offsetX', timeMs: 500 },
+    { kind: 'clip', clipKind: 'sfx', clipId: clip.id },
+  ];
+  expect(previewMiddleBeat(project, IDS.shot, items, 125).sound[0]?.overlaps).toEqual(['混合移动测试对白']);
 });

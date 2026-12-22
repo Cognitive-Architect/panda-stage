@@ -15,6 +15,8 @@ import {
   type SharedAudioClipPolicy,
   type TimelineClipRef,
 } from '../../../domain';
+import { sameAnimationTarget } from '../../../domain/models/animationCore';
+import { followEffectCues } from '../../../domain/services/EffectCueService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import type { TimelineTimeSelectionRef } from '../../stores/selectionStore';
@@ -24,6 +26,8 @@ const audioClipService = new AudioClipService();
 
 export interface MixedTimelineShiftOptions {
   readonly sharedClipPolicy?: SharedAudioClipPolicy;
+  /** Explicit middle-beat operation: keep neighboring unselected poses fixed. */
+  readonly preserveMiddleBeat?: boolean;
   readonly expectedSession?: {
     readonly snapshot: EditorProjectSnapshot;
     readonly instanceId: number | null;
@@ -272,23 +276,82 @@ export function applyMixedTimelineShift(
   const plan = planMixedTimelineShift(snapshot.project, shotId, items, requestedDeltaMs, options);
   if (!plan.changed) return plan;
 
-  const clips = timelineClipRefsForTimeItems(snapshot.project, shotId, items);
+  editorProjectStore.editProject((project) => {
+    if (options.preserveMiddleBeat) return previewMiddleBeat(project, shotId, items, requestedDeltaMs, options).project;
+    return materializeMixedShift(project, plan, items, options);
+  }, options.preserveMiddleBeat ? '局部改拍' : '混合移动时间轴对象');
+  return plan;
+}
+
+function materializeMixedShift(project: Project, plan: MixedTimelineShiftPlan,
+  items: readonly TimelineTimeSelectionRef[], options: MixedTimelineShiftOptions) {
+  const shotId = plan.shotId;
+  const clips = timelineClipRefsForTimeItems(project, shotId, items);
   const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy,
     items.flatMap((item) => item.kind === 'part-attachment' ? [item.eventId] : []));
-  editorProjectStore.editProject((project) => {
-    let next = project;
-    if (plan.discreteKeyPlan?.changed) {
-      next = applyDiscretePropertyKeyMove(next, plan.discreteKeyPlan).project;
-    }
-    if (crossInput) {
-      next = batchService.applyCrossTypeShift(next, { ...crossInput, deltaMs: plan.effectiveDeltaMs });
-    }
-    for (const clipId of plan.standaloneAudioClipIds) {
-      const clip = next.shots.find((shot) => shot.id === shotId)?.audioClips.find((clip) => clip.id === clipId);
-      if (!clip) throw new Error('找不到目标音频片段。');
-      next = audioClipService.move(next, { shotId, clipId, startMs: clip.startMs + plan.effectiveDeltaMs });
-    }
-    return next;
-  }, '混合移动时间轴对象');
-  return plan;
+  let next = project;
+  if (plan.discreteKeyPlan?.changed) next = applyDiscretePropertyKeyMove(next, plan.discreteKeyPlan).project;
+  if (crossInput) next = batchService.applyCrossTypeShift(next, { ...crossInput, deltaMs: plan.effectiveDeltaMs });
+  for (const clipId of plan.standaloneAudioClipIds) {
+    const clip = next.shots.find((shot) => shot.id === shotId)?.audioClips.find((clip) => clip.id === clipId);
+    if (!clip) throw new Error('找不到目标音频片段。');
+    next = audioClipService.move(next, { shotId, clipId, startMs: clip.startMs + plan.effectiveDeltaMs });
+  }
+  return next;
+}
+
+/** Narrow creator-facing preview: exact selected middle poses and optional effects only.
+ * The ordinary mixed shift remains unchanged for deliberate reordering. */
+export function previewMiddleBeat(project: Project, shotId: string, items: readonly TimelineTimeSelectionRef[],
+  requestedDeltaMs: number, options: MixedTimelineShiftOptions = {}) {
+  if (!items.some(row => row.kind === 'property-key') ||
+      items.some(row => row.kind !== 'property-key' && !(row.kind === 'clip' && row.clipKind === 'sfx')))
+    throw new Error('请选择中间关键姿势和本次需要跟随的音效；对白及配乐留在原位。');
+  const shot = project.shots.find(row => row.id === shotId);
+  if (!shot) throw new Error('镜头已变化。');
+  const plan = planMixedTimelineShift(project, shotId, items, requestedDeltaMs, options);
+  const moves = plan.discreteKeyPlan?.moves ?? [];
+  const fixed: { label: string; atMs: number }[] = [];
+  const seen = new Set<string>();
+  const addFixed = (label: string, atMs: number, key: string) => {
+    if (seen.has(key)) return;
+    seen.add(key); fixed.push({ label, atMs });
+  };
+  for (const { key, toTimeMs } of moves) {
+    const layer = shot.layers.find(row => row.id === key.layerId);
+    const track = layer?.shotMotion?.tracks.find(row => row.property === key.property && sameAnimationTarget(row.target, key.target));
+    if (!layer || !track) throw new Error('选中的关键姿势已变化。');
+    const selected = new Set(moves.filter(row => row.key.layerId === key.layerId && row.key.property === key.property &&
+      sameAnimationTarget(row.key.target, key.target)).map(row => row.key.timeMs));
+    const left = track.keys.findLast(row => row.timeMs < key.timeMs && !selected.has(row.timeMs));
+    const right = track.keys.find(row => row.timeMs > key.timeMs && !selected.has(row.timeMs));
+    if (!left || !right) throw new Error('中间姿势的两侧需要已有固定关键帧。可继续使用普通整体平移。');
+    if (toTimeMs <= left.timeMs || toTimeMs >= right.timeMs) throw new Error('中间姿势会越过固定关键帧；请减小移动量。');
+    const label = layer.name + ' · ' + key.property;
+    for (const endpoint of [left, right]) addFixed(label, endpoint.timeMs, JSON.stringify([key.layerId, key.target, key.property, endpoint.timeMs]));
+  }
+  const raw = plan.changed ? materializeMixedShift(project, plan, items, options) : project;
+  const shifted = raw === project ? project : followEffectCues(project, raw);
+  const next = shifted.shots.find(row => row.id === shotId)!;
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  if (!same(raw.shots.find(row => row.id === shotId)!.layers, next.layers) ||
+      !same(raw.shots.find(row => row.id === shotId)!.audioClips, next.audioClips) ||
+      !same(shot.dialogues, next.dialogues) || !same(shot.camera, next.camera) ||
+      !same(shot.timelineEvents, next.timelineEvents) ||
+      shot.audioClips.some(clip => !plan.standaloneAudioClipIds.includes(clip.id) &&
+        !same(clip, next.audioClips.find(row => row.id === clip.id))) ||
+      project.shots.some(row => row.id !== shotId && !same(row, shifted.shots.find(after => after.id === row.id))))
+    throw new Error('本次会牵动未选的正式内容；请另选关联或使用原编辑入口。');
+  const sound = plan.standaloneAudioClipIds.map(id => {
+    const before = shot.audioClips.find(row => row.id === id)!;
+    const after = next.audioClips.find(row => row.id === id)!;
+    const overlap = (line: { startMs: number; endMs: number }, clip: { startMs: number; endMs: number }) =>
+      Math.max(0, Math.min(line.endMs, clip.endMs) - Math.max(line.startMs, clip.startMs));
+    return { id, name: before.name, fromMs: before.startMs, toMs: after.startMs,
+      beforeEndMs: before.endMs, endMs: after.endMs,
+      overlaps: next.dialogues.filter(line => overlap(line, after) > overlap(line, before)).map(line => line.text) };
+  });
+  return { project: shifted, plan, fixed, sound,
+    impactStartMs: Math.min(...fixed.map(row => row.atMs), ...sound.map(row => Math.min(row.fromMs, row.toMs))),
+    impactEndMs: Math.max(...fixed.map(row => row.atMs), ...sound.map(row => Math.max(row.beforeEndMs, row.endMs))) };
 }
