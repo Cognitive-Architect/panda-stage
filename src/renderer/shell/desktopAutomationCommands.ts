@@ -1,4 +1,5 @@
 import { PropGroupService } from '../../domain/services/PropGroupService';
+import { planCrowdReaction } from '../../domain/actions/crowd-reaction';
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/scene/scriptLineRevision';
 import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
@@ -1970,6 +1971,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: next, value: report };
       }, '提取可复用多人表演');
       return outcome(current.revision, { command: command.name, ...result.value });
+    }
+    if (command.name === 'crowd.reaction.plan' || command.name === 'crowd.reaction.apply') {
+      const result = planCrowdReaction(current.project, command.shotId, command.edit);
+      if (command.name === 'crowd.reaction.apply') editorProjectStore.editProject(() => result.project, '群演编排');
+      return outcome(current.revision, { command: command.name, ...result.receipt });
     }
     if (command.name === 'recipe.ensemble.rhythm.plan') {
       return outcome(current.revision, { command: command.name,

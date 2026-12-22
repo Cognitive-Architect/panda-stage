@@ -1,0 +1,49 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { CrowdReactionControls } from '../../src/renderer/features/actions/CrowdReactionControls';
+import { crowdReactionFixture } from '../helpers/crowdReactionFixture';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+
+it('uses the native workbench for six chosen participants, shows an independent exception and commits only after preview', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const { project, ids, actionId } = crowdReactionFixture();
+  editorProjectStore.open('crowd.pandastage', project);
+  shotStore.select(project.shots[0]!.id);
+  timelineUiStore.seek(frameTimeMs(8), project.shots[0]!.durationMs);
+  const before = editorProjectStore.getSnapshot()!;
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host), preview = vi.fn();
+  const actors = ids.map(id => project.shots[0]!.layers.find(row => row.id === id)!);
+  const button = (text: string) => [...host.querySelectorAll('button')].find(row => row.textContent === text)!;
+  try {
+    await act(async () => root.render(createElement(CrowdReactionControls, { project: before.project, shot: before.project.shots[0]!, onPreview: preview })));
+    for (const actor of actors) await act(() => [...host.querySelectorAll('label')].find(row => row.textContent === actor.name)!.querySelector('input')!.click());
+    for (const actor of actors.filter((_, i) => i !== 2)) {
+      const select = [...host.querySelectorAll('select')].find(row => row.getAttribute('aria-label') === actor.name + '的反应')!;
+      await act(() => { select.value = actionId; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    }
+    await act(() => button('试演群演错峰').click());
+    expect(preview).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain(actors[2]!.name + '：不参与');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await act(() => timelineUiStore.seek(frameTimeMs(9), project.shots[0]!.durationMs));
+    expect(button('采纳群演试演')).toBeUndefined();
+    expect(host.textContent).toContain('播放帧已变化');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await act(() => timelineUiStore.seek(frameTimeMs(8), project.shots[0]!.durationMs));
+    expect(button('采纳群演试演')).toBeUndefined();
+    await act(() => button('试演群演错峰').click());
+    const candidate = preview.mock.calls[1]![0];
+    await act(() => button('采纳群演试演').click());
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(candidate);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.filter(row => row.type === 'character-action')).toHaveLength(5);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals();
+  }
+});

@@ -1,3 +1,4 @@
+import { CrowdReactionEditSchema } from '../domain/models/crowdReaction';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 import type { StagePickToken } from '../domain/services/StagePickService';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
@@ -1554,6 +1555,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid(), title: NameSchema, input: EnsembleExchangeCaptureSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...EnsembleExtractSelection }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.apply'), ...EnsembleExtractSelection }),
+  z.strictObject({ name: z.literal('crowd.reaction.plan'), ...GuardedScene, edit: CrowdReactionEditSchema }),
+  z.strictObject({ name: z.literal('crowd.reaction.apply'), ...GuardedScene, edit: CrowdReactionEditSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.rhythm.plan'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.rhythm.apply'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.save'), ...Scene, expectedRevision: TimeMsSchema,
