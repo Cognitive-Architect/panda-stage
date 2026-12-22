@@ -214,3 +214,91 @@ it('preserves an unsaved path and hand-entered timing across unrelated revisions
     await act(async () => root.unmount()); editor.clear(); container.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('keeps the initially selected path draft across effect reorder without applying it to another path', async () => {
+  const settings = { kind: 'path-glow' as const, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    radius: 4, width: 3, color: '#ffcc88', progress: 0, strength: 0 };
+  const addPath = (project: ReturnType<typeof buildProject>) => editLayerEffectStack(project, IDS.shot, [IDS.layerAsset], {
+    kind: 'path-glow.schedule', settings, startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000,
+  });
+  const project = addPath(addPath(buildProject()));
+  const getStack = () => editor.getEditingSnapshot()!.project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.effectStack!;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/door.pandastage', project);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([IDS.layerAsset]);
+  const [a, b] = getStack();
+  const render = async () => {
+    const snapshot = editor.getEditingSnapshot()!, shot = snapshot.project.shots[0]!;
+    const layer = shot.layers.find(row => row.id === IDS.layerAsset)!;
+    await act(async () => root.render(createElement(PathGlowControl, { snapshot, shot, layer, timeMs: 0, suspended: false })));
+  };
+  const textarea = () => host.querySelector('textarea')!;
+  const end = () => host.querySelectorAll<HTMLInputElement>('input[type="number"]')[3]!;
+  const select = () => host.querySelector('select')!;
+  const save = () => [...host.querySelectorAll('button')].find(row => row.textContent === '保存路径与四阶段')!;
+  const editInput = async (node: HTMLTextAreaElement | HTMLInputElement, value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const draft = '.2,.4\n.7,.8';
+  try {
+    await render();
+    expect(select().value).toBe(a!.id);
+    await editInput(textarea(), draft);
+    await editInput(end(), '1200');
+    editor.editProject(current => editLayerEffectStack(current, IDS.shot, [IDS.layerAsset], {
+      kind: 'order', effectIds: [b!.id, a!.id],
+    }));
+    await render();
+    expect(select().value).toBe(a!.id);
+    expect(textarea().value).toBe(draft);
+    expect(end().value).toBe('1200');
+    await act(async () => save().click());
+    expect(getStack()[0]).toEqual(b);
+    expect(getStack()[1]).toMatchObject({
+      id: a!.id, settings: { points: [{ x: .2, y: .4 }, { x: .7, y: .8 }] },
+      pathGlowPhases: { endMs: 1200 },
+    });
+
+    await render();
+    await editInput(textarea(), '.3,.4\n.5,.6');
+    editor.editProject(current => addPath(editLayerEffectStack(current, IDS.shot, [IDS.layerAsset], {
+      kind: 'remove', effectIds: [a!.id],
+    })));
+    const replacementStack = getStack();
+    // Even a stale event from the previous inspector render cannot change the replacement.
+    await act(async () => save().click());
+    expect(getStack()).toEqual(replacementStack);
+    await render();
+    expect(select().value).toBe('new');
+    expect(textarea().value).toBe('');
+    expect(save().disabled).toBe(true);
+
+    // Once a deleted target has fallen back to a fresh path, restoring the
+    // old effect via Undo must not silently select it or discard the new draft.
+    const newDraft = '.1,.3\n.6,.9';
+    await editInput(textarea(), newDraft);
+    await editInput(end(), '1300');
+    expect(editor.undo()).toBe(true);
+    const restoredStack = getStack();
+    expect(restoredStack.map(effect => effect.id)).toEqual([b!.id, a!.id]);
+    await render();
+    expect(select().value).toBe('new');
+    expect(textarea().value).toBe(newDraft);
+    expect(end().value).toBe('1300');
+    await act(async () => save().click());
+    expect(getStack().slice(0, 2)).toEqual(restoredStack);
+    expect(getStack()).toHaveLength(3);
+    expect(getStack()[2]).toMatchObject({
+      settings: { points: [{ x: .1, y: .3 }, { x: .6, y: .9 }] },
+      pathGlowPhases: { endMs: 1300 },
+    });
+  } finally {
+    await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals();
+  }
+});

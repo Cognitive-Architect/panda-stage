@@ -28,17 +28,21 @@ export function PathGlowControl(props: Props) {
 
 function TargetPathGlowControl(props: Props & { asset: ImageAsset }) {
   const { layer, asset } = props;
-  const [chosen, setChosen] = useState('');
   const effects = layer.effectStack?.filter(row => row.settings.kind === 'path-glow') ?? [];
-  const existing = effects.find(row => row.id === chosen) ?? (!chosen ? effects[0] : undefined);
+  const [chosen, setChosen] = useState(() => ({ id: effects[0]?.id ?? 'new', revision: props.snapshot.revision }));
+  const choose = (id: string) => setChosen({ id, revision: props.snapshot.revision });
+  const existing = effects.find(row => row.id === chosen.id);
+  // Reconcile a removed selection before committing the fresh-path editor,
+  // but wait for a newer snapshot when our own save just created its ID.
+  if (chosen.id !== 'new' && !existing && chosen.revision !== props.snapshot.revision) choose('new');
   return <details className="animation-key-selection inspector-layer-tool">
     <summary>门板局部路径光效</summary>
-    <label>路径光效<select value={existing?.id ?? 'new'} onChange={event => setChosen(event.currentTarget.value)}>
+    <label>路径光效<select value={existing?.id ?? 'new'} onChange={event => choose(event.currentTarget.value)}>
       {effects.map((effect, index) => <option key={effect.id} value={effect.id}>路径 {index + 1}</option>)}
       <option value="new">新增路径</option>
     </select></label>
     <PathDraft key={JSON.stringify([props.shot.durationMs, existing])}
-      {...props} existing={existing} asset={asset} onSaved={setChosen} />
+      {...props} existing={existing} asset={asset} onSaved={choose} />
   </details>;
 }
 
