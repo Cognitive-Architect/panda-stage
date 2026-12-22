@@ -97,3 +97,76 @@ it.each([
     expect(JSON.stringify(project)).toBe(original);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('identifies errors in actor crop and overlapping ranges, and restores review after correction', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), shot = project.shots[0]!, original = JSON.stringify(project);
+  const onExport = vi.fn();
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find(row => row.textContent === label)!;
+  const input = (label: string) => [...host.querySelectorAll<HTMLLabelElement>('label')].find(row => row.textContent === label)!.querySelector('input')!;
+  const edit = (field: HTMLInputElement, value: number) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, String(value));
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const preview = () => host.querySelector('[data-testid="actor-preview"]');
+  try {
+    await act(() => root.render(createElement(ExportOptionsDialog, { project, shot, selectedLayerId: IDS.layerChar,
+      initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
+      onCancel: () => undefined, onExport })));
+    await act(() => button('另存选中角色的两段透明素材').click());
+    await act(() => input('裁掉透明空白（固定舞台像素范围）').click());
+    await edit(input('宽'), 101);
+    expect(preview()).toBeNull();
+    expect(host.textContent).toContain('片段 1：裁切区域须在舞台内，且输出宽高为偶数');
+    expect(host.textContent).toContain('片段 2：裁切区域须在舞台内，且输出宽高为偶数');
+    expect(button('另存两段并排队').disabled).toBe(true);
+    await edit(input('宽'), 102);
+    expect(preview()?.getAttribute('data-crop')).toContain('"width":102');
+    expect(host.textContent).not.toContain('输出宽高为偶数');
+    const secondStart = host.querySelectorAll<HTMLInputElement>('fieldset input[type=number]')[2]!;
+    await edit(secondStart, 10);
+    expect(preview()).toBeNull();
+    expect(host.textContent).toContain('片段 1 与片段 2');
+    expect(host.textContent).toContain('重叠');
+    expect(button('另存两段并排队').disabled).toBe(true);
+    await edit(secondStart, 54);
+    const secondEnd = host.querySelectorAll<HTMLInputElement>('fieldset input[type=number]')[3]!;
+    // A valid first segment must not make an invalid second segment queueable.
+    await edit(secondEnd, 73);
+    expect(preview()).not.toBeNull();
+    expect(host.textContent).toContain('片段 2：请选择有效的角色实例和所属镜头内的区间');
+    expect(button('另存两段并排队').disabled).toBe(true);
+    await edit(secondEnd, 72);
+    expect(host.textContent).not.toContain('片段 2：请选择有效的角色实例和所属镜头内的区间');
+    expect(preview()).not.toBeNull();
+    expect(button('另存两段并排队').disabled).toBe(false);
+    await act(() => button('另存两段并排队').click());
+    expect(onExport).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(project)).toBe(original);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('reports shared-scene restrictions by actor segment instead of asking for another time range', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), shot = project.shots[0]!;
+  shot.sharedSceneLink = { sharedSceneId: crypto.randomUUID(), memberLayerIds: {}, memberOverrides: {} };
+  const original = JSON.stringify(project);
+  const onExport = vi.fn();
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find(row => row.textContent === label)!;
+  try {
+    await act(() => root.render(createElement(ExportOptionsDialog, { project, shot, selectedLayerId: IDS.layerChar,
+      initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene', initialPreviewRange: 'shot', autoCameraEnabled: false,
+      onCancel: () => undefined, onExport })));
+    await act(() => button('另存选中角色的两段透明素材').click());
+    expect(host.querySelector('[data-testid="actor-preview"]')).toBeNull();
+    expect(host.textContent).toContain('片段 1：该镜头含共享布景');
+    expect(host.textContent).toContain('片段 2：该镜头含共享布景');
+    expect(button('另存两段并排队').disabled).toBe(true);
+    expect(onExport).not.toHaveBeenCalled();
+    expect(JSON.stringify(project)).toBe(original);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

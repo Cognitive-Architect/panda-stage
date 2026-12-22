@@ -12,6 +12,7 @@ import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { genesisExportMedia, genesisExportSummary } from '../../domain/services/GenesisCompletionService';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ZodError } from 'zod';
 import { projectDurationMs, type Project, type Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { type ExportScope, type PngSequenceOptions } from '../../shared/export-preparation-types';
@@ -43,10 +44,31 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const [actorBatch, setActorBatch] = useState<ActorDeliveryBatch>();
   const [actorPreviewIndex, setActorPreviewIndex] = useState<0 | 1>(0);
   const [actorProblem, setActorProblem] = useState('');
-  const actorPreview = useMemo(() => {
+  const actorReview = useMemo(() => {
     if (!actorBatch) return undefined;
-    try { return projectActorDelivery(project, actorSegment(actorBatch, actorPreviewIndex)); } catch { return undefined; }
-  }, [project, actorBatch, actorPreviewIndex]);
+    const valid = ActorDeliveryBatchSchema.safeParse(actorBatch);
+    if (!valid.success) {
+      const problems = valid.error.issues.map(issue => {
+        const [field, index] = issue.path;
+        if (field === 'ranges' && typeof index === 'number')
+          return `片段 ${index + 1}：请输入有效入点和出点，出点须在入点之后。`;
+        if (field === 'crop') return '片段 1 与片段 2：请检查裁切的左、上、宽、高，使用舞台内的整数像素，宽高至少为 2。';
+        if (issue.path.length === 0) return '片段 1 与片段 2：区间不能重叠或相接，请调整其中一段的入点或出点。';
+        return '请重新选择有效的角色实例和所属镜头。';
+      });
+      return { segments: [], problems: [...new Set(problems)] };
+    }
+    const segments = ([0, 1] as const).map(index => {
+      try { return { preview: projectActorDelivery(project, actorSegment(valid.data, index)), problem: undefined }; }
+      catch (error) {
+        const reason = error instanceof Error && !(error instanceof ZodError) ? error.message
+          : '无法生成角色预览，请检查角色实例和所属镜头。';
+        return { preview: undefined, problem: `片段 ${index + 1}：${reason}` };
+      }
+    });
+    return { segments, problems: segments.flatMap(row => row.problem ? [row.problem] : []) };
+  }, [project, actorBatch]);
+  const actorPreview = actorReview?.segments[actorPreviewIndex]?.preview;
 
   const [sourceMode, setSourceMode] = useState<'normal' | 'definition' | 'instance'>(editingCompositionId ? 'definition' : 'normal');
   const selectedCompositionLayer = shot?.layers.find(layer => layer.id === selectedLayerId && layer.source.kind === 'composition' && layer.visible);
@@ -259,13 +281,11 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   if (actorBatch) {
     const actorDurationMs = project.shots.find(row => row.id === actorBatch.shotId)?.durationMs ?? 0;
     const actorEndFrame = exportFrameIndexAtOrAfter(actorDurationMs, project.fps);
-    const valid = ActorDeliveryBatchSchema.safeParse(actorBatch);
     const config = actorPreview ? actorOutput(freeOutput, project, actorPreview.selection) : undefined;
     const patch = (value: Partial<ActorDeliveryBatch>) => { setActorBatch({ ...actorBatch, ...value }); setActorProblem(''); };
     const submit = () => {
-      if (!valid.success || !actorPreview || !config) { setActorProblem('请检查两个无重叠区间、角色与裁切范围。'); return; }
+      if (!actorReview || actorReview.problems.length || !config) return;
       try {
-        projectActorDelivery(project, actorSegment(actorBatch, 0)); projectActorDelivery(project, actorSegment(actorBatch, 1));
         onExport({ ...preferences, format: 'webm' }, undefined, { kind: 'shot', shotId: actorBatch.shotId }, config, { actorBatch });
       } catch (error) { setActorProblem(error instanceof Error ? error.message : String(error)); }
     };
@@ -279,7 +299,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
               embedded surfaceActive initialRange="project" initialTimeMs={actorPreview.scope.startMs}
               previewClip={actorPreview.scope} previewGeometry={{ ...config, fit: actorBatch.crop ? 'crop' : 'fit', actorCrop: actorBatch.crop }}
               autoCameraEnabled={false} suppressAudio={!actorBatch.audio} dialogueSilence={dialogueSilence} onAutoCameraChange={() => {}} onClose={onCancel} onHandoffReady={() => {}} />
-              : <p>请选择两个有效区间；预览仅显示所选角色。</p>}
+              : <p>当前片段无法预览，请查看具体原因。</p>}
           </div>
           <div className="export-options-fields">
             {actorBatch.ranges.map((range, index) => <fieldset key={index}>
@@ -305,12 +325,14 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
               <input type="number" min={0} value={actorBatch.crop![key]} onChange={event => patch({ crop: { ...actorBatch.crop!, [key]: Number(event.target.value) } })} /></label>)}</div>}
             {actorPreview && <p>回拼：镜头原入点，舞台左 {actorPreview.placement.x}、上 {actorPreview.placement.y}，{actorPreview.placement.width}×{actorPreview.placement.height}，{project.fps}fps。</p>}
             <p>选择新文件名前缀，两个 WebM 各带实例标识及源入出点；独立排队，不覆盖现有文件。</p>
+            {actorReview?.problems.map(problem => <p key={problem} role="alert">{problem}</p>)}
+            {Boolean(actorReview?.problems.length) && <p>如需保留不支持独立角色交付的画面关系，请返回常规导出。</p>}
             {actorProblem && <p role="alert">{actorProblem}</p>}
           </div>
         </div>
         <div className="export-options-actions">
           <button type="button" onClick={() => setActorBatch(undefined)}>返回常规导出</button>
-          <button type="submit" disabled={!actorPreview || !valid.success}>另存两段并排队</button>
+          <button type="submit" disabled={!config || !actorReview || actorReview.problems.length > 0}>另存两段并排队</button>
         </div>
       </form>
     </dialog>;
