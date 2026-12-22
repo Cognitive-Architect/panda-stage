@@ -218,6 +218,9 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     const interruptedResult = (await run('job.status', { jobId: interrupted.jobId })).data;
     expect(changeEpochOnNextCapture).toBe(false);
     expect(interruptedResult.playbackAvailable).toBe(false);
+    const freshFrame = await run('rehearsal.frame.read', { session, expectedRevision: revision, jobId: interrupted.jobId,
+      shotId: secondId, candidateId: interruptedResult.candidates[0].id, frameIndex: 1 });
+    expect(freshFrame.ok).toBe(true);
     expect(interruptedResult.candidates[0].frames.slice(1).map((frame: { path: string | null }) => frame.path))
       .toEqual([null, null, null, null, null]);
 
