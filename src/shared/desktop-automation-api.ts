@@ -1022,6 +1022,13 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     basis: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('frozen'), jobId: z.uuid(), timeMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('live-reviewed') })]), ...Scene, expectedRevision: TimeMsSchema,
     locator: ImpactReworkLocatorSchema, edit: ImpactReworkEditSchema, protected: z.array(ImpactReworkProtectionSchema).max(16).optional() }),
+  z.strictObject({ name: z.literal('prop.group.create'), ...GuardedScene, input: z.strictObject({
+    assetId: z.uuid(), count: z.number().int().min(1).max(99), columns: z.number().int().min(1).max(99),
+    spacing: z.number().positive().max(1920), scale: z.number().positive(), x: z.number().finite(), y: z.number().finite() }) }),
+  z.strictObject({ name: z.literal('prop.group.layout'), ...GuardedScene, groupId: z.uuid(), timeMs: TimeMsSchema.optional(), input: z.strictObject({
+    columns: z.number().int().min(1).max(99), spacing: z.number().positive().max(1920), reverse: z.boolean().optional() }) }),
+  z.strictObject({ name: z.literal('prop.group.member'), ...GuardedScene, groupId: z.uuid(), memberId: z.uuid(),
+    timeMs: TimeMsSchema, action: z.enum(['independent', 'return']) }),
   z.strictObject({ name: z.literal('prop.handoff.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema, previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('prop.handoff.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema }),
   z.strictObject({ name: z.literal('prop.handoff.catch.plan'), ...GuardedScene, input: AuthoredPropCatchSchema,

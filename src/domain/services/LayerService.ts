@@ -56,7 +56,7 @@ import {
   type Shot,
   type TimelineEvent,
 } from '../models';
-import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
+import { invertAffineMatrix, multiplyAffineMatrices, projectAffinePoint, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { NameSchema } from '../models/common';
 import { LayerCoverageMaskTargetsSchema } from '../models/layerCoverageMask';
 import {
@@ -229,6 +229,8 @@ function frozenDetachedKeyCameraSpace(
 export interface SetParentKeyOptions {
   readonly target?: LayerAttachmentTarget;
   readonly depthMode?: LayerParentKeyDepthMode;
+  /** Explicit native placement in the owning parent's local space, starting at this key only. */
+  readonly parentLocalPosition?: Point;
 }
 
 interface BakedGraphicSample {
@@ -3543,6 +3545,7 @@ export class LayerService {
     const oldSpace = childPose?.parentSpace;
     const oldCameraSpace = childPose?.effectiveCameraSpace ?? 'world';
     if (parentId === null) {
+      if (options?.parentLocalPosition) throw new Error('局部位置需要父级图层。');
       const preservedDepth = frozenParentKeyDepth(child, childPose, false);
       const preservedSpace = frozenDetachedKeyCameraSpace(child, childPose);
       return {
@@ -3571,7 +3574,13 @@ export class LayerService {
       : evaluatedLayerWorldMatrix(parentPose);
     const parentInverse = !parentPose.parentSpaceUnavailable ? invertAffineMatrix(world) : undefined;
     if (!parentInverse) throw new Error('父级图层的当前变换无法反算。请调整父级姿态后重试。');
-    const offset = oldSpace ? multiplyAffineMatrices(parentInverse, oldSpace) : parentInverse;
+    let offset = oldSpace ? multiplyAffineMatrices(parentInverse, oldSpace) : parentInverse;
+    if (options?.parentLocalPosition) {
+      const { x, y } = options.parentLocalPosition;
+      if (!childPose || !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('局部位置无法计算。');
+      const current = projectAffinePoint(offset, childPose);
+      offset = { ...offset, tx: offset.tx + x - current.x, ty: offset.ty + y - current.y };
+    }
     const oldDepth = childPose?.effectiveDepth ?? 0;
     const newDepth = parentPose.effectiveDepth ?? 0;
     const depthsDiffer = Math.abs(oldDepth - newDepth) > 1e-6;

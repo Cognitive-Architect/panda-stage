@@ -1,3 +1,4 @@
+import { PropGroupControl } from '../features/properties/PropGroupControl';
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
 import { GazeFollowControl } from '../features/properties/GazeFollowControl';
 import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
@@ -1323,7 +1324,11 @@ export function RightInspector({
         data-testid="right-inspector-drawer"
         id="right-inspector-drawer"
       >
-        <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}</InspectorNumericFields.Provider>
+        <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}
+          {snapshot && currentShot && layerInspectorActive && !editingCharacterInstance && !selectedBone &&
+            <PropGroupControl key={JSON.stringify([projectInstance, currentShot.id, selection.layer?.parentLayerId ?? selection.layer?.id])}
+              snapshot={snapshot} shot={currentShot} layer={selection.layer} timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />}
+        </InspectorNumericFields.Provider>
       </div>
     </aside>
   );

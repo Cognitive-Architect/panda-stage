@@ -1,3 +1,4 @@
+import { PropGroupService } from '../../domain/services/PropGroupService';
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/scene/scriptLineRevision';
 import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
@@ -778,6 +779,21 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         events: events.map(({ type, startMs, endMs }) => ({ type, startMs, endMs })) } };
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
+    }
+    if (command.name === 'prop.group.create') {
+      const { project, ...receipt } = new PropGroupService().create(current.project, command.shotId, command.input);
+      editorProjectStore.updateProject(project, '铺设独立小道具组');
+      return outcome(current.revision, receipt);
+    }
+    if (command.name === 'prop.group.layout') {
+      const { project, ...receipt } = new PropGroupService().layout(current.project, command.shotId, command.groupId, command.input, command.timeMs);
+      editorProjectStore.updateProject(project, '重排普通小道具');
+      return outcome(current.revision, receipt);
+    }
+    if (command.name === 'prop.group.member') {
+      const project = new PropGroupService().switchMember(current.project, command.shotId, command.groupId, command.memberId, command.timeMs, command.action);
+      editorProjectStore.updateProject(project, command.action === 'independent' ? '单独编辑道具' : '道具归组');
+      return outcome(current.revision, { groupId: command.groupId, memberId: command.memberId, action: command.action });
     }
     if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
       const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);
