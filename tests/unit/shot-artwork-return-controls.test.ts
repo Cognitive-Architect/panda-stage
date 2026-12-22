@@ -60,3 +60,46 @@ it('opens both art versions of each selected shot without remounting or losing t
     vi.unstubAllGlobals();
   }
 });
+
+it('passes the manual two-point registration to the same impact and candidate operation, with exact paused contact frames', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const images = ['original', 'replacement'].map((id, i) => ({ id, kind: 'image' as const, name: id,
+    usage: 'prop' as const, width: 8 + i * 4, height: 8 + i * 6, sha256: 'f'.repeat(64), relativePath: id + '.png', mimeType: 'image/png' as const, keywords: [] }));
+  type Task = Parameters<ComponentProps<typeof ShotArtworkReturnControls>['handle']>[0];
+  type Action = Parameters<Parameters<Task>[0]>[0];
+  const run = vi.fn(async (action: Action): Promise<Record<string, unknown>> => {
+    if (action.kind === 'artwork-return-impact') return { revision: 5, referenceOnly: [], dimensions: { old: [8, 8], new: [12, 14] }, rows: [
+      { shotId: 'A', layerId: 'prop', shotName: '镜A', label: '道具', reviewFrames: [{ label: '握住', timeMs: 125 }] },
+    ] };
+    if (action.kind === 'start') return { setId: 'set', candidates: [{ id: 'old' }, { id: 'new' }] };
+    if (action.kind === 'preview') return { status: 'previewed' };
+    throw Error('unexpected');
+  });
+  let settled: Promise<void> | undefined;
+  const click = async (text: string) => { const button = [...host.querySelectorAll('button')].find(btn => btn.textContent === text)!;
+    expect(button.disabled).toBe(false); await act(async () => { button.click(); await settled; }); };
+  try {
+    await act(async () => root.render(createElement(ShotArtworkReturnControls, { assets: images, revision: 5, pending: false, handle: task => { settled = task(run); } })));
+    await act(async () => [...host.querySelectorAll('select')].forEach((select, index) => { select.value = images[index]!.id; select.dispatchEvent(new Event('change', { bubbles: true })); }));
+    const detail = host.querySelector('details details')! as HTMLDetailsElement;
+    await act(async () => { detail.open = true; detail.dispatchEvent(new Event('toggle')); });
+    const values = ['1,2', '4,2', '4,6', '7,6'];
+    await act(async () => [...detail.querySelectorAll('input')].forEach((input, i) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, values[i]); input.dispatchEvent(new Event('input', { bubbles: true }));
+    }));
+    await click('查找同源镜头');
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ kind: 'artwork-return-impact', input: { originalAssetId: 'original', replacementAssetId: 'replacement',
+      calibration: { original: [{ x: 1, y: 2 }, { x: 4, y: 2 }], replacement: [{ x: 4, y: 6 }, { x: 7, y: 6 }] } } }));
+    await act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await click('建立试演');
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ kind: 'start', variants: [{ label: '新画稿', operations: [{ name: 'shot.artwork-return', shotId: 'A',
+      input: expect.objectContaining({ targets: [{ layerId: 'prop' }], calibration: expect.any(Object) }) }] }] }));
+    await click('原画 · 握住'); await click('新画稿 · 握住');
+    expect(run).toHaveBeenCalledWith({ kind: 'preview', setId: 'set', candidateId: 'new', shotId: 'A', auditLocation: { revision: 5, timeMs: 125, layerIds: ['prop'] } });
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});

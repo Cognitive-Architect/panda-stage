@@ -115,7 +115,8 @@ export function structuralChanges(left: unknown, right: unknown, path: Rehearsal
     if (Object.is(a, b)) return;
     // A bitmap Part's source and its mapping are one authored value. Do not
     // let a later correction to the same Part silently merge on inverse.
-    if (isPartArtworkSlot(path)) {
+    if (isPartArtworkSlot(path) || (path.length === 5 && fieldOf(path[2]) === 'layers' && fieldOf(path[4]) === 'source' &&
+      (fieldValue(a, 'artworkRegistration') !== undefined || fieldValue(b, 'artworkRegistration') !== undefined))) {
       if (!equal(a, b)) changes.push({ path, before: a, after: b });
       return;
     }

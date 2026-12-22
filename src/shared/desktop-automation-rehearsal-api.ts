@@ -1,3 +1,4 @@
+import { ArtworkCalibrationSchema } from '../domain/models/artworkRegistration';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { EditorialReviewClueSchema, RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
 import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
@@ -23,6 +24,7 @@ export const ShotArtworkVersionsSchema = z.strictObject({
 export type ShotArtworkVersions = z.infer<typeof ShotArtworkVersionsSchema>;
 export const ShotArtworkReturnInputSchema = z.strictObject({
   originalAssetId: z.uuid(), replacementAssetId: z.uuid(),
+  calibration: ArtworkCalibrationSchema.optional(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
 const EditorialCueLocation = z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() });

@@ -1,3 +1,4 @@
+import { ArtworkRegistrationSchema } from './artworkRegistration';
 import { DoorGripReceiptSchema } from './doorGrip';
 import { LocalPropProvenanceSchema } from './localProp';
 import { LayerContactMarksSchema } from './layerContactMark';
@@ -41,6 +42,7 @@ export const AssetLayerSourceSchema = z
   .object({
     kind: z.literal('asset'),
     assetId: IdSchema,
+    artworkRegistration: ArtworkRegistrationSchema.optional(),
   })
   .strict();
 
