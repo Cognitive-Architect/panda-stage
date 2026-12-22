@@ -1957,12 +1957,7 @@ export class ExportService {
           ...input.candidate.renderSettings,
         },
         renderDirectory,
-        async (renderer = this.renderer) => {
-          // renderFrames loads on the first actual miss, including a corrupt
-          // cached segment. Helpers prepare themselves on that same miss.
-          if (renderer === this.renderer && !rendererPrepared) await prepareDrawing();
-          return loadDrawing(renderer);
-        },
+        loadDrawing,
         project,
         {
           frames: frames(),
@@ -1980,7 +1975,9 @@ export class ExportService {
           maxPendingWrites: segments ? 1 : pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
-          beforeCapture: yieldToObservation,
+          // A cache miss prepares the primary before allocating any helpers.
+          // Starting all three windows at once raises peak commit on Windows.
+          beforeCapture: () => rendererPrepared ? yieldToObservation() : prepareDrawing(),
           captureCompleted: shotId => {
             framesInTurn++;
             renderedFrames++;
