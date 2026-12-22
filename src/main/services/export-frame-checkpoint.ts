@@ -32,9 +32,12 @@ export function frameCheckpointIdentity(candidate: FrozenExportInput['candidate'
   ])).toString('hex');
 }
 
+export function encodedTrackKey(attemptIdentity: string, encoderIdentity: string) {
+  return digest(JSON.stringify(['silent-track-1', attemptIdentity, encoderIdentity])).toString('hex');
+}
+
 export function encodedTrack(directory: string, attemptIdentity: string, encoderIdentity: string, owner?: string) {
-  const identity = digest(JSON.stringify(['silent-track-1', attemptIdentity, encoderIdentity])).toString('hex');
-  return new EncodedExportCheckpoint(directory, identity, undefined, owner);
+  return new EncodedExportCheckpoint(directory, encodedTrackKey(attemptIdentity, encoderIdentity), undefined, owner);
 }
 
 /** Never stores output authority, a partial encoder stream or live state. */

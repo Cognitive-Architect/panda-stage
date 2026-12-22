@@ -26,6 +26,9 @@ import type {
   ExportRenderFrameRequest,
 } from '../../src/shared/export-types';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
+import { encodedTrackKey, frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
+import { frozenVisualInputs } from '../../src/main/services/export-visual-inputs';
 import { buildProject } from './domain/testProject';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 
@@ -940,6 +943,94 @@ describe('ExportService', () => {
     expect(fs.cleaned).toEqual([`/jobs/${job.jobId}`]);
     expect(fs.commitFormalOutputNoReplaceCalls).toBe(0);
     expect(renderer.requests).toHaveLength(0);
+  });
+
+  it('starts the hidden renderer immediately when an existing silent.json marker belongs to a different export', async () => {
+    const cacheRoot = await mkdtemp(path.join(tmpdir(), 'panda-stale-marker-'));
+    const framesDir = path.join(cacheRoot, 'frames');
+    try {
+      await mkdir(framesDir, { recursive: true });
+      await writeFile(path.join(framesDir, 'silent.track'), 'stale full episode');
+      await writeFile(path.join(framesDir, 'silent.json'), JSON.stringify({
+        key: '0'.repeat(64),
+        digest: '1'.repeat(64),
+        size: 18,
+      }));
+      const fs = new MemoryFileSystem();
+      const renderer = new MemoryRenderer();
+      const base = buildProject();
+      const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16) });
+      const pngSha = createHash('sha256').update(png).digest('hex');
+      const input = {
+        candidate: {
+          project: base, projectId: base.id, projectRoot: cacheRoot, cameraMode: 'static',
+          dirtyAtCapture: false,
+          mediaManifest: base.assets.filter(a => a.kind === 'image').map(a => ({
+            assetId: a.id, kind: 'image', sourceRelativePath: a.relativePath,
+            contentHandleId: '10000000-0000-4000-8000-000000000099', contentRelativePath: a.relativePath,
+            mimeType: a.mimeType, sha256: pngSha, byteLength: png.byteLength, usages: [],
+          })),
+          renderSettings: freezeMp4OutputProfile(),
+          outputIntent: { targetPath: path.join(cacheRoot, 'out.mp4'), overwriteApproved: false },
+        },
+        media: base.assets.filter(a => a.kind === 'image').map(a => ({
+          assetId: a.id, kind: 'image', mimeType: a.mimeType, bytes: png,
+        })),
+      } as unknown as FrozenExportInput;
+      const visual = new ExportVisualIntermediate(cacheRoot, 'renderer-id');
+      const adapter = Object.assign(new MemoryMediaAdapter(fs), {
+        getResumeEncoderIdentity: async () => 'encoder-id',
+      });
+      // Stop at staging so an unrelated failure cannot count as a deferred start.
+      const startupOrder = async (request: FrozenExportInput) => {
+        const events: string[] = [];
+        renderer.prepareJob = async () => { events.push('renderer'); };
+        fs.createJobDirectory = async () => {
+          events.push('staging');
+          throw new Error('reached staging');
+        };
+        const job = new ExportService(renderer, fs, adapter, visual).startFormalExport(request, async () => undefined);
+        await expect(job.completion).rejects.toThrow('reached staging');
+        return events;
+      };
+      expect(await startupOrder(input)).toEqual(['renderer', 'staging']);
+
+      // A matching silent.json marker for the exact export still defers Chromium launch.
+      const visualInputs = frozenVisualInputs(input, input.candidate.project.shots);
+      if (visualInputs.reason) throw new Error(visualInputs.reason);
+      const attemptId = frameCheckpointIdentity(
+        input.candidate, visualInputs, JSON.stringify(['renderer-id', undefined]), 'png', false,
+      );
+      await writeFile(path.join(framesDir, 'silent.json'), JSON.stringify({
+        key: encodedTrackKey(attemptId, 'encoder-id'),
+        digest: '1'.repeat(64),
+        size: 18,
+      }));
+      expect(await startupOrder(input)).toEqual(['staging']);
+
+      // An edition marker alone must not defer Chromium when audio is disabled.
+      const editionDir = path.join(cacheRoot, 'edition');
+      await mkdir(editionDir, { recursive: true });
+      await rm(framesDir, { recursive: true, force: true });
+      await writeFile(path.join(editionDir, 'silent.track'), 'cached edition');
+      await writeFile(path.join(editionDir, 'silent.json'), JSON.stringify({
+        key: `mp4-${'a'.repeat(64)}-${attemptId}`,
+        digest: '2'.repeat(64),
+        size: 14,
+      }));
+      const silentInput = {
+        ...input,
+        candidate: {
+          ...input.candidate,
+          renderSettings: { ...input.candidate.renderSettings, audio: false },
+        },
+      } as unknown as FrozenExportInput;
+      expect(await startupOrder(silentInput)).toEqual(['renderer', 'staging']);
+      // The same edition marker defers Chromium when audio is enabled.
+      expect(await startupOrder(input)).toEqual(['staging']);
+    } finally {
+      await rm(cacheRoot, { recursive: true, force: true });
+    }
   });
 
   it('accepts only a tightly packed, scoped RGBA8 frame at the hidden IPC boundary', () => {

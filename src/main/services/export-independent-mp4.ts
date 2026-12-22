@@ -20,7 +20,8 @@ import {
   existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
-import { frozenVisualInputs, pictureSettings, visualManifest } from './export-visual-inputs';
+import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
+import { frozenVisualInputs, pictureSettings, shotVisualCommon, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
@@ -42,20 +43,26 @@ function shotSegmentInputs(shot: Shot) {
   const canSample = (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
     !shot.retainedBeyondDuration && !shot.layers.some(layer =>
       layer.endEffectorLocks?.length || layer.parentKeys?.length || layer.parentAttachment);
-  const samples: Array<Parameters<typeof evaluateAnimationTrackAtTime>[0]> = [];
+  const samples: Array<{ track: Parameters<typeof evaluateAnimationTrackAtTime>[0]; image: boolean }> = [];
   const layers = shot.layers.map(layer => {
     const motion = layer.shotMotion;
     if (!canSample || !motion || motion.graphicBasis || motion.adaptiveBasis || motion.nodeBases) return layer;
     const tracks = motion.tracks.map(track => {
       if (track.target.kind !== 'layer' || !track.property.startsWith('transform.')) return track;
-      samples.push(track);
+      samples.push({ track, image: layer.source.kind === 'asset' });
       return { ...track, keys: [] };
     });
     return { ...layer, shotMotion: { ...motion, tracks } };
   });
   const fixed = hash({ ...shot, layers });
-  return (times: number[]) => hash([fixed, times, samples.map(track =>
-    times.map(t => evaluateAnimationTrackAtTime(track, normalizeShotTimeMs(t, shot.durationMs))))]);
+  return (times: number[]) => hash([fixed, times, samples.map(({ track, image }) => {
+    // Image root keys use the authoring frame, just as in evaluateExportShotAtTime.
+    // Tag these samples so a segment saved under the former clock cannot match.
+    const values = times.map(t => evaluateAnimationTrackAtTime(track, image
+      ? resolveExportFrameAuthoringTime(t, shot.durationMs)
+      : normalizeShotTimeMs(t, shot.durationMs)));
+    return image ? ['image-frame', values] : values;
+  })]);
 }
 
 export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
@@ -64,7 +71,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   const { project } = candidate;
   const renderSettings = pictureSettings(candidate.renderSettings);
   if (visual.reason) return undefined;
-  const common = hash(['shot-segments-v2', visual.common, route, encoder, renderSettings, raw]);
+  const segmentSize = renderSettings.fps * 2;
   const projection = hash(['drawings-v2', route, encoder, renderSettings, raw,
     project.schemaVersion, project.width, project.height, project.fps]);
   const images = Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')]));
@@ -73,42 +80,75 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   const approved = approvedShotIds(project);
   const layout: Layout[] = [];
   let index = 0;
+  let emitted = 0;
   let current: Shot | undefined;
+  let currentCommon = '';
+  let currentBucket: number | undefined;
   let keyFor: ReturnType<typeof shotSegmentInputs> | undefined;
   let drawingAt: ReturnType<typeof prepareRepeatFrame>;
-  let times: number[] = [];
-  async function flush() {
-    if (!times.length || !keyFor || !current) return;
-    let drawings: (string | undefined)[] | undefined;
-    try { if (drawingAt) drawings = times.map(drawingAt); }
-    catch { drawingAt = undefined; }
-    // Complex content retains the conservative authored-input signature.
-    const cacheKey = drawings?.every(Boolean)
-      ? hash([projection, drawings])
-      : hash([common, keyFor(times)]);
-    layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id, localStartMs: times[0],
-      ...(approved.has(current.id) && { priority: true }),
-      name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
-    times = [];
-    await setImmediate();
-    signal?.throwIfAborted();
+  let shotGroups: number[][] = [];
+  async function flushShot() {
+    if (!shotGroups.length || !keyFor || !current) return true;
+    // Keep the same decoding delay without exceeding FFmpeg's two-second cap.
+    // Borrow only the missing frames when a whole stub would overflow its neighbor.
+    if (shotGroups.length > 1 && shotGroups[0]!.length < 3) {
+      const head = shotGroups[0]!;
+      const next = shotGroups[1]!;
+      if (head.length + next.length <= segmentSize) next.unshift(...shotGroups.shift()!);
+      else head.push(...next.splice(0, 3 - head.length));
+    }
+    if (shotGroups.length > 1 && shotGroups[shotGroups.length - 1]!.length < 3) {
+      const tail = shotGroups[shotGroups.length - 1]!;
+      const previous = shotGroups[shotGroups.length - 2]!;
+      if (previous.length + tail.length <= segmentSize) previous.push(...shotGroups.pop()!);
+      else tail.unshift(...previous.splice(previous.length - (3 - tail.length)));
+    }
+    for (const group of shotGroups) {
+      if (layout.length >= maximumSegments) return false;
+      let drawings: (string | undefined)[] | undefined;
+      try { if (drawingAt) drawings = group.map(drawingAt); }
+      catch { drawingAt = undefined; }
+      // Complex content retains the conservative authored-input signature.
+      const cacheKey = drawings?.every(Boolean)
+        ? hash([projection, drawings])
+        : hash([currentCommon, keyFor(group)]);
+      layout.push({ from: emitted, count: group.length, cacheKey, shotId: current.id, localStartMs: group[0]!,
+        ...(approved.has(current.id) && { priority: true }),
+        name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
+      emitted += group.length;
+      await setImmediate();
+      signal?.throwIfAborted();
+    }
+    shotGroups = [];
+    currentBucket = undefined;
+    return true;
   }
   for (const frame of frames) {
     const shot = sources.get(frame.shotId);
     if (!shot || index !== frame.frameIndex) return undefined;
     if (shot !== current) {
-      await flush();
+      if (!await flushShot()) return undefined;
       current = shot;
+      const original = originals.get(shot.id)!;
+      let scopedCommon: string | undefined;
+      try { scopedCommon = shotVisualCommon(candidate, visual, original); }
+      catch { scopedCommon = undefined; }
+      currentCommon = hash(['shot-segments-v3', scopedCommon ?? visual.common, route, encoder, renderSettings, raw]);
       keyFor = shotSegmentInputs(shot);
-      try { drawingAt = prepareRepeatFrame(candidate, originals.get(shot.id)!, images, visual.fontSession); }
+      try { drawingAt = prepareRepeatFrame(candidate, original, images, visual.fontSession); }
       catch { drawingAt = undefined; }
     }
-    if (layout.length >= maximumSegments) return undefined;
-    times.push(frame.shotLocalTimeMs);
+    const bucket = Math.floor(frameIndexForTimeMs(frame.shotLocalTimeMs, renderSettings.fps) / segmentSize);
+    const activeGroup = shotGroups[shotGroups.length - 1];
+    if (!activeGroup || currentBucket !== bucket || activeGroup.length === segmentSize) {
+      shotGroups.push([frame.shotLocalTimeMs]);
+      currentBucket = bucket;
+    } else {
+      activeGroup.push(frame.shotLocalTimeMs);
+    }
     index++;
-    if (times.length === renderSettings.fps * 2) await flush();
   }
-  await flush();
+  if (!await flushShot()) return undefined;
   return index === frameCount && layout.length > 1 ? layout : undefined;
 }
 

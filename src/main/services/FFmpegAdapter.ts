@@ -334,7 +334,12 @@ export class FFmpegAdapter {
   readonly ffmpegPath: string;
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;
-  private validatedSegmentEncoder?: string;
+  private validatedMp4Capabilities?: {
+    identity: string;
+    versionLine: string;
+    hasLibx264: boolean;
+    hasAac: boolean;
+  };
 
   constructor(options: FFmpegAdapterOptions = {}) {
     this.ffmpegPath = executableFromEnvironment(
@@ -403,7 +408,21 @@ export class FFmpegAdapter {
     return versionLine;
   }
 
-  async validateExecutable(signal?: AbortSignal): Promise<FFmpegValidationResult> {
+  private async readExecutableCapabilities(signal?: AbortSignal) {
+    if (signal?.aborted) {
+      throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+    }
+    const identity = await this.getResumeEncoderIdentity();
+    if (signal?.aborted) {
+      throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+    }
+    if (identity && this.validatedMp4Capabilities?.identity === identity) {
+      return {
+        versionLine: this.validatedMp4Capabilities.versionLine,
+        hasLibx264: true as const,
+        hasAac: true as const,
+      };
+    }
     const versionLine = await this.getVersion(signal);
     const args = ['-hide_banner', '-encoders'];
     const result = await this.runProcess(this.ffmpegPath, args, { signal });
@@ -417,10 +436,10 @@ export class FFmpegAdapter {
       );
     }
     const encoderOutput = `${result.stdout}\n${result.stderr}`;
-    if (result.code !== 0 || !/\blibx264\b/u.test(encoderOutput)) {
+    if (result.code !== 0) {
       throw new FFmpegAdapterError(
         'ENCODER_UNAVAILABLE',
-        '当前 FFmpeg 不包含 libx264，无法生成符合要求的 H.264 视频。',
+        '当前 FFmpeg 无法列出可用编码器，请确认可执行文件有效。',
         {
           executable: this.ffmpegPath,
           args,
@@ -430,7 +449,44 @@ export class FFmpegAdapter {
         },
       );
     }
-    return { executable: this.ffmpegPath, versionLine, hasLibx264: true };
+    const hasLibx264 = /\blibx264\b/u.test(encoderOutput);
+    const hasAac = /^\s*A\S*\s+aac\s/imu.test(encoderOutput);
+    if (identity && hasLibx264 && hasAac) {
+      const postIdentity = await this.getResumeEncoderIdentity();
+      if (postIdentity === identity) {
+        this.validatedMp4Capabilities = {
+          identity,
+          versionLine,
+          hasLibx264: true,
+          hasAac: true,
+        };
+      }
+    }
+    return {
+      versionLine,
+      args,
+      result,
+      hasLibx264,
+      hasAac,
+    };
+  }
+
+  async validateExecutable(signal?: AbortSignal): Promise<FFmpegValidationResult> {
+    const capabilities = await this.readExecutableCapabilities(signal);
+    if (!capabilities.hasLibx264) {
+      throw new FFmpegAdapterError(
+        'ENCODER_UNAVAILABLE',
+        '当前 FFmpeg 不包含 libx264，无法生成符合要求的 H.264 视频。',
+        {
+          executable: this.ffmpegPath,
+          args: capabilities.args,
+          exitCode: capabilities.result.code,
+          signal: capabilities.result.signal,
+          stderr: technicalTail(capabilities.result.stderr),
+        },
+      );
+    }
+    return { executable: this.ffmpegPath, versionLine: capabilities.versionLine, hasLibx264: true };
   }
 
   private async validateWebmExecutable(encoder: 'libvpx-vp9' | 'libopus', signal?: AbortSignal) {
@@ -451,33 +507,21 @@ export class FFmpegAdapter {
   async validateAudioMuxExecutable(
     signal?: AbortSignal,
   ): Promise<FFmpegAudioValidationResult> {
-    const versionLine = await this.getVersion(signal);
-    const args = ['-hide_banner', '-encoders'];
-    const result = await this.runProcess(this.ffmpegPath, args, { signal });
-    if (signal?.aborted) {
-      throw this.cancelledError(
-        this.ffmpegPath,
-        args,
-        result.code,
-        result.signal,
-        result.stderr,
-      );
-    }
-    const encoderOutput = `${result.stdout}\n${result.stderr}`;
-    if (result.code !== 0 || !/^\s*A\S*\s+aac\s/imu.test(encoderOutput)) {
+    const capabilities = await this.readExecutableCapabilities(signal);
+    if (!capabilities.hasAac) {
       throw new FFmpegAdapterError(
         'ENCODER_UNAVAILABLE',
         '当前 FFmpeg 不包含 AAC 编码器，无法合成带声音的视频。',
         {
           executable: this.ffmpegPath,
-          args,
-          exitCode: result.code,
-          signal: result.signal,
-          stderr: technicalTail(result.stderr),
+          args: capabilities.args,
+          exitCode: capabilities.result.code,
+          signal: capabilities.result.signal,
+          stderr: technicalTail(capabilities.result.stderr),
         },
       );
     }
-    return { executable: this.ffmpegPath, versionLine, hasAac: true };
+    return { executable: this.ffmpegPath, versionLine: capabilities.versionLine, hasAac: true };
   }
 
   private async validateGifExecutable(signal?: AbortSignal): Promise<{ versionLine: string }> {
@@ -1872,13 +1916,7 @@ export class FFmpegAdapter {
     await this.assertOutputWritable(outputPath);
     await this.assertOverwriteAllowed(outputPath, false);
     if (extension === '.webm') await this.validateWebmExecutable('libvpx-vp9', signal);
-    else if (request.independent) {
-      const identity = await this.getResumeEncoderIdentity();
-      if (!identity || identity !== this.validatedSegmentEncoder) {
-        await this.validateExecutable(signal);
-        this.validatedSegmentEncoder = identity;
-      }
-    } else if (!request.h264Encoder) await this.validateExecutable(signal);
+    else if (request.independent || !request.h264Encoder) await this.validateExecutable(signal);
     if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     const args = this.buildEncodeArguments({
       ...request, outputPath, overwrite: false, framesDirectory: '', inputPipe: true, rawVideo,

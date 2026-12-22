@@ -23,6 +23,14 @@ export function soundtrackKey(plan: ExportAudioMixPlan,
   return digest(['mp4-mix-2', encoder, plan.durationMs, plan.preserveSilentTail ?? false, clips]);
 }
 
+export function inspectEditionPictureMarker(cacheRoot: string) {
+  return EncodedExportCheckpoint.inspect(path.join(cacheRoot, 'edition'));
+}
+
+export function matchesEditionPictureKey(markerKey: string | undefined, pictureKey: string) {
+  return Boolean(markerKey && markerKey.startsWith('mp4-') && markerKey.endsWith('-' + pictureKey));
+}
+
 /** One private, expiring copy. Never open the user's previous delivery or
  * use its filename/overwrite permission. All restores still verify bytes. */
 export async function openEditionCheckpoint(cacheRoot: string, pictureKey: string, mixKey: string, owner: string,
