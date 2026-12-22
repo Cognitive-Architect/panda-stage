@@ -552,6 +552,38 @@ it('supports preview without writes, single undo/redo, save, and reopen through 
   }
 });
 
+it('creates a director mark from a live pick in one undo step and feeds it to rework', async () => {
+  const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+  const f = buildDelayedBagProject();
+  const project = { ...f.project, shots: f.project.shots.map(shot => ({ ...shot, reviewMarks: undefined })) };
+  editorProjectStore.open('director.pandastage', project);
+  try {
+    const sessionId = randomUUID();
+    const shotId = IDS.shot;
+    const result = queryDesktopProject(sessionId, { kind: 'object', shotId, layerId: f.bagId, timeMs: 500 });
+    if (!result.ok) throw new Error(result.message);
+    const { pickToken } = (result.data.object as { pick: { pickToken: Record<string, unknown> } }).pick;
+    const call = (fields: Record<string, unknown>) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+      command: { shotId, session: { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId() },
+        expectedRevision: editorProjectStore.getSnapshot()!.revision, ...fields },
+    }), () => false);
+    const command = { name: 'review.mark.create', text: '麻袋晚三帧落地', expectedPick: pickToken };
+    expect(call({ ...command, expectedPick: { ...pickToken, instanceId: 999999 } })).toMatchObject({ ok: false });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const created = call(command);
+    if (!created.ok) throw new Error(created.message);
+    const markId = created.data.markId;
+    const marks = () => editorProjectStore.getSnapshot()!.project.shots[0]!.reviewMarks;
+    expect(marks()).toMatchObject([{ id: markId, timeMs: 500, text: command.text, target: { layerId: f.bagId } }]);
+    expect(call({ name: 'review.rework.plan', markId })).toMatchObject({ ok: true, data: { status: 'ready', toMs: 625 } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(marks()).toBeUndefined();
+  } finally {
+    editorProjectStore.clear();
+  }
+});
+
 it('rejects standalone audio moves outside occurrence trim, unrelated clips, and mismatched explicit cueId', () => {
   const fixture = buildDelayedBagProject();
   const sequenceId = randomUUID();

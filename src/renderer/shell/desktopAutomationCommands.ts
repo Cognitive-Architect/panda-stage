@@ -57,6 +57,7 @@ import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
+import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1722,6 +1723,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { changed: wouldChange, ...receipt } = plan.receipt;
       return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
         ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
+    }
+    if (command.name === 'review.mark.create') {
+      const { shotId, session, expectedPick, text } = command;
+      const { value: mark } = editorProjectStore.editProjectWithResult(
+        project => createPickedReviewMark(project, shotId, session.instanceId, expectedPick, text), '添加导演批注');
+      return outcome(current.revision, { command: command.name, shotId, markId: mark.id, mark });
     }
     if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {
       const plan = planReviewDelayRework(current.project, {

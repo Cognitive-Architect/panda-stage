@@ -1108,6 +1108,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     audioPolicy: EffectRetimeAudioPolicySchema.optional(), previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
     audioPolicy: EffectRetimeAudioPolicySchema.optional() }),
+  z.strictObject({ name: z.literal('review.mark.create'), ...GuardedScene,
+    expectedPick: StagePickTokenSchema, text: z.string().trim().min(1).max(500) }),
   z.strictObject({ name: z.literal('review.rework.plan'), ...ReviewReworkShape,
     previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('review.rework.apply'), ...ReviewReworkShape }),

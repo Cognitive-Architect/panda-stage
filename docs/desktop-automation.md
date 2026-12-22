@@ -105,6 +105,12 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 要按鞋底、肩或道具握点摆动作，用 `layer.keyframe` 的 `edit:{kind:"place-points",anchorLayerId,keys:[{timeMs,localPoint,stagePoint,rotationDeg?,scaleX?,scaleY?}]}`。动作图层选本层或当帧直接父级。`localPoint` 为相对接触图层原点的像素偏移，向右、向下为正，`stagePoint` 为期望落点，二者均用 `{x,y}`；默认处于世界坐标（兼容 `editablePivot.world`），若传入相机画面点选得到的 `editablePivot.stage`，请同时传 `stagePointSpace:"stage"`（可选 `throughCamera`，默认 `true`）由后端换算回世界坐标。基于 `stage-pick`/`object` 点选结果写回时，可附带返回的 `pickToken` 作为 `expectedPick` 独立校验工程实例、镜头、目标、出场、演法、时间与相机模式，失效即拒绝写入。角度增量和缩放倍率沿用根属性含义，缺省取编辑前该帧的值；批次内任一帧修改了旋转或缩放时，本批各帧均会固定该通道，避免前帧改动静默改变后帧。要让鞋底连续几帧踩在同一点，给这些帧传同一落点。未指定的中间帧按原曲线插值。
 
+## 从画面点选创建导演批注
+
+1. 用 `query` 的 `stage-pick` 在目标时间点选，按图层和出场确认对象。取选中项的 `pickToken`，也可以用带时间的 `object` 查询返回的 `object.pick.pickToken`。
+2. 调用 `review.mark.create`，传当前 `session`、`expectedRevision`、`shotId`、原样的 `expectedPick: pickToken` 和 `text`（例如“麻袋晚三帧落地”）。软件在选中对象的支点画圈并写入文字，返回 `markId` 和 `mark`。这一步可以一次撤销。用 `review-marks` 查询回读，换演法后重新点选。
+3. 将 `markId` 和更新后的修订号交给 `review.rework.plan`，保留同一会话和镜头。可加 `previewInEditor: true` 试演。检查随动项、保留项及冲突，放弃试演无需写入。确认后用 `review.rework.apply` 采纳。创建批注本身不需要绑定音效，自动改时需要目标附近已有对应的动作或声画接点。
+
 ## 标定单次落脚
 
 先查工程实例、镜头、图层与修订。时间轴选角色后用入点、出点限定范围，「落脚标定」可选左右脚、发生次与阶段，并在画布点鞋跟和前掌。不可见点可留空。播放头移开时可以回原帧继续；移动已有标记要明确选「移到当前帧重标」，再取点或留空。桌面命令 effects.marker.foot-contact 传 session / expectedRevision / shotId，在 edit 内传 layerId / side / occurrence / phase / origin / source / frame / range 及可选 heel / forefoot。帧号和 range.first / last 从零起且包含两端。显式 frame 使用所选播放头；省略时按来源帧率映射到正式时间轴，可用 alignment: {sourceStartFrame,shotStartFrame} 指定对齐起点。参考来源 source: {version,frame,fps} 保留来源帧率；返回来源毫秒与局部重算范围；同侧鞋跟、前掌分别由其前后可靠点限定。传原 markerId 可校正同一次，保留原始来源和身份；同帧省略点位时保留原坐标，明确传 `clearPoints: true` 才清空未重选的点位。更换帧时不会沿用原坐标。effects.inspect 可读回保存重开的标记。本入口记录或校正事件，不直接改腿部动画键。
