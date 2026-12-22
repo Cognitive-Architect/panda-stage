@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopPartSource } from '../../src/renderer/shell/desktopAutomationPartSource';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
@@ -3948,6 +3949,7 @@ it('finds approved story-time flashback, imports an independent old look and exa
   await symlink(canonicalRoot,alias,'junction');
   activeRoot=canonicalRoot;
   // Also retain the original native temp-root spelling (8.3 alias on Windows CI).
+  expect(realpathSync.native(next.sourceRoot)).toBe(canonicalRoot);
   const result=await importer.importResources({...apply,projectRoot:next.sourceRoot});
   expect(result.projectRoot).toBe(canonicalRoot);
   expect(result.project.shots[0]).toEqual(live.project.shots[0]);

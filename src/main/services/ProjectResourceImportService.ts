@@ -1432,8 +1432,10 @@ export class ProjectResourceImportService {
     // for both spellings, even when their lexical keys match the selection.
     if (session?.historicalFlashback) {
       try {
-        if (this.pathService.same(realpathSync(session.targetRoot), session.targetRealRoot) &&
-          this.pathService.same(realpathSync(requestedRoot), session.targetRealRoot)) return;
+        // Match fs/promises.realpath used at selection: its native resolver
+        // expands Windows 8.3 aliases, unlike the default synchronous walker.
+        if (this.pathService.same(realpathSync.native(session.targetRoot), session.targetRealRoot) &&
+          this.pathService.same(realpathSync.native(requestedRoot), session.targetRealRoot)) return;
       } catch { /* missing or retargeted directory: require reselection */ }
     } else if (session && this.pathService.same(session.targetRoot, requestedRoot)) return;
     throw this.error('PROJECT_RESOURCE_SELECTION_STALE', requestedRoot, '来源选择已过期，请重新选择来源项目。');
