@@ -176,7 +176,9 @@ export class EncodedExportCheckpoint {
       if (!staged.isFile() || staged.isSymbolicLink() ||
           (mode === 'link' && (staged.ino !== original.ino || staged.dev !== original.dev)) ||
           staged.size !== original.size) return false;
-      const digest = await digestFile(temporary, signal);
+      // For an independent delivery bind the receipt to the probed source.
+      // A damaged cache copy will fail the digest on restore, never certify itself.
+      const digest = await digestFile(independent ? source : temporary, signal);
       const fd = await open(pendingMarker, 'wx', 0o600);
       ownsMarker = true;
       try {

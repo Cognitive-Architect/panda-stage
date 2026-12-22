@@ -127,6 +127,7 @@ export interface FullProbeMediaAdapter {
   }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
   getResumeEncoderIdentity?: FFmpegAdapter['getResumeEncoderIdentity'];
+  getProbeIdentity?: FFmpegAdapter['getProbeIdentity'];
   encodeIndependentMp4Segment?: FFmpegAdapter['encodeIndependentMp4Segment'];
   joinIndependentMp4Segments?: FFmpegAdapter['joinIndependentMp4Segments'];
   inspectIndependentMp4?: FFmpegAdapter['inspectIndependentMp4'];
@@ -298,6 +299,12 @@ export class ExportJobError extends Error {
 
 type JobListener = (update: ExportJobUpdate) => void;
 
+async function deliveryIdentity(file: string) {
+  const entry = await lstat(file, { bigint: true }).catch(() => undefined);
+  return entry?.isFile() && entry.nlink === 1n
+    ? [entry.dev, entry.ino, entry.size, entry.mtimeNs, entry.ctimeNs].join(':') : undefined;
+}
+
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
@@ -306,7 +313,8 @@ export class ExportService {
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
-  private lastMp4?: { frames: number; edition?: string; picture?: string };
+  private lastMp4?: { frames: number; edition?: string; picture?: string;
+    verified?: { tool: string; probe: VideoProbeResult } };
   private readonly verifiedSegments = new Map<string, string>();
   private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
@@ -1607,13 +1615,19 @@ export class ExportService {
         this.supportsRawFrames(settings) && 'format' in settings && settings.format === 'mp4' &&
         'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && adapter.probeRawH264Encoder);
       const wantsEdition = !idle && !('audio' in settings && !settings.audio);
-      // Defer Chromium when a matching track marker exists, or (for non-idle
-      // audio MP4 exports) an edition marker matches this picture key (mixKey
-      // is only known after audio preparation).
-      let deferRenderer = false;
-      if (this.visualIntermediate?.active && !this.renderer.directTargetOutput && !input.candidate.stageSize &&
+      const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
+      // Session evidence is only a scheduling hint. Each staged segment must
+      // still pass the usual byte, timing and renderer checks before reuse.
+      const mayReuseSegments = !idle && !!this.lastDecodedSegments && segmentPreference !== '0' &&
+        (this.supportsRawFrames(settings) || segmentPreference === '1');
+      const canDefer = this.visualIntermediate?.active && !this.renderer.directTargetOutput && !input.candidate.stageSize &&
           !hasVideoMedia && !mayProbeHardware && process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-          (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4') {
+          (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4';
+      const lazySegments = canDefer && mayReuseSegments;
+      let deferRenderer = lazySegments;
+      // Without prior segment checks, a matching track or edition marker
+      // can still avoid starting Chromium. The mix key is not available yet.
+      if (canDefer && !lazySegments && this.visualIntermediate) {
         const checkpointDir = this.visualIntermediate.checkpointDirectory;
         const [frameMarker, editionMarker] = await Promise.all([
           EncodedExportCheckpoint.inspect(checkpointDir),
@@ -1743,24 +1757,40 @@ export class ExportService {
         checkpointPath === this.renderer.visualCacheIdentity
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
-      const probeMp4 = (file: string, digest?: string) => {
+      const probeMp4 = async (file: string, digest?: string) => {
         const known = this.lastMp4;
+        // Only the last published, fully decoded edition can supply metadata.
+        // restore() has already hashed this independent output, not just its marker.
+        if (digest && known?.edition === digest && known.verified) {
+          const tool = await probeIdentity();
+          signal.throwIfAborted();
+          if (tool !== known.verified.tool) return adapter.probeVideo(file, signal);
+          const saved = structuredClone(known.verified.probe);
+          const raw = saved.raw as { format?: { filename?: string } };
+          if (raw.format) raw.format.filename = path.resolve(file);
+          return saved;
+        }
         return digest && known && (known.picture === digest || known.edition === digest)
           ? adapter.probeVideo(file, signal, known.frames) : adapter.probeVideo(file, signal);
       };
       let checkedSilentPicture: string | undefined;
       let closedStarts: number[] | undefined;
       let inspectedSegments: DecodedMp4Segments | undefined;
+      let inspectedEdition: { tool: string; file: string } | undefined;
+      const probeIdentity = () => adapter.getProbeIdentity?.().catch(() => undefined);
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
         const copied = checkedSilentPicture && await adapter.matchesMp4Picture?.(
           checkedSilentPicture, file, record.totalFrames, signal);
+        const before = closedStarts && !digest && currentEdition() && adapter.getProbeIdentity
+          ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
           closedStarts, this.lastDecodedSegments, signal);
-        const result = copied || revision?.decoded
-          ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest);
+        const result = revision?.probe ?? (copied || revision?.decoded
+          ? await adapter.probeVideo(file, signal, record.totalFrames) : await probeMp4(file, digest));
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         inspectedSegments = revision?.candidate;
+        inspectedEdition = revision?.probe && before?.[0] && before[1] ? { tool: before[0], file: before[1] } : undefined;
         return result;
       });
       const fallbacks: string[] = [];
@@ -1842,15 +1872,15 @@ export class ExportService {
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           media: ExportService.formalImageMedia(input.media),
         });
-      if (!restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
+      if (!lazySegments && !restoredVideo && !idle && !videoSupply && !h264Encoder && checkpoint?.trackOnly &&
           this.drawingHelper && rgbaAttemptId && rgbaFrameBytes <= MAX_RAW_EXPORT_FRAME_BYTES &&
-          process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 !== '0' && adapter.encodeIndependentMp4Segment) {
+          segmentPreference !== '0' && adapter.encodeIndependentMp4Segment) {
         startingHelpers = startFrameHelpers({
           primary: this.renderer, signal, jobId: active.jobId, fps: settings.fps, remaining: record.totalFrames,
           acquire: slot => this.drawingHelper?.(project, slot), load: loadDrawing,
         });
       }
-      if (!restoredVideo && !rendererPrepared) {
+      const prepareDrawing = async () => {
         await this.renderer.prepareJob?.('formal');
         rendererPrepared = true;
         this.throwIfCancelled(active);
@@ -1858,9 +1888,8 @@ export class ExportService {
           checkpoint = await openCheckpoint();
           visualReuse = createVisualReuse();
         }
-      }
-
-
+      };
+      if (!lazySegments && !restoredVideo && !rendererPrepared) await prepareDrawing();
 
       // Only yield between completed frame requests, never while Chromium
       // owns an in-flight readback. Give the resumed export a bounded share of
@@ -1946,7 +1975,9 @@ export class ExportService {
           maxPendingWrites: segments ? 1 : pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
-          beforeCapture: yieldToObservation,
+          // A cache miss prepares the primary before allocating any helpers.
+          // Starting all three windows at once raises peak commit on Windows.
+          beforeCapture: () => rendererPrepared ? yieldToObservation() : prepareDrawing(),
           captureCompleted: shotId => {
             framesInTurn++;
             renderedFrames++;
@@ -1970,7 +2001,6 @@ export class ExportService {
       );
       let segmented: FrameExportMetrics | undefined;
       let firstSegment: IdleRenderResult['firstSegment'];
-      const segmentPreference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
       const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
@@ -2029,6 +2059,7 @@ export class ExportService {
       }
       startingHelpers?.close();
       startingHelpers = undefined;
+      if (!restoredVideo && !segmented && !rendererPrepared) await prepareDrawing();
       if (!restoredVideo && !segmented && !idleFrameResume && idleShotPrefix && checkpoint?.trackOnly && !h264Encoder) {
         idleFrameResume = idleShotPrefix;
         checkpoint = await openCheckpoint();
@@ -2207,8 +2238,13 @@ export class ExportService {
       this.emit(record);
       const probe = restoredProbe ?? (!audioMixPlan ? silentHardwareProbe : undefined) ?? await probeDelivery(deliveryPath);
       this.throwIfCancelled(active);
+      let verified: { tool: string; probe: VideoProbeResult } | undefined;
       if (!restoredEdition && currentEdition()) {
         await edition?.retain(finalOutputStagingPath, signal);
+        if (edition?.verifiedDigest && inspectedEdition && await deliveryIdentity(finalOutputStagingPath) === inspectedEdition.file &&
+            await probeIdentity() === inspectedEdition.tool) {
+          verified = { tool: inspectedEdition.tool, probe: structuredClone(probe) };
+        }
         mark('retainEditionMs');
       }
       if (publishesPicture && !restoredVideo && this.visualIntermediate?.active && cachePlan?.writable !== false) {
@@ -2235,7 +2271,7 @@ export class ExportService {
       // H.264 stream. Remember just the last delivery, never persist trust.
       if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
-        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest,
+        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
       }
       mark('cleanupAndPublishMs');

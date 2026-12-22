@@ -372,10 +372,18 @@ export class FFmpegAdapter {
   async getResumeEncoderIdentity(): Promise<string | undefined> {
     // Limit disk reuse to a concrete installed executable, never an
     // ambiguous PATH lookup. File replacement selects a fresh checkpoint.
-    if (!path.isAbsolute(this.ffmpegPath)) return undefined;
-    const executable = await stat(this.ffmpegPath, { bigint: true }).catch(() => undefined);
+    return this.installedIdentity(this.ffmpegPath, 'software-encoder-v2');
+  }
+
+  getProbeIdentity() {
+    return this.installedIdentity(this.ffprobePath, 'mp4-probe-v1');
+  }
+
+  private async installedIdentity(file: string, kind: string): Promise<string | undefined> {
+    if (!path.isAbsolute(file)) return undefined;
+    const executable = await stat(file, { bigint: true }).catch(() => undefined);
     if (!executable?.isFile()) return undefined;
-    return JSON.stringify(['software-encoder-v2', this.ffmpegPath, executable.dev.toString(),
+    return JSON.stringify([kind, file, executable.dev.toString(),
       executable.ino.toString(), executable.size.toString(), executable.mtimeNs.toString(), executable.ctimeNs.toString()]);
   }
 
@@ -423,8 +431,8 @@ export class FFmpegAdapter {
         hasAac: true as const,
       };
     }
-    const versionLine = await this.getVersion(signal);
-    const args = ['-hide_banner', '-encoders'];
+    // The normal encoder listing already prints the build version on stderr.
+    const args = ['-encoders'];
     const result = await this.runProcess(this.ffmpegPath, args, { signal });
     if (signal?.aborted) {
       throw this.cancelledError(
@@ -449,7 +457,9 @@ export class FFmpegAdapter {
         },
       );
     }
-    const hasLibx264 = /\blibx264\b/u.test(encoderOutput);
+    const versionLine = parseVersionLine(encoderOutput) ?? await this.getVersion(signal);
+    // A build flag such as --enable-libx264 does not prove this encoder exists.
+    const hasLibx264 = /^\s*V\S*\s+libx264(?:\s|$)/imu.test(encoderOutput);
     const hasAac = /^\s*A\S*\s+aac\s/imu.test(encoderOutput);
     if (identity && hasLibx264 && hasAac) {
       const postIdentity = await this.getResumeEncoderIdentity();
@@ -1207,7 +1217,10 @@ export class FFmpegAdapter {
       '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
     signal.throwIfAborted();
     if (result.code !== 0 || result.stderr.trim() || frames < 1) return;
-    const rows = result.stdout.trim().split(/\r?\n/u);
+    return this.validPictureRows(result.stdout.trim().split(/\r?\n/u), frames);
+  }
+
+  private validPictureRows(rows: string[], frames: number) {
     if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
       !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
     return rows;
@@ -1229,15 +1242,22 @@ export class FFmpegAdapter {
    * clock passed inspection. Decode every changed group from the actual
    * delivery. Require the exact seek position and all presentation slots. */
   async checkMp4Revision(file: string, frames: number, fps: number, starts: number[],
-    previous: DecodedMp4Segments | undefined, signal: AbortSignal): Promise<{ decoded: boolean; candidate?: DecodedMp4Segments }> {
+    previous: DecodedMp4Segments | undefined, signal: AbortSignal):
+    Promise<{ decoded: boolean; candidate?: DecodedMp4Segments; probe?: VideoProbeResult }> {
     try {
-      const rows = await this.mp4PictureTable(file, frames, signal);
+      // With no prior table we must decode anyway. Keep JSON packet output
+      // bounded to short deliveries. Long clips and edits use compact rows.
+      const first = !previous || previous.rows.length !== frames + 1;
+      const probe = first && frames > 0 && frames <= Math.min(150, fps * 5)
+        ? await this.probeVideo(file, signal, undefined, true) : undefined;
+      const rows = probe ? this.firstPictureRows(probe, frames) : await this.mp4PictureTable(file, frames, signal);
       if (!rows || !rows[frames]!.includes('|1/' + fps * 1000 + '|') || starts[0] !== 0 ||
           starts.some((s, i) => !Number.isInteger(s) || s >= frames || s <= (starts[i - 1] ?? -1) ||
             !rows[s]!.startsWith('packet|' + s * 1000 + '|') || !rows[s]!.split('|')[5]?.startsWith('K'))) {
         return { decoded: false };
       }
       const candidate = { starts, rows };
+      if (probe) return { decoded: true, candidate, probe };
       if (!previous || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames] ||
           previous.starts.length !== starts.length || starts.some((s, i) => previous.starts[i] !== s)) {
         return { decoded: false, candidate };
@@ -1269,15 +1289,32 @@ export class FFmpegAdapter {
     }
   }
 
+  private firstPictureRows(probe: VideoProbeResult, frames: number) {
+    const raw = probe.raw as { packets?: Record<string, unknown>[]; streams: Record<string, unknown>[] };
+    const video = raw.streams.find(stream => stream.codec_type === 'video');
+    if (!video || !Number.isInteger(video.index) || !Array.isArray(raw.packets) ||
+        Number(video.nb_frames) !== frames || Number(video.nb_read_frames) !== frames ||
+        Number(video.nb_read_packets) !== frames) return;
+    const rows = raw.packets.filter(packet => packet.stream_index === video.index)
+      .map(p => ['packet', p.pts, p.dts, p.duration, p.size, p.flags, p.data_hash].join('|'));
+    rows.push(['stream', video.codec_name, video.codec_tag_string, video.time_base, video.extradata_hash].join('|'));
+    delete raw.packets;
+    return this.validPictureRows(rows, frames);
+  }
+
   async probeVideo(
     videoPath: string,
     signal?: AbortSignal,
     previouslyDecodedFrames?: number,
+    includeMp4Packets = false,
   ): Promise<VideoProbeResult> {
     const resolvedVideoPath = path.resolve(videoPath);
     const args = [
       '-v',
       'error',
+      ...(includeMp4Packets ? ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov',
+        '-count_packets', '-show_entries', 'packet=stream_index,pts,dts,duration,size,flags,data_hash:stream:format',
+        '-show_data_hash', 'crc32'] : []),
       // Only a verified restore or a checked video stream copy can supply a previous count.
       // Still read this file's streams, packet clock and container metadata.
       '-threads:v',
@@ -1286,7 +1323,7 @@ export class FFmpegAdapter {
       '-show_streams',
       '-show_format',
       '-of',
-      'json',
+      includeMp4Packets ? 'json=compact=1' : 'json',
       resolvedVideoPath,
     ];
     if (signal?.aborted) {
@@ -1302,7 +1339,7 @@ export class FFmpegAdapter {
         result.stderr,
       );
     }
-    if (result.code !== 0) {
+    if (result.code !== 0 || (includeMp4Packets && result.stderr.trim())) {
       throw new FFmpegAdapterError(
         'PROBE_FAILED',
         '无法读取导出视频的媒体信息。',

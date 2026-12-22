@@ -94,7 +94,7 @@ describe('FFmpegAdapter', () => {
     ['standard', 4800, 'faster'], ['standard', undefined, undefined], ['high', 4800, undefined],
   ] as const)('selects the measured fixed bitrate preset for %s at %s kbps', async (quality, videoBitrateKbps, preset) => {
     const outputPath = path.join(temporaryRoot, 'segment-000.mp4');
-    const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT, async () => {
+    const runner = new FakeRunner([ENCODERS_RESULT, VERSION_RESULT, async () => {
       await writeFile(outputPath, 'encoded segment');
       return { code: 0, signal: null, stdout: '', stderr: '' };
     }]);
@@ -105,6 +105,40 @@ describe('FFmpegAdapter', () => {
     expect(args).toEqual(expect.arrayContaining(['libx264', 'yuv420p', 'open-gop=0:scenecut=0',
       videoBitrateKbps ? '4800k' : '-crf']));
     expect(args.includes('-preset') ? args[args.indexOf('-preset') + 1] : undefined).toBe(preset);
+  });
+
+  it('decodes short first deliveries and collects the exact video-only revision table in one process', async () => {
+    const streams = [
+      { index: 0, codec_type: 'audio', codec_name: 'aac', sample_rate: '48000', channels: 2 },
+      { index: 1, codec_type: 'video', codec_name: 'h264', codec_tag_string: 'avc1', time_base: '1/24000',
+        extradata_hash: 'CRC32:c59384f7', nb_read_frames: '1', nb_read_packets: '1', nb_frames: '1', width: 1280, height: 720 },
+    ];
+    const packet = { stream_index: 1, pts: 0, dts: -2000, duration: 1000, size: '592', flags: 'K__', data_hash: 'CRC32:a08fb1ee' };
+    const packets = [{ stream_index: 0 }, packet];
+    const check = async (stdout: string, stderr = '') => {
+      const runner = new FakeRunner([{ code: 0, signal: null, stdout, stderr }]);
+      const result = await new FFmpegAdapter({ runner }).checkMp4Revision('out.mp4', 1, 24, [0], undefined, new AbortController().signal);
+      return { ...result, calls: runner.calls };
+    };
+    const good = await check(JSON.stringify({ streams, packets }));
+    expect(good.calls).toHaveLength(1);
+    expect(good.calls[0]?.args).toEqual(expect.arrayContaining(['-count_frames', '-show_data_hash', 'crc32', '-enable_drefs', '0']));
+    expect(good).toMatchObject({
+      probe: { frameCount: 1, audioCodecName: 'aac', audioSampleRate: 48000, width: 1280 },
+      candidate: { starts: [0], rows: ['packet|0|-2000|1000|592|K__|CRC32:a08fb1ee', 'stream|h264|avc1|1/24000|CRC32:c59384f7'] },
+    });
+    for (const invalid of [
+      await check(JSON.stringify({ streams, packets }), 'decode error'),
+      await check(JSON.stringify({ streams: [streams[0], { ...streams[1], nb_read_frames: '0' }], packets })),
+      await check(JSON.stringify({ streams, packets: [{ ...packet, data_hash: undefined }] })),
+      await check(JSON.stringify({ streams, packets: [packet, packet] })),
+      await check('{"packets":['),
+    ]) {
+      expect(invalid).toMatchObject({ decoded: false });
+      expect(invalid).not.toHaveProperty('probe');
+      expect(invalid).not.toHaveProperty('candidate');
+    }
+    expect((await check(JSON.stringify({ streams, packets: [] })))).not.toHaveProperty('probe');
   });
 
   it('decodes the entire changed group and falls back on wrong seeks, missing frames, changed cuts or aborts', async () => {
@@ -206,8 +240,17 @@ describe('FFmpegAdapter', () => {
     }, new AbortController().signal)).rejects.toThrow('packet clock');
   });
 
+  it('reads the version banner and actual MP4 encoders together, ignoring build flags', async () => {
+    const stderr = VERSION_RESULT.stdout + 'configuration: --enable-libx264';
+    const runner = new FakeRunner([{ ...ENCODERS_RESULT, stderr }, { ...ENCODERS_RESULT, stdout: ' A..... aac AAC', stderr }]);
+    const adapter = new FFmpegAdapter({ runner });
+    await expect(adapter.validateExecutable()).resolves.toMatchObject({ versionLine: VERSION_RESULT.stdout.trim() });
+    expect(runner.calls.map(call => call.args)).toEqual([['-encoders']]);
+    await expect(adapter.validateExecutable()).rejects.toMatchObject({ code: 'ENCODER_UNAVAILABLE' });
+  });
+
   it('reads the FFmpeg version and requires libx264', async () => {
-    const runner = new FakeRunner([VERSION_RESULT, ENCODERS_RESULT]);
+    const runner = new FakeRunner([ENCODERS_RESULT, VERSION_RESULT]);
     const adapter = new FFmpegAdapter({
       ffmpegPath: 'C:\\Tools With Spaces\\ffmpeg.exe',
       runner,
@@ -219,8 +262,8 @@ describe('FFmpegAdapter', () => {
       hasLibx264: true,
     });
     expect(runner.calls.map((call) => call.args)).toEqual([
+      ['-encoders'],
       ['-version'],
-      ['-hide_banner', '-encoders'],
     ]);
   });
 
@@ -231,7 +274,7 @@ describe('FFmpegAdapter', () => {
       code: 0, signal: null,
       stdout: ' V..... libx264 H.264 encoder\n A..... aac AAC encoder\n', stderr: '',
     };
-    const runner = new FakeRunner([VERSION_RESULT, encoders, VERSION_RESULT, encoders]);
+    const runner = new FakeRunner([encoders, VERSION_RESULT, encoders, VERSION_RESULT]);
     const adapter = new FFmpegAdapter({ ffmpegPath: exe, runner });
     await adapter.validateWorkbenchOutput('mp4', {
       width: 1280, height: 720, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false,
@@ -239,8 +282,8 @@ describe('FFmpegAdapter', () => {
     await adapter.validateExecutable();
     await adapter.validateAudioMuxExecutable();
     expect(runner.calls.map(call => call.args)).toEqual([
+      ['-encoders'],
       ['-version'],
-      ['-hide_banner', '-encoders'],
     ]);
     await writeFile(exe, 'v2-replaced');
     await adapter.validateExecutable();
@@ -254,7 +297,7 @@ describe('FFmpegAdapter', () => {
       code: 0, signal: null,
       stdout: ' V..... libx264 H.264 encoder\n', stderr: 'missing-aac-stderr',
     };
-    const runner = new FakeRunner([VERSION_RESULT, encoders, VERSION_RESULT, encoders]);
+    const runner = new FakeRunner([encoders, VERSION_RESULT, encoders, VERSION_RESULT]);
     const adapter = new FFmpegAdapter({ ffmpegPath: exe, runner });
     await expect(adapter.validateAudioMuxExecutable()).rejects.toMatchObject({
       code: 'ENCODER_UNAVAILABLE',
@@ -330,8 +373,8 @@ describe('FFmpegAdapter', () => {
 
   it('rejects an FFmpeg build without libx264', async () => {
     const runner = new FakeRunner([
-      VERSION_RESULT,
       { code: 0, signal: null, stdout: ' V..... libx265 HEVC encoder', stderr: '' },
+      VERSION_RESULT,
     ]);
     const adapter = new FFmpegAdapter({ runner });
 
@@ -420,8 +463,8 @@ describe('FFmpegAdapter', () => {
     await mkdir(outputDirectory);
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, new Uint8Array([0, 0, 0, 1]));
@@ -523,8 +566,8 @@ describe('FFmpegAdapter', () => {
     await mkdir(outputDirectory);
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, new Uint8Array([0, 0, 0, 1]));
@@ -577,8 +620,8 @@ describe('FFmpegAdapter', () => {
     await writeFile(outputPath, 'original video');
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, 'new video');
@@ -610,8 +653,8 @@ describe('FFmpegAdapter', () => {
     await writeFile(markerPath, 'original target');
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, 'new video');
@@ -735,8 +778,8 @@ describe('FFmpegAdapter', () => {
     const technicalDetail = 'internal filter graph exploded';
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, 'partial video');
@@ -776,8 +819,8 @@ describe('FFmpegAdapter', () => {
     const controller = new AbortController();
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args, options) => {
         expect(options?.signal).toBe(controller.signal);
         temporaryOutputPath = args.at(-1) ?? '';
@@ -819,8 +862,8 @@ describe('FFmpegAdapter', () => {
     await writeFile(outputPath, 'original video');
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await mkdir(temporaryOutputPath);
@@ -850,8 +893,8 @@ describe('FFmpegAdapter', () => {
     const framesDirectory = path.join(temporaryRoot, 'frames');
     await writeFrames(framesDirectory, [0]);
     const runner = new FakeRunner([
-      VERSION_RESULT,
       ENCODERS_RESULT,
+      VERSION_RESULT,
       { code: null, signal: 'SIGSEGV', stdout: '', stderr: 'crash detail' },
     ]);
     const adapter = new FFmpegAdapter({ runner });
