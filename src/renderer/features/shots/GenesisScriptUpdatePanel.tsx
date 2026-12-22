@@ -11,6 +11,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { shotStore } from '../../stores/shotStore';
 import type { GenesisScriptActions } from './GenesisScriptContext';
+import { ScriptLineRevisionControl } from './ScriptLineRevisionControl';
 
 type Mapping = 'blocks' | 'dialogues' | 'performances';
 type Preview = Extract<GenesisScriptPlanResponse, { ok: true }>;
@@ -163,6 +164,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
         {sources.map(item => <option value={item.id} key={item.id}>{item.name} · {item.shots.length} 镜头</option>)}
       </select></label>
     </div>
+    {source && <ScriptLineRevisionControl key={`${source.id}:${instanceId}`} snapshot={snapshot} sourceId={source.id} disabled={disabled || busy} />}
     {evidence && <details>
       <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>
       <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}，后文未知。</p>

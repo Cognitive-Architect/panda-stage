@@ -1,4 +1,5 @@
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
+import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/scene/scriptLineRevision';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
@@ -900,6 +901,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'dialogue.voice.splice.plan') {
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
+    }
+    if (command.name === 'dialogue.script-line.plan' || command.name === 'dialogue.script-line.apply') {
+      const plan = planScriptLineRevision(current.project, command);
+      if (command.name === 'dialogue.script-line.plan') return outcome(current.revision, plan.impact);
+      if (plan.impact.currentText !== command.expectedCurrentText) return fail('REVISION_CONFLICT', '当前对白已改变，请重新预览改稿影响。');
+      editorProjectStore.updateProject(applyScriptLineRevision(current.project, plan), '采纳单句改稿文字');
+      return outcome(current.revision, plan.impact);
     }
     if (command.name === 'dialogue.recording-review') {
       editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
