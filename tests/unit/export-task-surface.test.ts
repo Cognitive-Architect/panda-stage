@@ -27,13 +27,41 @@ describe('ExportTaskSurface', () => {
         shots: 2, assets: 5, audioAssets: 1, fonts: 'checked', captions: 10,
         notes: [{ code: 'SUBTITLE_CROPPED', location: '镜头二', problem: '字幕越界', nextStep: '调整取景' }],
         reuse: { status: 'estimated', route: 'segments', totalFrames: 960, encoderInputFrames: 96,
-          encodedReuseFrames: 864, ranges: [] }, space: { availableBytes: 2 ** 30, basis: 'unknown' },
+          encodedReuseFrames: 864, ranges: [
+            { shotId: 'middle', shotName: '转头', fromFrame: 48, endFrameExclusive: 96, reason: 'no-indexed-match' },
+            { shotId: 'tail', shotName: '落袋', fromFrame: 912, endFrameExclusive: 960, reason: 'slot-budget' },
+          ] }, space: { availableBytes: 2 ** 30, basis: 'unknown' },
       } },
     }));
     expect(markup).toContain('开始导出');
     expect(markup).toContain('字幕越界');
     expect(markup).toContain('预计复用 864 / 960 帧');
+    expect(markup).toContain('预计补编码 96 帧');
+    expect(markup).toContain('转头');
+    expect(markup).toContain('F48–F95');
+    expect(markup).toContain('没有匹配的留存片段');
+    expect(markup).toContain('落袋');
+    expect(markup).toContain('缓存额度不足');
     expect(markup).not.toContain('导出完成');
+  });
+
+  it('shows actual recovery ranges after completion, distinct from the indexed preview', () => {
+    const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
+      onCancel: vi.fn(), onHide: vi.fn(), onRetryCurrentContent: vi.fn(), onRetrySameSnapshot: vi.fn(),
+      onRevealOutput: vi.fn(), onStartNewExport: vi.fn(), open: true,
+      task: { status: 'completed', completedFrames: 72, totalFrames: 72, issues: [], segmentRecoveryRanges: [
+        { shotId: 'opening', shotName: '开场', fromFrame: 0, endFrameExclusive: 24, outcome: 'encoded', reason: 'checkpoint-unavailable' },
+        { shotId: 'middle', shotName: '中景', fromFrame: 24, endFrameExclusive: 72, outcome: 'reused', source: 'retained' },
+      ] },
+    }));
+    expect(markup).toContain('实际复用 48 帧 · 补编码 24 帧');
+    expect(markup).toContain('开场');
+    expect(markup).toContain('F0–F23');
+    expect(markup).toContain('留存片段无法读取或已失效');
+    expect(markup).toContain('中景');
+    expect(markup).toContain('F24–F71');
+    expect(markup).not.toContain('预计复用');
+    expect(markup).not.toContain('含提示');
   });
 
   it('displays the full selectable recovery path and directory action on failure', () => {

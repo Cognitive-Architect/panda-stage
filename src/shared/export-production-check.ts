@@ -6,11 +6,30 @@ export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('estimated'), route: z.enum(['track', 'segments']),
     totalFrames: Count, encodedReuseFrames: Count, encoderInputFrames: Count,
-    ranges: z.array(z.strictObject({ shotId: z.string(), fromFrame: Count, endFrameExclusive: Count,
+    ranges: z.array(z.strictObject({ shotId: z.string(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
       reason: z.enum(['slot-budget', 'no-indexed-match']).optional() })),
   }),
 ]);
 export type ExportReuseEstimate = z.infer<typeof ExportReuseEstimateSchema>;
+
+export const SegmentRedrawReasonSchema = z.enum([
+  'slot-budget', 'no-indexed-match', 'checkpoint-unavailable', 'checkpoint-verification', 'repeat-link-unavailable',
+]);
+export const SegmentRedrawReasonsSchema = z.partialRecord(SegmentRedrawReasonSchema, Count);
+export type SegmentRedrawReasons = z.infer<typeof SegmentRedrawReasonsSchema>;
+
+// The independent segment planner and receipt have the same actual bound.
+export const MAX_EXPORT_SEGMENT_COUNT = 384;
+const SegmentRangeBase = z.strictObject({
+  shotId: z.string().optional(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
+});
+const SegmentRecoveryRangeSchema = z.discriminatedUnion('outcome', [
+  SegmentRangeBase.extend({ outcome: z.literal('reused'), source: z.enum(['retained', 'same-job']) }),
+  SegmentRangeBase.extend({ outcome: z.literal('encoded'), reason: SegmentRedrawReasonSchema }),
+]).refine(range => range.endFrameExclusive > range.fromFrame);
+export const SegmentRecoveryRangesSchema = z.array(SegmentRecoveryRangeSchema).min(1).max(MAX_EXPORT_SEGMENT_COUNT);
+export type SegmentRecoveryRange = z.infer<typeof SegmentRecoveryRangeSchema>;
+
 
 export const ProductionCheckSchema = z.strictObject({
   shots: Count, assets: Count, audioAssets: Count, captions: Count,

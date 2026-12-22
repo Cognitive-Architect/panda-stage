@@ -10,6 +10,7 @@ import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
 import type { IdleShotHints } from '../../shared/export-idle';
+import type { SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
@@ -344,6 +345,7 @@ export async function runIndependentMp4<T>(options: {
   let encodedSegmentsReused = 0;
   let encodedFramesReused = 0;
   let repeatedSegmentFrames = 0;
+  const recoveryRanges: SegmentRecoveryRange[] = [];
 
   const assertRoute = () => { signal.throwIfAborted(); if (!verifyRoute()) throw new Error('Raster route changed before segment commit.'); };
   async function validate(segmentPath: string, chunk: Layout) {
@@ -418,7 +420,7 @@ export async function runIndependentMp4<T>(options: {
         const chunk = layout[currentIndex]!;
         if (index === chunk.from) {
           restored = false;
-          const { key, slot: slotIndex, repeatOf, hit } = matches[currentIndex]!;
+          const { key, slot: slotIndex, repeatOf, hit, miss } = matches[currentIndex]!;
           // Idle preparation can be preempted on the very first frame of
           // the next shot. Preserve the completed work before taking it.
           if (finishing && (options.idle || hit || repeatOf !== undefined)) await drainPrevious();
@@ -445,6 +447,19 @@ export async function runIndependentMp4<T>(options: {
               encodedSegmentsReused++;
               encodedFramesReused += chunk.count;
             } else await unlink(file);
+          }
+          // Record only the outcome of the actual restore decision, not an
+          // index hint. The legacy fixed-size plan can cross a shot boundary
+          // and deliberately has no shot identity.
+          const range = { ...(chunk.shotId && { shotId: chunk.shotId }), fromFrame: chunk.from,
+            endFrameExclusive: chunk.from + chunk.count };
+          if (restored) {
+            recoveryRanges.push({ ...range, outcome: 'reused', source: repeatOf === undefined ? 'retained' : 'same-job' });
+          } else {
+            const reason = repeatOf !== undefined ? 'repeat-link-unavailable' :
+              hit ? checked?.staged ? 'checkpoint-verification' : 'checkpoint-unavailable' :
+              miss ?? 'no-indexed-match';
+            recoveryRanges.push({ ...range, outcome: 'encoded', reason });
           }
           if (!restored && !cache && privateCache && writes > 0 && slotIndex >= 0) {
             const slot = path.join(privateCache, String(slotIndex));
@@ -514,7 +529,24 @@ export async function runIndependentMp4<T>(options: {
     }, signal);
     if (assembled !== signature) throw new Error('Joined track changed the verified decoder configuration.');
     assertRoute();
-    return { renderResult, encodedSegmentsReused, encodedFramesReused, repeatedSegmentFrames };
+    // The warm scheduler may visit approved shots out of order. Report
+    // actual committed ranges on the output clock and coalesce equal neighbors.
+    const segmentRecoveryRanges: SegmentRecoveryRange[] = [];
+    const segmentRedrawReasons: SegmentRedrawReasons = {};
+    for (const range of recoveryRanges.sort((a, b) => a.fromFrame - b.fromFrame)) {
+      if (range.outcome === 'encoded') {
+        segmentRedrawReasons[range.reason] = (segmentRedrawReasons[range.reason] ?? 0) + range.endFrameExclusive - range.fromFrame;
+      }
+      const last = segmentRecoveryRanges.at(-1);
+      const sameResult = last && (last.outcome === 'encoded'
+        ? range.outcome === 'encoded' && last.reason === range.reason
+        : range.outcome === 'reused' && last.source === range.source);
+      if (sameResult && last && last.shotId === range.shotId && last.endFrameExclusive === range.fromFrame) {
+        last.endFrameExclusive = range.endFrameExclusive;
+      } else segmentRecoveryRanges.push(range);
+    }
+    return { renderResult, encodedSegmentsReused, encodedFramesReused, repeatedSegmentFrames,
+      segmentRedrawReasons, segmentRecoveryRanges };
   } catch (error) {
     await fs.cleanupFinalOutputStaging(outputPath);
     throw new IndependentMp4Error(stage, error);

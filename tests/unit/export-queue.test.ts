@@ -208,6 +208,29 @@ it('keeps distinct picture reuse, mux and fallback measurements in the reopened 
   expect((await q.page()).items[0]?.stats).not.toHaveProperty('frameWork');
 });
 
+it('persists actual segment recovery reasons through the formal queue receipt after reopening', async () => {
+  const q = queueHarness(), request = order();
+  await q.reopen();
+  const segmentRecoveryRanges = [
+    { shotId: 'a', shotName: '开场', fromFrame: 0, endFrameExclusive: 12, outcome: 'encoded' as const, reason: 'checkpoint-unavailable' as const },
+    { shotId: 'b', shotName: '中景', fromFrame: 12, endFrameExclusive: 60, outcome: 'reused' as const, source: 'retained' as const },
+    { shotId: 'c', shotName: '结尾', fromFrame: 60, endFrameExclusive: 72, outcome: 'encoded' as const, reason: 'no-indexed-match' as const },
+  ];
+  q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames: 24, discardedCaptures: 0, visualReuseFrames: 0,
+    checkpointFrames: 0, encodedReuseFrames: 48, encodedSegmentsReused: 2, repeatedSegmentFrames: 0,
+    encoderInputFrames: 24, encoderInputBytes: 1024, route: 'segments', avMux: 'performed', checkpoint: 'track-only', fallbacks: [],
+    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges });
+  await q.submit(request);
+  await tick();
+  q.finish();
+  await tick();
+  await q.reopen();
+  expect((await q.page()).items[0]).toMatchObject({ state: 'completed', stats: {
+    encodedReuseFrames: 48, encoderInputFrames: 24,
+    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges,
+  } });
+});
+
 function seriesOrder(batchId: string, priority: number): QueueSubmission {
   const job = order();
   return { ...job, series: {

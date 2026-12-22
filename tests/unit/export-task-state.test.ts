@@ -59,6 +59,17 @@ describe('export task state', () => {
     expect(applyExportJobUpdate(baseTask, update({ status: 'completed' })).issues).toEqual([]);
   });
 
+  it('keeps the actual segment receipt only when the owned export completes', () => {
+    const segmentRecoveryRanges = [
+      { shotId: 'opening', shotName: '开场', fromFrame: 0, endFrameExclusive: 24, outcome: 'encoded' as const, reason: 'checkpoint-unavailable' as const },
+      { shotId: 'middle', shotName: '中景', fromFrame: 24, endFrameExclusive: 72, outcome: 'reused' as const, source: 'retained' as const },
+    ];
+    const task = applyExportJobUpdate(baseTask, update({ status: 'completed', segmentRecoveryRanges }));
+    expect(task.segmentRecoveryRanges).toEqual(segmentRecoveryRanges);
+    expect(task.issues).toEqual([]);
+    expect(applyExportJobUpdate(baseTask, update({ status: 'failed', segmentRecoveryRanges })).segmentRecoveryRanges).toBeUndefined();
+  });
+
   it('maps a hidden window mode conflict to a direct recovery step', () => {
     const message = safeExportFailureMessage(
       'Hidden window export modes cannot change during a Job.',

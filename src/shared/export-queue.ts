@@ -4,6 +4,7 @@ import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema } from '
 import { z } from 'zod';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
+import { SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
 import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
@@ -51,7 +52,8 @@ export const QueueItemSchema = z.strictObject({
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
     encodedReuseFrames: z.number(), route: z.string(),
     visualReuseFrames: z.number().int().nonnegative().optional(), checkpointFrames: z.number().int().nonnegative().optional(),
-    encodedSegmentsReused: z.number().int().nonnegative().optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
+    encodedSegmentsReused: z.number().int().nonnegative().optional(), segmentRedrawReasons: SegmentRedrawReasonsSchema.optional(),
+    segmentRecoveryRanges: SegmentRecoveryRangesSchema.optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
     discardedCaptures: z.number().int().nonnegative().optional(), encoderInputBytes: z.number().nonnegative().optional(),
     soundtrack: z.enum(['reused', 'mixed']).optional(),
     avMux: z.enum(['performed', 'unchanged-edition', 'not-needed']).optional(),
