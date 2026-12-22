@@ -2471,7 +2471,7 @@ function resolveLayerVisualPartsBase(
       .filter((event) =>
         event.type === 'character-part-order' &&
         event.layerId === layer.id &&
-        event.startMs <= timeMs,
+        event.startMs <= (evaluated.visualSwitchTimeMs ?? timeMs),
       )
       .sort((a, b) => a.startMs - b.startMs);
     if (orderEvents.length > 0) {

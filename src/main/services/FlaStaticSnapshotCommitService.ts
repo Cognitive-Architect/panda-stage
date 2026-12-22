@@ -38,6 +38,7 @@ import {
   type ImageAsset,
   type Project,
 } from '../../domain';
+import { findMatchingFlaSnapshotAsset } from '../../domain/selectors/flaSnapshotReuse';
 import {
   assetDisplayName,
   allocateAssetTargetName,
@@ -71,7 +72,7 @@ export interface FlaStaticSnapshotCommitServiceOptions {
   previewStore: Pick<
     FlaStaticSnapshotRenderSession,
     'getConfirmedPreview' | 'releasePreview' | 'isLatestAcceptedPreview'
-  >;
+  > & Partial<Pick<FlaStaticSnapshotRenderSession, 'isConfirmedPreviewRetained'>>;
   fileSystem?: AssetImportFileSystemService;
   hashService?: HashService;
   faults?: FlaStaticSnapshotCommitFaultInjector;
@@ -140,7 +141,7 @@ export class FlaStaticSnapshotCommitService {
   private readonly previewStore: Pick<
     FlaStaticSnapshotRenderSession,
     'getConfirmedPreview' | 'releasePreview' | 'isLatestAcceptedPreview'
-  >;
+  > & Partial<Pick<FlaStaticSnapshotRenderSession, 'isConfirmedPreviewRetained'>>;
   private readonly fileSystem: AssetImportFileSystemService;
   private readonly hashService: HashService;
   private readonly faults: FlaStaticSnapshotCommitFaultInjector;
@@ -205,7 +206,10 @@ export class FlaStaticSnapshotCommitService {
     request: FlaStaticSnapshotCommitRequest,
   ): Promise<FlaStaticSnapshotCommitResponse> {
     // R1-D stale-preview guard: only the latest accepted preview may commit.
-    if (!this.previewStore.isLatestAcceptedPreview(request.sessionId, request.confirmedPreviewRequestId)) {
+    const previewValid = this.previewStore.isConfirmedPreviewRetained
+      ? this.previewStore.isConfirmedPreviewRetained(request.sessionId, request.confirmedPreviewRequestId)
+      : this.previewStore.isLatestAcceptedPreview(request.sessionId, request.confirmedPreviewRequestId);
+    if (!previewValid) {
       return this.failure('STALE_PREVIEW', transaction.projectRoot, 'The confirmed preview is no longer the latest; re-preview before importing.');
     }
     const confirmed = this.previewStore.getConfirmedPreview(request.confirmedPreviewRequestId);
@@ -253,7 +257,9 @@ export class FlaStaticSnapshotCommitService {
 
     const sha256 = this.hashService.hashBytes(Buffer.from(bytes)).hex;
     const occupiedNames = collectFlaAssetFileNameIndex(current.project);
-    const existing = findFirstFlaImageAssetBySha256(current.project, sha256);
+    const existing = findMatchingFlaSnapshotAsset(current.project,
+      confirmed.source.originalSourceSha256 ?? confirmed.source.sha256, request.target, sha256)
+      ?? findFirstFlaImageAssetBySha256(current.project, sha256);
     const isFirst = !existing;
 
     // The Windows FFmpeg thumbnail path cannot reopen non-ASCII input names;

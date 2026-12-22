@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { Shot } from '../../../domain';
 import { FootContactPhaseSchema, type FootContactEdit } from '../../../domain/models/effectCue';
 import { footContactPhaseLabel, setFootContactMarker } from '../../../domain/services/EffectCueService';
+import { summarizeFootSupportTimeline } from '../../../domain/services/FootContactAlignment';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -24,7 +25,11 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
     return { frame, range };
   };
   const { frame, range } = position(ui);
+  const fps = editorProjectStore.getEditingSnapshot()?.project.fps;
   const markers = (shot.timelineMarkers ?? []).filter(row => row.footContact?.layerId === layerId);
+  const supportSummary = summarizeFootSupportTimeline(shot, layerId, fps);
+  const [switchIdx, setSwitchIdx] = useState(0);
+  const activeSwitch = supportSummary.switches[Math.min(switchIdx, Math.max(0, supportSummary.switches.length - 1))];
   const [markerId, setMarkerId] = useState('');
   const [side, setSide] = useState<'left' | 'right'>('left');
   const [phase, setPhase] = useState<FootContactEdit['phase']>('landing');
@@ -128,6 +133,17 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
       onClick={() => { pickSerial.current++; setPoints({ clearPoints: true }); }}>点位留空</button>
     <button type="button" className="timeline-selection-btn" disabled={moveNeeded || staleDraft || moveWithoutPoints} onClick={commit}>保存标定</button>
     <button type="button" className="timeline-selection-btn" onClick={onClose}>关闭</button>
+    {activeSwitch && <span role="group" aria-label="换脚时刻">
+      {supportSummary.switches.length > 1 ? (
+        <select aria-label="选择换脚" value={Math.min(switchIdx, supportSummary.switches.length - 1)}
+          onChange={event => setSwitchIdx(Number(event.target.value))}>
+          {supportSummary.switches.map((sw, idx) => <option key={`${sw.midFrame}-${idx}`} value={idx}>换脚 F{sw.midFrame}</option>)}
+        </select>
+      ) : <span>换脚 F{activeSwitch.midFrame}</span>}
+      <button type="button" className="timeline-selection-btn" onClick={() => timelineUiStore.seek(frameTimeMs(activeSwitch.beforeFrame, fps), shot.durationMs)}>前 F{activeSwitch.beforeFrame}</button>
+      <button type="button" className="timeline-selection-btn" onClick={() => timelineUiStore.seek(frameTimeMs(activeSwitch.midFrame, fps), shot.durationMs)}>中 F{activeSwitch.midFrame}</button>
+      {activeSwitch.afterFrame !== undefined && <button type="button" className="timeline-selection-btn" onClick={() => timelineUiStore.seek(frameTimeMs(activeSwitch.afterFrame!, fps), shot.durationMs)}>后 F{activeSwitch.afterFrame}</button>}
+    </span>}
     {moveNeeded ? <span role="status">{moveAllowed ? '播放头已移开，可返回草稿帧或在当前帧重标。' : '移帧前，请让选区包含原标记和当前帧。'}</span>
       : moveWithoutPoints ? <span role="status">请在新帧取点，或明确将点位留空。</span>
       : staleDraft ? <span role="status">选区或工程已变化，请重新点位，或将点位留空。</span>

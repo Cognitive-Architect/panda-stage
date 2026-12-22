@@ -6,7 +6,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import { recordLocalOverrideOnLinkedShot } from './SharedSceneService';
 
 type Point = LayerContactMark['start'];
-export const CONTACT_MARK_NAMES = { ground: '地面', seat: '座面', hinge: '轴点', grip: '握点' } as const;
+export const CONTACT_MARK_NAMES = { ground: '地面', seat: '座面', hinge: '轴点', grip: '握点', mouth: '嘴边' } as const;
 export const pointThroughContactMatrix = ({ a, b, c, d, tx, ty }: AffineMatrix2D, { x, y }: Point): Point =>
   ({ x: a * x + c * y + tx, y: b * x + d * y + ty });
 

@@ -243,14 +243,15 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     expect(partPreview).toHaveBeenCalledTimes(1);
   });
 
-  it('imports checked Graphic occurrences serially against fresh plans and does not replay a completed item', async () => {
+  it('imports checked Graphic occurrences serially reusing the prepared plan and does not replay a completed item', async () => {
     const apply = vi.fn<(plan: EditableFlaGraphicInstancePreview, unitId: string) => Promise<void>>(async () => undefined);
     await renderWorkbench({ onImportGraphicInstance: apply });
     await act(async () => click('fla-c03-select-current-results'));
     await act(async () => click('fla-unified-import'));
     expect(apply.mock.calls.map(([plan, unitId]) => [plan.generation, unitId])).toEqual([
-      [2, 'part-graphic1'], [3, 'part-graphic2'],
+      [1, 'part-graphic1'], [1, 'part-graphic2'],
     ]);
+    expect(partPreview).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[aria-label="元件导入回执"]')?.textContent).toContain('已导入');
     await act(async () => click('fla-c03-select-current-results'));
     await act(async () => click('fla-unified-import'));

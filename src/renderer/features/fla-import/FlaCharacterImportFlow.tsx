@@ -1,6 +1,6 @@
 import { X } from 'lucide-react';
 import { posePixel } from './pose-pixel';
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, Button } from '../../ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
@@ -292,6 +292,10 @@ export function FlaCharacterImportFlow({
   const [preview, setPreview] = useState<FlaPartPreviewResponse | null>(null);
   const [previewImages, setPreviewImages] = useState<ImportPreviewImages | null>(null);
   const [partsExpanded, setPartsExpanded] = useState(false);
+  const [compareMode, setCompareMode] = useState<'reassembled' | 'source' | 'split'>('reassembled');
+  useEffect(() => {
+    setCompareMode('reassembled');
+  }, [selectedTargetId, selectedFrameIndex]);
   const [pickedRequest, setPickedRequest] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [thumbnailUrls, setThumbnailUrls] = useState<Readonly<Record<string, string>>>({});
@@ -1665,16 +1669,52 @@ export function FlaCharacterImportFlow({
                       }}
                     />
                   ) : previewImages && phase !== 'inspecting' && phase !== 'selecting' && phase !== 'preparing' ? (
-                    <img
-                      alt={phase === 'whole-image-only' ? 'FLA 整图预览' : '角色组装预览'}
-                      className="fla-character-import-reassembled"
-                      data-testid={phase === 'whole-image-only' || !previewImages.reassembled
-                        ? 'fla-character-import-source'
-                        : 'fla-character-import-reassembled'}
-                      src={phase === 'whole-image-only' || !previewImages.reassembled
-                        ? previewImages.source
-                        : previewImages.reassembled}
-                    />
+                    <div className="fla-character-import-compare-wrap">
+                      {phase !== 'whole-image-only' && previewImages.reassembled && previewImages.source && (
+                        <div className="fla-character-import-compare-toggle" role="group" aria-label="原画与可编辑部件对照">
+                          {([['reassembled', '可编辑部件'], ['source', '原画'], ['split', '并排对照']] as const).map(([mode, label]) => (
+                            <Button
+                              key={mode}
+                              variant={compareMode === mode ? 'primary' : 'secondary'}
+                              aria-pressed={compareMode === mode}
+                              onClick={() => setCompareMode(mode)}
+                            >
+                              {label}
+                            </Button>
+                          ))}
+                        </div>
+                      )}
+                      {phase === 'whole-image-only' || !previewImages.reassembled || compareMode === 'source' ? (
+                        <img
+                          alt="FLA 整图预览"
+                          className="fla-character-import-reassembled"
+                          data-testid="fla-character-import-source"
+                          src={previewImages.source}
+                        />
+                      ) : compareMode === 'split' ? (
+                        <div className="fla-character-import-compare-split">
+                          <img
+                            alt="FLA 整图预览"
+                            className="fla-character-import-reassembled"
+                            data-testid="fla-character-import-source"
+                            src={previewImages.source}
+                          />
+                          <img
+                            alt="角色组装预览"
+                            className="fla-character-import-reassembled"
+                            data-testid="fla-character-import-reassembled"
+                            src={previewImages.reassembled}
+                          />
+                        </div>
+                      ) : (
+                        <img
+                          alt="角色组装预览"
+                          className="fla-character-import-reassembled"
+                          data-testid="fla-character-import-reassembled"
+                          src={previewImages.reassembled}
+                        />
+                      )}
+                    </div>
                   ) : phase === 'preparing' ? (
                     <p>正在准备角色…</p>
                   ) : phase === 'inspecting' ? (

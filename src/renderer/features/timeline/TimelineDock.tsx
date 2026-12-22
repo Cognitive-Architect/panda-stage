@@ -1334,7 +1334,7 @@ export function TimelineDock({
         key={`${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId}
         suspended={clipGesturesSuspended} onPick={onPickFootContact} onClose={() => { onCancelFootContactPick?.(); setContactTarget(null); }} />}
       {contactMatches && shot && contactTarget && <FootContactReference
-        key={`${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId} suspended={clipGesturesSuspended} />}
+        key={`foot-reference:${contactTarget.instance}:${shot.id}:${contactTarget.layerId}`} shot={shot} layerId={contactTarget.layerId} suspended={clipGesturesSuspended} />}
       {intentEditor && shot && snapshot && intentEditor.shotId === shot.id && intentEditor.instance === projectInstance ? (
         <CreativeIntentEditor key={intentEditor.serial} snapshot={snapshot} shot={shot}
           target={intentEditor.target} initialStartMs={intentEditor.startMs} suspended={clipGesturesSuspended}

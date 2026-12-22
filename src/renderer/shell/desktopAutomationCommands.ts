@@ -59,6 +59,7 @@ import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeServic
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
 import { exposeCompositionParameter, setCompositionParameterOverride } from '../../domain/services/CompositionParameterService';
@@ -1672,8 +1673,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.inspect') {
       const shot = current.project.shots.find(row => row.id === command.shotId);
       if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
+      const footLayers = [...new Set((shot.timelineMarkers ?? []).flatMap(m => m.footContact ? [m.footContact.layerId] : []))];
+      const footSupport = footLayers.map(layerId => {
+        const summary = summarizeFootSupportTimeline(shot, layerId, current.project.fps);
+        return { layerId, intentionalAirborneFrames: summary.intentionalAirborneFrames, switches: summary.switches };
+      });
       return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
-        markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [] });
+        markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [], footSupport });
     }
     if (command.name === 'effects.marker.foot-contact') {
       const result = editorProjectStore.editProjectWithResult(project => {

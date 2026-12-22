@@ -14,7 +14,7 @@ import {
 import { solveRigidArm, type ArmJointLimit, type ArmPoint } from './geometry/rigidArmIk';
 import { composeAffineMatrix } from './models/flaGraphicTimeline';
 import type { AnimationProperty } from './models/animationCore';
-import type { CharacterEndEffectorLock, CharacterEndEffectorLockSpace } from './models/layer';
+import { endEffectorLockRangesOverlap, type CharacterEndEffectorLock, type CharacterEndEffectorLockSpace } from './models/layer';
 import type { EvaluatedAnimationValue } from './evaluate-animation-core';
 
 /**
@@ -276,6 +276,8 @@ export interface CharacterEndEffectorLockValidationInput {
  * The evaluator degrades locally instead of throwing, so a project that became
  * invalid still evaluates.
  */
+export { endEffectorLockRangesOverlap as characterEndEffectorLockRangesOverlap };
+
 export function validateCharacterEndEffectorLock(
   input: CharacterEndEffectorLockValidationInput,
 ): string | null {
@@ -283,10 +285,11 @@ export function validateCharacterEndEffectorLock(
   if (!Number.isFinite(lock.weight ?? 1) || (lock.weight ?? 1) <= 0 || (lock.weight ?? 1) > 1) {
     return '末端锁定权重必须大于 0 且不超过 1。';
   }
-  const duplicate = (input.existingLocks ?? []).find(
-    (other) => other.boneId === lock.boneId && other.id !== lock.id && other.id !== input.ignoreLockId,
+  const overlapping = (input.existingLocks ?? []).find(
+    (other) => other.boneId === lock.boneId && other.id !== lock.id && other.id !== input.ignoreLockId &&
+      endEffectorLockRangesOverlap(other, lock),
   );
-  if (duplicate) return '同一骨骼只能有一个末端锁定。';
+  if (overlapping) return '同一骨骼的末端锁定区间不能重叠。';
   const range = lock.activeRange;
   if (range) {
     if (range.startMs < 0 || range.endMs <= range.startMs) {

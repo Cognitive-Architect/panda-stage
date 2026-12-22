@@ -24,6 +24,7 @@ export const FootContactSchema = z.strictObject({
     kind: z.literal('gait-action').optional(),
   }),
   heel: contactPoint.optional(), forefoot: contactPoint.optional(),
+  intentionalAirborne: z.literal(true).optional(),
 });
 export const FootContactEditSchema = FootContactSchema.extend({
   markerId: IdSchema.optional(), frame: ms.optional(),
