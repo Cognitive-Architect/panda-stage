@@ -97,6 +97,12 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(first!.y + first!.height).toBeLessThanOrEqual(second!.y);
 
     expect(portraitCaptions.hidden.count).toBe(0);
+    const { actorReport } = JSON.parse(report!) as { actorReport: { count: number; same: boolean; blocked: boolean; width: number; height: number } };
+    expect(actorReport.count).toBeGreaterThan(10);
+    expect(actorReport.width).toBeLessThan(1920);
+    expect(actorReport.height).toBeLessThan(1080);
+    expect(actorReport.same).toBe(true);
+    expect(actorReport.blocked).toBe(true);
     const { transitions, verticalCut } = JSON.parse(report!) as { transitions: Record<string, number[]>;
       verticalCut: { landscape: number[]; portrait: number[]; center: number[] }[] };
     expect(verticalCut.map(row => row.landscape)).toEqual([[17, 170, 85, 255], [40, 118, 186, 255]]);

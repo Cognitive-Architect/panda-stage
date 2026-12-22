@@ -40,7 +40,7 @@ function failure(error: unknown) {
   if (error instanceof QueuePreparationError) return { reason: error.message, attention: true };
   for (let e = error; e instanceof Error; e = e.cause) {
     if (/OUTPUT_TARGET_CHANGED|output target already exists/u.test(e.message)) return { reason: 'OUTPUT_TARGET_CHANGED', attention: true };
-    if (e.message === 'DELIVERY_LAYER_CHANGED') return { reason: e.message, attention: true };
+    if (e.message === 'DELIVERY_LAYER_CHANGED' || /ACTOR_CROP_NONEMPTY/u.test(e.message)) return { reason: e.message === 'DELIVERY_LAYER_CHANGED' ? e.message : 'ACTOR_CROP_NONEMPTY', attention: true };
     if (/FROZEN_MEDIA_|QUEUE_.*MISMATCH/u.test(e.message)) return { reason: 'FROZEN_INPUT_UNAVAILABLE', attention: true };
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOSPC') return { reason: 'DISK_FULL', attention: true };
@@ -252,9 +252,9 @@ export class ExportQueue {
     }
   }
 
-  async submitMany(root: string, snapshot: TrackedProjectSnapshot, requests: QueueSubmission[], source?: FrozenExportInput) {
+  async submitMany(root: string, snapshot: TrackedProjectSnapshot, requests: QueueSubmission[], source?: FrozenExportInput, silence?: FrozenExportInput['candidate']['dialogueSilence']) {
     const deliveries = [];
-    const batch = { media: this.store.batchReader(source), pending: Promise.resolve(), dialogueSilence: source?.candidate.dialogueSilence };
+    const batch = { media: this.store.batchReader(source), pending: Promise.resolve(), dialogueSilence: source?.candidate.dialogueSilence ?? silence };
     for (const request of requests) {
       try {
         const data = await this.submit(root, snapshot, request, batch);
@@ -290,7 +290,7 @@ export class ExportQueue {
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
         dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
-        ...(request.series ? { series: request.series } : {}) };
+        ...(request.series ? { series: request.series } : {}), ...(request.actorDelivery ? { actorDelivery: request.actorDelivery, actorProjectRoot: root, actorOutput: request.target.output } : {}) };
       draft.items.push(item);
       return { item, created: true };
     });
@@ -332,6 +332,7 @@ export class ExportQueue {
         if (!item || finished(item)) return;
         item.state = 'attention';
         item.reason = reason === 'EXPORT_FAILED' ? 'PREPARATION_FAILED' : reason;
+        if (item.actorDelivery && error instanceof QueuePreparationError && error.issue) item.actorPreparationIssue = error.issue;
       });
     } finally {
       this.freezing.delete(id);

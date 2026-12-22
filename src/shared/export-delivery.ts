@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ActorDeliveryBatch } from './actor-delivery';
 import type { Project, Shot } from '../domain/models';
 import { readShotTake, shotTakeOverrides } from '../domain/services/RehearsalChanges';
 import { AudioClipRoleSchema } from '../domain/models/audio';
@@ -19,7 +20,7 @@ export const DeliveryOptionsSchema = z.strictObject({
 const TakeDialoguesSchema = z.array(DialogueSchema);
 
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
-export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string }
+export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string; actorBatch?: ActorDeliveryBatch }
 
 /** Project a live preview or a particular cut of the captured content.
  * Formal deliveries apply muted roles separately in the mixer. */

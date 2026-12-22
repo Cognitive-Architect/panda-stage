@@ -26,6 +26,7 @@ const reasons: Record<string, string> = {
   INVALID_STATE: '任务状态已变化，请按最新进度操作。',
   QUEUE_COMMAND_FAILED: '操作未确认，请查看队列和本机可用空间。',
   OUTPUT_TARGET_CHANGED: '输出位置已变化，请核对文件或重新选择位置。',
+  ACTOR_CROP_NONEMPTY: '裁切区域外仍有角色、效果或字幕像素，请扩大裁切区域再提交该段。',
   PROJECT_SNAPSHOT_CHANGED: '工程已修改，请重新加入队列。',
   PROJECT_SESSION_CHANGED: '工程已切换，请回到原工程再试。',
   SUBMIT_AGAIN: '准备中断，请从工程重新提交。',

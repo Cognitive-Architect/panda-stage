@@ -84,6 +84,7 @@ export const ExportLoadFormalRequestSchema = z
     renderSettings: ExportRenderSettingsSchema.optional(),
     stageSize: CompositionExportStageSizeSchema.optional(),
     observationRegion: ExportObservationRegionSchema.optional(),
+    actorCrop: ExportObservationRegionSchema.optional(),
     solidClear: z.literal(true).optional(),
     rgbaAttemptId: JobIdSchema.optional(),
     outputLayerId: z.uuid().optional(),
@@ -95,6 +96,11 @@ export const ExportLoadFormalRequestSchema = z
     if (request.observationRegion && (!request.renderSettings || request.outputLayerId ||
         !observationRegionFits(request.observationRegion, request.renderSettings.width, request.renderSettings.height))) {
       context.addIssue({ code: 'custom', message: 'Observation region must fit the whole composed output.', path: ['observationRegion'] });
+    }
+    if (request.actorCrop && (request.observationRegion || request.outputLayerId || request.rgbaAttemptId || request.stageSize ||
+        request.renderSettings?.width !== request.actorCrop.width || request.renderSettings.height !== request.actorCrop.height ||
+        !('format' in request.renderSettings) || request.renderSettings.format !== 'webm' || !('transparent' in request.renderSettings) || !request.renderSettings.transparent)) {
+      context.addIssue({ code: 'custom', message: 'Actor crop must match the isolated transparent WebM output.', path: ['actorCrop'] });
     }
     if (request.rgbaAttemptId && (!request.renderSettings ||
         request.renderSettings.width * request.renderSettings.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES ||
@@ -531,19 +537,19 @@ export function resolveExportScope(project: Project, scope: ExportScope) {
   return { startMs, endMs, durationMs: endMs - startMs, sampleDurationMs, shots: spans.map(span => span.shot), spans };
 }
 
-export function* iterateScopedExportFrames(project: Project, scope: ExportScope, fps: number): Generator<ProjectFrameScheduleEntry> {
+export function* iterateScopedExportFrames(project: Project, scope: ExportScope, fps: number, sourceFrameStart?: number): Generator<ProjectFrameScheduleEntry> {
   const { startMs, durationMs, sampleDurationMs } = resolveExportScope(project, scope);
   const clock = scope.kind === 'sequence' ? scope.profileId ? projectEditorialPresentation(project, scope.sequenceId, scope.profileId).project : editorialView(project, scope.sequenceId)
     : scope.kind === 'shot' ? editorialView(project) : project;
   const count = formalFrameCount(durationMs, fps, sampleDurationMs);
   for (let frameIndex = 0; frameIndex < count; frameIndex += 1) {
     const timeMs = exportFrameTimeMs(frameIndex, fps);
-    const sourceTime = startMs + timeMs;
+    const sourceTime = sourceFrameStart === undefined ? startMs + timeMs : exportFrameTimeMs(sourceFrameStart + frameIndex, fps);
     const position = mapProjectTime(clock, sourceTime);
     if (!position.shot || position.shotIndex === null) throw new Error('导出帧没有对应镜头。');
     yield { frameIndex, timeMs, sourceTimeMs: sourceTime, fileName: formatFrameFileName(frameIndex), shotIndex: position.shotIndex,
       shotId: position.shot.id, shotStartMs: position.shotStartMs, shotLocalTimeMs: position.shotLocalTimeMs,
-      ...(sampleDurationMs !== undefined ? {
+      ...(sampleDurationMs !== undefined && sourceFrameStart === undefined ? {
         compositionSampleTimeMs: startMs - position.shotStartMs + frameIndex * 1000 / fps,
       } : {}) };
   }

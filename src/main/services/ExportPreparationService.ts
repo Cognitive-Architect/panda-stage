@@ -1,5 +1,6 @@
 import type { SeriesAudioBus } from '../../shared/series-audio-delivery';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { actorOutput, projectActorDelivery } from '../../shared/actor-delivery';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { formatEditorialSupportMessage, inspectEditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
@@ -309,6 +310,28 @@ export class ExportPreparationService {
       options.fileStore ?? new NodeExportPreparationFileStore();
     this.mediaReader = options.mediaReader ?? new MainProjectAssetReader();
     this.now = options.now ?? (() => new Date());
+  }
+
+  /** Only Main may turn an approved, unused native file choice into a
+   * directory/prefix for independent actor jobs. Capture the live revision. */
+  async consumeActorBatchSelection(selectionId: string, revision: number) {
+    const selection = this.selection;
+    if (!selection || selection.selectionId !== selectionId || selection.videoFormat !== 'webm' || selection.pngSequence ||
+        selection.targetIdentity || selection.overwriteApproved || this.activePreparation || this.activeExportSnapshots.size) throw new Error('OUTPUT_TARGET_CHANGED');
+    const snapshot = this.currentProject(selection.projectRoot);
+    if (!snapshot || snapshot.openInstanceId !== selection.openInstanceId || snapshot.project.id !== selection.projectId ||
+        snapshot.revision !== revision) throw new Error('PROJECT_SNAPSHOT_CHANGED');
+    const target = await captureTargetIdentity(selection.targetPath, false);
+    if (!sameTarget(selection, target) || this.selection !== selection ||
+        await outputConflictsWithProject(selection, snapshot.project)) throw new Error('OUTPUT_TARGET_CHANGED');
+    const current = this.currentProject(selection.projectRoot);
+    if (!current || current.openInstanceId !== snapshot.openInstanceId || current.project.id !== snapshot.project.id ||
+        current.revision !== revision || current.dirty !== snapshot.dirty || !projectsEqual(current.project, snapshot.project)) throw new Error('PROJECT_SNAPSHOT_CHANGED');
+    // The path checks yielded above. A newer selection, cancellation,
+    // preflight or active export must retain its own ownership.
+    if (this.selection !== selection || this.activePreparation || this.activeExportSnapshots.size) throw new Error('OUTPUT_TARGET_CHANGED');
+    this.selection = null;
+    return { root: selection.projectRoot, outputPath: selection.targetPath, snapshot };
   }
 
   async selectOutput(
@@ -688,28 +711,30 @@ export class ExportPreparationService {
     let snapshotDirectoryCreated = false;
 
     try {
+      const actor = request.actorDelivery ? projectActorDelivery(sourceProject, request.actorDelivery) : undefined;
+      if (actor && (request.composition || selection.pngSequence || selection.videoFormat !== 'webm')) throw new Error('角色透明交付仅支持 WebM。');
       const projection = request.composition ? projectCompositionExport(sourceProject, request.composition) : undefined;
-      const wanted = projection?.scope ?? request.scope;
+      const wanted = actor?.scope ?? projection?.scope ?? request.scope;
       const presentation = wanted?.kind === 'sequence' && wanted.profileId
         ? projectEditorialPresentation(sourceProject, wanted.sequenceId, wanted.profileId) : undefined;
       const requestedScope = wanted?.kind === 'sequence' && presentation
         ? { ...wanted, profileId: undefined } : wanted;
       const editorialRange = requestedScope?.kind === 'range' && this.options.preserveEditorialRangeForObservation;
-      const project = presentation?.project ?? projection?.project ?? (requestedScope?.kind === 'sequence'
+      const project = actor?.project ?? presentation?.project ?? projection?.project ?? (requestedScope?.kind === 'sequence'
         ? editorialView(sourceProject, requestedScope.sequenceId)
         : requestedScope?.kind === 'shot' || (selection.pngSequence && !editorialRange) ? editorialView(sourceProject) : sourceProject);
       if (selection.pngSequence && requestedScope?.kind === 'sequence') throw new Error('请先选择视频格式以导出作品序列。');
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
-      const output = presentation ? withPresentationViewport({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output }, presentation.profile)
+      const output = actor ? actorOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output }, sourceProject, actor.selection) : presentation ? withPresentationViewport({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ...request.output }, presentation.profile)
         : request.output ?? (projection ? {
         ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
         width: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.width / 2) * 2) : sourceProject.width,
         height: projection.stageSize ? Math.max(2, Math.ceil(projection.stageSize.height / 2) * 2) : sourceProject.height,
         ...(pngSequence ? { audio: false, transparent: pngSequence.transparent } : {}),
       } : undefined);
-      const cameraMode = projection?.stageSize ? 'static' : request.cameraMode;
+      const cameraMode = actor || projection?.stageSize ? 'static' : request.cameraMode;
       const scope = requestedScope && resolveExportScope(project, requestedScope);
       const renderSettings = output
         ? configureFormalOutput(output, pngSequence ? 'images' : selection.videoFormat ?? 'mp4', request.gifLoop)
@@ -731,7 +756,7 @@ export class ExportPreparationService {
         { imagesOnly, workbench: output !== undefined, audioGroups, audioOnly });
       const advisory = new Map<string, ExportMediaAdvisory>();
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
-        sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
+        actor?.selection.layerId ?? sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
       const editorialSupportForScope = () => {
         if (!scope) return undefined;
@@ -994,6 +1019,7 @@ export class ExportPreparationService {
         project,
         ...(requestedScope ? { scope: requestedScope } : {}),
         ...(presentation ? { presentationId: presentation.profile.id } : {}),
+        ...(actor ? { actorDelivery: actor.selection } : {}),
         renderSettings,
         cameraMode,
         ...(request.composition ? { composition: request.composition } : {}),

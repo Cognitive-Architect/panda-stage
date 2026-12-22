@@ -2,17 +2,21 @@ import { SeriesAudioFileSchema } from './series-audio-delivery';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
 import { DeliveryProvenanceActionSchema, DeliveryProvenanceResultSchema } from './delivery-provenance';
 import { z } from 'zod';
+import { ActorDeliveryBatchSchema, ActorDeliverySegmentSchema } from './actor-delivery';
+import { ExportOutputConfigurationSchema } from './export-output-profile';
+import { DialogueSilenceSchema } from './dialogue-silence';
 import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
 import { SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
-import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema } from './export-preparation-types';
+import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
 
 export const QueueSubmissionSchema = z.strictObject({
   jobId: z.uuid(), outputPath: DesktopLocalProjectPathSchema, target: ExportTargetSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional(), startPaused: z.boolean().optional(),
   edition: DeliveryOptionsSchema.optional(),
+  actorDelivery: ActorDeliverySegmentSchema.optional(),
   series: SeriesDeliveryTagSchema.optional(),
 });
 export type QueueSubmission = z.infer<typeof QueueSubmissionSchema>;
@@ -38,6 +42,10 @@ export const QueueItemSchema = z.strictObject({
   capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
   series: SeriesDeliveryTagSchema.optional(),
+  actorDelivery: ActorDeliverySegmentSchema.optional(),
+  actorProjectRoot: DesktopLocalProjectPathSchema.optional(),
+  actorOutput: ExportOutputConfigurationSchema.optional(),
+  actorPreparationIssue: ExportPreparationIssueSchema.optional(),
   seriesUrgentNext: z.literal(true).optional(),
   retargets: z.array(z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), requestedPath: z.string(),
     sourceMode: z.enum(['frozen', 'reprepare']), state: z.enum(['applying', 'applied', 'failed']),
@@ -81,6 +89,10 @@ export const QueueControlSchema = z.union([QueueActionSchema, DeliveryProvenance
   z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
     copies: z.array(DeliveryCopySchema).optional(), portraitProfileId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('actor-retry'), jobId: z.uuid(), projectRoot: DesktopLocalProjectPathSchema,
+    revision: z.number().int().nonnegative(), openInstanceId: z.number().int().nonnegative(), dialogueSilence: DialogueSilenceSchema.optional() }),
+  z.strictObject({ kind: z.literal('actor-batch'), selectionId: z.uuid(), revision: z.number().int().nonnegative(),
+    batch: ActorDeliveryBatchSchema, output: ExportOutputConfigurationSchema, dialogueSilence: DialogueSilenceSchema.optional() }),
 ]);
 export const QueueResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), data: z.union([QueuePageSchema, QueueReceiptSchema, DeliveryProvenanceResultSchema]) }),

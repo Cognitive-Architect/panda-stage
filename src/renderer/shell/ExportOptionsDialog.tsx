@@ -1,3 +1,5 @@
+import { exportFrameTimeMs, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
+import { actorOutput, actorSegment, ActorDeliveryBatchSchema, projectActorDelivery, type ActorDeliveryBatch } from '../../shared/actor-delivery';
 import { withPresentationViewport } from '../../shared/export-output-profile';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialView } from '../../domain/selectors/editorialClock';
@@ -37,6 +39,15 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   onExport: (preferences: ExportPreferences, png: PngSequenceOptions | undefined, scope: ExportScope, output: ExportOutputConfiguration, enqueue?: EditorDelivery, checkProduction?: boolean, composition?: CompositionExportSelection) => void;
 }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
+  const actor = shot?.layers.find(row => row.id === selectedLayerId && row.source.kind === 'character' && row.visible);
+  const [actorBatch, setActorBatch] = useState<ActorDeliveryBatch>();
+  const [actorPreviewIndex, setActorPreviewIndex] = useState<0 | 1>(0);
+  const [actorProblem, setActorProblem] = useState('');
+  const actorPreview = useMemo(() => {
+    if (!actorBatch) return undefined;
+    try { return projectActorDelivery(project, actorSegment(actorBatch, actorPreviewIndex)); } catch { return undefined; }
+  }, [project, actorBatch, actorPreviewIndex]);
+
   const [sourceMode, setSourceMode] = useState<'normal' | 'definition' | 'instance'>(editingCompositionId ? 'definition' : 'normal');
   const selectedCompositionLayer = shot?.layers.find(layer => layer.id === selectedLayerId && layer.source.kind === 'composition' && layer.visible);
   const [definitionId, setDefinitionId] = useState(editingCompositionId ??
@@ -245,10 +256,71 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
     else onExport(preferences, sequence, scope, config);
   }
 
+  if (actorBatch) {
+    const valid = ActorDeliveryBatchSchema.safeParse(actorBatch);
+    const config = actorPreview ? actorOutput(freeOutput, project, actorPreview.selection) : undefined;
+    const patch = (value: Partial<ActorDeliveryBatch>) => { setActorBatch({ ...actorBatch, ...value }); setActorProblem(''); };
+    const submit = () => {
+      if (!valid.success || !actorPreview || !config) { setActorProblem('请检查两个无重叠区间、角色与裁切范围。'); return; }
+      try {
+        projectActorDelivery(project, actorSegment(actorBatch, 0)); projectActorDelivery(project, actorSegment(actorBatch, 1));
+        onExport({ ...preferences, format: 'webm' }, undefined, { kind: 'shot', shotId: actorBatch.shotId }, config, { actorBatch });
+      } catch (error) { setActorProblem(error instanceof Error ? error.message : String(error)); }
+    };
+    return <dialog ref={dialog} className="export-options-dialog" aria-labelledby="export-options-title" onCancel={event => { event.preventDefault(); onCancel(); }}>
+      <form onSubmit={event => { event.preventDefault(); submit(); }}>
+        <h2 id="export-options-title">角色透明交付 · {actor?.name}</h2>
+        <div className="export-options-workbench">
+          <div className="export-options-preview">
+            {actorPreview && config ? <ProductPreviewOverlay key={actorPreviewIndex + ':' + JSON.stringify(actorBatch)}
+              project={actorPreview.project} projectRoot={projectRoot} shotId={actorPreview.shotId}
+              embedded surfaceActive initialRange="project" initialTimeMs={actorPreview.scope.startMs}
+              previewClip={actorPreview.scope} previewGeometry={{ ...config, fit: actorBatch.crop ? 'crop' : 'fit', actorCrop: actorBatch.crop }}
+              autoCameraEnabled={false} suppressAudio={!actorBatch.audio} dialogueSilence={dialogueSilence} onAutoCameraChange={() => {}} onClose={onCancel} onHandoffReady={() => {}} />
+              : <p>请选择两个有效区间；预览仅显示所选角色。</p>}
+          </div>
+          <div className="export-options-fields">
+            {actorBatch.ranges.map((range, index) => <fieldset key={index}>
+              <legend>片段 {index + 1}</legend>
+              {(['startMs', 'endMs'] as const).map(key => <label key={key}>{key === 'startMs' ? '入点帧' : '出点帧（不含）'}
+                <input type="number" min={0} max={Math.floor((shot?.durationMs ?? 0) * project.fps / 1000)} value={frameIndexForTimeMs(range[key], project.fps)} onChange={event => {
+                  const ranges: ActorDeliveryBatch['ranges'] = actorBatch.ranges.map((row, i) => i === index ? { ...row, [key]: exportFrameTimeMs(Number(event.target.value), project.fps) } : row) as ActorDeliveryBatch['ranges'];
+                  patch({ ranges });
+                }} /></label>)}
+              <p>{range.startMs}–{range.endMs}ms</p>
+              <button type="button" disabled={actorPreviewIndex === index} onClick={() => setActorPreviewIndex(index as 0 | 1)}>回看片段</button>
+            </fieldset>)}
+            <label><input type="checkbox" checked={actorBatch.audio} onChange={event => patch({ audio: event.target.checked })} />带此实例已绑定对白（不带其他音效）</label>
+            <label><input type="checkbox" checked={actorBatch.subtitle} onChange={event => patch({ subtitle: event.target.checked })} />带此实例字幕</label>
+            {actorPreview && <p>片段内关联对白 {actorPreview.dialogueCount} 条，沿原镜头时间，不重新配音。</p>}
+            <label><input type="checkbox" checked={Boolean(actorBatch.crop)} onChange={event => patch({ crop: event.target.checked ?
+              { x: 0, y: 0, width: project.width, height: project.height } : undefined })} />裁掉透明空白（固定舞台像素范围）</label>
+            {actorBatch.crop && <div className="export-options-range">{(['x', 'y', 'width', 'height'] as const).map(key => <label key={key}>{({ x: '左', y: '上', width: '宽', height: '高' })[key]}
+              <input type="number" min={0} value={actorBatch.crop![key]} onChange={event => patch({ crop: { ...actorBatch.crop!, [key]: Number(event.target.value) } })} /></label>)}</div>}
+            {actorPreview && <p>回拼：镜头原入点，舞台左 {actorPreview.placement.x}、上 {actorPreview.placement.y}，{actorPreview.placement.width}×{actorPreview.placement.height}，{project.fps}fps。</p>}
+            <p>选择新文件名前缀，两个 WebM 各带实例标识及源入出点；独立排队，不覆盖现有文件。</p>
+            {actorProblem && <p role="alert">{actorProblem}</p>}
+          </div>
+        </div>
+        <div className="export-options-actions">
+          <button type="button" onClick={() => setActorBatch(undefined)}>返回常规导出</button>
+          <button type="submit" disabled={!actorPreview || !valid.success}>另存两段并排队</button>
+        </div>
+      </form>
+    </dialog>;
+  }
+
   return <dialog ref={dialog} className="export-options-dialog" aria-labelledby="export-options-title"
     data-testid="export-options-dialog" onCancel={event => { event.preventDefault(); onCancel(); }}>
     <form onSubmit={event => { event.preventDefault(); begin(); }}>
       <h2 id="export-options-title">导出设置</h2>
+      {actor && shot && shot.durationMs >= 125 && <button type="button" onClick={() => setActorBatch({
+        shotId: shot.id, layerId: actor.id, audio: true, subtitle: true, ranges: [
+          { startMs: 0, endMs: exportFrameTimeMs(Math.max(1, Math.floor(shot.durationMs * project.fps / 4000)), project.fps) },
+          { startMs: exportFrameTimeMs(Math.floor(shot.durationMs * .75 * project.fps / 1000), project.fps), endMs: exportFrameTimeMs(Math.floor(shot.durationMs * project.fps / 1000), project.fps) },
+        ],
+      })}>另存选中角色的两段透明素材</button>}
+
       <div className="export-options-workbench">
       <div className="export-options-preview">
         {chosen ? <p>{resolved ? `输出 ${(resolved.durationMs / 1000).toFixed(2)} 秒` : '无可输出区间'}。

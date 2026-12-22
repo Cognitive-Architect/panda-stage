@@ -168,6 +168,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     hasDialogue ? fontSession : null,
     assets.filter(asset => asset.kind !== 'audio'),
     [...images].sort(([a], [b]) => a.localeCompare(b)),
+    ...(candidate.actorDelivery?.crop ? [candidate.actorDelivery.crop] : []),
   ]);
   return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
     shot.layers.some(layer => layer.source.kind !== 'asset')) };

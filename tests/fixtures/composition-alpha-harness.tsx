@@ -1,8 +1,10 @@
+import { projectActorDelivery, actorOutput } from '../../src/shared/actor-delivery';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput } from '../../src/shared/export-output-profile';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { projectEditorialPresentation, saveSequencePresentation, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
-import { captureExportStageCanvas, resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
+import { captureExportStageCanvas, resizeExportOutputCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
@@ -526,7 +528,42 @@ async function verify() {
   const noEffect = await probePath(1000,false,true), revisit = await probePath(300,false);
   const pathGlow = { dark, growth, full, rotated, fade, gone, disabled: noEffect,
     sameSeek: revisit.png === growth.png, sameFormal: (await probePath(750,true)).png === rotated.png };
-  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  // Render the actual isolated actor through the normal StageRenderer,
+  // crop only transparent author-space pixels, then paste at the recorded
+  // stage coordinate and compare actual alpha and color bytes.
+  const actorOrigin = buildProject();
+  const actorShot = actorOrigin.shots[0]!;
+  const selectedActor = actorShot.layers.find(row => row.source.kind === 'character')!;
+  const actorView = projectActorDelivery(actorOrigin, { shotId: actorShot.id, layerId: selectedActor.id,
+    audio: false, subtitle: false, range: { startMs: 0, endMs: 500 } });
+  const actorProject = actorView.project;
+  const actorUrls = Object.fromEntries(actorProject.assets.filter(row => row.kind === 'image').map(row => [row.id, redPng]));
+  const actorReport = await new Promise<{ count: number; same: boolean; blocked: boolean; width: number; height: number }>((resolve, reject) =>
+    flushSync(() => tree.render(<StageRenderer project={actorProject} evaluatedShot={evaluateShotAtTime(actorProject.shots[0]!, 0, actorProject)}
+      caption={null} assetUrls={actorUrls} drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'actor-' + ++captureIndex}
+      onReady={ready => {
+        try {
+          const source = captureExportStageCanvas(ready).canvas, { width, height } = source;
+          const original = source.getContext('2d')!.getImageData(0, 0, width, height).data;
+          let minX = width, minY = height, maxX = -1, maxY = -1, count = 0;
+          for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (original[(y * width + x) * 4 + 3]) {
+            minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); count++;
+          }
+          if (!count) throw new Error('Actor unavailable');
+          const box = { x: minX, y: minY, width: Math.ceil((maxX - minX + 1) / 2) * 2, height: Math.ceil((maxY - minY + 1) / 2) * 2 };
+          const settings = configureFormalOutput(actorOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, actorOrigin, { ...actorView.selection, crop: box }), 'webm');
+          const cropped = composeCapturedExportOutput(source, new ExportOutputSurfaces(), { authorWidth: width, authorHeight: height, settings, actorCrop: box });
+          const reconstructed = document.createElement('canvas'); reconstructed.width = width; reconstructed.height = height;
+          const context = reconstructed.getContext('2d')!; context.drawImage(cropped, box.x, box.y);
+          const replay = context.getImageData(0, 0, width, height).data;
+          const same = original.every((byte, i) => byte === replay[i]);
+          let blocked = false;
+          try { composeCapturedExportOutput(source, new ExportOutputSurfaces(), { authorWidth: width, authorHeight: height, settings,
+            actorCrop: { ...box, x: box.x + 1, width: box.width - 1 } }); } catch (error) { blocked = String(error).includes('ACTOR_CROP_NONEMPTY'); }
+          resolve({ count, same, blocked, width: box.width, height: box.height });
+        } catch (error) { reject(error); }
+      }} />)));
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

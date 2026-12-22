@@ -1,3 +1,4 @@
+import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
@@ -1900,6 +1901,7 @@ export class ExportService {
           cameraMode: input.candidate.cameraMode,
           renderSettings: input.candidate.renderSettings,
           ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
+          ...(input.candidate.actorDelivery?.crop ? { actorCrop: input.candidate.actorDelivery.crop } : {}),
           ...(solidClear ? { solidClear: true } : {}),
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           media: ExportService.formalImageMedia(input.media),
@@ -1963,7 +1965,8 @@ export class ExportService {
           }
         })();
       };
-      const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
+      const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps,
+        input.candidate.actorDelivery ? frameIndexForTimeMs(input.candidate.actorDelivery.range.startMs, settings.fps) : undefined)
         : iterateFormalProjectFrameSchedule(project, settings.fps);
       const shots = range?.shots ?? project.shots;
       // Keep receipts bounded even for long productions. Missing detail is

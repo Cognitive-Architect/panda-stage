@@ -1,3 +1,4 @@
+import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
@@ -3306,6 +3307,20 @@ export function EditorShell(): React.JSX.Element {
         });
         return;
       }
+      if (enqueue?.actorBatch && output) {
+        const reply = await window.pandaStage.exportPreparation.queue({ kind: 'actor-batch', selectionId: selection.selectionId,
+          revision: captured.revision, batch: enqueue.actorBatch, output, dialogueSilence: silenceAtCapture });
+        if (!reply.ok) {
+          await window.pandaStage.exportPreparation.discard({ selectionId: selection.selectionId }).catch(() => undefined);
+          setExportTaskState({ ...exportTaskRef.current, status: 'failed', message: queueProblem(reply.problem) });
+          setExportQueueOpen(true);
+          return;
+        }
+        setExportTaskState({ status: 'idle', completedFrames: 0, totalFrames: 0, issues: [] });
+        setExportSurfaceOpen(false);
+        setExportQueueOpen(true);
+        return;
+      }
       const result = await window.pandaStage.exportPreparation.prepare({
         selectionId: selection.selectionId,
         attemptId,
@@ -4634,7 +4649,15 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
-        currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot} openImpact={entry => {
+        currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot}
+        prepareActorRetry={async segment => {
+          const captured = editorProjectStore.getSnapshot(), instance = editorProjectStore.getProjectInstanceId();
+          if (!captured || instance === null) throw Error('PROJECT_SESSION_CHANGED');
+          const projection = projectActorDelivery(captured.project, segment);
+          const silence = await captureDialogueSilence({ project: projection.project, projectRoot: captured.projectRoot, openInstanceId: instance });
+          if (editorProjectStore.getSnapshot() !== captured || editorProjectStore.getProjectInstanceId() !== instance) throw Error('PROJECT_SNAPSHOT_CHANGED');
+          return { revision: captured.revision, openInstanceId: instance, dialogueSilence: silence };
+        }} openImpact={entry => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();
           if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||

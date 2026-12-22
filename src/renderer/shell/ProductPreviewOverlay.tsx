@@ -131,7 +131,8 @@ export interface ProductPreviewOverlayProps {
   embedded?: boolean;
   previewClip?: { startMs: number; endMs: number };
   outputLayerId?: string;
-  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string; cropPosition?: number };
+  suppressAudio?: boolean;
+  previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string; cropPosition?: number; actorCrop?: import('../../shared/desktop-frame-observation').ExportObservationRegion };
   onPosition?(timeMs: number): void;
   onSceneCut?(edit: SceneCutEdit): string;
 }
@@ -159,6 +160,7 @@ export function ProductPreviewOverlay({
   previewClip,
   previewGeometry,
   outputLayerId,
+  suppressAudio = false,
   onPosition,
   onSceneCut,
 }: ProductPreviewOverlayProps): React.JSX.Element {
@@ -206,7 +208,7 @@ export function ProductPreviewOverlay({
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const audioVolumeRef = useRef(1);
-  audioVolumeRef.current = muted ? 0 : volume;
+  audioVolumeRef.current = muted || suppressAudio ? 0 : volume;
   const [fullscreen, setFullscreen] = useState(false);
   const [controlsHidden, setControlsHidden] = useState(false);
   const [actualSize, setActualSize] = useState(false);
@@ -346,7 +348,7 @@ export function ProductPreviewOverlay({
     [listeningCurrentShot, durationMs, listeningProject, projectRoot, range],
   );
   const audioSyncTick = Math.floor(displayedTimeMs / PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS);
-  const listeningVolume = muted ? 0 : volume;
+  const listeningVolume = muted || suppressAudio ? 0 : volume;
   const listeningShot = useMemo(() => range === 'project' ? mapProjectTime(listeningProject, displayedTimeMs).shot : listeningCurrentShot,
     [listeningProject, displayedTimeMs, range, listeningCurrentShot]);
   const audioInput = useMemo(
@@ -355,7 +357,7 @@ export function ProductPreviewOverlay({
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
-  const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput, mediaSource?.audio);
+  const audioController = useProductPreviewAudio(outputLayerId || suppressAudio ? null : audioInput, mediaSource?.audio);
   const historicalMediaWarning = mediaSource?.missingAudioOrVideo
     ? '部分历史音视频未留存；不会用当前素材替代。' : undefined;
   const audioWarning = audioController.warning || historicalMediaWarning;
@@ -1072,14 +1074,15 @@ export function ProductPreviewOverlay({
   const sourceRatio = project.width / project.height;
   const frameRatio = previewGeometry ? previewGeometry.width / previewGeometry.height : sourceRatio;
   const pan = 0.5 - (previewGeometry?.cropPosition ?? 0.5);
+  const actorCrop = previewGeometry?.actorCrop;
   const displayGeometry = actualSize
     ? { width: project.width, height: project.height, maxWidth: 'none', maxHeight: 'none', flex: 'none' }
     : { aspectRatio: frameRatio, width: `min(100cqw, calc(100cqh * ${frameRatio}))`,
-        '--preview-crop-x': `${pan * (1 - Math.min(1, frameRatio / sourceRatio)) * 100}%`,
-        '--preview-crop-y': `${pan * (1 - Math.min(1, sourceRatio / frameRatio)) * 100}%`,
+        '--preview-crop-x': `${actorCrop ? ((project.width - actorCrop.width) / 2 - actorCrop.x) / project.width * 100 : pan * (1 - Math.min(1, frameRatio / sourceRatio)) * 100}%`,
+        '--preview-crop-y': `${actorCrop ? ((project.height - actorCrop.height) / 2 - actorCrop.y) / project.height * 100 : pan * (1 - Math.min(1, sourceRatio / frameRatio)) * 100}%`,
         '--preview-matte': previewGeometry?.background ?? '#000',
-        '--preview-crop-width': `${Math.max(1, sourceRatio / frameRatio) * 100}%`,
-        '--preview-crop-height': `${Math.max(1, frameRatio / sourceRatio) * 100}%` } as CSSProperties;
+        '--preview-crop-width': `${(actorCrop ? project.width / actorCrop.width : Math.max(1, sourceRatio / frameRatio)) * 100}%`,
+        '--preview-crop-height': `${(actorCrop ? project.height / actorCrop.height : Math.max(1, frameRatio / sourceRatio)) * 100}%` } as CSSProperties;
   useLayoutEffect(() => {
     recordPreviewDuration('overlay-render-to-commit', renderStartedAt, { timeMs });
   });
