@@ -16,6 +16,7 @@ import {
   type TimelineClipRef,
 } from '../../../domain';
 import { sameAnimationTarget } from '../../../domain/models/animationCore';
+import { MOTION_PROPERTY_LABELS } from '../../../domain/user-motion-presets';
 import { followEffectCues } from '../../../domain/services/EffectCueService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -327,7 +328,7 @@ export function previewMiddleBeat(project: Project, shotId: string, items: reado
     const right = track.keys.find(row => row.timeMs > key.timeMs && !selected.has(row.timeMs));
     if (!left || !right) throw new Error('中间姿势的两侧需要已有固定关键帧。可继续使用普通整体平移。');
     if (toTimeMs <= left.timeMs || toTimeMs >= right.timeMs) throw new Error('中间姿势会越过固定关键帧；请减小移动量。');
-    const label = layer.name + ' · ' + key.property;
+    const label = layer.name + ' · ' + MOTION_PROPERTY_LABELS[key.property];
     for (const endpoint of [left, right]) addFixed(label, endpoint.timeMs, JSON.stringify([key.layerId, key.target, key.property, endpoint.timeMs]));
   }
   const raw = plan.changed ? materializeMixedShift(project, plan, items, options) : project;

@@ -782,3 +782,25 @@ it('reports increased existing dialogue overlap, not just newly intersecting cli
   ];
   expect(previewMiddleBeat(project, IDS.shot, items, 125).sound[0]?.overlaps).toEqual(['混合移动测试对白']);
 });
+
+it('labels fixed middle poses by layer, localized property and authored time', () => {
+  const fixture = buildMixedProject();
+  const motion = new LayerMotionService();
+  let project = fixture.project;
+  for (const [timeMs, value] of [[0, 1], [500, 2], [1000, 3]] as const) {
+    project = motion.applyKeys(project, { shotId: IDS.shot, layerId: fixture.propLayerId, timeMs },
+      { 'transform.scaleX': value });
+  }
+  const layer = project.shots[0]!.layers.find(row => row.id === fixture.propLayerId)!;
+  const items: TimelineTimeSelectionRef[] = (['transform.offsetX', 'transform.scaleX'] as const).map(property => ({
+    kind: 'property-key', layerId: layer.id, target: { kind: 'layer', layerId: layer.id }, property, timeMs: 500,
+  }));
+  const preview = previewMiddleBeat(project, IDS.shot, items, 125);
+  expect(preview.fixed).toHaveLength(4);
+  expect(preview.fixed).toEqual(expect.arrayContaining([
+    { label: layer.name + ' · 水平位置', atMs: 0 },
+    { label: layer.name + ' · 水平位置', atMs: 1000 },
+    { label: layer.name + ' · 水平缩放', atMs: 0 },
+    { label: layer.name + ' · 水平缩放', atMs: 1000 },
+  ]));
+});
