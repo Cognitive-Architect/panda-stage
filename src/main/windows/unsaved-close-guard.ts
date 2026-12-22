@@ -112,12 +112,12 @@ export class UnsavedCloseGuard {
       await this.handleRendererSyncFailure(synchronized.error, intent);
       return;
     }
-    if (!this.dependencies.controller.hasDirtyProject()) {
-      this.approveClose(intent);
-      return;
+    try {
+      const outcome = await this.dependencies.controller.requestClose();
+      if (outcome === 'allow-close') this.approveClose(intent);
+    } catch (error) {
+      await this.handleRendererSyncFailure(error instanceof Error ? error.message : String(error), intent);
     }
-    const outcome = await this.dependencies.controller.requestClose();
-    if (outcome === 'allow-close') this.approveClose(intent);
   }
 
   private async handleRendererSyncFailure(

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../src/domain';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
@@ -38,6 +39,17 @@ describe('AutosaveService', () => {
     expect(first?.name).toBe('First');
     expect(service.borrowProjectForCanvas(PROJECT_ROOT)?.name).toBe('Edited');
     expect(service.borrowProjectForCanvas(PROJECT_ROOT + '-other')).toBeNull();
+  });
+
+  it('identifies a unique tracked clean project for close, never selecting an ambiguous copy', async () => {
+    const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });
+    const base = { projectRoot: path.resolve(PROJECT_ROOT), project: project('Saved'), dirty: false, revision: 0 };
+    expect(service.getSingleTrackedProjectSnapshot()).toBeNull();
+    service.track(base);
+    expect(service.getSingleTrackedProjectSnapshot()).toEqual(base);
+    service.track({ ...base, projectRoot: PROJECT_ROOT + '-copy' });
+    expect(service.getSingleTrackedProjectSnapshot()).toBeNull();
+    await service.stopAll();
   });
 
   it('restores dirty work after a coordinated failed save and keeps recovery active (#1105)', async () => {

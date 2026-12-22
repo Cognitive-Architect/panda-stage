@@ -133,6 +133,28 @@ describe('UnsavedCloseController', () => {
     expect(prompt).not.toHaveBeenCalled();
   });
 
+  it.each(['clean', 'discard', 'save', 'cancel'] as const)('checks retained history before actual %s window close without repeating a save confirmation', async choice => {
+    const confirmHistoryBeforeExit = vi.fn(async () => undefined);
+    const save = vi.fn(async () => undefined);
+    const discard = vi.fn(async () => undefined);
+    const prompt = vi.fn(async () => choice === 'clean' ? 'cancel' as const : choice);
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => choice === 'clean' ? null : dirtyProject,
+      prompt, save, discard, confirmHistoryBeforeExit,
+      reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const closeWindow = vi.fn();
+    const guard = new UnsavedCloseGuard({ controller: value, synchronizeRenderer, closeWindow, quitApplication: vi.fn() });
+    guard.handleWindowClose({ preventDefault: vi.fn() });
+    await guard.waitForIdle();
+    expect(confirmHistoryBeforeExit).toHaveBeenCalledTimes(choice === 'clean' || choice === 'discard' ? 1 : 0);
+    if (choice === 'clean') expect(confirmHistoryBeforeExit).toHaveBeenCalledWith(null);
+    if (choice === 'discard') expect(confirmHistoryBeforeExit).toHaveBeenCalledWith(dirtyProject);
+    expect(closeWindow).toHaveBeenCalledTimes(choice === 'cancel' ? 0 : 1);
+    expect(save).toHaveBeenCalledTimes(choice === 'save' ? 1 : 0);
+    expect(discard).toHaveBeenCalledTimes(choice === 'discard' ? 1 : 0);
+  });
+
   it('keeps a clean Main mirror open when Renderer synchronization fails', async () => {
     const prompt = vi.fn();
     const value = new UnsavedCloseController({
@@ -619,7 +641,7 @@ describe('saved performance feedback before closing', () => {
   it('does not offer a useless retry for permanently omitted records', async () => {
     const prompt = vi.fn(async () => ({ response: 0 }));
     const retry = vi.fn(async () => []);
-    await confirmSavedPerformanceIssues(saved([{ shotId, pending: 0, omitted: 1 }]), prompt, retry);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => [{ shotId, pending: 0, omitted: 1 }]);
     expect(prompt).toHaveBeenCalledWith(expect.objectContaining({
       buttons: ['继续'], cancelId: 0, detail: expect.stringContaining('已省略（不能补存）'),
     }));
@@ -629,7 +651,7 @@ describe('saved performance feedback before closing', () => {
     const original = [{ shotId, pending: 1, omitted: 1 }, { shotId: second, pending: 0, omitted: 2 }];
     const prompt = vi.fn(async () => ({ response: 0 }));
     const retry = vi.fn(async () => [{ ...original[0]!, pending: 0 }, original[1]!]);
-    await confirmSavedPerformanceIssues(saved(original), prompt, retry);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => original);
     expect(prompt).toHaveBeenNthCalledWith(1, expect.objectContaining({
       buttons: ['重试补存', '继续'], detail: expect.stringContaining('待补存'),
     }));
@@ -642,7 +664,7 @@ describe('saved performance feedback before closing', () => {
   it('leaves the original saved history untouched if the author continues', async () => {
     const prompt = vi.fn(async () => ({ response: 1 }));
     const retry = vi.fn(async () => []);
-    await confirmSavedPerformanceIssues(saved([{ shotId, pending: 1, omitted: 0 }]), prompt, retry);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => [{ shotId, pending: 1, omitted: 0 }]);
     expect(retry).not.toHaveBeenCalled();
     expect(prompt).toHaveBeenCalledTimes(1);
   });

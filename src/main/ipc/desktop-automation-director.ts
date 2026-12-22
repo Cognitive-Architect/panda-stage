@@ -176,6 +176,9 @@ export function createDirectorReviewStore(userData: string) {
       }
       return issues(key).filter(row => newFailures.has(row.shotId));
     },
+    async readSavedPerformanceIssues(projectId: string, root: string): Promise<SavedPerformanceIssue[]> {
+      return issues(await directory(projectId, root));
+    },
     async retrySavedPerformances(projectId: string, root: string, shotId: string) {
       const key = await directory(projectId, root);
       if (retries.has(key)) return issues(key);

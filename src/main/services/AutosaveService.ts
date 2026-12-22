@@ -451,6 +451,13 @@ export class AutosaveService {
     return null;
   }
 
+  /** The native close guard has synchronized the single current editor. Never
+   * choose another tracked root when the current instance is ambiguous. */
+  getSingleTrackedProjectSnapshot(): AutosaveTrackRequest | null {
+    if (this.sessions.size !== 1) return null;
+    return this.getProjectSnapshot(this.sessions.keys().next().value!);
+  }
+
   getProjectSnapshot(
     rawProjectRoot: string,
   ): AutosaveTrackRequest | null {

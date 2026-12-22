@@ -7,6 +7,7 @@ import type { BrowserWindow, IpcMain } from 'electron';
 import { vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { confirmSavedPerformanceIssues } from '../../src/main/services/UnsavedCloseController';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -544,12 +545,33 @@ it('keeps committed history failures scoped, retries the missing action only, an
       reviews: [], historyReadUnavailable: true, historyIssues: [{ shotId: IDS.shot, pending: 1, omitted: 0 }],
     });
     await unlink(base); await rename(moved, base);
-    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual([]);
+    // The next formal save succeeds without any newly failed history, but the
+    // old receipt must still be offered by the actual native close helper.
+    saveTime = 3000;
+    const subsequent = await projects.save(root, newest);
+    expect(subsequent.savedPerformanceIssues).toBeUndefined();
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, root, shotId));
+    await cp(root, copy, { recursive: true });
+    const copied = await projects.open(copy);
+    expect(copied.project.id).toBe(before.id);
+    const retryCopy = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, copy, shotId));
+    await confirmSavedPerformanceIssues(copied, prompt, retryCopy,
+      () => writer.readSavedPerformanceIssues(before.id, copy));
+    expect(prompt).not.toHaveBeenCalled();
+    expect(retryCopy).not.toHaveBeenCalled();
+    await confirmSavedPerformanceIssues(subsequent, prompt, retry,
+      () => writer.readSavedPerformanceIssues(before.id, root));
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      buttons: ['重试补存', '继续'], detail: expect.stringContaining(later.shots[0]!.name + '（1 项）'),
+    }));
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual([]);
     const savedPage = await writer.list(before.id, root, undefined, 20, IDS.shot);
-    expect(savedPage.reviews.map(item => item.status === 'recorded' && item.savedPerformance?.savedAt)).toEqual([2000, 1000]);
+    expect(savedPage.reviews.map(item => item.status === 'recorded' && item.savedPerformance?.savedAt)).toEqual([3000, 2000, 1000]);
     await writeFile(oldFile, 'broken record');
     const reopened = createDirectorReviewStore(folder);
     const page = await reopened.list(before.id, root, undefined, 20, IDS.shot);
-    expect(page.reviews.map(item => item.status)).toEqual(['recorded', 'unavailable']);
+    expect(page.reviews.map(item => item.status)).toEqual(['recorded', 'recorded', 'unavailable']);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
