@@ -178,7 +178,9 @@ export function createDirectorReviewStore(userData: string) {
     // replacement at the original pathname is still not the pending owner.
     const candidates = [...(remembered.get(aliasKey(projectId, root)) ?? [])].filter(key => issues(key).length);
     if (verified && issues(verified.key).length) {
-      if (candidates.some(key => key !== verified.key)) throw Error('Project history directory identity is ambiguous.');
+      // A verified physical owner is not ambiguous merely because another
+      // owner previously occupied this path. Settle only this exact key;
+      // the other owner's retained failures stay associated with its aliases.
       remember(projectId, root, verified);
       return { key: verified.key, scope: verified };
     }
@@ -188,9 +190,16 @@ export function createDirectorReviewStore(userData: string) {
   };
   const lookup = async (projectId: string, root: string) =>
     knownIssues(projectId, root, await physicalScope(projectId, root).catch(() => undefined));
-  const issueRows = (key: string, scope?: PhysicalScope) => issues(key).map(row => ({
-    ...row, ...(!scope && { directoryUnavailable: true as const }),
-  }));
+  const issueRows = (projectId: string, root: string, key: string, scope?: PhysicalScope) => {
+    // An exact owner can still have its own omissions after retrying all its
+    // pending receipts. Disclose other unresolved owners without attributing
+    // their pending counts or Shot identities to the verified current owner.
+    const anotherOwnerPending = [...(remembered.get(aliasKey(projectId, root)) ?? [])]
+      .some(candidate => candidate !== key && (pending.get(candidate)?.length ?? 0) > 0);
+    return issues(key).map(row => ({
+      ...row, ...((!scope || anotherOwnerPending) && { directoryUnavailable: true as const }),
+    }));
+  };
   const verifyScope = async (projectId: string, root: string, scope: PhysicalScope) => {
     if ((await physicalScope(projectId, root)).key !== scope.key)
       throw Error('Project directory identity changed.');
@@ -263,11 +272,11 @@ export function createDirectorReviewStore(userData: string) {
     },
     async readSavedPerformanceIssues(projectId: string, root: string): Promise<SavedPerformanceIssue[]> {
       const { key, scope } = await lookup(projectId, root);
-      return issueRows(key, scope);
+      return issueRows(projectId, root, key, scope);
     },
     async retrySavedPerformances(projectId: string, root: string, shotId: string) {
       const { key, scope } = await lookup(projectId, root);
-      if (!scope || retries.has(key)) return issueRows(key, scope);
+      if (!scope || retries.has(key)) return issueRows(projectId, root, key, scope);
       retries.add(key);
       try {
         for (const receipt of (pending.get(key) ?? []).filter(row => row.shotIds[0] === shotId)) {
@@ -279,13 +288,18 @@ export function createDirectorReviewStore(userData: string) {
         }
         const verified = await physicalScope(projectId, root).catch(() => undefined);
         forgetSettled(key);
-        return issueRows(key, verified?.key === scope.key ? verified : undefined);
+        if (verified?.key !== scope.key && issues(key).length) return issueRows(projectId, root, key);
+        // Once this owner is settled, surface any unmatched pending owner at
+        // the alias immediately: the close dialog consumes this very result.
+        // A changed directory is never treated as a newly authorized owner.
+        const remaining = knownIssues(projectId, root, verified?.key === scope.key ? verified : undefined);
+        return issueRows(projectId, root, remaining.key, remaining.scope);
       } finally { retries.delete(key); }
     },
     async list(projectId: string, root: string, afterReviewId?: string, limit = 10, savedShotId?: string) {
       const retained = savedShotId ? await lookup(projectId, root) : undefined;
       if (retained && !retained.scope) return { reviews: [], nextReviewId: null,
-        historyIssues: issueRows(retained.key).filter(row => row.shotId === savedShotId), historyReadUnavailable: true };
+        historyIssues: issueRows(projectId, root, retained.key).filter(row => row.shotId === savedShotId), historyReadUnavailable: true };
       const base = retained?.scope?.base ?? await directory(projectId, root);
       let historyReadUnavailable = false;
       const names = await readdir(base, { withFileTypes: true }).catch(error => {
@@ -317,7 +331,7 @@ export function createDirectorReviewStore(userData: string) {
         } catch { return { status: 'unavailable' as const, reviewId }; }
       }));
       return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null,
-        ...(savedShotId && { historyIssues: retained ? issueRows(retained.key, retained.scope).filter(row => row.shotId === savedShotId) : [],
+        ...(savedShotId && { historyIssues: retained ? issueRows(projectId, root, retained.key, retained.scope).filter(row => row.shotId === savedShotId) : [],
           ...(historyReadUnavailable ? { historyReadUnavailable: true } : {}) }) };
     },
     async retainStill(projectId: string, root: string, receipt: DirectorReceipt, comparisonJobId: string,
