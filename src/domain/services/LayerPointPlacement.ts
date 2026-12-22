@@ -26,6 +26,11 @@ export function planLayerPointKeys(project: Project, shotId: string, layerId: st
   const clip = layerRootMotionClip(layer);
   const pivot = clip ? rootMotionLocalPivot(clip) : { x: 0, y: 0 };
   const prepared = prepareShot(project, shot);
+  // If any key in this batch edits rotation or scale, pin that channel on every
+  // key in the batch so an earlier contact cannot silently alter a later one.
+  const touchesRotation = keys.some(key => key.rotationDeg !== undefined);
+  const touchesScaleX = keys.some(key => key.scaleX !== undefined);
+  const touchesScaleY = keys.some(key => key.scaleY !== undefined);
   return keys.map(key => {
     const { timeMs } = key;
     if (anchor !== layer && resolveLayerParentBindingAtTime(anchor, timeMs).parentLayerId !== layerId) {
@@ -58,9 +63,9 @@ export function planLayerPointKeys(project: Project, shotId: string, layerId: st
       values: {
         'transform.offsetX': offset.offsetX!,
         'transform.offsetY': offset.offsetY!,
-        ...(key.rotationDeg !== undefined ? { 'transform.rotationDeg': rotation } : {}),
-        ...(key.scaleX !== undefined ? { 'transform.scaleX': sx } : {}),
-        ...(key.scaleY !== undefined ? { 'transform.scaleY': sy } : {}),
+        ...(touchesRotation ? { 'transform.rotationDeg': rotation } : {}),
+        ...(touchesScaleX ? { 'transform.scaleX': sx } : {}),
+        ...(touchesScaleY ? { 'transform.scaleY': sy } : {}),
       },
     };
   });
