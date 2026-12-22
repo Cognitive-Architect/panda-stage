@@ -493,17 +493,29 @@ export function FlaGraphicInstanceWorkbench({
     const openInstance = editorProjectStore.getProjectInstanceId();
     const shotId = shotStore.getCurrentShotId();
     try {
+      let activePlan = preview && previewContext === context && heldPlanRef.current ? preview : undefined;
+      const resolveCandidate = (plan: NonNullable<typeof activePlan>, key: string, expectedSha: string) =>
+        createFlaGraphicInstanceWorkbenchCandidates(plan, {
+          sessionId, source, renderTargetId: targetRenderTargetId, previewUrls: {}, focusedIdentityKey: null,
+        }).filter(item => item.selectable && occurrenceKey(item) === key && item.preview.sha256 === expectedSha);
       const receipt = await runFlaWorkbenchSeries(batchCandidates, candidate => candidate.displayLabel, async candidate => {
         const key = occurrenceKey(candidate);
         if (completedOccurrences.current.has(key)) return { status: 'not-attempted', message: '已导入，不在批量中重复写入。' };
         if (openInstance !== editorProjectStore.getProjectInstanceId() || shotId !== shotStore.getCurrentShotId()) {
           return { status: 'failed', recovery: true, message: '目标工程或镜头已变化。' };
         }
-        const currentPlan = await preparePreview(true, true);
-        if (!currentPlan) return { status: 'failed', message: '无法准备当前元件的正式预览。' };
-        const current = createFlaGraphicInstanceWorkbenchCandidates(currentPlan, {
-          sessionId, source, renderTargetId: targetRenderTargetId, previewUrls: {}, focusedIdentityKey: null,
-        }).filter(item => item.selectable && occurrenceKey(item) === key && item.preview.sha256 === candidate.preview.sha256);
+        // Reuse the held plan across the batch instead of re-rendering every occurrence per item.
+        if (!activePlan) activePlan = await preparePreview(true, true);
+        if (!activePlan) return { status: 'failed', message: '无法准备当前元件的正式预览。' };
+        const expectedSha = candidate.preview.sha256;
+        if (!expectedSha) return { status: 'failed', message: '预览摘要缺失，未导入此项。' };
+        let current = resolveCandidate(activePlan, key, expectedSha);
+        if (current.length !== 1) {
+          activePlan = await preparePreview(true, true);
+          if (!activePlan) return { status: 'failed', message: '无法准备当前元件的正式预览。' };
+          current = resolveCandidate(activePlan, key, expectedSha);
+        }
+        const currentPlan = activePlan;
         if (current.length !== 1) return { status: 'failed', message: '预览或元件身份已变化，未导入此项。' };
         if (openInstance !== editorProjectStore.getProjectInstanceId() || shotId !== shotStore.getCurrentShotId()) {
           return { status: 'failed', recovery: true, message: '目标工程或镜头已变化。' };
@@ -513,6 +525,7 @@ export function FlaGraphicInstanceWorkbench({
           completedOccurrences.current.add(key);
           return { status: outcome ?? 'imported' };
         } catch (error) {
+          activePlan = undefined;
           return {
             status: 'failed', message: error instanceof Error ? error.message : '元件提交结果无法确认。',
             recovery: !(error instanceof FlaGraphicImportError) ||

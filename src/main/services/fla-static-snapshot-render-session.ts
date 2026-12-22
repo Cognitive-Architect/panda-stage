@@ -187,6 +187,8 @@ interface ActiveCatalogOperation {
 // survives, so budget the extra space against its expanded content as well.
 const MAX_CACHED_DISPLAY_SOURCE_BYTES = 16 * 1024 * 1024;
 const MAX_CACHED_DISPLAY_SOURCE_XML_BYTES = 48 * 1024 * 1024;
+const MAX_CONFIRMED_PER_SESSION = 8;
+const MAX_CONFIRMED_BYTES_PER_SESSION = 32 * 1024 * 1024;
 
 export class FlaStaticSnapshotRenderSession {
   private readonly rasterizer: FlaStaticSnapshotRasterizer | null;
@@ -631,10 +633,10 @@ export class FlaStaticSnapshotRenderSession {
             startedAt,
           } satisfies FlaStaticSnapshotPreviewResponse);
           this.sessionsWithPreview.add(sessionId);
-          // D: retain only the minimum ephemeral data for a safe commit.
-          // Drop any previously accepted preview for this session before
-          // pinning the new one, so retained PNG buffers stay bounded.
-          this.releaseConfirmedForSessionExcept(sessionId, requestId);
+          // Retain up to 8 distinct poses (bounded by bytes) per session so
+          // multi-pose selection keeps healthy poses ready while re-rendering
+          // the same target/frame still replaces its previous buffer.
+          this.retainConfirmedForSessionTarget(sessionId, requestId, target, byteLength);
           this.latestAccepted.set(sessionId, {
             requestId,
             target,
@@ -783,12 +785,35 @@ export class FlaStaticSnapshotRenderSession {
     return Boolean(latest && latest.requestId === requestId);
   }
 
-  /** D: release every confirmed preview for a session except one requestId. */
-  private releaseConfirmedForSessionExcept(sessionId: string, exceptRequestId: string): void {
+  /** True when requestId is still retained as a valid confirmed preview for this session. */
+  isConfirmedPreviewRetained(sessionId: string, requestId: string): boolean {
+    return this.confirmed.get(requestId)?.sessionId === sessionId;
+  }
+
+  /** Retain distinct target/frame previews per session under count and byte bounds. */
+  private retainConfirmedForSessionTarget(
+    sessionId: string,
+    exceptRequestId: string,
+    target: FlaRenderTarget,
+    incomingBytes: number,
+  ): void {
+    const selectedFrame = target.selectedFrameIndex ?? 0;
+    const sameSession: Array<[string, FlaConfirmedSnapshotPreview]> = [];
     for (const [requestId, preview] of [...this.confirmed.entries()]) {
-      if (preview.sessionId === sessionId && requestId !== exceptRequestId) {
+      if (preview.sessionId !== sessionId || requestId === exceptRequestId) continue;
+      if (preview.target.renderTargetId === target.renderTargetId &&
+          (preview.target.selectedFrameIndex ?? 0) === selectedFrame) {
         this.confirmed.delete(requestId);
+        continue;
       }
+      sameSession.push([requestId, preview]);
+    }
+    let totalBytes = incomingBytes + sameSession.reduce((sum, [, p]) => sum + p.byteLength, 0);
+    while (sameSession.length >= MAX_CONFIRMED_PER_SESSION ||
+        (sameSession.length > 0 && totalBytes > MAX_CONFIRMED_BYTES_PER_SESSION)) {
+      const [evictedId, evicted] = sameSession.shift()!;
+      this.confirmed.delete(evictedId);
+      totalBytes -= evicted.byteLength;
     }
   }
 
