@@ -202,7 +202,9 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     await observation.whenSettled(shifted.jobId);
     const shiftedResult = (await run('job.status', { jobId: shifted.jobId })).data;
     expect(shiftedResult.status).toBe('completed');
-    expect(sequenceCaptures).toEqual([41, 41]);
+    // Candidate now borrows the unchanged F1 (41 ms) of shot1 (which carries
+    // an audio clip and visibility event) directly from Original via editorialShotPoseProof.
+    expect(sequenceCaptures).toEqual([41]);
     expect(await picture(shiftedResult.candidates[1].frames)).toEqual([10, 10, 60, 60, 60, 10]);
     rendererEpoch = 'new-renderer';
     sequenceCaptures.length = 0;
@@ -210,7 +212,10 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     await run('rehearsal', { session, action: afterEpoch });
     await observation.whenSettled(afterEpoch.jobId);
     expect((await run('job.status', { jobId: afterEpoch.jobId })).data.status).toBe('completed');
-    expect(sequenceCaptures).toHaveLength(12);
+    // All 6 frames are freshly rendered for Original in the new epoch; Candidate
+    // borrows the 3 unchanged shot1 frames (83, 250, 291) from Original in the
+    // same new epoch instead of re-rendering them (zero reuse from the old epoch).
+    expect(sequenceCaptures).toHaveLength(9);
     changeEpochOnNextCapture = true;
     const interrupted = { ...shifted, jobId: randomUUID() };
     await run('rehearsal', { session, action: interrupted });
@@ -880,3 +885,284 @@ it('isolates edits on a pre-pinned occurrence without affecting unpinned sibling
     await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it('reuses unchanged frames inside a complex character/control/camera editorial cut across prop tweak, repeat, undo, control edit, and SFX edit', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-complex-'));
+  const root = path.join(directory, 'complex.pandastage');
+  const source = buildProject();
+  const baseShot = source.shots[0]!;
+  const secondId = randomUUID();
+  const sequenceId = randomUUID();
+  const occ1 = randomUUID(), occ2 = randomUUID(), occ3 = randomUUID();
+  const propAssetId = randomUUID(), propLayerId = randomUUID();
+  const bodyAssetId = randomUUID(), headAssetId = randomUUID();
+  const compositeCharId = randomUUID(), compositeLayerId = randomUUID(), compositeVoiceId = randomUUID();
+  const exprA = randomUUID(), exprB = randomUUID();
+  const controlId = randomUUID();
+  const voiceAssetId = randomUUID(), voiceClipId = randomUUID();
+  const sfxAssetId = randomUUID(), sfxClipId = randomUUID();
+
+  const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
+  const wave = Buffer.alloc(44 + 48_000 * 2 * 2);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(48_000, 24); wave.writeUInt32LE(96_000, 28);
+  wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write('data', 36);
+  wave.writeUInt32LE(wave.length - 44, 40);
+  for (let i = 44; i < wave.length; i += 2) wave.writeInt16LE(4000 * Math.sin((i - 44) * Math.PI * 440 / 48_000), i);
+  const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const img = (id: string, name: string, rel: string) => ({
+    id, kind: 'image' as const, name, relativePath: rel, mimeType: 'image/png' as const,
+    width: 2, height: 2, sha256: sha(png), usage: 'uncategorized' as const, keywords: [],
+  });
+  const bgLayer = baseShot.layers.find(l => l.id === IDS.layerBg)!;
+  const shot1 = {
+    ...baseShot,
+    name: '新门',
+    durationMs: 2000,
+    camera: {
+      mode: 'manual' as const,
+      keys: [
+        { timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' as const },
+        { timeMs: 1208, centerX: 900, centerY: 540, zoom: 1.1, rotationDeg: 0, interpolationToNext: 'linear' as const },
+      ],
+    },
+    layers: [
+      bgLayer,
+      {
+        id: controlId, name: '控制层', anchor: 'center' as const, locked: false,
+        source: { kind: 'control' as const },
+        x: 500, y: 600, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, flipX: false, zIndex: 1,
+        shotMotion: {
+          tracks: [{
+            target: { kind: 'layer' as const, layerId: controlId }, property: 'transform.offsetX' as const,
+            keys: [
+              { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+              { timeMs: 583, value: 0, interpolationToNext: 'linear' as const },
+              { timeMs: 833, value: 20, interpolationToNext: 'linear' as const },
+            ],
+          }],
+        },
+      },
+      {
+        id: compositeLayerId, name: '角色层', anchor: 'center' as const, locked: false, parentLayerId: controlId,
+        source: { kind: 'character' as const, characterId: compositeCharId, expressionId: exprA },
+        x: 0, y: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, flipX: false, zIndex: 2,
+      },
+      {
+        id: propLayerId, name: '麻袋', anchor: 'center' as const, locked: false,
+        source: { kind: 'asset' as const, assetId: propAssetId },
+        x: 800, y: 600, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, flipX: false, zIndex: 3,
+        shotMotion: {
+          tracks: [{
+            target: { kind: 'layer' as const, layerId: propLayerId }, property: 'transform.offsetX' as const,
+            keys: [
+              { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+              { timeMs: 583, value: 341, interpolationToNext: 'linear' as const },
+              { timeMs: 833, value: 372, interpolationToNext: 'linear' as const },
+              { timeMs: 1167, value: 378, interpolationToNext: 'linear' as const },
+            ],
+          }],
+        },
+      },
+    ],
+    dialogues: [{
+      id: randomUUID(), audioClipId: voiceClipId, subtitleStyleId: IDS.subtitle,
+      startMs: 0, endMs: 1500, text: '我刚提的新门啊……', speakerType: 'narrator' as const,
+      subtitleStyleInherits: true, audioDurationMode: 'auto' as const,
+    }],
+    audioClips: [
+      { id: voiceClipId, assetId: voiceAssetId, name: '旁白', role: 'dialogue' as const, startMs: 0, endMs: 1500, offsetMs: 0, volume: 1 },
+      { id: sfxClipId, assetId: sfxAssetId, name: '闷响', role: 'sfx' as const, startMs: 708, endMs: 1208, offsetMs: 0, volume: 1 },
+    ],
+    timelineEvents: [{ id: randomUUID(), layerId: compositeLayerId, startMs: 1000, endMs: 1000, type: 'expression' as const, expressionId: exprB }],
+  };
+  const shot2 = {
+    ...baseShot, id: secondId, name: '反打', durationMs: 2000,
+    layers: [bgLayer], dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [],
+  };
+  const project = ProjectSchema.parse({
+    ...source,
+    activeEditorialSequenceId: undefined,
+    assets: [
+      ...source.assets.map(a => ({ ...a, width: 2, height: 2, relativePath: `assets/${path.basename(a.relativePath)}`, sha256: sha(png) })),
+      img(propAssetId, '麻袋', 'assets/bag.png'),
+      img(bodyAssetId, '身体', 'assets/body.png'),
+      img(headAssetId, '头', 'assets/head.png'),
+      { id: voiceAssetId, kind: 'audio' as const, name: '旁白', relativePath: 'assets/voice.wav', mimeType: 'audio/wav' as const, durationMs: 2000, sha256: sha(wave) },
+      { id: sfxAssetId, kind: 'audio' as const, name: '闷响', relativePath: 'assets/thud.wav', mimeType: 'audio/wav' as const, durationMs: 1000, sha256: sha(wave) },
+    ],
+    characters: [
+      ...source.characters,
+      {
+        id: compositeCharId, mode: 'composite' as const, name: '狗蛋', baseAssetId: headAssetId, bodyAssetId,
+        defaultVoiceProfileId: compositeVoiceId,
+        expressions: [{ id: exprA, name: '平静', assetId: headAssetId }, { id: exprB, name: '惊讶', assetId: IDS.assetChar2 }],
+        defaultExpressionId: exprA, defaultScale: 1, defaultFlipX: false,
+        facePlacement: { offsetX: 0, offsetY: -120, scale: 1 },
+      },
+    ],
+    voiceProfiles: [...source.voiceProfiles, { id: compositeVoiceId, name: '狗蛋配音', characterId: compositeCharId, locale: 'zh-CN', rate: 1, pitch: 0 }],
+    shots: [shot1, shot2],
+    editorialSequences: [{
+      id: sequenceId, name: '复杂序列',
+      occurrences: [
+        { id: occ1, shotId: shot1.id, sourceInMs: 0, sourceOutMs: 2000 },
+        { id: occ2, shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
+        { id: occ3, shotId: shot1.id, sourceInMs: 0, sourceOutMs: 2000 },
+      ],
+    }],
+  });
+
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  for (const asset of project.assets) {
+    await writeFile(path.join(root, asset.relativePath), asset.kind === 'audio' ? wave : png);
+  }
+
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 8 };
+  const sender = { id: 24, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  let frozen: ExportLoadFormalRequest;
+  let rendererEpoch = 'stable-epoch';
+  const renderedTimes: number[] = [];
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('Expected formal capture'); },
+    loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      renderedTimes.push(request.timeMs);
+      const mapped = mapProjectTime(frozen.project, request.timeMs);
+      const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
+      const prop = evaluated.layers.find(l => l.id === propLayerId);
+      const actor = evaluated.layers.find(l => l.id === compositeLayerId);
+      const data = new Uint8Array([
+        Math.round((prop?.x ?? 0)) & 0xff,
+        Math.round((actor?.x ?? 0)) & 0xff,
+        mapped.shotLocalTimeMs & 0xff,
+        255,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      ]);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
+    },
+    cancelJob: () => true,
+  };
+  const ff = new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  });
+  const service = new ExportService(renderer, new FileSystemService(directory), ff);
+  editorProjectStore.open(root, project);
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory, undefined, undefined, undefined, undefined, () => rendererEpoch);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const start = (await run('rehearsal', {
+      session, action: {
+        kind: 'start', goal: '复杂镜动作区间复用', expectedRevision: revision, shotIds: [shot1.id, secondId],
+        variants: [{ label: '麻袋440', operations: [{ name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+          edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 440 } } }] }],
+      },
+    })).data;
+    const cand440 = start.candidates[0].id;
+    const observe = async (candidateId: string) => {
+      renderedTimes.length = 0;
+      const jobId = randomUUID();
+      await run('rehearsal', {
+        session, action: {
+          kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+          candidateIds: [start.setId, candidateId],
+          continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
+          output: { width: 2, height: 2 },
+        },
+      });
+      await observation.whenSettled(jobId);
+      return (await run('job.status', { jobId })).data;
+    };
+
+    // 1) Initial 341 -> 440: Original draws 120; Candidate borrows 115 and draws only F87–F91 (5 frames).
+    const j1 = await observe(cand440);
+    expect(j1.status, JSON.stringify({ sheetError: j1.sheetError, c0: j1.candidates[0]?.error, c1: j1.candidates[1]?.error })).toBe('completed');
+    expect(j1.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+    expect(j1.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+    expect(renderedTimes).toHaveLength(125);
+
+    // 2) Repeat unchanged: 0 newly drawn frames on both lanes.
+    const j2 = await observe(cand440);
+    expect(j2.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j2.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(renderedTimes).toEqual([]);
+
+    // 3) Micro-adjust 440 -> 460: Original draws 0; Candidate draws only 5 frames (F87–F91).
+    const cand460 = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '麻袋460', operations: [{
+        name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+        edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } },
+      }] } },
+    })).data.candidate.id;
+    const j3 = await observe(cand460);
+    expect(j3.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j3.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+    expect(renderedTimes.map(t => Math.round(t * 24 / 1000))).toEqual([87, 88, 89, 90, 91]);
+
+    // 4) Undo back to 440: prefers exact retained full-window batch -> 0 newly drawn frames.
+    const j4 = await observe(cand440);
+    expect(j4.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j4.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(renderedTimes).toEqual([]);
+
+    // 5) Control-layer edit (linked composite character): redraws only affected interval F87–F91 (5 frames).
+    const candCtrl = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '控制层联动', operations: [{
+        name: 'layer.keyframe', shotId: shot1.id, layerId: controlId,
+        edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 80 } },
+      }] } },
+    })).data.candidate.id;
+    const j5 = await observe(candCtrl);
+    expect(j5.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j5.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+    expect(renderedTimes.map(t => Math.round(t * 24 / 1000))).toEqual([87, 88, 89, 90, 91]);
+
+    // 6) Sound-only SFX edit: 0 newly drawn frames, soundtrack bytes freshly changed for this batch.
+    const candSfx = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '仅改音效', operations: [{
+        name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId, edit: { kind: 'volume', volume: 0.5 },
+      }] } },
+    })).data.candidate.id;
+    const j6 = await observe(candSfx);
+    expect(j6.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j6.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(renderedTimes).toEqual([]);
+    expect(j6.candidates[1].audioPath, JSON.stringify({ audioError: j6.candidates[1].audioError, j1Audio: j1.candidates[1].audioPath })).toBeTruthy();
+    expect(await readFile(j6.candidates[1].audioPath)).not.toEqual(await readFile(j1.candidates[1].audioPath));
+
+    // 7) Renderer epoch change forces a fresh render and matches reused adjust_460 PNGs byte-for-byte.
+    rendererEpoch = 'fresh-recompute-epoch';
+    const j3Fresh = await observe(cand460);
+    expect(j3Fresh.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+    expect(j3Fresh.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+    for (let i = 0; i < 120; i++) {
+      expect(await readFile(j3.candidates[1].frames[i].path)).toEqual(await readFile(j3Fresh.candidates[1].frames[i].path));
+    }
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 45_000);

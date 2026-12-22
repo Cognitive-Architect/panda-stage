@@ -44,12 +44,14 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
     naturalWidth: number;
     naturalHeight: number;
     _src: string | null;
+    decodeCalls: number;
     onload: (() => void) | null;
     onerror: (() => void) | null;
     set src(value: string);
     get src(): string;
     hasAttribute: (name: string) => boolean;
     removeAttribute: (name: string) => void;
+    decode: () => Promise<void>;
   }> = [];
 
   class FakeImage {
@@ -57,6 +59,7 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
     naturalWidth = 0;
     naturalHeight = 0;
     _src: string | null = null;
+    decodeCalls = 0;
     onload: (() => void) | null = null;
     onerror: (() => void) | null = null;
     constructor() {
@@ -78,6 +81,10 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
         this.naturalWidth = 0;
         this.naturalHeight = 0;
       }
+    }
+    decode() {
+      this.decodeCalls++;
+      return Promise.resolve();
     }
   }
   vi.stubGlobal('Image', FakeImage);
@@ -140,8 +147,9 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
     for (const resolve of resolvers) resolve();
   };
 
+  const drawImage = vi.fn();
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => ({
-    drawImage: vi.fn(),
+    drawImage,
     clearRect: vi.fn(),
     fillRect: vi.fn(),
     fillStyle: '',
@@ -183,6 +191,7 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
   return {
     audio,
     images,
+    drawImage,
     currentTimeWrites,
     loadAllAssignedImages,
     stepRaf,
@@ -355,7 +364,9 @@ describe('comparisonHtml playback continuity and isolation', () => {
       for (let i = 1; i <= 120; i++) {
         player.audio._currentTime = i / 24 - 0.03;
         player.stepRaf(1000 / 24 + 0.01);
+        player.loadAllAssignedImages();
       }
+      expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(30);
       expect(play.textContent).toBe('暂停');
       player.audio._currentTime = 5;
       player.stepRaf(31);
@@ -559,6 +570,101 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(looped.readMetricsText()).toContain('实显 1 帧 · 跳 0 帧 · 上轮 实显 1 帧 · 跳 1 帧');
     } finally {
       looped.cleanup();
+    }
+  });
+
+  it('accounts every frame per lane as displayed, undecoded, or skipped, and counts simultaneous dual-lane frames', () => {
+    const laneA = Array.from({ length: 6 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/a${i}.png`, region: null }));
+    const laneB = Array.from({ length: 6 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/b${i}.png`, region: null }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [
+      { label: '原版', frames: laneA },
+      { label: '候选', frames: laneB },
+    ]));
+    try {
+      const loadSrc = (src: string) => {
+        for (const img of player.images) {
+          if (img._src === src && !img.complete) {
+            img.complete = true;
+            img.naturalWidth = 4;
+            img.naturalHeight = 4;
+            img.onload?.();
+          }
+        }
+      };
+      // F0: both ready
+      loadSrc('a0.png'); loadSrc('b0.png');
+      const play = document.getElementById('play') as HTMLButtonElement;
+      play.click(); // F0 displayed on both
+      // F1: only lane A ready; lane B undecoded
+      loadSrc('a1.png');
+      player.stepRaf(1000 / 24 + 2);
+      // Skip F2, land on F3 with neither ready
+      player.stepRaf(2 * 1000 / 24 + 2);
+      // F4: both ready
+      loadSrc('a4.png'); loadSrc('b4.png');
+      player.stepRaf(1000 / 24 + 2);
+      // F5: both ready -> finish
+      loadSrc('a5.png'); loadSrc('b5.png');
+      player.stepRaf(1000 / 24 + 2);
+      const text = player.readMetricsText();
+      // Lane A: F0, F1, F4, F5 displayed (4); F3 undecoded (1); F2 skipped (1) => 6/6.
+      // Lane B: F0, F4, F5 displayed (3); F1, F3 undecoded (2); F2 skipped (1) => 6/6.
+      // Simultaneous both-displayed: F0, F4, F5 => 3.
+      expect(text).toContain('实显 4 帧 · 跳 1 帧');
+      expect(text).toContain('未解 1 帧');
+      expect(text).toContain('双版同显 3 帧');
+      expect(text).toContain('原版 已备 2/6 实显 4/未解 1/跳 1');
+      expect(text).toContain('候选 已备 2/6 实显 3/未解 2/跳 1');
+    } finally {
+      player.cleanup();
+    }
+  });
+
+  it('shares identical frame images across lanes, pre-decodes a bounded window on play start, releases tail images outside the window, and skips redundant redraws', async () => {
+    const laneA = Array.from({ length: 40 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/f${i}.png`, region: null }));
+    const laneB = Array.from({ length: 40 }, (_, i) => ({ frameIndex: i, path: i === 5 ? '/tmp/out/b5.png' : `/tmp/out/f${i}.png`, region: null }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [
+      { label: '原版', audioPath: '/tmp/out/a.wav', frames: laneA },
+      { label: '候选', audioPath: '/tmp/out/b.wav', frames: laneB },
+    ]));
+    try {
+      // Unique shared images across lanes at initial mount (<= 5 distinct assigned).
+      expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+      const uniqueSrcs = new Set(player.images.map(img => img._src).filter(Boolean));
+      expect(player.images.filter(img => img._src !== null).length).toBe(uniqueSrcs.size);
+
+      player.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      const drawsBefore = player.drawImage.mock.calls.length;
+      play.click(); // eagerly warms bounded window while audio metadata is pending!
+      const assignedOnPlay = player.images.filter(img => img._src !== null).length;
+      expect(assignedOnPlay).toBeGreaterThan(5);
+      expect(assignedOnPlay).toBeLessThanOrEqual(20);
+      expect(player.images.filter(img => img.decodeCalls > 0).length).toBeGreaterThan(5);
+      // play.click() does not redraw the already-painted F0 on either lane,
+      // and a background onload must not trigger a redundant redraw either.
+      const afterStartDraws = player.drawImage.mock.calls.length;
+      expect(afterStartDraws).toBe(drawsBefore);
+      expect(drawsBefore).toBe(2);
+      const prefetched = player.images.find(img => img._src === 'f6.png');
+      expect(prefetched).toBeDefined();
+      prefetched!.complete = true;
+      prefetched!.naturalWidth = 4;
+      prefetched!.naturalHeight = 4;
+      prefetched!.onload?.();
+      expect(player.drawImage.mock.calls.length).toBe(afterStartDraws);
+      // Advancing playback releases frames behind the bounded sliding window.
+      player.audio.triggerMetadata();
+      player.audio.resolvePlay();
+      await Promise.resolve();
+      for (let step = 1; step <= 10; step++) {
+        player.audio._currentTime = step / 24;
+        player.stepRaf(1000 / 24 + 1);
+      }
+      expect(player.images.find(img => img._src === 'f0.png')).toBeUndefined();
+      expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(20);
+    } finally {
+      player.cleanup();
     }
   });
 });
