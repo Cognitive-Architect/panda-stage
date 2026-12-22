@@ -1,3 +1,7 @@
+import { handoffFixture } from '../helpers/propHandoffFixture';
+import { planPropHandoff } from '../../src/domain/services/PropHandoffService';
+import { clearGeneratedContactPass } from '../../src/domain/services/GeneratedContactPass';
+import { iterateScopedExportFrames } from '../../src/shared/export-types';
 import { expect, it } from 'vitest';
 import { evaluateShotAtTime, frameTimeMs, LayerMotionService, ProjectSchema, resolveLayerVisualParts, ShotService } from '../../src/domain';
 import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
@@ -5,6 +9,9 @@ import { pointThroughContactMatrix } from '../../src/domain/services/LayerContac
 import { planShotArtworkReturn, registerArtwork } from '../../src/domain/services/ShotArtworkReturnService';
 import { applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { separateArtworkOccurrence } from '../../src/domain/services/EditorialArtworkOccurrenceService';
+import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { buildProject, IDS } from './domain/testProject';
 
 const calibration = { original: [{ x: 20, y: 30 }, { x: 80, y: 30 }], replacement: [{ x: 90, y: 80 }, { x: 90, y: 110 }] } as Parameters<typeof registerArtwork>[2];
@@ -91,4 +98,86 @@ it('limits replacement to selected shots while preserving old copies and the sou
   expect(two.shots[0]).toEqual(one.shots[0]);
   expect(two.shots[2]).toEqual(multiple.shots[2]);
   expect(two.assets).toEqual(multiple.assets);
+});
+
+it('separates only the selected repeated occurrence, preserving the old artwork and the second grip on the export clock', () => {
+  const initial = setup();
+  const shot = initial.shots[0]!;
+  const sequenceId = crypto.randomUUID(), firstId = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const before = saveEditorialSequence(initial, { id: sequenceId, name: '两次出场', occurrences: [
+    { id: firstId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
+    { id: secondId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
+  ] });
+  expect(planShotArtworkReturn(before, input).rows.find(row => row.layerId === IDS.layerAsset)?.blocked).toContain('独立复制');
+  const separated = separateArtworkOccurrence(before, sequenceId, secondId);
+  expect(separated.shots.find(row => row.id === shot.id)).toEqual(shot);
+  const copied = separated.shots.find(row => row.id !== shot.id)!;
+  const prop = copied.layers.find(layer => layer.name === '道具')!;
+  const registered = planShotArtworkReturn(separated, { ...input, targets: [{ layerId: prop.id }] }, copied.id).project;
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(registered)));
+  const { spans } = editorialClock(editorialView(reopened, sequenceId));
+  expect(spans.map(span => span.occurrence?.id)).toEqual([firstId, secondId]);
+  expect(spans[0]!.shot).toEqual(shot);
+  const outputFrames = [...iterateScopedExportFrames(reopened, { kind: 'sequence', sequenceId }, 24)];
+  expect(new Set(outputFrames.map(frame => frame.shotId))).toEqual(new Set([shot.id, copied.id]));
+  expect(outputFrames.find(frame => frame.shotId === copied.id)?.shotLocalTimeMs).toBe(0);
+  const urls = Object.fromEntries(reopened.assets.map(asset => [asset.id, 'memory:' + asset.id]));
+  for (const frame of [2, 5, 10, 15]) {
+    const a = evaluateShotAtTime(spans[0]!.shot, frameTimeMs(frame), reopened);
+    const b = evaluateShotAtTime(spans[1]!.shot, frameTimeMs(frame), reopened);
+    const first = a.layers.find(layer => layer.id === IDS.layerAsset)!;
+    const second = b.layers.find(layer => layer.id === prop.id)!;
+    expect(evaluatedLayerWorldMatrix(second)).toEqual(evaluatedLayerWorldMatrix(first));
+    const firstPart = buildStageRenderModel(reopened, a, urls).layers.find(layer => layer.id === IDS.layerAsset)!.parts[0]!;
+    const secondPart = buildStageRenderModel(reopened, b, urls).layers.find(layer => layer.id === prop.id)!.parts[0]!;
+    expect(firstPart.asset.id).toBe(IDS.assetBg);
+    expect(secondPart.asset.id).toBe(replacementId);
+    expect(secondPart.render.rotationDeg).toBeCloseTo(-90);
+  }
+});
+
+it('retains a local generated handoff and its editable rollback receipt on the separated occurrence', () => {
+  const { project, shotId, input: handoff } = handoffFixture();
+  const original = planPropHandoff(project, shotId, handoff).project;
+  const shot = original.shots.find(row => row.id === shotId)!;
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID();
+  const repeated = saveEditorialSequence(original, { id: sequenceId, name: '道具交接重用', occurrences: [
+    { id: crypto.randomUUID(), shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+    { id: occurrenceId, shotId, sourceInMs: 0, sourceOutMs: shot.durationMs },
+  ] });
+  const separated = separateArtworkOccurrence(repeated, sequenceId, occurrenceId);
+  const copy = separated.shots.find(row => row.id !== shotId)!;
+  const oldProp = shot.layers.find(row => row.id === handoff.propId)!;
+  const prop = copy.layers[shot.layers.indexOf(oldProp)]!;
+  const pass = prop.contactPasses![0]!;
+  expect(pass).toMatchObject({ kind: 'handoff', shotId: copy.id, layerId: prop.id,
+    handoffTiming: { flightEndFrame: handoff.flightEndFrame } });
+  expect(pass.handoffTiming!.first.actorId).not.toBe(handoff.first.actorId);
+  const cleared = clearGeneratedContactPass(separated, pass);
+  expect(cleared.shots.find(row => row.id === shotId)).toEqual(shot);
+  expect(cleared.shots.find(row => row.id === copy.id)!.layers.find(row => row.id === prop.id)!.contactPasses).toBeUndefined();
+});
+
+it('does not quantize chosen or unchosen markers on slow and reversed occurrences when only the shot identity changes', () => {
+  const project = setup();
+  const shot = project.shots[0]!;
+  const sequenceId = crypto.randomUUID(), firstId = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const firstDuration = shot.durationMs * 2;
+  const before = saveEditorialSequence(project, { id: sequenceId, name: '半速倒放', occurrences: [
+    { id: firstId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs, rate: .5 },
+    { id: secondId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs, rate: .5, reverse: true },
+  ], markers: [
+    { id: crypto.randomUUID(), occurrenceId: firstId, label: '第一镜奇数毫秒', timeMs: 1 },
+    { id: crypto.randomUUID(), occurrenceId: secondId, label: '第二镜奇数毫秒', timeMs: firstDuration + 1 },
+    { id: crypto.randomUUID(), label: '作品时间', timeMs: firstDuration + 3 },
+  ], range: { startMs: 1, endMs: firstDuration + 3 } });
+  const after = separateArtworkOccurrence(before, sequenceId, secondId);
+  const oldSequence = before.editorialSequences![0]!, nextSequence = after.editorialSequences![0]!;
+  expect(nextSequence).toEqual({ ...oldSequence, occurrences: [oldSequence.occurrences[0], {
+    ...oldSequence.occurrences[1], shotId: nextSequence.occurrences[1]!.shotId,
+  }] });
+  expect(nextSequence.occurrences[1]!.shotId).not.toBe(shot.id);
+  const clock = (model: typeof before) => editorialClock(editorialView(model, sequenceId)).spans
+    .map(({ shot, occurrence, ...timing }) => { void shot; return { ...timing, occurrenceId: occurrence?.id }; });
+  expect(clock(after)).toEqual(clock(before));
 });

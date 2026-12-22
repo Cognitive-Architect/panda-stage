@@ -1,3 +1,4 @@
+import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -210,6 +211,46 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(await wire({ kind: 'reverse', reviewId: calibratedReceipt.data.directorReviewId, operationId: randomUUID(),
       groups: [{ shotId: first.id, kind: 'content' }] }, false, 'director.review')).toMatchObject({ ok: true, data: { status: 'reversed', changed: true } });
     expect(editor.getSnapshot()!.project.shots).toEqual(beforeRegistration.shots);
+    // Repeated editorial use: explicitly separate only the second occurrence,
+    // then use the same Main-backed artwork custody, preview and adoption.
+    const sequenceId = randomUUID(), firstOccurrence = randomUUID(), secondOccurrence = randomUUID();
+    const originalProject = editor.getSnapshot()!.project;
+    expect(await wire({ kind: 'save', sequence: { id: sequenceId, name: '重复画稿', occurrences: [
+      { id: firstOccurrence, shotId: first.id, sourceInMs: 0, sourceOutMs: first.durationMs },
+      { id: secondOccurrence, shotId: first.id, sourceInMs: 0, sourceOutMs: first.durationMs },
+    ] } }, false, 'editorial.sequence')).toMatchObject({ ok: true });
+    const repeated = editor.getSnapshot()!.project;
+    const blockedRepeated = await wire({ kind: 'artwork-return-impact', input: { originalAssetId: propAssetId, replacementAssetId: padded, calibration: calibratedInput.calibration } });
+    expect(blockedRepeated.data.rows.find((row: { layerId: string }) => row.layerId === prop.id).blocked).toContain('独立复制');
+    const isolation = await wire({ kind: 'separate-artwork-occurrence', sequenceId, occurrenceId: secondOccurrence }, false, 'editorial.sequence');
+    expect(isolation).toMatchObject({ ok: true, data: { shotId: expect.any(String) } });
+    const copyId = isolation.data.shotId;
+    const isolated = editor.getSnapshot()!.project;
+    const copy = isolated.shots.find(shot => shot.id === copyId)!;
+    const copyProp = copy.layers.find(layer => layer.name === prop.name)!;
+    const rehearsal = await wire({ kind: 'start', shotIds: [copyId], goal: '仅第二次出场校准', variants: [{ label: '新稿', operations: [
+      { name: 'shot.artwork-return', shotId: copyId, input: { ...calibratedInput, targets: [{ layerId: copyProp.id }] } },
+    ] }] });
+    const candidateId = rehearsal.data.candidates[1].id;
+    expect(await wire({ kind: 'confirm', setId: rehearsal.data.setId, candidateId })).toMatchObject({ ok: true, data: { changed: true } });
+    const adoptedOccurrence = editor.getSnapshot()!.project;
+    const checkOccurrences = (project: typeof adoptedOccurrence) => {
+      const { spans } = editorialClock(editorialView(project, sequenceId));
+      expect(spans[0]!.shot).toEqual(repeated.shots[0]);
+      expect(spans[1]!.shot.layers.find(row => row.id === copyProp.id)?.source).toEqual(previewProp.source);
+      expect(spans.map(span => span.occurrence?.id)).toEqual([firstOccurrence, secondOccurrence]);
+    };
+    checkOccurrences(adoptedOccurrence);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(isolated);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(repeated);
+    await projects.save(root, adoptedOccurrence);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    checkOccurrences(editor.getSnapshot()!.project);
+    // Continue the pre-existing independent media-retention test from its original state.
+    await projects.save(root, originalProject);
+    editor.open(root, (await projects.openReadOnly(root)).project);
     // Use the production socket and Main's two-phase retention, not a renderer-only confirm.
     const initial = editor.getSnapshot()!;
     const set = randomUUID();

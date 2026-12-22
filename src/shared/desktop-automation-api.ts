@@ -1393,6 +1393,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('references'), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('rebind'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), shotId: z.uuid(),
       allowCrosscutVoiceTrim: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('separate-artwork-occurrence'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
+      allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('locate'), sequenceId: z.uuid(), timeMs: TimeMsSchema, jump: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('play'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema }),
   ]) }),

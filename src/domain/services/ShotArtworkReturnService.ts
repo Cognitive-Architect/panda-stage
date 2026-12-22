@@ -91,7 +91,7 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
     if (shotId && shot.id !== shotId) continue;
     const shotBlock = artworkReturnShotBlock(project, shot) ?? (input.calibration &&
       ((project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id)).length > 1 ||
-        project.shotTakes?.some(set => set.shotId === shot.id)) ? '此源镜头有多次出场或独立演法；请先留出独立出场，再校准新画稿' : undefined);
+        project.shotTakes?.some(set => set.shotId === shot.id)) ? '此源镜头有多次出场或独立演法；请先在作品序列为此出场独立复制，再校准新画稿' : undefined);
     for (const layer of shot.layers) {
       const owner = { shotId: shot.id, shotName: shot.name, layerId: layer.id };
       const layerBlock = shotBlock ?? (layer.locked ? '已锁定' : undefined);

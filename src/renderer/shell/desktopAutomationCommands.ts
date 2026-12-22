@@ -1,3 +1,4 @@
+import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
 import { planCrowdReaction } from '../../domain/actions/crowd-reaction';
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
@@ -1187,6 +1188,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const next = action.kind === 'save' ? saveEditorialSequence(project, action.sequence)
         : action.kind === 'select' ? switchEditorialSequence(project, action.sequenceId)
         : action.kind === 'rebind' ? rebindEditorialOccurrence(project, action.sequenceId, action.occurrenceId, action.shotId)
+        : action.kind === 'separate-artwork-occurrence' ? separateArtworkOccurrence(project, action.sequenceId, action.occurrenceId)
         : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
       const preservedVoice = action.kind === 'occurrences' && action.preserveVoice
         ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
@@ -1196,7 +1198,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         if (refusal) return refusal;
       }
       editorProjectStore.editProject(() => next, '编辑作品序列');
-      return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });
+      return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }), ...(action.kind === 'separate-artwork-occurrence' && {
+        shotId: next.editorialSequences?.find(row => row.id === action.sequenceId)?.occurrences.find(row => row.id === action.occurrenceId)?.shotId }) });
     }
     if (command.name === 'storyboard') {
       const { action } = command;
