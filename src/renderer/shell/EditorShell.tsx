@@ -2688,7 +2688,9 @@ export function EditorShell(): React.JSX.Element {
   const openDraftPreview = (draft: Project, startMs = 0, fullProject = false, paused = false): void => {
     const shotId = shotStore.getCurrentShotId();
     if (fullProject && shotId) {
-      openGenesisPreview.current(draft, shotId, 'project');
+      openGenesisPreview.current(draft, shotId, 'project', {
+        width: draft.width, height: draft.height, fit: 'contain', startTimeMs: startMs,
+      });
       return;
     }
     if (productPreviewOpenRef.current) return;
@@ -4345,6 +4347,7 @@ export function EditorShell(): React.JSX.Element {
                           <NativeGraphicDrawingControls disabled={productPreviewOpen || editorPlaybackActive || assemblyActive} />
                         </div>
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
+                          onPreviewDraft={openDraftPreview}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}
                           autoCameraEnabled={autoCameraEnabled}

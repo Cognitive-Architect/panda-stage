@@ -7,6 +7,7 @@ import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { reviewPosition } from '../../domain/services/ReviewMarkService';
+import { describeStageLayerTarget, resolveStagePickStack } from '../../domain/services/StagePickService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
@@ -31,7 +32,6 @@ import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { createProductionCastingSearch } from '../../domain/scene/productionCastingCandidates';
 import { inspectProductionSceneNeeds } from '../../domain/scene/productionSceneNeeds';
-import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { isDesktopAutomationPaused } from './desktopAutomationPause';
@@ -428,6 +428,22 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     case 'bone-motion':
       try { return ok(readNodeMotion(project, target)); }
       catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Node unavailable.' }; }
+    case 'stage-pick': {
+      try {
+        const result = resolveStagePickStack({
+          project,
+          shotId: target.shotId,
+          timeMs: target.timeMs,
+          point: target.point,
+          throughCamera: target.throughCamera,
+          location: { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId },
+          includeBackground: target.includeBackground,
+        });
+        return ok({ ...result });
+      } catch (error) {
+        return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : '无法定位舞台点选对象。' };
+      }
+    }
     case 'review-marks': {
       const shot = project.shots.find(row => row.id === target.shotId);
       if (!shot) return { ok: false, code: 'NOT_FOUND', message: '找不到批注所属镜头。' };
@@ -719,16 +735,56 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
   if (target.timeMs === undefined) return ok({ shotId: shot.id, object });
   try {
-    const evaluated = evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), id, target.timeMs);
-    if (!evaluated) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the evaluated Shot.' };
-    const { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, characterBonePose,
-      effectiveCameraSpace, assetId } = evaluated.layer;
-    const { timeMs } = evaluated;
-    return ok({ shotId: shot.id, object: { ...object, timeDomain: 'shot-local', timeMs,
-      evaluated: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, assetId,
-        ...(characterBonePose ? { characterBonePose } : {}), cameraSpace: effectiveCameraSpace ?? 'world' } },
-    camera: prepareShotCamera(project, shot, 'static')(timeMs) ?? null });
-  } catch {
-    return { ok: false, code: 'COMMAND_FAILED', message: 'Could not evaluate the requested Shot and time.' };
+    const { layer: resolvedLayer, evaluated, camera, description: pickInfo } = describeStageLayerTarget({
+      project,
+      shotId: shot.id,
+      layerId: id,
+      timeMs: target.timeMs,
+      throughCamera: target.throughCamera ?? true,
+      location: { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId },
+    });
+    const { x: ex, y: ey, scaleX: esx, scaleY: esy, rotationDeg: erot, flipX: eflip, opacity: eop, visible: evis,
+      currentExpressionId, characterBonePose, effectiveCameraSpace, assetId } = evaluated;
+    const resolvedSource = resolvedLayer.source;
+    return ok({ shotId: shot.id, object: {
+      id: resolvedLayer.id,
+      name: resolvedLayer.name,
+      source: resolvedSource,
+      parentLayerId: resolvedLayer.parentLayerId ?? null,
+      placeholder: resolvedLayer.visualPlaceholder === true,
+      locked: resolvedLayer.locked,
+      motionTrackCount: resolvedLayer.shotMotion?.tracks.length ?? 0,
+      ...(resolvedSource.kind === 'animation' ? {
+        animationPlayback: resolvedLayer.animationPlayback,
+        startTimeMs: resolvedLayer.startTimeMs,
+        animationFirstFrame: resolvedLayer.animationFirstFrame,
+        animationSourceRange: resolvedLayer.animationSourceRange,
+      } : {}),
+      authored: {
+        x: resolvedLayer.x, y: resolvedLayer.y, scaleX: resolvedLayer.scaleX, scaleY: resolvedLayer.scaleY,
+        rotationDeg: resolvedLayer.rotationDeg, flipX: resolvedLayer.flipX, opacity: resolvedLayer.opacity, visible: resolvedLayer.visible,
+      },
+      timeDomain: 'shot-local', timeMs: target.timeMs,
+      evaluated: { x: ex, y: ey, scaleX: esx, scaleY: esy, rotationDeg: erot, flipX: eflip, opacity: eop, visible: evis,
+        currentExpressionId, assetId, ...(characterBonePose ? { characterBonePose } : {}),
+        cameraSpace: effectiveCameraSpace ?? 'world' },
+      pick: {
+        frame: pickInfo.frame,
+        duplicateNameCount: pickInfo.duplicateNameCount,
+        ...(pickInfo.occurrence ? { occurrence: pickInfo.occurrence } : {}),
+        parentSpaceUnavailable: pickInfo.parentSpaceUnavailable,
+        worldMatrix: pickInfo.worldMatrix,
+        parentSpace: pickInfo.parentSpace,
+        editablePivot: pickInfo.editablePivot,
+        editable: pickInfo.editable,
+        blockedReasons: pickInfo.blockedReasons,
+        missingAssetIds: pickInfo.missingAssetIds,
+        availableEdits: pickInfo.availableEdits,
+        editableAlternatives: pickInfo.editableAlternatives,
+      } },
+    camera: camera ?? null });
+  } catch (error) {
+    return { ok: false, code: 'COMMAND_FAILED',
+      message: error instanceof Error ? error.message : 'Could not evaluate the requested Shot and time.' };
   }
 }

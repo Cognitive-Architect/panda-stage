@@ -80,8 +80,51 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
       return !!next && (stableReceiptJson(prior) === stableReceiptJson(next) || exclusive(prior) && exclusive(next));
     });
   };
-  // Only event/marker/audio timing for this slice; separate layer/attachment/camera work has its own scope.
-  if (stableReceiptJson(alternate.layers) !== stableReceiptJson(span.shot.layers) ||
+  const hasIncomingOverlap = soleStart > span.startMs;
+  const hasOutgoingOverlap = soleEnd < span.endMs;
+  const timeInExclusive = (timeMs: number) => timeMs >= sourceMin && timeMs < sourceMax;
+  const layersSafe = (before: readonly Layer[], after: readonly Layer[]) => {
+    if (before.length !== after.length) return false;
+    return before.every((prior, index) => {
+      const next = after[index]!;
+      if (prior.id !== next.id) return false;
+      if (stableReceiptJson(prior) === stableReceiptJson(next)) return true;
+      // Keep startTimeMs, static transforms, parent/attachments, and all key values unchanged;
+      // only allow pure shotMotion key-time shifts whose adjacent segments stay off transition overlaps.
+      if (prior.startTimeMs !== next.startTimeMs) return false;
+      const stripTime = (layer: Layer) => ({
+        ...layer,
+        shotMotion: layer.shotMotion
+          ? {
+              ...layer.shotMotion,
+              tracks: layer.shotMotion.tracks.map(track => ({
+                ...track,
+                keys: track.keys.map(key => ({ ...key, timeMs: 0 })),
+              })),
+            }
+          : undefined,
+      });
+      if (stableReceiptJson(stripTime(prior)) !== stableReceiptJson(stripTime(next))) return false;
+      const priorTracks = prior.shotMotion?.tracks ?? [];
+      const nextTracks = next.shotMotion?.tracks ?? [];
+      return priorTracks.every((track, t) => {
+        const nextTrack = nextTracks[t]!;
+        return track.keys.every((key, k) => {
+          const nextKey = nextTrack.keys[k]!;
+          if (key.timeMs === nextKey.timeMs) return true;
+          if (!timeInExclusive(key.timeMs) || !timeInExclusive(nextKey.timeMs)) return false;
+          const prevKey = track.keys[k - 1];
+          const followKey = track.keys[k + 1];
+          if (hasIncomingOverlap && prevKey && prevKey.timeMs < sourceMin && prevKey.interpolationToNext !== 'step') return false;
+          if (hasOutgoingOverlap && followKey && followKey.timeMs >= sourceMax && key.interpolationToNext !== 'step') return false;
+          return true;
+        });
+      });
+    });
+  };
+  // Allow pure motion key-time shifts strictly isolated from transition overlaps;
+  // static transforms, attachments, parentKeys and camera changes keep their own scope.
+  if (!layersSafe(span.shot.layers, alternate.layers) ||
       stableReceiptJson(alternate.camera) !== stableReceiptJson(span.shot.camera) ||
       !windowsSafe(span.shot.timelineEvents, alternate.timelineEvents) || !windowsSafe(span.shot.audioClips, alternate.audioClips))
     throw new Error('关联内容越过裁切／转场独占范围，或需单独调整图层、挂接或相机；原演法保留。');

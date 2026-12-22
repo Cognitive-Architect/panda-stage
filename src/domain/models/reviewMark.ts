@@ -13,6 +13,7 @@ export const ReviewMarkSchema = z.strictObject({
   text: z.string().trim().max(500).optional(),
   camera: z.boolean().optional(),
   target: z.strictObject({ layerId: IdSchema, name: z.string(), position: point }).optional(),
+  occurrence: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional() }).optional(),
 }).refine(mark => !mark.range || mark.range.startMs <= mark.timeMs && mark.timeMs < mark.range.endMs);
 
 export type ReviewMark = z.infer<typeof ReviewMarkSchema>;

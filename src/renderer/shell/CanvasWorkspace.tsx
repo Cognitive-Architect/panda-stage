@@ -1,3 +1,4 @@
+import type { Project } from '../../domain';
 import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
 import type { StaticArrayStageDraft } from '../features/canvas/StaticArrayStageOverlay';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
@@ -18,6 +19,7 @@ export interface CanvasWorkspaceProps {
   showHeading?: boolean;
   showToolbar?: boolean;
   onCharacterPartSelected?: () => void;
+  onPreviewDraft?: (draft: Project, startMs?: number, fullProject?: boolean, paused?: boolean) => void;
 }
 
 /**
@@ -40,6 +42,7 @@ export function CanvasWorkspace({
   autoCameraEnabled,
   showToolbar = true,
   onCharacterPartSelected,
+  onPreviewDraft,
 }: CanvasWorkspaceProps = {}): React.JSX.Element {
   return (
     <section
@@ -60,6 +63,7 @@ export function CanvasWorkspace({
         autoCameraEnabled={autoCameraEnabled}
         showToolbar={showToolbar}
         onCharacterPartSelected={onCharacterPartSelected}
+        onPreviewDraft={onPreviewDraft}
       />
     </section>
   );

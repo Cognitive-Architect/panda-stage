@@ -275,15 +275,13 @@ export function followEffectCues(previous: Project, edited: Project): Project {
       shot = { ...shot, layers: shot.layers.map(layer => {
         if (!layerIds.has(layer.id)) return layer;
         const oldLayer = old.layers.find(row => row.id === layer.id);
-        const launch = old.timelineEvents.find(row => eventIds.has(row.id) && row.layerId === layer.id &&
-          row.type === 'visibility' && row.visible)?.startMs;
         return { ...layer,
           ...(layer.startTimeMs === undefined ? {} : { startTimeMs: keep(layer.startTimeMs, oldLayer?.startTimeMs) }),
           ...(layer.shotMotion ? { shotMotion: { ...layer.shotMotion, tracks: layer.shotMotion.tracks.map(track => {
             const before = oldLayer?.shotMotion?.tracks.find(candidate => candidate.property === track.property &&
               JSON.stringify(candidate.target) === JSON.stringify(track.target));
             const keys = track.keys.map((key, i) => ({ ...key,
-              timeMs: key.timeMs === 0 && launch !== undefined && launch > 0 ? 0 : keep(key.timeMs, before?.keys[i]?.timeMs),
+              timeMs: key.timeMs === 0 ? 0 : keep(key.timeMs, before?.keys[i]?.timeMs),
             }));
             return { ...track, keys: [...new Map(keys.map(key => [key.timeMs, key])).values()] };
           }) } } : {}),

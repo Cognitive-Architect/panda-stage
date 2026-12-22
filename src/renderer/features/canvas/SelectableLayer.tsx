@@ -106,6 +106,8 @@ export interface SelectionClickModifiers {
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
   readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+  readonly source?: 'drag-start';
 }
 
 export interface SelectableLayerProps {
@@ -172,11 +174,12 @@ function extractSelectionModifiers(
 ): SelectionClickModifiers | undefined {
   const evt = event.evt;
   if (!evt || !('ctrlKey' in evt)) return undefined;
-  if (!evt.ctrlKey && !evt.metaKey && !evt.shiftKey) return undefined;
+  if (!evt.ctrlKey && !evt.metaKey && !evt.shiftKey && !evt.altKey) return undefined;
   return {
     ctrlKey: evt.ctrlKey,
     metaKey: evt.metaKey,
     shiftKey: evt.shiftKey,
+    altKey: evt.altKey,
   };
 }
 
@@ -744,7 +747,7 @@ export function SelectableLayer({
         if (gesture && event.target !== nodeRef.current) return;
         if (gesture) gesture.current = { node: event.target, kind: 'drag', cancelled: false };
         event.cancelBubble = true;
-        onSelect(layer.id);
+        onSelect(layer.id, undefined, { source: 'drag-start' });
       }}
       onClick={(event) =>
         stopAndSelect(event, layer.id, onSelect)

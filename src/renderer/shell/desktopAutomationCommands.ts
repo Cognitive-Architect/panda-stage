@@ -56,6 +56,7 @@ import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
+import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -214,7 +215,9 @@ function isSharedAuthoringEdit(operation: { name: string }): operation is Shared
 function applySharedAuthoringEdit(project: Project, operation: SharedAuthoringEdit): { project: Project; label: string; value: Record<string, unknown> } {
   const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
   if (operation.name === 'asset.edit') return applyDesktopAssetEdit(project, operation.edit, checkAsset);
-  if (operation.name === 'layer.keyframe') return applyDesktopLayerKeyframe(project, operation);
+  if (operation.name === 'layer.keyframe') {
+    return applyDesktopLayerKeyframe(project, operation, { instanceId: editorProjectStore.getProjectInstanceId() ?? 0 });
+  }
   return applyDesktopCharacterEdit(project, operation, checkAsset);
 }
 
@@ -1716,6 +1719,39 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { changed: wouldChange, ...receipt } = plan.receipt;
       return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
         ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
+    }
+    if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {
+      const plan = planReviewDelayRework(current.project, {
+        shotId: command.shotId,
+        markId: command.markId,
+        textOverride: command.textOverride,
+        deltaFrames: command.deltaFrames,
+        cueId: command.cueId,
+        audioPolicy: command.audioPolicy,
+        standaloneAudioMove: command.standaloneAudioMove,
+        location: command.sequenceId || command.occurrenceId
+          ? { sequenceId: command.sequenceId, occurrenceId: command.occurrenceId }
+          : undefined,
+      });
+      const { project: candidate, ...receipt } = plan;
+      if (command.name === 'review.rework.apply') {
+        if (plan.status !== 'ready') {
+          return fail('COMMAND_FAILED', plan.conflicts[0]?.message ?? '批注返工存在冲突，未写入工程。');
+        }
+        if (candidate !== current.project) {
+          editorProjectStore.editProject(() => candidate, '按批注采纳局部改时');
+        }
+        return outcome(current.revision, { command: command.name, ...receipt, changed: candidate !== current.project });
+      }
+      const fullProject = plan.adjacentContext.fullProjectPreview;
+      const previewed = command.previewInEditor && plan.status === 'ready'
+        ? previewDraft(candidate, command.shotId, fullProject ? 'project' : 'shot', {
+          width: candidate.width, height: candidate.height, fit: 'contain',
+          startTimeMs: fullProject ? plan.adjacentContext.projectPreviewStartMs : plan.adjacentContext.previewWindow.startMs,
+        })
+        : undefined;
+      return outcome(current.revision, { command: command.name, ...receipt, wouldChange: candidate !== current.project,
+        ...(previewed !== undefined ? { previewed } : {}) });
     }
     if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {
       const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs, command.audioPolicy);
