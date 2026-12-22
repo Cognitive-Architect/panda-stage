@@ -326,9 +326,19 @@ it('distinguishes missing writes, omitted old actions and unreadable rows from a
     expect(host.textContent).toContain('无法读取');
     expect(host.textContent).toContain('仍可取回');
     expect(host.textContent).not.toContain('本页没有');
+    expect(host.textContent).toContain('工程已保存');
+    await act(async () => editorProjectStore.updateProject({
+      ...project, name: '继续编辑还未保存',
+    }, '继续编辑'));
+    const dirtySnapshot = editorProjectStore.getSnapshot()!;
+    expect(dirtySnapshot.dirty).toBe(true);
+    await act(async () => root.render(createElement(DirectorSelectionHistory, { session, revision: dirtySnapshot.revision, shotId,
+      receiptChecks: createDirectorReceiptChecks(session.instanceId), blocked: false })));
+    expect(host.textContent).toContain('上次工程保存成功，当前有未保存修改');
     await click('重试补存动作');
     expect(host.textContent).not.toContain('尚未写入');
     expect(host.textContent).toContain('无法读取');
-    expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
+    expect(editorProjectStore.getSnapshot()).toBe(dirtySnapshot);
+    expect(editorProjectStore.getSnapshot()!.dirty).toBe(true);
   } finally { await act(async () => root.unmount()); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

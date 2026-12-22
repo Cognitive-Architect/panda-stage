@@ -234,7 +234,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
               : review.revisionOf?.kind === 'reverse' ? '预览恢复' : '预览撤回'}</Button>}
       </div>)}
       {tab === 'saved' && historyIssue && <>
-        {historyIssue.pending > 0 && <div role="status">本镜有 {historyIssue.pending} 条旧动作尚未写入；工程已保存。
+        {historyIssue.pending > 0 && <div role="status">本镜有 {historyIssue.pending} 条旧动作尚未写入；{projectDirty ? '上次工程保存成功，当前有未保存修改。' : '工程已保存。'}
           <Button variant="secondary" disabled={blocked || pending} onClick={retrySaved}>重试补存动作</Button>
           <p>请在退出软件前检查磁盘和目录权限并补存。</p>
         </div>}
