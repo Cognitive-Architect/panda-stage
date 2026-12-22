@@ -1466,7 +1466,7 @@ it('seeks into a reversed composition voice using the same source and rate as pl
 it('schedules a candidate clap on its proposed clock, keeping the trimmed 200ms silence and cancelling queued playback', async () => {
   const project = buildAudioProject();
   const original = { ...project.shots[0]!.audioClips[0]!, role: 'sfx' as const, name: '掌声',
-    startMs: 500, endMs: 1300, offsetMs: 100 };
+    startMs: 2000, endMs: 3200, offsetMs: 100 };
   const context = new FakeContext();
   const waveform = new Float32Array(3000); waveform[300] = .8;
   context.decodeAudioData.mockImplementation(async () => ({ duration: 3, length: 3000, numberOfChannels: 1, sampleRate: 1000,
@@ -1478,11 +1478,11 @@ it('schedules a candidate clap on its proposed clock, keeping the trimmed 200ms 
   expect(sample).not.toBeNull();
   // The recording has a 200ms lead-in from its trimmed source offset, so
   // playback from .100 must include source .300 rather than a 120ms truncation.
-  const candidate = { ...original, startMs: 875, endMs: 1675 };
+  const candidate = { ...original, startMs: 2125, endMs: 3325 };
   const gesture = new AbortController();
-  await transport.auditionEditorWindow([{ samples: sample!, clip: candidate }], { startMs: 500, endMs: 1500 }, gesture.signal);
+  await transport.auditionEditorWindow([{ samples: sample!, clip: candidate }], { startMs: 1250, endMs: 3050 }, gesture.signal);
   expect(context.sources).toHaveLength(1);
-  expect(context.sources[0]!.start).toHaveBeenCalledWith(10.395, 0.1, 0.625);
+  expect(context.sources[0]!.start).toHaveBeenCalledWith(10.895, 0.1, 0.925);
   // The recorded source contains an impulse at 300ms. With 100ms source
   // trim this is a real 200ms lead-in; both audition timed windows reach it.
   const audibleAt = (source: typeof context.sources[number]) => {
@@ -1492,15 +1492,15 @@ it('schedules a candidate clap on its proposed clock, keeping the trimmed 200ms 
     expect(onset).toBe(200);
     return when + onset / 1000;
   };
-  expect(audibleAt(context.sources[0]!)).toBeCloseTo(10.595);
+  expect(audibleAt(context.sources[0]!)).toBeCloseTo(11.095);
 
   gesture.abort();
   expect(context.sources[0]!.stop).toHaveBeenCalledOnce();
   const next = new AbortController();
-  const earlier = { ...candidate, startMs: 625, endMs: 1425 };
-  await transport.auditionEditorWindow([{ samples: sample!, clip: earlier }], { startMs: 500, endMs: 1500 }, next.signal);
-  expect(context.sources[1]!.start).toHaveBeenCalledWith(10.145, 0.1, 0.8);
-  expect(audibleAt(context.sources[1]!)).toBeCloseTo(10.345);
+  const earlier = { ...candidate, startMs: 1750, endMs: 2950 };
+  await transport.auditionEditorWindow([{ samples: sample!, clip: earlier }], { startMs: 1250, endMs: 3050 }, next.signal);
+  expect(context.sources[1]!.start).toHaveBeenCalledWith(10.52, 0.1, 1.2);
+  expect(audibleAt(context.sources[1]!)).toBeCloseTo(10.72);
   next.abort(); lease.abort(); transport.dispose();
 });
 

@@ -861,14 +861,15 @@ it('scrubs the actual candidate SFX window, including trim and the fixed-pose cl
 
 it('keeps a single original-clock audition reference when fixed poses are distant, and refuses a candidate outside it', () => {
   const fixture = buildMixedProject();
-  let project = fixture.project;
+  let project = ProjectSchema.parse({ ...fixture.project,
+    shots: fixture.project.shots.map(shot => ({ ...shot, durationMs: 5000 })) });
   const motion = new LayerMotionService();
   for (const timeMs of [0, 2000, 3000]) {
     project = motion.applyKeys(project, { shotId: IDS.shot, layerId: fixture.propLayerId, timeMs },
       { 'transform.offsetY': timeMs / 10 });
   }
   project = new AudioClipService().create(project, { shotId: IDS.shot, assetId: AUDIO_ASSET_ID,
-    role: 'sfx', startMs: 2000, endMs: 2600, offsetMs: 100 });
+    role: 'sfx', startMs: 2000, endMs: 3200, offsetMs: 100 });
   const clip = project.shots[0]!.audioClips.find(row => row.role === 'sfx')!;
   const items: TimelineTimeSelectionRef[] = [
     { kind: 'property-key', layerId: fixture.propLayerId, target: { kind: 'layer', layerId: fixture.propLayerId },
@@ -876,9 +877,13 @@ it('keeps a single original-clock audition reference when fixed poses are distan
     { kind: 'clip', clipKind: 'sfx', clipId: clip.id },
   ];
   const early = previewMiddleBeat(project, IDS.shot, items, -250);
-  const late = previewMiddleBeat(project, IDS.shot, items, 250);
-  expect(early.soundWindow?.startMs).toBe(1250);
-  expect(late.soundWindow?.startMs).toBe(1250);
-  expect(late.soundWindow!.clips[0]!.startMs - early.soundWindow!.clips[0]!.startMs).toBe(500);
+  const late = previewMiddleBeat(project, IDS.shot, items, 125);
+  expect(early.soundWindow).toMatchObject({ startMs: 1250, endMs: 3050,
+    clips: [{ startMs: 1750, endMs: 2950, offsetMs: 100 }] });
+  expect(late.soundWindow).toMatchObject({ startMs: 1250, endMs: 3050,
+    clips: [{ startMs: 2125, endMs: 3325, offsetMs: 100 }] });
+  // The lead-in is included but the unrelated tail may be clipped by the mixer.
+  expect(late.soundWindow!.clips[0]!.startMs + 200).toBe(2325);
+  expect(late.soundWindow!.clips[0]!.startMs + 200).toBeLessThan(late.soundWindow!.endMs);
   expect(previewMiddleBeat(project, IDS.shot, items, -1000).soundWindow).toBeUndefined();
 });

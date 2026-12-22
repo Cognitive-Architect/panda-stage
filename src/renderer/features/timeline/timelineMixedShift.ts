@@ -369,10 +369,10 @@ export function previewMiddleBeat(project: Project, shotId: string, items: reado
     const startMs = Math.max(0, referenceMs, originalSoundMs - 750);
     const endMs = Math.min(next.durationMs, startMs + 1800);
     const clips = next.audioClips.filter(clip => plan.standaloneAudioClipIds.includes(clip.id));
-    // Do not hide a changed timing by clipping off its lead silence, or
-    // audition just an inaudible fragment of a late candidate.
-    const fits = clips.every(clip => clip.startMs >= startMs &&
-      Math.min(clip.endMs, clip.startMs + 1000) <= endMs) &&
+    // Keep every candidate's start (including its original lead silence)
+    // inside the fixed window. The shared audio scheduler already clips the
+    // tail to endMs; the clip length says nothing about where sound begins.
+    const fits = clips.every(clip => clip.startMs >= startMs && clip.startMs < endMs) &&
       moves.every(move => move.toTimeMs >= startMs && move.toTimeMs < endMs);
     if (fits && endMs > startMs && clips.length) soundWindow = { startMs, endMs, clips };
   }

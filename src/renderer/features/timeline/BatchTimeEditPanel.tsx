@@ -1317,7 +1317,8 @@ export function BatchTimeEditPanel({
         {middle.value.sound.map((row, index) => <div key={index}>随动 · {row.name} · {formatSeconds(row.fromMs)} → {formatSeconds(row.toMs)}
           {row.overlaps.length > 0 && <span role="status">；新增或增加重叠对白：{row.overlaps.join('、')}。可缩小偏移或取消选择此音效。</span>}</div>)}
         <div>未选配音、配乐、动作和其他镜头保持原位。拖动按候选时钟试听已载入的音效（保留留白）；完整声画用下方试播。</div>
-        {middle.value.soundWindow && <div>短试听（固定参考时钟）：{formatSeconds(middle.value.soundWindow.startMs)} – {formatSeconds(middle.value.soundWindow.endMs)}</div>}
+        {middle.value.soundWindow && <div>短试听（固定参考时钟）：{formatSeconds(middle.value.soundWindow.startMs)} – {formatSeconds(middle.value.soundWindow.endMs)}
+          {middle.value.sound.some(row => row.endMs > middle.value.soundWindow!.endMs) && '；超出范围的尾音仅在完整试播中播放。'}</div>}
         {!!middle.value.sound.length && !middle.value.soundWindow && <div role="status">候选超出固定短试听范围，无法比较相对落点；请缩小偏移或使用完整声画试播。</div>}
         {audition && <Button variant="secondary" disabled={!middle.value.plan.changed || suspended || !draftCurrent || dragMiddleMs !== null}
           onClick={() => {
