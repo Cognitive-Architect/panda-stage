@@ -30,6 +30,36 @@ async function fixture() {
   return { dir, root, source, retain, cache: new ExportCacheBudget(root) };
 }
 
+it('lets a short cut borrow only spare space and gives it back before evicting any image', () => {
+  const cache = new ExportVisualCache(8);
+  const pixels = new Uint8Array(4);
+  cache.retain('a', pixels);
+  expect(cache.rememberEdition(new Uint8Array(5))).toBe(false);
+  expect(cache.rememberEdition(new Uint8Array(4))).toBe(true);
+  cache.retain('b', pixels);
+  expect(cache.get('a')).toBe(pixels);
+  expect(cache.get('b')).toBe(pixels);
+  expect(cache.previousEdition).toBeUndefined();
+  cache.clear();
+  expect(cache.rememberEdition(new Uint8Array(8))).toBe(true);
+  cache.clear();
+  expect(cache.previousEdition).toBeUndefined();
+});
+
+it('rejects corrupted session bytes without replacing any existing delivery', async () => {
+  const { dir, source, retain } = await fixture();
+  const slot = await retain('track');
+  const expected = slot.verifiedDigest!;
+  const signal = new AbortController().signal;
+  const output = path.join(dir, 'new.mp4');
+  expect(await slot.restoreBytes(output, Buffer.from('fake'), expected, signal)).toBe(false);
+  await expect(stat(output)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await slot.restoreBytes(source, Buffer.from('fake'), expected, signal)).toBe(false);
+  expect(await readFile(source, 'utf8')).toBe('film');
+  expect(await slot.restoreBytes(output, Buffer.from('film'), expected, signal)).toBe(true);
+  expect(await readFile(output, 'utf8')).toBe('film');
+});
+
 it('restricts clear to the selected cache records and retains unknown names and the original file', async () => {
   const { root, cache, source, retain } = await fixture();
   const owner = cacheOwner('C:/film', 'one');

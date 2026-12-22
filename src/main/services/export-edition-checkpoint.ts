@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
 import type { FrozenExportInput } from './ExportPreparationService';
@@ -51,6 +51,24 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   // after successful delivery the complete edition replaces it.
   const soundtrackEntry = new EncodedExportCheckpoint(directory, 'aac-' + mixKey, undefined, owner);
   return {
+    key,
+    // Read only the private slot about to be replaced. Its receipt came
+    // from a successful delivery in this session, not from the marker.
+    async displaced(expected: string, limit: number) {
+      try {
+        const prior = await EncodedExportCheckpoint.inspect(directory, limit);
+        if (!prior || prior.owner !== owner || prior.digest !== expected || prior.key === key) return;
+        const file = await open(path.join(directory, 'silent.track'), 'r');
+        try {
+          const stat = await file.stat();
+          if (stat.dev !== prior.original.dev || stat.ino !== prior.original.ino || stat.size !== prior.size) return;
+          const bytes = Buffer.alloc(prior.size);
+          if ((await file.read(bytes)).bytesRead === prior.size) return { bytes, expiresAt: prior.expiresAt };
+        } finally { await file.close(); }
+      } catch { /* The existing segment path remains available. */ }
+    },
+    restoreBytes: (output: string, bytes: Uint8Array, expected: string, signal: AbortSignal) =>
+      entry.restoreBytes(output, bytes, expected, signal),
     get verifiedDigest() { return entry.verifiedDigest; },
     restore: (output: string, signal: AbortSignal) => entry.restore(output, signal, true),
     async restoreSoundtrack(file: string, signal: AbortSignal) {

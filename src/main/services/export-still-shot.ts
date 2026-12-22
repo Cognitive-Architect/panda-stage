@@ -36,11 +36,13 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 export class ExportVisualCache {
   private readonly rasters = new Map<string, Uint8Array>();
   private bytes = 0;
+  private edition?: Uint8Array;
 
   constructor(private readonly budget = MAX_RAW_EXPORT_FRAME_BYTES) {}
 
   clear() {
     this.rasters.clear();
+    this.edition = undefined;
     this.bytes = 0;
   }
 
@@ -52,6 +54,15 @@ export class ExportVisualCache {
     }
     return hit;
   }
+
+  /** A displaced MP4 may borrow unused space, never evict a raster. */
+  rememberEdition(bytes?: Uint8Array): boolean {
+    this.edition = bytes && this.bytes + bytes.byteLength <= this.budget &&
+      bytes.byteLength <= MAX_RAW_EXPORT_FRAME_BYTES && this.rasters.size < MAX_ENTRIES ? bytes : undefined;
+    return !!this.edition;
+  }
+
+  get previousEdition() { return this.edition; }
 
   retain(key: string, bytes: Uint8Array): void {
     if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
@@ -65,6 +76,9 @@ export class ExportVisualCache {
     }
     this.rasters.set(key, bytes);
     this.bytes += bytes.byteLength;
+    if (this.edition && (this.bytes + this.edition.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES)) {
+      this.edition = undefined;
+    }
   }
 
   publishTo(target: ExportVisualCache): void {

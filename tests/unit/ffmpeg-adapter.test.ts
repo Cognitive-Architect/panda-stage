@@ -128,6 +128,15 @@ describe('FFmpegAdapter', () => {
       probe: { frameCount: 1, audioCodecName: 'aac', audioSampleRate: 48000, width: 1280 },
       candidate: { starts: [0], rows: ['packet|0|-2000|1000|592|K__|CRC32:a08fb1ee', 'stream|h264|avc1|1/24000|CRC32:c59384f7'] },
     });
+    const moved = new FakeRunner([{ code: 0, signal: null, stderr: '', stdout: JSON.stringify({
+      streams: [streams[0], { ...streams[1], nb_read_frames: '2', nb_read_packets: '2', nb_frames: '2' }],
+      packets: [packet, { ...packet, pts: 1000, dts: -1000 }],
+    }) }]);
+    const shifted = await new FFmpegAdapter({ runner: moved }).checkMp4Revision(
+      'shifted.mp4', 2, 24, [0, 1], { rows: ['first', 'second', 'stream'], starts: [0] }, new AbortController().signal,
+    );
+    expect(shifted.probe?.frameCount).toBe(2);
+    expect(moved.calls).toHaveLength(1);
     for (const invalid of [
       await check(JSON.stringify({ streams, packets }), 'decode error'),
       await check(JSON.stringify({ streams: [streams[0], { ...streams[1], nb_read_frames: '0' }], packets })),
