@@ -301,6 +301,7 @@ export function editSceneCut(project: Project, raw: SceneCutEdit) {
 /** Preview-only candidate; sound remains on the original editorial schedule. */
 export function reanchorSceneCutToSound(project: Project, input: {
   sequenceId: string; occurrenceId: string; cutSourceTimeMs: number; soundAtMs: number;
+  soundId?: string; soundEdge?: 'start' | 'end';
   intent: 'hold' | 'sound-first' | 'picture-first';
 }) {
   const comparison = loadSceneCutComparison(project, input.sequenceId);
@@ -309,7 +310,9 @@ export function reanchorSceneCutToSound(project: Project, input: {
   const index = cuts.findIndex(row => row.sourceTimeMs === input.cutSourceTimeMs);
   const cut = cuts[index];
   const sound = editorialCameraSoundReferences(project, comparison.sourceSequenceId, input.occurrenceId)
-    .find(row => row.atMs === input.soundAtMs);
+    .find(row => row.atMs === input.soundAtMs &&
+      (input.soundId === undefined || row.id === input.soundId) &&
+      (input.soundEdge === undefined || row.edge === input.soundEdge));
   if (comparison.occurrenceId !== input.occurrenceId || !cut || !sound) throw new Error('所选切点或原声参照已变化，请重新选择。');
   const { span } = original;
   const sourceTimeMs = cameraCutRelativeToSound(sound.atMs, project.fps, span, input.intent, {

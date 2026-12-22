@@ -1,3 +1,4 @@
+import { occurrenceId as audioOccurrenceId } from '../composition-audio-occurrences';
 import type { Project } from '../models/project';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, resolveExportFrameAuthoringTime,
   resolveTimelineFrameTime } from '../timeline/frame-grid';
@@ -5,29 +6,74 @@ import { editorialClock, editorialView, type EditorialSpan } from './editorialCl
 import { editorialSourceTime } from './editorialTiming';
 import { selectExportAudioGroups } from './editorialMix';
 
-/** Scheduled clip starts, not detected beats or proof that an asset is audible. */
+export type CameraSoundReference = {
+  id: string; label: string; atMs: number; sourceTimeMs: number; edge: 'start' | 'end';
+};
+
+export function cameraSoundReferenceKey(reference: CameraSoundReference) {
+  return JSON.stringify([reference.id, reference.edge, reference.atMs]);
+}
+
+/** Scheduled entrances and dialogue exits, not detected beats or proof of audibility. */
 export function editorialCameraSoundReferences(project: Project, sequenceId: string, occurrenceId: string) {
   const view = editorialView(project, sequenceId);
-  const span = editorialClock(view).spans.find(item => item.occurrence?.id === occurrenceId);
+  const spans = editorialClock(view).spans;
+  const span = spans.find(item => item.occurrence?.id === occurrenceId);
   if (!span || span.reverse || span.occurrence?.exchange?.gap) return [];
-  const byTime = new Map<number, { id: string; label: string; atMs: number; sourceTimeMs: number }>();
-  for (const group of selectExportAudioGroups(view)) {
-    // The export mix may split a single scheduled occurrence at envelope
-    // limits. Those implementation boundaries are not new audio entrances.
-    const first = new Map<string, typeof group.clips[number]>();
-    for (const clip of group.clips) {
-      const id = clip.mixSourceClipId ?? clip.id;
-      if (clip.startMs < (first.get(id)?.startMs ?? Infinity)) first.set(id, clip);
-    }
-    for (const [id, clip] of first) {
-      const atMs = group.startMs + clip.startMs;
-      if (atMs <= span.startMs || atMs >= span.endMs || clip.volume <= 0 ||
-        clip.gainEnvelope?.every(point => point.gain === 0) || byTime.has(atMs)) continue;
-      const sourceTimeMs = span.sourceInMs + (atMs - span.startMs) * span.rate;
-      if (sourceTimeMs < span.sourceOutMs) byTime.set(atMs, { id, label: clip.name, atMs, sourceTimeMs });
+  const dialogueLabels = new Map<string, { label: string; first: boolean; last: boolean }>();
+  for (const item of spans) {
+    if (!item.occurrence) continue;
+    for (const line of item.shot.dialogues) {
+      if (!line.audioClipId) continue;
+      const speaker = project.characters.find(character => character.id === line.characterId)?.name ?? '旁白';
+      const clips = line.voiceSplice?.clips.map(clip => clip.id) ?? [line.audioClipId];
+      clips.forEach((id, index) => dialogueLabels.set(audioOccurrenceId(item.occurrence!.id, [], id), {
+        label: `${speaker}：${line.text.slice(0, 40)}`, first: index === 0, last: index === clips.length - 1,
+      }));
     }
   }
-  return [...byTime.values()].sort((a, b) => a.atMs - b.atMs).slice(0, 48);
+  const refs: CameraSoundReference[] = [];
+  for (const group of selectExportAudioGroups(view)) {
+    // Envelope splits are implementation boundaries, not new voice entrances or exits.
+    type Clip = typeof group.clips[number];
+    const intervals = new Map<string, { first: Clip; last: Clip }>();
+    for (const clip of group.clips) {
+      const id = clip.mixSourceClipId ?? clip.id;
+      const current = intervals.get(id);
+      if (!current) intervals.set(id, { first: clip, last: clip });
+      else {
+        if (clip.startMs < current.first.startMs) current.first = clip;
+        if (clip.endMs > current.last.endMs) current.last = clip;
+      }
+    }
+    const append = (id: string, clip: Clip, edge: CameraSoundReference['edge']) => {
+      const atMs = group.startMs + (edge === 'start' ? clip.startMs : clip.endMs);
+      if (atMs <= span.startMs || atMs >= span.endMs || clip.volume <= 0 ||
+        clip.gainEnvelope?.every(point => point.gain === 0)) return;
+      const sourceTimeMs = span.sourceInMs + (atMs - span.startMs) * span.rate;
+      const owner = dialogueLabels.get(id);
+      if (owner && !(edge === 'start' ? owner.first : owner.last)) return;
+      const label = owner?.label ?? clip.name;
+      if (sourceTimeMs < span.sourceOutMs) refs.push({ id, edge,
+        label: edge === 'end' ? label + ' · 录音出点' : label, atMs, sourceTimeMs });
+    };
+    for (const [id, interval] of intervals) {
+      append(id, interval.first, 'start');
+      if (interval.last.role === 'dialogue') append(id, interval.last, 'end');
+    }
+  }
+  refs.sort((a, b) => a.atMs - b.atMs);
+  const bounded = (edge: CameraSoundReference['edge']) => {
+    const candidates = refs.filter(ref => ref.edge === edge);
+    const seen = new Set<number>();
+    const primary: CameraSoundReference[] = [], simultaneous: CameraSoundReference[] = [];
+    for (const ref of candidates) {
+      (seen.has(ref.atMs) ? simultaneous : primary).push(ref);
+      seen.add(ref.atMs);
+    }
+    return [...primary, ...simultaneous].slice(0, 48);
+  };
+  return [...bounded('start'), ...bounded('end')].sort((a, b) => a.atMs - b.atMs);
 }
 
 /** Map visible editorial output frames to the formal native camera sampling clock. */
