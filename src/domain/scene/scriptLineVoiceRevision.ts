@@ -21,6 +21,26 @@ function getShot(project: Project, id: string): Shot { return project.shots.find
 function getLine(shot: Shot, id: string): Dialogue { return shot.dialogues.find(row => row.id === id)!; }
 function getClip(shot: Shot, line: Dialogue): AudioClip | undefined { return shot.audioClips.find(row => row.id === line.audioClipId); }
 
+/** Match the actual editorial take selection, not merely the source Shot ID.
+ * An unspecified take follows the active editor take, as in editorialClock. */
+export function describeScriptLineVoiceTarget(project: Project, shotId: string) {
+  const set = project.shotTakes?.find(row => row.shotId === shotId);
+  const editing = set?.takes.find(row => row.id === set.activeId);
+  const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
+    .filter(row => row.shotId === shotId).map(row => {
+      const selected = row.takeId === undefined ? editing : set?.takes.find(take => take.id === row.takeId);
+      return { sequenceId: sequence.id, sequenceName: sequence.name, occurrenceId: row.id,
+        takeId: selected?.id ?? row.takeId ?? null, takeName: selected?.name ?? (row.takeId ? '演法已失效' : '原镜头'),
+        matchesEditing: row.takeId === undefined || Boolean(selected && editing && selected.id === editing.id),
+        explicitlySelected: row.takeId !== undefined };
+    }));
+  const mismatches = occurrences.filter(row => !row.matchesEditing);
+  const switchTo = occurrences.length === 1 && mismatches.length === 1
+    ? set?.takes.find(row => row.id === mismatches[0]!.takeId) : undefined;
+  return { editingTakeId: editing?.id ?? null, editingTakeName: editing?.name ?? '原镜头', occurrences,
+    switchTo: switchTo ? { id: switchTo.id, name: switchTo.name } : null };
+}
+
 /** A whole-sentence replacement reuses the exact source-link and native binding
  * path. It never ripples another Dialogue, trims a new recording silently, or
  * claims that a candidate mouth draft has already been analyzed. */
@@ -50,6 +70,11 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   if (oldClip?.assetId === asset.id) common.push('请选择另一份录音。');
   if (recordingTiming.endMs > shot.durationMs) common.push('新录音超出镜头，不会延长镜头或移动其他镜头。');
   const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shotId));
+  const target = describeScriptLineVoiceTarget(project, shotId);
+  if (target.occurrences.some(row => !row.matchesEditing)) {
+    common.push(`当前编辑演法“${target.editingTakeName}”与实际作品出场不一致（${target.occurrences.filter(row => !row.matchesEditing)
+      .map(row => `${row.sequenceName} · ${row.takeName}`).join('、')}），请先切换到对应演法，再重新比较录音。`);
+  }
   if (occurrences.length > 1) common.push('镜头有多个作品出场，先选择独立演法，避免同时换录。');
   if (occurrences.some(row => recordingTiming.startMs < row.sourceInMs || recordingTiming.endMs > row.sourceOutMs))
     common.push('新录音超出当前作品出场范围，需先核对剪辑切点。');
@@ -110,7 +135,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       remainingSilenceMs: Math.max(0, dialogueTiming.endMs - recordingTiming.endMs), project: candidate };
   });
   return { sourceId: input.sourceId, shotId, dialogueId, currentText: line.text, newText: revision.impact.nextText,
-    baseProject: project, mouth, oldAssetId: oldClip?.assetId, assetId: asset.id,
+    baseProject: project, target, mouth, oldAssetId: oldClip?.assetId, assetId: asset.id,
     sourceStartMs, sourceEndMs, oldRecording, oldTiming, choices };
 }
 
@@ -118,7 +143,7 @@ export type ScriptLineVoiceRevisionPlan = ReturnType<typeof planScriptLineVoiceR
 
 export function describeScriptLineVoiceRevision(plan: ScriptLineVoiceRevisionPlan) {
   return { sourceId: plan.sourceId, shotId: plan.shotId, dialogueId: plan.dialogueId,
-    currentText: plan.currentText, newText: plan.newText, mouth: plan.mouth, oldAssetId: plan.oldAssetId, assetId: plan.assetId,
+    currentText: plan.currentText, newText: plan.newText, target: plan.target, mouth: plan.mouth, oldAssetId: plan.oldAssetId, assetId: plan.assetId,
     sourceStartMs: plan.sourceStartMs, sourceEndMs: plan.sourceEndMs, oldRecording: plan.oldRecording, oldTiming: plan.oldTiming,
     choices: plan.choices.map(({ project, ...choice }) => ({ ...choice, canApply: project !== null })) };
 }

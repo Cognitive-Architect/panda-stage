@@ -6,9 +6,11 @@ import { DialogueService, ProjectSchema, planScriptPerformance, type Project } f
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { ScriptLineVoiceRevisionControl } from '../../src/renderer/features/shots/ScriptLineVoiceRevisionControl';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { buildProject } from './domain/testProject';
 
-it('from the selected line compares the two timing choices, previews without a write and applies an exact chosen recording once', async () => {
+it.each([false,true])('from the selected line compares timing, previews without a write and applies an exact recording (takes: %s)', async (withTakes) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID();
   const base = buildProject();
@@ -21,8 +23,17 @@ it('from the selected line compares the two timing choices, previews without a w
   let voiced = service.setTiming(model, { shotId: shot.id, dialogueId: line!.id, startMs: 0, endMs: 1000 });
   voiced = service.setTiming(voiced, { shotId: shot.id, dialogueId: next!.id, startMs: 1200, endMs: 2000 });
   voiced = service.bindAudio(voiced, { shotId: shot.id, dialogueId: line!.id, assetId: old, sourceStartMs: 0, sourceEndMs: 500 });
+  let aId: string | undefined;
+  if (withTakes) {
+    voiced = editShotTake(voiced, shot.id, { kind: 'fork', name: 'B' });
+    aId = voiced.shotTakes![0]!.takes.find(row => row.id !== voiced.shotTakes![0]!.activeId)!.id;
+    const sequenceId = crypto.randomUUID();
+    voiced = ProjectSchema.parse({ ...voiced, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '正片', occurrences: [{ id: crypto.randomUUID(), shotId: shot.id,
+        takeId: aId, sourceInMs: 0, sourceOutMs: shot.durationMs }] }] });
+  }
   editor.open('C:/synthetic-voice-revision.pandastage', voiced);
-  const before = editor.getSnapshot()!;
+  let before = editor.getSnapshot()!;
   vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => ({ ok: true, status: 'ready', assetId,
     mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 })), cancelMouthPoseAnalysis: vi.fn(async () => undefined) } });
   const preview = vi.fn<(draft: Project) => boolean>(() => true);
@@ -41,6 +52,19 @@ it('from the selected line compares the two timing choices, previews without a w
   const click = async (name: string) => act(async () => { button(name).click(); });
   try {
     await act(() => root.render(createElement(Surface)));
+    if (withTakes) {
+      expect(rootNode.textContent).toContain('当前编辑演法：B');
+      expect(rootNode.textContent).toContain('正片 · 原版（与当前编辑不一致）');
+      await choose(short); await click('比较两种时段');
+      expect(button('听原版').disabled).toBe(true);
+      expect(button('试听保留版').disabled).toBe(true);
+      expect(button('采纳保留版').disabled).toBe(true);
+      expect(editor.getSnapshot()).toBe(before);
+      await click('切换至作品演法“原版”并重新核对');
+      before = editor.getSnapshot()!;
+      expect(before.project.shotTakes![0]!.activeId).toBe(aId);
+      expect(rootNode.textContent).toContain('当前编辑演法：原版');
+    }
     await choose(long); await click('比较两种时段');
     expect(rootNode.textContent).toContain('相邻对白：下一句。');
     expect(button('采纳保留版').disabled).toBe(true); expect(button('采纳调整版').disabled).toBe(true);
@@ -53,6 +77,7 @@ it('from the selected line compares the two timing choices, previews without a w
     await click('采纳保留版');
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[0]).toMatchObject({ text: '新句。', startMs: 0, endMs: 1000 });
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toEqual(before.project.shots[0]!.dialogues[1]);
-    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.history.getSnapshot().undoCount).toBe(withTakes ? 2 : 1);
+    if (withTakes) expect(editorialClock(editor.getSnapshot()!.project).spans[0]!.shot.audioClips[0]!.assetId).toBe(short);
   } finally { await act(() => root.unmount()); rootNode.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });

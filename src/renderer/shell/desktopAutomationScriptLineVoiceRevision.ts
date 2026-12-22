@@ -1,4 +1,5 @@
 import type { Project } from '../../domain';
+import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { applyMouthPoseDraft, selectMouthPoseGeneration } from '../../domain/services/mouthPoses';
@@ -59,7 +60,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   // cannot prove either original source path still has the accepted bytes.
   await verifyCurrentAudioPins(snapshot, pins, api, live);
   if (!live()) throw new Error('工程已变化，未采纳新录音。');
-  return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, mode, assetId: plan.assetId,
+  return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
     subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs }, mouth: plan.mouth, mouthPoseCount } };
 }
@@ -81,7 +82,7 @@ export async function executeDesktopScriptLineVoiceRevision(request: DesktopAuto
     const prepared = await prepareScriptLineVoiceCandidate(snapshot, command, command.mode, command.subtitleOpening, api, live, requestId);
     if (!live()) return { ok: false, code: 'REVISION_CONFLICT', message: '分析后工程已改变，未写入。' };
     if (command.name === 'dialogue.script-line.voice.preview') {
-      const { project } = prepared;
+      const project = preserveShotTakes(snapshot.project, prepared.project);
       if (!preview(project, command.shotId, 'shot', { width: project.width, height: project.height, fit: 'contain',
         startTimeMs: Math.max(0, prepared.receipt.recordingTiming.startMs - 250) })) return { ok: false, code: 'UNAVAILABLE', message: '关闭占用中的预览再试。' };
       return { ok: true, data: { ...prepared.receipt, changed: false, revision: snapshot.revision } };

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
-import { planScriptLineVoiceRevision, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
+import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
 import { prepareScriptLineVoiceCandidate, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
+import { editShotTake, preserveShotTakes } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import type { EditorialPreviewGeometry } from './GenesisScriptContext';
 
@@ -27,6 +28,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const busy = pending !== undefined && request.current === pending;
   const instance = editorProjectStore.getProjectInstanceId();
   const ready = plan?.snapshot === snapshot ? plan.result : undefined;
+  const target = describeScriptLineVoiceTarget(snapshot.project, shotId);
   const cancelRequest = useCallback(() => {
     const id = request.current;
     request.current = undefined;
@@ -54,7 +56,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
       if (adopt) {
         editorProjectStore.updateProject(prepared.project, '采纳单句改稿及录音');
         onAdopt();
-      } else if (!onPreview?.(prepared.project, shotId, 'shot', { width: prepared.project.width, height: prepared.project.height,
+      } else if (!onPreview?.(preserveShotTakes(snapshot.project, prepared.project), shotId, 'shot', { width: prepared.project.width, height: prepared.project.height,
         fit: 'contain', startTimeMs: Math.max(0, prepared.receipt.recordingTiming.startMs - 250) })) throw new Error('请先关闭当前预览。');
     } catch (failure) {
       if (live()) setError(failure instanceof Error ? failure.message : '新录音未应用。');
@@ -64,6 +66,20 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   }
   return <details>
     <summary>本句换录</summary>
+    <p>当前编辑演法：{target.editingTakeName}</p>
+    {target.occurrences.length > 0 && <ul className="auto-scene-issues">
+      {target.occurrences.map(row => <li key={row.sequenceId + ':' + row.occurrenceId}>
+        作品出场：{row.sequenceName} · {row.takeName}{row.matchesEditing ? '' : '（与当前编辑不一致）'}
+      </li>)}
+    </ul>}
+    {target.switchTo && <button type="button" disabled={disabled || busy} onClick={() => {
+      if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+      try {
+        const takeId = target.switchTo!.id;
+        editorProjectStore.editProject(project => editShotTake(project, shotId, { kind: 'switch', takeId }), '切换至实际作品出场演法');
+        onAdopt(); // Old impact no longer describes the newly selected take.
+      } catch (failure) { setError(failure instanceof Error ? failure.message : '无法切换演法。'); }
+    }}>切换至作品演法“{target.switchTo.name}”并重新核对</button>}
     <label>新录音<select aria-label="选择本句新录音" value={assetId} disabled={disabled || busy} onChange={event => { chooseAsset(event.target.value); setCropStart('0'); setCropEnd(''); setPlan(undefined); setError(''); }}>
       <option value="">从已导入录音选择</option>
       {assets.map(row => <option key={row.id} value={row.id}>{row.name} · {seconds(row.durationMs!)}</option>)}
@@ -80,7 +96,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较两种时段</button>
     {ready && <ul className="auto-scene-issues">
       <li>原对白 {span(ready.oldTiming)} · 原录音 {ready.oldAssetId ? span(ready.oldRecording) : '未录音'}
-        {onPreview && <button type="button" disabled={disabled || busy} onClick={() => {
+        {onPreview && <button type="button" disabled={disabled || busy || ready.target.occurrences.some(row => !row.matchesEditing)} onClick={() => {
           if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
           if (!onPreview(snapshot.project, shotId, 'shot', { width: snapshot.project.width, height: snapshot.project.height,
             fit: 'contain', startTimeMs: Math.max(0, ready.oldTiming.startMs - 250) })) setError('请先关闭当前预览。');
