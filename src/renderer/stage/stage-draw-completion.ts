@@ -12,3 +12,14 @@ export function drawStageLayersSynchronously(
   for (const layer of layers) layer.draw();
   return layers.length;
 }
+
+/** react-konva still queues a batch on prop changes with autoDrawEnabled off.
+ * Only the hidden synchronous layer has a capture owner for every draw. */
+export function ownSynchronousStageDraws<T extends { batchDraw(): T }>(layer: T): () => void {
+  const batchDraw = layer.batchDraw;
+  const deferToCapture = () => layer;
+  layer.batchDraw = deferToCapture;
+  return () => {
+    if (layer.batchDraw === deferToCapture) layer.batchDraw = batchDraw;
+  };
+}

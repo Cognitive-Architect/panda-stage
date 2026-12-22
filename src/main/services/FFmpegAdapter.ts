@@ -2012,13 +2012,17 @@ export class FFmpegAdapter {
         request.outputPath,
       ];
     }
+    const fixedPreset = request.independent && request.quality === 'standard' && request.videoBitrateKbps !== undefined;
+    // A short raw segment already has a bounded producer. Avoid a second
+    // asynchronous queue at its tail. Keep rate-control lookahead unchanged.
+    const x264Params = fixedPreset && request.rawVideo
+      ? 'open-gop=0:scenecut=0:sync-lookahead=0' : 'open-gop=0:scenecut=0';
     return [
       ...input,
       ...output,
       '-c:v',
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
-      ...(request.independent && request.quality === 'standard' && request.videoBitrateKbps !== undefined
-        ? ['-preset', 'faster'] : []),
+      ...(fixedPreset ? ['-preset', 'faster'] : []),
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),
@@ -2029,7 +2033,7 @@ export class FFmpegAdapter {
       '-r',
       String(request.fps),
       ...(request.independent ? ['-g', String(request.fps * 2), '-bf', request.reordered ? '3' : '0',
-        '-x264-params', 'open-gop=0:scenecut=0', '-video_track_timescale', String(request.fps * 1000)] : []),
+        '-x264-params', x264Params, '-video_track_timescale', String(request.fps * 1000)] : []),
       ...(webm ? [] : ['-movflags', '+faststart']),
       request.outputPath,
     ];

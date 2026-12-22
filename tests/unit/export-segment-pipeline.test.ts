@@ -61,8 +61,8 @@ it('renders the next segment while the last one drains, keeping at most two in f
   expect(run.finished).toEqual(['a', 'b', 'c', 'join', 'result']);
 });
 
-it('limits overlapping encoders when all three drawing windows are in use', async () => {
-  const run = exportSegments(undefined, () => 3);
+it.each([2, 3])('limits overlapping encoders with %i active drawing windows', async workers => {
+  const run = exportSegments(undefined, () => workers);
   await run.result;
   expect(run.peakEncoders()).toBe(1);
   // Verification and retention can still overlap the following encoder.

@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
 import { trackDrawingProgress } from './drawing-progress';
@@ -1860,6 +1861,11 @@ export class ExportService {
         }
       }
       this.throwIfCancelled(active);
+      const shortDelivery = record.totalFrames <= 5 * settings.fps;
+      // Leave capacity for sustained encoding on smaller machines. Full
+      // speed remains selectable and explicit worker settings take priority.
+      const startBalanced = !shortDelivery && availableParallelism() <= 8 &&
+        !(Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS) >= 3);
       const loadDrawing = (renderer = this.renderer) =>
         renderer.loadFormal!({
           jobId: active.jobId, project,
@@ -1877,7 +1883,8 @@ export class ExportService {
           segmentPreference !== '0' && adapter.encodeIndependentMp4Segment) {
         startingHelpers = startFrameHelpers({
           primary: this.renderer, signal, jobId: active.jobId, fps: settings.fps, remaining: record.totalFrames,
-          acquire: slot => this.drawingHelper?.(project, slot), load: loadDrawing,
+          acquire: slot => startBalanced && slot === 2 ? undefined : this.drawingHelper?.(project, slot),
+          load: loadDrawing,
         });
       }
       const prepareDrawing = async () => {
@@ -1945,7 +1952,6 @@ export class ExportService {
         renderedFrames = encoderInputFrames = 0;
         renderedByShot?.forEach((_, id) => renderedByShot.set(id, 0));
       };
-      const shortDelivery = record.totalFrames <= 5 * settings.fps;
       const renderAttempt = (segments?: {
         skip: (index: number) => Promise<boolean>;
         needsFrame: (index: number) => boolean;
@@ -1963,10 +1969,8 @@ export class ExportService {
         {
           frames: frames(),
           startingHelpers: segments ? startingHelpers : undefined,
-          // With two drawing windows and overlapping encoders, sustained
-          // preload readback raised peak commit. Keep the original transfer
-          // in that case and for routes outside independent MP4 delivery.
-          readCanvas: segments && !idle ? workers => shortDelivery || workers !== 2 : undefined,
+          readCanvas: !!segments && !idle,
+          startBalanced: !!segments && startBalanced,
           skipFrame: segments?.skip,
           // Straight cuts have no per-frame reuse. The helper loads the same
           // frozen sequence and resolves the occurrence at the new source time.
@@ -2614,7 +2618,8 @@ export class ExportService {
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       needsFrame?: (frameIndex: number) => boolean;
       startingHelpers?: ExportFrameLookahead;
-      readCanvas?: (workers: number) => boolean;
+      readCanvas?: boolean;
+      startBalanced?: boolean;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
   ): Promise<FrameExportMetrics> {
@@ -2684,8 +2689,8 @@ export class ExportService {
     const helperFor = (slot: 1 | 2) => project && schedule?.needsFrame && this.drawingHelper
       ? scheduleFrameHelper(() => this.drawingHelper?.(project, slot), this.renderer, config.fps) : undefined;
     let checkHelper = helperFor(1);
-    let checkExtra = helperFor(2);
-    let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] = 'full';
+    let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] = schedule?.startBalanced ? 'balanced' : 'full';
+    let checkExtra = mode === 'full' ? helperFor(2) : undefined;
     if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
     let lookahead = schedule?.startingHelpers;
     let rendererLoaded = schedule?.skipLoad === true;
@@ -2842,14 +2847,19 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          if (request.rgbaAttemptId && schedule?.readCanvas?.(workers)) request.readCanvas = true;
+          if (request.rgbaAttemptId && schedule?.readCanvas) request.readCanvas = true;
+          // Two adjacent future frames can share a pose that isn't cached
+          // yet. The ordered writer will reuse it, so don't queue it twice.
+          let predictedKey: string | undefined;
           const predict = (future: typeof nextFrame): ExportRenderFrameRequest | undefined => {
             if (!future || !('shotId' in future) || future.shotId !== request.shotId ||
                 !schedule?.needsFrame?.(future.frameIndex) || this.foregroundRequest) return;
             const next = future as ProjectFrameScheduleEntry;
             const key = schedule.visualReuse?.keyFor(next.shotId, next.shotLocalTimeMs);
             // Durable images, holds and warm poses use their usual cache lookup.
-            if (!key || (key.startsWith('local:') && key !== heldKey && !schedule.visualReuse?.read(key))) {
+            if (!key || (key.startsWith('local:') && key !== heldKey && key !== predictedKey &&
+                !schedule.visualReuse?.read(key))) {
+              predictedKey = key;
               return { ...request, frameIndex: next.frameIndex, timeMs: next.sourceTimeMs ?? next.timeMs,
                 shotLocalTimeMs: next.shotLocalTimeMs, compositionSampleTimeMs: next.compositionSampleTimeMs };
             }
