@@ -720,7 +720,7 @@ describe('saved performance feedback before closing', () => {
     project: dirtyProject.project, migrated: false, sourceVersion: dirtyProject.project.schemaVersion, savedPerformanceIssues: issues,
   });
   it.each(['first-prompt', 'failed-retry'] as const)('cancels close rather than losing retained history after %s', async stage => {
-    const issues = [{ shotId, pending: 1, omitted: 0, directoryUnavailable: true }];
+    const issues: SavedPerformanceIssue[] = [{ shotId, pending: 1, omitted: 0, directoryUnavailable: true }];
     const prompt = vi.fn(async (options: ReturnType<typeof createUnsavedCloseDialogOptions>) => ({ response: options.cancelId! }));
     if (stage === 'failed-retry') prompt.mockResolvedValueOnce({ response: 0 });
     const retry = vi.fn(async () => issues);
