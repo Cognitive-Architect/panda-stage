@@ -592,7 +592,7 @@ async function initialize(): Promise<void> {
         }
       }
       if (context?.source === 'explicit-save' && context.previous) {
-        return performances.recordSavedPerformances(projectRoot, context.previous, project, Date.now());
+        return performances.recordSavedPerformances(projectRoot, context.previous, project, Date.now(), editorRoot);
       }
     },
     onPostSaveError: (error) => {

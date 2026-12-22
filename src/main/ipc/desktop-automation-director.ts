@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/rehearsal-record';
-import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, realpath, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
@@ -102,6 +102,31 @@ export function createDirectorReviewStore(userData: string) {
     const key = createHash('sha256').update(JSON.stringify([projectId, actualRoot])).digest('hex');
     return path.join(userData, 'director-review', key);
   };
+  // Keep the durable review pathname unchanged. Only retained in-memory
+  // history is additionally pinned to the originally verified directory object.
+  const physicalScope = async (projectId: string, root: string) => {
+    const actualRoot = await realpath(root);
+    const actual = await lstat(actualRoot, { bigint: true });
+    const selected = await stat(root, { bigint: true });
+    const identity = (entry: typeof actual) => [entry.dev, entry.ino, entry.birthtimeNs].map(String);
+    if (!actual.isDirectory() || !selected.isDirectory() ||
+        JSON.stringify(identity(actual)) !== JSON.stringify(identity(selected)) || await realpath(root) !== actualRoot)
+      throw Error('Project directory identity cannot be verified.');
+    const base = path.join(userData, 'director-review',
+      sha256(JSON.stringify([projectId, actualRoot])));
+    return { actualRoot, base, key: JSON.stringify([base, ...identity(actual)]) };
+  };
+  type PhysicalScope = Awaited<ReturnType<typeof physicalScope>>;
+  const aliasKey = (projectId: string, root: string) => JSON.stringify([projectId,
+    process.platform === 'win32' ? path.resolve(root).toLowerCase() : path.resolve(root)]);
+  const remembered = new Map<string, Set<string>>();
+  const remember = (projectId: string, root: string, scope: PhysicalScope) => {
+    for (const alias of [root, scope.actualRoot]) {
+      const key = aliasKey(projectId, alias);
+      const scopes = remembered.get(key) ?? new Set<string>();
+      scopes.add(scope.key); remembered.set(key, scopes);
+    }
+  };
   const filename = async (projectId: string, root: string, reviewId: string) => {
     if (!reviewIdPattern.test(reviewId)) throw new Error('Invalid review ID.');
     return path.join(await directory(projectId, root), reviewId + '.json');
@@ -148,12 +173,66 @@ export function createDirectorReviewStore(userData: string) {
     }
     return [...rows.values()];
   }
+  const knownIssues = (projectId: string, root: string, verified?: PhysicalScope) => {
+    // A same-ID copy elsewhere has a different alias and physical key. A
+    // replacement at the original pathname is still not the pending owner.
+    const candidates = [...(remembered.get(aliasKey(projectId, root)) ?? [])].filter(key => issues(key).length);
+    if (verified && issues(verified.key).length) {
+      if (candidates.some(key => key !== verified.key)) throw Error('Project history directory identity is ambiguous.');
+      remember(projectId, root, verified);
+      return { key: verified.key, scope: verified };
+    }
+    if (candidates.length === 1) return { key: candidates[0]!, scope: undefined };
+    if (!verified || candidates.length > 1) throw Error('Project history directory cannot be verified.');
+    return { key: verified.key, scope: verified };
+  };
+  const lookup = async (projectId: string, root: string) =>
+    knownIssues(projectId, root, await physicalScope(projectId, root).catch(() => undefined));
+  const issueRows = (key: string, scope?: PhysicalScope) => issues(key).map(row => ({
+    ...row, ...(!scope && { directoryUnavailable: true as const }),
+  }));
+  const verifyScope = async (projectId: string, root: string, scope: PhysicalScope) => {
+    if ((await physicalScope(projectId, root)).key !== scope.key)
+      throw Error('Project directory identity changed.');
+  };
+  const writeReceipt = async (original: string, receipt: DirectorReceipt, check?: () => Promise<void>) => {
+    let file = original;
+    if (receipt.savedPerformance) {
+      const shotId = z.uuid().parse(receipt.shotIds[0]);
+      const date = z.int().nonnegative().parse(receipt.savedPerformance.savedAt);
+      file = path.join(path.dirname(original), [shotId, String(date).padStart(16, '0'), path.basename(original)].join('.'));
+    }
+    const data = serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES);
+    if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new ReviewReceiptTooLarge('Review receipt is too large.');
+    await check?.();
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temp = file + '.' + randomUUID() + '.tmp';
+    const handle = await open(temp, 'wx', 0o600);
+    try {
+      try { await handle.writeFile(data); await handle.sync(); }
+      finally { await handle.close(); }
+      await check?.();
+      // Immutable review ID; the same exact delta can only be linked once.
+      await link(temp, file);
+    } finally { await unlink(temp).catch(() => undefined); }
+  };
+  const writeScopedReceipt = (projectId: string, root: string, scope: PhysicalScope, receipt: DirectorReceipt) => {
+    if (!reviewIdPattern.test(receipt.id)) throw Error('Invalid review ID.');
+    return writeReceipt(path.join(scope.base, receipt.id + '.json'), receipt, () => verifyScope(projectId, root, scope));
+  };
+  const forgetSettled = (key: string) => {
+    if (issues(key).length) return;
+    for (const [alias, scopes] of remembered) {
+      scopes.delete(key);
+      if (!scopes.size) remembered.delete(alias);
+    }
+  };
   const retries = new Set<string>();
   const store = {
-    async recordSavedPerformances(root: string, before: Project, after: Project, savedAt: number): Promise<SavedPerformanceIssue[]> {
+    async recordSavedPerformances(root: string, before: Project, after: Project, savedAt: number, editorRoot = root): Promise<SavedPerformanceIssue[]> {
       const records = collectSavedPerformances(before, after, savedAt);
-      const key = await directory(after.id, root).catch(() => undefined);
-      if (!key) {
+      const scope = await physicalScope(after.id, root).catch(() => undefined);
+      if (!scope) {
         // Do not bind retryable data to an unverified path (which might later
         // name another Project copy), but do report each affected Shot.
         const counts = new Map<string, number>();
@@ -162,10 +241,12 @@ export function createDirectorReviewStore(userData: string) {
         }
         return [...counts].map(([shotId, count]) => ({ shotId, pending: 0, omitted: count }));
       }
+      const key = scope.key;
+      const editor = editorRoot === root ? scope : await physicalScope(after.id, editorRoot).catch(() => undefined);
       const newFailures = new Set(records.omitted);
       for (const shotId of records.omitted) markOmitted(key, shotId);
       for (const receipt of records.receipts) {
-        try { await store.save(after.id, root, receipt); }
+        try { await writeScopedReceipt(after.id, root, scope, receipt); }
         catch (error) {
           newFailures.add(receipt.shotIds[0]!);
           if (error instanceof ReviewReceiptTooLarge) { markOmitted(key, receipt.shotIds[0]!); continue; }
@@ -174,28 +255,38 @@ export function createDirectorReviewStore(userData: string) {
           else pending.set(key, [...(pending.get(key) ?? []), receipt]);
         }
       }
+      if (issues(key).length) {
+        remember(after.id, root, scope);
+        if (editor?.key === key) remember(after.id, editorRoot, scope);
+      }
       return issues(key).filter(row => newFailures.has(row.shotId));
     },
     async readSavedPerformanceIssues(projectId: string, root: string): Promise<SavedPerformanceIssue[]> {
-      return issues(await directory(projectId, root));
+      const { key, scope } = await lookup(projectId, root);
+      return issueRows(key, scope);
     },
     async retrySavedPerformances(projectId: string, root: string, shotId: string) {
-      const key = await directory(projectId, root);
-      if (retries.has(key)) return issues(key);
+      const { key, scope } = await lookup(projectId, root);
+      if (!scope || retries.has(key)) return issueRows(key, scope);
       retries.add(key);
       try {
         for (const receipt of (pending.get(key) ?? []).filter(row => row.shotIds[0] === shotId)) {
           try {
-            await store.save(projectId, root, receipt);
+            await writeScopedReceipt(projectId, root, scope, receipt);
             const remaining = (pending.get(key) ?? []).filter(row => row.id !== receipt.id);
             if (remaining.length) pending.set(key, remaining); else pending.delete(key);
           } catch { /* Keep the exact prior delta for another explicit retry. */ }
         }
-        return issues(key);
+        const verified = await physicalScope(projectId, root).catch(() => undefined);
+        forgetSettled(key);
+        return issueRows(key, verified?.key === scope.key ? verified : undefined);
       } finally { retries.delete(key); }
     },
     async list(projectId: string, root: string, afterReviewId?: string, limit = 10, savedShotId?: string) {
-      const base = await directory(projectId, root);
+      const retained = savedShotId ? await lookup(projectId, root) : undefined;
+      if (retained && !retained.scope) return { reviews: [], nextReviewId: null,
+        historyIssues: issueRows(retained.key).filter(row => row.shotId === savedShotId), historyReadUnavailable: true };
+      const base = retained?.scope?.base ?? await directory(projectId, root);
       let historyReadUnavailable = false;
       const names = await readdir(base, { withFileTypes: true }).catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
@@ -226,7 +317,7 @@ export function createDirectorReviewStore(userData: string) {
         } catch { return { status: 'unavailable' as const, reviewId }; }
       }));
       return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null,
-        ...(savedShotId && { historyIssues: issues(base).filter(row => row.shotId === savedShotId),
+        ...(savedShotId && { historyIssues: retained ? issueRows(retained.key, retained.scope).filter(row => row.shotId === savedShotId) : [],
           ...(historyReadUnavailable ? { historyReadUnavailable: true } : {}) }) };
     },
     async retainStill(projectId: string, root: string, receipt: DirectorReceipt, comparisonJobId: string,
@@ -272,25 +363,7 @@ export function createDirectorReviewStore(userData: string) {
       } catch { return undefined; }
     },
     async save(projectId: string, root: string, receipt: DirectorReceipt) {
-      const original = await filename(projectId, root, receipt.id);
-      let file = original;
-      if (receipt.savedPerformance) {
-        const shotId = z.uuid().parse(receipt.shotIds[0]);
-        const date = z.int().nonnegative().parse(receipt.savedPerformance.savedAt);
-        file = path.join(path.dirname(original), [shotId, String(date).padStart(16, '0'), path.basename(original)].join('.'));
-      }
-      const data = serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES);
-      if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new ReviewReceiptTooLarge('Review receipt is too large.');
-      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-      const temp = file + '.' + randomUUID() + '.tmp';
-      const handle = await open(temp, 'wx', 0o600);
-      try {
-        try { await handle.writeFile(data); await handle.sync(); }
-        finally { await handle.close(); }
-        // The review ID is immutable. A failed write never leaves a partial
-        // final file blocking the original operation's receipt recovery.
-        await link(temp, file);
-      } finally { await unlink(temp).catch(() => undefined); }
+      await writeReceipt(await filename(projectId, root, receipt.id), receipt);
     },
     async get(projectId: string, root: string, reviewId: string) {
       const file = await filename(projectId, root, reviewId);

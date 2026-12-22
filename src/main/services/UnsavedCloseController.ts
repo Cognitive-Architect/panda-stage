@@ -71,32 +71,43 @@ export async function confirmSavedPerformanceIssues(
     for (const row of current) {
       const existing = byShot.get(row.shotId);
       if (row.omitted > (existing?.omitted ?? 0)) byShot.set(row.shotId, {
-        shotId: row.shotId, pending: existing?.pending ?? 0, omitted: row.omitted,
+        ...existing, shotId: row.shotId, pending: existing?.pending ?? 0, omitted: row.omitted,
       });
     }
     return [...byShot.values()];
   };
-  const initial = mergeOmissions(await readIssues().catch(() => current));
-  if (!initial.length) return;
+  let readUnavailable = false;
+  const readCurrent = async () => {
+    try { const retained = await readIssues(); readUnavailable = false; return mergeOmissions(retained); }
+    catch { readUnavailable = true; return mergeOmissions(current); }
+  };
+  const initial = await readCurrent();
+  const unavailable = (issues: SavedPerformanceIssue[]) => readUnavailable || issues.some(row => row.directoryUnavailable);
+  if (!initial.length && !unavailable(initial)) return;
   const options = (issues: SavedPerformanceIssue[], canRetry: boolean): MessageBoxOptions => {
     const name = (id: string) => saved.project.shots.find(shot => shot.id === id)?.name ?? id;
     const pending = issues.filter(row => row.pending > 0);
     const omitted = issues.filter(row => row.omitted > 0);
     return {
-      type: 'warning', title: justSaved ? '工程已保存' : '工程旧动作待补存', message: '部分旧动作未存下，原工程与已有历史保持有效。',
+      type: 'warning', title: justSaved ? '工程已保存' : '工程旧动作待补存',
+      message: issues.length ? '部分旧动作未存下，原工程与已有历史保持有效。' : '暂时无法确认旧动作是否全部存下。',
       detail: [
+        ...(unavailable(issues) ? ['工程目录暂时无法核对；请恢复原目录后重试。不会向替代目录补存；继续退出可能丢失尚在会话内的旧动作。'] : []),
         ...(pending.length ? [`待补存：${pending.map(row => `${name(row.shotId)}（${row.pending} 项）`).join('、')}。请检查磁盘和目录权限；退出软件后不能再补存这些待写入记录。`] : []),
         ...(omitted.length ? [`已省略（不能补存）：${omitted.map(row => `${name(row.shotId)}（${row.omitted} 项）`).join('、')}。`] : []),
       ].join('\n'),
-      buttons: canRetry ? ['重试补存', '继续'] : ['继续'], defaultId: 0, cancelId: canRetry ? 1 : 0,
+      buttons: canRetry ? [pending.length ? '重试补存' : '重试检查', '继续'] : ['继续'], defaultId: 0, cancelId: canRetry ? 1 : 0,
     };
   };
-  const retryable = initial.filter(row => row.pending > 0);
-  const choice = await prompt(options(initial, retryable.length > 0));
-  if (!retryable.length || choice.response !== 0) return;
-  let remaining = initial;
-  for (const { shotId } of retryable) remaining = mergeOmissions(await retry(shotId).catch(() => remaining));
-  if (remaining.length) await prompt(options(remaining, false));
+  const canRetry = initial.some(row => row.pending > 0) || unavailable(initial);
+  const choice = await prompt(options(initial, canRetry));
+  if (!canRetry || choice.response !== 0) return;
+  // If scope could not be resolved at all, recheck only after the explicit
+  // retry choice; never pretend the current save receipt proved no pending.
+  let remaining = readUnavailable ? await readCurrent() : initial;
+  for (const { shotId } of remaining.filter(row => row.pending > 0))
+    remaining = mergeOmissions(await retry(shotId).catch(() => { readUnavailable = true; return remaining; }));
+  if (remaining.length || unavailable(remaining)) await prompt(options(remaining, false));
 }
 
 export class UnsavedCloseController {

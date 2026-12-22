@@ -661,6 +661,19 @@ describe('saved performance feedback before closing', () => {
     }));
     expect(original[0]!.pending).toBe(1);
   });
+  it('warns on an unknown read even without a current receipt, and retries only after a verified recheck', async () => {
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn(async () => []);
+    const read = vi.fn<() => Promise<SavedPerformanceIssue[]>>()
+      .mockRejectedValueOnce(new Error('directory missing'))
+      .mockResolvedValueOnce([{ shotId, pending: 1, omitted: 0 }]);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, read, false);
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      buttons: ['重试检查', '继续'], message: '暂时无法确认旧动作是否全部存下。',
+    }));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(shotId);
+  });
   it('leaves the original saved history untouched if the author continues', async () => {
     const prompt = vi.fn(async () => ({ response: 1 }));
     const retry = vi.fn(async () => []);

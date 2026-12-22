@@ -7,7 +7,7 @@ import type { BrowserWindow, IpcMain } from 'electron';
 import { vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { confirmSavedPerformanceIssues } from '../../src/main/services/UnsavedCloseController';
+import { confirmSavedPerformanceIssues, UnsavedCloseController } from '../../src/main/services/UnsavedCloseController';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -573,5 +573,61 @@ it('keeps committed history failures scoped, retries the missing action only, an
     const reopened = createDirectorReviewStore(folder);
     const page = await reopened.list(before.id, root, undefined, 20, IDS.shot);
     expect(page.reviews.map(item => item.status)).toEqual(['recorded', 'recorded', 'unavailable']);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('warns on clean exit with an offline original directory and retries the original physical owner exactly once', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-offline-'));
+  try {
+    const root = path.join(folder, 'original.pandastage'), absent = path.join(folder, 'offline.pandastage');
+    const copy = path.join(folder, 'copy.pandastage'), alias = path.join(folder, 'editor-alias');
+    const { rename, symlink } = await import('node:fs/promises');
+    await mkdir(root);
+    await symlink(root, alias, 'junction');
+    const before = buildProject(), next = structuredClone(before);
+    next.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 33;
+    const writer = createDirectorReviewStore(folder);
+    const projects = new ProjectService({ onProjectSaved: (target, saved, _revision, context) =>
+      context?.previous && writer.recordSavedPerformances(target, context.previous, saved, 1000, alias) });
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
+    // Prevent just the history write, not project.json.
+    await writeFile(path.join(folder, 'director-review'), 'blocked');
+    expect((await projects.save(root, next)).savedPerformanceIssues).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    await unlink(path.join(folder, 'director-review'));
+    const saved = await projects.save(root, next);
+    expect(saved.savedPerformanceIssues).toBeUndefined();
+    await cp(root, copy, { recursive: true });
+    await rename(root, absent);
+    const pending = [{ shotId: IDS.shot, pending: 1, omitted: 0, directoryUnavailable: true }];
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual(pending);
+    expect(await writer.readSavedPerformanceIssues(before.id, alias)).toEqual(pending);
+    expect(await writer.readSavedPerformanceIssues(before.id, copy)).toEqual([]);
+    const prompt = vi.fn(async () => ({ response: 1 }));
+    const retry = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, alias, shotId));
+    const controller = new UnsavedCloseController({ getDirtyProject: () => null, prompt: vi.fn(), save: vi.fn(), discard: vi.fn(),
+      reportDiscardFailure: vi.fn(), reportSaveFailure: vi.fn(),
+      confirmHistoryBeforeExit: () => confirmSavedPerformanceIssues({ ...saved, projectRoot: alias }, prompt, retry,
+        () => writer.readSavedPerformanceIssues(before.id, alias), false) });
+    expect(await controller.requestClose()).toBe('allow-close');
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      buttons: ['重试补存', '继续'], detail: expect.stringContaining('目录暂时无法核对'),
+    }));
+    expect(retry).not.toHaveBeenCalled();
+    expect(await writer.retrySavedPerformances(before.id, copy, IDS.shot)).toEqual([]);
+    // A same-ID physical replacement at the old path must not absorb a pending delta.
+    await rename(copy, root);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(pending);
+    expect(await writer.retrySavedPerformances(before.id, alias, IDS.shot)).toEqual(pending);
+    expect(await readdir(root)).toEqual(['project.json']);
+    await rename(root, copy);
+    await rename(absent, root);
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    prompt.mockClear(); prompt.mockResolvedValue({ response: 0 });
+    expect(await controller.requestClose()).toBe('allow-close');
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual([]);
+    expect((await writer.list(before.id, root, undefined, 20, IDS.shot)).reviews).toHaveLength(1);
+    expect((await writer.list(before.id, copy, undefined, 20, IDS.shot)).reviews).toHaveLength(0);
+    expect((await projects.openReadOnly(root)).project).toEqual(next);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });

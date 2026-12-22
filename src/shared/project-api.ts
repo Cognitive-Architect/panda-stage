@@ -240,6 +240,7 @@ export type ProjectTemplateSummary = z.infer<typeof ProjectTemplateSummarySchema
 
 export const SavedPerformanceIssueSchema = z.strictObject({
   shotId: z.uuid(), pending: z.int().nonnegative(), omitted: z.int().nonnegative(),
+  directoryUnavailable: z.literal(true).optional(),
 });
 export type SavedPerformanceIssue = z.infer<typeof SavedPerformanceIssueSchema>;
 
