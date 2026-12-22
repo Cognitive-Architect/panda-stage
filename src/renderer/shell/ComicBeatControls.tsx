@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { Shot } from '../../domain/models/shot';
 import type { ComicPerfCue } from '../../domain/models/comicPerfCue';
-import { isNarratorDialogue } from '../../domain/models/dialogue';
+import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { Button } from '../ui';
 
@@ -42,21 +42,26 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
   }, []);
   const line = shot.dialogues.find(row => row.id === dialogueId);
   const visualLine = shot.dialogues.find(row => row.id === visualDialogueId);
-  const canMuteVoice = !!line && (isNarratorDialogue(line) || !!line.autoSpeechDisabled) && !!line.audioClipId && !line.voiceSplice;
-  const availableEffects = shot.audioClips.filter(clip => clip.role === 'sfx' && !clip.muted &&
-    !shot.effectCues?.some(cue => cue.lockedAudioClipIds?.includes(clip.id) || cue.driver.kind === 'audio' && cue.driver.id === clip.id));
+  const voiceClip = line && comicInnerVoiceClip(shot, line.id);
+  const canMuteVoice = !!voiceClip && !voiceClip.muted && voiceClip.volume > 0;
+  const availableEffects = shot.audioClips.filter(clip => !clip.muted && clip.volume > 0 && canMuteComicEffect(shot, clip.id));
   const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
   const soundIds = effects.filter(id => availableEffects.some(clip => clip.id === id));
   const visualReady = !visual || !!visualLine && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
     Number.isInteger(durationFrames) && durationFrames > 0;
-  const ready = !!pickedReaction && (!!soundIds.length || muteVoice && canMuteVoice) && visualReady;
+  const mutedVoice = !!(muteVoice && canMuteVoice);
+  const hiddenSubtitle = !!line && hideSubtitle && !line.subtitleHidden;
+  const hasQuietSound = soundIds.length > 0 || mutedVoice;
+  const hasQuietVariant = hasQuietSound || hiddenSubtitle;
+  const ready = !!pickedReaction && visualReady;
   return <details><summary>包袱节拍 · 原版／少一拍／静默</summary>
     {!group ? <>
       <label>略去一次反应<select value={reactionId} onChange={event => setReaction(event.target.value)}>
         <option value="">选择独立反应动作</option>{shot.timelineEvents.filter(row => row.type === 'character-action').map(row =>
           <option key={row.id} value={row.id}>{shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.name || '动作'} · {row.startMs}–{row.endMs} ms</option>)}
       </select></label>
-      <fieldset><legend>静默版只关闭指定声音</legend>
+      <fieldset><legend>静默版只关闭指定声音（可选）</legend>
+        {!availableEffects.length && <p>没有可单独静音的音效，可继续试播反应。</p>}
         {availableEffects.map(clip => <label key={clip.id}><input type="checkbox" checked={effects.includes(clip.id)}
           onChange={event => setEffects(previous => event.target.checked ? [...previous, clip.id] : previous.filter(id => id !== clip.id))} />{clip.name} · {clip.startMs} ms</label>)}
       </fieldset>
@@ -64,7 +69,7 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
         setDialogue(event.target.value); setMuteVoice(false); setHideSubtitle(false);
       }}><option value="">保留原对白</option>{shot.dialogues.map(row => <option value={row.id} key={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
       {line && <>
-        <label><input type="checkbox" checked={hideSubtitle} onChange={event => setHideSubtitle(event.target.checked)} />静默版隐藏此句字幕</label>
+        {!line.subtitleHidden && <label><input type="checkbox" checked={hideSubtitle} onChange={event => setHideSubtitle(event.target.checked)} />静默版隐藏此句字幕</label>}
         {canMuteVoice && <label><input type="checkbox" checked={muteVoice} onChange={event => setMuteVoice(event.target.checked)} />静默版关闭此句独立心声／旁白</label>}
       </>}
       <label>少一拍版画面参照<select value={visualDialogueId} onChange={event => {
@@ -87,13 +92,13 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
           target: { kind: 'visibility' as const, layerId: visual, visible: visualVisible },
         }) };
         const quiet: ComicPerfCue = { ...(soundIds.length ? { muteEffects: soundIds } : {}),
-          ...(line && (hideSubtitle || muteVoice && canMuteVoice) && {
-            linePresentation: { dialogueId: line.id, ...(hideSubtitle ? { subtitleHidden: true } : {}),
-              ...(muteVoice && canMuteVoice ? { muteInnerVoice: true as const } : {}) },
+          ...(line && (hiddenSubtitle || mutedVoice) && {
+            linePresentation: { dialogueId: line.id, ...(hiddenSubtitle ? { subtitleHidden: true } : {}),
+              ...(mutedVoice ? { muteInnerVoice: true as const } : {}) },
           }) };
-        const data = await run({ kind: 'start', goal: '反应节拍三版', shotIds: [shot.id], expectedRevision: revision,
+        const data = await run({ kind: 'start', goal: '独立比较反应节拍', shotIds: [shot.id], expectedRevision: revision,
           variants: [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: omit }] },
-            { label: 'C · 静默', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: quiet }] },
+            ...(hasQuietVariant ? [{ label: hasQuietSound ? 'C · 静默' : 'C · 仅字幕调整', operations: [{ name: 'shot.comic-cue' as const, shotId: shot.id, input: quiet }] }] : []),
             ...(omit.target ? [{ label: 'D · 仅采纳少一拍反应（其他内容不变）', operations: [{
               name: 'shot.comic-cue' as const, shotId: shot.id, input: { omitReactionEventId: reactionId },
             }] }] : [])] });
@@ -102,7 +107,7 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
         owned.current = { id, release };
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
-      })}>{visual && visualLine ? '试播三版及仅反应' : '试播三版'}</Button>
+      })}>{(hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
       {group.candidates.map(candidate => <div key={candidate.id}>

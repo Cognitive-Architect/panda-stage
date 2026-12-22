@@ -1,6 +1,7 @@
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { ComicPerfCue } from '../models/comicPerfCue';
 import { ProjectSchema, type Project } from '../models/project';
+import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { TimelineEvent } from '../models/timeline-event';
 import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
@@ -9,15 +10,30 @@ import { DialogueService } from './DialogueService';
 import { isNarratorDialogue } from '../models/dialogue';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 
+/** The exact native muting contract is also used to decide which choices the
+ * rehearsal workbench can offer. Muted clips remain valid idempotent requests. */
+export function canMuteComicEffect(shot: Shot, clipId: string): boolean {
+  return shot.audioClips.some(clip => clip.id === clipId && clip.role === 'sfx') &&
+    !shot.dialogues.some(line => line.audioClipId === clipId) &&
+    !shot.effectCues?.some(effect => effect.lockedAudioClipIds?.includes(clipId) || effect.driver.kind === 'audio' && effect.driver.id === clipId);
+}
+
+export function comicInnerVoiceClip(shot: Shot, dialogueId: string) {
+  const line = shot.dialogues.find(row => row.id === dialogueId);
+  if (!line || !(isNarratorDialogue(line) || line.autoSpeechDisabled) || line.voiceSplice) return undefined;
+  const clip = shot.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
+  if (!clip || shot.dialogues.some(row => row.id !== line.id && (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id))) ||
+      shot.effectCues?.some(effect => effect.driver.kind === 'audio' && effect.driver.id === clip.id || effect.lockedAudioClipIds?.includes(clip.id))) return undefined;
+  return clip;
+}
+
 export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation }: ComicPerfCue,
   createId = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
   const muted = new Set(muteEffects);
-  if ([...muted].some(id => !shot.audioClips.some(clip => clip.id === id && clip.role === 'sfx') ||
-      shot.dialogues.some(line => line.audioClipId === id) ||
-      shot.effectCues?.some(effect => effect.lockedAudioClipIds?.includes(id) || effect.driver.kind === 'audio' && effect.driver.id === id))) {
+  if ([...muted].some(id => !canMuteComicEffect(shot, id))) {
     throw new Error('只能静音选中的非对白音效，保留锁定音效与联动的触发源。');
   }
   let next = project;
@@ -42,10 +58,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
       shotId, dialogueId: line.id, subtitleHidden: linePresentation.subtitleHidden,
     });
     if (linePresentation.muteInnerVoice) {
-      const clip = shot.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
-      if (!(isNarratorDialogue(line) || line.autoSpeechDisabled) || !clip || line.voiceSplice ||
-        shot.dialogues.some(row => row.id !== line.id && (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id))) ||
-        shot.effectCues?.some(effect => effect.driver.kind === 'audio' && effect.driver.id === clip.id || effect.lockedAudioClipIds?.includes(clip.id)))
+      if (!comicInnerVoiceClip(shot, line.id))
         throw new Error('只静音独立、未锁定的心声或旁白录音；普通开口对白与共享录音保留。');
       next = new DialogueService().setIndependentRecordingMuted(next, shotId, line.id, true);
     }
