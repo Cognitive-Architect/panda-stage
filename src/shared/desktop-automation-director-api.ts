@@ -75,6 +75,7 @@ export const DesktopDirectorCommandSchema = z.strictObject({
   action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list'), afterReviewId: z.uuid().optional(),
       savedShotId: z.uuid().optional(), limit: z.number().int().min(1).max(20).optional() }),
+    z.strictObject({ kind: z.literal('retry-saved'), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('confirmation'), selection: ConfirmedRehearsalSchema,
       afterReviewId: z.uuid().optional(), limit: z.int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),

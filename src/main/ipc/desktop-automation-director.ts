@@ -3,10 +3,14 @@ import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/reh
 import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import type { Project } from '../../domain/models/project';
+import { collectSavedPerformances } from '../services/saved-performances';
+import type { SavedPerformanceIssue } from '../../shared/project-api';
 import { directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 
 // Explicitly keep one small, formally rendered before/after still per review,
 // not a second Project or an unbounded capture history.
+class ReviewReceiptTooLarge extends Error {}
 const MAX_STILL_BYTES = 1024 * 1024;
 const MAX_STILL_JSON_BYTES = 3 * MAX_STILL_BYTES;
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
@@ -123,15 +127,80 @@ export function createDirectorReviewStore(userData: string) {
       return value;
     } finally { await handle.close(); }
   }
-  return {
+  // A failed disk write must not lose the retryable delta merely because project.json
+  // has already advanced. Bound retained entries, report any dropped delta honestly.
+  const pending = new Map<string, DirectorReceipt[]>();
+  const omitted = new Map<string, Map<string, number>>();
+  const MAX_PENDING = 32;
+  function markOmitted(key: string, shotId: string) {
+    const rows = omitted.get(key) ?? new Map<string, number>();
+    rows.set(shotId, (rows.get(shotId) ?? 0) + 1);
+    omitted.set(key, rows);
+  }
+  function issues(key: string): SavedPerformanceIssue[] {
+    const rows = new Map<string, SavedPerformanceIssue>();
+    for (const [shotId, count] of omitted.get(key) ?? []) rows.set(shotId, { shotId, pending: 0, omitted: count });
+    for (const receipt of pending.get(key) ?? []) {
+      const shotId = receipt.shotIds[0]!;
+      const row = rows.get(shotId) ?? { shotId, pending: 0, omitted: 0 };
+      row.pending += 1;
+      rows.set(shotId, row);
+    }
+    return [...rows.values()];
+  }
+  const retries = new Set<string>();
+  const store = {
+    async recordSavedPerformances(root: string, before: Project, after: Project, savedAt: number): Promise<SavedPerformanceIssue[]> {
+      const records = collectSavedPerformances(before, after, savedAt);
+      const key = await directory(after.id, root).catch(() => undefined);
+      if (!key) {
+        // Do not bind retryable data to an unverified path (which might later
+        // name another Project copy), but do report each affected Shot.
+        const counts = new Map<string, number>();
+        for (const shotId of [...records.omitted, ...records.receipts.map(row => row.shotIds[0]!)]) {
+          counts.set(shotId, (counts.get(shotId) ?? 0) + 1);
+        }
+        return [...counts].map(([shotId, count]) => ({ shotId, pending: 0, omitted: count }));
+      }
+      const newFailures = new Set(records.omitted);
+      for (const shotId of records.omitted) markOmitted(key, shotId);
+      for (const receipt of records.receipts) {
+        try { await store.save(after.id, root, receipt); }
+        catch (error) {
+          newFailures.add(receipt.shotIds[0]!);
+          if (error instanceof ReviewReceiptTooLarge) { markOmitted(key, receipt.shotIds[0]!); continue; }
+          const count = [...pending.values()].reduce((sum, rows) => sum + rows.length, 0);
+          if (count >= MAX_PENDING) markOmitted(key, receipt.shotIds[0]!);
+          else pending.set(key, [...(pending.get(key) ?? []), receipt]);
+        }
+      }
+      return issues(key).filter(row => newFailures.has(row.shotId));
+    },
+    async retrySavedPerformances(projectId: string, root: string, shotId: string) {
+      const key = await directory(projectId, root);
+      if (retries.has(key)) return issues(key);
+      retries.add(key);
+      try {
+        for (const receipt of (pending.get(key) ?? []).filter(row => row.shotIds[0] === shotId)) {
+          try {
+            await store.save(projectId, root, receipt);
+            const remaining = (pending.get(key) ?? []).filter(row => row.id !== receipt.id);
+            if (remaining.length) pending.set(key, remaining); else pending.delete(key);
+          } catch { /* Keep the exact prior delta for another explicit retry. */ }
+        }
+        return issues(key);
+      } finally { retries.delete(key); }
+    },
     async list(projectId: string, root: string, afterReviewId?: string, limit = 10, savedShotId?: string) {
       const base = await directory(projectId, root);
+      let historyReadUnavailable = false;
       const names = await readdir(base, { withFileTypes: true }).catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        if (savedShotId) { historyReadUnavailable = true; return []; }
         throw error;
       });
       const records = names.flatMap(entry => {
-        if (!entry.isFile() || !entry.name.endsWith('.json')) return [];
+        if (!entry.name.endsWith('.json') || (!savedShotId && !entry.isFile())) return [];
         const stem = entry.name.slice(0, -5);
         if (!savedShotId) return reviewIdPattern.test(stem) && (!afterReviewId || stem > afterReviewId)
           ? [{ id: stem, file: entry.name }] : [];
@@ -153,7 +222,9 @@ export function createDirectorReviewStore(userData: string) {
             ...(receipt.deferredRehearsalBeats && { deferredShotIds: [...new Set(receipt.deferredRehearsalBeats.map(row => row.shotId))] }) };
         } catch { return { status: 'unavailable' as const, reviewId }; }
       }));
-      return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null };
+      return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null,
+        ...(savedShotId && { historyIssues: issues(base).filter(row => row.shotId === savedShotId),
+          ...(historyReadUnavailable && { historyReadUnavailable }) }) };
     },
     async retainStill(projectId: string, root: string, receipt: DirectorReceipt, comparisonJobId: string,
       input: { shotId: string; shotTimeMs: number; before: Uint8Array; after: Uint8Array }) {
@@ -206,7 +277,7 @@ export function createDirectorReviewStore(userData: string) {
         file = path.join(path.dirname(original), [shotId, String(date).padStart(16, '0'), path.basename(original)].join('.'));
       }
       const data = serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES);
-      if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new Error('Review receipt is too large.');
+      if (Buffer.byteLength(data) > MAX_DIRECTOR_RECEIPT_BYTES) throw new ReviewReceiptTooLarge('Review receipt is too large.');
       await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
       const temp = file + '.' + randomUUID() + '.tmp';
       const handle = await open(temp, 'wx', 0o600);
@@ -232,4 +303,5 @@ export function createDirectorReviewStore(userData: string) {
       }
     },
   };
+  return store;
 }

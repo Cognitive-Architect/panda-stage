@@ -44,7 +44,6 @@ import { runPackagedGateA } from './gate-a-runner';
 import { registerProjectIpcHandlers } from './ipc/register-project-ipc-handlers';
 import { ProjectService } from './services/ProjectService';
 import { createDirectorReviewStore } from './ipc/desktop-automation-director';
-import { savedPerformances } from './services/saved-performances';
 import { registerRecoveryIpcHandlers } from './ipc/register-recovery-ipc-handlers';
 import { AutosaveService } from './services/AutosaveService';
 import { RecoveryService } from './services/RecoveryService';
@@ -586,10 +585,7 @@ async function initialize(): Promise<void> {
         }
       }
       if (context?.source === 'explicit-save' && context.previous) {
-        for (const saved of savedPerformances(context.previous, project, Date.now())) {
-          await performances.save(project.id, projectRoot, saved).catch(error =>
-            console.error('Could not save the performance history entry.', error));
-        }
+        return performances.recordSavedPerformances(projectRoot, context.previous, project, Date.now());
       }
     },
     onPostSaveError: (error) => {
@@ -1196,11 +1192,30 @@ async function initialize(): Promise<void> {
     },
     save: async (snapshot) => {
       if (!projectService) throw new Error('Project service is unavailable.');
-      await projectService.save(
+      const saved = await projectService.save(
         snapshot.projectRoot,
         snapshot.project,
         snapshot.revision,
       );
+      const issues = saved.savedPerformanceIssues;
+      if (issues?.length) {
+        const window = mainWindow;
+        if (window && !window.isDestroyed()) {
+          const names = issues.map(row => saved.project.shots.find(shot => shot.id === row.shotId)?.name ?? row.shotId);
+          const choice = await dialog.showMessageBox(window, { type: 'warning', title: '工程已保存',
+            message: `${names.join('、')} 有旧动作未存下。`,
+            detail: '请检查磁盘和目录权限。可以现在重试补存；退出软件后不能再补存这些待写入记录。',
+            buttons: ['重试补存', '继续'], defaultId: 0, cancelId: 1 });
+          if (choice.response === 0) {
+            let remaining = issues;
+            for (const row of issues) {
+              if (row.pending > 0) remaining = await performances.retrySavedPerformances(saved.project.id, saved.projectRoot, row.shotId).catch(() => remaining);
+            }
+            if (remaining.length) await dialog.showMessageBox(window, { type: 'warning', title: '工程已保存',
+              message: '部分旧动作仍未存下，原工程与已有历史保持有效。', buttons: ['继续'] });
+          }
+        }
+      }
     },
     discard: async (snapshot) => {
       if (!autosaveService) {
@@ -1273,6 +1288,7 @@ async function initialize(): Promise<void> {
       getWindow: () => mainWindow,
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
+      directorReviews: performances,
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,

@@ -483,3 +483,46 @@ it('finds the exact confirmed rehearsal after the client drops and distinguishes
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('keeps committed history failures scoped, retries the missing action only, and exposes unreadable rows without hiding good records', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-failure-'));
+  try {
+    const root = path.join(folder, 'original.pandastage');
+    const copy = path.join(folder, 'copy.pandastage');
+    await mkdir(root); await mkdir(copy);
+    const before = buildProject();
+    const next = structuredClone(before);
+    next.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 33;
+    const writer = createDirectorReviewStore(folder);
+    expect(await writer.recordSavedPerformances(path.join(folder, 'not-a-project'), before, next, 999))
+      .toEqual([{ shotId: IDS.shot, pending: 0, omitted: 1 }]);
+    let saveTime = 1000;
+    const projects = new ProjectService({ onProjectSaved: (target, saved, _revision, context) =>
+      context?.previous && writer.recordSavedPerformances(target, context.previous, saved, saveTime) });
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
+    expect((await projects.save(root, next)).savedPerformanceIssues).toBeUndefined();
+    const base = path.join(folder, 'director-review', (await readdir(path.join(folder, 'director-review')))[0]!);
+    const oldFile = path.join(base, (await readdir(base))[0]!);
+    const later = structuredClone(next);
+    later.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 25;
+    // Block only the new history write while the project itself can still save.
+    const moved = `${base}-backup`;
+    const { rename } = await import('node:fs/promises');
+    await rename(base, moved); await writeFile(base, 'blocked');
+    saveTime = 2000;
+    expect((await projects.save(root, later)).savedPerformanceIssues).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    expect((await projects.open(root)).project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x).toBe(558);
+    expect((await writer.list(before.id, copy, undefined, 20, IDS.shot)).historyIssues).toEqual([]);
+    expect(await writer.list(before.id, root, undefined, 20, IDS.shot)).toMatchObject({
+      reviews: [], historyReadUnavailable: true, historyIssues: [{ shotId: IDS.shot, pending: 1, omitted: 0 }],
+    });
+    await unlink(base); await rename(moved, base);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual([]);
+    const savedPage = await writer.list(before.id, root, undefined, 20, IDS.shot);
+    expect(savedPage.reviews.map(item => item.status === 'recorded' && item.savedPerformance?.savedAt)).toEqual([2000, 1000]);
+    await writeFile(oldFile, 'broken record');
+    const reopened = createDirectorReviewStore(folder);
+    const page = await reopened.list(before.id, root, undefined, 20, IDS.shot);
+    expect(page.reviews.map(item => item.status)).toEqual(['recorded', 'unavailable']);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

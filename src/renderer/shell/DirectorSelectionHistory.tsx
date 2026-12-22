@@ -1,3 +1,5 @@
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { SavedPerformanceIssueSchema, type SavedPerformanceIssue } from '../../shared/project-api';
 import type { RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DirectorDeferredBeats } from './DirectorDeferredBeats';
 import { SavedPerformanceComparison } from './SavedPerformanceComparison';
@@ -39,7 +41,8 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   const [pending, setPending] = useState(false);
   const running = useRef(false);
   const previewEpoch = useRef(0);
-  const [page, setPage] = useState<{ scope: string; reviews: Review[]; nextReviewId?: string }>();
+  const [page, setPage] = useState<{ scope: string; reviews: Review[]; nextReviewId?: string; unreadable: number; historyReadUnavailable?: boolean; issues: SavedPerformanceIssue[] }>();
+  const [reload, setReload] = useState(0);
   const [cursor, setCursor] = useState<string>();
   const [savedPreview, setPreview] = useState<ReviewedPreview>();
   const receiptScope = directorReceiptScope(session, shotId);
@@ -51,8 +54,12 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
   }, []);
   const [notice, setNotice] = useState('');
   const refresh = useSyncExternalStore(receiptChecks.subscribe, () => receiptChecks.recordedVersion(receiptScope));
-  const scope = JSON.stringify([shotId, revision, cursor, refresh, tab]);
+  const projectDirty = useSyncExternalStore(editorProjectStore.subscribe, () => editorProjectStore.getSnapshot()?.dirty);
+  const scope = JSON.stringify([shotId, revision, cursor, refresh, tab, reload, tab === 'saved' && projectDirty]);
   const reviews = page?.scope === scope ? page.reviews : [];
+  const unreadable = page?.scope === scope ? page.unreadable : 0;
+  const historyReadUnavailable = page?.scope === scope && page.historyReadUnavailable;
+  const historyIssue = page?.scope === scope && page.issues.find(row => row.shotId === shotId);
   const nextReviewId = page?.scope === scope ? page.nextReviewId : undefined;
   const preview = savedPreview?.scope === scope && reviews.some(row => row.reviewId === savedPreview.review.reviewId)
     ? savedPreview : undefined;
@@ -95,8 +102,11 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
       action: { kind: 'list', limit: 20, afterReviewId: cursor, ...(tab === 'saved' && { savedShotId: shotId }) } }).then(result => {
       if (!live) return;
       if (!result.ok) { setPage(undefined); setNotice(result.message); return; }
-      const rows = (result.data.reviews as Review[]).filter(row => row.status === 'recorded' && row.shotIds?.includes(shotId));
-      setPage({ scope, reviews: rows, nextReviewId: typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : undefined });
+      const listed = result.data.reviews as Review[];
+      const rows = listed.filter(row => row.status === 'recorded' && row.shotIds?.includes(shotId));
+      const issues = z.array(SavedPerformanceIssueSchema).safeParse(result.data.historyIssues).data ?? [];
+      setPage({ scope, reviews: rows, historyReadUnavailable: result.data.historyReadUnavailable === true, unreadable: listed.filter(row => row.status === 'unavailable').length,
+        issues, nextReviewId: typeof result.data.nextReviewId === 'string' ? result.data.nextReviewId : undefined });
     }, () => { if (live) { setPage(undefined); setNotice('暂时读不到采纳记录。'); } });
     return () => { live = false; };
   }, [open, session, revision, shotId, cursor, scope, tab]);
@@ -112,6 +122,21 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     setPage(undefined);
     setNotice('');
     setCursor(destination);
+  }
+
+  function retrySaved() {
+    if (blocked || running.current || receiptChecks.instanceId !== session.instanceId) return;
+    running.current = true;
+    setPending(true);
+    void window.pandaStage.desktopAutomation.rehearsal({ name: 'director.review', session, expectedRevision: revision,
+      action: { kind: 'retry-saved', shotId } }).then(result => {
+      if (!mounted.current) return;
+      if (!result.ok) { setNotice(result.message); return; }
+      navigate(); setReload(value => value + 1);
+    }, () => { if (mounted.current) setNotice('暂时不能补存动作，请检查磁盘和目录权限后重试。'); }).finally(() => {
+      running.current = false;
+      if (mounted.current) setPending(false);
+    });
   }
 
   function run(review: Review | undefined, action: Edit, expectedRevision = revision) {
@@ -208,7 +233,18 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
             reviewId: review.reviewId, preview: true })}>{review.savedPerformance ? '查看改前'
               : review.revisionOf?.kind === 'reverse' ? '预览恢复' : '预览撤回'}</Button>}
       </div>)}
-      {!reviews.length && <p>本页没有此镜头的记录。</p>}
+      {tab === 'saved' && historyIssue && <>
+        {historyIssue.pending > 0 && <div role="status">本镜有 {historyIssue.pending} 条旧动作尚未写入；工程已保存。
+          <Button variant="secondary" disabled={blocked || pending} onClick={retrySaved}>重试补存动作</Button>
+          <p>请在退出软件前检查磁盘和目录权限并补存。</p>
+        </div>}
+        {historyIssue.omitted > 0 && <p role="status">本镜有 {historyIssue.omitted} 条旧动作超出记录范围，不能补存；可在当前会话使用撤销或从已有旧版本恢复。</p>}
+      </>}
+      {tab === 'saved' && (unreadable > 0 || historyReadUnavailable) && <div role="status">{historyReadUnavailable ? '暂时无法读取旧动作目录，请检查磁盘和目录权限。' : `本页有 ${unreadable} 条旧动作无法读取，其他记录仍可取回。`}
+        <Button variant="secondary" onClick={() => { setNotice(''); setReload(value => value + 1); }}>重新读取</Button>
+      </div>}
+      {page?.scope === scope && !reviews.length && !unreadable && !historyReadUnavailable && !historyIssue && <p>本页没有此镜头的记录。</p>}
+      {tab === 'saved' && !page && notice && <Button variant="secondary" onClick={() => { setNotice(''); setReload(value => value + 1); }}>重新读取</Button>}
       {cursor && <Button variant="secondary" onClick={() => navigate()}>首页</Button>}
       {nextReviewId && <Button variant="secondary" onClick={() => navigate(nextReviewId)}>下一页</Button>}
       {preview && !unsettled && <div>

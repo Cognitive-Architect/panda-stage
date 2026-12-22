@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
-import { savedPerformances } from '../../src/main/services/saved-performances';
+import { collectSavedPerformances, savedPerformances } from '../../src/main/services/saved-performances';
 import { reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -55,4 +55,18 @@ describe('actions from earlier formal saves', () => {
     expect(next.project.shots[0]!.timelineEvents).toEqual(before.shots[0]!.timelineEvents);
     expect(next.project.shots[0]!.layers).toEqual(after.shots[0]!.layers);
   });
+});
+
+it('reports an oversized old expression delta while preserving ordinary motion history', () => {
+  const before = buildProject();
+  const after = structuredClone(before);
+  after.shots[0]!.timelineEvents.push(...Array.from({ length: 513 }, () => ({
+    id: crypto.randomUUID(), type: 'expression' as const, expressionId: IDS.expressionAngry,
+    layerId: IDS.layerChar, startMs: 542, endMs: 542,
+  })));
+  after.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 20;
+  const { receipts, omitted } = collectSavedPerformances(before, after, 1000);
+  expect(omitted).toEqual([IDS.shot]);
+  expect(receipts).toHaveLength(1);
+  expect(receipts[0]!.savedPerformance?.layerId).toBe(IDS.layerAsset);
 });

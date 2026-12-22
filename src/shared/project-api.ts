@@ -238,6 +238,11 @@ export const ProjectTemplateSummarySchema = z
 
 export type ProjectTemplateSummary = z.infer<typeof ProjectTemplateSummarySchema>;
 
+export const SavedPerformanceIssueSchema = z.strictObject({
+  shotId: z.uuid(), pending: z.int().nonnegative(), omitted: z.int().nonnegative(),
+});
+export type SavedPerformanceIssue = z.infer<typeof SavedPerformanceIssueSchema>;
+
 export const ProjectDocumentSchema = z
   .object({
     projectRoot: FileSystemPathSchema,
@@ -245,6 +250,7 @@ export const ProjectDocumentSchema = z
     project: ProjectSchema,
     migrated: z.boolean(),
     sourceVersion: z.literal(READABLE_PROJECT_SCHEMA_VERSIONS),
+    savedPerformanceIssues: z.array(SavedPerformanceIssueSchema).optional(),
   })
   .strict();
 

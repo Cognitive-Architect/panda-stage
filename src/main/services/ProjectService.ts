@@ -24,6 +24,7 @@ import {
   projectNameIssue,
   type ProjectCreateMetadata,
   type ProjectDocument,
+  type SavedPerformanceIssue,
   type ProjectErrorCode,
   type ProjectSaveTemplateRequest,
   type ProjectTrackedSaveRequest,
@@ -49,7 +50,7 @@ export interface ProjectServiceOptions {
     project: Project,
     revision?: number,
     context?: { source: ProjectSaveSource; previous?: Project },
-  ) => void | Promise<void>;
+  ) => void | SavedPerformanceIssue[] | Promise<void | SavedPerformanceIssue[]>;
   onProjectOpened?: (
     projectRoot: string,
     project: Project,
@@ -583,13 +584,15 @@ export class ProjectService {
         tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project),
         commitGuard,
       );
+      let savedPerformanceIssues: void | SavedPerformanceIssue[] = undefined;
       try {
-        await this.onProjectSaved?.(projectRoot, project, revision, { source, previous });
+        savedPerformanceIssues = await this.onProjectSaved?.(projectRoot, project, revision, { source, previous });
       } catch (error) {
         this.onPostSaveError(error);
       }
       // Return a detached result to callers, not the borrowed Main snapshot.
-      return this.document(projectRoot, tracked ? structuredClone(project) : project);
+      return { ...this.document(projectRoot, tracked ? structuredClone(project) : project),
+        ...(savedPerformanceIssues?.length && { savedPerformanceIssues }) };
     } catch (error) {
       if (error instanceof AtomicWriteCommitRejectedError) {
         if (error.cause instanceof ProjectServiceError) {

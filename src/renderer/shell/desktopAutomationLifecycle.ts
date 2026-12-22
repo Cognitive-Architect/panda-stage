@@ -46,6 +46,7 @@ export async function executeDesktopProjectLifecycle(
       const latest = editorProjectStore.getSnapshot();
       const sameInstance = editorProjectStore.getProjectInstanceId() === instanceId;
       return { ok: true, data: { changed: true, status: 'saved', savedRevision: result.savedRevision,
+        ...(result.value.savedPerformanceIssues?.length && { savedPerformanceIssues: result.value.savedPerformanceIssues }),
         revision: sameInstance ? latest?.revision ?? null : null, dirty: sameInstance ? latest?.dirty ?? null : null,
         editorSynced: sameInstance && result.acknowledgement === 'current' } };
     } catch {
