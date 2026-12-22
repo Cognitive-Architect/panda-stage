@@ -79,7 +79,7 @@ export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueControlSchema = z.union([QueueActionSchema, DeliveryProvenanceActionSchema,
   z.strictObject({ kind: z.literal('derive'), sourceJobId: z.uuid(), target: ReviewTargetSchema }),
   z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
-    copies: z.array(DeliveryCopySchema).optional() }),
+    copies: z.array(DeliveryCopySchema).optional(), portraitProfileId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
 ]);
 export const QueueResponseSchema = z.discriminatedUnion('ok', [

@@ -1,3 +1,5 @@
+import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { projectEditorialPresentation, saveSequencePresentation, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { captureExportStageCanvas, resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
@@ -448,7 +450,45 @@ async function verify() {
     clippedTip: await captureFlat(maskedTip, plane(tipLanes, 'clipped-tip'), 0),
     unclippedTip: await captureFlat(maskedTip, plane(tipLanes, 'tip'), 0),
     clippedForeground: await captureFlat(maskedFront, plane(frontLanes, 'front'), 0) };
-  output.textContent = JSON.stringify({ ...alpha, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  // Real shared StageRenderer caption pixels followed by the same output crop.
+  const origin = buildProject(), firstShot = origin.shots[0]!, bg = firstShot.layers.find(layer => layer.id === firstShot.backgroundLayerId)!;
+  const id = crypto.randomUUID(), spec = crypto.randomUUID();
+  const clean = ProjectSchema.parse({ ...origin, shots: [{ ...firstShot, layers: [bg], dialogues: [], timelineEvents: [] }] });
+  const movie = saveSequencePresentation(saveEditorialSequence(clean, { id, name: 'Same cut',
+    occurrences: [{ id: crypto.randomUUID(), shotId: firstShot.id, sourceInMs: 0, sourceOutMs: 1000 }],
+    subtitleCues: [{ id: crypto.randomUUID(), text: 'Hands meet', startMs: 0, endMs: 1000 },
+      { id: crypto.randomUUID(), text: 'Other voice', startMs: 0, endMs: 1000 }] }),
+    id, { id: spec, name: 'Portrait', width: 1080, height: 1920, fit: 'cover', cropPosition: .86, subtitleFit: 'viewport', subtitleAnchorY: .85 });
+  const captureCaption = async (view: typeof movie, portrait: boolean) => {
+    const shot = view.shots[0]!;
+    const evaluated = evaluateShotAtTime(shot, 0, view);
+    return new Promise<{ count: number; minX: number; maxX: number; boxes: { y: number; height: number }[] }>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
+      project={view} evaluatedShot={evaluated} caption={null} captions={sequenceSubtitleCaptions(view, 0)}
+      assetUrls={{ [origin.assets.find(asset => asset.kind === 'image')!.id]: redPng }}
+      drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'portrait-caption-' + ++captureIndex}
+      onReady={ready => {
+        const source = captureExportStageCanvas(ready).canvas;
+        const surface = portrait ? resizeExportOutputCanvas(source, 270, 480, 'crop', true, undefined, undefined, .86)
+          : resizeExportOutputCanvas(source, 480, 270, 'fit', true);
+        const { width, height } = surface;
+        const bytes = surface.getContext('2d')!.getImageData(0, 0, width, height).data;
+        let count = 0, minX = width, maxX = -1;
+        for (let y = Math.round(height * .6); y < height; y++) for (let x = 0; x < width; x++) {
+          const offset = (y * width + x) * 4;
+          if (bytes[offset]! > 190 && bytes[offset + 1]! > 190 && bytes[offset + 2]! > 190 && bytes[offset + 3]! > 100) {
+            count++; minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+          }
+        }
+        const boxes = ready.find('.subtitle-renderer').map(group => { const { y, height } = group.getClientRect(); return { y, height }; });
+        resolve({ count, minX, maxX, boxes });
+      }} />)));
+  };
+  const active = { ...movie, activeEditorialSequenceId: id };
+  const portraitCaptions = { horizontal: await captureCaption(active, false),
+    portrait: await captureCaption(projectEditorialPresentation(active, id, spec).project, true),
+    hidden: await captureCaption(projectEditorialPresentation(saveSequencePresentation(active, id,
+      { ...active.editorialSequences![0]!.presentations![0]!, hideSubtitles: true }), id, spec).project, true) };
+  output.textContent = JSON.stringify({ ...alpha, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

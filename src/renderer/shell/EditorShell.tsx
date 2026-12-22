@@ -2718,7 +2718,7 @@ export function EditorShell(): React.JSX.Element {
     draftPreviewTime.current = geometry?.startTimeMs ?? 0;
     draftSceneCutEditor.current = geometry?.sceneCutEdits === 'saved-version'
       ? createPreviewSceneCutEditor(editorProjectStore, draft) : undefined;
-    draftPreviewPaused.current = false;
+    draftPreviewPaused.current = geometry?.startPaused === true;
     draftPreviewRange.current = range;
     draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;

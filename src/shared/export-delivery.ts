@@ -19,7 +19,7 @@ export const DeliveryOptionsSchema = z.strictObject({
 const TakeDialoguesSchema = z.array(DialogueSchema);
 
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
-export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[] }
+export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string }
 
 /** Project a live preview or a particular cut of the captured content.
  * Formal deliveries apply muted roles separately in the mixer. */

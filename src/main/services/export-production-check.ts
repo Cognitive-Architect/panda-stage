@@ -1,3 +1,5 @@
+import { editorialSequence } from '../../domain/selectors/editorialClock';
+import { inspectPresentationCaptionLayout } from '../../domain/services/EditorialPresentationService';
 import { resolveCompositionDialogues } from '../../domain/composition-playback';
 import { execFile } from 'node:child_process';
 import { statfs } from 'node:fs/promises';
@@ -72,6 +74,19 @@ function storagePlan({ render, startMs, endMs, imagesOnly }: CheckInput, availab
 function inspectCaptions(input: CheckInput, notes: Note[], families: Map<string, Pick<Note, 'location' | 'shotId' | 'dialogueId' | 'timeMs'>>) {
   const { project, startMs, endMs, render } = input;
   if (input.layerId) return 0;
+  const presentation = inspectPresentationCaptionLayout(project, startMs, endMs);
+  if (presentation) {
+    for (const row of presentation.findings) {
+      const source = { shotId: row.shotId, dialogueId: row.id, timeMs: row.timeMs, location: row.shotName + ' · ' + row.text.slice(0, 18) };
+      const family = row.style.fontFamily.split(',')[0]!.trim().replace(/^['"]|['"]$/gu, '');
+      if (family && !generic.has(family.toLowerCase()) && !families.has(family)) families.set(family, source);
+      if (row.truncated) notes.push({ ...source, code: 'SUBTITLE_TRUNCATED', problem: '本版字幕可能显示不全。', nextStep: '定位后拆分对白或减小字号。' });
+      if (row.overlap) notes.push({ ...source, code: 'SUBTITLE_OVERLAP', problem: '本版字幕可能相互遮挡。', nextStep: '定位后调字幕位置或出现时间。' });
+    }
+    return presentation.count;
+  }
+  if (editorialSequence(project)?.subtitleCues?.length === 0) return 0;
+
   const crop = 'fit' in render && render.fit === 'crop' ? fitExportRectangle(project.width, project.height,
     render.width, render.height, render.fit, render.cropPosition) : undefined;
   let count = 0, offset = 0;

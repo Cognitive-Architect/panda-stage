@@ -408,6 +408,7 @@ export const ExportPreparationCandidateSchema = z
     stageSize: CompositionExportStageSizeSchema.optional(),
     pngSequence: PngSequenceOptionsSchema.optional(),
     scope: ExportScopeSchema.optional(),
+    presentationId: z.uuid().optional(),
     capturedAt: z.string().datetime(),
     project: z.unknown(),
     renderSettings: ExportRenderSettingsSchema,

@@ -1,3 +1,5 @@
+import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { saveSequencePresentation } from '../../src/domain/services/EditorialPresentationService';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
@@ -119,7 +121,13 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
           capturedA = true;
         }
         expect(selected.bytes).toEqual(isSecond ? loaded.project.name === 'A' ? aImage : bImage : commonImage);
-        return { ...request, width: 16, height: 16, pngBytes: Uint8Array.from(selected.bytes) };
+        const width = loaded.renderSettings!.width, height = loaded.renderSettings!.height;
+        if (width === 16 && height === 16) return { ...request, width, height, pngBytes: Uint8Array.from(selected.bytes) };
+        // This fixture substitutes representative source pixels for the hidden
+        // renderer; the adapter still writes and probes real MP4 and audio.
+        const color = isSecond ? loaded.project.name === 'A' ? 90 : 215 : 25;
+        return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height,
+          data: Uint8Array.from({ length: width * height * 4 }, (_, i) => [color, 41, 47, 255][i % 4]!) })) };
       },
       cancelJob: () => false,
     };
@@ -266,6 +274,42 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
       expect(await readFile(filmB)).toEqual(oldBytes);
       expect(await frames(filmB, '0:a:0')).toBe(oldVoice);
     } finally { started.mockRestore(); rendererCapture.mockRestore(); }
+    // Same source sequence + exact same source revision yields two independent
+    // real MP4s through the actual GUI queue handoff, never touching filmB.
+    const sequenceId = randomUUID(), portraitId = randomUUID();
+    const shared = saveSequencePresentation(saveEditorialSequence(a, {
+      id: sequenceId, name: '共同表演', occurrences: a.shots.map(shot => ({
+        id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
+      })), subtitleCues: [{ id: randomUUID(), text: 'Contact', startMs: 2100, endMs: 2500 }],
+    }), sequenceId, { id: portraitId, name: '竖版', width: 18, height: 32, fit: 'cover', cropPosition: .8, subtitleFit: 'viewport' });
+    await editAndSave(shared, aImage, audioA, 9);
+    const snapshot = current as TrackedProjectSnapshot | null;
+    if (!snapshot) throw new Error('Expected shared cut');
+    const horizontal = path.join(root, 'both.mp4'), vertical = path.join(root, 'both-竖版.mp4');
+    const context = { projectRoot, projectId: snapshot.project.id, openInstanceId: snapshot.openInstanceId! };
+    const selected = await preparation.selectOutput({ ...context, projectName: shared.name }, horizontal);
+    expect(selected.status).toBe('selected');
+    if (selected.status !== 'selected') throw new Error('Expected a new location');
+    const prepared = await preparation.prepare({ ...context, selectionId: selected.selectionId, attemptId: randomUUID(),
+      project: snapshot.project, revision: snapshot.revision, dirty: false, cameraMode: 'static',
+      scope: { kind: 'sequence', sequenceId }, output: { ...options, width: 32, height: 18 } });
+    if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
+    await queue.accept(await preparation.acquireCandidateForExport(prepared.candidate.snapshotId), undefined, undefined, portraitId);
+    await preparation.finalizeCandidateExport(prepared.candidate.snapshotId);
+    await vi.waitFor(async () => {
+      const page = await queue!.command({ kind: 'list' });
+      if (!('items' in page)) throw new Error('Expected queue');
+      const pair = page.items.filter(row => row.outputPath === horizontal || row.outputPath === vertical);
+      expect(pair).toHaveLength(2);
+      expect(pair.every(row => row.state === 'completed')).toBe(true);
+      expect(pair.find(row => row.outputPath === horizontal)?.media).toMatchObject({ width: 32, height: 18, audio: 'aac', frames: 72 });
+      expect(pair.find(row => row.outputPath === vertical)?.media).toMatchObject({ width: 18, height: 32, audio: 'aac', frames: 72 });
+    }, { timeout: 15_000 });
+    expect(await frames(horizontal, '0:a:0')).toEqual(await frames(vertical, '0:a:0'));
+    expect(await readFile(filmB)).toEqual(oldBytes);
+    const reopened = await new ProjectService().open(projectRoot);
+    expect(reopened.project.editorialSequences?.find(row => row.id === sequenceId)?.subtitleCues).toEqual(shared.editorialSequences?.[0]?.subtitleCues);
+
   } finally {
     queue?.close();
     resumeCapture?.();

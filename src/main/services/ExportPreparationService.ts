@@ -993,6 +993,7 @@ export class ExportPreparationService {
         capturedAt: this.now().toISOString(),
         project,
         ...(requestedScope ? { scope: requestedScope } : {}),
+        ...(presentation ? { presentationId: presentation.profile.id } : {}),
         renderSettings,
         cameraMode,
         ...(request.composition ? { composition: request.composition } : {}),

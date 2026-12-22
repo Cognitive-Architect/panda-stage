@@ -59,6 +59,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const [sequenceId, setSequenceId] = useState(project.activeEditorialSequenceId ?? project.editorialSequences?.[0]?.id ?? '');
   const [selectedSequenceRange, setSelectedSequenceRange] = useState(false);
   const [profileId, setProfileId] = useState('');
+  const [portraitProfileId, setPortraitProfileId] = useState('');
   const selectedPresentation = project.editorialSequences?.find(item => item.id === sequenceId)?.presentations?.find(item => item.id === profileId);
 
   const previewProject = useMemo(() => {
@@ -228,13 +229,18 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const availableCuts = (Object.keys(CopyNames) as DeliveryCopy[]).filter(cut =>
     cut !== 'unvoiced' || output.audio);
   const requested = !chosen && preferences.format === 'mp4' ? copies.filter(cut => availableCuts.includes(cut)) : [];
-  const batch = !chosen && (requested.length > 0 || Boolean(edition));
+  const portraitProfiles = !chosen && scope.kind === 'sequence' && !profileId && preferences.format === 'mp4' &&
+      output.width > output.height && !edition && !requested.length
+    ? (project.editorialSequences?.find(row => row.id === sequenceId)?.presentations ?? []).filter(row => row.width < row.height &&
+        !row.introShotId && !row.outroShotId && !row.watermark && !row.grade && row.centerX === undefined && row.centerY === undefined) : [];
+  const portrait = portraitProfiles.find(row => row.id === portraitProfileId);
+  const batch = !chosen && (requested.length > 0 || Boolean(edition) || Boolean(portrait));
   function begin(enqueue = false, checkProduction = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
     exportOutputPreference.write({ ...freeOutput, transparent: webmAlpha });
     if (chosen) onExport(preferences, sequence, scope, config, enqueue ? {} : undefined, checkProduction, chosen);
-    else if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested });
+    else if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested, ...(portrait ? { portraitProfileId: portrait.id } : {}) });
     else if (checkProduction) onExport(preferences, sequence, scope, config, undefined, true);
     else onExport(preferences, sequence, scope, config);
   }
@@ -299,7 +305,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         {project.editorialSequences?.length ? <option value="sequence">指定作品序列</option> : null}
       </select></label>}
       {!chosen && scope.kind === 'sequence' && <>
-        <label>作品序列<select value={sequenceId} onChange={event => { setSequenceId(event.target.value); setSelectedSequenceRange(false); setProfileId(''); }}>
+        <label>作品序列<select value={sequenceId} onChange={event => { setSequenceId(event.target.value); setSelectedSequenceRange(false); setProfileId(''); setPortraitProfileId(''); }}>
           {project.editorialSequences?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
         <label>包装规格<select value={profileId} onChange={event => setProfileId(event.target.value)}>
@@ -394,6 +400,10 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
         {preferences.format === 'webm' && <label className="export-options-alpha"><input type="checkbox" checked={webmAlpha}
           onChange={event => setWebmAlpha(event.target.checked)} />透明底（由媒体工具实测；不支持时请用 PNG 序列）</label>}
       </>}
+      {portraitProfiles.length > 0 && <label>同批另存竖版<select value={portrait?.id ?? ''} onChange={event => setPortraitProfileId(event.target.value)}>
+        <option value="">仅当前横版</option>{portraitProfiles.map(row => <option key={row.id} value={row.id}>{row.name} · {row.width}×{row.height}</option>)}
+      </select></label>}
+      {portrait && <p role="status">同一冻结剪辑另存「-竖版.mp4」，已有文件不会自动覆盖。</p>}
       {!chosen && preferences.format === 'mp4' && <details className="export-cuts">
         <summary>交付版本{requested.length > 0 ? ` · ${requested.length + 1} 份` : ''}</summary>
         <div>

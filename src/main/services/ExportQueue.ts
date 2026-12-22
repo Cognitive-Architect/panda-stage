@@ -15,6 +15,8 @@ import { deliveryMedia } from './delivery-media';
 import { readDeliveryIdentity, sameTargetIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
+import { withPresentationViewport } from '../../shared/export-output-profile';
+import { editorialSequence } from '../../domain/selectors/editorialClock';
 
 type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
   & Partial<Pick<ExportQueueStore, 'retarget' | 'candidate' | 'saveDeliveryProvenance' | 'readDeliveryProvenance' | 'removeDeliveryProvenance' | 'locateDeliveryRehearsal'>>;
@@ -183,7 +185,7 @@ export class ExportQueue {
     return this.receipt(result);
   }
 
-  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[]) {
+  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string) {
     const mutedRoles = [...new Set([...source.candidate.mutedRoles ?? [], ...edition?.mutedRoles ?? []])];
     const input = edition ? { ...source, candidate: { ...source.candidate,
       project: deliveryPicture(source.candidate.project, edition), ...(mutedRoles.length ? { mutedRoles } : {}) } } : source;
@@ -193,6 +195,23 @@ export class ExportQueue {
     const format = pngSequence ? pngSequence.spriteSheet ? 'sprite-sheet' : 'png-sequence'
       : 'format' in renderSettings ? renderSettings.format : 'mp4';
     const additions: QueueSubmission[] = [];
+    if (portraitProfileId) {
+      if (outputIntent.targetIdentity || outputIntent.overwriteApproved) throw new QueueCommandError('OUTPUT_TARGET_CHANGED');
+      const scope = input.candidate.scope;
+      const portrait = scope?.kind === 'sequence' && editorialSequence(project, scope.sequenceId)?.presentations?.find(row => row.id === portraitProfileId);
+      // Start from the raw shared cut, not from a dressed or length-shifted profile.
+      // Only picture layout changes; no other source dependencies can be added.
+      if (!portrait || edition || copies?.length || input.candidate.presentationId || pngSequence || format !== 'mp4' ||
+          !('fit' in renderSettings) || renderSettings.width <= renderSettings.height || portrait.width >= portrait.height ||
+          portrait.introShotId || portrait.outroShotId || portrait.watermark || portrait.grade ||
+          portrait.centerX !== undefined || portrait.centerY !== undefined) throw new QueueCommandError('INVALID_FORMAT');
+      const { width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps } = renderSettings;
+      const { dir, name } = path.parse(outputIntent.targetPath);
+      additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + '-竖版.mp4'),
+        target: { format: 'mp4', scope: { ...scope, profileId: portrait.id }, output: withPresentationViewport({
+          width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps }, portrait) },
+        cameraMode: input.candidate.cameraMode });
+    }
     if (copies?.length) {
       if (pngSequence || !('fit' in renderSettings) || format !== 'mp4') throw new QueueCommandError('INVALID_FORMAT');
       const { width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps } = renderSettings;

@@ -13,6 +13,8 @@ export const EditorialPresentationSchema = z.strictObject({
   cropPosition: z.number().min(0).max(1).optional(),
   centerX: z.number().min(0).max(1).optional(), centerY: z.number().min(0).max(1).optional(),
   subtitleAnchorY: z.number().min(0).max(1).optional(),
+  subtitleFit: z.literal('viewport').optional(),
+  hideSubtitles: z.boolean().optional(),
   introShotId: IdSchema.optional(), outroShotId: IdSchema.optional(),
   watermark: z.strictObject({ assetId: IdSchema, opacity: z.number().min(0).max(1),
     scale: z.number().min(0.01).max(0.35) }).optional(),

@@ -41,6 +41,8 @@ export const EditorialSequenceSchema = z.strictObject({
   audioMix: EditorialAudioMixSchema.optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),
   presentations: z.array(EditorialPresentationSchema).max(12).optional(),
+  // Frozen presentation-only geometry; never authored by a sequence edit.
+  subtitleViewport: EditorialPresentationSchema.pick({ width: true, height: true, fit: true, cropPosition: true, subtitleAnchorY: true }).optional(),
   cameraBorrow: CameraBorrowReceiptSchema.optional(),
   verticalCut: VerticalCutReceiptSchema.optional(),
   cameraCut: SceneCutReceiptSchema.optional(),

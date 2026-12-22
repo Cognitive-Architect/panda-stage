@@ -74,6 +74,16 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
     const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const { portraitCaptions } = JSON.parse(report!) as { portraitCaptions: Record<'horizontal' | 'portrait' | 'hidden', { count: number; minX: number; maxX: number; boxes: { y: number; height: number }[] }> };
+    expect(portraitCaptions.horizontal.count).toBeGreaterThan(10);
+    expect(portraitCaptions.portrait.count).toBeGreaterThan(10);
+    expect(portraitCaptions.portrait.minX).toBeGreaterThan(14);
+    expect(portraitCaptions.portrait.maxX).toBeLessThan(256);
+    expect(portraitCaptions.portrait.boxes).toHaveLength(2);
+    const [first, second] = portraitCaptions.portrait.boxes.sort((a, b) => a.y - b.y);
+    expect(first!.y + first!.height).toBeLessThanOrEqual(second!.y);
+
+    expect(portraitCaptions.hidden.count).toBe(0);
     const { transitions, verticalCut } = JSON.parse(report!) as { transitions: Record<string, number[]>;
       verticalCut: { landscape: number[]; portrait: number[]; center: number[] }[] };
     expect(verticalCut.map(row => row.landscape)).toEqual([[17, 170, 85, 255], [40, 118, 186, 255]]);
