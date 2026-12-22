@@ -80,3 +80,50 @@ it('native packaging panel opens both versions at the same authored contact and 
     expect(project.shots).toEqual(source.shots);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('lets the creator locate warnings beyond the first page on the prefixed presentation clock', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const id = crypto.randomUUID(), profileId = crypto.randomUUID();
+  const source = buildProject(), durationMs = source.shots[0]!.durationMs;
+  const project = saveSequencePresentation(saveEditorialSequence(source, {
+    id, name: '长字幕作品', occurrences: [
+      { id: crypto.randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: durationMs },
+    ], subtitleCues: Array.from({ length: 25 }, (_, i) => ({
+      id: crypto.randomUUID(), text: '超长字幕'.repeat(100), startMs: 20 + i * 100, endMs: 80 + i * 100,
+    })),
+  }), id, { id: profileId, name: '含片头竖版', width: 1080, height: 1920,
+    fit: 'cover', subtitleFit: 'viewport', introShotId: IDS.shot });
+  const original = JSON.stringify(project);
+  const preview = vi.fn(() => true);
+  const actions = { preview } as unknown as GenesisScriptActions;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+  const findings = () => [...host.querySelectorAll('button')].filter(row => row.textContent?.endsWith('· 定位'));
+  try {
+    await act(() => root.render(createElement(GenesisScriptContext.Provider, { value: actions },
+      createElement(EditorialPresentationPanel, { project, sequence: editorialSequence(project, id)!, durationMs,
+        saveCaptions: () => { throw new Error('Unexpected captions edit'); },
+        saveProfile: () => { throw new Error('Unexpected profile edit'); } }))));
+    const picker = [...host.querySelectorAll('select')].find(row => row.querySelector('option[value="' + profileId + '"]'))!;
+    await act(() => { picker.value = profileId; picker.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(() => button('检查本版字幕边界').click());
+    expect(host.textContent).toContain('字幕边界待复查 25 处');
+    expect(findings()).toHaveLength(24);
+    await act(() => button('下一页').click());
+    expect(findings()).toHaveLength(1);
+    expect(findings()[0]?.textContent).toContain('5420ms · 定位');
+    await act(() => findings()[0]!.click());
+    const result = preview.mock.calls.at(-1) as unknown as Parameters<GenesisScriptActions['preview']>;
+    expect(result[3]).toMatchObject({ startTimeMs: 5420, startPaused: true });
+    const review = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(row =>
+      row.parentElement?.textContent?.startsWith('复查位置'))!;
+    expect(review.value).toBe('2420');
+    await act(() => button('上一页').click());
+    expect(findings()).toHaveLength(24);
+    await act(() => button('下一页').click());
+    await act(() => button('检查本版字幕边界').click());
+    expect(findings()).toHaveLength(24);
+    expect(JSON.stringify(project)).toBe(original);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

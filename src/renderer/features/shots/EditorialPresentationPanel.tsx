@@ -7,6 +7,7 @@ import { editorialView } from '../../../domain/selectors/editorialClock';
 import { mapProjectTime } from '../../../domain/selectors/projectTime';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
+const WARNING_PAGE_SIZE = 24;
 const defaultProfile = (): EditorialPresentation => ({ id: crypto.randomUUID(), name: '竖版', width: 1080, height: 1920, fit: 'cover', subtitleFit: 'viewport', subtitleAnchorY: .85 });
 
 export function EditorialPresentationPanel({ project, sequence, durationMs, saveCaptions, saveProfile }: {
@@ -40,15 +41,18 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
       : { width: project.width, height: project.height, fit: 'contain', startTimeMs, startPaused: true })) setIssue('请先关闭其他预览。');
   }
   const draftKey = JSON.stringify(profile);
-  const [checked, setChecked] = useState<{ source: Project; draftKey: string;
+  const [warningPage, setWarningPage] = useState(0);
+  const [checked, setChecked] = useState<{ source: Project; sequenceId: string; draftKey: string;
     warnings: Array<{ id: string; timeMs: number; sourceTimeMs: number; overlap: boolean }> }>();
-  const currentCheck = checked?.source === project && checked.draftKey === draftKey ? checked : undefined;
+  const currentCheck = checked?.source === project && checked.sequenceId === sequence.id && checked.draftKey === draftKey ? checked : undefined;
   const warnings = currentCheck?.warnings ?? [];
+  const warningPageCount = Math.ceil(warnings.length / WARNING_PAGE_SIZE);
   function checkLayout() {
     if (profile.subtitleFit !== 'viewport') return;
     const selected = draftProjection();
     const result = inspectPresentationCaptionLayout(selected.project);
-    setChecked({ source: project, draftKey, warnings: (result?.findings ?? [])
+    setWarningPage(0);
+    setChecked({ source: project, sequenceId: sequence.id, draftKey, warnings: (result?.findings ?? [])
       .filter(row => row.truncated || row.overlap).map(row => ({ ...row, sourceTimeMs: row.timeMs - selected.prependedMs })) });
   }
   function downloadSrt() {
@@ -143,9 +147,14 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
 
       {(sequence.markers ?? []).slice(0, 24).map(marker => <button type="button" key={marker.id}
         onClick={() => setReviewMs(marker.timeMs)}>{marker.label} · {marker.timeMs}ms</button>)}
-      {warnings.slice(0, 24).map(cue => <button type="button" key={cue.id + ':' + cue.timeMs} disabled={!actions}
+      {warnings.slice(warningPage * WARNING_PAGE_SIZE, (warningPage + 1) * WARNING_PAGE_SIZE).map(cue => <button type="button" key={cue.id + ':' + cue.timeMs} disabled={!actions}
         onClick={() => guard(() => { if (cue.sourceTimeMs >= 0 && cue.sourceTimeMs < durationMs) setReviewMs(cue.sourceTimeMs); preview(true, cue.timeMs, true); })}>字幕{cue.overlap ? "可能重叠" : "可能显示不全"} · {cue.timeMs}ms · 定位</button>)}
-      {warnings.length > 24 && <p>还有 {warnings.length - 24} 条字幕待核对。</p>}
+      {warningPageCount > 1 && <div aria-label="字幕警告分页">
+        <button type="button" disabled={warningPage === 0} onClick={() => setWarningPage(page => Math.max(0, page - 1))}>上一页</button>
+        <span>第 {warningPage + 1} / {warningPageCount} 页</span>
+        <button type="button" disabled={warningPage >= warningPageCount - 1}
+          onClick={() => setWarningPage(page => Math.min(warningPageCount - 1, page + 1))}>下一页</button>
+      </div>}
     </fieldset>
     {issue && <p role="status">{issue}</p>}
   </details>;
