@@ -206,6 +206,7 @@ export type DesktopC02SharedSceneOperation =
   | { kind: 'pull'; shotId: string; memberId: string; groups: SharedSceneOverrideGroup[] }
   | { kind: 'pull-camera'; shotId: string }
   | { kind: 'push'; shotId: string; memberId: string; groups: SharedSceneOverrideGroup[] }
+  | { kind: 'carry-door'; sourceShotId: string; targetShotId: string; sourceFrame: number; targetFrame: number; memberId: string; hingeMarkId: string }
   | { kind: 'detach'; shotId: string }
   | { kind: 'delete'; sharedSceneId: string };
 
@@ -228,8 +229,18 @@ const DesktopSharedSceneCameraUpdateSchema = z.strictObject({
   sharedSceneId: z.uuid(),
   defaultCamera: SharedSceneDefaultCameraSchema.nullable(),
 });
+const DesktopSharedScenePushSchema = z.strictObject({
+  kind: z.literal('push'), shotId: z.uuid(), memberId: z.uuid(),
+  groups: z.array(SharedSceneOverrideGroupSchema).min(1).max(6),
+});
+const sharedViewPair = {
+  sourceShotId: z.uuid(), targetShotId: z.uuid(), memberId: z.uuid(),
+  sourceFrame: z.number().int().nonnegative(), targetFrame: z.number().int().nonnegative(),
+};
+const DesktopSharedDoorCarrySchema = z.strictObject({ kind: z.literal('carry-door'), ...sharedViewPair, hingeMarkId: z.uuid() });
 export const DesktopSharedSceneImpactOperationSchema = z.discriminatedUnion('kind', [
-  DesktopSharedSceneMemberUpdateSchema, DesktopSharedSceneCameraUpdateSchema,
+  DesktopSharedSceneMemberUpdateSchema, DesktopSharedSceneCameraUpdateSchema, DesktopSharedScenePushSchema,
+  z.strictObject({ kind: z.literal('compare-views'), ...sharedViewPair }), DesktopSharedDoorCarrySchema,
 ]);
 export const DesktopC02SharedSceneOperationSchema: z.ZodType<DesktopC02SharedSceneOperation> =
   z.discriminatedUnion('kind', [
@@ -257,12 +268,7 @@ export const DesktopC02SharedSceneOperationSchema: z.ZodType<DesktopC02SharedSce
       groups: z.array(SharedSceneOverrideGroupSchema).min(1).max(6),
     }),
     z.strictObject({ kind: z.literal('pull-camera'), shotId: z.uuid() }),
-    z.strictObject({
-      kind: z.literal('push'),
-      shotId: z.uuid(),
-      memberId: z.uuid(),
-      groups: z.array(SharedSceneOverrideGroupSchema).min(1).max(6),
-    }),
+    DesktopSharedScenePushSchema, DesktopSharedDoorCarrySchema,
     z.strictObject({ kind: z.literal('detach'), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('delete'), sharedSceneId: z.uuid() }),
   ]);

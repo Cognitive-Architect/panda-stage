@@ -8,6 +8,7 @@ import { projectShotAssetClosure } from '../../domain/services/ProjectResourceIm
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { reviewPosition } from '../../domain/services/ReviewMarkService';
 import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
+import { inspectSharedSceneViews, previewSharedDoorContinuation, previewSharedScenePush, sharedSceneChangedShots } from '../../domain/services/SharedSceneContinuityService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
@@ -311,29 +312,28 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     }
     case 'production-impact': {
       const { operation, frameBudget = 8 } = target;
-      if (!project.sharedScenes?.some(scene => scene.id === operation.sharedSceneId &&
-        (operation.kind === 'update-camera' || scene.members.some(item => item.memberId === operation.memberId)))) {
-        return { ok: false, code: 'NOT_FOUND', message: 'The shared scene or member no longer exists.' };
-      }
       try {
-        const candidate = operation.kind === 'update-camera'
-          ? updateSharedSceneDefaultCamera(project, operation.sharedSceneId, operation.defaultCamera)
-          : updateSharedSceneMember(project, operation.sharedSceneId, operation.memberId, operation.patch);
-        const linked = new Set(candidate.affectedShotIds);
-        const affected = candidate.project.shots.flatMap((after, index) => {
-          if (!linked.has(after.id)) return [];
-          const before = project.shots[index]!;
-          // The materializer can return a fresh object for unchanged inherited
-          // properties: compare authored values, not allocation identities.
-          const beforeLayers = new Map(before.layers.map(layer => [layer.id, layer]));
-          const layerIds = after.layers.filter(layer =>
-            JSON.stringify(layer) !== JSON.stringify(beforeLayers.get(layer.id))).map(layer => layer.id);
-          const cameraChanged = JSON.stringify(after.camera) !== JSON.stringify(before.camera);
-          return layerIds.length || cameraChanged ? [{ shotId: after.id, name: after.name, layerIds, cameraChanged }] : [];
-        });
+        if (operation.kind === 'compare-views') {
+          return ok({ previewOnly: true, visualFramesChecked: false, operation, rows: inspectSharedSceneViews(project, operation) });
+        }
+        if (operation.kind === 'carry-door') {
+          const { before, after } = previewSharedDoorContinuation(project, operation, operation.hingeMarkId);
+          return ok({ previewOnly: true, visualFramesChecked: false, operation, before, after,
+            apply: { name: 'c02.shared-scene', session: identity.session, expectedRevision: revision, operation } });
+        }
+        const push = operation.kind === 'push' ? previewSharedScenePush(project, operation.shotId, operation.memberId, operation.groups) : null;
+        if (operation.kind !== 'push' && !project.sharedScenes?.some(scene => scene.id === operation.sharedSceneId &&
+          (operation.kind === 'update-camera' || scene.members.some(item => item.memberId === operation.memberId)))) {
+          return { ok: false, code: 'NOT_FOUND', message: 'The shared scene or member no longer exists.' };
+        }
+        const candidate = operation.kind === 'push' ? push!.project : operation.kind === 'update-camera'
+          ? updateSharedSceneDefaultCamera(project, operation.sharedSceneId, operation.defaultCamera).project
+          : updateSharedSceneMember(project, operation.sharedSceneId, operation.memberId, operation.patch).project;
+        const affected = sharedSceneChangedShots(project, candidate);
         const sampled = new Set(affected.slice(0, frameBudget).map(shot => shot.shotId));
         return ok({ previewOnly: true, visualFramesChecked: false, operation, frameBudget,
           unplannedCount: Math.max(0, affected.length - frameBudget),
+          ...(push ? { linked: push.linked, apply: { name: 'c02.shared-scene', session: identity.session, expectedRevision: revision, operation } } : {}),
           ...projectPage(affected, target, shot => shot.name, shot => ({
             ...shot, ...(sampled.has(shot.shotId) ? { frameIndexes: [0] } : {}),
           })),

@@ -1,10 +1,11 @@
 import { useState } from 'react';
+import { previewSharedScenePush } from '../../../domain/services/SharedSceneContinuityService';
+import { SharedSceneContinuityControl } from './SharedSceneContinuityControl';
 import {
   createShotFromSharedScene,
   detachShotFromSharedScene,
   extractSharedSceneFromShot,
   linkExistingShotToSharedScene,
-  pushLocalOverrideToSharedScene,
   restoreSharedSceneCameraInheritance,
   restoreSharedSceneInheritance,
   ShotService,
@@ -47,6 +48,7 @@ export function SharedSceneInspectorSection({
   const [sceneName, setSceneName] = useState(`${shot.name} 共享布景`);
   const [linkTargetId, setLinkTargetId] = useState('');
   const [status, setStatus] = useState('');
+  const [pushPreview, setPushPreview] = useState<{ snapshot: EditorProjectSnapshot; shotId: string; memberId: string; result: ReturnType<typeof previewSharedScenePush> } | null>(null);
   const [mappingDraft, setMappingDraft] = useState<{ scope: string; values: Record<string, string> } | null>(null);
 
   const sharedScenes = snapshot.project.sharedScenes ?? [];
@@ -302,25 +304,34 @@ export function SharedSceneInspectorSection({
                       variant="secondary"
                       disabled={disabled}
                       data-testid="shared-scene-push-member"
-                      onClick={() =>
-                        commit('回推局部修改到共享布景', () => {
-                          const res = pushLocalOverrideToSharedScene(
-                            snapshot.project,
-                            shot.id,
-                            memberId,
-                            overrides,
-                          );
-                          return {
-                            project: res.project,
-                            message: `已回推到共享布景（同步 ${res.affectedShotIds.length} 个未覆盖镜头）。`,
-                          };
-                        })
-                      }
+                      onClick={() => {
+                        setPushPreview(null);
+                        commit('预览回推', () => {
+                          setPushPreview({ snapshot, shotId: shot.id, memberId,
+                            result: previewSharedScenePush(snapshot.project, shot.id, memberId, overrides) });
+                          return { project: snapshot.project, message: '预览共享回推影响，尚未修改工程。' };
+                        });
+                      }}
                     >
-                      Push 回推共享
+                      Push 预览回推共享
                     </Button>
+                    {pushPreview?.snapshot === snapshot && pushPreview.shotId === shot.id && pushPreview.memberId === memberId ? (
+                      <div data-testid="shared-scene-push-preview">
+                        {pushPreview.result.linked.map(row => <div key={row.shotId}>
+                          {row.name}：{row.affected ? '会改变' : '画层、相机不变'}
+                          {row.protectedGroups.length ? `；保留局部${row.protectedGroups.map(g => OVERRIDE_GROUP_LABELS[g]).join('、')}` : ''}
+                        </div>)}
+                        <Button type="button" variant="secondary" disabled={disabled} onClick={() =>
+                          commit('回推局部修改到共享布景', () => {
+                            editorProjectStore.assertSnapshotCurrent({ snapshot: pushPreview.snapshot, onStale: () => new Error('工程已改变，请重新预览。') });
+                            setPushPreview(null);
+                            return { project: pushPreview.result.project, message: '已确认回推共享布景。' };
+                          })}>确认回推</Button>
+                      </div>
+                    ) : null}
                   </>
                 ) : null}
+                <SharedSceneContinuityControl key={`${shot.id}:${memberId}`} snapshot={snapshot} shot={shot} memberId={memberId} disabled={disabled} />
               </div>
             );
           })() : null}
