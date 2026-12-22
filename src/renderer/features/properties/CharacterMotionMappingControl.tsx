@@ -1,3 +1,4 @@
+import type { MotionMappingPlacementScope } from '../../../domain/services/CharacterMotionMappingService';
 import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
   MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveTimelineFrameTime,
@@ -84,6 +85,15 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const [rules, setRules] = useState(() => structuredClone(saved?.rules ?? suggestCharacterMotionMapping(source.character, source.action, target)));
   const [boneRules, setBoneRules] = useState(() => structuredClone(saved?.boneRules ??
     suggestCharacterBoneMotionMapping(source.character, source.action, target)));
+  const [scopeChoice,setScopeChoice]=useState('');
+  const takeSet=snapshot.project.shotTakes?.find(row=>row.shotId===shot.id);
+  const occurrenceChoices=(snapshot.project.editorialSequences??[]).flatMap(sequence=>sequence.occurrences.flatMap((occurrence,index)=>
+    occurrence.shotId===shot.id?[{sequence,occurrence,index,key:`${sequence.id}:${occurrence.id}`}]:[]));
+  const following=occurrenceChoices.filter(({occurrence})=>!occurrence.takeId || occurrence.takeId===takeSet?.activeId).length;
+  const needsExplicitScope=occurrenceChoices.length>1 || occurrenceChoices.length!==following;
+  const pickedScope=occurrenceChoices.find(row=>row.key===scopeChoice);
+  const placementScope:MotionMappingPlacementScope|undefined=scopeChoice==='source-shot' || !occurrenceChoices.length || !scopeChoice && !needsExplicitScope
+    ? {kind:'source-shot'} : pickedScope?{kind:'occurrence',sequenceId:pickedScope.sequence.id,occurrenceId:pickedScope.occurrence.id}:undefined;
   const [sourceFrames, setSourceFrames] = useState<{ first: number; last: number }>();
   const sourceWindow = describeCharacterMotionSourceWindow(source.action, source.event);
   const firstSourceFrame = characterActionSourceFrameIndexForTimeMs(sourceWindow.range.startMs);
@@ -109,6 +119,8 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
     ? pending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
+
+  useLayoutEffect(()=>{setScopeChoice('');},[instance,shot.id,layer.id]);
 
   useLayoutEffect(() => {
     setPending(undefined);
@@ -152,17 +164,17 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   }
 
   function beginPreview(): void {
-    if (!taskActive || !dispatch) return;
+    if (!taskActive || !dispatch || !placementScope) return;
     cancel();
     try {
       const mapped = planMappedCharacterMotion(snapshot.project, shot.id, layer.id, timeMs, {
         sourceCharacterId: source.character.id, sourceActionId: source.action.id, rules, boneRules,
-        sourceOccurrence: source.occurrence,
+        sourceOccurrence: source.occurrence, placementScope,
         ...(sourceFrames ? { sourceRange: { startMs: frameTimeMs(sourceFrames.first), endMs: frameTimeMs(sourceFrames.last) } } : {}),
       });
       activeDraft.current = true;
       const previewTime = Math.floor((mapped.startMs + mapped.endMs) / 2);
-      dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
+      dispatch({ project: mapped.previewProject, projectInstanceId: instance, revision: snapshot.revision,
         shotId: shot.id, layerId: layer.id, timeMs: previewTime });
       setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance, shotId: shot.id, layerId: layer.id });
       const missing = [...mapped.missingSourcePartIds.map(partLabel), ...mapped.missingSourceBoneIds.map(boneLabel)];
@@ -197,6 +209,16 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const rangeValid = !sourceFrames || (Number.isInteger(sourceFrames.first) && Number.isInteger(sourceFrames.last) &&
     sourceFrames.first >= firstSourceFrame && sourceFrames.first < sourceFrames.last && sourceFrames.last <= lastSourceFrame);
   return <div>
+    {occurrenceChoices.length>0?<label>试装范围<select aria-label="试装范围" value={scopeChoice || (needsExplicitScope?'':'source-shot')} disabled={layer.locked}
+      onChange={event=>{cancel();setError('');setScopeChoice(event.target.value);}}>
+      {needsExplicitScope&&<option value="">明确选择源镜头或一次出场</option>}
+      <option value="source-shot">修改源镜头（{following} 次跟随当前演法的出场）</option>
+      {occurrenceChoices.map(({sequence,occurrence,index,key})=><option key={key} value={key}>
+        仅 {sequence.name} · 第 {index+1} 次出场 · {characterActionSourceFrameIndexForTimeMs(occurrence.sourceInMs)}–{characterActionSourceFrameIndexForTimeMs(occurrence.sourceOutMs)}F
+        {occurrence.takeId?` · ${takeSet?.takes.find(row=>row.id===occurrence.takeId)?.name??'演法失效'}`:''}
+      </option>)}
+    </select></label>:<p>试装范围：当前源镜头。</p>}
+    {placementScope?.kind==='occurrence'&&<p>以源镜时间试装一次独立演法；采纳不会改源镜头或其他出场。</p>}
     {sourceWindow.blockedReason ? <p role="status">{sourceWindow.blockedReason}</p> : lastSourceFrame > firstSourceFrame ? <details className="animation-key-selection">
       <summary>选择源动作范围{source.occurrence ? `（当前出场 F${firstSourceFrame}–F${lastSourceFrame}）` : ''}</summary>
       <label><input type="checkbox" disabled={layer.locked} checked={Boolean(sourceFrames)}
@@ -261,9 +283,9 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
         <label><input type="checkbox" disabled={layer.locked} checked={pivotReviewed}
           onChange={event => setPivotReviewed(event.target.checked)} />已核对上述目标支点</label>
       </div>}
-      <Button disabled={layer.locked || (preview.plan.sourcePivotRecalibrations.length > 0 && !pivotReviewed)} onClick={apply}>应用到当前实例</Button>
+      <Button disabled={layer.locked || (preview.plan.sourcePivotRecalibrations.length > 0 && !pivotReviewed)} onClick={apply}>{preview.plan.placementScope.kind==='occurrence'?'仅采纳所选出场':occurrenceChoices.length?'应用到源镜头':'应用到当前实例'}</Button>
       <Button variant="secondary" onClick={cancel}>取消预览</Button>
-    </> : <Button disabled={layer.locked || !dispatch || Boolean(sourceWindow.blockedReason) || !rangeValid || !(rules.some(rule => rule.targetPartId) || boneRules.some(rule => rule.targetBoneId))} onClick={beginPreview}>预览映射</Button>}
+    </> : <Button disabled={layer.locked || !dispatch || Boolean(sourceWindow.blockedReason) || !rangeValid || !placementScope || !(rules.some(rule => rule.targetPartId) || boneRules.some(rule => rule.targetBoneId))} onClick={beginPreview}>预览映射</Button>}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
   </div>;

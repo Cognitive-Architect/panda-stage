@@ -358,6 +358,8 @@ const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSche
   sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
   sourceOccurrence: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid() }).optional(),
   sourceRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
+  placementScope: z.discriminatedUnion('kind',[z.strictObject({kind:z.literal('source-shot')}),
+    z.strictObject({kind:z.literal('occurrence'),sequenceId:z.uuid(),occurrenceId:z.uuid()})]).optional(),
   rules: z.array(CharacterMotionMappingRuleSchema).optional(),
   boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional() };
 const MotionTemplateShape = { ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [

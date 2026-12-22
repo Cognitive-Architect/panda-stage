@@ -30,6 +30,8 @@ import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProje
 import { IDS } from '../unit/domain/testProject';
 import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { prepareMotionMapping } from '../../src/renderer/shell/desktopAutomationPartMotion';
+import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automation-api';
 
 describe('Character Motion authoring integration', () => {
@@ -214,6 +216,56 @@ it('borrows selected gait frames and a separately edited stop occurrence without
   expect(() => prepareMotionMapping(placed.project, parse({
     ...common, sourceRange: { startMs: 1, endMs: frameTimeMs(18) }, rules,
   }))).toThrow(/起止帧/);
+  // #2024/02: editing one repeated editorial appearance is not editing the
+  // native source Shot or every occurrence that follows its current take.
+  const sequenceId=crypto.randomUUID(), occurrenceA=crypto.randomUUID(), occurrenceB=crypto.randomUUID();
+  const repeated=ProjectSchema.parse({...placed.project,activeEditorialSequenceId:sequenceId,editorialSequences:[{
+    id:sequenceId,name:'反复出现',occurrences:[occurrenceA,occurrenceB].map(id=>({id,shotId:f.shotId,sourceInMs:0,sourceOutMs:frameTimeMs(20)}))}]});
+  const counts=(project:typeof repeated)=>editorialClock(editorialView(project,sequenceId)).spans.map(span=>
+    span.shot.timelineEvents.filter(event=>event.type==='character-action' && event.layerId===placed.layer.id).length);
+  expect(counts(repeated)).toEqual([0,0]);
+  expect(()=>prepareMotionMapping(repeated,parse({...common,sourceRange,rules}))).toThrow(/出场/);
+  const isolated=prepareMotionMapping(repeated,parse({...common,sourceRange,rules,placementScope:{kind:'occurrence',sequenceId,occurrenceId:occurrenceA}}));
+  expect(counts(isolated.project)).toEqual([1,0]);
+  expect(isolated.project.shots).toEqual(repeated.shots);
+  expect(adaptiveCharacterOf(isolated.project,f.characterId)).toEqual(adaptiveCharacterOf(repeated,f.characterId));
+  expect(isolated.project.editorialSequences?.[0]?.occurrences[1]).toEqual(repeated.editorialSequences?.[0]?.occurrences[1]);
+  const isolatedEditor=new EditorProjectStore(),isolatedDir=await mkdtemp(path.join(os.tmpdir(),'panda-gait-isolated-'));
+  try{
+    const root=path.join(isolatedDir,'isolated.pandastage');
+    await mkdir(root);await writeFile(path.join(root,'project.json'),JSON.stringify(repeated));
+    isolatedEditor.open(root,repeated);
+    isolatedEditor.updateProject(isolated.project,'试装独立出场');
+    expect(counts(isolatedEditor.getSnapshot()!.project)).toEqual([1,0]);
+    expect(isolatedEditor.undo()).toBe(true);
+    expect(counts(isolatedEditor.getSnapshot()!.project)).toEqual([0,0]);
+    expect(isolatedEditor.redo()).toBe(true);
+    await new ProjectService().save(root,isolatedEditor.getSnapshot()!.project,2);
+    const saved=(await new ProjectService().open(root)).project;
+    expect(counts(saved)).toEqual([1,0]);
+    const [first,second]=editorialClock(editorialView(saved,sequenceId)).spans;
+    const formal=(span:NonNullable<typeof first>)=>evaluateExportShotAtTime(saved,span.shot,frameTimeMs(6)).layers.find(row=>row.id===placed.layer.id)?.layeredCharacterAction;
+    expect(formal(first!)).toMatchObject({action:{id:isolated.actionId},sourceFrameTimeMs:frameTimeMs(10)});
+    expect(formal(second!)).toBeUndefined();
+  }finally{await rm(isolatedDir,{recursive:true,force:true});}
+  const forked=editShotTake(repeated,f.shotId,{kind:'fork',name:'另一版'});
+  const originalTake=forked.shotTakes![0]!.takes.find(row=>row.id!==forked.shotTakes![0]!.activeId)!;
+  const shifted=preserveShotTakes(forked,ProjectSchema.parse({...forked,shots:forked.shots.map(row=>row.id!==f.shotId?row:{
+    ...row,layers:row.layers.map(item=>item.id===placed.layer.id?{...item,x:item.x+90}:item)})}));
+  const pinned=ProjectSchema.parse({...shifted,editorialSequences:shifted.editorialSequences?.map(sequence=>({...sequence,
+    occurrences:sequence.occurrences.map(row=>row.id===occurrenceA?{...row,takeId:originalTake.id}:row)}))});
+  const pinnedTrial=prepareMotionMapping(pinned,parse({...common,sourceRange,rules,placementScope:{kind:'occurrence',sequenceId,occurrenceId:occurrenceA}}));
+  expect(counts(pinnedTrial.project)).toEqual([1,0]);
+  expect(pinnedTrial.project.shots).toEqual(pinned.shots);
+  expect(pinnedTrial.project.shotTakes?.[0]?.activeId).toEqual(pinned.shotTakes?.[0]?.activeId);
+  expect(editorialClock(editorialView(pinnedTrial.project,sequenceId)).spans.map(span=>span.shot.layers.find(row=>row.id===placed.layer.id)?.x))
+    .toEqual([100,190]);
+  expect(()=>prepareMotionMapping(repeated,parse({...common,startMs:frameTimeMs(10),sourceRange,rules,
+    placementScope:{kind:'occurrence',sequenceId,occurrenceId:occurrenceA}}))).toThrow(/裁切范围/);
+  expect(()=>prepareMotionMapping(repeated,parse({...common,sourceRange,rules,
+    placementScope:{kind:'occurrence',sequenceId,occurrenceId:crypto.randomUUID()}}))).toThrow(/确切出场/);
+  const both=prepareMotionMapping(repeated,parse({...common,sourceRange,rules,placementScope:{kind:'source-shot'}}));
+  expect(counts(both.project)).toEqual([1,1]);
   const trial = prepareMotionMapping(placed.project, parse({ ...common, sourceRange, rules }));
   expect(trial.receipt.missingSourcePartIds).toEqual([missing]);
   const walkEvent = trial.project.shots[0]!.timelineEvents.at(-1)!;

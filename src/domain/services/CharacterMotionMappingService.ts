@@ -1,3 +1,7 @@
+import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { assertShotEditable } from '../models/shotFinal';
+import { shotTakeOverrides } from './RehearsalChanges';
+import { editShotTake } from './ShotTakeService';
 import { characterBoneParentRestFrame, characterBoneTrackParentFrame, characterBoneWorldRestTransforms, resolveCharacterBoneTree } from '../character-bone-pose';
 import { characterSemanticBoneSlotAmbiguities, characterSemanticBoneSlotIndex, resolveCharacterSemanticBoneSlots } from '../character-semantic-slots';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -14,7 +18,12 @@ import { characterActionSourceExtentMs, characterActionSourceFrameIndexForTimeMs
 import type { CharacterActionEvent } from '../models/timeline-event';
 import { retargetCharacterBoneChannels } from './UniversalMotionService';
 
+export type MotionMappingPlacementScope =
+  | { kind: 'source-shot' }
+  | { kind: 'occurrence'; sequenceId: string; occurrenceId: string };
+
 type MappingInput = {
+  placementScope?: MotionMappingPlacementScope;
   sourceCharacterId: string;
   sourceActionId: string;
   /** An instance-private copy may only be borrowed from its exact authored occurrence. */
@@ -171,6 +180,69 @@ export function retargetNativeActionBoneTracks(source: AdaptivePartsCharacter, a
 /** Prepare the target occurrence and the saved mapping together so confirmation is one History entry. */
 export function planMappedCharacterMotion(project: Project, shotId: string, layerId: string, startMs: number, input: MappingInput,
   createId: () => string = () => crypto.randomUUID()) {
+  const original=project.shots.find(row=>row.id===shotId);
+  if(!original)throw new Error('目标镜头已不存在。');
+  const set=project.shotTakes?.find(row=>row.shotId===shotId);
+  const references=(project.editorialSequences??[]).flatMap(sequence=>sequence.occurrences.filter(row=>row.shotId===shotId));
+  const following=references.filter(row=>!row.takeId || row.takeId===set?.activeId).length;
+  if(!input.placementScope && (references.length>1 || references.length!==following))
+    throw new Error('目标镜头有多个或独立演法出场。请明确选择编辑源镜头或指定一次出场。');
+  if(input.placementScope?.kind!=='occurrence'){
+    const planned=planMappedCharacterMotionNative(project,shotId,layerId,startMs,input,createId);
+    return {...planned,previewProject:planned.project,placementScope:{kind:'source-shot' as const},affectedOccurrenceCount:following};
+  }
+  const scope=input.placementScope;
+  const sequence=project.editorialSequences?.find(row=>row.id===scope.sequenceId);
+  const span=sequence && editorialClock(editorialView(project,sequence.id)).spans.find(row=>row.occurrence?.id===scope.occurrenceId);
+  const picked=span?.occurrence;
+  if(!sequence || !span || !picked || picked.shotId!==shotId || picked.exchange?.gap)
+    throw new Error('未找到目标镜头的确切出场，不自动回退到源镜头。');
+  assertShotEditable(project,shotId);
+  if(original.sharedSceneLink || span.shot.sharedSceneLink || sequence.cameraCut || picked.rehearsalDraft)
+    throw new Error('共享场景、机位对照或关联排练出场请先整理为独立演法。');
+  if(picked.takeId && !set?.takes.some(row=>row.id===picked.takeId))
+    throw new Error('所选出场演法已失效，请重新选择。');
+  const liveLayer=original.layers.find(row=>row.id===layerId);
+  const selectedLayer=span.shot.layers.find(row=>row.id===layerId);
+  if(liveLayer?.source.kind!=='character' || selectedLayer?.source.kind!=='character' ||
+    liveLayer.source.characterId!==selectedLayer.source.characterId)
+    throw new Error('所选出场的角色身份与当前编辑目标不同；请先选该演法。');
+  if(startMs<span.sourceInMs || startMs>=span.sourceOutMs)
+    throw new Error('试装起点不在所选出场的裁切范围内。');
+  // An inactive take is evaluated using its actual Shot content. Preserve
+  // the source address if the donor happens to be on this same Shot.
+  const working=picked.takeId && picked.takeId!==set?.activeId
+    ? editShotTake(project,shotId,{kind:'switch',takeId:picked.takeId},createId) : project;
+  if(input.sourceOccurrence?.shotId===shotId){
+    const eventId=input.sourceOccurrence.eventId;
+    const before=original.timelineEvents.find(row=>row.id===eventId);
+    const chosen=working.shots.find(row=>row.id===shotId)?.timelineEvents.find(row=>row.id===eventId);
+    if(JSON.stringify(before)!==JSON.stringify(chosen))throw new Error('所选演法的源出场不同，请重新核对源动作。');
+  }
+  const native=planMappedCharacterMotionNative(working,shotId,layerId,startMs,input,createId);
+  if(native.endMs>span.sourceOutMs)throw new Error('试装动作超出所选出场的裁切范围；请缩短源片段或调整起点。');
+  const proposed=native.project.shots.find(row=>row.id===shotId)!;
+  // As in native editorial impact/reveal rework, add an inactive take and
+  // rebind exactly one occurrence. Do not switch or rewrite the live Shot.
+  const takeId=createId(), base=set??{shotId,activeId:createId(),takes:[]};
+  const prior=base.takes.length?base.takes:[{id:base.activeId,name:'原版',overrides:[]}];
+  const label='动作试装 · 出场 '+(span.index+1);
+  let name=label;
+  for(let index=2;prior.some(row=>row.name===name);index++)name=label+' '+index;
+  const next=ProjectSchema.parse({...project,characters:native.project.characters,
+    shotTakes:[...(project.shotTakes??[]).filter(row=>row.shotId!==shotId),
+      {...base,takes:[...prior,{id:takeId,name,overrides:shotTakeOverrides(original,proposed)}]}],
+    editorialSequences:project.editorialSequences!.map(row=>row.id!==sequence.id?row:{...row,
+      occurrences:row.occurrences.map(item=>item.id!==picked.id?item:{...item,takeId,
+        selectionReason:item.selectionReasonTakeId?undefined:item.selectionReason,selectionReasonTakeId:undefined,rehearsalDraft:undefined})})});
+  const settled=editorialClock(editorialView(next,sequence.id)).spans.find(row=>row.occurrence?.id===picked.id);
+  if(!settled || shotTakeOverrides(proposed,settled.shot).length)
+    throw new Error('独立演法未能在指定出场复现；原镜保留。');
+  return {...native,project:next,previewProject:native.project,placementScope:scope,takeId,affectedOccurrenceCount:1};
+}
+
+function planMappedCharacterMotionNative(project: Project, shotId: string, layerId: string, startMs: number, input: MappingInput,
+  createId: () => string = () => crypto.randomUUID()) {
   const shot = project.shots.find(({ id }) => id === shotId);
   const layer = shot?.layers.find(({ id }) => id === layerId);
   const targetId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
@@ -300,7 +372,7 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const projectWithRange = sourceRange ? applyCharacterActionEventSourceMapping(placed,
     { shotId, layerId, eventId, expectedActionId: actionId },
     { sourceStartMs: sourceRange.startMs, sourceEndMs: sourceRange.endMs }) : placed;
-  return { project: projectWithRange,
+  return { project: projectWithRange, actionId, eventId,
     ...(input.sourceOccurrence ? { sourceOccurrence: input.sourceOccurrence } : {}),
     ...(sourceRange ? { sourceRange } : {}),
     sourcePivotRecalibrations,
