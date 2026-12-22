@@ -15,6 +15,13 @@ export const PathGlowSettingsSchema = z.strictObject({
     .refine(points => points.some((point, i) => i > 0 && (point.x !== points[i - 1]!.x || point.y !== points[i - 1]!.y)), '路径须有长度。'),
   progress: n(0, 1), strength: n(0, 1), width: n(1, 32), radius, color,
 });
+export const PathGlowPhasesSchema = z.strictObject({
+  startMs: z.number().int().nonnegative().safe(), fullMs: z.number().int().positive().safe(),
+  fadeMs: z.number().int().positive().safe(), endMs: z.number().int().positive().safe(),
+}).refine(input => input.startMs < input.fullMs && input.fullMs <= input.fadeMs && input.fadeMs < input.endMs,
+  '起光、推进完成、收光、消失须按时间排列。');
+export type PathGlowPhases = z.infer<typeof PathGlowPhasesSchema>;
+
 export const LayerEffectSettingsSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('glow'), radius, color }),
   PathGlowSettingsSchema,
@@ -43,7 +50,12 @@ export const LayerEffectKeySchema = z.strictObject({
 });
 export const LayerEffectEntrySchema = z.strictObject({
   id: z.uuid(), enabled: z.boolean(), settings: LayerEffectSettingsSchema, keys: z.array(LayerEffectKeySchema).max(256).optional(),
-}).superRefine(({ settings, keys }, ctx) => {
+  // Authored phase-anchor identities; the keys remain the sole render/evaluation input.
+  pathGlowPhases: PathGlowPhasesSchema.optional(),
+}).superRefine(({ settings, keys, pathGlowPhases }, ctx) => {
+  if (pathGlowPhases && settings.kind !== 'path-glow') {
+    ctx.addIssue({ code: 'custom', message: '四阶段时间仅属于局部路径光效。', path: ['pathGlowPhases'] });
+  }
   const seen = new Set<string>();
   for (const [index, key] of (keys ?? []).entries()) {
     const id = `${key.property}:${key.timeMs}`;

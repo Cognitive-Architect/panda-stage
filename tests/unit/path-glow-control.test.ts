@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { buildProject, IDS } from './domain/testProject';
 import { PathGlowControl } from '../../src/renderer/features/properties/PathGlowControl';
+import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -60,5 +61,44 @@ it('shows registered artwork as unsupported instead of offering a misplaced loca
     expect(rootNode.querySelector('svg,textarea,button')).toBeNull();
   } finally {
     await act(async () => root.unmount()); editor.clear(); rootNode.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('retimes the authored end from the inspector without mistaking a manual brightness key for the fade phase', async () => {
+  const settings = { kind: 'path-glow' as const, points: [{ x: .1, y: .2 }, { x: .8, y: .9 }],
+    radius: 4, width: 3, color: '#ffcc88', progress: 0, strength: 0 };
+  const initial = editLayerEffectStack(buildProject(), IDS.shot, [IDS.layerAsset], {
+    kind: 'path-glow.schedule', settings, startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000,
+  });
+  const effectId = initial.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack![0]!.id;
+  const key = { property: 'strength', timeMs: 900, value: .3, interpolation: 'ease-in' as const };
+  const project = editLayerEffectStack(initial, IDS.shot, [IDS.layerAsset], { kind: 'key.set', effectId, key });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/door.pandastage', project);
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([IDS.layerAsset]);
+  try {
+    const snapshot = editor.getEditingSnapshot()!, shot = snapshot.project.shots[0]!;
+    const layer = shot.layers.find(row => row.id === IDS.layerAsset)!;
+    await act(async () => root.render(createElement(PathGlowControl, { snapshot, shot, layer, timeMs: 0, suspended: false })));
+    const [,,fade,end] = host.querySelectorAll<HTMLInputElement>('input[type="number"]');
+    expect(fade?.value).toBe('800');
+    expect(end?.value).toBe('1000');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(end, '1200');
+      end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '保存路径与四阶段')!.click());
+    const updated = editor.getEditingSnapshot()!.project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.effectStack![0]!;
+    expect(updated.keys).toEqual(expect.arrayContaining([
+      { property: 'strength', timeMs: 800, value: 1, interpolation: 'linear' },
+      key, { property: 'strength', timeMs: 1200, value: 0, interpolation: 'linear' },
+    ]));
+    expect(updated.keys).toHaveLength(6);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals();
   }
 });

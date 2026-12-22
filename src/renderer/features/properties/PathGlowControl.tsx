@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Layer, Shot } from '../../../domain';
 import { supportsLayerPathGlow } from '../../../domain/models/layer';
 import type { LayerEffectEntry } from '../../../domain/models/layerEffectStack';
-import { editLayerEffectStack } from '../../../domain/services/LayerEffectStackService';
+import { editLayerEffectStack, readPathGlowPhases } from '../../../domain/services/LayerEffectStackService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -40,7 +40,7 @@ function PathDraft({ snapshot, shot, layer, timeMs, suspended, existing, asset, 
   const progress = sortedKeys('progress'), strength = sortedKeys('strength');
   const end = Math.min(shot.durationMs, Math.max(3, timeMs + 1000));
   const start = Math.min(timeMs, Math.max(0, end - 3));
-  const [times, setTimes] = useState({
+  const [times, setTimes] = useState(readPathGlowPhases(existing) ?? {
     startMs: progress[0]?.timeMs ?? start,
     fullMs: progress.at(-1)?.timeMs ?? Math.min(end - 2, start + 400),
     fadeMs: strength.at(-2)?.timeMs ?? Math.max(end - 2, end - 250),
@@ -111,7 +111,7 @@ function PathDraft({ snapshot, shot, layer, timeMs, suspended, existing, asset, 
         value={style[field]} onChange={event => setStyle({ ...style, [field]: event.currentTarget.valueAsNumber })} /></label>)}
     <label>颜色<input disabled={disabled} type="color" value={style.color} onChange={event => setStyle({ ...style, color: event.currentTarget.value })} /></label>
     <Button disabled={disabled || !validPoints || points.length < 2} onClick={apply}>保存路径与四阶段</Button>
-    <p>只重排此效果的进度与亮度键；门板动作、接触声与其他效果不变。禁用或复制可在有序效果中操作。</p>
+    <p>仅调整改动的阶段键，保留其他手工关键帧；门板动作、接触声与其他效果不变。禁用或复制可在有序效果中操作。</p>
     {error && <p role="alert">{error}</p>}
   </>;
 }

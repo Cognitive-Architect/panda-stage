@@ -83,3 +83,85 @@ it('fails closed for artwork-registered bitmaps at the authoritative schema, add
   // Other existing effects are still supported for a registered bitmap.
   expect(() => editLayerEffectStack(registered, IDS.shot, [target], { kind: 'add', settings: { kind: 'glow', radius: 4, color: '#ffffff' } })).not.toThrow();
 });
+
+it.each([false, true])('retimes only the edited light phase and retains manually authored keys through undo and reopen (legacy %s)', legacy => {
+  const schedule = {
+    kind: 'path-glow.schedule' as const, settings: { kind: 'path-glow' as const,
+      points: [{ x: .1, y: .2 }, { x: .9, y: .8 }], radius: 4, color: '#ffcc88', width: 3, progress: 0, strength: 0 },
+    startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000,
+  };
+  const door = (project: Project) => project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!;
+  const original = editLayerEffectStack(buildProject(), IDS.shot, [IDS.layerAsset], schedule);
+  const effectId = door(original).effectStack![0]!.id;
+  const progress = { property: 'progress', timeMs: 250, value: .2, interpolation: 'ease-out' as const,
+    curve: { bezier: { x1: .2, y1: .1, x2: .8, y2: .9 } } };
+  const strength = { property: 'strength', timeMs: 900, value: .3, interpolation: 'ease-in' as const };
+  const manual = editLayerEffectStack(editLayerEffectStack(original, IDS.shot, [IDS.layerAsset],
+    { kind: 'key.set', effectId, key: progress }), IDS.shot, [IDS.layerAsset],
+    { kind: 'key.set', effectId, key: strength });
+  const editor = new EditorProjectStore();
+  const document = JSON.parse(JSON.stringify(manual)) as Project;
+  if (legacy) delete door(document).effectStack![0]!.pathGlowPhases;
+  editor.open('door.pandastage', ProjectSchema.parse(document));
+  const before = editor.getSnapshot()!.project;
+  const retimed = editor.editProject(project => editLayerEffectStack(project, IDS.shot, [IDS.layerAsset], {
+    ...schedule, effectId, endMs: 1200,
+  }));
+  const keys = door(retimed).effectStack![0]!.keys!;
+  expect(keys).toHaveLength(7);
+  expect(keys).toEqual(expect.arrayContaining([
+    { property: 'progress', timeMs: 100, value: 0, interpolation: 'linear' },
+    progress, { property: 'progress', timeMs: 500, value: 1, interpolation: 'linear' },
+    { property: 'strength', timeMs: 100, value: 1, interpolation: 'linear' },
+    { property: 'strength', timeMs: 800, value: 1, interpolation: 'linear' },
+    strength, { property: 'strength', timeMs: 1200, value: 0, interpolation: 'linear' },
+  ]));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(retimed)));
+  const evaluate = (project: Project, timeMs: number, exported: boolean) => (exported
+    ? evaluateExportShotAtTime(project, project.shots[0]!, timeMs)
+    : evaluateShotAtTime(project.shots[0]!, timeMs, project)).layers
+      .find(layer => layer.id === IDS.layerAsset)!.effectStack![0]!.settings;
+  expect(evaluate(reopened, 250, false)).toMatchObject({ progress: .2 });
+  expect(evaluate(reopened, 900, false)).toMatchObject({ strength: .3 });
+  for (const timeMs of [250, 375, 800, 900, 1050, 1200]) {
+    expect(evaluate(reopened, timeMs, true)).toEqual(evaluate(retimed, timeMs, false));
+  }
+  // A conflicting destination cannot silently replace the independently authored key.
+  expect(() => editor.editProject(project => editLayerEffectStack(project, IDS.shot, [IDS.layerAsset], {
+    ...schedule, effectId, endMs: 900,
+  }))).toThrow(/手工关键帧冲突/);
+  expect(door(editor.getSnapshot()!.project).effectStack).toEqual(door(retimed).effectStack);
+  expect(editor.undo()).toBe(true);
+  expect(door(editor.getSnapshot()!.project).effectStack).toEqual(door(before).effectStack);
+});
+
+it.each([false, true])('refuses uncertain legacy phase identity across successive retimes (extra manual key %s)', extra => {
+  const schedule = {
+    kind: 'path-glow.schedule' as const, settings: { kind: 'path-glow' as const,
+      points: [{ x: .1, y: .2 }, { x: .9, y: .8 }], radius: 4, color: '#ffcc88', width: 3, progress: 0, strength: 0 },
+    startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000,
+  };
+  const effect = (project: Project) => project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack![0]!;
+  const project = editLayerEffectStack(buildProject(), IDS.shot, [IDS.layerAsset], schedule);
+  const effectId = effect(project).id;
+  const manual = { property: 'strength', timeMs: 900, value: .3, interpolation: 'ease-in' as const };
+  const legacy = editLayerEffectStack(project, IDS.shot, [IDS.layerAsset],
+    { kind: 'key.set', effectId, key: { property: 'progress', timeMs: 500, value: .7, interpolation: 'ease-in' } });
+  const changed = extra ? editLayerEffectStack(legacy, IDS.shot, [IDS.layerAsset],
+    { kind: 'key.set', effectId, key: manual }) : legacy;
+  const document = JSON.parse(JSON.stringify(changed)) as Project;
+  delete effect(document).pathGlowPhases;
+  const reopened = ProjectSchema.parse(document);
+  const editor = new EditorProjectStore();
+  editor.open('legacy.pandastage', reopened);
+  const before = structuredClone(effect(editor.getSnapshot()!.project));
+  for (const endMs of [900, 1200]) {
+    expect(() => editor.editProject(p => editLayerEffectStack(p, IDS.shot, [IDS.layerAsset], {
+      ...schedule, effectId, endMs,
+    }))).toThrow(/无法确认旧光效阶段/);
+    expect(effect(editor.getSnapshot()!.project)).toEqual(before);
+  }
+  expect(editor.history.getSnapshot().undoCount).toBe(0);
+  expect(effect(editor.getSnapshot()!.project).pathGlowPhases).toBeUndefined();
+  if (extra) expect(effect(editor.getSnapshot()!.project).keys).toContainEqual(manual);
+});

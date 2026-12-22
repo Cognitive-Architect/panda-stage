@@ -1,16 +1,12 @@
 import { saveCompositionContent } from './CompositionService';
 import { z } from 'zod';
-import { LayerEffectKeySchema, LayerEffectSettingsSchema, LayerEffectStackSchema, PathGlowSettingsSchema } from '../models/layerEffectStack';
+import { LayerEffectKeySchema, LayerEffectSettingsSchema, LayerEffectStackSchema, PathGlowPhasesSchema, PathGlowSettingsSchema, type LayerEffectEntry, type LayerEffectKey, type PathGlowPhases } from '../models/layerEffectStack';
 import { supportsLayerPathGlow } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 
 export const LayerEffectStackEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('add'), settings: LayerEffectSettingsSchema }),
-  z.strictObject({ kind: z.literal('path-glow.schedule'), effectId: z.uuid().optional(), settings: PathGlowSettingsSchema,
-    startMs: z.number().int().nonnegative().safe(), fullMs: z.number().int().positive().safe(),
-    fadeMs: z.number().int().positive().safe(), endMs: z.number().int().positive().safe() })
-    .refine(input => input.startMs < input.fullMs && input.fullMs <= input.fadeMs && input.fadeMs < input.endMs,
-      '起光、推进完成、收光、消失须按时间排列。'),
+  PathGlowPhasesSchema.safeExtend({ kind: z.literal('path-glow.schedule'), effectId: z.uuid().optional(), settings: PathGlowSettingsSchema }),
 
   z.strictObject({ kind: z.literal('settings'), effectId: z.uuid(), settings: LayerEffectSettingsSchema }),
   z.strictObject({ kind: z.literal('enable'), effectIds: z.array(z.uuid()).min(1).max(16), enabled: z.boolean() }),
@@ -21,6 +17,62 @@ export const LayerEffectStackEditSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('key.remove'), effectId: z.uuid(), property: z.string().min(1), timeMs: z.number().int().nonnegative().safe() }),
 ]);
 export type LayerEffectStackEdit = z.infer<typeof LayerEffectStackEditSchema>;
+
+/** Projects made before anchors were tracked keep the original generated key
+ * order; independent manual keys may be appended afterwards. If editing has
+ * obscured that order, only an unambiguous two/three-key curve can establish
+ * the legacy phase identity. Never delete a key with unknown identity. */
+export function readPathGlowPhases(effect: LayerEffectEntry | undefined): PathGlowPhases | undefined {
+  if (effect?.settings.kind !== 'path-glow') return undefined;
+  if (effect.pathGlowPhases) return effect.pathGlowPhases;
+  const timing = (effect.keys ?? []).filter(key => key.property === 'progress' || key.property === 'strength');
+  const [start, full, strengthStart, fade, end] = timing;
+  const infer = (progressStart: LayerEffectKey | undefined, progressFull: LayerEffectKey | undefined,
+    initialStrength: LayerEffectKey | undefined, fadeStrength: LayerEffectKey | undefined,
+    endStrength: LayerEffectKey | undefined) => {
+    if (!progressStart || !progressFull || !initialStrength || !fadeStrength || !endStrength ||
+      progressStart.property !== 'progress' || progressFull.property !== 'progress' ||
+      initialStrength.property !== 'strength' || fadeStrength.property !== 'strength' ||
+      endStrength.property !== 'strength' || progressStart.timeMs !== initialStrength.timeMs ||
+      progressStart.value !== 0 || progressFull.value !== 1 || initialStrength.value !== 1 ||
+      fadeStrength.value !== 1 || endStrength.value !== 0) return undefined;
+    const parsed = PathGlowPhasesSchema.safeParse({ startMs: progressStart.timeMs, fullMs: progressFull.timeMs,
+      fadeMs: fadeStrength.timeMs, endMs: endStrength.timeMs });
+    return parsed.success ? parsed.data : undefined;
+  };
+  const originalOrder = infer(start, full, strengthStart, fade, end);
+  if (originalOrder) return originalOrder;
+  if (timing.length !== 5) return undefined;
+  const progress = timing.filter(key => key.property === 'progress').sort((a,b) => a.timeMs - b.timeMs);
+  const strength = timing.filter(key => key.property === 'strength').sort((a,b) => a.timeMs - b.timeMs);
+  if (progress.length !== 2 || strength.length !== 3) return undefined;
+  return infer(progress[0], progress[1], strength[0], strength[1], strength[2]);
+}
+
+const phaseAnchors = [
+  ['progress', 'startMs', 0], ['progress', 'fullMs', 1],
+  ['strength', 'startMs', 1], ['strength', 'fadeMs', 1], ['strength', 'endMs', 0],
+] as const;
+function retimePathGlowKeys(effect: LayerEffectEntry | undefined, next: PathGlowPhases): LayerEffectKey[] {
+  const before = effect?.keys ?? [];
+  const prior = readPathGlowPhases(effect);
+  if (!prior && before.some(key => key.property === 'progress' || key.property === 'strength')) {
+    throw new Error('无法确认旧光效阶段关键帧，请保留手工关键帧并先明确阶段。');
+  }
+  const moved = phaseAnchors.filter(([, phase]) => prior === undefined || prior[phase] !== next[phase]);
+  const keys = before.filter(key => !prior ||
+    !moved.some(([property, phase]) => key.property === property && key.timeMs === prior[phase]));
+  for (const [property, phase, value] of moved) {
+    const previous = prior === undefined ? undefined :
+      before.find(key => key.property === property && key.timeMs === prior[phase]);
+    const timeMs = next[phase];
+    if (keys.some(key => key.property === property && key.timeMs === timeMs)) {
+      throw new Error('新阶段与已有手工关键帧冲突，请先调整阶段或手工键。');
+    }
+    keys.push(previous ? { ...previous, timeMs } : { property, timeMs, value, interpolation: 'linear' });
+  }
+  return keys;
+}
 
 export function editLayerEffectStack(project: Project, shotId: string, layerIds: readonly string[], requested: LayerEffectStackEdit) {
   const root = project.shots.find(row => row.id === shotId);
@@ -50,14 +102,12 @@ export function editLayerEffectStack(project: Project, shotId: string, layerIds:
         if (edit.effectId) require(edit.effectId);
         const old = before.find(effect => effect.id === edit.effectId);
         if (old && old.settings.kind !== 'path-glow') throw new Error('不能替换其他效果类型。');
-        // Only this effect's two timing curves change. All other channels and IDs are retained.
-        const timing = ([
-          ['progress', edit.startMs, 0], ['progress', edit.fullMs, 1],
-          ['strength', edit.startMs, 1], ['strength', edit.fadeMs, 1], ['strength', edit.endMs, 0],
-        ] as const).map(([property, timeMs, value]) => ({ property, timeMs, value, interpolation: 'linear' as const }));
+        const pathGlowPhases = { startMs: edit.startMs, fullMs: edit.fullMs,
+          fadeMs: edit.fadeMs, endMs: edit.endMs };
         const entry = { id: old?.id ?? crypto.randomUUID(), enabled: old?.enabled ?? true,
-          settings: { ...edit.settings, progress: 0, strength: 0 },
-          keys: [...old?.keys?.filter(key => key.property !== 'progress' && key.property !== 'strength') ?? [], ...timing] };
+          settings: { ...edit.settings, progress: old?.settings.kind === 'path-glow' ? old.settings.progress : 0,
+            strength: old?.settings.kind === 'path-glow' ? old.settings.strength : 0 },
+          pathGlowPhases, keys: retimePathGlowKeys(old, pathGlowPhases) };
         return { ...layer, effectStack: LayerEffectStackSchema.parse(old ? before.map(effect => effect.id === old.id ? entry : effect) : [...before, entry]) };
       }
       if ('effectId' in edit) require(edit.effectId);
