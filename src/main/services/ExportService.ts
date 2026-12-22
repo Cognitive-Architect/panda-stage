@@ -19,7 +19,8 @@ import {
 } from './export-independent-mp4';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
-import { encodedTrack, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
+import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { encodedTrack, encodedTrackKey, frameCheckpointIdentity, openExportFrameCheckpoint, type ExportFrameCheckpoint } from './export-frame-checkpoint';
 import { PassThrough, type Readable } from 'node:stream';
 import { writeEncoderFrame } from './export-encoder-write';
 import { randomUUID } from 'node:crypto';
@@ -1598,15 +1599,40 @@ export class ExportService {
       if (this.cacheChange) await this.cacheChange.catch(() => undefined);
       const cachePlan = await this.cacheBudget?.plan();
       const owner = cacheOwner(input.candidate.projectRoot, project.id);
-      // A fully encoded track can finish without a Chromium window. Only
-      // defer its launch when a local marker makes that path plausible; the
-      // normal fresh export preserves parallel renderer/staging startup.
-      const marker = this.visualIntermediate?.active && !this.renderer.directTargetOutput &&
-        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-        (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4'
-        ? await lstat(path.join(this.visualIntermediate.checkpointDirectory, 'silent.json')).catch(() => undefined)
-        : undefined;
-      const deferRenderer = Boolean(marker?.isFile() && !marker.isSymbolicLink());
+      const hardwarePreference = process.platform === 'win32' ? process.env.PANDA_STAGE_EXPORT_H264_ENCODER : undefined;
+      const rgbaFrameBytes = settings.width * settings.height * 4;
+      const hasVideoMedia = input.media.some(entry => entry.kind === 'video');
+      const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
+      const mayProbeHardware = Boolean(hardwarePreference && !gif && !webmAlpha && !hasVideoMedia &&
+        this.supportsRawFrames(settings) && 'format' in settings && settings.format === 'mp4' &&
+        'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined);
+      // Defer Chromium only when an existing cached edition or track marker
+      // actually matches this export's visual and encoder identity.
+      let deferRenderer = false;
+      if (this.visualIntermediate?.active && !this.renderer.directTargetOutput && !input.candidate.stageSize &&
+          !hasVideoMedia && !mayProbeHardware && process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
+          (input.candidate.dirtyAtCapture === false || input.allowFrozenDraftReuse) && 'format' in settings && settings.format === 'mp4') {
+        const checkpointDir = this.visualIntermediate.checkpointDirectory;
+        const [frameMarker, editionMarker] = await Promise.all([
+          EncodedExportCheckpoint.inspect(checkpointDir),
+          EncodedExportCheckpoint.inspect(path.join(path.dirname(checkpointDir), 'edition')),
+        ]);
+        if (frameMarker || editionMarker) {
+          const visual = frozenVisualInputs(input, range?.shots ?? project.shots, this.visualIntermediate.subtitleEnvironment);
+          const encoder = !visual.reason ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined) : undefined;
+          if (!visual.reason && encoder) {
+            const attemptId = frameCheckpointIdentity(
+              input.candidate, visual,
+              JSON.stringify([this.visualIntermediate.rendererIdentity, this.renderer.visualCacheIdentity]),
+              this.supportsRawFrames(settings) ? 'rgba' : 'png', solidClear,
+            );
+            deferRenderer = Boolean(
+              frameMarker?.key === encodedTrackKey(attemptId, encoder) ||
+              (editionMarker?.key.startsWith('mp4-') && editionMarker.key.endsWith('-' + attemptId)),
+            );
+          }
+        }
+      }
       // Drain both startup operations before cleanup on failure or cancellation.
       const [hidden, staging] = await Promise.allSettled([
         (async () => { if (!deferRenderer) await this.renderer.prepareJob?.('formal'); })(),
@@ -1661,12 +1687,10 @@ export class ExportService {
         : finalOutputStagingPath;
       const quality = 'quality' in settings ? settings.quality : undefined;
       const videoBitrateKbps = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
-      const rgbaFrameBytes = settings.width * settings.height * 4;
       const useRawVideo = this.supportsRawFrames(settings) && !gif && !webmAlpha && !videoSupply;
       // Opt-in with an explicit bitrate; software quality presets and all
       // other formats keep their existing codec. A later device failure takes
       // the ordinary fresh PNG attempt against the same frozen inputs.
-      const hardwarePreference = process.platform === 'win32' ? process.env.PANDA_STAGE_EXPORT_H264_ENCODER : undefined;
       const h264Encoder = useRawVideo && hardwarePreference && 'format' in settings && settings.format === 'mp4' &&
         videoBitrateKbps !== undefined && adapter.probeRawH264Encoder
         ? await adapter.probeRawH264Encoder(hardwarePreference, jobDirectory,
@@ -1678,7 +1702,6 @@ export class ExportService {
       if (useRawVideo) rgbaAttemptId = randomUUID();
 
       const renderDirectory = jobDirectory;
-      const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
       const createVisualReuse = () => project.activeEditorialSequenceId || input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
         input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,

@@ -1,9 +1,16 @@
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
-import { runIndependentMp4 } from '../../src/main/services/export-independent-mp4';
+import { ProjectSchema } from '../../src/domain';
+import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
+import { planShotSegments, runIndependentMp4 } from '../../src/main/services/export-independent-mp4';
+import { visualManifest } from '../../src/main/services/export-visual-inputs';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { iterateFormalProjectFrameSchedule, iterateScopedExportFrames, resolveExportScope } from '../../src/shared/export-types';
+import { buildProject, IDS } from './domain/testProject';
 
 function exportSegments(badSegment?: string) {
   const finished: string[] = [];
@@ -91,4 +98,99 @@ it('reuses the decoder check only for the same verified bytes and profile in the
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('reuses shot-aligned and complex-shot segments when exporting a 5s cross-cut range from a longer episode', async () => {
+  const base = buildProject();
+  const extraImageId = randomUUID();
+  const extraVoiceId = randomUUID();
+  const shot1Id = randomUUID();
+  const shot2Id = randomUUID();
+  const extraClipId = randomUUID();
+  const project = ProjectSchema.parse({
+    ...base,
+    assets: [
+      ...base.assets,
+      {
+        id: extraImageId, kind: 'image', name: 'extra.png', relativePath: 'assets/extra.png',
+        mimeType: 'image/png', sha256: 'd'.repeat(64), width: 64, height: 64, usage: 'uncategorized', keywords: [],
+      },
+      {
+        id: extraVoiceId, kind: 'audio', name: 'extra.wav', relativePath: 'assets/extra.wav',
+        mimeType: 'audio/wav', sha256: 'e'.repeat(64), durationMs: 3000,
+      },
+    ],
+    shots: [
+      { ...base.shots[0]!, id: shot1Id, durationMs: 4000,
+        layers: base.shots[0]!.layers.map((layer, idx) => idx === 1 ? { ...layer, visualEffects: { blend: 'normal', blur: 1, glow: { radius: 0, color: '#fff4ad' }, outline: { radius: 0, color: '#000000' }, feather: 0 } } : layer),
+        dialogues: [
+          { id: randomUUID(), text: '跨切第一镜', startMs: 0, endMs: 2500, subtitleStyleId: IDS.subtitle,
+            characterId: IDS.character, voiceProfileId: IDS.voiceProfile },
+        ] },
+      { ...base.shots[0]!, id: shot2Id, durationMs: 4000,
+        layers: base.shots[0]!.layers.map((layer, idx) => idx === 1 ? { ...layer, visualEffects: { blend: 'normal', blur: 1, glow: { radius: 0, color: '#fff4ad' }, outline: { radius: 0, color: '#000000' }, feather: 0 } } : layer),
+        dialogues: [
+          { id: randomUUID(), text: '跨切第二镜', startMs: 0, endMs: 2500, subtitleStyleId: IDS.subtitle,
+            characterId: IDS.character, voiceProfileId: IDS.voiceProfile },
+        ] },
+      {
+        ...base.shots[0]!, id: randomUUID(), durationMs: 3000,
+        layers: [
+          ...base.shots[0]!.layers,
+          { ...base.shots[0]!.layers[0]!, id: randomUUID(), name: 'Extra', source: { kind: 'asset', assetId: extraImageId }, zIndex: 9 },
+        ],
+        dialogues: [
+          { id: randomUUID(), text: '第三镜对白', startMs: 0, endMs: 2000, subtitleStyleId: IDS.subtitle,
+            characterId: IDS.character, voiceProfileId: IDS.voiceProfile, audioClipId: extraClipId },
+        ],
+        audioClips: [
+          { id: extraClipId, name: 'voice', assetId: extraVoiceId, role: 'dialogue', startMs: 0, endMs: 2000, offsetMs: 0, volume: 1 },
+        ],
+      },
+    ],
+  });
+  const renderSettings = configureFormalOutput({
+    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
+  }, 'mp4');
+  const buildCandidate = (proj: typeof project, scope?: { kind: 'range'; startMs: number; endMs: number }) => {
+    const selectedShots = scope ? resolveExportScope(proj, scope).shots : proj.shots;
+    const sources = collectExportPreparationMedia({ ...proj, shots: selectedShots }, undefined, undefined, []);
+    const mediaManifest = sources.map(({ asset }) => ({
+      assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
+      contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
+      mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
+      byteLength: 100, usages: [],
+    }));
+    return {
+      project: proj, projectId: proj.id, projectRoot: 'C:\\proj', cameraMode: 'static' as const,
+      dirtyAtCapture: false, renderSettings, mediaManifest, ...(scope ? { scope } : {}),
+    };
+  };
+  const plan = async (proj: typeof project, scope?: { kind: 'range'; startMs: number; endMs: number }) => {
+    const candidate = buildCandidate(proj, scope);
+    const shots = scope ? resolveExportScope(proj, scope).shots : proj.shots;
+    const visual = visualManifest(candidate as never, shots, 'font-session-1');
+    const frames = scope ? [...iterateScopedExportFrames(proj, scope, 24)] : [...iterateFormalProjectFrameSchedule(proj, 24)];
+    const layout = await planShotSegments(candidate as never, visual, frames, frames.length, 'renderer-1', 'encoder-1', true);
+    expect(layout).toBeDefined();
+    return layout!;
+  };
+
+  const full = await plan(project);
+  const range = await plan(project, { kind: 'range', startMs: 1500, endMs: 6500 });
+  expect(range.map(({ shotId, localStartMs, count }) => [shotId, localStartMs, count])).toEqual([
+    [shot1Id, 1500, 12],
+    [shot1Id, 2000, 48],
+    [shot2Id, 0, 48],
+    [shot2Id, 2000, 12],
+  ]);
+  expect(range[1]!.cacheKey).toBe(full.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 2000)?.cacheKey);
+  expect(range[2]!.cacheKey).toBe(full.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey);
+
+  // Editing one frame inside Shot 1 invalidates only Shot 1's affected segment while leaving Shot 2 reusable.
+  const edited = structuredClone(project);
+  edited.shots[0]!.dialogues[0]!.text = '改了一个字';
+  const rangeEdited = await plan(edited, { kind: 'range', startMs: 1500, endMs: 6500 });
+  expect(rangeEdited[1]!.cacheKey).not.toBe(range[1]!.cacheKey);
+  expect(rangeEdited[2]!.cacheKey).toBe(range[2]!.cacheKey);
 });

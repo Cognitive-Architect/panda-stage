@@ -224,6 +224,29 @@ describe('FFmpegAdapter', () => {
     ]);
   });
 
+  it('checks version and encoders once per installed FFmpeg binary identity for MP4 with audio', async () => {
+    const exe = path.join(temporaryRoot, 'ffmpeg.exe');
+    await writeFile(exe, 'v1');
+    const encoders = {
+      code: 0, signal: null,
+      stdout: ' V..... libx264 H.264 encoder\n A..... aac AAC encoder\n', stderr: '',
+    };
+    const runner = new FakeRunner([VERSION_RESULT, encoders, VERSION_RESULT, encoders]);
+    const adapter = new FFmpegAdapter({ ffmpegPath: exe, runner });
+    await adapter.validateWorkbenchOutput('mp4', {
+      width: 1280, height: 720, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false,
+    });
+    await adapter.validateExecutable();
+    await adapter.validateAudioMuxExecutable();
+    expect(runner.calls.map(call => call.args)).toEqual([
+      ['-version'],
+      ['-hide_banner', '-encoders'],
+    ]);
+    await writeFile(exe, 'v2-replaced');
+    await adapter.validateExecutable();
+    expect(runner.calls).toHaveLength(4);
+  });
+
   describe('hardware H.264 selection', () => {
     const options = { width: 1280, height: 720, fps: 24, videoBitrateKbps: 2000 };
     const encoded: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };

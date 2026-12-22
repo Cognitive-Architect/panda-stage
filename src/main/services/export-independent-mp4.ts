@@ -20,7 +20,7 @@ import {
   existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
-import { frozenVisualInputs, pictureSettings, visualManifest } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, shotVisualCommon, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
@@ -64,7 +64,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   const { project } = candidate;
   const renderSettings = pictureSettings(candidate.renderSettings);
   if (visual.reason) return undefined;
-  const common = hash(['shot-segments-v2', visual.common, route, encoder, renderSettings, raw]);
+  const segmentSize = renderSettings.fps * 2;
   const projection = hash(['drawings-v2', route, encoder, renderSettings, raw,
     project.schemaVersion, project.width, project.height, project.fps]);
   const images = Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')]));
@@ -74,6 +74,8 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   const layout: Layout[] = [];
   let index = 0;
   let current: Shot | undefined;
+  let currentCommon = '';
+  let currentBucket: number | undefined;
   let keyFor: ReturnType<typeof shotSegmentInputs> | undefined;
   let drawingAt: ReturnType<typeof prepareRepeatFrame>;
   let times: number[] = [];
@@ -85,11 +87,12 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
     // Complex content retains the conservative authored-input signature.
     const cacheKey = drawings?.every(Boolean)
       ? hash([projection, drawings])
-      : hash([common, keyFor(times)]);
+      : hash([currentCommon, keyFor(times)]);
     layout.push({ from: index - times.length, count: times.length, cacheKey, shotId: current.id, localStartMs: times[0],
       ...(approved.has(current.id) && { priority: true }),
       name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
     times = [];
+    currentBucket = undefined;
     await setImmediate();
     signal?.throwIfAborted();
   }
@@ -99,14 +102,20 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
     if (shot !== current) {
       await flush();
       current = shot;
+      const original = originals.get(shot.id)!;
+      const scopedCommon = shotVisualCommon(candidate, visual, original, shot) ?? visual.common;
+      currentCommon = hash(['shot-segments-v3', scopedCommon, route, encoder, renderSettings, raw]);
       keyFor = shotSegmentInputs(shot);
-      try { drawingAt = prepareRepeatFrame(candidate, originals.get(shot.id)!, images, visual.fontSession); }
+      try { drawingAt = prepareRepeatFrame(candidate, original, images, visual.fontSession); }
       catch { drawingAt = undefined; }
     }
+    const bucket = Math.floor(Math.round(frame.shotLocalTimeMs * renderSettings.fps / 1000) / segmentSize);
+    if (currentBucket !== undefined && bucket !== currentBucket) await flush();
     if (layout.length >= maximumSegments) return undefined;
+    currentBucket = bucket;
     times.push(frame.shotLocalTimeMs);
     index++;
-    if (times.length === renderSettings.fps * 2) await flush();
+    if (times.length === segmentSize) await flush();
   }
   await flush();
   return index === frameCount && layout.length > 1 ? layout : undefined;

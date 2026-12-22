@@ -1,8 +1,9 @@
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { editorialSpeechTimings } from '../../domain/selectors/editorialSpeech';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { crosscutCaptionVisualInputs } from '../../domain/services/EditorialPresentationService';
 import { createHash, randomUUID } from 'node:crypto';
-import type { Project } from '../../domain/models';
+import type { Project, Shot } from '../../domain/models';
 import type { FrozenExportInput } from './ExportPreparationService';
 import { isFrozenStill } from './export-still-shot';
 
@@ -31,6 +32,56 @@ export function frozenVisualInputs(input: FrozenExportInput, shots: Project['sho
   return visual;
 }
 
+function visualCatalog(project: Project) {
+  const catalog = { ...project };
+  // Session and cache ownership are verified separately. A local copy of
+  // an episode can have a new root, project identity and creation time.
+  Reflect.deleteProperty(catalog, 'assets');
+  Reflect.deleteProperty(catalog, 'id');
+  Reflect.deleteProperty(catalog, 'createdAt');
+  Reflect.deleteProperty(catalog, 'shots');
+  Reflect.deleteProperty(catalog, 'shotTakes');
+  Reflect.deleteProperty(catalog, 'shotFinals');
+  Reflect.deleteProperty(catalog, 'shotSplitReceipts');
+  Reflect.deleteProperty(catalog, 'editorialSequences');
+  Reflect.deleteProperty(catalog, 'updatedAt');
+  Reflect.deleteProperty(catalog, 'name');
+  return catalog;
+}
+
+/** Per-shot visual dependencies for independent segments so an unrelated shot's
+ * image, dialogue, or silence map in another scope cannot invalidate this shot. */
+export function shotVisualCommon(
+  candidate: FrozenExportInput['candidate'],
+  visual: Extract<ReturnType<typeof visualManifest>, { common: string }>,
+  shot: Shot,
+  visualShot: Shot,
+): string | undefined {
+  const { project } = candidate;
+  if (editorialSequence(project)) return undefined;
+  const sources = collectExportPreparationMedia({ ...project, shots: [shot] }, undefined, undefined, []);
+  const shotImageIds = new Set<string>();
+  for (const entry of sources) {
+    if (entry.asset.kind !== 'image') continue;
+    if (!visual.images.has(entry.asset.id)) {
+      if (entry.optionalExpression) continue;
+      return undefined;
+    }
+    shotImageIds.add(entry.asset.id);
+  }
+  const sortedIds = [...shotImageIds].sort((a, b) => a.localeCompare(b));
+  const assetsById = new Map(project.assets.map(asset => [asset.id, asset]));
+  const shotAssets = sortedIds.map(id => assetsById.get(id)).filter(Boolean);
+  const shotImages = sortedIds.map(id => [id, visual.images.get(id)!] as const);
+  const hasDialogue = visualShot.dialogues.length > 0;
+  return digest([
+    'shot-visual-inputs-v1', visualCatalog(project), candidate.cameraMode,
+    hasDialogue ? visual.fontSession : null,
+    shotAssets,
+    shotImages,
+  ]);
+}
+
 /** Metadata alone suffices for an estimate. Formal restoration always goes
  * through frozenVisualInputs and verifies the actual media and cached bytes. */
 export function visualManifest(candidate: FrozenExportInput['candidate'], shots: Project['shots'], fontSession: string = localFontSession,
@@ -55,16 +106,8 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     return { reason: 'unverified-still' } as const;
   }
 
-  const { assets, ...catalog } = project;
-  // Session and cache ownership are verified separately. A local copy of
-  // an episode can have a new root, project identity and creation time.
-  Reflect.deleteProperty(catalog, 'id');
-  Reflect.deleteProperty(catalog, 'createdAt');
-  Reflect.deleteProperty(catalog, 'shots');
-  Reflect.deleteProperty(catalog, 'shotTakes');
-  Reflect.deleteProperty(catalog, 'shotFinals');
-  Reflect.deleteProperty(catalog, 'shotSplitReceipts');
-  Reflect.deleteProperty(catalog, 'editorialSequences');
+  const { assets } = project;
+  const catalog = visualCatalog(project);
   const sequence = editorialSequence(project);
   const speechTiming = sequence ? editorialSpeechTimings(project) : undefined;
   const visualSequence = sequence ? { id: sequence.id, subtitleCues: sequence.subtitleCues,
@@ -74,8 +117,6 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     id: row.id, shotId: row.shotId, sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs,
     rate: row.rate, reverse: row.reverse, transitionIn: row.transitionIn,
   })), range: candidate.scope?.kind === 'sequence' && candidate.scope.selectedRange ? sequence.range : undefined } : undefined;
-  Reflect.deleteProperty(catalog, 'updatedAt');
-  Reflect.deleteProperty(catalog, 'name');
   // The formal dialogue renderer consumes source timing and verified silence
   // windows, not the waveform, filename or asset UUID. Keep that evidence
   // on each clip so a changed voice cannot invalidate unrelated shot spans.
