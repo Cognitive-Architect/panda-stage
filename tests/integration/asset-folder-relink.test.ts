@@ -2,7 +2,7 @@ import { affectedAssetPathIds } from '../../src/shared/asset-path-identity';
 import { GenesisCompletionService } from '../../src/main/services/GenesisCompletionService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { HashService } from '../../src/main/services/HashService';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -140,7 +140,9 @@ it('keeps a moved-away assets directory absent during preview and recreates it o
       expect(ids).toEqual([first.id, alias.id]);
       const health = await completion.health({ projectRoot: root, projectId: project.id, openInstanceId: 1, assetIds: ids });
       expect(health).toEqual({ ok: true, health: { [first.id]: 'ready', [alias.id]: 'ready' } });
-      expect(hashSpy.mock.calls.map(call => call[0])).toEqual([path.join(root, first.relativePath), path.join(root, first.relativePath)]);
+      // Health hashes the canonical file; Windows temp roots may have an 8.3 alias.
+      const canonicalAssetPath = await realpath(path.join(root, first.relativePath));
+      expect(hashSpy.mock.calls.map(call => call[0])).toEqual([canonicalAssetPath, canonicalAssetPath]);
     } finally { hashSpy.mockRestore(); }
     // An externally restored file can become available while the original
     // absent-directory watch was never attached. Publish it and its aliases.
