@@ -102,3 +102,39 @@ it('retimes the authored end from the inspector without mistaking a manual brigh
     await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals();
   }
 });
+
+it.each([
+  { start: 0, full: 400, fade: 750, end: 1000, sampleMs: 875, brightness: .5 },
+  { start: 2850, full: 2950, fade: 2950, end: 3000, sampleMs: 2958, brightness: .84 },
+])('reserves a visible fade for a new inspector path at $start ms', async ({ start, full, fade, end, sampleMs, brightness }) => {
+  const { evaluateShotAtTime } = await import('../../src/domain');
+  const { evaluateExportShotAtTime } = await import('../../src/export-renderer/evaluateExportShotAtTime');
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readThumbnail: async () => ({ ok: true, status: 'ready', dataUrl: 'data:image/png;base64,AA==' }) } });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  editor.open('/door.pandastage', buildProject());
+  shotStore.select(IDS.shot);
+  selectionStore.setSelectedLayerIds([IDS.layerAsset]);
+  const snapshot = editor.getEditingSnapshot()!;
+  const shot = snapshot.project.shots[0]!, layer = shot.layers.find(row => row.id === IDS.layerAsset)!;
+  try {
+    await act(async () => root.render(createElement(PathGlowControl, { snapshot, shot, layer, timeMs: start, suspended: false })));
+    expect([...container.querySelectorAll<HTMLInputElement>('input[type="number"]')].slice(0,4).map(row => row.valueAsNumber))
+      .toEqual([start, full, fade, end]);
+    const svg = container.querySelector('svg')!;
+    vi.spyOn(svg,'getBoundingClientRect').mockReturnValue({ left: 10, top: 20, width: 100, height: 100 } as DOMRect);
+    await act(async () => svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 30, clientY: 40 })));
+    await act(async () => svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 90, clientY: 80 })));
+    await act(async () => [...container.querySelectorAll('button')].find(row => row.textContent === '保存路径与四阶段')!.click());
+    const saved = editor.getEditingSnapshot()!.project, savedShot = saved.shots[0]!;
+    const effect = (frame: ReturnType<typeof evaluateShotAtTime>) => frame.layers.find(row => row.id === layer.id)!.effectStack![0]!.settings;
+    const preview = effect(evaluateShotAtTime(savedShot, sampleMs, saved));
+    const output = effect(evaluateExportShotAtTime(saved, savedShot, sampleMs));
+    expect(preview).toMatchObject({ kind: 'path-glow', progress: 1 });
+    expect(preview.kind === 'path-glow' && preview.strength).toBeCloseTo(brightness);
+    expect(output).toEqual(preview);
+  } finally {
+    await act(async () => root.unmount()); editor.clear(); container.remove(); vi.unstubAllGlobals();
+  }
+});

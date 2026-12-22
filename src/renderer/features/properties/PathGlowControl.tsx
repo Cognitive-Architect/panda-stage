@@ -40,10 +40,13 @@ function PathDraft({ snapshot, shot, layer, timeMs, suspended, existing, asset, 
   const progress = sortedKeys('progress'), strength = sortedKeys('strength');
   const end = Math.min(shot.durationMs, Math.max(3, timeMs + 1000));
   const start = Math.min(timeMs, Math.max(0, end - 3));
+  // Reserve up to 250 ms for a visible decay; on a short remainder, share
+  // the available time between progression and decay instead of leaving 2 ms.
+  const fade = end - Math.min(250, Math.max(1, Math.round((end - start) / 3)));
   const [times, setTimes] = useState(readPathGlowPhases(existing) ?? {
     startMs: progress[0]?.timeMs ?? start,
-    fullMs: progress.at(-1)?.timeMs ?? Math.min(end - 2, start + 400),
-    fadeMs: strength.at(-2)?.timeMs ?? Math.max(end - 2, end - 250),
+    fullMs: progress.at(-1)?.timeMs ?? Math.min(fade, start + 400),
+    fadeMs: strength.at(-2)?.timeMs ?? fade,
     endMs: strength.at(-1)?.timeMs ?? end,
   });
   const encode = (points: Point[]) => points.map(row => `${row.x},${row.y}`).join('\n');
