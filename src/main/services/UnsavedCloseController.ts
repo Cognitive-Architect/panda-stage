@@ -16,7 +16,7 @@ export interface UnsavedCloseControllerDependencies {
     intent: UnsavedChangesIntent,
   ) => Promise<UnsavedCloseChoice>;
   save: (project: AutosaveTrackRequest) => Promise<boolean | void>;
-  discard: (project: AutosaveTrackRequest) => Promise<void>;
+  discard: (project: AutosaveTrackRequest, intent: UnsavedChangesIntent) => Promise<void | (() => void)>;
   confirmHistoryBeforeExit?: (project: AutosaveTrackRequest | null) => Promise<boolean | void>;
   reportSaveFailure: (
     project: AutosaveTrackRequest,
@@ -114,10 +114,14 @@ export async function confirmSavedPerformanceIssues(
   return true;
 }
 
-function sameCloseSnapshot(before: AutosaveTrackRequest | null, after: AutosaveTrackRequest | null): boolean {
+function sameCloseVersion(before: AutosaveTrackRequest | null, after: AutosaveTrackRequest | null): boolean {
   if (!before || !after) return before === after;
   return before.projectRoot === after.projectRoot && before.project.id === after.project.id &&
-    before.openInstanceId === after.openInstanceId && before.revision === after.revision && before.dirty === after.dirty;
+    before.openInstanceId === after.openInstanceId && before.revision === after.revision;
+}
+
+function sameCloseSnapshot(before: AutosaveTrackRequest | null, after: AutosaveTrackRequest | null): boolean {
+  return sameCloseVersion(before, after) && before?.dirty === after?.dirty;
 }
 
 export class UnsavedCloseController {
@@ -184,42 +188,62 @@ export class UnsavedCloseController {
     selectedChoice?: UnsavedCloseChoice,
     resynchronize?: () => Promise<void>,
   ): Promise<UnsavedChangesResolution> {
-    // The history check can wait on disk or a native dialog. Its clean-close
-    // permission only belongs to the instance and revision checked at entry.
-    while (!project && intent === 'close') {
-      const before = this.closeSnapshot();
-      if (this.dependencies.confirmHistoryBeforeExit) {
-        if (await this.dependencies.confirmHistoryBeforeExit(before) === false) return 'cancelled';
-        // The Renderer may have a newer edit queued that Main has not received.
-        // Probe the actual editor; its existing sync skips unchanged snapshots.
-        await resynchronize?.();
+    while (true) {
+      if (!project) {
+        if (intent !== 'close') return 'clean';
+        // Only this instance and revision are covered by the history check.
+        const before = this.closeSnapshot();
+        if (this.dependencies.confirmHistoryBeforeExit) {
+          if (await this.dependencies.confirmHistoryBeforeExit(before) === false) return 'cancelled';
+          // The Renderer may have a newer edit queued that Main has not received.
+          await resynchronize?.();
+        }
+        if (sameCloseSnapshot(before, this.closeSnapshot())) return 'clean';
+        project = this.dependencies.getDirtyProject();
+        continue;
       }
-      if (sameCloseSnapshot(before, this.closeSnapshot())) return 'clean';
+
+      const choice = selectedChoice ?? await this.dependencies.prompt(project, intent);
+      if (choice === 'cancel') return 'cancelled';
+      let finishDiscard: void | (() => void) = undefined;
+      if (choice === 'discard') {
+        if (intent === 'close') {
+          // Cancel leaves recovery intact. Recheck BEFORE cleaning recovery so
+          // the old decision cannot discard a newly edited version.
+          if (await this.dependencies.confirmHistoryBeforeExit?.(project) === false) return 'cancelled';
+          await resynchronize?.();
+          if (!sameCloseVersion(project, this.closeSnapshot())) {
+            project = this.dependencies.getDirtyProject();
+            continue;
+          }
+        }
+        try {
+          finishDiscard = await this.dependencies.discard(project, intent);
+        } catch (error) {
+          await this.dependencies.reportDiscardFailure(project, error, intent);
+          return 'discard-failed';
+        }
+      } else {
+        try {
+          if (await this.dependencies.save(project) === false) return 'cancelled';
+        } catch (error) {
+          await this.dependencies.reportSaveFailure(project, error, intent);
+          return 'save-failed';
+        }
+      }
+      const resolution = choice === 'discard' ? 'discarded' : 'saved';
+      if (intent === 'switch') return resolution;
+
+      // Native save/cleanup and retained-history prompts can all await disk/UI.
+      // Reuse the same close handshake, and accept the old decision only for
+      // its exact version (Main/Renderer dirty can differ for that version).
+      await resynchronize?.();
+      const after = this.closeSnapshot();
+      if (!after || sameCloseVersion(project, after)) {
+        finishDiscard?.();
+        return resolution;
+      }
       project = this.dependencies.getDirtyProject();
-    }
-    if (!project) return 'clean';
-    const choice = selectedChoice ?? await this.dependencies.prompt(project, intent);
-    if (choice === 'cancel') return 'cancelled';
-    if (choice === 'discard') {
-      // Keep recovery intact if the retained-history dialog is cancelled.
-      if (intent === 'close' && await this.dependencies.confirmHistoryBeforeExit?.(project) === false) return 'cancelled';
-      try {
-        await this.dependencies.discard(project);
-      } catch (error) {
-        await this.dependencies.reportDiscardFailure(
-          project,
-          error,
-          intent,
-        );
-        return 'discard-failed';
-      }
-      return 'discarded';
-    }
-    try {
-      return await this.dependencies.save(project) === false ? 'cancelled' : 'saved';
-    } catch (error) {
-      await this.dependencies.reportSaveFailure(project, error, intent);
-      return 'save-failed';
     }
   }
 }

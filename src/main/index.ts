@@ -1228,13 +1228,14 @@ async function initialize(): Promise<void> {
           () => performances.readSavedPerformanceIssues(snapshot.project.id, snapshot.projectRoot), false);
       }
     },
-    discard: async (snapshot) => {
+    discard: async (snapshot, intent) => {
       if (!autosaveService) {
         throw new Error('Autosave service is unavailable.');
       }
-      await autosaveService.discard(
+      return autosaveService.discard(
         snapshot.projectRoot,
         snapshot.project.id,
+        { retainTracking: intent === 'close' },
       );
     },
     reportSaveFailure: (snapshot, error, intent) => {

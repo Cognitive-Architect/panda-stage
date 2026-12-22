@@ -215,6 +215,27 @@ describe('UnsavedCloseController', () => {
     },
   );
 
+  it('does not remove recovery for a newer version after a discard history wait', async () => {
+    let current = {...dirtyProject, openInstanceId: 1};
+    const original = current;
+    const prompt = vi.fn<(project: AutosaveTrackRequest) => Promise<'discard' | 'cancel'>>().mockResolvedValue('discard')
+      .mockResolvedValueOnce('discard').mockResolvedValueOnce('cancel');
+    const discard = vi.fn(async () => undefined);
+    const confirmHistoryBeforeExit = vi.fn(async () => true);
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => current, prompt, discard, confirmHistoryBeforeExit,
+      save: vi.fn(), reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const synchronize = vi.fn(async () => {
+      current = {...original, revision: original.revision + 1};
+    });
+    expect(await value.requestClose(synchronize)).toBe('cancelled');
+    expect(confirmHistoryBeforeExit).toHaveBeenCalledExactlyOnceWith(original);
+    expect(prompt).toHaveBeenNthCalledWith(1, original, 'close');
+    expect(prompt).toHaveBeenNthCalledWith(2, current, 'close');
+    expect(discard).not.toHaveBeenCalled();
+  });
+
   it('keeps a clean Main mirror open when Renderer synchronization fails', async () => {
     const prompt = vi.fn();
     const value = new UnsavedCloseController({
@@ -282,7 +303,7 @@ describe('UnsavedCloseController', () => {
     releasePendingWork();
     await guard.waitForIdle();
 
-    expect(order).toEqual(['pending-work', 'renderer-sync']);
+    expect(order).toEqual(['pending-work', 'renderer-sync', 'renderer-sync', 'renderer-sync']);
     expect(closeWindow).toHaveBeenCalledOnce();
   });
 
@@ -313,7 +334,7 @@ describe('UnsavedCloseController', () => {
       'allow-close',
     );
     expect(harness.save).not.toHaveBeenCalled();
-    expect(harness.discard).toHaveBeenCalledWith(dirtyProject);
+    expect(harness.discard).toHaveBeenCalledWith(dirtyProject, 'close');
   });
 
   it('keeps the window open and reports a discard failure', async () => {

@@ -19,6 +19,9 @@ import { RecoveryFileSystemService } from '../../src/main/services/RecoveryFileS
 import { UnsavedCloseController } from '../../src/main/services/UnsavedCloseController';
 import type { AutosaveTrackRequest } from '../../src/shared/recovery-api';
 import { UnsavedCloseGuard } from '../../src/main/windows/unsaved-close-guard';
+import { RendererCloseSynchronizer } from '../../src/main/windows/renderer-close-synchronizer';
+import { EditorShellSession } from '../../src/renderer/shell/EditorShell';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 
 const temporaryDirectories: string[] = [];
 const IDS = [
@@ -184,6 +187,107 @@ describe('unsaved close integration lifecycle', () => {
     expect(autosave.getDirtyProjectSnapshot()).toBeNull();
     expect(confirmHistoryBeforeExit).toHaveBeenCalledOnce();
     await autosave.stopAll();
+  });
+
+  it.each([
+    ['save', 'mirrored'], ['save', 'renderer-only'], ['discard', 'mirrored'], ['discard', 'renderer-only'],
+    ['save', 'unchanged'], ['discard', 'unchanged'],
+  ] as const)('rechecks %s close before approving a %s revision', async (choice, location) => {
+    const root = await projectRoot();
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), coordinator, clock: inertClock });
+    const projects = new ProjectService({ coordinator, createId: () => IDS[0]!,
+      onProjectSaved: (_root, project, revision) => autosave.markFormalSaved(root, project, revision!) });
+    const created = await projects.create(root, { name: '原正式项目' });
+    const editor = new EditorProjectStore();
+    editor.open(root, created.project);
+    autosave.track({ ...editor.getSnapshot()!, openInstanceId: editor.getProjectInstanceId()! });
+    const session = new EditorShellSession({
+      store: editor,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update: async request => { autosave.update(request); return { ok: true }; }, onError: vi.fn() },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() }, projectSaveApi: { save: vi.fn() },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(),
+        clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+    editor.updateProject({ ...created.project, name: '第一版编辑' });
+    const approved = editor.getSnapshot()!;
+    await session.syncAutosave(approved);
+    await autosave.tick(root);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const afterAction = vi.fn(async () => wait);
+    const save = vi.fn(async (snapshot: AutosaveTrackRequest) => {
+      await projects.save(snapshot.projectRoot, snapshot.project, snapshot.revision);
+      await afterAction();
+    });
+    const discard = vi.fn(async (snapshot: AutosaveTrackRequest) => {
+      const finish = await autosave.discard(snapshot.projectRoot, snapshot.project.id, { retainTracking: true });
+      await afterAction();
+      return finish;
+    });
+    const prompt = vi.fn<(snapshot: AutosaveTrackRequest) => Promise<'save' | 'discard' | 'cancel'>>().mockResolvedValue('save')
+      .mockResolvedValueOnce(choice).mockResolvedValueOnce('cancel');
+    const controller = new UnsavedCloseController({
+      getDirtyProject: () => autosave.getDirtyProjectSnapshot(), getCurrentProject: () => autosave.getSingleTrackedProjectSnapshot(),
+      prompt, save, discard, confirmHistoryBeforeExit: async () => true, reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    // Exercise the production Main request/response chain and production Renderer
+    // autosave flush, with only the Electron transport replaced by an in-process sender.
+    const window = { isDestroyed: () => false, webContents: { id: 1, send: vi.fn() } };
+    const send = vi.fn((_window, request: { requestId: string; recheckOf?: string }) => {
+      void session.prepareForNativeClose(editor.getSnapshot).then(
+        () => synchronizer.handleResponse(1, { requestId: request.requestId, ok: true }),
+        error => synchronizer.handleResponse(1, { requestId: request.requestId, ok: false, error: String(error) }),
+      );
+    });
+    const synchronizer = new RendererCloseSynchronizer({ getWindow: () => window, send });
+    const closeWindow = vi.fn(), reportRendererSyncFailure = vi.fn();
+    const guard = new UnsavedCloseGuard({ controller, synchronizeRenderer: recheckOf => synchronizer.synchronize(recheckOf),
+      closeWindow, quitApplication: vi.fn(), reportRendererSyncFailure });
+    guard.handleWindowClose({ preventDefault: vi.fn() });
+    await vi.waitFor(() => expect(afterAction).toHaveBeenCalledOnce());
+    if (location === 'unchanged') {
+      release();
+      await guard.waitForIdle();
+      expect(reportRendererSyncFailure).not.toHaveBeenCalled();
+      expect(closeWindow).toHaveBeenCalledOnce();
+      expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ revision: approved.revision }), 'close');
+      expect(autosave.getDirtyProjectSnapshot()).toBeNull();
+      if (choice === 'discard') expect(autosave.trackedProjectCount()).toBe(0);
+      expect((await projects.openReadOnly(root)).project.name).toBe(choice === 'save' ? approved.project.name : created.project.name);
+      await autosave.stopAll();
+      synchronizer.dispose();
+      return;
+    }
+    editor.updateProject({ ...approved.project, name: '新的未保存版本' });
+    const latest = editor.getSnapshot()!;
+    if (location === 'mirrored') await session.syncAutosave(latest);
+    else expect(autosave.getDirtyProjectSnapshot()?.revision).not.toBe(latest.revision);
+    release();
+    await guard.waitForIdle();
+    expect(reportRendererSyncFailure).not.toHaveBeenCalled();
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(prompt.mock.calls.map(([snapshot]) => snapshot.revision)).toEqual([approved.revision, latest.revision]);
+    expect(autosave.getDirtyProjectSnapshot()).toMatchObject({ revision: latest.revision, project: latest.project });
+    expect((await projects.openReadOnly(root)).project.name).toBe(choice === 'save' ? approved.project.name : created.project.name);
+    const syncRequests = send.mock.calls.map(([, request]) => request);
+    expect(syncRequests.length).toBeGreaterThanOrEqual(2);
+    expect(syncRequests[1]?.recheckOf).toBe(syncRequests[0]?.requestId);
+    // After cancellation the editor can recover the new revision, and a later
+    // explicit close saves exactly it instead of treating the prior choice as permission.
+    await autosave.tick(root);
+    expect((await readdir(path.join(root, 'recovery'))).some(name => name.endsWith('.recovery.json'))).toBe(true);
+    guard.handleWindowClose({ preventDefault: vi.fn() });
+    await guard.waitForIdle();
+    expect(closeWindow).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ revision: latest.revision, project: latest.project }));
+    expect((await projects.openReadOnly(root)).project.name).toBe(latest.project.name);
+    await autosave.stopAll();
+    synchronizer.dispose();
   });
 
   it('keeps the window and formal file unchanged when save before close fails', async () => {
