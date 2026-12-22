@@ -157,8 +157,8 @@ describe('FFmpegAdapter single-audio mux', () => {
 
   it('rejects an FFmpeg build without the AAC encoder', async () => {
     const runner = new FakeRunner([
-      VERSION_RESULT,
       { code: 0, signal: null, stdout: ' V..... libx264 H.264', stderr: '' },
+      VERSION_RESULT,
     ]);
     const adapter = new FFmpegAdapter({ runner });
 
@@ -179,8 +179,8 @@ describe('FFmpegAdapter single-audio mux', () => {
       let temporaryOutputPath = '';
       const runner = new FakeRunner([
         audioProbeResult(channels),
-        VERSION_RESULT,
         AUDIO_ENCODERS_RESULT,
+        VERSION_RESULT,
         async (_executable, args) => {
           temporaryOutputPath = args.at(-1) ?? '';
           await writeFile(temporaryOutputPath, `muxed ${startMs}`);
@@ -251,8 +251,8 @@ describe('FFmpegAdapter single-audio mux', () => {
     const outputPath = path.join(temporaryRoot, 'mixed-output.mp4');
     const runner = new FakeRunner([
       audioProbeResult(2),
-      VERSION_RESULT,
       AUDIO_ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         const temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, 'mixed video');
@@ -447,8 +447,8 @@ describe('FFmpegAdapter single-audio mux', () => {
         stderr: 'Invalid data found when processing input',
       },
       audioProbeResult(1),
-      VERSION_RESULT,
       AUDIO_ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         await writeFile(args.at(-1) ?? '', 'recovered mux');
         return { code: 0, signal: null, stdout: '', stderr: '' };
@@ -682,8 +682,8 @@ describe('FFmpegAdapter single-audio mux', () => {
     const runner = new FakeRunner([
       audioProbeResult(1),
       audioProbeResult(2),
-      VERSION_RESULT,
       AUDIO_ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, 'mixed output');
@@ -869,8 +869,8 @@ describe('FFmpegAdapter single-audio mux', () => {
     let temporaryOutputPath = '';
     const runner = new FakeRunner([
       audioProbeResult(1),
-      VERSION_RESULT,
       AUDIO_ENCODERS_RESULT,
+      VERSION_RESULT,
       async (_executable, args, options) => {
         temporaryOutputPath = args.at(-1) ?? '';
         await writeFile(temporaryOutputPath, 'partial output');
