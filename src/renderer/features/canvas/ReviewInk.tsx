@@ -6,6 +6,7 @@ import {
   Circle,
   Clock,
   Layers,
+  ScanLine,
   MousePointer2,
   Pencil,
   Play,
@@ -18,6 +19,9 @@ import type { Point, Project, Shot, ViewportTransform } from '../../../domain';
 import type { EffectRetimeAudioPolicy } from '../../../domain/models/effectCue';
 import type { ReviewMark } from '../../../domain/models/reviewMark';
 import { editReviewMarks } from '../../../domain/services/ReviewMarkService';
+import { planReviewNeighborTween, reviewNeighborFrames, reviewNeighborParts, type ReviewTweenSide } from '../../../domain/services/ReviewNeighborTweenService';
+import type { DialogueSilence } from '../../../shared/dialogue-silence';
+import { reviewNeighborImage } from './reviewNeighborImage';
 import {
   parseReworkDelayFrames,
   planReviewDelayRework,
@@ -54,9 +58,30 @@ interface Props {
   transform: ViewportTransform;
   hit: (point: Point) => string | undefined;
   hitStack?: (point: Point) => string[];
+  imageForAsset?: (assetId: string) => HTMLImageElement | undefined;
+  onionAvailable?: boolean;
+  dialogueSilence?: DialogueSilence;
   onPreviewRework?: (draft: Project, startMs: number, fullProject: boolean) => void;
   onCamera: (camera: boolean) => void;
   onClose: () => void;
+}
+type NeighborGhost = NonNullable<ReturnType<typeof reviewNeighborImage>> & { side: ReviewTweenSide; href: string; frozen?: boolean; sourceHash?: string; sourceHref: string };
+
+/** A single bounded copy of the exact decoded bitmap; no second cache or file access.
+ * Its data URI is owned by the proposal and disappears with it, independently of
+ * the stage resource session's URL lifecycle. Large/unsupported sources fall back
+ * to the currently verified asset URL only while that exact resource survives. */
+function freezeNeighborGhost(ghost: NeighborGhost, image: HTMLImageElement): NeighborGhost {
+  if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > 4_194_304) return ghost;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d');
+    if (!context) return ghost;
+    context.drawImage(image, 0, 0);
+    const href = canvas.toDataURL('image/png');
+    return href.startsWith('data:image/png;base64,') ? { ...ghost, href, frozen: true } : ghost;
+  } catch { return ghost; }
 }
 type Stroke = { pointer: number; points: Point[]; tool: ReviewMark['tool']; selected: string | null };
 
@@ -88,6 +113,9 @@ export function ReviewInk({
   transform,
   hit,
   hitStack,
+  imageForAsset,
+  onionAvailable = true,
+  dialogueSilence,
   onPreviewRework,
   onCamera,
   onClose,
@@ -108,6 +136,8 @@ export function ReviewInk({
     audioPolicy?: EffectRetimeAudioPolicy;
     standaloneAudioMove?: { clipId: string; startMs: number };
   } | null>(null);
+  const [neighborReview, setNeighborReview] = useState<{ markId: string; revision: number; partId?: string;
+    plan?: ReturnType<typeof planReviewNeighborTween>; candidate?: NeighborGhost; compareOld?: boolean; targetId?: string }>();
   const active = useRef<Stroke | null>(null);
   const [draft, setDraft] = useState<Stroke | null>(null);
   const marks = shot.reviewMarks ?? [];
@@ -116,6 +146,12 @@ export function ReviewInk({
     (!activeOccurrence || !mark.occurrence || mark.occurrence.occurrenceId === activeOccurrence.occurrenceId),
   );
   const current = shown.find(mark => mark.id === focus) ?? shown.at(-1);
+  const neighbor = onionAvailable && current && neighborReview?.markId === current.id && neighborReview.targetId === current.target?.layerId &&
+      current.timeMs === timeMs ? neighborReview : undefined;
+  const sourceMatchesCandidate = Boolean(neighbor?.candidate &&
+    snapshot.project.assets.some(asset => asset.id === neighbor.candidate!.assetId && asset.sha256 === neighbor.candidate!.sourceHash) &&
+    imageForAsset?.(neighbor.candidate.assetId)?.src === neighbor.candidate.sourceHref);
+  const neighborStale = Boolean(neighbor && (neighbor.revision !== snapshot.revision || neighbor.candidate && !sourceMatchesCandidate));
   const loop = timelineUiStore.getSnapshot().playbackLoopRange;
   const range = loop && loop.startMs <= timeMs && loop.endMs > timeMs ? loop : null;
   const { scale, offsetX, offsetY, logical, container } = transform;
@@ -126,6 +162,15 @@ export function ReviewInk({
   const reset = () => { active.current = null; setDraft(null); };
   useLayoutEffect(reset, [snapshot.revision, timeMs, camera, scale, offsetX, offsetY, tool]);
   useLayoutEffect(() => {
+    if (!neighborReview) return;
+    if (!onionAvailable || neighborReview.markId !== current?.id || neighborReview.targetId !== current.target?.layerId || current.timeMs !== timeMs) {
+      setNeighborReview(undefined);
+    } else if (neighborReview.revision !== snapshot.revision) {
+      if (neighborReview.plan) setProblem('工程已编辑，旧补间未采纳。可对照旧候选、保留现状或重新试演。');
+      else setNeighborReview({ ...neighborReview, revision: snapshot.revision });
+    }
+  }, [snapshot.revision, timeMs, current?.id, current?.timeMs, current?.target?.layerId, camera, onionAvailable, neighborReview]);
+  useLayoutEffect(() => {
     setReworkPlan(null);
   }, [snapshot.revision, timeMs, camera, current?.id, activeOccurrence?.occurrenceId]);
   useLayoutEffect(() => {
@@ -134,6 +179,7 @@ export function ReviewInk({
         isMenuOrModalKeyboardTarget(event.target) || isEditableKeyboardTarget(event.target)) return;
       event.preventDefault();
       if (active.current) reset();
+      else if (neighborReview) setNeighborReview(undefined);
       else if (reworkPlan) setReworkPlan(null);
       else if (expanded) setExpanded(false);
       else onClose();
@@ -144,7 +190,7 @@ export function ReviewInk({
       window.removeEventListener('blur', reset);
       window.removeEventListener('keydown', escape, true);
     };
-  }, [onClose, expanded, reworkPlan]);
+  }, [onClose, expanded, reworkPlan, neighborReview]);
 
   function isLiveContext() {
     return editorProjectStore.getProjectInstanceId() === instanceId &&
@@ -248,6 +294,7 @@ export function ReviewInk({
   const markLocation = (mark: ReviewMark) => mark.occurrence ?? activeOccurrence;
   const openRework = (option?: ReviewReworkIndependentOption) => {
     if (!current || !isLiveContext()) return;
+    setNeighborReview(undefined);
     const plan = planReviewDelayRework(snapshot.project, {
       shotId: shot.id,
       markId: current.id,
@@ -291,6 +338,62 @@ export function ReviewInk({
       setProblem(error instanceof Error ? error.message : '未能采纳本次返工。');
     }
   };
+  const markedLayer = current?.target && shot.layers.find(layer => layer.id === current.target!.layerId);
+  let partChoices: ReturnType<typeof reviewNeighborParts> = [];
+  let neighborFrames: ReturnType<typeof reviewNeighborFrames> | undefined;
+  let neighborError = '';
+  if (current?.target && markedLayer && current.timeMs === timeMs && onionAvailable) {
+    try {
+      neighborFrames = reviewNeighborFrames(snapshot.project, shot.id, current.id);
+      if (markedLayer.source.kind === 'character') partChoices = reviewNeighborParts(snapshot.project, shot.id, current.id);
+    } catch (cause) { neighborError = cause instanceof Error ? cause.message : '邻帧不可用。'; }
+  }
+  const canOnion = Boolean(current && neighborFrames && imageForAsset && (markedLayer?.source.kind === 'asset' || partChoices.length));
+  const renderGhost = (source: Project, layerId: string, partId: string | undefined, at: number, side: ReviewTweenSide): NeighborGhost | undefined => {
+    const sourceShot = source.shots.find(row => row.id === shot.id);
+    if (!sourceShot) return undefined;
+    try {
+      const ghost = reviewNeighborImage(source, sourceShot, layerId, partId, at, camera, dialogueSilence);
+      const image = ghost && imageForAsset?.(ghost.assetId);
+      const asset = ghost && source.assets.find(asset => asset.id === ghost.assetId);
+      return ghost && image?.src ? { ...ghost, side, href: image.src, sourceHref: image.src, sourceHash: asset?.sha256 } : undefined;
+    } catch { return undefined; }
+  };
+  const candidateAvailable = Boolean(neighbor?.candidate && (neighbor.candidate.frozen || sourceMatchesCandidate));
+  const ghosts = neighbor && neighborFrames && current?.target ? (['before', 'after'] as const).flatMap(side => {
+    const at = side === 'before' ? neighborFrames.beforeMs : neighborFrames.afterMs;
+    if (at === undefined || markedLayer?.source.kind === 'character' && !neighbor.partId) return [];
+    if (neighbor.plan?.side === side && neighbor.candidate && (!neighborStale || neighbor.compareOld)) {
+      return candidateAvailable ? [neighbor.candidate] : [];
+    }
+    const ghost = renderGhost(snapshot.project, current.target!.layerId, neighbor.partId, at, side);
+    return ghost ? [ghost] : [];
+  }) : [];
+  const openNeighbors = () => {
+    if (!canOnion || !current || !isLiveContext()) return;
+    setReworkPlan(null); setProblem('');
+    if (neighbor) { setNeighborReview(undefined); return; }
+    setNeighborReview({ markId: current.id, targetId: current.target?.layerId, revision: snapshot.revision, ...(partChoices.length === 1 ? { partId: partChoices[0]!.id } : {}) });
+  };
+  const prepareNeighbor = (side: ReviewTweenSide) => {
+    if (!neighbor || !current || !isLiveContext() || markedLayer?.source.kind === 'character' && !neighbor.partId) return;
+    try {
+      const plan = planReviewNeighborTween(snapshot.project, { shotId: shot.id, markId: current.id, partId: neighbor.partId, side });
+      const at = side === 'before' ? neighborFrames?.beforeMs : neighborFrames?.afterMs;
+      const candidate = at !== undefined && current.target ? renderGhost(plan.project, current.target.layerId, neighbor.partId, at, side) : undefined;
+      const image = candidate && imageForAsset?.(candidate.assetId);
+      setNeighborReview({ ...neighbor, revision: snapshot.revision, plan,
+        candidate: candidate && image ? freezeNeighborGhost(candidate, image) : candidate, compareOld: false });
+      setProblem(plan.changes.length ? '' : '该侧没有需要自动衔接的区间；原关键帧保持。');
+    } catch (cause) { setProblem(cause instanceof Error ? cause.message : '无法试演补间。'); }
+  };
+  const applyNeighbor = () => {
+    if (!neighbor?.plan?.changes.length || neighborStale || !isLiveContext() || editorProjectStore.getSnapshot() !== snapshot) return;
+    try {
+      editorProjectStore.updateProject(neighbor.plan.project, neighbor.plan.side === 'before' ? '按批注补前侧位移' : '按批注补后侧位移');
+      setNeighborReview(undefined); setProblem('');
+    } catch (cause) { setProblem(cause instanceof Error ? cause.message : '本次补间未采纳。'); }
+  };
   const button = (title: string, icon: typeof Pencil, click: () => void, pressed?: boolean) =>
     <IconButton key={title} variant="secondary" aria-label={title}
       title={title === '移动对象' ? '移动对象 · 记录当前时刻的图层关键帧' : title} aria-pressed={pressed}
@@ -302,6 +405,9 @@ export function ReviewInk({
       viewBox={`0 0 ${logical.width} ${logical.height}`} fill="none" strokeWidth={2.7 / scale}
       strokeLinecap="round" strokeLinejoin="round" onPointerDown={down} onPointerMove={event => move(event)}
       onPointerUp={event => move(event, true)} onPointerCancel={reset} onLostPointerCapture={reset}>
+      {ghosts.map(ghost => <image key={ghost.side} data-testid={`review-onion-${ghost.side}`} data-time-ms={ghost.timeMs}
+        href={ghost.href} width={ghost.width} height={ghost.height} pointerEvents="none" opacity={ghost.opacity * (ghost.side === 'before' ? 0.25 : 0.4)}
+        transform={`matrix(${ghost.matrix.a} ${ghost.matrix.b} ${ghost.matrix.c} ${ghost.matrix.d} ${ghost.matrix.tx} ${ghost.matrix.ty})`} />)}
       {shown.map(mark => <path key={mark.id} d={reviewPath(mark.tool, mark.points, scale)}
         opacity={!draft && mark === current ? 1 : 0.7} />)}
       {draft && <path d={reviewPath(draft.tool, draft.points, scale)} />}
@@ -343,6 +449,8 @@ export function ReviewInk({
           }}
           onBlur={event => saveNote(event.currentTarget.value)} />
         {canCycleTarget && button(`切换批注目标层（${current.target?.name ?? '舞台'}）`, Layers, cycleTarget)}
+        {canOnion && button('目标邻帧叠看', ScanLine, openNeighbors, Boolean(neighbor))}
+        {current.target && neighborError && <span role="status">{neighborError}</span>}
         {canRework && button('按批注试演', Clock, () => activeRework ? setReworkPlan(null) : openRework(), Boolean(activeRework))}
         {button('移除这条批注', Trash2, () => commit({ action: 'remove', id: current.id }, '移除批注'))}
       </>}
@@ -350,6 +458,26 @@ export function ReviewInk({
       {button('退出批注', X, onClose)}
       {problem && <span role="alert">{problem}</span>}
     </div>
+    {neighbor && neighborFrames && <div className="canvas-review-rework" role="region" aria-label="批注邻帧补间" data-canvas-interactive-chrome="true">
+      <div className="canvas-review-rework-header"><strong>中心 F{frameIndexForTimeMs(neighborFrames.centerMs)} · 保留手调位置</strong>
+        <IconButton variant="secondary" aria-label="关闭邻帧叠看" title="关闭邻帧叠看" icon={<DecorativeIcon icon={X} size={14} />} onClick={() => setNeighborReview(undefined)} /></div>
+      {partChoices.length > 0 && <label>限定部件<select value={neighbor.partId ?? ''} onChange={event => {
+        setNeighborReview({ ...neighbor, partId: event.currentTarget.value || undefined, plan: undefined, candidate: undefined, compareOld: false }); setProblem('');
+      }}><option value="">请选择</option>{partChoices.map(part => <option key={part.id} value={part.id}>{part.name}</option>)}</select></label>}
+      <p role="status">{ghosts.map(ghost => `${ghost.side === 'before' ? '前' : '后'} F${frameIndexForTimeMs(ghost.timeMs)}${neighbor.plan?.side === ghost.side ? neighborStale ? neighbor.compareOld ? '（旧候选·只读）' : '（当前手调）' : '（试演）' : ''}`).join(' · ') || '目标邻帧图像不可用'}</p>
+      <div className="canvas-review-rework-actions">
+        <Button variant="secondary" disabled={neighborFrames.beforeMs === undefined} onClick={() => prepareNeighbor('before')}>试演前侧补间</Button>
+        <Button variant="secondary" disabled={neighborFrames.afterMs === undefined} onClick={() => prepareNeighbor('after')}>试演后侧补间</Button>
+        {neighbor.plan && <><Button variant="secondary" onClick={() => { setNeighborReview({ ...neighbor, revision: snapshot.revision, plan: undefined, candidate: undefined, compareOld: false }); setProblem(''); }}>{neighborStale ? '保留当前手调' : '保留原版'}</Button>
+          {neighborStale ? <>
+            {!sourceMatchesCandidate && <span role="status">目标图像资源已变化，旧候选不可直接采纳。</span>}
+            {!candidateAvailable && <span role="status">旧候选图像资源已不可用，仅可保留当前手调或重新试演。</span>}
+            <Button variant="secondary" disabled={!candidateAvailable && !neighbor.compareOld} onClick={() => setNeighborReview({ ...neighbor, compareOld: !neighbor.compareOld })}>{neighbor.compareOld ? '查看当前手调' : '回看旧候选'}</Button>
+            <Button onClick={() => prepareNeighbor(neighbor.plan!.side)}>按当前关键帧重新试演</Button>
+          </> : <Button disabled={!neighbor.plan.changes.length || !candidateAvailable} onClick={applyNeighbor}>采纳{neighbor.plan.side === 'before' ? '前侧' : '后侧'}</Button>}</>}
+
+      </div>
+    </div>}
     {activeRework && (
       <div className="canvas-review-rework" role="region" aria-label="批注改时试演" data-canvas-interactive-chrome="true">
         <div className="canvas-review-rework-header">
