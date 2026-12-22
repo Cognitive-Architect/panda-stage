@@ -56,7 +56,10 @@ export function CrowdReactionControls({ project, shot, onPreview }: {
     try {
       if (!current || !live()) { setReport(undefined); throw Error('镜头、工程或播放帧已变化，请重新预览。'); }
       editorProjectStore.updateProject(current.project, '群演编排');
-      if (current.receipt.kind === 'arrange') setControllerId(current.receipt.controllerId);
+      if (current.receipt.kind === 'arrange') {
+        setControllerId(current.receipt.controllerId);
+        setMembers({});
+      }
       setReport(undefined); setProblem('');
     } catch (cause) { setProblem(cause instanceof Error ? cause.message : '群演试演未采纳。'); }
   };
