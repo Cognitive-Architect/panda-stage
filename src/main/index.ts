@@ -1214,7 +1214,7 @@ async function initialize(): Promise<void> {
       );
       const window = mainWindow;
       if (window && !window.isDestroyed()) {
-        await confirmSavedPerformanceIssues(saved, options => dialog.showMessageBox(window, options),
+        return confirmSavedPerformanceIssues(saved, options => dialog.showMessageBox(window, options),
           shotId => performances.retrySavedPerformances(saved.project.id, saved.projectRoot, shotId),
           () => performances.readSavedPerformanceIssues(saved.project.id, saved.projectRoot));
       }
@@ -1223,7 +1223,7 @@ async function initialize(): Promise<void> {
       const snapshot = discarded ?? autosaveService?.getSingleTrackedProjectSnapshot();
       const window = mainWindow;
       if (snapshot && window && !window.isDestroyed()) {
-        await confirmSavedPerformanceIssues(snapshot, options => dialog.showMessageBox(window, options),
+        return confirmSavedPerformanceIssues(snapshot, options => dialog.showMessageBox(window, options),
           shotId => performances.retrySavedPerformances(snapshot.project.id, snapshot.projectRoot, shotId),
           () => performances.readSavedPerformanceIssues(snapshot.project.id, snapshot.projectRoot), false);
       }

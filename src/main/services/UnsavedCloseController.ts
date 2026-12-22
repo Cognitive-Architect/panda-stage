@@ -15,9 +15,9 @@ export interface UnsavedCloseControllerDependencies {
     project: AutosaveTrackRequest,
     intent: UnsavedChangesIntent,
   ) => Promise<UnsavedCloseChoice>;
-  save: (project: AutosaveTrackRequest) => Promise<void>;
+  save: (project: AutosaveTrackRequest) => Promise<boolean | void>;
   discard: (project: AutosaveTrackRequest) => Promise<void>;
-  confirmHistoryBeforeExit?: (project: AutosaveTrackRequest | null) => Promise<void>;
+  confirmHistoryBeforeExit?: (project: AutosaveTrackRequest | null) => Promise<boolean | void>;
   reportSaveFailure: (
     project: AutosaveTrackRequest,
     error: unknown,
@@ -60,7 +60,7 @@ export async function confirmSavedPerformanceIssues(
   retry: (shotId: string) => Promise<SavedPerformanceIssue[]>,
   readIssues: () => Promise<SavedPerformanceIssue[]>,
   justSaved = true,
-): Promise<void> {
+): Promise<boolean> {
   // The current save response reports only newly failed shots. Read the
   // retained history owner before leaving; old pending entries otherwise
   // disappear with the process even after a later successful save.
@@ -84,7 +84,7 @@ export async function confirmSavedPerformanceIssues(
   };
   const initial = await readCurrent();
   const unavailable = (issues: SavedPerformanceIssue[]) => readUnavailable || issues.some(row => row.directoryUnavailable);
-  if (!initial.length && !unavailable(initial)) return;
+  if (!initial.length && !unavailable(initial)) return true;
   const options = (issues: SavedPerformanceIssue[], canRetry: boolean): MessageBoxOptions => {
     const name = (id: string) => saved.project.shots.find(shot => shot.id === id)?.name ?? id;
     const pending = issues.filter(row => row.pending > 0);
@@ -97,18 +97,21 @@ export async function confirmSavedPerformanceIssues(
         ...(pending.length ? [`待补存：${pending.map(row => `${name(row.shotId)}（${row.pending} 项）`).join('、')}。请检查磁盘和目录权限；退出软件后不能再补存这些待写入记录。`] : []),
         ...(omitted.length ? [`已省略（不能补存）：${omitted.map(row => `${name(row.shotId)}（${row.omitted} 项）`).join('、')}。`] : []),
       ].join('\n'),
-      buttons: canRetry ? [pending.length ? '重试补存' : '重试检查', '继续'] : ['继续'], defaultId: 0, cancelId: canRetry ? 1 : 0,
+      buttons: canRetry ? [pending.length ? '重试补存' : '重试检查', '继续', '取消'] : ['继续', '取消'],
+      defaultId: canRetry ? 0 : 1, cancelId: canRetry ? 2 : 1,
     };
   };
   const canRetry = initial.some(row => row.pending > 0) || unavailable(initial);
   const choice = await prompt(options(initial, canRetry));
-  if (!canRetry || choice.response !== 0) return;
+  if (!canRetry) return choice.response === 0;
+  if (choice.response !== 0) return choice.response === 1;
   // If scope could not be resolved at all, recheck only after the explicit
   // retry choice; never pretend the current save receipt proved no pending.
   let remaining = readUnavailable ? await readCurrent() : initial;
   for (const { shotId } of remaining.filter(row => row.pending > 0))
     remaining = mergeOmissions(await retry(shotId).catch(() => { readUnavailable = true; return remaining; }));
-  if (remaining.length || unavailable(remaining)) await prompt(options(remaining, false));
+  if (remaining.length || unavailable(remaining)) return (await prompt(options(remaining, false))).response === 0;
+  return true;
 }
 
 function sameCloseSnapshot(before: AutosaveTrackRequest | null, after: AutosaveTrackRequest | null): boolean {
@@ -186,7 +189,7 @@ export class UnsavedCloseController {
     while (!project && intent === 'close') {
       const before = this.closeSnapshot();
       if (this.dependencies.confirmHistoryBeforeExit) {
-        await this.dependencies.confirmHistoryBeforeExit(before);
+        if (await this.dependencies.confirmHistoryBeforeExit(before) === false) return 'cancelled';
         // The Renderer may have a newer edit queued that Main has not received.
         // Probe the actual editor; its existing sync skips unchanged snapshots.
         await resynchronize?.();
@@ -198,6 +201,8 @@ export class UnsavedCloseController {
     const choice = selectedChoice ?? await this.dependencies.prompt(project, intent);
     if (choice === 'cancel') return 'cancelled';
     if (choice === 'discard') {
+      // Keep recovery intact if the retained-history dialog is cancelled.
+      if (intent === 'close' && await this.dependencies.confirmHistoryBeforeExit?.(project) === false) return 'cancelled';
       try {
         await this.dependencies.discard(project);
       } catch (error) {
@@ -208,12 +213,10 @@ export class UnsavedCloseController {
         );
         return 'discard-failed';
       }
-      if (intent === 'close') await this.dependencies.confirmHistoryBeforeExit?.(project);
       return 'discarded';
     }
     try {
-      await this.dependencies.save(project);
-      return 'saved';
+      return await this.dependencies.save(project) === false ? 'cancelled' : 'saved';
     } catch (error) {
       await this.dependencies.reportSaveFailure(project, error, intent);
       return 'save-failed';

@@ -563,7 +563,7 @@ it('keeps committed history failures scoped, retries the missing action only, an
     await confirmSavedPerformanceIssues(subsequent, prompt, retry,
       () => writer.readSavedPerformanceIssues(before.id, root));
     expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      buttons: ['重试补存', '继续'], detail: expect.stringContaining(later.shots[0]!.name + '（1 项）'),
+      buttons: ['重试补存', '继续', '取消'], detail: expect.stringContaining(later.shots[0]!.name + '（1 项）'),
     }));
     expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
     expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual([]);
@@ -610,7 +610,7 @@ it('warns on clean exit with an offline original directory and retries the origi
         () => writer.readSavedPerformanceIssues(before.id, alias), false) });
     expect(await controller.requestClose()).toBe('allow-close');
     expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      buttons: ['重试补存', '继续'], detail: expect.stringContaining('目录暂时无法核对'),
+      buttons: ['重试补存', '继续', '取消'], detail: expect.stringContaining('目录暂时无法核对'),
     }));
     expect(retry).not.toHaveBeenCalled();
     expect(await writer.retrySavedPerformances(before.id, copy, IDS.shot)).toEqual([]);

@@ -698,12 +698,65 @@ describe('saved performance feedback before closing', () => {
     projectRoot: dirtyProject.projectRoot, projectFilePath: dirtyProject.projectRoot + '/project.json',
     project: dirtyProject.project, migrated: false, sourceVersion: dirtyProject.project.schemaVersion, savedPerformanceIssues: issues,
   });
+  it.each(['first-prompt', 'failed-retry'] as const)('cancels close rather than losing retained history after %s', async stage => {
+    const issues = [{ shotId, pending: 1, omitted: 0, directoryUnavailable: true }];
+    const prompt = vi.fn(async (options: ReturnType<typeof createUnsavedCloseDialogOptions>) => ({ response: options.cancelId! }));
+    if (stage === 'failed-retry') prompt.mockResolvedValueOnce({ response: 0 });
+    const retry = vi.fn(async () => issues);
+    const read = vi.fn(async () => issues);
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => null,
+      getCurrentProject: () => ({...dirtyProject, dirty: false}),
+      prompt: vi.fn(), save: vi.fn(), discard: vi.fn(),
+      confirmHistoryBeforeExit: async () => confirmSavedPerformanceIssues(saved([]), prompt, retry, read, false),
+      reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const closeWindow = vi.fn();
+    const guard = new UnsavedCloseGuard({ controller: value, synchronizeRenderer, closeWindow, quitApplication: vi.fn() });
+    const event = { preventDefault: vi.fn() };
+    guard.handleWindowClose(event);
+    await guard.waitForIdle();
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(prompt).toHaveBeenCalledTimes(stage === 'first-prompt' ? 1 : 2);
+    expect(retry).toHaveBeenCalledTimes(stage === 'first-prompt' ? 0 : 1);
+    for (const [options] of prompt.mock.calls) {
+      expect(options.buttons?.[options.cancelId!]).toBe('取消');
+    }
+    expect(await read()).toEqual(issues);
+    // A later explicitly authorized continue is not mistaken for cancellation.
+    prompt.mockResolvedValueOnce({ response: 1 });
+    guard.handleWindowClose(event);
+    await guard.waitForIdle();
+    expect(closeWindow).toHaveBeenCalledOnce();
+  });
+
+  it.each(['save', 'discard'] as const)('propagates history cancellation on a dirty %s close', async choice => {
+    const prompt = vi.fn(async (options: ReturnType<typeof createUnsavedCloseDialogOptions>) => ({ response: options.cancelId! }));
+    const read = vi.fn(async () => [{ shotId, pending: 1, omitted: 0 }]);
+    const retry = vi.fn(async () => []);
+    const confirm = () => confirmSavedPerformanceIssues(saved([]), prompt, retry, read, choice === 'save');
+    const save = vi.fn(async () => confirm());
+    const discard = vi.fn(async () => undefined);
+    const reportSaveFailure = vi.fn(), reportDiscardFailure = vi.fn();
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => dirtyProject,
+      prompt: async () => choice, save, discard, confirmHistoryBeforeExit: confirm,
+      reportSaveFailure, reportDiscardFailure,
+    });
+    expect(await value.requestClose()).toBe('cancelled');
+    expect(save).toHaveBeenCalledTimes(choice === 'save' ? 1 : 0);
+    expect(discard).not.toHaveBeenCalled();
+    expect(reportSaveFailure).not.toHaveBeenCalled();
+    expect(reportDiscardFailure).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   it('does not offer a useless retry for permanently omitted records', async () => {
     const prompt = vi.fn(async () => ({ response: 0 }));
     const retry = vi.fn(async () => []);
     await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => [{ shotId, pending: 0, omitted: 1 }]);
     expect(prompt).toHaveBeenCalledWith(expect.objectContaining({
-      buttons: ['继续'], cancelId: 0, detail: expect.stringContaining('已省略（不能补存）'),
+      buttons: ['继续', '取消'], cancelId: 1, detail: expect.stringContaining('已省略（不能补存）'),
     }));
     expect(retry).not.toHaveBeenCalled();
   });
@@ -713,11 +766,11 @@ describe('saved performance feedback before closing', () => {
     const retry = vi.fn(async () => [{ ...original[0]!, pending: 0 }, original[1]!]);
     await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => original);
     expect(prompt).toHaveBeenNthCalledWith(1, expect.objectContaining({
-      buttons: ['重试补存', '继续'], detail: expect.stringContaining('待补存'),
+      buttons: ['重试补存', '继续', '取消'], detail: expect.stringContaining('待补存'),
     }));
     expect(retry).toHaveBeenCalledExactlyOnceWith(shotId);
     expect(prompt).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      buttons: ['继续'], detail: expect.stringContaining('已省略（不能补存）'),
+      buttons: ['继续', '取消'], detail: expect.stringContaining('已省略（不能补存）'),
     }));
     expect(original[0]!.pending).toBe(1);
   });
@@ -729,7 +782,7 @@ describe('saved performance feedback before closing', () => {
       .mockResolvedValueOnce([{ shotId, pending: 1, omitted: 0 }]);
     await confirmSavedPerformanceIssues(saved([]), prompt, retry, read, false);
     expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      buttons: ['重试检查', '继续'], message: '暂时无法确认旧动作是否全部存下。',
+      buttons: ['重试检查', '继续', '取消'], message: '暂时无法确认旧动作是否全部存下。',
     }));
     expect(read).toHaveBeenCalledTimes(2);
     expect(retry).toHaveBeenCalledExactlyOnceWith(shotId);
