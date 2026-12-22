@@ -1,5 +1,6 @@
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
 import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/scene/scriptLineRevision';
+import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
@@ -902,6 +903,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
     }
+    if (command.name === 'dialogue.script-line.voice.plan') return outcome(current.revision, describeScriptLineVoiceRevision(planScriptLineVoiceRevision(current.project, command)));
+    if (command.name === 'dialogue.script-line.voice.preview' || command.name === 'dialogue.script-line.voice.apply')
+      return fail('UNAVAILABLE', '单句换录需要正式桌面录音分析和校验。');
     if (command.name === 'dialogue.script-line.plan' || command.name === 'dialogue.script-line.apply') {
       const plan = planScriptLineRevision(current.project, command);
       if (command.name === 'dialogue.script-line.plan') return outcome(current.revision, plan.impact);

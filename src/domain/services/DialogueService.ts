@@ -288,8 +288,10 @@ export interface BindDialogueAudioInput {
   sourceEndMs?: number;
   /** Keep the requested recording independent of manual subtitles. */
   preserveRecordingLength?: boolean;
-  /** Replacement of an unavailable source, not a new audio edit. */
+  /** Keep the reviewed existing clip name and gain when replacing its source. */
   preserveClipSettings?: boolean;
+  /** Explicit compare/adopt choice for a replacement. Omit for ordinary binding. */
+  durationPolicy?: 'keep' | 'adjust';
 }
 
 export interface EditBoundDialogueAudioInput {
@@ -869,12 +871,13 @@ export class DialogueService {
     const volume = previousSettings?.volume ?? 1;
     const name = previousSettings?.name ?? asset.name;
     const startMs = existingClip?.startMs ?? dialogue.startMs;
-    if (dialogue.audioDurationMode === 'auto' && startMs + sourceLength > shot.durationMs) {
+    const durationMode = input.durationPolicy === 'keep' ? 'manual' : input.durationPolicy === 'adjust' ? 'auto' : dialogue.audioDurationMode;
+    if (durationMode === 'auto' && startMs + sourceLength > shot.durationMs) {
       throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '镜头放不下新配音的完整时长。请延长镜头或保留手动对白时长。');
     }
-    const firstBindTiming = dialogue.audioDurationMode === 'auto'
+    const firstBindTiming = durationMode === 'auto'
       ? this.validTimedWindow(shot, startMs, startMs + sourceLength)
-      : dialogue.audioDurationMode === 'manual' ? null : this.firstBindDialogueTiming(shot, dialogue, { ...asset, durationMs: sourceLength }, existingClip);
+      : durationMode === 'manual' ? null : this.firstBindDialogueTiming(shot, dialogue, { ...asset, durationMs: sourceLength }, existingClip);
     const timing = firstBindTiming
       ? firstBindTiming
       // A range chosen by the author stays independent of their manual
@@ -914,7 +917,7 @@ export class DialogueService {
       audioClips: nextAudioClips,
       dialogues: shot.dialogues.map((candidate) =>
         candidate.id === dialogue.id
-          ? { ...candidate, ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : {}), audioClipId: clipId }
+          ? { ...candidate, ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId }
           : candidate,
       ),
     });

@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { ScriptLineVoiceRevisionControl } from './ScriptLineVoiceRevisionControl';
+import type { GenesisScriptActions } from './GenesisScriptContext';
 import { applyScriptLineRevision, listScriptLineRevisionTargets, planScriptLineRevision, type ScriptLineRevisionPlan } from '../../../domain/scene/scriptLineRevision';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -11,8 +13,8 @@ const span = ({ startMs, endMs }: { startMs: number; endMs: number }) => endMs >
 const targetKey = ({ shotId, dialogueId }: { shotId: string; dialogueId: string }) => `${shotId}:${dialogueId}`;
 
 /** A focused shortcut within the existing script-update workspace. */
-export function ScriptLineRevisionControl({ snapshot, sourceId, disabled }: {
-  snapshot: EditorProjectSnapshot; sourceId: string; disabled: boolean;
+export function ScriptLineRevisionControl({ snapshot, sourceId, disabled, onPreview }: {
+  snapshot: EditorProjectSnapshot; sourceId: string; disabled: boolean; onPreview?: GenesisScriptActions['preview'];
 }) {
   const [selection, setSelection] = useState('');
   const [text, setText] = useState('');
@@ -90,6 +92,9 @@ export function ScriptLineRevisionControl({ snapshot, sourceId, disabled }: {
           {impact.relatedCues.map(row => <div key={row.id}>{row.name}</div>)}
           {(impact.incompletePerformanceLink || impact.missingRelatedEventCount > 0) && <div>部分旧动作关联缺失，需要人工核对。</div>}</li>
       </ul>
+      {!stale && !impact.blockedReason && <ScriptLineVoiceRevisionControl key={`${impact.shotId}:${impact.dialogueId}:${impact.nextText}`}
+        snapshot={snapshot} sourceId={sourceId} shotId={impact.shotId} dialogueId={impact.dialogueId} text={impact.nextText}
+        disabled={disabled} onPreview={onPreview} onAdopt={reset} />}
     </>}
   </details>;
 }

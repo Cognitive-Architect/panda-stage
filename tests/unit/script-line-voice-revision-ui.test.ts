@@ -1,0 +1,58 @@
+// @vitest-environment happy-dom
+import { act, createElement, useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { DialogueService, ProjectSchema, planScriptPerformance, type Project } from '../../src/domain';
+import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { ScriptLineVoiceRevisionControl } from '../../src/renderer/features/shots/ScriptLineVoiceRevisionControl';
+import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject } from './domain/testProject';
+
+it('from the selected line compares the two timing choices, previews without a write and applies an exact chosen recording once', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID();
+  const base = buildProject();
+  base.assets.push(...[{ id: old, durationMs: 500, name: '原录音' }, { id: short, durationMs: 200, name: '新短录音' }, { id: long, durationMs: 1500, name: '长录音' }]
+    .map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'a'.repeat(64) })));
+  const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] },
+    '镜头：开场\n背景：背景\n出场：熊猫\n时长：4s\n对白：\n熊猫：原句。\n熊猫：下一句。', { bindSpeakerInstances: true })));
+  const shot = model.shots[0]!, [line, next] = shot.dialogues, source = model.genesisScriptSources![0]!;
+  const service = new DialogueService();
+  let voiced = service.setTiming(model, { shotId: shot.id, dialogueId: line!.id, startMs: 0, endMs: 1000 });
+  voiced = service.setTiming(voiced, { shotId: shot.id, dialogueId: next!.id, startMs: 1200, endMs: 2000 });
+  voiced = service.bindAudio(voiced, { shotId: shot.id, dialogueId: line!.id, assetId: old, sourceStartMs: 0, sourceEndMs: 500 });
+  editor.open('C:/synthetic-voice-revision.pandastage', voiced);
+  const before = editor.getSnapshot()!;
+  vi.stubGlobal('pandaStage', { assets: { readAudio: vi.fn(async ({ assetId }: { assetId: string }) => ({ ok: true, status: 'ready', assetId,
+    mimeType: 'audio/wav', bytes: new Uint8Array([1]), byteLength: 1 })), cancelMouthPoseAnalysis: vi.fn(async () => undefined) } });
+  const preview = vi.fn<(draft: Project) => boolean>(() => true);
+  const rootNode = document.createElement('div'); document.body.append(rootNode);
+  const root = createRoot(rootNode);
+  function Surface() {
+    const snapshot = useSyncExternalStore(editor.subscribe, editor.getSnapshot, editor.getSnapshot)!;
+    return createElement(ScriptLineVoiceRevisionControl, { snapshot, sourceId: source.id, shotId: shot.id,
+      dialogueId: line!.id, text: '新句。', disabled: false, onPreview: preview, onAdopt: () => undefined });
+  }
+  const button = (name: string) => [...rootNode.querySelectorAll('button')].find(row => row.textContent === name)! as HTMLButtonElement;
+  const choose = async (id: string) => act(() => {
+    const select = rootNode.querySelector<HTMLSelectElement>('select[aria-label="选择本句新录音"]')!;
+    select.value = id; select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const click = async (name: string) => act(async () => { button(name).click(); });
+  try {
+    await act(() => root.render(createElement(Surface)));
+    await choose(long); await click('比较两种时段');
+    expect(rootNode.textContent).toContain('相邻对白：下一句。');
+    expect(button('采纳保留版').disabled).toBe(true); expect(button('采纳调整版').disabled).toBe(true);
+    await choose(short); await click('比较两种时段');
+    expect(button('采纳保留版').disabled).toBe(false); expect(button('采纳调整版').disabled).toBe(false);
+    await click('试听保留版');
+    expect(preview).toHaveBeenCalledOnce();
+    expect(preview.mock.calls[0]![0].shots[0]!.audioClips[0]).toMatchObject({ assetId: short, startMs: 0, endMs: 200 });
+    expect(editor.getSnapshot()).toBe(before);
+    await click('采纳保留版');
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[0]).toMatchObject({ text: '新句。', startMs: 0, endMs: 1000 });
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toEqual(before.project.shots[0]!.dialogues[1]);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally { await act(() => root.unmount()); rootNode.remove(); editor.clear(); vi.unstubAllGlobals(); }
+});

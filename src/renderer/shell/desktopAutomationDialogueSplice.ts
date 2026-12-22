@@ -64,6 +64,22 @@ type Operation =
   | { kind: 'original'; shotId: string; dialogueId: string };
 type NativeAudioReader = Pick<PandaStageBridge['assets'], 'readAudio'>;
 
+/** Check only named pinned recording bytes through the formal Main reader. */
+export async function verifyCurrentAudioPins(snapshot: EditorProjectSnapshot,
+  pins: readonly { assetId: string; sha256?: string }[], media: NativeAudioReader, live: () => boolean) {
+  const distinct = [...new Map(pins.map(row => [JSON.stringify([row.assetId, row.sha256]), row])).values()];
+  for (const pin of distinct) {
+    if (!live()) throw new Error('工程或会话已经改变。');
+    const row = snapshot.project.assets.find(asset => asset.id === pin.assetId);
+    if (!pin.sha256 || row?.kind !== 'audio' || row.sha256 !== pin.sha256) throw new Error('录音版本不符，不改写工程。');
+    editorProjectStore.assertAssetNotDeleting(pin.assetId);
+    const verified = await media.readAudio({ projectRoot: snapshot.projectRoot, assetId: pin.assetId, sha256: pin.sha256 });
+    if (!verified.ok || verified.assetId !== pin.assetId) throw new Error(`录音“${row.name}”已缺失、变动或无法核验，不改写工程。`);
+  }
+  if (!live()) throw new Error('素材核验后工程已改变，不改写工程。');
+  for (const pin of distinct) editorProjectStore.assertAssetNotDeleting(pin.assetId);
+}
+
 /** Shared physical-media gate for GUI and Agent. Official Main reader checks
  * project path, exact current asset UUID/hash, bytes, signature and stability. */
 export async function prepareVerifiedDialogueSplice(snapshot: EditorProjectSnapshot, operation: Operation,
@@ -84,17 +100,7 @@ export async function prepareVerifiedDialogueSplice(snapshot: EditorProjectSnaps
       : operation.kind === 'original' && source ? [{ assetId: source.assetId,
         sha256: snapshot.project.assets.find(row => row.id === source.assetId)?.sha256 }] : [];
   if (!pins.length) throw new Error('找不到原录音或局部换录。');
-  const distinct = [...new Map(pins.map(row => [JSON.stringify([row.assetId, row.sha256]), row])).values()];
-  for (const pin of distinct) {
-    if (!live()) throw new Error('工程或会话已经改变。');
-    const row = snapshot.project.assets.find(asset => asset.id === pin.assetId);
-    if (!pin.sha256 || row?.kind !== 'audio' || row.sha256 !== pin.sha256) throw new Error('录音版本不符，不改写工程。');
-    editorProjectStore.assertAssetNotDeleting(pin.assetId);
-    const verified = await media.readAudio({ projectRoot: snapshot.projectRoot, assetId: pin.assetId, sha256: pin.sha256 });
-    if (!verified.ok || verified.assetId !== pin.assetId) throw new Error(`录音“${row.name}”已缺失、变动或无法核验，不改写工程。`);
-  }
-  if (!live()) throw new Error('素材核验后工程已改变，不改写工程。');
-  for (const pin of distinct) editorProjectStore.assertAssetNotDeleting(pin.assetId);
+  await verifyCurrentAudioPins(snapshot, pins, media, live);
   if (operation.kind === 'apply') return applyDialogueVoiceSplice(snapshot.project, operation.input, operation.mode);
   if (operation.kind === 'restore' || receipt) return revertDialogueVoiceSplice(snapshot.project, operation.shotId, operation.dialogueId);
   return snapshot.project;
