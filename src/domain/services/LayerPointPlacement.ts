@@ -59,7 +59,7 @@ export function planLayerPointKeys(
     if (!inverse || parent === null) throw new Error('当前图层或父级变换不可逆。');
     let worldPoint = key.stagePoint;
     if (sampleCamera) {
-      const projection = resolveLayerCameraTransform(root, sampleCamera(timeMs), project.width, project.height);
+      const projection = resolveLayerCameraTransform(source, sampleCamera(timeMs), project.width, project.height);
       const cameraInverse = projection ? invertAffineMatrix(konvaTransformToMatrix(projection)) : null;
       if (!cameraInverse) throw new Error(`${timeMs} ms 时无法把画面坐标换算回世界坐标。`);
       worldPoint = projectAffinePoint(cameraInverse, key.stagePoint);

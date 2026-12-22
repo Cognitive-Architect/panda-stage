@@ -70,7 +70,7 @@
   transform: translateX(-50%);
   width: min(440px, calc(100% - 24px));
   max-height: calc(100% - 56px);
-  overflow: hidden;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;

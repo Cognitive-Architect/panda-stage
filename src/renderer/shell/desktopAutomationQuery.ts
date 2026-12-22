@@ -7,7 +7,7 @@ import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { reviewPosition } from '../../domain/services/ReviewMarkService';
-import { describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
+import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
@@ -443,19 +443,15 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         const instanceId = editorProjectStore.getProjectInstanceId() ?? 0;
         const items = result.items.map(item => ({
           ...item,
-          pickToken: {
+          pickToken: buildStagePickToken({
             projectId: project.id,
             instanceId,
             shotId: result.shotId,
             layerId: item.layerId,
             timeMs: result.timeMs,
-            ...(item.occurrence ? {
-              sequenceId: item.occurrence.sequenceId,
-              occurrenceId: item.occurrence.occurrenceId,
-              ...(item.occurrence.takeId ? { takeId: item.occurrence.takeId } : {}),
-            } : {}),
             throughCamera,
-          },
+            occurrence: item.occurrence,
+          }),
         }));
         return ok({ ...result, items });
       } catch (error) {
@@ -745,12 +741,19 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local', trackTarget: track.target, property,
       ...projectPage(keys, target, key => String(key.timeMs), key => key) });
   }
-  const { id, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = layer;
-  const object = { id, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
-    authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
-    motionTrackCount: layer.shotMotion?.tracks.length ?? 0,
-    ...(source.kind === 'animation' ? { animationPlayback: layer.animationPlayback, startTimeMs: layer.startTimeMs,
-      animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
+  const staticObjectFields = (entry: typeof layer) => {
+    const { id: entryId, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = entry;
+    return {
+      id: entryId, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
+      authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
+      motionTrackCount: entry.shotMotion?.tracks.length ?? 0,
+      ...(source.kind === 'animation' ? {
+        animationPlayback: entry.animationPlayback, startTimeMs: entry.startTimeMs,
+        animationFirstFrame: entry.animationFirstFrame, animationSourceRange: entry.animationSourceRange,
+      } : {}),
+    };
+  };
+  const { id } = layer;
   if (target.timeMs === undefined) {
     if (target.sequenceId || target.occurrenceId) {
       try {
@@ -762,27 +765,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         if (!resolvedLayer) {
           return { ok: false, code: 'NOT_FOUND', message: '指定出镜的演法中找不到该图层。' };
         }
-        const rs = resolvedLayer.source;
         return ok({
           shotId: shot.id,
           object: {
-            id: resolvedLayer.id,
-            name: resolvedLayer.name,
-            source: rs,
-            parentLayerId: resolvedLayer.parentLayerId ?? null,
-            placeholder: resolvedLayer.visualPlaceholder === true,
-            locked: resolvedLayer.locked,
-            authored: {
-              x: resolvedLayer.x, y: resolvedLayer.y, scaleX: resolvedLayer.scaleX, scaleY: resolvedLayer.scaleY,
-              rotationDeg: resolvedLayer.rotationDeg, flipX: resolvedLayer.flipX, opacity: resolvedLayer.opacity, visible: resolvedLayer.visible,
-            },
-            motionTrackCount: resolvedLayer.shotMotion?.tracks.length ?? 0,
-            ...(rs.kind === 'animation' ? {
-              animationPlayback: resolvedLayer.animationPlayback,
-              startTimeMs: resolvedLayer.startTimeMs,
-              animationFirstFrame: resolvedLayer.animationFirstFrame,
-              animationSourceRange: resolvedLayer.animationSourceRange,
-            } : {}),
+            ...staticObjectFields(resolvedLayer),
             ...(occurrence ? { occurrence } : {}),
             missingTimeMs: true,
             note: '未提供 timeMs，仅返回该出场的静态图层信息；如需评估落点、矩阵与可编辑性请传 timeMs。',
@@ -792,7 +778,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : '无法定位指定出场。' };
       }
     }
-    return ok({ shotId: shot.id, object });
+    return ok({ shotId: shot.id, object: staticObjectFields(layer) });
   }
   try {
     const throughCamera = target.throughCamera ?? true;
@@ -805,19 +791,15 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       location: { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId },
     });
     const instanceId = editorProjectStore.getProjectInstanceId() ?? 0;
-    const pickToken = {
+    const pickToken = buildStagePickToken({
       projectId: project.id,
       instanceId,
       shotId: shot.id,
       layerId: resolvedLayer.id,
       timeMs: target.timeMs,
-      ...(pickInfo.occurrence ? {
-        sequenceId: pickInfo.occurrence.sequenceId,
-        occurrenceId: pickInfo.occurrence.occurrenceId,
-        ...(pickInfo.occurrence.takeId ? { takeId: pickInfo.occurrence.takeId } : {}),
-      } : {}),
       throughCamera,
-    };
+      occurrence: pickInfo.occurrence,
+    });
     const { x: ex, y: ey, scaleX: esx, scaleY: esy, rotationDeg: erot, flipX: eflip, opacity: eop, visible: evis,
       currentExpressionId, characterBonePose, effectiveCameraSpace, assetId } = evaluated;
     const resolvedSource = resolvedLayer.source;

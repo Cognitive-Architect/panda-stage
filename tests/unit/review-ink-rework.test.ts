@@ -248,8 +248,12 @@ it('shows occurrence selector and plain Chinese conflict labels without internal
     const alert = panel.querySelector('[role="alert"]')!;
     expect(alert.textContent).toContain('出镜改时');
     expect(alert.textContent).not.toMatch(/editorial\.cue-retime|effects\.retime/);
-    expect(panel.querySelector('.canvas-review-rework-body')?.contains(alert)).toBe(true);
-    expect(panel.querySelector('.canvas-review-rework-body')?.contains(panel.querySelector('.canvas-review-rework-actions'))).toBe(false);
+    const body = panel.querySelector('.canvas-review-rework-body');
+    const actions = panel.querySelector('.canvas-review-rework-actions');
+    expect(body).not.toBeNull();
+    expect(actions).not.toBeNull();
+    expect(body!.contains(alert)).toBe(true);
+    expect(body!.contains(actions)).toBe(false);
   } finally {
     await act(async () => root.unmount());
     host.remove();

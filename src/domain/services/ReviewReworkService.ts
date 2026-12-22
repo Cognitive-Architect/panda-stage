@@ -265,7 +265,11 @@ function validateStandaloneAudioMove(
       }
       minStartMs = Math.max(minStartMs, sourceMin);
       maxStartMs = Math.min(maxStartMs, sourceMax - duration);
-      if (move.startMs >= sourceMax || move.startMs + duration > sourceMax) {
+      if (span.rate !== 1) {
+        while (minStartMs <= maxStartMs && editorialTimeForSource(span, minStartMs) < bounds.soleStart) minStartMs += 1;
+        while (maxStartMs >= minStartMs && editorialTimeForSource(span, maxStartMs + duration) > bounds.soleEnd) maxStartMs -= 1;
+      }
+      if (move.startMs < sourceMin || move.startMs >= sourceMax || move.startMs + duration > sourceMax) {
         return {
           ok: false,
           scope: 'audio',
@@ -283,7 +287,9 @@ function validateStandaloneAudioMove(
             ok: false,
             scope: 'occurrence',
             label: clip.name,
-            message: `变速出镜下目标声音超出独占区间，可行起点范围为 [${minStartMs}, ${maxStartMs}] ms。`,
+            message: maxStartMs >= minStartMs
+              ? `变速出镜下目标声音超出独占区间，可行起点范围为 [${minStartMs}, ${maxStartMs}] ms。`
+              : `变速出镜下片段时长 ${duration} ms 超出独占区间，无法独立移动。`,
           };
         }
       }
@@ -508,6 +514,15 @@ function collectIndependentOptions(
 ): ReviewReworkIndependentOption[] {
   const options: ReviewReworkIndependentOption[] = [];
   const audioService = new AudioClipService();
+  let occurrenceBounds: ReturnType<typeof resolveOccurrenceExclusiveBounds> | undefined;
+  let occurrenceBoundsBlocked = false;
+  if (occurrence) {
+    try {
+      occurrenceBounds = resolveOccurrenceExclusiveBounds(project, occurrence.sequenceId, occurrence.occurrenceId);
+    } catch {
+      occurrenceBoundsBlocked = true;
+    }
+  }
 
   for (const clipId of cue.audioClipIds) {
     const clip = resolvedShot.audioClips.find((row) => row.id === clipId);
@@ -543,23 +558,17 @@ function collectIndependentOptions(
         }
       }
     }
+    if (occurrenceBoundsBlocked) continue;
     let candidateStartMs = clip.startMs + deltaMs;
-    if (occurrence) {
-      try {
-        const bounds = resolveOccurrenceExclusiveBounds(project, occurrence.sequenceId, occurrence.occurrenceId);
-        if (bounds.span.rate !== 1) {
-          const sample = (frame: number) => exportFrameTimeMs(frame, fps);
-          const fromFrame = exportFrameIndexAtOrAfter(editorialTimeForSource(bounds.span, clip.startMs), fps);
-          const toFrame = fromFrame + deltaFrames;
-          const targetEditorial = sample(toFrame);
-          if (toFrame < 0 || targetEditorial < bounds.soleStart || targetEditorial >= bounds.soleEnd) {
-            continue;
-          }
-          candidateStartMs = editorialSourceTime(bounds.span, targetEditorial);
-        }
-      } catch {
+    if (occurrenceBounds && occurrenceBounds.span.rate !== 1) {
+      const sample = (frame: number) => exportFrameTimeMs(frame, fps);
+      const fromFrame = exportFrameIndexAtOrAfter(editorialTimeForSource(occurrenceBounds.span, clip.startMs), fps);
+      const toFrame = fromFrame + deltaFrames;
+      const targetEditorial = sample(toFrame);
+      if (toFrame < 0 || targetEditorial < occurrenceBounds.soleStart || targetEditorial >= occurrenceBounds.soleEnd) {
         continue;
       }
+      candidateStartMs = editorialSourceTime(occurrenceBounds.span, targetEditorial);
     }
     const validation = validateStandaloneAudioMove(
       project,
@@ -572,11 +581,15 @@ function collectIndependentOptions(
     );
     if (!validation.ok) continue;
     try {
-      if (occurrence) {
-        applyOccurrenceAudioMove(project, sourceShot, occurrence, clipId, candidateStartMs);
-      } else {
-        audioService.move(project, { shotId: sourceShot.id, clipId, startMs: candidateStartMs });
-      }
+      const trialProject = occurrence
+        ? applyOccurrenceAudioMove(project, sourceShot, occurrence, clipId, candidateStartMs).project
+        : audioService.move(project, { shotId: sourceShot.id, clipId, startMs: candidateStartMs });
+      const trialShot = occurrence
+        ? editorialClock(editorialView(trialProject, occurrence.sequenceId))
+            .spans.find((span) => span.occurrence?.id === occurrence.occurrenceId)?.shot
+        : trialProject.shots.find((row) => row.id === sourceShot.id);
+      const trialClip = trialShot?.audioClips.find((row) => row.id === clipId);
+      if (!trialClip || trialClip.startMs !== candidateStartMs) continue;
       options.push({
         id: `audio-only:${clipId}`,
         label: `仅独立移动声音「${clip.name}」`,
@@ -683,8 +696,11 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         : { project: new AudioClipService().move(project, { shotId: sourceShot.id, clipId, startMs }), takeId: undefined };
       const updatedShot = occurrence
         ? editorialClock(editorialView(moved.project, occurrence.sequenceId))
-            .spans.find((span) => span.occurrence?.id === occurrence!.occurrenceId)?.shot ?? resolvedShot
-        : moved.project.shots.find((row) => row.id === sourceShot.id)!;
+            .spans.find((span) => span.occurrence?.id === occurrence!.occurrenceId)?.shot
+        : moved.project.shots.find((row) => row.id === sourceShot.id);
+      if (!updatedShot) {
+        throw new Error('改后找不到指定镜头或出镜，无法核对落点。');
+      }
       const movedClip = updatedShot.audioClips.find((row) => row.id === clipId);
       if (!movedClip || movedClip.startMs !== startMs) {
         return baseBlocked(
@@ -819,7 +835,10 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         audioPolicy: input.audioPolicy,
       });
       const updatedShot = editorialClock(editorialView(editorial.project, occurrence.sequenceId))
-        .spans.find((span) => span.occurrence?.id === occurrence.occurrenceId)?.shot ?? resolvedShot;
+        .spans.find((span) => span.occurrence?.id === occurrence.occurrenceId)?.shot;
+      if (!updatedShot) {
+        throw new Error('改后找不到指定出镜，无法核对落点。');
+      }
       const manualLandingPreserved = checkWorldLandingPreserved(
         project, resolvedShot, editorial.receipt.fromMs, editorial.project, updatedShot, editorial.receipt.toMs, layerId,
       );

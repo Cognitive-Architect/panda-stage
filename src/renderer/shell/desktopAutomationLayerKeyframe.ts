@@ -17,7 +17,7 @@ const motion = new LayerMotionService();
 export function applyDesktopLayerKeyframe(
   project: Project,
   command: KeyframeCommand,
-  context?: { projectId?: string; instanceId?: number; throughCamera?: boolean },
+  context?: { projectId?: string; instanceId?: number },
 ): {
   project: Project; label: string; value: Record<string, unknown>;
 } {
@@ -27,29 +27,38 @@ export function applyDesktopLayerKeyframe(
       ? { sequenceId: edit.sequenceId, occurrenceId: edit.occurrenceId }
       : undefined;
     const { shot: resolvedShot, occurrence } = resolveStagePickOccurrence(project, shotId, location);
+    if (occurrence) {
+      const outOfTrim = edit.keys.find(key => key.timeMs < occurrence.sourceInMs || key.timeMs >= occurrence.sourceOutMs);
+      if (outOfTrim) {
+        throw new Error(`${outOfTrim.timeMs} ms 不在指定出镜的裁切范围 [${occurrence.sourceInMs}, ${occurrence.sourceOutMs}) ms 内。`);
+      }
+    }
     const liveProjectId = context?.projectId ?? project.id;
     const liveInstanceId = context?.instanceId ?? 0;
-    const throughCamera = edit.throughCamera ?? context?.throughCamera ?? true;
-    const currentContext = {
+    const throughCamera = edit.throughCamera ?? true;
+    const baseContext = {
       projectId: liveProjectId,
       instanceId: liveInstanceId,
       shotId,
-      timeMs: edit.keys[0]!.timeMs,
+      layerId,
       sequenceId: occurrence?.sequenceId,
       occurrenceId: occurrence?.occurrenceId,
       takeId: occurrence?.takeId,
       throughCamera,
     };
     if (edit.expectedPick) {
-      if (edit.expectedPick.layerId !== layerId) {
-        throw new Error('目标校验已失效（target-changed），请重新点选后再落点。');
-      }
-      const verified = verifyStagePickTarget(project, edit.expectedPick, currentContext);
+      const matchedTimeMs = edit.keys.some(key => key.timeMs === edit.expectedPick!.timeMs)
+        ? edit.expectedPick.timeMs
+        : edit.keys[0]!.timeMs;
+      const verified = verifyStagePickTarget(project, edit.expectedPick, { ...baseContext, timeMs: matchedTimeMs });
       if (!verified.valid) {
         throw new Error(`目标校验已失效（${verified.reason}），请重新点选后再落点。`);
       }
     }
     if (edit.expectedTakeId !== undefined || edit.expectedTimeMs !== undefined) {
+      const matchedTimeMs = edit.expectedTimeMs !== undefined && edit.keys.some(key => key.timeMs === edit.expectedTimeMs)
+        ? edit.expectedTimeMs
+        : edit.keys[0]!.timeMs;
       const verified = verifyStagePickTarget(project, {
         projectId: liveProjectId,
         instanceId: liveInstanceId,
@@ -60,12 +69,13 @@ export function applyDesktopLayerKeyframe(
         occurrenceId: edit.occurrenceId,
         takeId: edit.expectedTakeId,
         throughCamera,
-      }, currentContext);
+      }, { ...baseContext, timeMs: matchedTimeMs });
       if (!verified.valid) {
         throw new Error(`目标校验已失效（${verified.reason}），请重新点选后再落点。`);
       }
     }
-    const sourceShot = project.shots.find(row => row.id === shotId)!;
+    const sourceShot = project.shots.find(row => row.id === shotId);
+    if (!sourceShot) throw new Error('找不到指定镜头。');
     const workingBase = occurrence
       ? { ...project, shots: project.shots.map(row => row.id === shotId ? resolvedShot : row) }
       : project;

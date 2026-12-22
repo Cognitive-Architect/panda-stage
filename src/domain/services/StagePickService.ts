@@ -125,12 +125,38 @@ export type StagePickVerifyReason =
   | 'project-changed'
   | 'instance-changed'
   | 'shot-changed'
+  | 'target-changed'
   | 'sequence-changed'
   | 'occurrence-changed'
   | 'take-changed'
   | 'frame-changed'
   | 'camera-mode-changed'
   | 'layer-missing';
+
+/** Build a stable StagePickToken for automation queries and stale-target verification. */
+export function buildStagePickToken(input: {
+  readonly projectId: string;
+  readonly instanceId: number;
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly timeMs: number;
+  readonly throughCamera: boolean;
+  readonly occurrence?: Pick<StagePickOccurrence, 'sequenceId' | 'occurrenceId' | 'takeId'>;
+}): StagePickToken {
+  return {
+    projectId: input.projectId,
+    instanceId: input.instanceId,
+    shotId: input.shotId,
+    layerId: input.layerId,
+    timeMs: input.timeMs,
+    ...(input.occurrence ? {
+      sequenceId: input.occurrence.sequenceId,
+      occurrenceId: input.occurrence.occurrenceId,
+      ...(input.occurrence.takeId ? { takeId: input.occurrence.takeId } : {}),
+    } : {}),
+    throughCamera: input.throughCamera,
+  };
+}
 
 export type StagePickVerifyResult =
   | { readonly valid: true }
@@ -666,11 +692,14 @@ export function pickNextLayerInStack(
 export function verifyStagePickTarget(
   project: Project,
   token: StagePickToken,
-  context: Omit<StagePickToken, 'layerId'>,
+  context: Omit<StagePickToken, 'layerId'> & { readonly layerId?: string },
 ): StagePickVerifyResult {
   if (token.projectId !== context.projectId) return { valid: false, reason: 'project-changed' };
   if (token.instanceId !== context.instanceId) return { valid: false, reason: 'instance-changed' };
   if (token.shotId !== context.shotId) return { valid: false, reason: 'shot-changed' };
+  if (context.layerId !== undefined && token.layerId !== context.layerId) {
+    return { valid: false, reason: 'target-changed' };
+  }
   if ((token.sequenceId ?? undefined) !== (context.sequenceId ?? undefined)) {
     return { valid: false, reason: 'sequence-changed' };
   }
@@ -689,7 +718,7 @@ export function verifyStagePickTarget(
       sequenceId: token.sequenceId,
       occurrenceId: token.occurrenceId,
     });
-    if (token.takeId !== undefined && occurrence?.takeId !== token.takeId) {
+    if ((occurrence?.takeId ?? undefined) !== (token.takeId ?? undefined)) {
       return { valid: false, reason: 'take-changed' };
     }
     if (!shot.layers.some((layer) => layer.id === token.layerId)) {

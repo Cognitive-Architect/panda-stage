@@ -1,4 +1,5 @@
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
+import type { StagePickToken } from '../domain/services/StagePickService';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { MainRepairBudgetSchema } from './rehearsal-repair-api';
 import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
@@ -612,7 +613,7 @@ const StagePickTokenSchema = z.strictObject({
   occurrenceId: z.uuid().optional(),
   takeId: z.uuid().optional(),
   throughCamera: z.boolean(),
-});
+}) satisfies z.ZodType<StagePickToken>;
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
     z.strictObject({ kind: z.literal('place-points'), anchorLayerId: z.uuid(), isolateFrame: z.boolean().optional(),

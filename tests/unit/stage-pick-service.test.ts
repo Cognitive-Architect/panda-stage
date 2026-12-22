@@ -8,6 +8,7 @@ import {
   resolveStagePickStack,
   pickNextLayerInStack,
   verifyStagePickTarget,
+  type StagePickToken,
 } from '../../src/domain';
 import { insertIsolatedPlacementGuards, planLayerPointKeys } from '../../src/domain/services/LayerPointPlacement';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
@@ -686,7 +687,7 @@ it('round-trips camera-projected editablePivot.stage through place-points withou
     expect(before.ok).toBe(true);
     if (!before.ok) return;
     const beforePick = (before.data.object as {
-      pick: { editablePivot: { world: { x: number; y: number }; stage: { x: number; y: number } }; pickToken: Record<string, unknown> };
+      pick: { editablePivot: { world: { x: number; y: number }; stage: { x: number; y: number } }; pickToken: StagePickToken };
     }).pick;
 
     // Feeding editablePivot.stage with stagePointSpace: 'stage' keeps the camera position unchanged.
@@ -703,7 +704,7 @@ it('round-trips camera-projected editablePivot.stage through place-points withou
           throughCamera: true,
           sequenceId: scene.sequenceId,
           occurrenceId: scene.occurrence2Id,
-          expectedPick: beforePick.pickToken as never,
+          expectedPick: beforePick.pickToken,
           keys: [{ timeMs: scene.tTarget, localPoint: { x: 0, y: 0 }, stagePoint: beforePick.editablePivot.stage }],
         },
       },
@@ -775,7 +776,7 @@ it('rejects reusing an occurrence 1 pickToken to edit occurrence 2 even when bot
     });
     expect(q1.ok).toBe(true);
     if (!q1.ok) return;
-    const token1 = (q1.data.object as { pick: { pickToken: Record<string, unknown> } }).pick.pickToken;
+    const token1 = (q1.data.object as { pick: { pickToken: StagePickToken } }).pick.pickToken;
 
     const tryApply = (override: Record<string, unknown>, ctxOverride?: { instanceId?: number; projectId?: string }) =>
       applyDesktopLayerKeyframe(
@@ -789,7 +790,7 @@ it('rejects reusing an occurrence 1 pickToken to edit occurrence 2 even when bot
             anchorLayerId: scene.bagBackId,
             sequenceId: scene.sequenceId,
             occurrenceId: scene.occurrence2Id,
-            expectedPick: token1 as never,
+            expectedPick: token1,
             keys: [{ timeMs: scene.tTarget, localPoint: { x: 0, y: 0 }, stagePoint: { x: 1000, y: 600 } }],
             ...override,
           },
@@ -801,6 +802,16 @@ it('rejects reusing an occurrence 1 pickToken to edit occurrence 2 even when bot
     expect(() => tryApply({ occurrenceId: scene.occurrence1Id, throughCamera: false })).toThrow(/camera-mode-changed/);
     expect(() => tryApply({ occurrenceId: scene.occurrence1Id }, { instanceId: instanceId + 1 })).toThrow(/instance-changed/);
     expect(() => tryApply({ occurrenceId: scene.occurrence1Id, expectedPick: { ...token1, layerId: scene.handId } })).toThrow(/target-changed/);
+    // Multi-key batch including the picked frame succeeds when the picked frame is not keys[0].
+    expect(() =>
+      tryApply({
+        occurrenceId: scene.occurrence1Id,
+        keys: [
+          { timeMs: frameTimeMs(6), localPoint: { x: 0, y: 0 }, stagePoint: { x: 980, y: 580 } },
+          { timeMs: scene.tTarget, localPoint: { x: 0, y: 0 }, stagePoint: { x: 1000, y: 600 } },
+        ],
+      }),
+    ).not.toThrow();
     // Neither occurrence gained a new take.
     expect(shared.editorialSequences![0]!.occurrences.map((occ) => occ.takeId)).toEqual([scene.takeId, scene.takeId]);
   } finally {
