@@ -98,7 +98,7 @@ it('defaults to exact matching copies, while allowing source changes and cancell
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
 });
 
-it.each(['none','before','after'])('rechecks only the chosen physical path plus aliases and retains latest unrelated health (file check: %s)', async (checkTiming) => {
+it.each(['none','before','after','failed-recheck'])('rechecks only the chosen physical path plus aliases and retains latest unrelated health (file check: %s)', async (checkTiming) => {
   const project = buildProject();
   const chosen = project.assets.find(asset => asset.id === IDS.assetChar)!;
   chosen.relativePath = 'assets/hand.png';
@@ -112,11 +112,13 @@ it.each(['none','before','after'])('rechecks only the chosen physical path plus 
   const model = ProjectSchema.parse({ ...project, assets: [...project.assets, alias, external, ...extras] });
   editorProjectStore.open('/test/relink-scoped', model);
   const before = editorProjectStore.getSnapshot()!;
-  let restored = false, externalReady = false;
-  const health = vi.fn(async ({ assetIds }: { assetIds: string[] }) => ({
+  let restored = false, externalReady = false, rejectRecheck = checkTiming === 'failed-recheck';
+  const health = vi.fn(async ({ assetIds }: { assetIds: string[] }) => {
+    if (restored && rejectRecheck) return { ok: false, message: '暂时无法复查' };
+    return {
     ok: true, health: Object.fromEntries(assetIds.map(id => [id,
       id === external.id ? externalReady ? 'ready' : 'missing' : id === other.id ? 'missing' : id === damaged.id ? 'damaged' : id === chosen.id || id === alias.id ? restored ? 'ready' : 'missing' : 'ready'])),
-  }));
+  }; });
   const first = crypto.randomUUID(), token = crypto.randomUUID();
   const planFolderRelink = vi.fn(async () => ({ ok: true as const, token, scanLimited: false, rows: [
     { assetId: chosen.id, name: chosen.name, status: 'matched' as const, candidates: [{ id: first, label: 'hand.png' }], sameNameConflicts: 0 },
@@ -135,7 +137,7 @@ it.each(['none','before','after'])('rechecks only the chosen physical path plus 
   }, createElement(GenesisCompletionPanel))));
   const click = (name: string) => act(async () => { [...element.querySelectorAll('button')].find(row => row.textContent === name)!.click(); });
   await click('完善素材');
-  if (checkTiming === 'before') {
+  if (checkTiming === 'before' || checkTiming === 'failed-recheck') {
     await click('检查文件');
     expect(health).toHaveBeenCalledTimes(2);
     expect(element.textContent).toContain('既有损坏背景');
@@ -157,12 +159,27 @@ it.each(['none','before','after'])('rechecks only the chosen physical path plus 
   expect(applyFolderRelink).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ choices: [{ assetId: chosen.id, candidateId: first }] }));
   expect(health).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ assetIds: [chosen.id, alias.id] }));
   expect(element.textContent).toContain('未选缺失原画');
+  if (checkTiming === 'failed-recheck') {
+    const pendingRow = (name: string) => [...element.querySelectorAll('li')].find(row => row.querySelector('strong')?.textContent === name);
+    expect(pendingRow(chosen.name)?.textContent).toContain('待复查');
+    expect(pendingRow(alias.name)?.textContent).toContain('待复查');
+    expect(pendingRow(chosen.name)?.textContent).not.toContain('文件问题');
+    expect(pendingRow(other.name)?.textContent).toContain('文件问题');
+    expect(pendingRow(damaged.name)?.textContent).toContain('已损坏');
+    rejectRecheck = false;
+    health.mockClear();
+    await click('重试复查已恢复素材');
+    expect(health).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ assetIds: [chosen.id, alias.id] }));
+    expect(pendingRow(alias.name)).toBeUndefined();
+    expect(pendingRow(other.name)?.textContent).toContain('文件问题');
+    expect(pendingRow(damaged.name)?.textContent).toContain('已损坏');
+  }
   expect([...element.querySelectorAll('li > strong')].map(row => row.textContent)).not.toContain('同路径手型');
   if (checkTiming !== 'none') expect(element.textContent).toContain('既有损坏背景');
   const missingNames = [...element.querySelectorAll('li > strong')].map(row => row.textContent);
   if (checkTiming === 'after') expect(missingNames).not.toContain(external.name);
   else expect(missingNames).toContain(external.name);
-  expect(element.textContent).toContain('恢复 1 项原文件');
+  if (checkTiming !== 'failed-recheck') expect(element.textContent).toContain('恢复 1 项原文件');
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 });

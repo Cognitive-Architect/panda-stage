@@ -13,7 +13,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { Button } from '../../ui';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
-const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', completed: '正式素材', parked: '原定义保留 · 当前未使用' };
+const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', 'pending-recheck': '待复查', completed: '正式素材', parked: '原定义保留 · 当前未使用' };
 type Batch = ReturnType<typeof planAvailableGenesisCompletion>;
 
 export function GenesisCompletionPanel() {
@@ -35,6 +35,7 @@ export function GenesisCompletionPanel() {
   const current = snapshot;
   const health = checked?.base === snapshot ? checked.health : undefined;
   const currentRelink = relink?.base === snapshot ? relink : undefined;
+  const pendingRecheckIds = Object.entries(health ?? {}).flatMap(([id, state]) => state === 'pending-recheck' ? [id] : []);
   const rows = expanded ? listGenesisCompletion(snapshot.project, health, filter === 'completed') : [];
   const visible = rows.filter(row => filter === 'all' ? row.state !== 'parked' : row.state === filter);
   const resolved = preview?.base === snapshot ? preview : undefined;
@@ -86,6 +87,13 @@ export function GenesisCompletionPanel() {
       ...batch.retained.map(item => `${selected[item.index]?.row.name}：${item.message}`),
     ] });
   }
+  async function recheckAffected(instance: number, ids: readonly string[], previous: CompletionHealth) {
+    const result = await inspectGenesisFiles(current, instance, ids);
+    if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+    const next = { ...previous, ...result.health };
+    for (const id of result.ready) delete next[id];
+    setChecked({ base: current, health: next });
+  }
   async function apply(instance: number) {
     if (!resolved || !resolved.batch.included.length || editorProjectStore.getSnapshot() !== resolved.base || instance !== resolved.instance) return;
     const ids = [...new Set(resolved.batch.included.flatMap(item => completionSourceAssetIds(current.project, item.choice)))];
@@ -110,6 +118,10 @@ export function GenesisCompletionPanel() {
         setChecked({ base: current, health: result.health });
         setStatus(Object.keys(result.health).length ? '' : '未发现不可用文件。');
       })}>检查文件</Button>
+      {pendingRecheckIds.length > 0 && <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
+        await recheckAffected(instance, pendingRecheckIds, { ...health });
+        setStatus('已复查本次恢复素材。');
+      })}>重试复查已恢复素材</Button>}
       {actions.planFolderRelink && actions.applyFolderRelink && <>
         <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
           setRelink(undefined);
@@ -152,13 +164,16 @@ export function GenesisCompletionPanel() {
             // reapply that older plan's missing rows.
             const merged: CompletionHealth = { ...health };
             const affected = affectedAssetPathIds(current.project.assets, result.rows.map(row => row.assetId));
-            const rechecked = await inspectGenesisFiles(current, instance, affected).catch(() => undefined);
+            // Restore succeeded according to Main. Do not continue describing
+            // those exact physical paths as missing when health recheck fails.
+            const restoredIds = affectedAssetPathIds(current.project.assets, result.rows
+              .filter(row => row.status === 'restored' || row.status === 'already-available').map(row => row.assetId));
+            for (const id of restoredIds) merged[id] = 'pending-recheck';
+            setChecked({ base: current, health: merged });
+            let rechecked = true;
+            try { await recheckAffected(instance, affected, merged); }
+            catch { rechecked = false; }
             if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
-            if (rechecked) {
-              const next = { ...merged, ...rechecked.health };
-              for (const id of rechecked.ready) delete next[id];
-              setChecked({ base: current, health: next });
-            }
             setStatus(`恢复 ${restored} 项原文件，未改变素材引用。${unresolved.length ? `未恢复：${unresolved.join('、')}，可重新检查。` : ''}${rechecked ? '' : '本次文件复查未完成，可重新检查。'}`);
           })}>确认重连所选素材</Button>
         </section>}
