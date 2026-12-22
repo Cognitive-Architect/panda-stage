@@ -14,6 +14,7 @@ import { compareSubtitleCuePriority, subtitleTextAtTime, type SubtitleCue } from
 import { editorialCrosscutVoice } from '../selectors/editorialSpeech';
 import { editorialAudioInterval } from '../selectors/editorialAudio';
 import { mapProjectTime } from '../selectors/projectTime';
+import { visibleExportSourceRectangle } from '../../shared/export-output-profile';
 import { layoutSubtitleStack, layoutSubtitleText, presentationCaptionArea, subtitleStyleOrDefault } from '../../shared/preview/subtitle-layout';
 
 const parseStamp = (text: string) => {
@@ -278,8 +279,9 @@ export function projectEditorialPresentation(project: Project, sequenceId: strin
   };
   const ids = new Set(occurrences.map(row => row.shotId));
   const watermark = profile.watermark && project.assets.find(item => item.id === profile.watermark?.assetId && item.kind === 'image');
-  const coverageWidth = profile.fit === 'cover' ? Math.min(project.width, project.height * profile.width / profile.height) : project.width;
-  const coverageHeight = profile.fit === 'cover' ? Math.min(project.height, project.width * profile.height / profile.width) : project.height;
+  const viewport = visibleExportSourceRectangle(project.width, project.height, profile.width, profile.height,
+    profile.fit === 'cover' ? 'crop' : 'fit', profile.cropPosition);
+  const coverageWidth = viewport.right - viewport.left, coverageHeight = viewport.bottom - viewport.top;
   const paint = (shot: Shot): Shot => {
     if (!ids.has(shot.id)) return shot;
     const z = Math.max(0, ...shot.layers.map(layer => layer.zIndex));
@@ -295,8 +297,8 @@ export function projectEditorialPresentation(project: Project, sequenceId: strin
       const goalWidth = coverageWidth * profile.watermark.scale;
       const scale = Math.min(goalWidth / watermark.width, coverageHeight * 0.18 / watermark.height);
       additions.push(LayerSchema.parse({ id: occurrenceId(profile.id, [], shot.id + ':mark'), name: '交付水印',
-        source: { kind: 'asset', assetId: watermark.id }, anchor: 'center', x: (project.width + coverageWidth) / 2 - coverageWidth * 0.06 - watermark.width * scale / 2,
-        y: (project.height + coverageHeight) / 2 - coverageHeight * 0.06 - watermark.height * scale / 2, scaleX: scale, scaleY: scale,
+        source: { kind: 'asset', assetId: watermark.id }, anchor: 'center', x: viewport.right - coverageWidth * 0.06 - watermark.width * scale / 2,
+        y: viewport.bottom - coverageHeight * 0.06 - watermark.height * scale / 2, scaleX: scale, scaleY: scale,
         opacity: profile.watermark.opacity, zIndex: z + 2, locked: true, flipX: false, cameraSpace: 'screen',
       }));
     }

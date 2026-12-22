@@ -4,16 +4,15 @@ import {
   type SubtitleStyle,
 } from '../../domain';
 import { STAGE_CAPTION_SAFE_AREA } from '../stage/layout';
-import { fitExportRectangle } from '../export-output-profile';
+import { visibleExportSourceRectangle } from '../export-output-profile';
 import type { EditorialSequence } from '../../domain/models/editorialSequence';
 
 export type CaptionArea = { x: number; y: number; width: number; height: number; horizontalPadding: number; verticalPadding: number; top?: number; bottom?: number };
 
 /** Visible source-space bounds of the exact delivery viewport. */
 export function presentationCaptionArea(width: number, height: number, viewport: NonNullable<EditorialSequence['subtitleViewport']>): CaptionArea {
-  const rect = fitExportRectangle(width, height, viewport.width, viewport.height, viewport.fit === 'cover' ? 'crop' : 'fit', viewport.cropPosition);
-  const left = Math.max(0, -rect.x / rect.scale), right = Math.min(width, (viewport.width - rect.x) / rect.scale);
-  const top = Math.max(0, -rect.y / rect.scale), bottom = Math.min(height, (viewport.height - rect.y) / rect.scale);
+  const { left, right, top, bottom } = visibleExportSourceRectangle(width, height, viewport.width, viewport.height,
+    viewport.fit === 'cover' ? 'crop' : 'fit', viewport.cropPosition);
   const marginX = (right - left) * .06, marginY = (bottom - top) * .04;
   const boxWidth = right - left - marginX * 2, boxHeight = Math.min(132, (bottom - top) * .3);
   return { x: left + marginX, width: boxWidth, y: bottom - marginY - boxHeight, height: boxHeight,

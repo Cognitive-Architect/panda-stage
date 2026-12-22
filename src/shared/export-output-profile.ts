@@ -114,3 +114,12 @@ export function fitExportRectangle(sourceWidth: number, sourceHeight: number,
   const position = fit === 'crop' ? cropPosition : 0.5;
   return { x: (width - w) * position, y: (height - h) * position, width: w, height: h, scale };
 }
+
+/** Source-space bounds visible through the same fitted delivery viewport. */
+export function visibleExportSourceRectangle(sourceWidth: number, sourceHeight: number,
+  width: number, height: number, fit: 'fit' | 'crop', cropPosition?: number) {
+  const rect = fitExportRectangle(sourceWidth, sourceHeight, width, height, fit, cropPosition);
+  const left = Math.max(0, -rect.x / rect.scale), right = Math.min(sourceWidth, (width - rect.x) / rect.scale);
+  const top = Math.max(0, -rect.y / rect.scale), bottom = Math.min(sourceHeight, (height - rect.y) / rect.scale);
+  return { left, right, top, bottom };
+}

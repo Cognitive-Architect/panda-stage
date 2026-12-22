@@ -252,3 +252,37 @@ it('uses the same authored cut, dialogue and mix in horizontal and portrait; onl
   expect(JSON.stringify(withShared)).toBe(snapshot);
   expect(ProjectSchema.parse(output).editorialSequences?.find(row => row.id === seq)?.subtitleViewport).toEqual(view.subtitleViewport);
 });
+
+it('anchors the delivery watermark inside each actual crop with unchanged margins and source', () => {
+  const project = seed();
+  const before = JSON.stringify(project);
+  // Independently worked bounds: portrait source covers 607.5×1080;
+  // the 1920×600 profile instead crops the vertical axis.
+  const cases = [
+    { width: 1080, height: 1920, cropPosition: 0, x: 540.675, y: 998.1140625 },
+    { width: 1080, height: 1920, cropPosition: .5, x: 1196.925, y: 998.1140625 },
+    { width: 1080, height: 1920, cropPosition: 1, x: 1853.175, y: 998.1140625 },
+    { width: 1920, height: 600, cropPosition: 0, x: 1708.8, y: 510 },
+    { width: 1920, height: 600, cropPosition: .5, x: 1708.8, y: 750 },
+    { width: 1920, height: 600, cropPosition: 1, x: 1708.8, y: 990 },
+    { width: 1920, height: 1080, cropPosition: 0, x: 1708.8, y: 961.2 },
+  ];
+  for (const { width, height, cropPosition, x, y } of cases) {
+    const saved = saveSequencePresentation(project, seq, { id: profile, name: '交付', width, height, fit: 'cover', cropPosition,
+      watermark: { assetId: IDS.assetBg, scale: .1, opacity: 1 } });
+    const { project: packaged } = projectEditorialPresentation(saved, seq, profile);
+    const shot = packaged.shots.find(shot => shot.id === IDS.shot)!;
+    const mark = shot.layers.find(layer => layer.name === '交付水印')!;
+    expect(mark.cameraSpace).toBe('screen');
+    expect(mark.x).toBeCloseTo(x);
+    expect(mark.y).toBeCloseTo(y);
+    const preview = evaluateShotAtTime(shot, 0, packaged);
+    const rendered = evaluateExportShotAtTime(packaged, shot, 0);
+    for (const evaluated of [preview, rendered]) {
+      const layer = evaluated.layers.find(layer => layer.id === mark.id)!;
+      expect(layer.x).toBeCloseTo(x);
+      expect(layer.y).toBeCloseTo(y);
+    }
+  }
+  expect(JSON.stringify(project)).toBe(before);
+});

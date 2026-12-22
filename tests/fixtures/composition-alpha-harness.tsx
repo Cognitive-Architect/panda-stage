@@ -1,5 +1,5 @@
 import { projectActorDelivery, actorOutput } from '../../src/shared/actor-delivery';
-import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput } from '../../src/shared/export-output-profile';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, withPresentationViewport } from '../../src/shared/export-output-profile';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { projectEditorialPresentation, saveSequencePresentation, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
@@ -492,6 +492,46 @@ async function verify() {
     portrait: await captureCaption(projectEditorialPresentation(active, id, spec).project, true),
     hidden: await captureCaption(projectEditorialPresentation(saveSequencePresentation(active, id,
       { ...active.editorialSequences![0]!.presentations![0]!, hideSubtitles: true }), id, spec).project, true) };
+  // Capture actual watermark pixels under the formal output crop, not just
+  // the authored coordinates. Different crop positions must preserve the
+  // same bottom/right margin and complete mark.
+  const watermarkAsset = origin.assets.filter(asset => asset.kind === 'image')[1]!;
+  const markCanvas = document.createElement('canvas'); markCanvas.width = 640; markCanvas.height = 640;
+  const markContext = markCanvas.getContext('2d')!; markContext.fillStyle = '#00ff00'; markContext.fillRect(0, 0, 640, 640);
+  const greenPng = markCanvas.toDataURL('image/png');
+  const captureWatermark = async (width: number, height: number, cropPosition: number, formal = true) => {
+    const withMark = saveSequencePresentation(active, id, { id: spec, name: 'Watermarked', width, height,
+      fit: 'cover', cropPosition, hideSubtitles: true, watermark: { assetId: watermarkAsset.id, scale: .1, opacity: 1 } });
+    const { project: view, profile } = projectEditorialPresentation(withMark, id, spec);
+    const shot = view.shots[0]!;
+    const evaluated = formal ? evaluateFormalExportFrame(view, shot, 0, []).evaluatedShot : evaluateShotAtTime(shot, 0, view);
+    const settings = configureFormalOutput(withPresentationViewport(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, profile), 'mp4');
+    return new Promise<{ left: number; top: number; right: number; bottom: number; count: number }>((resolve, reject) =>
+      flushSync(() => tree.render(<StageRenderer project={view} evaluatedShot={evaluated} caption={null}
+        assetUrls={{ [origin.assets.find(asset => asset.kind === 'image')!.id]: redPng, [watermarkAsset.id]: greenPng }}
+        drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'watermark-' + ++captureIndex}
+        onReady={ready => {
+          const source = captureExportStageCanvas(ready).canvas;
+          const surface = formal ? composeCapturedExportOutput(source, new ExportOutputSurfaces(), {
+            authorWidth: view.width, authorHeight: view.height, settings,
+          }) : resizeExportOutputCanvas(source, width, height, 'crop', true, undefined, undefined, cropPosition);
+          const bytes = surface.getContext('2d')!.getImageData(0, 0, width, height).data;
+          let count = 0, minX = width, maxX = -1, minY = height, maxY = -1;
+          for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+            const offset = (y * width + x) * 4;
+            if (bytes[offset]! < 40 && bytes[offset + 1]! > 220 && bytes[offset + 2]! < 40 && bytes[offset + 3]! > 240) {
+              count++; minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+            }
+          }
+          resolve({ left: minX, top: minY, right: width - 1 - maxX, bottom: height - 1 - maxY, count });
+        }} />)));
+  };
+  const watermarkPixels = {
+    left: await captureWatermark(270, 480, 0), center: await captureWatermark(270, 480, .5),
+    right: await captureWatermark(270, 480, 1), upper: await captureWatermark(480, 150, 0),
+    lower: await captureWatermark(480, 150, 1), horizontal: await captureWatermark(480, 270, 1),
+    previewLeft: await captureWatermark(270, 480, 0, false),
+  };
   // Actual StageRenderer and formal evaluation share the evolving local light surface.
   const doorId = crypto.randomUUID(), blockerId = crypto.randomUUID();
   const door = LayerSchema.parse({ id: doorId, name: 'door', source: { kind: 'asset', assetId: mediaIds[0] },
@@ -563,7 +603,7 @@ async function verify() {
           resolve({ count, same, blocked, width: box.width, height: box.height });
         } catch (error) { reject(error); }
       }} />)));
-  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

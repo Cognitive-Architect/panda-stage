@@ -97,6 +97,19 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(first!.y + first!.height).toBeLessThanOrEqual(second!.y);
 
     expect(portraitCaptions.hidden.count).toBe(0);
+    const { watermarkPixels } = JSON.parse(report!) as { watermarkPixels: Record<string,
+      { left: number; top: number; right: number; bottom: number; count: number }> };
+    const assertMark = (key: string, right: number, bottom: number, count: number) => {
+      const mark = watermarkPixels[key]!;
+      expect(mark.count).toBeGreaterThan(count * .92);
+      expect(mark.count).toBeLessThan(count * 1.08);
+      expect(Math.abs(mark.right - right)).toBeLessThan(2);
+      expect(Math.abs(mark.bottom - bottom)).toBeLessThan(2);
+    };
+    for (const key of ['left', 'center', 'right', 'previewLeft']) assertMark(key, 16.2, 28.8, 27 * 27);
+    for (const key of ['upper', 'lower']) assertMark(key, 28.8, 9, 27 * 27);
+    assertMark('horizontal', 28.8, 16.2, 48 * 48);
+
     const { actorReport } = JSON.parse(report!) as { actorReport: { count: number; same: boolean; blocked: boolean; width: number; height: number } };
     expect(actorReport.count).toBeGreaterThan(10);
     expect(actorReport.width).toBeLessThan(1920);
