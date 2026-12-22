@@ -45,6 +45,43 @@ describe('moving-prop gaze through native Part motion', () => {
     expect(next.shots[0]!.layers.find(l => l.id === IDS.layerAsset)).toEqual(f.project.shots[0]!.layers.find(l => l.id === IDS.layerAsset));
   });
 
+  it('places two separate gaze segments on the same eye/head tracks while keeping outside hand keys and blink, and names conflicts at either recovery boundary', () => {
+    const f = setup();
+    const clip = createCharacterPartAnimationClip(f.project, f.shotId, f.layerId);
+    // Independent hand-authored movement after both gaze windows. The step hold leaves
+    // the gaze ranges free; neither generated segment may alter that earlier hold.
+    const target = { kind: 'character-part' as const, layerId: f.layerId, partId: f.eye };
+    clip.tracks = upsertTargetKeyValues(clip.tracks, target, frameTimeMs(35), { 'transform.offsetX': 20 });
+    clip.tracks = clip.tracks.map(track => track.target.kind === 'character-part' && track.target.partId === f.eye && track.property === 'transform.offsetX'
+      ? { ...track, keys: track.keys.map(key => key.timeMs === 0 ? { ...key, interpolationToNext: 'step' as const } : key) } : track);
+    const initial = replaceLayerAnimation(f.project, f.shotId, f.layerId, clip);
+    const a = planGazeFollow(initial, f.shotId, f.input).project;
+    const b = planGazeFollow(a, f.shotId, { ...f.input, headStartFrame: 21, endFrame: 28 }).project;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(b)));
+    expect(f.x(reopened, 6, f.eye)).toBeCloseTo(f.x(a, 6, f.eye), 8);
+    expect(f.x(reopened, 19, f.eye)).toBeGreaterThan(9);
+    expect(f.x(reopened, 21, f.head)).toBeGreaterThan(4);
+    for (const frame of [3, 14, 15, 18, 28, 29, 34, 35, 36]) expect(f.x(reopened, frame, f.eye)).toBe(f.x(initial, frame, f.eye));
+    expect(f.values(reopened, 7, f.eye)?.find(v => v.property === 'transform.scaleY')?.value).toBe(0.1);
+    expect(() => planGazeFollow(a, f.shotId, { ...f.input, headStartFrame: 17, endFrame: 21 })).toThrow(/第\s*14\s*帧/);
+    expect(() => planGazeFollow(a, f.shotId, { ...f.input, headStartFrame: 5, endFrame: 6 })).toThrow(/第\s*3\s*帧/);
+    expect(() => planGazeFollow(a, f.shotId, { ...f.input, headStartFrame: 13, endFrame: 17 })).toThrow(/已有位移关键帧/);
+  });
+
+  it('preserves nonzero held authored offsets and rejects moving interpolation that spans both recovery keys', () => {
+    const f = setup(), target = { kind: 'character-part' as const, layerId: f.layerId, partId: f.eye };
+    const clip = createCharacterPartAnimationClip(f.project, f.shotId, f.layerId);
+    clip.tracks = upsertTargetKeyValues(clip.tracks, target, 0, { 'transform.offsetX': 7 });
+    const held = replaceLayerAnimation(f.project, f.shotId, f.layerId, clip);
+    const moved = planGazeFollow(held, f.shotId, f.input).project;
+    expect(f.x(moved, 3, f.eye)).toBe(7);
+    expect(f.x(moved, 6, f.eye)).toBeGreaterThan(20);
+    expect(f.x(moved, 14, f.eye)).toBe(7);
+    const moving = replaceLayerAnimation(held, f.shotId, f.layerId, { ...clip,
+      tracks: upsertTargetKeyValues(clip.tracks, target, frameTimeMs(20), { 'transform.offsetX': 40 }) });
+    expect(() => planGazeFollow(moving, f.shotId, f.input)).toThrow(/第\s*0\s*帧.*20\s*帧/);
+  });
+
   it('follows an actual moving prop across the actor and detects an off-camera anchor; the adopted keys drive the shared visual model', () => {
     const f = setup();
     const project = ProjectSchema.parse({ ...f.project, shots: f.project.shots.map(shot => ({ ...shot, timelineEvents: [...shot.timelineEvents,

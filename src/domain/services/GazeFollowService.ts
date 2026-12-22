@@ -1,6 +1,6 @@
 import { invertAffineMatrix, multiplyAffineMatrices, projectAffinePoint, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { isZeroAlphaFlaInstanceColor } from '../../shared/fla-instance-color';
-import { upsertTargetKeyValues } from '../animation-track-ops';
+import { evaluateTargetMotionValues, upsertTargetKeyValues } from '../animation-track-ops';
 import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds } from '../character-bone-pose';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
@@ -16,7 +16,7 @@ import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layer
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { resolveLayerVisualParts, transformPointByVisualPart, visualPartRenderTransform } from '../selectors/visualParts';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
-import { frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { replaceLayerAnimation } from './replaceLayerAnimation';
 import { konvaTransformToMatrix } from './StagePickService';
 
@@ -131,9 +131,34 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
     throw new Error('所选部件不可见、缺失或使用变形蒙皮；请改选普通分件。');
   }
   const clip = createCharacterPartAnimationClip(project, shotId, actor.id);
-  if ([...ids].some(id => !clip.adaptiveBasis.parts.some(p => p.target.partId === id && p.visible)) || clip.tracks.some(track =>
-    track.target.kind === 'character-part' && ids.has(track.target.partId) && translateChannels.has(track.property))) {
-    throw new Error('所选部件已有位移关键帧或缺少固定部件基准；保留原位移，请另留演法或手动调整。');
+  if ([...ids].some(id => !clip.adaptiveBasis.parts.some(p => p.target.partId === id && p.visible))) {
+    throw new Error('所选部件缺少固定部件基准。');
+  }
+  // The planner writes one neutral guard before the first look and one restore
+  // key at its end. Existing tracks are not ownership of the entire Shot:
+  // a flat hold can safely carry an additive look, but authored keys or a
+  // changing interpolation crossing either guard cannot be replaced.
+  const fromMs = frameTimeMs(start - 1), toMs = frameTimeMs(input.endFrame);
+  const selectedTracks = clip.tracks.filter(track => track.target.kind === 'character-part' &&
+    ids.has(track.target.partId) && translateChannels.has(track.property));
+  const stepRestore = new Set<string>();
+  const trackKey = (partId: string, property: string) => `${partId}:${property}`;
+  for (const track of selectedTracks) {
+    if (track.target.kind !== 'character-part') continue;
+    const { partId } = track.target;
+    const name = rig.parts.find(part => part.partId === partId)?.displayName ?? partId;
+    const channel = track.property === 'transform.offsetX' ? '水平位移' : '垂直位移';
+    const conflict = track.keys.find(key => key.timeMs >= fromMs && key.timeMs <= toMs);
+    if (conflict) throw new Error(`${name} · ${channel} 第 ${frameIndexForTimeMs(conflict.timeMs)} 帧已有位移关键帧，包含恢复边界；原动作保留。`);
+    if (track.localControllerBakeId) throw new Error(`${name} · ${channel} 由控制器烘焙持有，请在正式控制器入口调整。`);
+    for (let i = 0; i < track.keys.length - 1; i++) {
+      const left = track.keys[i]!, right = track.keys[i + 1]!;
+      if (left.timeMs >= toMs || right.timeMs <= fromMs || left.value === right.value) continue;
+      if (left.interpolationToNext === 'step' && !left.curveToNext?.bezier) {
+        // Preserve the future authored step jump after the restored look.
+        stepRestore.add(trackKey(partId, track.property));
+      } else throw new Error(`${name} · ${channel} 第 ${frameIndexForTimeMs(left.timeMs)} 帧至第 ${frameIndexForTimeMs(right.timeMs)} 帧已有位移关键帧插值，与本次区段重叠；原动作保留。`);
+    }
   }
   // A live controller or layered character action may already own a Part channel. Do not silently switch its owner.
   const controllerIds = new Set([...Object.keys(actor.controllerValues ?? {}), ...actor.controllerTracks?.map(t => t.controllerId) ?? []]);
@@ -201,9 +226,14 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
       const correction = matrix && invertAffineMatrix(matrix);
       if (matrix && !correction) throw new Error('部件的骨骼变换不可逆。');
       const local = correction ? { x: correction.a * delta.x + correction.c * delta.y, y: correction.b * delta.x + correction.d * delta.y } : delta;
-      tracks = upsertTargetKeyValues(tracks, ref, frameTimeMs(frame), { 'transform.offsetX': local.x, 'transform.offsetY': local.y }, { forceWrite: true });
+      const timeMs = frameTimeMs(frame);
+      const baseline = evaluateTargetMotionValues(clip.tracks, ref, timeMs);
+      tracks = upsertTargetKeyValues(tracks, ref, timeMs, { 'transform.offsetX': baseline['transform.offsetX'] + local.x,
+        'transform.offsetY': baseline['transform.offsetY'] + local.y }, { forceWrite: true });
     }
   }
+  tracks = tracks.map(track => track.target.kind === 'character-part' && stepRestore.has(trackKey(track.target.partId, track.property))
+    ? { ...track, keys: track.keys.map(key => key.timeMs === toMs ? { ...key, interpolationToNext: 'step' as const } : key) } : track);
   const candidate = replaceLayerAnimation(project, shotId, actor.id, { ...clip, tracks });
   return { project: candidate, startFrame: start, endFrame: input.endFrame, unavailableFrames, wholeFace: !eyeIds.size };
 }
