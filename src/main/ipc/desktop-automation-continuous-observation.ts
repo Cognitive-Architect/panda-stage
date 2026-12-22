@@ -90,7 +90,7 @@ button,select,input{font:inherit}h1,h2{font-size:1em}
 ${prefix ? '<p role="status" id="opening-range">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
       candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
 ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
-<header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
+<header><button id="play" type="button">播放</button><button id="play-opening" type="button" hidden>先播开头</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
 <label>播放方向 <select id="direction"><option value="forward">正放</option><option value="reverse">倒放</option><option value="bounce">往返</option></select></label>
@@ -117,7 +117,7 @@ const overlay=byId('overlay'), overlayPane=byId('overlay-pane'), overlayPicture=
 const loop=byId('loop'), loopRange=byId('loop-range'), loopFrames=byId('loop-frames');
 const direction=byId('direction'), speed=byId('speed'), customSpeed=byId('custom-speed');
 const comparisonMode=byId('comparison-mode'), comparisonModeControl=byId('comparison-mode-control');
-let customRate=1, travel=1, scanOrigin=0, differenceLayer;
+let customRate=1, travel=1, scanOrigin=0, scanSteps=0, differenceLayer;
 const firstFrame=()=>loop.checked?loopStart:0;
 const playRate=()=>speed.value==='custom'?customRate:Number(speed.value);
 byId('overlay-control').hidden=candidates.length<2;
@@ -181,6 +181,19 @@ const columns=candidates.map(candidate=>{
 let length=columns[0]?.frames.length??0;
 const opening=byId('opening-range'), openingLength=length;
 let awaitingTail=!!opening&&typeof globalThis.rehearsalPlayback?.onTail==='function';
+const playOpening=byId('play-opening');
+let queuedFullPlay=false;
+function updatePlayControls(){
+  const canQueue=awaitingTail&&!loop.checked&&direction.value==='forward';
+  playOpening.hidden=!canQueue||playing;
+  play.textContent=playing?'暂停':queuedFullPlay?'取消等待':canQueue?'整段连播':'播放';
+}
+function cancelQueuedPlay(){
+  if(!queuedFullPlay)return;
+  queuedFullPlay=false;
+  audioStatus.textContent='';
+  updatePlayControls();
+}
 let heldAtFrontier=false, tailAudio, preferFullAudio=false, playedOnce=false, pendingReplay=false;
 let run={number:0,displayed:new Set(),skipped:0,failed:false}, lastRun=null;
 let stallCount=0, stallTotalMs=0, stallStartedAt=null;
@@ -189,6 +202,11 @@ const metricsEl=byId('playback-metrics'), metricsBody=byId('playback-metrics-bod
 function beginRun(){
   if(run.number>0&&!run.failed)lastRun={displayed:run.displayed.size,skipped:run.skipped};
   run={number:run.number+1,displayed:new Set(),skipped:0,failed:false};
+}
+function beginStall(){
+  if(stallStartedAt!==null)return;
+  stallCount++;stallStartedAt=performance.now();
+  renderMetrics();
 }
 function finishStall(){
   if(stallStartedAt===null)return;
@@ -224,8 +242,11 @@ const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
-  canvas.width=region.width; canvas.height=region.height;
-  canvas.getContext('2d').drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
+  if(canvas.width!==region.width)canvas.width=region.width;
+  if(canvas.height!==region.height)canvas.height=region.height;
+  const ctx=canvas.getContext('2d');
+  ctx.globalCompositeOperation='copy';
+  ctx.drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
 }
 function renderReference(){
   if(!referenceImage)return;
@@ -292,7 +313,8 @@ function render(){
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
   byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
-  for(const {overall,foot,status,frames,alignment,follow} of columns){
+  for(const column of columns){
+    const {overall,foot,status,frames,alignment,follow}=column;
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
     const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
     const wantedPosition=frames.indexOf(wanted);
@@ -301,6 +323,12 @@ function render(){
       if(row.appended || (opening&&position<openingLength) || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
+    }
+    // Image load completion does not imply the PNG is decoded for drawing.
+    if(playing&&!alignedView()&&direction.value==='forward'&&column.lastWarm!==index){
+      const firstAhead=column.lastWarm===index-1?2:1;
+      column.lastWarm=index;
+      for(let ahead=firstAhead;ahead<=2;ahead++)frames[index+ahead]?.image?.decode?.().catch(()=>{});
     }
     const row=wanted, img=row?.image, available=!!img?.complete&&img.naturalWidth>0;
     overall.hidden=!available; foot.hidden=!available||!row.region||full.checked;
@@ -320,6 +348,7 @@ function render(){
   renderOverlay();
 }
 function invalidateClock(){
+  if(!heldAtFrontier)finishStall();
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
@@ -329,9 +358,16 @@ function invalidateClock(){
 }
 function startClock(epoch,position=index){
   if(!playing||epoch!==audioEpoch)return;
+  finishStall();
+  playedOnce=true;
+  if(pendingReplay){
+    pendingReplay=false;
+    if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
+  }
   start=position;clock=performance.now();
   // Re-anchor after a speed/range change without flipping the current leg.
   const lower=firstFrame(), span=lastFrame()-lower;
+  scanSteps=0;
   scanOrigin=travel===1?index-lower:2*span-(index-lower);
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
 }
@@ -368,14 +404,11 @@ function beginAudioPlayback(epoch){
     if(epoch!==audioEpoch||!playing)return;
     const now=performance.now();
     if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
-    if(pendingReplay){
-      pendingReplay=false;
-      if(metrics.replayStartedMs===null)metrics.replayStartedMs=now;
-    }
     let buffering=false;
     audio.onwaiting=()=>{
       if(epoch!==audioEpoch||!playing||buffering)return;
       buffering=true;
+      beginStall();
       if(scheduled!==null)cancelAnimationFrame(scheduled);
       scheduled=null;
       audioStatus.textContent=audioLoading;
@@ -385,6 +418,7 @@ function beginAudioPlayback(epoch){
       buffering=false;
       audioStatus.textContent='';
       startClock(epoch,audio.currentTime*fps);
+      renderMetrics();
     };
     audioStatus.textContent='';
     startClock(epoch);
@@ -392,22 +426,16 @@ function beginAudioPlayback(epoch){
   },failed);
 }
 function syncAudio(){
+  cancelQueuedPlay();
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
-  const stampSilentReplay=()=>{
-    if(playing&&pendingReplay){
-      pendingReplay=false;
-      if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
-    }
-  };
-  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';stampSilentReplay();startClock(epoch);return;}
-  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';stampSilentReplay();startClock(epoch);return;}
+  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';startClock(epoch);return;}
+  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
   if(heldAtFrontier){audioStatus.textContent='正在补齐后续画格…';return;}
   if(!src){
     if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
     audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
-    stampSilentReplay();
     startClock(epoch);
     return;
   }
@@ -433,11 +461,12 @@ function syncAudio(){
   }
 }
 function stop(){
+  cancelQueuedPlay();
   playing=false;
   pendingReplay=false;
   finishStall();
   if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
-  heldAtFrontier=false;invalidateClock();play.textContent='播放';renderMetrics();
+  heldAtFrontier=false;invalidateClock();updatePlayControls();renderMetrics();
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
@@ -456,7 +485,7 @@ function queueSeek(){
 function holdFrontier(){
   if(!heldAtFrontier){
     if(length-1>index)run.skipped+=length-1-index-1;
-    stallCount++;stallStartedAt=performance.now();
+    beginStall();
   }
   index=length-1;heldAtFrontier=true;invalidateClock();render();
   audioStatus.textContent='正在补齐后续画格…';
@@ -465,28 +494,36 @@ function holdFrontier(){
 function scan(epoch,steps){
   const lower=firstFrame(), upper=lastFrame(), span=upper-lower;
   if(span<=0){move(lower);return;}
+  const reverse=direction.value==='reverse';
+  const limit=reverse?start-lower:2*span-scanOrigin;
+  const finished=!loop.checked&&steps>limit;
+  if(finished)steps=limit;
+  const elapsedSteps=steps-scanSteps;
+  scanSteps=steps;
   let next;
-  if(direction.value==='reverse'){
+  if(reverse){
     next=start-steps;
     if(next<lower){
-      if(!loop.checked){move(lower);return;}
       const frames=span+1;
       next=upper-((lower-1-next)%frames);
     }
   }else{
     const end=2*span, distance=scanOrigin+steps;
-    if(distance>end&&!loop.checked){move(lower);return;}
     const phase=distance%end;
     travel=phase<span?1:-1;
     next=phase<=span?lower+phase:upper-(phase-span);
   }
-  if(next!==index){index=next;render();}
+  if(elapsedSteps>0){
+    run.skipped+=elapsedSteps-1;
+    index=next;render();
+  }
+  if(finished){move(lower);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
-  const delta=(now-clock)*fps/1000*playRate();
+  const delta=Math.max(0,now-clock)*fps/1000*playRate();
   if(direction.value!=='forward'){scan(epoch,Math.floor(delta));return;}
   const audible=!alignedView()&&audio.hasAttribute('src');
   // Follow the media clock when it drifts. Never seek over a slow audio buffer.
@@ -499,12 +536,20 @@ function tick(now,epoch){
       start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
     }
   }
+  // If one refresh is late but the audio has not reached the next frame
+  // yet, show the intervening pose now and catch up on the next refresh.
+  if(audible&&!audio.paused&&!audio.ended&&offset===index+2&&offset<length&&
+      audio.currentTime>index/fps&&audio.currentTime<offset/fps)offset--;
   // A nearby RAF clock can be slightly ahead of the media. Do not replace a
   // still-playing opening WAV before it has actually reached its boundary.
   if(audible&&(awaitingTail||tailAudio)&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&
       !audio.ended&&audio.currentTime<openingLength/fps)offset=openingLength-1;
   if(tailAudio&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
       selectedSound(index)?.audioSrc!==selectedSound(openingLength)?.audioSrc)offset=openingLength;
+  // The first RAF can lead actual sound output by one audio buffer. Let
+  // the last syllable finish on the media clock before stopping the run.
+  if(!awaitingTail&&!loop.checked&&offset>=length&&audible&&!audio.paused&&!audio.ended&&
+      Number.isFinite(audio.duration)&&audio.currentTime<Math.min(audio.duration,length/fps))offset=length-1;
   if(offset>=length&&!loop.checked){
     if(!awaitingTail){
       const endIndex=length-1;
@@ -526,8 +571,13 @@ function tick(now,epoch){
     ? wrapped ? audible ? loopStart : loopStart+(offset-loopStart)%(loopEnd-loopStart+1) : Math.max(loopStart,offset)
     : offset;
   let changeSound=false;
-  if(wrapped){activateFullAudio();beginRun();}
-  if(next!==index){
+  if(wrapped){
+    run.skipped+=Math.max(0,loopEnd-index);
+    activateFullAudio();
+    beginRun();
+    run.skipped=next-loopStart;
+  }
+  if(next!==index||wrapped){
     // Keep the already playing WAV through the opening boundary. At the first
     // new frame seek the full, same-origin soundtrack on its original clock.
     const crossesTail=!!tailAudio&&!preferFullAudio&&((index<openingLength)!==(next<openingLength));
@@ -546,10 +596,20 @@ function tick(now,epoch){
   }else if(changeSound){syncAudio();return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
-play.onclick=()=>{if(playing){stop();return;} if(!length)return;
+function startPlayback(previewOnly){
+  if(playing){stop();return;}
+  if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
+  // Start a continuous pass on one soundtrack. The separate opening preview
+  // remains immediately available even when rendering is slower than playback.
+  if(!previewOnly&&awaitingTail&&!loop.checked&&direction.value==='forward'){
+    queuedFullPlay=true;
+    audioStatus.textContent='整段备齐后自动播放';
+    updatePlayControls();
+    return;
+  }
   if(direction.value==='forward'&&awaitingTail&&!loop.checked&&index===lastFrame()){
-    playing=true;play.textContent='暂停';holdFrontier();return;
+    playing=true;updatePlayControls();holdFrontier();return;
   }
   const lower=firstFrame(), upper=lastFrame();
   if(direction.value==='reverse'&&(index<=lower||index>upper))index=upper;
@@ -562,10 +622,11 @@ play.onclick=()=>{if(playing){stop();return;} if(!length)return;
     pendingReplay=true;
   }else if(!playedOnce){
     beginRun();
-    playedOnce=true;
   }
-  playing=true;play.textContent='暂停';render();syncAudio();
-};
+  playing=true;updatePlayControls();render();syncAudio();
+}
+play.onclick=()=>queuedFullPlay?cancelQueuedPlay():startPlayback(false);
+playOpening.onclick=()=>{cancelQueuedPlay();startPlayback(true);};
 function setLoopBoundary(edge){
   if(!loop.checked||!length)return;
   const position=pendingSeek??index;
@@ -579,6 +640,8 @@ function setLoopBoundary(edge){
   move(position);renderLoop();syncAudio();
 }
 loop.onchange=()=>{
+  cancelQueuedPlay();
+  updatePlayControls();
   renderLoop();
   if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
     finishStall();heldAtFrontier=false;index=loopStart;render();syncAudio();
@@ -596,6 +659,7 @@ seek.onchange=()=>{activateFullAudio();move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
 full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;listen.onchange=()=>{activateFullAudio();syncAudio();};
 direction.onchange=()=>{
+  updatePlayControls();
   activateFullAudio();
   finishStall();
   heldAtFrontier=false;
@@ -609,9 +673,14 @@ customSpeed.onchange=()=>{
   customRate=value;
   syncAudio();
 };
-for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
+for(const column of columns)for(const row of column.frames)if(row.image){
+  row.image.onload=row.image.onerror=()=>{
+    // A prefetched neighbour finishing its load need not redraw every lane.
+    if(!playing||alignedView()||overlay.value||column.frames[index]===row)render();
+  };
+}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();renderLoop();render();
+updatePlayControls();syncAudio();renderLoop();render();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
 let decodingTail=false, queuedTail;
 function receiveTail(update){
@@ -619,6 +688,8 @@ function receiveTail(update){
   if(decodingTail){queuedTail={update};return;}
   const failTail=()=>{
     awaitingTail=false;
+    cancelQueuedPlay();
+    updatePlayControls();
     finishStall();
     if(heldAtFrontier)stop();
     opening.textContent='保留至 F'+columns[0].frames.at(-1).frameIndex+' 的已核验画格，后续未能完整补齐。';
@@ -659,7 +730,11 @@ function receiveTail(update){
     length+=end-published;published=end;seek.max=String(length-1);
     if(!explicitLoopEnd)loopEnd=length-1;
     opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
-    if(heldAtFrontier){
+    updatePlayControls();
+    if(queuedFullPlay&&!awaitingTail){
+      cancelQueuedPlay();
+      startPlayback(false);
+    }else if(heldAtFrontier){
       finishStall();
       heldAtFrontier=false;index=oldLength;activateFullAudio();render();syncAudio();
     }else{

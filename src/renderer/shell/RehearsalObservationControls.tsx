@@ -207,10 +207,13 @@ export function RehearsalObservationControls({
   const seqOccurrences = editorial?.reviewOccurrences ?? [];
   const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
     ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences[0];
+  const manualOccurrence = editorial?.fps ? selectedSeqOccurrence : undefined;
+  const sequenceStart = manualOccurrence?.first ?? 0;
   const sequenceRange = editorialDraft?.sequenceId === editorial?.id && editorialDraft
-    ? editorialDraft : { first: '0', last: String(Math.max(0, Math.min((editorial?.frameCount ?? 0) - 1, 23))) };
+    ? editorialDraft : { first: String(sequenceStart), last: String(Math.max(0, Math.min((editorial?.frameCount ?? 0) - 1, sequenceStart + 23))) };
   const firstInSequence = Number(sequenceRange.first), lastInSequence = Number(sequenceRange.last);
-  const editorialInvalid = !editorial || !sequenceRange.first.trim() || !sequenceRange.last.trim() ||
+  const outsideOccurrence = manualOccurrence && (manualOccurrence.first > lastInSequence || manualOccurrence.last < firstInSequence);
+  const editorialInvalid = outsideOccurrence || !editorial || !sequenceRange.first.trim() || !sequenceRange.last.trim() ||
     !Number.isSafeInteger(firstInSequence) || !Number.isSafeInteger(lastInSequence) ||
     firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= MAX_PROJECT_REHEARSAL_FRAMES;
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
@@ -639,7 +642,12 @@ export function RehearsalObservationControls({
         <p>作品序列帧从 0 开始。一次最多 {MAX_PROJECT_REHEARSAL_FRAMES} 帧，可按选定出镜跨切连看。</p>
         {editorial.fps && selectedSeqOccurrence && <div className="rehearsal-continuous-controls">
           {seqOccurrences.length > 1 && <label>出镜 <select aria-label="序列出镜" value={selectedSeqOccurrence.id} disabled={busy}
-            onChange={event => setSeqOccBinding({ scope: clueScope, occurrenceId: event.target.value })}>
+            onChange={event => {
+              const selected = seqOccurrences.find(row => row.id === event.target.value);
+              if (!selected) return;
+              setSeqOccBinding({ scope: clueScope, occurrenceId: selected.id });
+              if (selected.first > lastInSequence || selected.last < firstInSequence) setEditorialDraft(undefined);
+            }}>
             {seqOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
           </select></label>}
           {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length}
@@ -655,11 +663,11 @@ export function RehearsalObservationControls({
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, first: event.target.value })} disabled={busy} /></label>
         <label>序列结束帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.last}
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, last: event.target.value })} disabled={busy} /></label>
+        {outsideOccurrence && <span role="status">选段需包含所选出镜的画格。</span>}
         <Button disabled={busy || !chosen.length || editorialInvalid} onClick={() => void perform({
           kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
           continuous: { editorialSequenceId: editorial.id,
-            ...(editorial.fps && selectedSeqOccurrence && selectedSeqOccurrence.first <= lastInSequence && selectedSeqOccurrence.last >= firstInSequence
-              ? { editorialOccurrenceId: selectedSeqOccurrence.id } : {}),
+            ...(manualOccurrence && { editorialOccurrenceId: manualOccurrence.id }),
             startFrame: firstInSequence, endFrame: lastInSequence,
             ...(lastInSequence - firstInSequence + 1 > 12 ? { previewInitialPlayback: true } : {}) },
         })}>跨切连续对照</Button>

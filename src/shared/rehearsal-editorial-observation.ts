@@ -244,9 +244,7 @@ export function isolateEditorialOccurrenceShot(
   }
   const shotBefore = baseline.shots.find(shot => shot.id === shotId);
   const shotAfter = edited.shots.find(shot => shot.id === shotId);
-  if (!shotBefore || !shotAfter || stableReceiptJson(shotBefore) === stableReceiptJson(shotAfter)) {
-    return edited;
-  }
+  if (!shotBefore || !shotAfter) throw new Error('指定出镜的镜头已不存在。');
   const hasNonTargetChange = changes.some(change =>
     !(change.path[0] && 'field' in change.path[0] && change.path[0].field === 'shots' &&
       change.path[1] && 'id' in change.path[1] && change.path[1].id === shotId));
@@ -254,6 +252,7 @@ export function isolateEditorialOccurrenceShot(
       stableReceiptJson(shotBefore.sharedSceneLink ?? null) !== stableReceiptJson(shotAfter.sharedSceneLink ?? null)) {
     throw new Error('按单次出镜试改暂不支持同时修改其他镜头、共享定义或镜头身份信息。');
   }
+  if (stableReceiptJson(shotBefore) === stableReceiptJson(shotAfter)) return edited;
   const existingSet = edited.shotTakes?.find(set => set.shotId === shotId);
   let targetShot = shotAfter;
   if (occurrence.takeId && occurrence.takeId !== existingSet?.activeId) {
@@ -304,6 +303,7 @@ export function inspectEditorialRangeSupport(
   startFrame: number,
   endFrame: number,
   targetShotId?: string,
+  targetOccurrenceId?: string,
 ): EditorialRangeSupport {
   const videoAssetIds = new Set(audition.assets.filter(asset => asset.kind === 'video').map(asset => asset.id));
   const { spans, durationMs } = editorialClock(audition);
@@ -378,12 +378,9 @@ export function inspectEditorialRangeSupport(
       continue;
     }
     flushBlocked();
-    const touchesTarget = !targetShotId || overlapping.some(span => {
-      const previous = spans[span.index - 1];
-      const inTransition = span.transitionMs > 0 && previous &&
-        frameStartMs < span.startMs + span.transitionMs && frameEndMs > span.startMs;
-      return span.shot.id === targetShotId || (Boolean(inTransition) && previous?.shot.id === targetShotId);
-    });
+    const touchesTarget = overlapping.some(span =>
+      (!targetShotId || span.shot.id === targetShotId) &&
+      (!targetOccurrenceId || span.occurrence?.id === targetOccurrenceId));
     if (usableStart === undefined) {
       usableStart = frame;
       usableHasTarget = touchesTarget;

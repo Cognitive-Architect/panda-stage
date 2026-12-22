@@ -609,6 +609,7 @@ it('isolates edits on a pre-pinned occurrence without affecting unpinned sibling
   const root = path.join(directory, 'story.pandastage');
   const source = buildProject();
   const first = source.shots[0]!, secondId = randomUUID(), videoShotId = randomUUID(), videoId = randomUUID();
+  const repeatedId = randomUUID(), repeatedSequenceId = randomUUID();
   const sequenceId = randomUUID(), dissolveSeqId = randomUUID(), activeTakeId = randomUUID(), altTakeId = randomUUID();
   const appearances = [randomUUID(), randomUUID(), randomUUID()];
   const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
@@ -646,6 +647,11 @@ it('isolates edits on a pre-pinned occurrence without affecting unpinned sibling
         { id: appearances[0], shotId: first.id, sourceInMs: 0, sourceOutMs: 2000 },
         { id: appearances[1], shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
         { id: appearances[2], shotId: first.id, takeId: altTakeId, sourceInMs: 500, sourceOutMs: 2500 },
+      ] },
+      { id: repeatedSequenceId, name: '跨视频重复出场', occurrences: [
+        { id: randomUUID(), shotId: first.id, sourceInMs: 0, sourceOutMs: 1000 },
+        { id: randomUUID(), shotId: videoShotId, sourceInMs: 0, sourceOutMs: 1000 },
+        { id: repeatedId, shotId: first.id, sourceInMs: 0, sourceOutMs: 1000 },
       ] },
       { id: dissolveSeqId, name: '叠化视频', occurrences: [
         { id: randomUUID(), shotId: first.id, sourceInMs: 0, sourceOutMs: 250 },
@@ -750,6 +756,21 @@ it('isolates edits on a pre-pinned occurrence without affecting unpinned sibling
       status: 'completed', playbackAvailable: true, frameIndexes: [0, 1, 2],
       candidates: [{ completedFrames: 3 }, { completedFrames: 3 }],
     });
+
+    const repeated = { ...blockedAction, jobId: randomUUID(), continuous: {
+      editorialSequenceId: repeatedSequenceId, editorialOccurrenceId: repeatedId, startFrame: 0, endFrame: 71,
+    } };
+    await run('rehearsal', { session, action: repeated });
+    await observation.whenSettled(repeated.jobId);
+    const support = (await run('job.status', { jobId: repeated.jobId })).data.editorialSupport;
+    const offers = support.usableRanges.filter((range: { containsTargetShot: boolean }) => range.containsTargetShot);
+    expect(offers).toEqual([{ startFrame: 48, endFrame: 71, containsTargetShot: true }]);
+    const retry = { ...repeated, jobId: randomUUID(), continuous: {
+      ...repeated.continuous, startFrame: offers[0].startFrame, endFrame: offers[0].endFrame,
+    } };
+    await run('rehearsal', { session, action: retry });
+    await observation.whenSettled(retry.jobId);
+    expect((await run('job.status', { jobId: retry.jobId })).data.status).toBe('completed');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     observation.cancelActiveCapture();

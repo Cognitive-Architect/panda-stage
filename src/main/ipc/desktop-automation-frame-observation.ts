@@ -1384,7 +1384,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
         if (editorialReview) assertEditorialReviewRange(audition, action.shotId, editorialReview, startFrame, endFrame);
-        const support = inspectEditorialRangeSupport(audition, startFrame, endFrame, action.shotId);
+        const support = inspectEditorialRangeSupport(audition, startFrame, endFrame, action.shotId, editorialOccurrenceId);
         if (support.blockedRanges.length) initialEditorialSupport = support;
       } catch (error) { return fail('INVALID_REQUEST', error instanceof Error ? error.message : '作品选段不可用。'); }
     }
@@ -1883,7 +1883,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               if (editorialReview && editorial) continuous.editorialPosition =
                 editorialReviewPosition(editorial.audition, action.shotId, editorialReview);
               if (editorial && !batch.editorialSupport?.blockedRanges.length) {
-                const candidateSupport = inspectEditorialRangeSupport(editorial.audition, frameIndexes![0]!, frameIndexes!.at(-1)!, action.shotId);
+                const candidateSupport = inspectEditorialRangeSupport(editorial.audition, frameIndexes![0]!, frameIndexes!.at(-1)!, action.shotId, editorialOccurrenceId);
                 if (candidateSupport.blockedRanges.length) batch.editorialSupport = candidateSupport;
               }
               if (stage === 'prefix' && intermediateCount) {

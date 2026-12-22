@@ -995,6 +995,11 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
       continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96], previewInitialPlayback: true },
     }));
+    const manual = [...details.querySelectorAll('button')].find(b => b.textContent === '跨切连续对照')!;
+    await act(async () => manual.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({ editorialOccurrenceId: secondOcc, startFrame: 96, endFrame: 119 }),
+    }));
     // Manual sequence range accepts 120 frames (0..119).
     const [start, end] = details.querySelectorAll<HTMLInputElement>('input[type=number]');
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
@@ -1008,6 +1013,11 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
       continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
     }));
+    await act(async () => {
+      setValue.call(end, '23'); end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(manual.disabled).toBe(true);
+    expect(host.textContent).toContain('选段需包含所选出镜');
     // Sequence shorter than 5s plays available duration cleanly.
     await render(100);
     const tailBtn = [...details.querySelectorAll('button')].find(b => b.textContent === '连看余段')!;

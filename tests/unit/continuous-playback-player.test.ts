@@ -193,7 +193,7 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
 }
 
 describe('comparisonHtml playback continuity and isolation', () => {
-  it('waits for loadedmetadata before seeking new audio, reuses full WAV on replay, keeps opening frames loaded, and exposes metrics in DOM without globals', async () => {
+  it('rechecks the opening preview seek on loadedmetadata, reuses full WAV on replay, keeps opening frames loaded, and exposes metrics in DOM without globals', async () => {
     const frames = Array.from({ length: 12 }, (_, i) => ({
       frameIndex: i,
       path: `/tmp/out/f${i}.png`,
@@ -211,7 +211,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(player.readMetricsText()).toContain('自打开页：首画面 100 ms · 首声 — · 尾段备齐 — · 重播 — · 已备 12/12 帧');
 
       const play = document.getElementById('play') as HTMLButtonElement;
-      play.click();
+      document.getElementById('play-opening')!.click();
       expect(player.audio.getAttribute('src')).toBe('opening.wav');
       player.audio.triggerMetadata();
       player.audio.resolvePlay();
@@ -296,7 +296,11 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(player.audio.onloadedmetadata).not.toBe(staleMetadata);
       player.audio._readyState = 1;
       player.audio._currentTime = 0;
+      const writes = player.currentTimeWrites.length;
+      const current = player.audio.onloadedmetadata;
       staleMetadata?.call(player.audio, new Event('loadedmetadata'));
+      expect(player.currentTimeWrites).toHaveLength(writes);
+      expect(player.audio.onloadedmetadata).toBe(current);
       expect(player.audio._currentTime).toBe(0);
       // 4) Switch to mute clears src cleanly.
       listen.value = 'mute';
@@ -305,6 +309,84 @@ describe('comparisonHtml playback continuity and isolation', () => {
       player.audio.resolvePlay();
       await Promise.resolve();
       expect(player.audio.dataset.playing).toBeUndefined();
+    } finally {
+      player.cleanup();
+    }
+  });
+
+  it.each(['late', 'cancel', 'seek', 'mute', 'failed'])('queues a single uninterrupted full soundtrack or cancels it: %s', async mode => {
+    const frames = Array.from({ length: 12 }, (_, frameIndex) => ({
+      frameIndex, path: '/tmp/out/f' + frameIndex + '.png', region: null,
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [
+      { label: '原版', audioPath: '/tmp/out/opening.wav', frames },
+    ], undefined, { endFrame: 119 }));
+    try {
+      player.loadAllAssignedImages();
+      const play = document.getElementById('play')!;
+      expect(play.textContent).toBe('整段连播');
+      play.click();
+      expect(play.textContent).toBe('取消等待');
+      player.stepRaf(5400);
+      expect(player.audio.play).not.toHaveBeenCalled();
+      if (mode === 'cancel') play.click();
+      if (mode === 'seek') document.getElementById('seek')!.dispatchEvent(new Event('input'));
+      if (mode === 'mute') {
+        const listen = document.getElementById('listen') as HTMLSelectElement;
+        listen.value = 'mute';
+        listen.dispatchEvent(new Event('change'));
+      }
+      player.deliverTail(mode === 'failed' ? null : { afterFrame: 11, lanes: [{
+        frames: Array.from({ length: 108 }, (_, i) => ({ frameIndex: i + 12, src: 'f' + (i + 12) + '.png', region: null })),
+        audioSrc: 'full.wav',
+      }] });
+      player.loadAllAssignedImages();
+      if (mode !== 'late') {
+        expect(play.textContent).toBe('播放');
+        expect(player.audio.play).not.toHaveBeenCalled();
+        return;
+      }
+      expect(player.audio.getAttribute('src')).toBe('full.wav');
+      player.audio.triggerMetadata();
+      player.audio.resolvePlay();
+      await Promise.resolve();
+      expect(player.audio.currentTime).toBe(0);
+      Object.defineProperty(player.audio, 'duration', { value: 5 });
+      for (let i = 1; i <= 120; i++) {
+        player.audio._currentTime = i / 24 - 0.03;
+        player.stepRaf(1000 / 24 + 0.01);
+      }
+      expect(play.textContent).toBe('暂停');
+      player.audio._currentTime = 5;
+      player.stepRaf(31);
+      expect(play.textContent).toBe('播放');
+      expect(player.audio.play).toHaveBeenCalledTimes(1);
+      expect(player.readMetricsText()).toContain('实显 120 帧 · 跳 0 帧 · 停顿 0 次');
+    } finally {
+      player.cleanup();
+    }
+  });
+
+  it('counts actual buffering and only stamps replay after a successful first start', async () => {
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{
+      label: '原版', audioPath: '/tmp/out/a.wav',
+      frames: [0, 1].map(frameIndex => ({ frameIndex, path: '/tmp/out/' + frameIndex + '.png', region: null })),
+    }]));
+    try {
+      player.loadAllAssignedImages();
+      const play = document.getElementById('play')!;
+      play.click();
+      player.audio.triggerMetadata();
+      player.audio.dispatchEvent(new Event('error'));
+      player.stepRaf(1300);
+      play.click();
+      player.audio.resolvePlay();
+      await Promise.resolve();
+      expect(player.readMetricsText()).toContain('首声 1400 ms · 尾段备齐 0 ms · 重播 —');
+      player.audio.dispatchEvent(new Event('waiting'));
+      player.stepRaf(1000);
+      player.audio.dispatchEvent(new Event('playing'));
+      expect(player.readMetricsText()).toContain('停顿 1 次/1000 ms');
     } finally {
       player.cleanup();
     }
@@ -346,8 +428,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
     const streamed = mountPlayer(streamedHtml);
     try {
       streamed.loadAllAssignedImages();
-      const play = document.getElementById('play') as HTMLButtonElement;
-      play.click();
+      document.getElementById('play-opening')!.click();
       streamed.audio.triggerMetadata();
       streamed.audio.resolvePlay();
       await Promise.resolve();
@@ -443,7 +524,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
     const stalledDir = mountPlayer(streamedHtml);
     try {
       stalledDir.loadAllAssignedImages();
-      const play = document.getElementById('play') as HTMLButtonElement;
+      const play = document.getElementById('play-opening') as HTMLButtonElement;
       const direction = document.getElementById('direction') as HTMLSelectElement;
       play.click();
       stalledDir.audio.triggerMetadata();
@@ -474,6 +555,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       const wrapped = looped.readMetricsText();
       expect(wrapped).toContain('实显 1 帧 · 跳 0 帧');
       expect(wrapped).toContain('上轮 实显 2 帧 · 跳 0 帧');
+      looped.stepRaf(85);
+      expect(looped.readMetricsText()).toContain('实显 1 帧 · 跳 0 帧 · 上轮 实显 1 帧 · 跳 1 帧');
     } finally {
       looped.cleanup();
     }
