@@ -23,6 +23,8 @@ export function PropGroupControl({ snapshot, shot, layer, timeMs, suspended }: {
   const groupId = layer?.source.kind === 'control' ? layer.id : layer?.parentLayerId;
   const members = groupId ? propGroupMembers(shot, groupId) : [];
   const group = members.length ? shot.layers.find(row => row.id === groupId) : undefined;
+  const nameCounts = new Map<string, number>();
+  for (const member of members) nameCounts.set(member.name, (nameCounts.get(member.name) ?? 0) + 1);
   const instance = editorProjectStore.getProjectInstanceId();
   const assets = snapshot.project.assets.filter(row => row.kind === 'image' && !isReservedLayerExpressionAsset(snapshot.project, row.id));
   const live = () => !suspended && shotStore.getCurrentShotId() === shot.id &&
@@ -40,7 +42,7 @@ export function PropGroupControl({ snapshot, shot, layer, timeMs, suspended }: {
         resolveLayerParentBindingAtTime(row, timeMs).parentLayerId !== group.id).length} 件</p>
       <label>定位组员<select value={layer?.id ?? group.id} onChange={event => selectionStore.setSelectedLayerIds([event.target.value])}>
         <option value={group.id}>选择组控制层</option>
-        {members.map(row => <option key={row.id} value={row.id}>{row.name} · {row.id.slice(0, 8)} · {
+        {members.map((row, index) => <option key={row.id} value={row.id}>{row.name}{(nameCounts.get(row.name) ?? 0) > 1 ? ' · 层序 ' + (index + 1) : ''} · {
           resolveLayerParentBindingAtTime(row, timeMs).parentLayerId === group.id ? '组内' : '独立'}</option>)}
       </select></label>
       {layer?.id !== group.id && layer ? <>

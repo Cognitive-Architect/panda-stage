@@ -48,6 +48,10 @@ it('uses actual persistent group selection and one native history entry per cont
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     await draw();
     const member = members[1]!;
+    const options = [...container.querySelectorAll<HTMLSelectElement>('select')[0]!.options].slice(1);
+    expect(options).toHaveLength(99);
+    expect(options.map(option => option.textContent)).toEqual(members.map(row => row.name + ' · 组内'));
+    expect(options.map(option => option.value)).toEqual(members.map(row => row.id));
     await choose(member.id);
     await draw();
     await click('从当前帧独立');
@@ -58,6 +62,22 @@ it('uses actual persistent group selection and one native history entry per cont
     expect(editor.history.getSnapshot().undoCount).toBe(3);
     const result = editor.getEditingSnapshot()!.project.shots.find(row => row.id === shotId)!.layers.find(row => row.id === member.id)!;
     expect(result.parentKeys?.map(row => row.parentLayerId)).toEqual([null,groupId]);
+    // Renaming two entries must keep their internal selection identities while
+    // displaying a creator-readable position in the existing group layer order.
+    const first = members[0]!;
+    editor.updateProject({
+      ...editor.getEditingSnapshot()!.project,
+      shots: editor.getEditingSnapshot()!.project.shots.map(row => row.id === shotId ? {
+        ...row, layers: row.layers.map(candidate => candidate.id === first.id || candidate.id === member.id
+          ? { ...candidate, name: '同名道具' } : candidate),
+      } : row),
+    }, '测试同名');
+    await draw();
+    const duplicateOptions = [...container.querySelectorAll('option')].filter(row => row.value === first.id || row.value === member.id);
+    expect(duplicateOptions.map(row => row.textContent)).toEqual(['同名道具 · 层序 1 · 组内', '同名道具 · 层序 2 · 组内']);
+    expect(duplicateOptions.map(row => row.value)).toEqual([first.id, member.id]);
+    await choose(first.id);
+    expect(selectionStore.getSelectedLayerId()).toBe(first.id);
   } finally {
     await act(async () => root.unmount());
     editor.clear(); container.remove(); vi.unstubAllGlobals();
