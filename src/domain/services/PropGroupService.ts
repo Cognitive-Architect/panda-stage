@@ -57,7 +57,7 @@ export class PropGroupService {
     const memberIds: string[] = [];
     for (let i = 0; i < input.count; i++) {
       const offset = grid(i, input.count, input);
-      const placed = layers.createFromAsset(candidate, shotId, { type: 'asset-image', assetId: input.assetId,
+      const placed = layers.createFromAsset(candidate, shotId, { version: 2, type: 'asset-image', assetId: input.assetId,
         position: { x: input.x + offset.x, y: input.y + offset.y } });
       candidate = layers.updateTransform(placed.project, shotId, placed.layer.id, {
         x: input.x + offset.x, y: input.y + offset.y, scale: input.scale, rotationDeg: 0, flipX: false, opacity: 1 });
