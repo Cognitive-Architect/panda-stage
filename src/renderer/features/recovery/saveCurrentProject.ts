@@ -7,6 +7,7 @@ import type { AutosaveAcknowledgedBaseline } from './buildAutosaveShotUpdate';
 import {
   EditorProjectStore,
   type SaveAcknowledgement,
+  type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 
 export interface ProjectSaveApi {
@@ -26,6 +27,34 @@ export type EditorProjectSaveResult =
       error: Extract<ProjectOperationResponse, { ok: false }>['error'];
       savedRevision: number;
     };
+
+/** A successful disk save and its secondary performance-history write are
+ * independent outcomes. Newer edits must not disappear behind that warning. */
+export function formatProjectSaveFeedback(
+  result: Extract<EditorProjectSaveResult, { ok: true }>,
+  current: EditorProjectSnapshot | null,
+): string {
+  const stale = result.acknowledgement === 'stale';
+  const issues = result.value.savedPerformanceIssues ?? [];
+  const liveRevision = current?.dirty && current.revision > result.savedRevision
+    ? current.revision : undefined;
+  const saved = stale
+    ? `已保存修订 ${result.savedRevision}，${liveRevision !== undefined
+        ? `但编辑器中的修订 ${liveRevision} 仍有未保存更改。`
+        : '但编辑器状态已变化，请核对未保存更改。'}`
+    : issues.length ? '工程已保存。' : '项目已保存。';
+  if (!issues.length) return saved;
+
+  const shots = issues.map(({ shotId, pending, omitted }) => {
+    const name = result.value.project.shots.find(shot => shot.id === shotId)?.name ?? shotId;
+    const details = [...(pending ? [`${pending} 项待补存`] : []), ...(omitted ? [`${omitted} 项不能补存`] : [])];
+    return `${name}（${details.join('，')}）`;
+  });
+  return saved + `旧动作未存下：${shots.join('、')}。` +
+    (issues.some(issue => issue.pending > 0)
+      ? '请到对应镜头的「排练 → 已存动作」查看并补存可重试项。'
+      : '请到对应镜头的「排练 → 已存动作」查看省略项；上次有效记录仍保留。');
+}
 
 export async function saveCurrentProject(
   api: ProjectSaveApi,

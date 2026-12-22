@@ -1,3 +1,4 @@
+import { formatProjectSaveFeedback, saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EventEmitter } from 'node:events';
@@ -497,8 +498,13 @@ it('keeps committed history failures scoped, retries the missing action only, an
     expect(await writer.recordSavedPerformances(path.join(folder, 'not-a-project'), before, next, 999))
       .toEqual([{ shotId: IDS.shot, pending: 0, omitted: 1 }]);
     let saveTime = 1000;
-    const projects = new ProjectService({ onProjectSaved: (target, saved, _revision, context) =>
-      context?.previous && writer.recordSavedPerformances(target, context.previous, saved, saveTime) });
+    let enteredHistory!: () => void, releaseHistory!: () => void;
+    const historyEntered = new Promise<void>(resolve => { enteredHistory = resolve; });
+    const historyReleased = new Promise<void>(resolve => { releaseHistory = resolve; });
+    const projects = new ProjectService({ onProjectSaved: async (target, saved, _revision, context) => {
+      if (saveTime === 2000) { enteredHistory(); await historyReleased; }
+      return context?.previous && writer.recordSavedPerformances(target, context.previous, saved, saveTime);
+    } });
     await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
     expect((await projects.save(root, next)).savedPerformanceIssues).toBeUndefined();
     const base = path.join(folder, 'director-review', (await readdir(path.join(folder, 'director-review')))[0]!);
@@ -510,7 +516,28 @@ it('keeps committed history failures scoped, retries the missing action only, an
     const { rename } = await import('node:fs/promises');
     await rename(base, moved); await writeFile(base, 'blocked');
     saveTime = 2000;
-    expect((await projects.save(root, later)).savedPerformanceIssues).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    // Delay only the post-commit history write: revision 1 is already on disk
+    // while the editor can still continue editing revision 2.
+    const renderer = new EditorProjectStore();
+    renderer.open(root, next);
+    renderer.updateProject(later);
+    const saving = saveCurrentProject({ save: async request => ({ ok: true,
+      value: await projects.save(request.projectRoot, request.project, request.revision) }) }, renderer);
+    await historyEntered;
+    const newest = structuredClone(later);
+    newest.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.y += 17;
+    renderer.updateProject(newest);
+    releaseHistory();
+    const saved = await saving;
+    expect(saved).toMatchObject({ ok: true, savedRevision: 1, acknowledgement: 'stale',
+      value: { savedPerformanceIssues: [{ shotId: IDS.shot, pending: 1, omitted: 0 }] } });
+    if (!saved.ok) throw new Error('Expected committed disk save and failed history write.');
+    const feedback = formatProjectSaveFeedback(saved, renderer.getSnapshot());
+    expect(feedback).toContain('已保存修订 1');
+    expect(feedback).toContain('修订 2 仍有未保存更改');
+    expect(feedback).toContain(later.shots[0]!.name + '（1 项待补存）');
+    expect(renderer.getSnapshot()).toMatchObject({ dirty: true, revision: 2, project: newest });
+    expect(renderer.getSavedProjectSnapshot()?.project).toEqual(saved.value.project);
     expect((await projects.open(root)).project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x).toBe(558);
     expect((await writer.list(before.id, copy, undefined, 20, IDS.shot)).historyIssues).toEqual([]);
     expect(await writer.list(before.id, root, undefined, 20, IDS.shot)).toMatchObject({

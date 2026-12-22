@@ -79,6 +79,7 @@ import {
 } from '../features/recovery/recoveryErrorMessages';
 import {
   saveCurrentProject,
+  formatProjectSaveFeedback,
   type EditorProjectSaveResult,
   type ProjectSaveApi,
 } from '../features/recovery/saveCurrentProject';
@@ -3808,12 +3809,14 @@ export function EditorShell(): React.JSX.Element {
         }
         if (result.acknowledgement === 'stale') {
           setSaveActivity({ phase: 'idle', revision: null });
-          setCloseConfirmStatus(CLOSE_PROJECT_STALE_SAVE_MESSAGE);
+          setCloseConfirmStatus(result.value.savedPerformanceIssues?.length
+            ? formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '请先保存最新修改再关闭。'
+            : CLOSE_PROJECT_STALE_SAVE_MESSAGE);
           return;
         }
         setSaveActivity({ phase: 'idle', revision: null });
         if (result.value.savedPerformanceIssues?.length) {
-          setCloseConfirmStatus('工程已保存，但有旧动作未存下。取消关闭可在对应镜头的「排练 → 已存动作」查看和补存，也可继续关闭。');
+          setCloseConfirmStatus(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '取消关闭可继续处理，也可继续关闭。');
           return;
         }
       }
@@ -4037,10 +4040,7 @@ export function EditorShell(): React.JSX.Element {
       const result = await session.saveCurrentProject();
       if (editorProjectStore.getProjectInstanceId() === instance) {
         setSaveActivity(result.ok ? { phase: 'idle', revision: null } : { phase: 'failed', revision: result.savedRevision });
-        if (result.ok && result.value.savedPerformanceIssues?.length) {
-          const shots = result.value.savedPerformanceIssues.map(({ shotId }) => result.value.project.shots.find(shot => shot.id === shotId)?.name ?? shotId);
-          setStatus(`工程已保存；${shots.join('、')} 有旧动作未存下。${result.value.savedPerformanceIssues.some(row => row.omitted) ? '部分记录不能补存。' : ''}请到对应镜头的「排练 → 已存动作」查看可补存项。`);
-        }
+        if (result.ok) setStatus(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()));
       }
       return result;
     } catch (error) {
@@ -4058,18 +4058,6 @@ export function EditorShell(): React.JSX.Element {
       const result = await saveWithActivity();
       if (!result.ok) {
         setStatus(result.error.message);
-      } else if (result.acknowledgement === 'stale') {
-        if (session.getSnapshot().recoveryCandidate) {
-          await session.redetectRecovery();
-          setSessionSnapshot(session.getSnapshot());
-        }
-        setRecoveryError(null);
-        setRecoveryNotice(null);
-        setPendingRestoreConflict(null);
-        setConfirmingDiscardRecovery(null);
-        if (!result.value.savedPerformanceIssues?.length) setStatus(
-          `已保存修订 ${result.savedRevision}，但编辑器中仍有更新的未保存更改。`,
-        );
       } else {
         if (session.getSnapshot().recoveryCandidate) {
           await session.redetectRecovery();
@@ -4079,7 +4067,6 @@ export function EditorShell(): React.JSX.Element {
         setRecoveryNotice(null);
         setPendingRestoreConflict(null);
         setConfirmingDiscardRecovery(null);
-        if (!result.value.savedPerformanceIssues?.length) setStatus('项目已保存。');
       }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '保存项目失败。');
@@ -4116,8 +4103,10 @@ export function EditorShell(): React.JSX.Element {
         if (before?.dirty && choice === 'save') {
           const result = await saveWithActivity();
           if (!result.ok) throw new Error(result.error.message);
-          if (result.acknowledgement === 'stale') throw new Error(CLOSE_PROJECT_STALE_SAVE_MESSAGE);
-          if (result.value.savedPerformanceIssues?.length) throw new Error('工程已保存，但部分旧动作未存下。已保留当前工程，请在「排练 → 已存动作」查看和补存后再关闭。');
+          if (result.acknowledgement === 'stale') throw new Error(result.value.savedPerformanceIssues?.length
+            ? formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '请先保存最新修改再关闭。'
+            : CLOSE_PROJECT_STALE_SAVE_MESSAGE);
+          if (result.value.savedPerformanceIssues?.length) throw new Error(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '已保留当前工程。');
         }
         check();
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
