@@ -42,39 +42,36 @@ export function registerIpcHandlers(
   const requireMainSender = (event: IpcMainInvokeEvent | IpcMainEvent, channel: string) =>
     assertChannelTrustedSender(event, dependencies.getMainWindow(), channel);
 
+  // A helper can be retired after it sends a frame but before Main handles it.
+  // One-way notifications have no caller to receive a rejection. Drop the
+  // message on a failed sender check, without hiding errors in live handlers.
+  const acceptHiddenNotification = (event: IpcMainEvent, channel: string) => {
+    const target = dependencies.getHiddenWindow(event.sender.id);
+    try {
+      assertChannelTrustedSender(event, target, channel);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const onProbeLoaded = (event: IpcMainEvent, payload: ExportProbeLoaded) => {
-    assertChannelTrustedSender(
-      event,
-      dependencies.getHiddenWindow(event.sender.id),
-      IPC_CHANNELS.EXPORT_PROBE_LOADED,
-    );
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_PROBE_LOADED)) return;
     dependencies.markProbeLoaded(event.sender.id, payload);
   };
   const onFormalLoaded = (event: IpcMainEvent, payload: ExportFormalLoaded) => {
-    assertChannelTrustedSender(
-      event,
-      dependencies.getHiddenWindow(event.sender.id),
-      IPC_CHANNELS.EXPORT_FORMAL_LOADED,
-    );
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_FORMAL_LOADED)) return;
     if (!dependencies.markFormalLoaded) {
       throw new Error('Formal export is unavailable in this window.');
     }
     dependencies.markFormalLoaded(event.sender.id, payload);
   };
   const onFrameReady = (event: IpcMainEvent, payload: ExportFrameTransportReady) => {
-    assertChannelTrustedSender(
-      event,
-      dependencies.getHiddenWindow(event.sender.id),
-      IPC_CHANNELS.EXPORT_FRAME_READY,
-    );
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_FRAME_READY)) return;
     dependencies.markFrameReady(event.sender.id, payload);
   };
   const onFrameFailed = (event: IpcMainEvent, payload: ExportFrameFailed) => {
-    assertChannelTrustedSender(
-      event,
-      dependencies.getHiddenWindow(event.sender.id),
-      IPC_CHANNELS.EXPORT_FRAME_FAILED,
-    );
+    if (!acceptHiddenNotification(event, IPC_CHANNELS.EXPORT_FRAME_FAILED)) return;
     dependencies.markFrameFailed(event.sender.id, payload);
   };
 

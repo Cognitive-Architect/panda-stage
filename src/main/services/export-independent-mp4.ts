@@ -315,6 +315,7 @@ export async function runIndependentMp4<T>(options: {
   idle?: boolean;
   verifiedSegments?: Map<string, string>;
   cacheOwner?: string; cachePlan?: { slotLimit: number; writes: number };
+  drawingWorkers?: () => number;
   layout: Layout[]; directory: string; cacheRoot: string; outputPath: string; profile: Profile;
   adapter: Adapter; fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>; signal: AbortSignal; verifyRoute: () => boolean;
   render: (io: {
@@ -334,6 +335,7 @@ export async function runIndependentMp4<T>(options: {
   let currentIndex = 0;
   let stream: PassThrough | undefined;
   let running: Promise<void> | undefined;
+  let drainingEncoder: Promise<void> | undefined;
   let finishing: Promise<void> | undefined;
   let finishFailure: { stage: FailureStage; error: unknown } | undefined;
   let restored = false;
@@ -365,6 +367,7 @@ export async function runIndependentMp4<T>(options: {
   async function drainPrevious() {
     await finishing;
     finishing = undefined;
+    drainingEncoder = undefined;
     if (finishFailure) {
       stage = finishFailure.stage;
       throw finishFailure.error;
@@ -457,6 +460,14 @@ export async function runIndependentMp4<T>(options: {
         const chunk = layout[currentIndex]!;
         const file = path.join(directory, chunk.name);
         if (!stream) {
+          // The next frame can already draw while the previous segment drains.
+          // With three active windows avoid stacking two x264 working sets.
+          if (drainingEncoder && options.drawingWorkers?.() === 3) {
+            // The decoder check and cache write still run in parallel. Their
+            // errors are observed in order by drainPrevious before joining.
+            await drainingEncoder;
+            assertRoute();
+          }
           const input = new PassThrough({ highWaterMark: 64 * 1024 });
           input.on('error', () => {});
           stream = input;
@@ -472,7 +483,8 @@ export async function runIndependentMp4<T>(options: {
         const destination = cache;
         let pendingStage: FailureStage = '分段渲染与编码';
         stream.end();
-        finishing = running!.then(async () => {
+        drainingEncoder = running!;
+        finishing = drainingEncoder.then(async () => {
           pendingStage = '片段校验';
           const found = await validate(file, chunk);
           if (signature && signature !== found) throw new Error('Independent MP4 segments have different decoder configuration.');
