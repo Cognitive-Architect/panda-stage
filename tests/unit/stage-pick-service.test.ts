@@ -819,6 +819,32 @@ it('rejects reusing an occurrence 1 pickToken to edit occurrence 2 even when bot
   }
 });
 
+it('rejects a direct shot pick after switching the active take without changing the layer or frame', async () => {
+  const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+  const { editorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const { editShotTake } = await import('../../src/domain/services/ShotTakeService');
+  const { project, bagBackId: layerId, tTarget: timeMs } = buildOverlappingScene();
+  const shotId = IDS.shot;
+  editorProjectStore.open('direct-pick.pandastage', project);
+  try {
+    const result = queryDesktopProject(randomUUID(), { kind: 'object', shotId, layerId, timeMs });
+    if (!result.ok) throw new Error(result.message);
+    const { pickToken } = (result.data.object as { pick: { pickToken: StagePickToken } }).pick;
+    const place = (target: typeof project) => applyDesktopLayerKeyframe(target, {
+      name: 'layer.keyframe', shotId, layerId,
+      edit: {
+        kind: 'place-points', anchorLayerId: layerId, expectedPick: pickToken,
+        keys: [{ timeMs, localPoint: { x: 0, y: 0 }, stagePoint: { x: 1110, y: 605 } }],
+      },
+    }, { instanceId: editorProjectStore.getProjectInstanceId() ?? 0 });
+    expect(() => place(project)).not.toThrow();
+    const next = editShotTake(project, shotId, { kind: 'fork', name: '另一版' });
+    expect(() => place(next)).toThrow(/take-changed/);
+  } finally {
+    editorProjectStore.clear();
+  }
+});
+
 it('returns occurrence-scoped static info when object query omits timeMs and disables place-points for screen-space layers', async () => {
   const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
   const { editorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');

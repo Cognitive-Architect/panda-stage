@@ -1,6 +1,6 @@
 import {
   canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
-  LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, targetTracks, verifyStagePickTarget,
+  LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
   type LayerMotionValues, type Project,
 } from '../../domain';
 import { captureSecondShake, planOrdinaryLayerPopShake, planSecondShakeRevision } from '../../domain/ordinary-layer-performance';
@@ -43,7 +43,7 @@ export function applyDesktopLayerKeyframe(
       layerId,
       sequenceId: occurrence?.sequenceId,
       occurrenceId: occurrence?.occurrenceId,
-      takeId: occurrence?.takeId,
+      takeId: stagePickTakeId(project, shotId, occurrence),
       throughCamera,
     };
     if (edit.expectedPick) {
@@ -67,7 +67,7 @@ export function applyDesktopLayerKeyframe(
         timeMs: edit.expectedTimeMs ?? edit.keys[0]!.timeMs,
         sequenceId: edit.sequenceId,
         occurrenceId: edit.occurrenceId,
-        takeId: edit.expectedTakeId,
+        takeId: edit.expectedTakeId ?? baseContext.takeId,
         throughCamera,
       }, { ...baseContext, timeMs: matchedTimeMs });
       if (!verified.valid) {

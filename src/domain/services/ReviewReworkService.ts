@@ -5,11 +5,11 @@ import { effectDriverTime, type EffectCue, type EffectRetimeAudioPolicy } from '
 import type { Project } from '../models/project';
 import type { ReviewMark } from '../models/reviewMark';
 import type { Shot } from '../models/shot';
-import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { editorialClock, editorialView, type EditorialSpan } from '../selectors/editorialClock';
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
-import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { AudioClipService } from './AudioClipService';
-import { planEditorialCueRetime, resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
+import { editingFrameForSource, planEditorialCueRetime, resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { planEffectCueRetime } from './EffectCueRetimeService';
 import { shotTakeOverrides } from './RehearsalChanges';
@@ -209,6 +209,23 @@ function matchCueForMark(shot: Shot, mark: ReviewMark, fps: number, explicitCueI
   return { cue: timed[0]!.cue };
 }
 
+// Keep native clip positions intact. Only the reported delay belongs to the edited sequence.
+function audioDelay(fromMs: number, toMs: number, fps: number, span?: EditorialSpan) {
+  if (!span || span.rate === 1) {
+    return { deltaMs: toMs - fromMs, deltaFrames: frameIndexForTimeMs(toMs, fps) - frameIndexForTimeMs(fromMs, fps) };
+  }
+  const position = (sourceMs: number) => {
+    const frame = editingFrameForSource(span, sourceMs, fps);
+    const sample = exportFrameTimeMs(frame, fps);
+    const ms = sample < span.endMs && editorialSourceTime(span, sample) === sourceMs
+      ? sample : editorialTimeForSource(span, sourceMs);
+    return { frame, ms };
+  };
+  const start = position(fromMs);
+  const end = position(toMs);
+  return { deltaMs: end.ms - start.ms, deltaFrames: end.frame - start.frame };
+}
+
 function validateStandaloneAudioMove(
   project: Project,
   resolvedShot: Shot,
@@ -222,6 +239,7 @@ function validateStandaloneAudioMove(
   readonly cue: EffectCue;
   readonly clip: Shot['audioClips'][number];
   readonly duration: number;
+  readonly span?: EditorialSpan;
   readonly minStartMs: number;
   readonly maxStartMs: number;
 } | {
@@ -249,12 +267,19 @@ function validateStandaloneAudioMove(
     return { ok: false, scope: 'audio', label: clip.name, message: '独立移音的目标时间必须是整数毫秒。' };
   }
   const duration = audioClipDurationMs(clip);
+  let activeSpan: EditorialSpan | undefined;
   let minStartMs = 0;
   let maxStartMs = resolvedShot.durationMs - duration;
   if (occurrence) {
     try {
       const bounds = resolveOccurrenceExclusiveBounds(project, occurrence.sequenceId, occurrence.occurrenceId);
       const { sourceMin, sourceMax, span } = bounds;
+      activeSpan = span;
+      const cueMs = effectDriverTime(resolvedShot, cue.driver);
+      if (cueMs === undefined || cueMs < sourceMin || cueMs >= sourceMax) {
+        return { ok: false, scope: 'occurrence', label: cue.name,
+          message: '关联动作已被剪掉或位于转场重叠处，请从保留该动作的出场移音。' };
+      }
       if (clip.startMs < sourceMin || clip.startMs >= sourceMax || clip.endMs > sourceMax) {
         return {
           ok: false,
@@ -316,7 +341,7 @@ function validateStandaloneAudioMove(
   if (move.startMs === clip.startMs) {
     return { ok: false, scope: 'audio', label: clip.name, message: `声音已在 ${clip.startMs} ms，未产生变化。` };
   }
-  return { ok: true, cue, clip, duration, minStartMs, maxStartMs };
+  return { ok: true, cue, clip, duration, minStartMs, maxStartMs, span: activeSpan };
 }
 
 function buildAdjacentContext(project: Project, shot: Shot, occurrence: StagePickOccurrence | undefined, fromMs: number, toMs: number) {
@@ -562,7 +587,7 @@ function collectIndependentOptions(
     let candidateStartMs = clip.startMs + deltaMs;
     if (occurrenceBounds && occurrenceBounds.span.rate !== 1) {
       const sample = (frame: number) => exportFrameTimeMs(frame, fps);
-      const fromFrame = exportFrameIndexAtOrAfter(editorialTimeForSource(occurrenceBounds.span, clip.startMs), fps);
+      const fromFrame = editingFrameForSource(occurrenceBounds.span, clip.startMs, fps);
       const toFrame = fromFrame + deltaFrames;
       const targetEditorial = sample(toFrame);
       if (toFrame < 0 || targetEditorial < occurrenceBounds.soleStart || targetEditorial >= occurrenceBounds.soleEnd) {
@@ -686,8 +711,7 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
       });
     }
     const { cue, clip } = validation;
-    const deltaMs = startMs - clip.startMs;
-    const deltaFrames = frameIndexForTimeMs(startMs, fps) - frameIndexForTimeMs(clip.startMs, fps);
+    const { deltaMs, deltaFrames } = audioDelay(clip.startMs, startMs, fps, validation.span);
     const adjacentContext = buildAdjacentContext(project, resolvedShot, occurrence, clip.startMs, startMs);
     const preserved = buildPreservedItems(project, resolvedShot, cue, layerId, occurrence, undefined, clipId);
     try {
@@ -718,8 +742,6 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
           },
         );
       }
-      const actualDeltaMs = movedClip.startMs - clip.startMs;
-      const actualDeltaFrames = frameIndexForTimeMs(movedClip.startMs, fps) - frameIndexForTimeMs(clip.startMs, fps);
       const manualLandingPreserved = checkWorldLandingPreserved(
         project, resolvedShot, mark.timeMs, moved.project, updatedShot, mark.timeMs, layerId,
       );
@@ -732,8 +754,8 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         occurrence,
         cueId: cue.id,
         fps,
-        deltaFrames: actualDeltaFrames,
-        deltaMs: actualDeltaMs,
+        deltaFrames,
+        deltaMs,
         fromMs: clip.startMs,
         toMs: movedClip.startMs,
         ...(moved.takeId ? { takeId: moved.takeId } : {}),
@@ -859,7 +881,7 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         ...common,
         fromMs: editorial.receipt.fromMs,
         toMs: editorial.receipt.toMs,
-        deltaMs: editorial.receipt.toMs - editorial.receipt.fromMs,
+        deltaMs: exportFrameTimeMs(editorial.receipt.toFrame, fps) - exportFrameTimeMs(editorial.receipt.fromFrame, fps),
         takeId: editorial.takeId,
         status: manualLandingPreserved ? 'ready' : 'blocked',
         manualLandingPreserved,
@@ -904,14 +926,15 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
   }
 
   if (rawToMs < 0 || rawToMs > resolvedShot.durationMs) {
-    const maxEarlyFrames = onGrid
-      ? baseFrame
-      : Math.max(0, Math.floor((fromMs * fps) / 1_000));
-    const maxEndMs = lastValidFrameTime(resolvedShot.durationMs, fps);
-    const maxLateFrames = Math.max(0, frameIndexForTimeMs(maxEndMs, fps) - baseFrame);
+    // Off-grid cues move by rounded frame durations relative to their original time.
+    const earlyMs = lastValidFrameTime(fromMs, fps);
+    const maxEarlyFrames = frameIndexForTimeMs(earlyMs, fps);
+    const originMs = onGrid ? 0 : fromMs;
+    const lateMs = lastValidFrameTime(resolvedShot.durationMs - originMs, fps);
+    const maxLateFrames = frameIndexForTimeMs(lateMs, fps) - (onGrid ? baseFrame : 0);
     const hint = rawToMs < 0
-      ? `最多可提前 ${maxEarlyFrames} 帧至 0 ms`
-      : `最多可延后 ${maxLateFrames} 帧至 ${maxEndMs} ms`;
+      ? `最多可提前 ${maxEarlyFrames} 帧至 ${fromMs - earlyMs} ms`
+      : `最多可延后 ${maxLateFrames} 帧至 ${originMs + lateMs} ms`;
     return baseBlocked(
       `目标时间 ${rawToMs} ms 超出镜头范围 [0, ${resolvedShot.durationMs}] ms；${hint}。`,
       'cue',

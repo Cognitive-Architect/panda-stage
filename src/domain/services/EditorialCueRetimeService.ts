@@ -47,6 +47,16 @@ export function resolveOccurrenceExclusiveBounds(project: Project, sequenceId: s
   return { sequence, clock, span, picked, original, existing, soleStart, soleEnd, sourceMin, sourceMax };
 }
 
+/** Find the first editing frame that samples this source time, including millisecond rounding. */
+export function editingFrameForSource(span: EditorialSpan, sourceMs: number, fps: number) {
+  const sample = (frame: number) => exportFrameTimeMs(frame, fps);
+  const sourceAt = (frame: number) => editorialSourceTime(span, sample(frame));
+  let frame = exportFrameIndexAtOrAfter(editorialTimeForSource(span, sourceMs), fps);
+  while (frame > 0 && sample(frame - 1) >= span.startMs && sourceAt(frame - 1) >= sourceMs) frame--;
+  while (sample(frame) < span.endMs && sourceAt(frame) < sourceMs) frame++;
+  return frame;
+}
+
 export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID()) {
   const { sequence, clock, span, picked, original, existing, soleStart, soleEnd, sourceMin, sourceMax } =
     resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
@@ -60,10 +70,7 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   const sourceAt = (frame: number) => editorialSourceTime(span, sample(frame));
   const sole = (frame: number) => frame >= 0 && sample(frame) >= span.startMs && sample(frame) < span.endMs &&
     !clock.spans.some(other => other !== span && sample(frame) >= other.startMs && sample(frame) < other.endMs);
-  let fromFrame = exportFrameIndexAtOrAfter(editorialTimeForSource(span, fromMs), project.fps);
-  // Millisecond rounding in the native source clock can move a boundary across a nominal sample.
-  while (fromFrame > 0 && sample(fromFrame - 1) >= span.startMs && sourceAt(fromFrame - 1) >= fromMs) fromFrame--;
-  while (sample(fromFrame) < span.endMs && sourceAt(fromFrame) < fromMs) fromFrame++;
+  const fromFrame = editingFrameForSource(span, fromMs, project.fps);
   const toFrame = fromFrame + input.deltaFrames;
   if (!sole(fromFrame) || !sole(toFrame)) throw new Error('成片帧越过切点或落在转场重叠内；原演法保留。');
   const toMs = sourceAt(toFrame);

@@ -619,6 +619,73 @@ it('rejects standalone audio moves outside occurrence trim, unrelated clips, and
   expect(wrongCue.conflicts[0]?.message).toContain('不属于当前批注目标图层');
 });
 
+it('rejects a trimmed-out cue even when its delayed sound is still in the occurrence', () => {
+  const f = buildDelayedBagProject();
+  const location = { sequenceId: randomUUID(), occurrenceId: randomUUID() };
+  const project = ProjectSchema.parse({
+    ...f.project,
+    activeEditorialSequenceId: location.sequenceId,
+    editorialSequences: [{ id: location.sequenceId, name: '剪掉落地动作', occurrences: [
+      { id: location.occurrenceId, shotId: IDS.shot, sourceInMs: 550, sourceOutMs: 1500 },
+    ] }],
+    shots: f.project.shots.map(shot => ({
+      ...shot,
+      audioClips: shot.audioClips.map(clip => clip.id === f.landingClipId
+        ? { ...clip, startMs: 600, endMs: 720 } : clip),
+    })),
+  });
+  const input = { shotId: IDS.shot, markId: f.markId, location };
+  expect(planReviewDelayRework(project, input).independentOptions).toEqual([]);
+  const direct = planReviewDelayRework(project, {
+    ...input, standaloneAudioMove: { clipId: f.landingClipId, startMs: 725 },
+  });
+  expect(direct.status).toBe('blocked');
+  expect(direct.project).toBe(project);
+});
+
+it.each([[2, 750], [0.5, 563]])('reports three editing frames when moving only the sound at %sx', (rate, startMs) => {
+  const f = buildDelayedBagProject();
+  const location = { sequenceId: randomUUID(), occurrenceId: randomUUID() };
+  const project = ProjectSchema.parse({
+    ...f.project,
+    activeEditorialSequenceId: location.sequenceId,
+    editorialSequences: [{ id: location.sequenceId, name: '变速出场', occurrences: [
+      { id: location.occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000, rate },
+    ] }],
+  });
+  const input = { shotId: IDS.shot, markId: f.markId, location };
+  if (rate === 2) {
+    expect(planReviewDelayRework(project, input)).toMatchObject({ status: 'ready', deltaFrames: 3, deltaMs: 125 });
+  }
+  const locked = { ...project, shots: project.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === f.bagId ? { ...layer, locked: true } : layer),
+  })) };
+  const option = planReviewDelayRework(locked, input).independentOptions.find(o => o.standaloneAudioMove);
+  expect(option?.standaloneAudioMove).toEqual({ clipId: f.landingClipId, startMs });
+  const receipt = planReviewDelayRework(locked, { ...input, standaloneAudioMove: option!.standaloneAudioMove });
+  expect(receipt).toMatchObject({ status: 'ready', deltaFrames: 3, deltaMs: 125, fromMs: 500, toMs: startMs });
+});
+
+it('reports reachable bounds in both directions for a cue between frame boundaries', () => {
+  const f = buildDelayedBagProject();
+  const project = ProjectSchema.parse({
+    ...f.project,
+    shots: f.project.shots.map(shot => shot.id !== IDS.shot ? shot : {
+      ...shot,
+      timelineMarkers: shot.timelineMarkers?.map(marker => ({ ...marker, timeMs: 510 })),
+      effectCues: shot.effectCues?.map(cue => ({ ...cue, lastDriverMs: 510 })),
+      layers: shot.layers.map(layer => layer.id === f.bagId ? { ...layer, shotMotion: undefined } : layer),
+      audioClips: shot.audioClips.map(clip => clip.id === f.landingClipId
+        ? { ...clip, startMs: 510, endMs: 530 } : clip),
+    }),
+  });
+  const move = (deltaFrames: number) => planReviewDelayRework(project, { shotId: IDS.shot, markId: f.markId, deltaFrames });
+  expect(move(36).conflicts[0]?.message).toContain('最多可延后 35 帧至 1968 ms');
+  expect(move(35)).toMatchObject({ status: 'ready', toMs: 1968 });
+  expect(move(-13).conflicts[0]?.message).toContain('最多可提前 12 帧至 10 ms');
+  expect(move(-12)).toMatchObject({ status: 'ready', toMs: 10 });
+});
+
 it('rejects out-of-range frame shifts and clamped standalone audio moves with feasible ranges', () => {
   const fixture = buildDelayedBagProject();
   // Remove bag motion track (keeping marker & sound) and ask for -15 frames from frame 12 (500 ms).

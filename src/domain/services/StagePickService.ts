@@ -133,9 +133,13 @@ export type StagePickVerifyReason =
   | 'camera-mode-changed'
   | 'layer-missing';
 
+export function stagePickTakeId(project: Project, shotId: string, occurrence?: Pick<StagePickOccurrence, 'takeId'>) {
+  return occurrence?.takeId ?? project.shotTakes?.find(set => set.shotId === shotId)?.activeId;
+}
+
 /** Build a stable StagePickToken for automation queries and stale-target verification. */
 export function buildStagePickToken(input: {
-  readonly projectId: string;
+  readonly project: Project;
   readonly instanceId: number;
   readonly shotId: string;
   readonly layerId: string;
@@ -143,8 +147,9 @@ export function buildStagePickToken(input: {
   readonly throughCamera: boolean;
   readonly occurrence?: Pick<StagePickOccurrence, 'sequenceId' | 'occurrenceId' | 'takeId'>;
 }): StagePickToken {
+  const takeId = stagePickTakeId(input.project, input.shotId, input.occurrence);
   return {
-    projectId: input.projectId,
+    projectId: input.project.id,
     instanceId: input.instanceId,
     shotId: input.shotId,
     layerId: input.layerId,
@@ -152,8 +157,8 @@ export function buildStagePickToken(input: {
     ...(input.occurrence ? {
       sequenceId: input.occurrence.sequenceId,
       occurrenceId: input.occurrence.occurrenceId,
-      ...(input.occurrence.takeId ? { takeId: input.occurrence.takeId } : {}),
     } : {}),
+    ...(takeId ? { takeId } : {}),
     throughCamera: input.throughCamera,
   };
 }
@@ -718,7 +723,7 @@ export function verifyStagePickTarget(
       sequenceId: token.sequenceId,
       occurrenceId: token.occurrenceId,
     });
-    if ((occurrence?.takeId ?? undefined) !== (token.takeId ?? undefined)) {
+    if (stagePickTakeId(project, token.shotId, occurrence) !== token.takeId) {
       return { valid: false, reason: 'take-changed' };
     }
     if (!shot.layers.some((layer) => layer.id === token.layerId)) {

@@ -444,7 +444,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
         const items = result.items.map(item => ({
           ...item,
           pickToken: buildStagePickToken({
-            projectId: project.id,
+            project,
             instanceId,
             shotId: result.shotId,
             layerId: item.layerId,
@@ -792,7 +792,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     });
     const instanceId = editorProjectStore.getProjectInstanceId() ?? 0;
     const pickToken = buildStagePickToken({
-      projectId: project.id,
+      project,
       instanceId,
       shotId: shot.id,
       layerId: resolvedLayer.id,
