@@ -59,29 +59,37 @@ it('requires an exact chosen copy and rejects a stale candidate or newly occupie
   try {
     const root = path.join(dir, 'work.pandastage'), source = path.join(dir, 'source');
     await mkdir(path.join(root, 'assets'), { recursive: true });
-    await mkdir(source);
+    await mkdir(path.join(source, 'z-copy'), { recursive: true });
+    await mkdir(path.join(source, 'a-copy'), { recursive: true });
     const project = buildProject();
     project.assets.forEach(asset => { asset.relativePath = `assets/${asset.relativePath}`; });
     const first = project.assets[0]!, second = project.assets[1]!, existing = project.assets[2]!;
+    first.relativePath = 'assets/first.png';
     first.sha256 = hash('original-first'); second.sha256 = hash('original-second');
     await writeFile(path.join(root, existing.relativePath), 'present');
     await writeFile(path.join(root, 'project.json'), JSON.stringify(project));
-    await writeFile(path.join(source, 'first.png'), 'original-first');
-    await writeFile(path.join(source, 'duplicate.png'), 'original-first');
+    await writeFile(path.join(source, 'first.png'), 'wrong-first');
+    await writeFile(path.join(source, 'z-copy', 'first.png'), 'original-first');
+    await writeFile(path.join(source, 'a-copy', 'first.png'), 'original-first');
     await writeFile(path.join(source, 'second.png'), 'original-second');
     const projects = new ProjectService();
     const service = new AssetFolderRelinkService(projects, () => ({ project, revision: 3, openInstanceId: 1 }));
     const scope = { projectRoot: root, projectId: project.id, revision: 3, openInstanceId: 1 };
     const preview = await service.plan(scope, source);
     if (!preview.ok) throw Error(preview.message);
-    expect(preview.rows.map(row => row.status)).toEqual(['ambiguous', 'matched']);
-    expect((await service.apply({ ...scope, openInstanceId: 2, token: preview.token, choices: [] })).ok).toBe(false);
-    expect((await service.apply({ ...scope, token: preview.token, choices: [{ assetId: first.id, candidateId: preview.rows[1]!.candidates[0]!.id }] })).ok).toBe(false);
-    const selected = preview.rows[0]!.candidates.find(row => row.label === 'first.png')!;
+    expect(preview.rows.map(row => row.status)).toEqual(['matched', 'matched']);
+    expect(preview.rows[0]!.sameNameConflicts).toBe(1);
+    expect(preview.rows[0]!.candidates.map(row => row.label)).toEqual([path.join('a-copy', 'first.png'), path.join('z-copy', 'first.png')]);
+    const repeated = await service.plan(scope, source);
+    if (!repeated.ok) throw Error(repeated.message);
+    expect(repeated.rows[0]!.candidates.map(row => row.label)).toEqual(preview.rows[0]!.candidates.map(row => row.label));
+    expect((await service.apply({ ...scope, openInstanceId: 2, token: repeated.token, choices: [] })).ok).toBe(false);
+    expect((await service.apply({ ...scope, token: repeated.token, choices: [{ assetId: first.id, candidateId: repeated.rows[1]!.candidates[0]!.id }] })).ok).toBe(false);
+    const selected = repeated.rows[0]!.candidates[0]!;
     await writeFile(path.join(source, selected.label), 'changed-after-preview');
     await writeFile(path.join(root, second.relativePath), 'newly-occupied');
-    const result = await service.apply({ ...scope, token: preview.token, choices: [{ assetId: first.id, candidateId: selected.id },
-      { assetId: second.id, candidateId: preview.rows[1]!.candidates[0]!.id }] });
+    const result = await service.apply({ ...scope, token: repeated.token, choices: [{ assetId: first.id, candidateId: selected.id },
+      { assetId: second.id, candidateId: repeated.rows[1]!.candidates[0]!.id }] });
     expect(result.ok && result.rows.map(row => row.status)).toEqual(['unavailable', 'unavailable']);
     await expect(readFile(path.join(root, first.relativePath))).rejects.toThrow();
     expect(await readFile(path.join(root, second.relativePath), 'utf8')).toBe('newly-occupied');

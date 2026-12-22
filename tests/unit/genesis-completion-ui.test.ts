@@ -58,14 +58,14 @@ it('previews an explicitly selected visual without a write and confirms it alone
   expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
 });
 
-it('shows confirmed matches and ambiguous files, only restoring selected known originals after approval', async () => {
+it('defaults to exact matching copies, while allowing source changes and cancellation before restoring', async () => {
   const project = buildProject();
   editorProjectStore.open('/test/relink', project);
   const snapshot = editorProjectStore.getSnapshot()!;
   const first = crypto.randomUUID(), second = crypto.randomUUID(), third = crypto.randomUUID(), token = crypto.randomUUID();
   const planFolderRelink = vi.fn(async () => ({ ok: true as const, token, scanLimited: false, rows: [
     { assetId: IDS.assetBg, name: '背景', status: 'matched' as const, candidates: [{ id: first, label: 'bg.png' }], sameNameConflicts: 1 },
-    { assetId: IDS.assetChar, name: '手型', status: 'ambiguous' as const, candidates: [{ id: second, label: 'a.png' }, { id: third, label: 'b.png' }], sameNameConflicts: 0 },
+    { assetId: IDS.assetChar, name: '手型', status: 'matched' as const, candidates: [{ id: second, label: 'a.png' }, { id: third, label: 'b.png' }], sameNameConflicts: 0 },
   ] }));
   const applyFolderRelink = vi.fn(async () => ({ ok: true as const, rows: [{ assetId: IDS.assetBg, status: 'restored' as const }] }));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -82,11 +82,18 @@ it('shows confirmed matches and ambiguous files, only restoring selected known o
   });
   await click('完善素材'); await click('从目录重连缺失素材');
   expect(element.textContent).toContain('同名不同内容');
-  expect(element.textContent).toContain('多个原文件副本');
+  expect(element.textContent).toContain('多个内容一致的原文件副本，已默认匹配');
+  const hand = () => element.querySelector<HTMLSelectElement>('select[aria-label="手型的原文件"]')!;
+  expect(hand().value).toBe(second);
   expect(applyFolderRelink).not.toHaveBeenCalled();
   await click('取消重连');
   expect(applyFolderRelink).not.toHaveBeenCalled();
-  await click('从目录重连缺失素材'); await click('确认重连所选素材');
-  expect(applyFolderRelink).toHaveBeenCalledWith(expect.objectContaining({ token, choices: [{ assetId: IDS.assetBg, candidateId: first }] }));
+  await click('从目录重连缺失素材');
+  expect(hand().value).toBe(second);
+  await act(async () => { hand().value = third; hand().dispatchEvent(new Event('change', { bubbles: true })); });
+  const bg = element.querySelector<HTMLSelectElement>('select[aria-label="背景的原文件"]')!;
+  await act(async () => { bg.value = ''; bg.dispatchEvent(new Event('change', { bubbles: true })); });
+  await click('确认重连所选素材');
+  expect(applyFolderRelink).toHaveBeenCalledWith(expect.objectContaining({ token, choices: [{ assetId: IDS.assetChar, candidateId: third }] }));
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
 });

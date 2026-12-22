@@ -144,11 +144,18 @@ export class AssetFolderRelinkService {
     for (const row of rows) {
       const asset = assets.get(row.assetId);
       if (!asset) continue;
-      const matching = [...candidates.values()].filter(candidate => candidate.hash === asset.sha256);
       const name = path.basename(asset.relativePath).toLowerCase();
+      // Every exact digest match is an interchangeable copy. Prefer the original
+      // basename, then a stable relative-path order rather than directory traversal.
+      const matching = [...candidates.values()].filter(candidate => candidate.hash === asset.sha256).sort((a, b) => {
+        const sameName = (candidate: Candidate) => path.basename(candidate.filename).toLowerCase() === name;
+        const byName = Number(sameName(b)) - Number(sameName(a));
+        const left = a.label.replaceAll('\\', '/'), right = b.label.replaceAll('\\', '/');
+        return byName || (left < right ? -1 : left > right ? 1 : 0);
+      });
       row.sameNameConflicts = asset.sha256 ? Math.max(0, (names.get(name) ?? 0) - matching.filter(candidate => path.basename(candidate.filename).toLowerCase() === name).length) : 0;
       row.candidates = matching.map(({ id, label }) => ({ id, label }));
-      if (asset.sha256) row.status = matching.length === 1 ? 'matched' : matching.length > 1 ? 'ambiguous' : row.sameNameConflicts ? 'conflict' : 'missing';
+      if (asset.sha256) row.status = matching.length ? 'matched' : row.sameNameConflicts ? 'conflict' : 'missing';
     }
     if (!this.current(scope)) return { ok: false, message: '工程已变化，请重新检查。' };
     const token = randomUUID();

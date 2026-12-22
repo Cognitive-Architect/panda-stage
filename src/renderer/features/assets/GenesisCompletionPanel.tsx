@@ -122,7 +122,7 @@ export function GenesisCompletionPanel() {
           {currentRelink.plan.scanLimited && <p role="status">目录检查未覆盖所有文件（范围上限或文件不可读），未匹配项可以分目录再检查。</p>}
           {!currentRelink.plan.rows.length && <p>没有需要从目录恢复的已保存素材。</p>}
           {!!currentRelink.plan.rows.length && <ul className="genesis-completion-items">{currentRelink.plan.rows.map(row => <li key={row.assetId}>
-            <strong>{row.name}</strong> <small>{row.status === 'matched' ? '原文件已匹配' : row.status === 'ambiguous' ? '多个原文件副本' : row.status === 'conflict' ? '同名文件内容不符' : row.status === 'unverified' ? '原始指纹或共用路径待核实' : '未找到原文件'}</small>
+            <strong>{row.name}</strong> <small>{row.status === 'matched' ? (row.candidates.length > 1 ? '多个内容一致的原文件副本，已默认匹配' : '原文件已匹配') : row.status === 'ambiguous' ? '多个原文件副本' : row.status === 'conflict' ? '同名文件内容不符' : row.status === 'unverified' ? '原始指纹或共用路径待核实' : '未找到原文件'}</small>
             {row.sameNameConflicts > 0 && <p>有 {row.sameNameConflicts} 个同名不同内容的文件，未采用。</p>}
             {row.candidates.length > 0 && <select aria-label={`${row.name}的原文件`} disabled={busy} value={currentRelink.choices[row.assetId] ?? ''}
               onChange={event => setRelink(previous => previous && { ...previous, choices: { ...previous.choices, [row.assetId]: event.target.value } })}>
