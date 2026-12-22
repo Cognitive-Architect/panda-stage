@@ -7,6 +7,7 @@ import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { reviewPosition } from '../../domain/services/ReviewMarkService';
+import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
 import { inspectProductionCheck } from '../../domain/scene/productionCheck';
 import { readDesktopActionRecipe } from './desktopAutomationReusableResource';
@@ -31,7 +32,6 @@ import { sameAnimationTarget } from '../../domain/models/animationCore';
 import { DEFAULT_EXPORT_PREFERENCES } from '../../domain/models/exportPreferences';
 import { createProductionCastingSearch } from '../../domain/scene/productionCastingCandidates';
 import { inspectProductionSceneNeeds } from '../../domain/scene/productionSceneNeeds';
-import { prepareShotCamera } from '../../domain/shot-camera';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { isDesktopAutomationPaused } from './desktopAutomationPause';
@@ -428,6 +428,36 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     case 'bone-motion':
       try { return ok(readNodeMotion(project, target)); }
       catch (error) { return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : 'Node unavailable.' }; }
+    case 'stage-pick': {
+      try {
+        const throughCamera = target.throughCamera ?? true;
+        const result = resolveStagePickStack({
+          project,
+          shotId: target.shotId,
+          timeMs: target.timeMs,
+          point: target.point,
+          throughCamera,
+          location: { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId },
+          includeBackground: target.includeBackground,
+        });
+        const instanceId = editorProjectStore.getProjectInstanceId() ?? 0;
+        const items = result.items.map(item => ({
+          ...item,
+          pickToken: buildStagePickToken({
+            project,
+            instanceId,
+            shotId: result.shotId,
+            layerId: item.layerId,
+            timeMs: result.timeMs,
+            throughCamera,
+            occurrence: item.occurrence,
+          }),
+        }));
+        return ok({ ...result, items });
+      } catch (error) {
+        return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : '无法定位舞台点选对象。' };
+      }
+    }
     case 'review-marks': {
       const shot = project.shots.find(row => row.id === target.shotId);
       if (!shot) return { ok: false, code: 'NOT_FOUND', message: '找不到批注所属镜头。' };
@@ -711,24 +741,108 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
     return ok({ shotId: shot.id, layerId: layer.id, timeDomain: 'shot-local', trackTarget: track.target, property,
       ...projectPage(keys, target, key => String(key.timeMs), key => key) });
   }
-  const { id, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = layer;
-  const object = { id, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
-    authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
-    motionTrackCount: layer.shotMotion?.tracks.length ?? 0,
-    ...(source.kind === 'animation' ? { animationPlayback: layer.animationPlayback, startTimeMs: layer.startTimeMs,
-      animationFirstFrame: layer.animationFirstFrame, animationSourceRange: layer.animationSourceRange } : {}) };
-  if (target.timeMs === undefined) return ok({ shotId: shot.id, object });
+  const staticObjectFields = (entry: typeof layer) => {
+    const { id: entryId, name, source, parentLayerId, visualPlaceholder, x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, locked } = entry;
+    return {
+      id: entryId, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
+      authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
+      motionTrackCount: entry.shotMotion?.tracks.length ?? 0,
+      ...(source.kind === 'animation' ? {
+        animationPlayback: entry.animationPlayback, startTimeMs: entry.startTimeMs,
+        animationFirstFrame: entry.animationFirstFrame, animationSourceRange: entry.animationSourceRange,
+      } : {}),
+    };
+  };
+  const { id } = layer;
+  if (target.timeMs === undefined) {
+    if (target.sequenceId || target.occurrenceId) {
+      try {
+        const { shot: resolvedShot, occurrence } = resolveStagePickOccurrence(project, shot.id, {
+          sequenceId: target.sequenceId,
+          occurrenceId: target.occurrenceId,
+        });
+        const resolvedLayer = resolvedShot.layers.find(row => row.id === id);
+        if (!resolvedLayer) {
+          return { ok: false, code: 'NOT_FOUND', message: '指定出镜的演法中找不到该图层。' };
+        }
+        return ok({
+          shotId: shot.id,
+          object: {
+            ...staticObjectFields(resolvedLayer),
+            ...(occurrence ? { occurrence } : {}),
+            missingTimeMs: true,
+            note: '未提供 timeMs，仅返回该出场的静态图层信息；如需评估落点、矩阵与可编辑性请传 timeMs。',
+          },
+        });
+      } catch (error) {
+        return { ok: false, code: 'NOT_FOUND', message: error instanceof Error ? error.message : '无法定位指定出场。' };
+      }
+    }
+    return ok({ shotId: shot.id, object: staticObjectFields(layer) });
+  }
   try {
-    const evaluated = evaluatePreparedShotObjectAtTime(prepareShotCached(project, shot), id, target.timeMs);
-    if (!evaluated) return { ok: false, code: 'NOT_FOUND', message: 'Object not found in the evaluated Shot.' };
-    const { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, characterBonePose,
-      effectiveCameraSpace, assetId } = evaluated.layer;
-    const { timeMs } = evaluated;
-    return ok({ shotId: shot.id, object: { ...object, timeDomain: 'shot-local', timeMs,
-      evaluated: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible, currentExpressionId, assetId,
-        ...(characterBonePose ? { characterBonePose } : {}), cameraSpace: effectiveCameraSpace ?? 'world' } },
-    camera: prepareShotCamera(project, shot, 'static')(timeMs) ?? null });
-  } catch {
-    return { ok: false, code: 'COMMAND_FAILED', message: 'Could not evaluate the requested Shot and time.' };
+    const throughCamera = target.throughCamera ?? true;
+    const { layer: resolvedLayer, evaluated, camera, description: pickInfo } = describeStageLayerTarget({
+      project,
+      shotId: shot.id,
+      layerId: id,
+      timeMs: target.timeMs,
+      throughCamera,
+      location: { sequenceId: target.sequenceId, occurrenceId: target.occurrenceId },
+    });
+    const instanceId = editorProjectStore.getProjectInstanceId() ?? 0;
+    const pickToken = buildStagePickToken({
+      project,
+      instanceId,
+      shotId: shot.id,
+      layerId: resolvedLayer.id,
+      timeMs: target.timeMs,
+      throughCamera,
+      occurrence: pickInfo.occurrence,
+    });
+    const { x: ex, y: ey, scaleX: esx, scaleY: esy, rotationDeg: erot, flipX: eflip, opacity: eop, visible: evis,
+      currentExpressionId, characterBonePose, effectiveCameraSpace, assetId } = evaluated;
+    const resolvedSource = resolvedLayer.source;
+    return ok({ shotId: shot.id, object: {
+      id: resolvedLayer.id,
+      name: resolvedLayer.name,
+      source: resolvedSource,
+      parentLayerId: resolvedLayer.parentLayerId ?? null,
+      placeholder: resolvedLayer.visualPlaceholder === true,
+      locked: resolvedLayer.locked,
+      motionTrackCount: resolvedLayer.shotMotion?.tracks.length ?? 0,
+      ...(resolvedSource.kind === 'animation' ? {
+        animationPlayback: resolvedLayer.animationPlayback,
+        startTimeMs: resolvedLayer.startTimeMs,
+        animationFirstFrame: resolvedLayer.animationFirstFrame,
+        animationSourceRange: resolvedLayer.animationSourceRange,
+      } : {}),
+      authored: {
+        x: resolvedLayer.x, y: resolvedLayer.y, scaleX: resolvedLayer.scaleX, scaleY: resolvedLayer.scaleY,
+        rotationDeg: resolvedLayer.rotationDeg, flipX: resolvedLayer.flipX, opacity: resolvedLayer.opacity, visible: resolvedLayer.visible,
+      },
+      timeDomain: 'shot-local', timeMs: target.timeMs,
+      evaluated: { x: ex, y: ey, scaleX: esx, scaleY: esy, rotationDeg: erot, flipX: eflip, opacity: eop, visible: evis,
+        currentExpressionId, assetId, ...(characterBonePose ? { characterBonePose } : {}),
+        cameraSpace: effectiveCameraSpace ?? 'world' },
+      pick: {
+        frame: pickInfo.frame,
+        duplicateNameCount: pickInfo.duplicateNameCount,
+        ...(pickInfo.occurrence ? { occurrence: pickInfo.occurrence } : {}),
+        parentSpaceUnavailable: pickInfo.parentSpaceUnavailable,
+        worldMatrix: pickInfo.worldMatrix,
+        parentSpace: pickInfo.parentSpace,
+        editablePivot: pickInfo.editablePivot,
+        editable: pickInfo.editable,
+        blockedReasons: pickInfo.blockedReasons,
+        missingAssetIds: pickInfo.missingAssetIds,
+        availableEdits: pickInfo.availableEdits,
+        editableAlternatives: pickInfo.editableAlternatives,
+        pickToken,
+      } },
+    camera: camera ?? null });
+  } catch (error) {
+    return { ok: false, code: 'COMMAND_FAILED',
+      message: error instanceof Error ? error.message : 'Could not evaluate the requested Shot and time.' };
   }
 }

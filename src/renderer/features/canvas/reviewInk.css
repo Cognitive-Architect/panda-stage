@@ -62,3 +62,62 @@
   border-radius: 50%;
   background: var(--ui-color-action-primary);
 }
+.canvas-review-rework {
+  position: absolute;
+  z-index: 6;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100% - 56px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--ui-radius-medium);
+  background: var(--ui-color-surface-overlay);
+  border: 1px solid var(--ui-color-border);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 40%);
+  color: var(--ui-color-text-primary);
+  font-size: 12px;
+}
+.canvas-review-rework-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.canvas-review-rework-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.canvas-review-rework-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.canvas-review-rework-line {
+  margin: 0;
+  color: var(--ui-color-text-secondary);
+  line-height: 1.4;
+}
+.canvas-review-rework-line span {
+  color: var(--ui-color-text-primary);
+}
+.canvas-review-rework-conflict {
+  margin: 0;
+  color: var(--ui-color-error-text);
+  line-height: 1.4;
+}
+.canvas-review-rework-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}

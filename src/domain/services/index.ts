@@ -46,3 +46,5 @@ export * from './CharacterSkinAndMigrationService';
 export * from './AutoRigPartPlanService';
 export * from './CharacterBitmapSkinService';
 export * from './UniversalMotionService';
+export * from './StagePickService';
+export * from './ReviewReworkService';

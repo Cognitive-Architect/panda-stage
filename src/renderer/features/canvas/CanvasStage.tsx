@@ -58,6 +58,10 @@ import {
   characterNodeMotionScaleBounds,
   compareCameraDrawingLayers,
   computeMarqueeIntersectingLayerIds,
+  describeStageLayerTarget,
+  formatStagePickBlockedLabel,
+  pickNextLayerInStack,
+  resolveStagePickStack,
   resolveLayerAttachmentTargets,
   resolveLayerCameraTransform,
   createCharacterPartAnimationClip,
@@ -410,6 +414,7 @@ export interface CanvasStageProps {
   showHeading?: boolean;
   showToolbar?: boolean;
   onCharacterPartSelected?: () => void;
+  onPreviewDraft?: (draft: Project, startMs?: number, fullProject?: boolean, paused?: boolean) => void;
 }
 
 /** Batch pointer deltas are in the owner plane. Refuse the entire group if any Part leaves that plane. */
@@ -457,9 +462,11 @@ export function CanvasStage({
   showHeading = true,
   showToolbar = true,
   onCharacterPartSelected,
+  onPreviewDraft,
 }: CanvasStageProps = {}): React.JSX.Element {
   const [compositionError, setCompositionError] = useState('');
   const [reviewScope, setReviewScope] = useState<string | null>(null);
+  const stagePickCycleRef = useRef<{ key: string; point: { x: number; y: number }; stackIds: string[] } | null>(null);
   const reportCompositionError = (error: unknown) => setCompositionError(error instanceof Error ? error.message : String(error));
   const compositionStage = editorProjectStore.getCompositionDefinition();
   const stageWidth = compositionStage?.width ?? PROJECT_WIDTH;
@@ -2673,6 +2680,7 @@ export function CanvasStage({
   const clearCanvasSelection = () => {
     if (armAssembly) return;
     if (activeScenePreview) return;
+    stagePickCycleRef.current = null;
     if (activeCharacterInstanceScope) selectionStore.selectCharacterPart(null);
     else selectionStore.clear();
   };
@@ -2758,10 +2766,81 @@ export function CanvasStage({
     !cameraTool && !creativePick && !activeScenePreview && !activeCharacterInstanceScope &&
     !pickingParent && !flaGraphicEditActive && !armAssembly && !pinWarpToolActive);
   const reviewOpen = canReview && reviewScope === editContextKey;
-  const stageHitLayerId = (point: { x: number; y: number }): string | undefined => {
-    const hit = konvaStageRef.current?.getIntersection(point) ?? null;
-    const visual = hit?.findAncestor('.selectable-canvas-layer', true)?.id();
-    return visual?.startsWith('canvas-layer-') ? visual.slice('canvas-layer-'.length) : undefined;
+  const stagePickContextKey = JSON.stringify([
+    projectInstanceId,
+    snapshot?.project.id ?? '',
+    snapshot?.revision ?? -1,
+    shot?.id ?? '',
+    timelineUi.currentTimeMs,
+    cameraViewActive,
+    snapshot?.project.activeEditorialSequenceId ?? '',
+  ]);
+  useLayoutEffect(() => {
+    stagePickCycleRef.current = null;
+  }, [stagePickContextKey]);
+  const stageHitLayerStack = (point: { x: number; y: number }): string[] => {
+    const rawHits = konvaStageRef.current?.getAllIntersections(point) ?? [];
+    const seen = new Set<string>();
+    const foreground: string[] = [];
+    const backgrounds: string[] = [];
+    for (let index = rawHits.length - 1; index >= 0; index -= 1) {
+      const visual = rawHits[index]?.findAncestor('.selectable-canvas-layer', true)?.id();
+      if (!visual?.startsWith('canvas-layer-')) continue;
+      const id = visual.slice('canvas-layer-'.length);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (id === shot?.backgroundLayerId) backgrounds.push(id);
+      else foreground.push(id);
+    }
+    if (snapshot && shot) {
+      try {
+        const domainStack = resolveStagePickStack({
+          project: snapshot.project,
+          shotId: shot.id,
+          timeMs: timelineUi.currentTimeMs,
+          point,
+          throughCamera: cameraViewActive,
+        });
+        const domainIds = domainStack.items.map((item) => item.layerId);
+        // Merge domain-resolved hits (including missing-asset or transparent occluded props)
+        // without losing Konva's pixel-accurate order for already-hit layers.
+        const merged = [...foreground];
+        for (const id of domainIds) {
+          if (!merged.includes(id)) merged.push(id);
+        }
+        if (merged.length > 0) return merged;
+      } catch {
+        // Fall through to Konva hits when domain evaluation cannot resolve this frame.
+      }
+    }
+    return foreground.length > 0 ? foreground : backgrounds;
+  };
+  const stageHitLayerId = (point: { x: number; y: number }): string | undefined =>
+    stageHitLayerStack(point)[0];
+  const describePickedStatus = (targetLayerId: string, stackIds: readonly string[], prefix: string): string => {
+    if (!snapshot || !shot) return prefix;
+    try {
+      const info = describeStageLayerTarget({
+        project: snapshot.project,
+        shotId: shot.id,
+        layerId: targetLayerId,
+        timeMs: timelineUi.currentTimeMs,
+        throughCamera: cameraViewActive,
+      }).description;
+      const index = stackIds.indexOf(targetLayerId);
+      const label = index >= 0 && stackIds.length > 1
+        ? `第 ${index + 1}/${stackIds.length} 层：${info.name}`
+        : info.name;
+      if (info.editable) return `${prefix}${label}。`;
+      const alternatives = info.editableAlternatives
+        .filter((alt) => stackIds.includes(alt.layerId) || alt.relation === 'parent')
+        .slice(0, 3)
+        .map((alt) => alt.name);
+      const altText = alternatives.length > 0 ? `，可改：${alternatives.join('、')}` : '';
+      return `${label}（${formatStagePickBlockedLabel(info.blockedReasons)}${altText}）。`;
+    } catch {
+      return prefix;
+    }
   };
   return (
     <section
@@ -2900,6 +2979,8 @@ export function CanvasStage({
             {reviewOpen && snapshot && projectInstanceId !== null && shot && <ReviewInk key={editContextKey}
               snapshot={snapshot} instanceId={projectInstanceId} shot={shot} timeMs={timelineUi.currentTimeMs}
               transform={toolbarTransform} camera={cameraViewActive} hit={stageHitLayerId}
+              hitStack={stageHitLayerStack}
+              onPreviewRework={(draft, startMs, fullProject) => onPreviewDraft?.(draft, startMs, fullProject)}
               onCamera={setShowCameraView} onClose={() => setReviewScope(null)} />}
             {showToolbar || shot || selectedFlaGraphicTarget ? (
             <CanvasToolbar
@@ -3613,6 +3694,32 @@ export function CanvasStage({
                                 setInteractionStatus(count > 1 ? `已选 ${count} 个图层。` : '已更新选区。');
                                 return;
                               }
+                              if (!render.isBackground && modifiers?.source !== 'drag-start' &&
+                                  !modifiers?.ctrlKey && !modifiers?.metaKey && !modifiers?.shiftKey &&
+                                  !activeCharacterInstanceScope && !flaGraphicEditScope && shot) {
+                                const pointer = konvaStageRef.current?.getPointerPosition();
+                                if (pointer) {
+                                  const previous = stagePickCycleRef.current;
+                                  const sameSpot = previous?.key === stagePickContextKey &&
+                                    Math.hypot(pointer.x - previous.point.x, pointer.y - previous.point.y) <= 6;
+                                  const stackIds = sameSpot && previous.stackIds.length > 0
+                                    ? previous.stackIds
+                                    : stageHitLayerStack(pointer);
+                                  const currentInStack = sameSpot && selectedLayerId !== null && stackIds.includes(selectedLayerId);
+                                  if ((currentInStack || modifiers?.altKey) && stackIds.length > 1) {
+                                    const nextLayerId = pickNextLayerInStack(
+                                      stackIds,
+                                      currentInStack ? selectedLayerId : layerId,
+                                    ) ?? layerId;
+                                    stagePickCycleRef.current = { key: stagePickContextKey, point: pointer, stackIds };
+                                    selectionStore.select(nextLayerId);
+                                    selectionStore.selectCharacterNode(null);
+                                    setInteractionStatus(describePickedStatus(nextLayerId, stackIds, '已切到'));
+                                    return;
+                                  }
+                                  stagePickCycleRef.current = { key: stagePickContextKey, point: pointer, stackIds };
+                                }
+                              }
                               if (render.isBackground) {
                                 selectionStore.selectExplicit(layerId);
                               } else {
@@ -3629,7 +3736,10 @@ export function CanvasStage({
                                   onCharacterPartSelected?.();
                                 }
                               }
-                              setInteractionStatus('已选择图层。');
+                              const activeStack = stagePickCycleRef.current?.key === stagePickContextKey
+                                ? stagePickCycleRef.current.stackIds
+                                : [];
+                              setInteractionStatus(describePickedStatus(layerId, activeStack, '已选择'));
                             }}
                             render={
                                outsideInstance || activeOpacityPreview?.layerId === layer.id

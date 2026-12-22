@@ -1,9 +1,12 @@
 import {
   canInsertLayerRootMotion, editAnimationPropertyKey, findLayerMotionGraphic, frameIndexForTimeMs, isValidFrameTime,
-  LayerMotionService, readTargetAuthoredKeyValues, targetTracks, type LayerMotionValues, type Project,
+  LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
+  type LayerMotionValues, type Project,
 } from '../../domain';
 import { captureSecondShake, planOrdinaryLayerPopShake, planSecondShakeRevision } from '../../domain/ordinary-layer-performance';
-import { planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
+import { saveEditorialSequence } from '../../domain/services/EditorialSequenceService';
+import { insertIsolatedPlacementGuards, planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
+import { shotTakeOverrides } from '../../domain/services/RehearsalChanges';
 import type { ProductionEdit } from '../../shared/desktop-automation-api';
 
 type KeyframeCommand = Extract<ProductionEdit, { name: 'layer.keyframe' }>;
@@ -11,14 +14,117 @@ type RootProperty = keyof Extract<KeyframeCommand['edit'], { kind: 'upsert' }>['
 const motion = new LayerMotionService();
 
 /** Work in authored Shot-local frame times and root-relative values, independent of GUI playhead or selection. */
-export function applyDesktopLayerKeyframe(project: Project, command: KeyframeCommand): {
+export function applyDesktopLayerKeyframe(
+  project: Project,
+  command: KeyframeCommand,
+  context?: { projectId?: string; instanceId?: number },
+): {
   project: Project; label: string; value: Record<string, unknown>;
 } {
   const { shotId, layerId, edit } = command;
   if (edit.kind === 'place-points') {
-    const keys = planLayerPointKeys(project, shotId, layerId, edit.anchorLayerId, edit.keys);
-    const next = applyDesktopLayerKeyframe(project, { ...command, edit: { kind: 'upsert-many', keys } });
-    return { ...next, label: '按接触点摆放动作', value: { ...next.value, action: edit.kind, anchorLayerId: edit.anchorLayerId } };
+    const location = edit.sequenceId || edit.occurrenceId
+      ? { sequenceId: edit.sequenceId, occurrenceId: edit.occurrenceId }
+      : undefined;
+    const { shot: resolvedShot, occurrence } = resolveStagePickOccurrence(project, shotId, location);
+    if (occurrence) {
+      const outOfTrim = edit.keys.find(key => key.timeMs < occurrence.sourceInMs || key.timeMs >= occurrence.sourceOutMs);
+      if (outOfTrim) {
+        throw new Error(`${outOfTrim.timeMs} ms 不在指定出镜的裁切范围 [${occurrence.sourceInMs}, ${occurrence.sourceOutMs}) ms 内。`);
+      }
+    }
+    const liveProjectId = context?.projectId ?? project.id;
+    const liveInstanceId = context?.instanceId ?? 0;
+    const throughCamera = edit.throughCamera ?? true;
+    const baseContext = {
+      projectId: liveProjectId,
+      instanceId: liveInstanceId,
+      shotId,
+      layerId,
+      sequenceId: occurrence?.sequenceId,
+      occurrenceId: occurrence?.occurrenceId,
+      takeId: stagePickTakeId(project, shotId, occurrence),
+      throughCamera,
+    };
+    if (edit.expectedPick) {
+      const matchedTimeMs = edit.keys.some(key => key.timeMs === edit.expectedPick!.timeMs)
+        ? edit.expectedPick.timeMs
+        : edit.keys[0]!.timeMs;
+      const verified = verifyStagePickTarget(project, edit.expectedPick, { ...baseContext, timeMs: matchedTimeMs });
+      if (!verified.valid) {
+        throw new Error(`目标校验已失效（${verified.reason}），请重新点选后再落点。`);
+      }
+    }
+    if (edit.expectedTakeId !== undefined || edit.expectedTimeMs !== undefined) {
+      const matchedTimeMs = edit.expectedTimeMs !== undefined && edit.keys.some(key => key.timeMs === edit.expectedTimeMs)
+        ? edit.expectedTimeMs
+        : edit.keys[0]!.timeMs;
+      const verified = verifyStagePickTarget(project, {
+        projectId: liveProjectId,
+        instanceId: liveInstanceId,
+        shotId,
+        layerId,
+        timeMs: edit.expectedTimeMs ?? edit.keys[0]!.timeMs,
+        sequenceId: edit.sequenceId,
+        occurrenceId: edit.occurrenceId,
+        takeId: edit.expectedTakeId ?? baseContext.takeId,
+        throughCamera,
+      }, { ...baseContext, timeMs: matchedTimeMs });
+      if (!verified.valid) {
+        throw new Error(`目标校验已失效（${verified.reason}），请重新点选后再落点。`);
+      }
+    }
+    const sourceShot = project.shots.find(row => row.id === shotId);
+    if (!sourceShot) throw new Error('找不到指定镜头。');
+    const workingBase = occurrence
+      ? { ...project, shots: project.shots.map(row => row.id === shotId ? resolvedShot : row) }
+      : project;
+    const keys = planLayerPointKeys(workingBase, shotId, layerId, edit.anchorLayerId, edit.keys, {
+      stagePointSpace: edit.stagePointSpace,
+      throughCamera,
+    });
+    const guarded = edit.isolateFrame
+      ? insertIsolatedPlacementGuards(workingBase, shotId, layerId, keys)
+      : workingBase;
+    const applied = applyDesktopLayerKeyframe(guarded, { ...command, edit: { kind: 'upsert-many', keys } });
+    if (!occurrence) {
+      return { ...applied, label: '按接触点摆放动作', value: { ...applied.value, action: edit.kind, anchorLayerId: edit.anchorLayerId,
+        ...(edit.isolateFrame ? { isolateFrame: true } : {}) } };
+    }
+    const sequence = project.editorialSequences?.find(row => row.id === occurrence.sequenceId);
+    if (!sequence) throw new Error('找不到指定的剪辑序列。');
+    const alternate = applied.project.shots.find(row => row.id === shotId)!;
+    const existingSet = project.shotTakes?.find(row => row.shotId === shotId);
+    const set = existingSet ?? { shotId, activeId: crypto.randomUUID(), takes: [] };
+    const takes = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+    const takeId = crypto.randomUUID();
+    const baseLabel = `接触点调整 · 第 ${occurrence.index} 段`;
+    let name = baseLabel;
+    for (let i = 2; takes.some(row => row.name === name); i += 1) name = `${baseLabel} ${i}`;
+    const withTake: Project = {
+      ...project,
+      shotTakes: [
+        ...(project.shotTakes ?? []).filter(row => row.shotId !== shotId),
+        { ...set, takes: [...takes, { id: takeId, name, overrides: shotTakeOverrides(sourceShot, alternate) }] },
+      ],
+    };
+    const nextProject = saveEditorialSequence(withTake, {
+      ...sequence,
+      occurrences: sequence.occurrences.map(row => row.id === occurrence.occurrenceId ? { ...row, takeId } : row),
+    });
+    return {
+      ...applied,
+      project: nextProject,
+      label: '按接触点摆放动作',
+      value: {
+        ...applied.value,
+        action: edit.kind,
+        anchorLayerId: edit.anchorLayerId,
+        occurrenceId: occurrence.occurrenceId,
+        takeId,
+        ...(edit.isolateFrame ? { isolateFrame: true } : {}),
+      },
+    };
   }
   if (edit.kind === 'author-pop-shake') {
     const plan = planOrdinaryLayerPopShake(project, shotId, layerId, edit);

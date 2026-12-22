@@ -86,3 +86,13 @@ export function localizeAbsoluteLeafMatrix(
   }
   return { ok: true, value };
 }
+
+export function projectAffinePoint(
+  matrix: AffineMatrix2D,
+  point: { readonly x: number; readonly y: number },
+): { x: number; y: number } {
+  return {
+    x: matrix.a * point.x + matrix.c * point.y + matrix.tx,
+    y: matrix.b * point.x + matrix.d * point.y + matrix.ty,
+  };
+}

@@ -21,10 +21,10 @@ import { isBatchShiftablePointEvent, type BatchShiftablePointEvent } from './Tim
 
 type Input = { sequenceId: string; occurrenceId: string; cueId: string; deltaFrames: number; audioPolicy?: EffectRetimeAudioPolicy };
 
-export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID()) {
-  const sequence = editorialSequence(project, input.sequenceId);
-  const clock = editorialClock(editorialView(project, input.sequenceId));
-  const span = clock.spans.find(row => row.occurrence?.id === input.occurrenceId);
+export function resolveOccurrenceExclusiveBounds(project: Project, sequenceId: string, occurrenceId: string) {
+  const sequence = editorialSequence(project, sequenceId);
+  const clock = editorialClock(editorialView(project, sequenceId));
+  const span = clock.spans.find(row => row.occurrence?.id === occurrenceId);
   const picked = span?.occurrence;
   const original = project.shots.find(row => row.id === picked?.shotId);
   if (!sequence || !span || !picked || !original) throw new Error('未找到指定出镜；不按源镜自动选择。');
@@ -39,6 +39,27 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
     throw new Error('所选出镜已有观众信息接点，请用原接点编辑入口。');
   if (span.reverse || picked.rehearsalDraft || picked.selectionReasonTakeId || sequence.cameraCut || span.shot.sharedSceneLink)
     throw new Error('反放、关联演法、机位对照或共享场景需用其原编辑入口。');
+  const soleStart = span.startMs + span.transitionMs;
+  const soleEnd = Math.min(span.endMs, clock.spans[span.index + 1]?.startMs ?? span.endMs);
+  // Any source millisecond also sampled on either overlap's side is not exclusively owned.
+  const sourceMin = soleStart === span.startMs ? span.sourceInMs : editorialSourceTime(span, soleStart - 1) + 1;
+  const sourceMax = soleEnd === span.endMs ? span.sourceOutMs : editorialSourceTime(span, soleEnd);
+  return { sequence, clock, span, picked, original, existing, soleStart, soleEnd, sourceMin, sourceMax };
+}
+
+/** Find the first editing frame that samples this source time, including millisecond rounding. */
+export function editingFrameForSource(span: EditorialSpan, sourceMs: number, fps: number) {
+  const sample = (frame: number) => exportFrameTimeMs(frame, fps);
+  const sourceAt = (frame: number) => editorialSourceTime(span, sample(frame));
+  let frame = exportFrameIndexAtOrAfter(editorialTimeForSource(span, sourceMs), fps);
+  while (frame > 0 && sample(frame - 1) >= span.startMs && sourceAt(frame - 1) >= sourceMs) frame--;
+  while (sample(frame) < span.endMs && sourceAt(frame) < sourceMs) frame++;
+  return frame;
+}
+
+export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID()) {
+  const { sequence, clock, span, picked, original, existing, soleStart, soleEnd, sourceMin, sourceMax } =
+    resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
   if (!Number.isSafeInteger(input.deltaFrames) || Math.abs(input.deltaFrames) > 240 || !input.deltaFrames)
     throw new Error('请输入非零的作品编辑帧偏移（最多 240 帧）。');
   const cue = span.shot.effectCues?.find(row => row.id === input.cueId);
@@ -49,10 +70,7 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   const sourceAt = (frame: number) => editorialSourceTime(span, sample(frame));
   const sole = (frame: number) => frame >= 0 && sample(frame) >= span.startMs && sample(frame) < span.endMs &&
     !clock.spans.some(other => other !== span && sample(frame) >= other.startMs && sample(frame) < other.endMs);
-  let fromFrame = exportFrameIndexAtOrAfter(editorialTimeForSource(span, fromMs), project.fps);
-  // Millisecond rounding in the native source clock can move a boundary across a nominal sample.
-  while (fromFrame > 0 && sample(fromFrame - 1) >= span.startMs && sourceAt(fromFrame - 1) >= fromMs) fromFrame--;
-  while (sample(fromFrame) < span.endMs && sourceAt(fromFrame) < fromMs) fromFrame++;
+  const fromFrame = editingFrameForSource(span, fromMs, project.fps);
   const toFrame = fromFrame + input.deltaFrames;
   if (!sole(fromFrame) || !sole(toFrame)) throw new Error('成片帧越过切点或落在转场重叠内；原演法保留。');
   const toMs = sourceAt(toFrame);
@@ -64,11 +82,6 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   if (native.receipt.conflicts.length || !native.receipt.changed)
     throw new Error(native.receipt.conflicts[0] ?? '原生接点未改变。');
   const alternate = native.project.shots.find(row => row.id === original.id)!;
-  const soleStart = span.startMs + span.transitionMs;
-  const soleEnd = Math.min(span.endMs, clock.spans[span.index + 1]?.startMs ?? span.endMs);
-  // Any source millisecond also sampled on either overlap's side is not exclusively owned.
-  const sourceMin = soleStart === span.startMs ? span.sourceInMs : editorialSourceTime(span, soleStart - 1) + 1;
-  const sourceMax = soleEnd === span.endMs ? span.sourceOutMs : editorialSourceTime(span, soleEnd);
   const exclusive = (entry: { startMs: number; endMs: number }) =>
     entry.startMs >= sourceMin && entry.startMs < sourceMax && entry.endMs <= sourceMax;
 
@@ -80,8 +93,51 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
       return !!next && (stableReceiptJson(prior) === stableReceiptJson(next) || exclusive(prior) && exclusive(next));
     });
   };
-  // Only event/marker/audio timing for this slice; separate layer/attachment/camera work has its own scope.
-  if (stableReceiptJson(alternate.layers) !== stableReceiptJson(span.shot.layers) ||
+  const hasIncomingOverlap = soleStart > span.startMs;
+  const hasOutgoingOverlap = soleEnd < span.endMs;
+  const timeInExclusive = (timeMs: number) => timeMs >= sourceMin && timeMs < sourceMax;
+  const layersSafe = (before: readonly Layer[], after: readonly Layer[]) => {
+    if (before.length !== after.length) return false;
+    return before.every((prior, index) => {
+      const next = after[index]!;
+      if (prior.id !== next.id) return false;
+      if (stableReceiptJson(prior) === stableReceiptJson(next)) return true;
+      // Keep startTimeMs, static transforms, parent/attachments, and all key values unchanged;
+      // only allow pure shotMotion key-time shifts whose adjacent segments stay off transition overlaps.
+      if (prior.startTimeMs !== next.startTimeMs) return false;
+      const stripTime = (layer: Layer) => ({
+        ...layer,
+        shotMotion: layer.shotMotion
+          ? {
+              ...layer.shotMotion,
+              tracks: layer.shotMotion.tracks.map(track => ({
+                ...track,
+                keys: track.keys.map(key => ({ ...key, timeMs: 0 })),
+              })),
+            }
+          : undefined,
+      });
+      if (stableReceiptJson(stripTime(prior)) !== stableReceiptJson(stripTime(next))) return false;
+      const priorTracks = prior.shotMotion?.tracks ?? [];
+      const nextTracks = next.shotMotion?.tracks ?? [];
+      return priorTracks.every((track, t) => {
+        const nextTrack = nextTracks[t]!;
+        return track.keys.every((key, k) => {
+          const nextKey = nextTrack.keys[k]!;
+          if (key.timeMs === nextKey.timeMs) return true;
+          if (!timeInExclusive(key.timeMs) || !timeInExclusive(nextKey.timeMs)) return false;
+          const prevKey = track.keys[k - 1];
+          const followKey = track.keys[k + 1];
+          if (hasIncomingOverlap && prevKey && prevKey.timeMs < sourceMin && prevKey.interpolationToNext !== 'step') return false;
+          if (hasOutgoingOverlap && followKey && followKey.timeMs >= sourceMax && key.interpolationToNext !== 'step') return false;
+          return true;
+        });
+      });
+    });
+  };
+  // Allow pure motion key-time shifts strictly isolated from transition overlaps;
+  // static transforms, attachments, parentKeys and camera changes keep their own scope.
+  if (!layersSafe(span.shot.layers, alternate.layers) ||
       stableReceiptJson(alternate.camera) !== stableReceiptJson(span.shot.camera) ||
       !windowsSafe(span.shot.timelineEvents, alternate.timelineEvents) || !windowsSafe(span.shot.audioClips, alternate.audioClips))
     throw new Error('关联内容越过裁切／转场独占范围，或需单独调整图层、挂接或相机；原演法保留。');

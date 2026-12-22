@@ -1,4 +1,5 @@
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
+import type { StagePickToken } from '../domain/services/StagePickService';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { MainRepairBudgetSchema } from './rehearsal-repair-api';
 import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
@@ -318,7 +319,12 @@ const QueryTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('layer-tracks'), shotId: z.uuid(), layerId: z.uuid(), ...QueryPage }),
   z.strictObject({ kind: z.literal('track-keys'), shotId: z.uuid(), layerId: z.uuid(),
     trackTarget: AnimationTargetRefSchema, property: AnimationPropertySchema, ...QueryPage, ...QueryWindow }),
-  z.strictObject({ kind: z.literal('object'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional() }),
+  z.strictObject({ kind: z.literal('object'), shotId: z.uuid(), layerId: z.uuid(), timeMs: TimeMsSchema.optional(),
+    sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(), throughCamera: z.boolean().optional() }),
+  z.strictObject({ kind: z.literal('stage-pick'), shotId: z.uuid(), timeMs: TimeMsSchema,
+    point: z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
+    throughCamera: z.boolean().optional(), sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+    includeBackground: z.boolean().optional() }),
 ]);
 
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
@@ -340,6 +346,11 @@ const ResourceSelection = {
   reuseDefinitions: z.array(ProjectResourceImportReuseChoiceSchema).max(100).optional(),
 };
 const GuardedScene = { ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid() };
+const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
+  textOverride: z.string().trim().max(500).optional(), deltaFrames: z.int().min(-240).max(240).optional(),
+  cueId: z.uuid().optional(), audioPolicy: EffectRetimeAudioPolicySchema.optional(),
+  standaloneAudioMove: z.strictObject({ clipId: z.uuid(), startMs: TimeMsSchema }).optional(),
+  sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional() };
 const EditorialCueRetimeShape = { ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
   cueId: z.uuid(), deltaFrames: z.int().min(-240).max(240), audioPolicy: EffectRetimeAudioPolicySchema.optional() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
@@ -592,9 +603,26 @@ const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transf
 const assetEditStep = z.strictObject({ name: z.literal('asset.edit'), edit: AssetAuthorEditSchema });
 const layerKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
   .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.');
+const StagePickTokenSchema = z.strictObject({
+  projectId: z.uuid(),
+  instanceId: z.number().int().nonnegative(),
+  shotId: z.uuid(),
+  layerId: z.uuid(),
+  timeMs: TimeMsSchema,
+  sequenceId: z.uuid().optional(),
+  occurrenceId: z.uuid().optional(),
+  takeId: z.uuid().optional(),
+  throughCamera: z.boolean(),
+}) satisfies z.ZodType<StagePickToken>;
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
-    z.strictObject({ kind: z.literal('place-points'), anchorLayerId: z.uuid(), keys: z.array(z.strictObject({
+    z.strictObject({ kind: z.literal('place-points'), anchorLayerId: z.uuid(), isolateFrame: z.boolean().optional(),
+      stagePointSpace: z.enum(['world', 'stage']).optional(),
+      throughCamera: z.boolean().optional(),
+      sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+      expectedPick: StagePickTokenSchema.optional(),
+      expectedTakeId: z.uuid().optional(), expectedTimeMs: TimeMsSchema.optional(),
+      keys: z.array(z.strictObject({
       timeMs: TimeMsSchema, localPoint: ArrayPoint, stagePoint: ArrayPoint,
       rotationDeg: z.number().optional(), scaleX: z.number().positive().optional(), scaleY: z.number().positive().optional(),
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique contact frames.') }),
@@ -1080,6 +1108,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     audioPolicy: EffectRetimeAudioPolicySchema.optional(), previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
     audioPolicy: EffectRetimeAudioPolicySchema.optional() }),
+  z.strictObject({ name: z.literal('review.rework.plan'), ...ReviewReworkShape,
+    previewInEditor: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('review.rework.apply'), ...ReviewReworkShape }),
   z.strictObject({ name: z.literal('effects.unbind'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, cueId: z.uuid() }),
   z.strictObject({ name: z.literal('effects.burst.generate'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema,
     sourceLayerId: z.uuid(), anchorLayerId: z.uuid().optional(), driver: EffectDriverSchema,
