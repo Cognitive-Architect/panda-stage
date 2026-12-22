@@ -1,3 +1,4 @@
+import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem } from 'node:os';
 import { createMuseResourceSearch } from './ipc/muse-resource-search';
@@ -873,11 +874,23 @@ async function initialize(): Promise<void> {
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   };
+  const publishCanvasImageSourceChanges = (changes: import('../shared/asset-canvas-image-api').AssetCanvasImageSourceChanges) => {
+    const window = mainWindow;
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+      try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
+      catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
+    }
+  };
   const genesisScript = new GenesisScriptService(genesisOptions);
   const genesisVisual = new GenesisVisualService(genesisOptions);
   const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     genesisScript, genesisVisual, genesisCompletion,
+    folderRelink: new AssetFolderRelinkService(projectService, genesisOptions.getSnapshot, publishCanvasImageSourceChanges),
+    chooseRelinkFolder: async window => {
+      const selection = await dialog.showOpenDialog(window, { title: '选择搬移后的素材目录', buttonLabel: '检查此目录', properties: ['openDirectory'] });
+      return selection.canceled ? null : selection.filePaths[0] ?? null;
+    },
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
@@ -949,13 +962,7 @@ async function initialize(): Promise<void> {
       thumbnailService,
     }),
     assetCanvasImageService: (assetCanvasImageService = new AssetCanvasImageService({
-      onSourceChanges: changes => {
-        const window = mainWindow;
-        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
-          try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
-          catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
-        }
-      },
+      onSourceChanges: publishCanvasImageSourceChanges,
       borrowValidatedProject: (projectRoot) =>
         autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({

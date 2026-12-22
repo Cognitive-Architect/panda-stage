@@ -2829,6 +2829,26 @@ export function EditorShell(): React.JSX.Element {
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.projectResourceImport.applyAppearance(payload));
       },
+      async planFolderRelink(request) {
+        session.assertNoControllerTransition();
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot || snapshot.projectRoot !== request.projectRoot || snapshot.revision !== request.revision ||
+            editorProjectStore.getProjectInstanceId() !== request.openInstanceId) throw Error('工程已变化，请重新检查。');
+        const response = await session.syncAutosave(snapshot);
+        if (response && !response.ok) throw Error(response.error.message);
+        session.assertNoControllerTransition();
+        return window.pandaStage.assets.assetFolderRelinkPlan(request);
+      },
+      async applyFolderRelink(request) {
+        session.assertNoControllerTransition();
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot || snapshot.projectRoot !== request.projectRoot || snapshot.revision !== request.revision ||
+            editorProjectStore.getProjectInstanceId() !== request.openInstanceId) throw Error('工程已变化，请重新检查。');
+        const response = await session.syncAutosave(snapshot);
+        if (response && !response.ok) throw Error(response.error.message);
+        session.assertNoControllerTransition();
+        return window.pandaStage.assets.assetFolderRelinkApply(request);
+      },
       async restoreAsset(request) {
         session.assertNoControllerTransition();
         return genesisCreate.startAppearance(request, async snapshot => {

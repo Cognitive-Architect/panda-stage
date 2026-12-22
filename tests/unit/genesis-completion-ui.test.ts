@@ -57,3 +57,36 @@ it('previews an explicitly selected visual without a write and confirms it alone
   act(() => editorProjectStore.undo());
   expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
 });
+
+it('shows confirmed matches and ambiguous files, only restoring selected known originals after approval', async () => {
+  const project = buildProject();
+  editorProjectStore.open('/test/relink', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const first = crypto.randomUUID(), second = crypto.randomUUID(), third = crypto.randomUUID(), token = crypto.randomUUID();
+  const planFolderRelink = vi.fn(async () => ({ ok: true as const, token, scanLimited: false, rows: [
+    { assetId: IDS.assetBg, name: '背景', status: 'matched' as const, candidates: [{ id: first, label: 'bg.png' }], sameNameConflicts: 1 },
+    { assetId: IDS.assetChar, name: '手型', status: 'ambiguous' as const, candidates: [{ id: second, label: 'a.png' }, { id: third, label: 'b.png' }], sameNameConflicts: 0 },
+  ] }));
+  const applyFolderRelink = vi.fn(async () => ({ ok: true as const, rows: [{ assetId: IDS.assetBg, status: 'restored' as const }] }));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { genesisHealth: vi.fn(async () => ({ ok: true, health: {} })) } });
+  const element = document.createElement('div');
+  document.body.append(element);
+  const root = createRoot(element);
+  detach = () => { act(() => root.unmount()); element.remove(); detach = undefined; };
+  act(() => root.render(createElement(GenesisScriptContext.Provider, {
+    value: { plan: vi.fn(), commit: vi.fn(), preview: vi.fn(), planFolderRelink, applyFolderRelink },
+  }, createElement(GenesisCompletionPanel))));
+  const click = (name: string) => act(async () => {
+    [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === name)!.click();
+  });
+  await click('完善素材'); await click('从目录重连缺失素材');
+  expect(element.textContent).toContain('同名不同内容');
+  expect(element.textContent).toContain('多个原文件副本');
+  expect(applyFolderRelink).not.toHaveBeenCalled();
+  await click('取消重连');
+  expect(applyFolderRelink).not.toHaveBeenCalled();
+  await click('从目录重连缺失素材'); await click('确认重连所选素材');
+  expect(applyFolderRelink).toHaveBeenCalledWith(expect.objectContaining({ token, choices: [{ assetId: IDS.assetBg, candidateId: first }] }));
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+});
