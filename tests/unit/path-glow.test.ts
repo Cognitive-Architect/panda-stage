@@ -13,7 +13,7 @@ it('authors and retimes four independent local phases with stable effect identit
     shots: fixture.shots.map(shot => ({ ...shot, audioClips: [{ id: crypto.randomUUID(), assetId: wave, name: '门响',
       startMs: 750, endMs: 900, role: 'sfx' }] })) });
   const service = new LayerService(), motion = new LayerMotionService();
-  const placed = service.createFromAsset(base, IDS.shot, { type: 'asset-image', assetId: IDS.assetBg, position: { x: 600, y: 400 } });
+  const placed = service.createFromAsset(base, IDS.shot, { version: 2, type: 'asset-image', assetId: IDS.assetBg, position: { x: 600, y: 400 } });
   const moved = motion.applyTransform(placed.project, { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 750, autoKey: true },
     { x: 700, y: 500, rotationDeg: 90 });
   const original = editLayerEffectStack(moved, IDS.shot, [IDS.layerAsset], { kind: 'add', settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1, contrast: 1 } });
@@ -61,11 +61,12 @@ it('fails closed for artwork-registered bitmaps at the authoritative schema, add
   const initial = buildProject();
   const source = initial.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
   if (source.source.kind !== 'asset') throw Error('fixture');
-  const copy = new LayerService().createFromAsset(initial, IDS.shot, { type: 'asset-image', assetId: source.source.assetId, position: { x: 900, y: 500 } });
+  const assetId = source.source.assetId;
+  const copy = new LayerService().createFromAsset(initial, IDS.shot, { version: 2, type: 'asset-image', assetId, position: { x: 900, y: 500 } });
   const target = copy.layer.id;
   const registered = ProjectSchema.parse({ ...copy.project, shots: copy.project.shots.map(shot => ({
     ...shot, layers: shot.layers.map(layer => layer.id !== target ? layer : {
-      ...layer, source: { kind: 'asset', assetId: source.source.assetId,
+      ...layer, source: { kind: 'asset', assetId,
         artworkRegistration: { x: 10, y: 20, scale: 1.5, rotationDeg: 40 } },
     }),
   })) });
