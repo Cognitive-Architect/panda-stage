@@ -9,7 +9,7 @@ import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
 
-function fixture() {
+function fixture(fromZero = false) {
   const base = buildProjectWithAnimation(), other = randomUUID(), attackAction = randomUUID(), dodgeAction = randomUUID();
   const fx = randomUUID(), audioId = randomUUID();
   const actor = base.shots[0]!.layers.find(row => row.id === IDS.layerChar)!;
@@ -19,7 +19,7 @@ function fixture() {
   })), assets: [...base.assets, { id: audioId, kind: 'audio', name: '碰响', relativePath: 'assets/fx.wav', mimeType: 'audio/wav', durationMs: 2000 }],
   shots: [{ ...base.shots[0]!, layers: [...base.shots[0]!.layers, { ...actor, id: other, name: '听者', x: 600, zIndex: 3 }],
     audioClips: [{ id: fx, name: '碰响', assetId: audioId, role: 'sfx', startMs: 500, endMs: 750, offsetMs: 0, volume: 1 }] }] });
-  project = upsertCharacterActionEvent(project, IDS.shot, IDS.layerChar, { actionId: attackAction, startMs: 500, endMs: 1000 });
+  project = upsertCharacterActionEvent(project, IDS.shot, IDS.layerChar, { actionId: attackAction, startMs: fromZero ? 0 : 500, endMs: fromZero ? 500 : 1000 });
   project = upsertCharacterActionEvent(project, IDS.shot, other, { actionId: dodgeAction, startMs: 500, endMs: 1000 });
   project = new ShotService().duplicate(project, IDS.shot);
   const shot = project.shots[0]!, attack = shot.timelineEvents.find(row => row.layerId === IDS.layerChar)!,
@@ -29,11 +29,13 @@ function fixture() {
   return { project, fx, other, input: { attackEventId: attack.id, reactionEventId: reaction.id,
     attackPoint: { layerId: IDS.layerChar, partId: attackPart, x: .5, y: .5 },
     reactionPoint: { layerId: other, partId: reactionPart, x: .5, y: .5 },
-    firstFrame: 6, lastFrame: 30, delayFrames: 2, effectAudioIds: [fx] } };
+    firstFrame: fromZero ? 0 : 6, lastFrame: 30, delayFrames: 2, effectAudioIds: [fx] } };
 }
 
-it('compares the same fictional start and two exact response timings on the native frame evaluator without altering source', async () => {
-  const { project, fx, input } = fixture();
+it.each([false, true])('compares the same fictional start and two exact response timings (F0=%s)', async fromZero => {
+  const { project, fx, input } = fixture(fromZero);
+  expect(() => planAnimatedContactComparison(project, IDS.shot, { ...input, firstFrame: fromZero ? 1 : 12 })).toThrow('共同起手前');
+  expect(() => planAnimatedContactComparison(project, IDS.shot, { ...input, delayFrames: -24 })).toThrow('反应必须位于镜头内');
   const model = planAnimatedContactComparison(project, IDS.shot, input);
   const original = model.original, edited = model.candidate;
   expect(original.project).toBe(project);

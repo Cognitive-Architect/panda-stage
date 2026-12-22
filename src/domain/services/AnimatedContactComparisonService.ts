@@ -91,9 +91,13 @@ export function planAnimatedContactComparison(project: Project, shotId: string, 
       frameTimeMs(input.lastFrame) >= shot.durationMs || !input.delayFrames || Math.abs(input.delayFrames) > 24 ||
       ![input.attackPoint, input.reactionPoint].every(point => [point.x, point.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)))
     throw new Error('请选择镜头内最多120帧的短段、明确标点，并选择非零帧偏移。');
-  const toMs = frameTimeMs(frameIndexForTimeMs(reaction.startMs) + input.delayFrames);
+  const toFrame = frameIndexForTimeMs(reaction.startMs) + input.delayFrames;
+  const toMs = frameTimeMs(toFrame);
   const start = Math.min(attack.startMs, reaction.startMs, toMs);
-  if (frameTimeMs(input.firstFrame) >= start || frameTimeMs(input.lastFrame) < Math.max(reaction.startMs, toMs, attack.startMs) || toMs < 0 || toMs >= shot.durationMs)
+  // When the choreography starts on frame zero there is no earlier
+  // in-shot frame; the first authored frame is the shared comparison origin.
+  const startsAtOrigin = input.firstFrame === 0 && start === 0;
+  if ((!startsAtOrigin && frameTimeMs(input.firstFrame) >= start) || frameTimeMs(input.lastFrame) < Math.max(reaction.startMs, toMs, attack.startMs) || toFrame < 0 || toMs >= shot.durationMs)
     throw new Error('两版从共同起手前开始，且反应必须位于镜头内。');
   if (shot.dialogueAnchors?.some(row => row.target.kind === 'event' && row.target.eventId === reaction.id) ||
       shot.layers.some(row => row.animationTimeLink?.eventId === reaction.id || row.parkedRigActionLink?.eventId === reaction.id))

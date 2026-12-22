@@ -9,7 +9,7 @@ import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { IDS } from './domain/testProject';
 
-it('compares two theatrical props on two exact hand parts, releases with native keys, and keeps four independently editable takes', async () => {
+it.each([false, true])('compares two theatrical props, release and four editable takes (F0=%s)', async fromZero => {
   const fixture = buildBoneFixture(), actionId = randomUUID();
   const source = ProjectSchema.parse({ ...fixture.project, characters: fixture.project.characters.map(row => row.id !== fixture.characterId ? row : {
     ...row, actions: [{ id: actionId, name: '道具演法', kind: 'layered', tracks: [{ partId: fixture.partIds[0]!,
@@ -17,7 +17,7 @@ it('compares two theatrical props on two exact hand parts, releases with native 
         { timeMs: 1000, value: 100, interpolationToNext: 'linear' }] }] }],
   }) });
   const placed = new LayerService().createFromAdaptiveCharacter(source, IDS.shot, fixture.characterId, { x: 800, y: 450 });
-  let project = upsertCharacterActionEvent(placed.project, IDS.shot, fixture.layerId, { actionId, startMs: 500, endMs: 1500 });
+  let project = upsertCharacterActionEvent(placed.project, IDS.shot, fixture.layerId, { actionId, startMs: fromZero ? 0 : 500, endMs: fromZero ? 1000 : 1500 });
   project = upsertCharacterActionEvent(project, IDS.shot, placed.layer.id, { actionId, startMs: 500, endMs: 1500 });
   const shot = project.shots[0]!;
   const attack = shot.timelineEvents.find(row => row.layerId === fixture.layerId)!;
@@ -35,7 +35,7 @@ it('compares two theatrical props on two exact hand parts, releases with native 
       { layerId: string; gripMarkId: string; encounterMarkId: string; releaseFrame?: number }];
   picks[1].releaseFrame = 28;
   const compareInput = { attackEventId: attack.id, reactionEventId: reaction.id,
-    attackPoint: point(fixture.layerId), reactionPoint: point(placed.layer.id), firstFrame: 6, lastFrame: 32, delayFrames: 2,
+    attackPoint: point(fixture.layerId), reactionPoint: point(placed.layer.id), firstFrame: fromZero ? 0 : 6, lastFrame: 32, delayFrames: 2,
   };
   const model = planAnimatedPropComparison(project, IDS.shot, compareInput, { props: picks, front: 'first' });
   const armed = model.candidate.project.shots[0]!;
