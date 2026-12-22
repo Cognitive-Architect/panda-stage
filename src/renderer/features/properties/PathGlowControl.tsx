@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Layer, Shot } from '../../../domain';
 import { supportsLayerPathGlow } from '../../../domain/models/layer';
+import type { ImageAsset } from '../../../domain/models/asset';
 import type { LayerEffectEntry } from '../../../domain/models/layerEffectStack';
 import { editLayerEffectStack, readPathGlowPhases } from '../../../domain/services/LayerEffectStackService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -16,18 +17,27 @@ export function PathGlowControl(props: Props) {
   const { snapshot, layer } = props;
   const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
   const asset = snapshot.project.assets.find(row => row.id === assetId && row.kind === 'image');
+  if (!asset || asset.kind !== 'image' || layer.id === props.shot.backgroundLayerId) return null;
+  if (!supportsLayerPathGlow(layer)) return <p role="note">局部路径光效暂不支持已注册校准或变形的图片图层。</p>;
+  // Local coordinates belong to the specific artwork in one open editor instance.
+  // Neither a project revision nor a layer's world transform changes that target.
+  const target = JSON.stringify([editorProjectStore.getProjectInstanceId(), snapshot.projectRoot, snapshot.project.id,
+    props.shot.id, layer.id, layer.source, asset.id, asset.relativePath, asset.sha256, asset.width, asset.height]);
+  return <TargetPathGlowControl key={target} {...props} asset={asset} />;
+}
+
+function TargetPathGlowControl(props: Props & { asset: ImageAsset }) {
+  const { layer, asset } = props;
   const [chosen, setChosen] = useState('');
   const effects = layer.effectStack?.filter(row => row.settings.kind === 'path-glow') ?? [];
   const existing = effects.find(row => row.id === chosen) ?? (!chosen ? effects[0] : undefined);
-  if (!asset || asset.kind !== 'image' || layer.id === props.shot.backgroundLayerId) return null;
-  if (!supportsLayerPathGlow(layer)) return <p role="note">局部路径光效暂不支持已注册校准或变形的图片图层。</p>;
   return <details className="animation-key-selection inspector-layer-tool">
     <summary>门板局部路径光效</summary>
     <label>路径光效<select value={existing?.id ?? 'new'} onChange={event => setChosen(event.currentTarget.value)}>
       {effects.map((effect, index) => <option key={effect.id} value={effect.id}>路径 {index + 1}</option>)}
       <option value="new">新增路径</option>
     </select></label>
-    <PathDraft key={JSON.stringify([snapshot.projectRoot, snapshot.revision, layer.id, existing?.id])}
+    <PathDraft key={JSON.stringify([props.shot.durationMs, existing])}
       {...props} existing={existing} asset={asset} onSaved={setChosen} />
   </details>;
 }

@@ -138,3 +138,79 @@ it.each([
     await act(async () => root.unmount()); editor.clear(); container.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('preserves an unsaved path and hand-entered timing across unrelated revisions, but resets on actual target changes', async () => {
+  const { LayerService, ProjectSchema } = await import('../../src/domain');
+  const base = buildProject();
+  const second = new LayerService().createFromAsset(base, IDS.shot, { version: 2, type: 'asset-image', assetId: IDS.assetBg, position: { x: 900, y: 500 } });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editor.open('/door.pandastage', second.project);
+  shotStore.select(IDS.shot);
+  const render = async (layerId: string = IDS.layerAsset) => {
+    selectionStore.setSelectedLayerIds([layerId]);
+    const snapshot = editor.getEditingSnapshot()!, shot = snapshot.project.shots[0]!;
+    const layer = shot.layers.find(row => row.id === layerId)!;
+    await act(async () => root.render(createElement(PathGlowControl, { snapshot, shot, layer, timeMs: 0, suspended: false })));
+  };
+  const textarea = () => container.querySelector('textarea')!;
+  const end = () => container.querySelectorAll<HTMLInputElement>('input[type="number"]')[3]!;
+  const save = () => [...container.querySelectorAll('button')].find(row => row.textContent === '保存路径与四阶段')!;
+  const editInput = async (node: HTMLTextAreaElement | HTMLInputElement, value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const draft = '.2,.4\n.7,.8';
+  try {
+    await render();
+    await editInput(textarea(), draft);
+    await editInput(end(), '1200');
+    // A different editor operation increments the formal revision.
+    editor.editProject(project => ProjectSchema.parse({ ...project, name: '无关工程名修改' }));
+    await render();
+    expect(textarea().value).toBe(draft);
+    expect(end().value).toBe('1200');
+    await act(async () => save().click());
+    const savedProject = editor.getEditingSnapshot()!.project;
+    expect(savedProject.name).toBe('无关工程名修改');
+    const effect = savedProject.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.effectStack![0]!;
+    expect(effect.settings).toMatchObject({ points: [{ x: .2, y: .4 }, { x: .7, y: .8 }] });
+    expect(effect.pathGlowPhases?.endMs).toBe(1200);
+    await render();
+    await editInput(textarea(), '.1,.1\n.3,.3');
+    // A different writer changes this selected effect. Do not overwrite it with the old draft.
+    editor.editProject(project => editLayerEffectStack(project, IDS.shot, [IDS.layerAsset], {
+      kind: 'path-glow.schedule', effectId: effect.id,
+      settings: { kind: 'path-glow', points: [{ x: 0, y: 0 }, { x: 1, y: 1 }], radius: 4, width: 3, color: '#ffcc88', progress: 0, strength: 0 },
+      startMs: 0, fullMs: 400, fadeMs: 750, endMs: 1500,
+    }));
+    // Before the new snapshot renders, the existing stale click guard must keep the new writer's version.
+    await act(async () => save().click());
+    expect(editor.getEditingSnapshot()!.project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.effectStack![0]!.pathGlowPhases?.endMs).toBe(1500);
+    await render();
+    expect(textarea().value).toBe('0,0\n1,1');
+    expect(end().value).toBe('1500');
+    await editInput(textarea(), draft);
+    await render(second.layer.id);
+    expect(textarea().value).toBe('');
+    expect(save().disabled).toBe(true);
+    await editInput(textarea(), draft);
+    // Replacing the referenced artwork invalidates the old local coordinates even
+    // when its layer ID, asset ID and image dimensions remain the same.
+    editor.editProject(project => ProjectSchema.parse({ ...project, assets: project.assets.map(asset =>
+      asset.id === IDS.assetBg ? { ...asset, sha256: 'd'.repeat(64) } : asset) }));
+    await render(second.layer.id);
+    expect(textarea().value).toBe('');
+    await editInput(textarea(), draft);
+    // Same path and same persisted project ID are not the same open instance.
+    editor.open('/door.pandastage', editor.getEditingSnapshot()!.project);
+    await render(second.layer.id);
+    expect(textarea().value).toBe('');
+    expect(save().disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount()); editor.clear(); container.remove(); vi.unstubAllGlobals();
+  }
+});
