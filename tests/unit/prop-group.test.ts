@@ -112,7 +112,7 @@ it('guards native Agent mutations and commits each as one undoable change', asyn
     const call = (command: Record<string,unknown>) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
       command: { session, shotId, expectedRevision: editor.getEditingSnapshot()!.revision, ...command },
-    }));
+    }), () => false);
     const create = { name: 'prop.group.create', input: { assetId: source.assetId, count: 9, columns: 3, spacing: 50, scale: .1, x: 960, y: 540 } };
     expect(call(create)).toMatchObject({ ok: true });
     const current = editor.getEditingSnapshot()!;
