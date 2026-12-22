@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { evaluateExportShotAtTime } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { frameTimeMs as exportTime } from '../../../src/shared/export-types';
-import { ProjectSchema, evaluateShotAtTime } from '../../../src/domain';
+import { ProjectSchema, evaluateShotAtTime, DialogueService, upsertCharacterActionEvent, type Project } from '../../../src/domain';
 import { hasSharedFollowAnchor } from '../../../src/domain/services/FootContactAlignment';
 import { rehearseComicPerfCue } from '../../../src/domain/services/ComicPerfCueService';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../../src/domain/services/EditorialTransitionChoiceService';
@@ -15,7 +15,7 @@ import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAut
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
 import { ProjectService } from '../../../src/main/services/ProjectService';
-import { buildProject, IDS } from './testProject';
+import { buildProject, buildProjectWithAnimation, IDS } from './testProject';
 
 const say = randomUUID(), end = randomUUID(), asset = randomUUID(), fx = randomUUID();
 
@@ -201,5 +201,66 @@ it('does not adopt a rehearsal if the authored trigger changed after audition', 
     expect(run({ kind: 'confirm', setId, candidateId, expectedRevision: editorProjectStore.getSnapshot()!.revision }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual([]);
+  } finally { editorProjectStore.clear(); }
+});
+
+it('makes original, omitted reaction and silence versions through the formal rehearsal, with one explicit adoption and Undo', () => {
+  const original = projectWithPunchline();
+  const animation = buildProjectWithAnimation();
+  const actionId = randomUUID();
+  let project = ProjectSchema.parse({ ...original, assets: original.assets.map(row => row.id === IDS.assetChar
+    ? animation.assets.find(asset => asset.id === row.id)! : row),
+    animations: animation.animations, characters: original.characters.map(row => row.id !== IDS.character ? row : {
+      ...row, actions: [{ id: actionId, name: '反应一拍', animationId: IDS.animation,
+        placement: { offsetX: 0, offsetY: 0, scale: 1 } }],
+    }) });
+  project = upsertCharacterActionEvent(project, IDS.shot, IDS.layerChar, { actionId, startMs: 750, endMs: 1000 });
+  const reactionId = project.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!.id;
+  const voice = new DialogueService().createManyTimed(project, { shotId: IDS.shot, lines: [{
+    text: '心声', speakerType: 'character', characterId: IDS.character, audioAssetId: asset,
+    startMs: 1100, endMs: 1250, audioEndMs: 1250, presentation: { autoSpeechDisabled: true },
+  }] });
+  project = voice.project;
+  const inner = voice.dialogueIds[0]!, innerClip = voice.audioClipIds[0]!;
+  const ordinary = new DialogueService().update(project, { shotId: IDS.shot, dialogueId: inner, autoSpeechDisabled: false });
+  expect(() => rehearseComicPerfCue(ordinary, IDS.shot, { linePresentation: { dialogueId: inner, muteInnerVoice: true } })).toThrow('心声或旁白');
+  editorProjectStore.open('comic-three.pandastage', project);
+  try {
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const seen: Project[] = [];
+    const run = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'rehearsal', session, action },
+    }), (model) => { seen.push(model); return true; });
+    const before = editorProjectStore.getSnapshot()!;
+    const started = run({ kind: 'start', expectedRevision: before.revision, goal: '同一包袱', shotIds: [IDS.shot],
+      variants: [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: IDS.shot,
+        input: { omitReactionEventId: reactionId, cue: trigger, target: { kind: 'visibility', layerId: IDS.layerAsset, visible: false } } }] },
+      { label: 'C · 静默', operations: [{ name: 'shot.comic-cue', shotId: IDS.shot, input: { muteEffects: [fx],
+        linePresentation: { dialogueId: inner, muteInnerVoice: true, subtitleHidden: true } } }] }] });
+    if (!started.ok) throw Error(started.message);
+    expect(started).toMatchObject({ ok: true, data: { candidates: [{ label: 'A · 原版' }, { label: 'B · 少一拍' }, { label: 'C · 静默' }] } });
+    const setId = started.data.setId;
+    const candidates = started.data.candidates as { id: string; version: number }[];
+    for (const candidate of candidates) {
+      expect(run({ kind: 'preview', setId, candidateId: candidate.id, shotId: IDS.shot,
+        currentCandidate: { revision: before.revision, version: candidate.version } })).toMatchObject({ ok: true });
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(seen[0]!.shots).toEqual(before.project.shots);
+    expect(seen.every(row => row.shots[0]!.durationMs === project.shots[0]!.durationMs)).toBe(true);
+    const less = seen[1]!.shots[0]!, quiet = seen[2]!.shots[0]!;
+    expect(less.timelineEvents.some(row => row.id === reactionId)).toBe(false);
+    expect(less.audioClips).toEqual(before.project.shots[0]!.audioClips);
+    expect(quiet.timelineEvents).toEqual(before.project.shots[0]!.timelineEvents);
+    expect(quiet.audioClips.find(row => row.id === fx)?.muted).toBe(true);
+    expect(quiet.audioClips.find(row => row.id === innerClip)?.muted).toBe(true);
+    expect(quiet.dialogues.find(row => row.id === inner)).toMatchObject({ subtitleHidden: true, autoSpeechDisabled: true });
+    expect(quiet.dialogues.filter(row => row.id !== inner)).toEqual(before.project.shots[0]!.dialogues.filter(row => row.id !== inner));
+    expect(run({ kind: 'confirm', setId, candidateId: candidates[1]!.id, expectedRevision: before.revision })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
   } finally { editorProjectStore.clear(); }
 });

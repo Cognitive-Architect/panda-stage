@@ -8,7 +8,10 @@ export const ComicPerfCueSchema = z.strictObject({
     z.strictObject({ kind: z.literal('expression'), layerId: IdSchema, expressionId: IdSchema }),
     z.strictObject({ kind: z.literal('visibility'), layerId: IdSchema, visible: z.boolean() }),
   ]).optional(),
+  omitReactionEventId: IdSchema.optional(),
+  linePresentation: z.strictObject({ dialogueId: IdSchema, subtitleHidden: z.boolean().optional(),
+    muteInnerVoice: z.literal(true).optional() }).refine(row => row.subtitleHidden !== undefined || row.muteInnerVoice === true).optional(),
   muteEffects: z.array(IdSchema).min(1).max(12).refine(ids => new Set(ids).size === ids.length).optional(),
-}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects),
+}).refine(input => Boolean(input.cue) === Boolean(input.target) && Boolean(input.target || input.muteEffects || input.omitReactionEventId || input.linePresentation),
   'Choose an explicit dialogue cue for a visual beat, or the effects to mute.');
 export type ComicPerfCue = z.infer<typeof ComicPerfCueSchema>;

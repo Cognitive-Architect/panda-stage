@@ -744,6 +744,20 @@ export class DialogueService {
     });
   }
 
+  /** Keep source, timing, and speaker binding intact when auditioning an exclusive recording. */
+  setIndependentRecordingMuted(project: Project, shotId: string, dialogueId: string, muted: boolean): Project {
+    const shot = this.shot(project, shotId);
+    const line = this.dialogue(shot, dialogueId);
+    const clip = shot.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
+    if (!clip || line.voiceSplice || shot.dialogues.some(row => row.id !== line.id &&
+      (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id)))) {
+      throw new Error('请选择独立的原对白录音。');
+    }
+    if ((clip.muted ?? false) === muted) return project;
+    return this.replaceShot(project, shot.id, { ...shot, audioClips: shot.audioClips.map(row =>
+      row.id === clip.id ? { ...row, muted: muted ? true : undefined } : row) });
+  }
+
   replaceText(project: Project, search: DialogueTextSearch, replacement: string, match?: DialogueTextMatch): Project {
     const { query, shotId } = search;
     if (!query || query === replacement || (match &&

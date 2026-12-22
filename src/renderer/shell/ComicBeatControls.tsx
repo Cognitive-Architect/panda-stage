@@ -1,0 +1,140 @@
+import { useEffect, useRef, useState } from 'react';
+import type { z } from 'zod';
+import type { Shot } from '../../domain/models/shot';
+import type { ComicPerfCue } from '../../domain/models/comicPerfCue';
+import { isNarratorDialogue } from '../../domain/models/dialogue';
+import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
+import { Button } from '../ui';
+
+type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
+type Run = (action: Action) => Promise<Record<string, unknown>>;
+type Candidate = { id: string; version: number; label: string; changed: number };
+
+/** One explicit comic beat, three native rehearsal versions on the same shot clock. */
+export function ComicBeatControls({ shot, revision, blocked, dispatch, release }: {
+  shot: Shot; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
+}) {
+  const [reactionId, setReaction] = useState('');
+  const [effects, setEffects] = useState<string[]>([]);
+  const [dialogueId, setDialogue] = useState('');
+  const [visualDialogueId, setVisualDialogue] = useState('');
+  const [hideSubtitle, setHideSubtitle] = useState(false);
+  const [muteVoice, setMuteVoice] = useState(false);
+  const [visual, setVisual] = useState('');
+  const [visualVisible, setVisualVisible] = useState(false);
+  const [token, setToken] = useState('');
+  const [offsetFrames, setOffset] = useState(0);
+  const [durationFrames, setDuration] = useState(1);
+  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[] }>();
+  const [seen, setSeen] = useState<string[]>([]);
+  const [notice, setNotice] = useState('');
+  const [partial, setPartial] = useState<string>();
+  const life = useRef(true);
+  const owned = useRef<{ id: string; release: (setId: string) => Promise<void> } | undefined>(undefined);
+  useEffect(() => {
+    life.current = true;
+    return () => {
+      life.current = false;
+      const group = owned.current;
+      owned.current = undefined;
+      if (group) void group.release(group.id).catch(() => undefined);
+    };
+  }, []);
+  const line = shot.dialogues.find(row => row.id === dialogueId);
+  const visualLine = shot.dialogues.find(row => row.id === visualDialogueId);
+  const canMuteVoice = !!line && (isNarratorDialogue(line) || !!line.autoSpeechDisabled) && !!line.audioClipId && !line.voiceSplice;
+  const availableEffects = shot.audioClips.filter(clip => clip.role === 'sfx' && !clip.muted &&
+    !shot.effectCues?.some(cue => cue.lockedAudioClipIds?.includes(clip.id) || cue.driver.kind === 'audio' && cue.driver.id === clip.id));
+  const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
+  const soundIds = effects.filter(id => availableEffects.some(clip => clip.id === id));
+  const visualReady = !visual || !!visualLine && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
+    Number.isInteger(durationFrames) && durationFrames > 0;
+  const ready = !!pickedReaction && (!!soundIds.length || muteVoice && canMuteVoice) && visualReady;
+  return <details><summary>包袱节拍 · 原版／少一拍／静默</summary>
+    {!group ? <>
+      <label>略去一次反应<select value={reactionId} onChange={event => setReaction(event.target.value)}>
+        <option value="">选择独立反应动作</option>{shot.timelineEvents.filter(row => row.type === 'character-action').map(row =>
+          <option key={row.id} value={row.id}>{shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.name || '动作'} · {row.startMs}–{row.endMs} ms</option>)}
+      </select></label>
+      <fieldset><legend>静默版只关闭指定声音</legend>
+        {availableEffects.map(clip => <label key={clip.id}><input type="checkbox" checked={effects.includes(clip.id)}
+          onChange={event => setEffects(previous => event.target.checked ? [...previous, clip.id] : previous.filter(id => id !== clip.id))} />{clip.name} · {clip.startMs} ms</label>)}
+      </fieldset>
+      <label>静默版字幕／心声<select value={dialogueId} onChange={event => {
+        setDialogue(event.target.value); setMuteVoice(false); setHideSubtitle(false);
+      }}><option value="">保留原对白</option>{shot.dialogues.map(row => <option value={row.id} key={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
+      {line && <>
+        <label><input type="checkbox" checked={hideSubtitle} onChange={event => setHideSubtitle(event.target.checked)} />静默版隐藏此句字幕</label>
+        {canMuteVoice && <label><input type="checkbox" checked={muteVoice} onChange={event => setMuteVoice(event.target.checked)} />静默版关闭此句独立心声／旁白</label>}
+      </>}
+      <label>少一拍版画面参照<select value={visualDialogueId} onChange={event => {
+        setVisualDialogue(event.target.value); setVisual(''); setToken('');
+      }}><option value="">保留原画面节拍</option>{shot.dialogues.map(row => <option value={row.id} key={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
+      {visualLine && <>
+        <label>少一拍版画面线索<select value={visual} onChange={event => setVisual(event.target.value)}>
+          <option value="">保留画面线索</option>{shot.layers.filter(layer => !layer.locked && layer.id !== shot.backgroundLayerId && layer.source.kind === 'asset')
+            .map(layer => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
+        </select></label>
+        {visual && <><label>画面线索处理<select value={visualVisible ? 'show' : 'hide'} onChange={event => setVisualVisible(event.target.value === 'show')}>
+          <option value="hide">暂时隐藏</option><option value="show">提前显示</option>
+        </select></label><label>对白触发字<input value={token} maxLength={64} onChange={event => setToken(event.target.value)} /></label>
+          <label>相对对白起点（帧）<input type="number" min={0} max={1440} value={offsetFrames} onChange={event => setOffset(Number(event.target.value))} /></label>
+          <label>隐藏持续（帧）<input type="number" min={1} max={1440} value={durationFrames} onChange={event => setDuration(Number(event.target.value))} /></label></>}
+      </>}
+      <Button disabled={blocked || !ready} onClick={() => dispatch(async run => {
+        const omit: ComicPerfCue = { omitReactionEventId: reactionId, ...(visual && visualLine && {
+          cue: { dialogueId: visualLine.id, token: token.trim(), offsetFrames, durationFrames },
+          target: { kind: 'visibility' as const, layerId: visual, visible: visualVisible },
+        }) };
+        const quiet: ComicPerfCue = { ...(soundIds.length ? { muteEffects: soundIds } : {}),
+          ...(line && (hideSubtitle || muteVoice && canMuteVoice) && {
+            linePresentation: { dialogueId: line.id, ...(hideSubtitle ? { subtitleHidden: true } : {}),
+              ...(muteVoice && canMuteVoice ? { muteInnerVoice: true as const } : {}) },
+          }) };
+        const data = await run({ kind: 'start', goal: '反应节拍三版', shotIds: [shot.id], expectedRevision: revision,
+          variants: [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: omit }] },
+            { label: 'C · 静默', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: quiet }] }] });
+        const id = String(data.setId);
+        if (!life.current) { await release(id); return; }
+        owned.current = { id, release };
+        setGroup({ id, revision, candidates: data.candidates as Candidate[] });
+        setSeen([]); setNotice(''); setPartial(undefined);
+      })}>试播三版</Button>
+    </> : <>
+      <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
+      {group.candidates.map(candidate => <div key={candidate.id}>
+        <span>{candidate.label}</span>
+        <Button variant="secondary" disabled={blocked || revision !== group.revision} onClick={() => dispatch(async run => {
+          const result = await run({ kind: 'preview', setId: group.id, candidateId: candidate.id, shotId: shot.id,
+            currentCandidate: { revision: group.revision, version: candidate.version } });
+          setPartial(undefined);
+          if (result.status === 'previewed') setSeen(previous => [...previous, candidate.id]);
+        })}>原速带声回看</Button>
+        {candidate.changed > 0 && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
+          onClick={() => dispatch(async run => {
+            const result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
+              ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
+            if (result.status === 'confirmed') {
+              await run({ kind: 'release', setId: group.id });
+              if (owned.current?.id === group.id) owned.current = undefined;
+              if (!life.current) return;
+              setNotice(result.changed ? '已采纳这一演法，可用撤销恢复原版。' : '无变化，正式镜头保持原样。');
+              setGroup(undefined);
+            } else if (result.status === 'retention-incomplete') {
+              setPartial(candidate.id);
+              setNotice('部分历史媒体未能留存（缺图 ' + (Array.isArray(result.missingImageIds) ? result.missingImageIds.length : 0) +
+                '，缺音 ' + (Array.isArray(result.missingAudioIds) ? result.missingAudioIds.length : 0) +
+                '，未冻结 ' + Number(result.unfrozenMediaCount ?? 0) +
+                (result.mediaScopeIncomplete ? '，素材覆盖清单不完整' : '') +
+                (Number(result.omittedImageCount ?? 0) ? '，另有 ' + Number(result.omittedImageCount) + ' 张图片未列入' : '') + '）。尚未采纳；可先取消，或明确接受仅按当前可用素材采纳。');
+            } else setNotice(String(result.message ?? '候选未采纳，保留原版。'));
+          })}>{partial === candidate.id ? '接受缺件并采纳' : '采纳此版'}</Button>}
+        {partial === candidate.id && <Button variant="secondary" disabled={blocked} onClick={() => setPartial(undefined)}>先不采纳</Button>}
+      </div>)}
+      <Button variant="secondary" disabled={blocked} onClick={() => dispatch(async run => {
+        await run({ kind: 'release', setId: group.id }); if (owned.current?.id === group.id) owned.current = undefined; setGroup(undefined); setSeen([]); setPartial(undefined);
+      })}>保留原版／结束试演</Button>
+    </>}
+    {notice && <div role="status">{notice}</div>}
+  </details>;
+}
