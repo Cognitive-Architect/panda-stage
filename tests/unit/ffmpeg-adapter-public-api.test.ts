@@ -127,15 +127,15 @@ describe('FFmpegAdapter public export surface', () => {
   });
 
   it('injects a custom ProcessRunner instead of spawning a real process', async () => {
-    const runner = new StubRunner([VERSION_RESULT, ENCODERS_RESULT]);
+    const runner = new StubRunner([ENCODERS_RESULT, VERSION_RESULT]);
     const adapter = new FFmpegAdapter({ runner });
 
     await expect(adapter.validateExecutable()).resolves.toMatchObject({
       hasLibx264: true,
     });
     expect(runner.calls.map((call) => call.args)).toEqual([
+      ['-encoders'],
       ['-version'],
-      ['-hide_banner', '-encoders'],
     ]);
   });
 

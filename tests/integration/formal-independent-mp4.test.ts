@@ -83,7 +83,9 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
       if (rejectedJoin) throw new Error('Refused mock join');
       return join(...args);
     };
+    const prepareJob = vi.fn(async () => {});
     const renderer: FrameRenderer = {
+      prepareJob,
       loadProbe: async () => { throw new Error('Expected formal renderer.'); },
       loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
       renderFrame: async request => {
@@ -117,11 +119,29 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     expect(initial.result.deliveryWarnings ?? [], initial.result.diagnostics?.join('；')).toEqual([]);
     expect(initial.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
     expect(initial.captures).toHaveLength(108);
+    expect(prepareJob).toHaveBeenCalledTimes(1);
+    expect(probeVideo).toHaveBeenCalledTimes(1);
+    expect(probeVideo.mock.calls[0]?.[3]).toBe(true);
     expect(segmentEncoder).toHaveBeenCalledTimes(3);
     expect(segmentEncoder.mock.calls.map(([request]) => request.videoBitrateKbps)).toEqual(
       Array.from({ length: 3 }, () => videoBitrateKbps),
     );
     expect(probeVideo.mock.calls.at(-1)?.[2]).toBeUndefined();
+    probeVideo.mockClear();
+    // The current copy still needs its actual byte digest. The previous
+    // session result is never owned by the caller or by the disk marker.
+    initial.result.probe!.width = 1;
+    const duplicate = await deliver('same-edition', project, false, videoBitrateKbps, firstSession);
+    expect(duplicate.result.exportStats?.route).toBe('edition');
+    expect(duplicate.result.probe).toMatchObject({ width, height, hasAudio: true, frameCount: 108 });
+    expect(probeVideo).not.toHaveBeenCalled();
+    const changedTool = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValue('other-binary');
+    try {
+      const rechecked = await deliver('rechecked', project, false, videoBitrateKbps, firstSession);
+      expect(rechecked.result.exportStats?.route).toBe('edition');
+      expect(probeVideo).toHaveBeenCalledTimes(1);
+      expect(probeVideo.mock.calls[0]?.[2]).toBeUndefined();
+    } finally { changedTool.mockRestore(); }
     probeVideo.mockClear();
     const sameSession = videoBitrateKbps !== undefined;
     const revised = await deliver('revised', edited, false, videoBitrateKbps, sameSession ? firstSession : startSession());
@@ -148,9 +168,14 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     const intact = await deliver('intact-edition', edited);
     expect(intact.result.exportStats).toMatchObject({ route: 'edition', renderedFrames: 0, encodedReuseFrames: 108 });
     expect(await decoded(intact.outputPath)).toEqual(revisedPixels);
-    // Lose the higher-level copy as well to force verified segment recovery.
-    await writeFile(path.join(mediaRoot, 'edition', 'silent.track'), 'invalid mixed copy');
-    const repaired = await deliver('repaired', edited);
+    // Even a matching disk marker for a replacement cannot certify its bytes.
+    const broken = Buffer.from('invalid mixed copy');
+    const marker = path.join(mediaRoot, 'edition', 'silent.json');
+    await writeFile(path.join(mediaRoot, 'edition', 'silent.track'), broken);
+    await writeFile(marker, JSON.stringify({ ...JSON.parse(await readFile(marker, 'utf8')),
+      size: broken.length, digest: createHash('sha256').update(broken).digest('hex') }));
+    const repaired = await deliver('repaired', edited, false, videoBitrateKbps, firstSession);
+    expect(repaired.result.exportStats?.fallbacks).toContain('edition-verification');
     expect(repaired.captures).toEqual(Array.from({ length: 12 }, (_, index) => index + 96));
     expect(repaired.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
     expect(await decoded(repaired.outputPath)).toEqual(revisedPixels);
@@ -162,14 +187,17 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     expect(relinked.captures).toEqual(Array.from({ length: 48 }, (_, index) => index + 48));
     expect(await decoded(relinked.outputPath)).toEqual(firstPixels);
 
-    const undo = await deliver('undo-relink', edited);
+    prepareJob.mockClear();
+    const undo = await deliver('undo-relink', edited, false, videoBitrateKbps, firstSession);
+    expect(prepareJob).not.toHaveBeenCalled();
     expect(undo.captures).toEqual([]);
     expect(await decoded(undo.outputPath)).toEqual(revisedPixels);
 
     rejectedJoin = true;
     const moved = structuredClone(edited);
     moved.shots[1]!.layers[1]!.x += 20;
-    const fallback = await deliver('safe-fallback', moved);
+    const fallback = await deliver('safe-fallback', moved, false, videoBitrateKbps, firstSession);
+    expect(prepareJob).toHaveBeenCalledTimes(1);
     expect(fallback.result.render).not.toHaveProperty('encodedSegmentsReused');
     expect(fallback.result.exportStats).toMatchObject({ fallbacks: ['segments'], discardedCaptures: 48,
       encodedReuseFrames: 0, encoderInputFrames: 108 });
