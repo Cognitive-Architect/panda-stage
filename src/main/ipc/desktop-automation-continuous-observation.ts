@@ -390,21 +390,20 @@ function syncAudio(){
   const needsReload=!changed&&!!audio.error;
   if(changed)audio.src=src;
   else if(needsReload)audio.load();
-  if(playing)audioStatus.textContent=audioLoading;
-  if(!changed&&!needsReload&&audio.readyState>=1){
-    applyAudioPosition(targetTime,rate);
-    if(playing)beginAudioPlayback(epoch);
-    return;
+  applyAudioPosition(targetTime,rate);
+  if(changed||needsReload||audio.readyState<1){
+    // Re-apply once metadata arrives so Chromium does not drop currentTime back
+    // to 0 after switching WAV sources or reloading from a paused load error.
+    audio.onloadedmetadata=()=>{
+      if(epoch!==audioEpoch)return;
+      audio.onloadedmetadata=null;
+      applyAudioPosition(targetTime,rate);
+    };
   }
-  // Wait for metadata before seeking a newly assigned or reloaded WAV so
-  // Chromium does not drop currentTime back to 0 during handoff or scrubbing.
-  audio.onloadedmetadata=()=>{
-    if(epoch!==audioEpoch)return;
-    audio.onloadedmetadata=null;
-    applyAudioPosition(targetTime,rate);
-    if(playing)beginAudioPlayback(epoch);
-  };
-  if(playing)audio.onerror=()=>audioFailed(epoch);
+  if(playing){
+    audioStatus.textContent=audioLoading;
+    beginAudioPlayback(epoch);
+  }
 }
 function stop(){
   playing=false;

@@ -94,6 +94,7 @@ function mountPlayer(html: string) {
     set: (value: string) => {
       audio._src = value;
       audio._readyState = 0;
+      audio._currentTime = 0;
       audio._error = null;
       audio.setAttribute('src', value);
     },
@@ -224,13 +225,14 @@ describe('comparisonHtml playback continuity and isolation', () => {
       player.loadAllAssignedImages();
       expect(player.readMetricsText()).toContain('尾段备齐 100 ms');
 
-      // Advance past opening frame 12 -> switch to full.wav and wait for metadata before seeking to 12/24.
+      // Advance past opening frame 12 -> switch to full.wav and re-apply 12/24 once metadata arrives.
       player.audio._currentTime = 0.5;
       player.stepRaf(500);
       expect(player.audio.getAttribute('src')).toBe('full.wav');
-      expect(player.currentTimeWrites.some(w => w.src === 'full.wav' && w.readyState === 0)).toBe(false);
+      expect(player.audio._currentTime).toBe(0);
       player.audio.triggerMetadata();
       expect(player.currentTimeWrites).toContainEqual({ readyState: 1, src: 'full.wav', value: 12 / 24 });
+      expect(player.audio._currentTime).toBe(12 / 24);
       player.audio.resolvePlay();
       await Promise.resolve();
 
@@ -283,12 +285,13 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(player.audio.getAttribute('src')).toBe('b.wav');
       const staleMetadata = player.audio.onloadedmetadata;
       // 3) Seek interrupts B before metadata finishes loading; stale handler is replaced and ignored.
-      const playCallsBeforeSeek = (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length;
       seek.value = '1';
       seek.dispatchEvent(new Event('change'));
       expect(player.audio.onloadedmetadata).not.toBe(staleMetadata);
+      player.audio._readyState = 1;
+      player.audio._currentTime = 0;
       staleMetadata?.call(player.audio, new Event('loadedmetadata'));
-      expect((player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length).toBe(playCallsBeforeSeek);
+      expect(player.audio._currentTime).toBe(0);
       // 4) Switch to mute clears src cleanly.
       listen.value = 'mute';
       listen.dispatchEvent(new Event('change'));
