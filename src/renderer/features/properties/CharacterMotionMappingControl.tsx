@@ -92,7 +92,11 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const following=occurrenceChoices.filter(({occurrence})=>!occurrence.takeId || occurrence.takeId===takeSet?.activeId).length;
   const needsExplicitScope=occurrenceChoices.length>1 || occurrenceChoices.length!==following;
   const pickedScope=occurrenceChoices.find(row=>row.key===scopeChoice);
-  const placementScope:MotionMappingPlacementScope|undefined=scopeChoice==='source-shot' || !occurrenceChoices.length || !scopeChoice && !needsExplicitScope
+  // A previously explicit occurrence choice remains a choice even after
+  // its sequence is deleted. Only a fresh, unselected form may default to
+  // the source Shot; never turn stale intent into a different write target.
+  const staleScope=Boolean(scopeChoice && scopeChoice!=='source-shot' && !pickedScope);
+  const placementScope:MotionMappingPlacementScope|undefined=scopeChoice==='source-shot' || !scopeChoice && !needsExplicitScope
     ? {kind:'source-shot'} : pickedScope?{kind:'occurrence',sequenceId:pickedScope.sequence.id,occurrenceId:pickedScope.occurrence.id}:undefined;
   const [sourceFrames, setSourceFrames] = useState<{ first: number; last: number }>();
   const sourceWindow = describeCharacterMotionSourceWindow(source.action, source.event);
@@ -110,7 +114,7 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
     layerId: string;
   }>();
   const activeDraft = useRef(false);
-  const preview = taskActive && activeDraft.current &&
+  const preview = taskActive && !staleScope && activeDraft.current &&
     pending?.revision === snapshot.revision &&
     pending.timeMs === timeMs &&
     pending.instance === instance &&
@@ -132,7 +136,7 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
         dispatch?.(null);
       }
     };
-  }, [dispatch, instance, layer.id, shot.id, snapshot.revision, timeMs, taskActive]);
+  }, [dispatch, instance, layer.id, shot.id, snapshot.revision, timeMs, taskActive, staleScope]);
 
   function cancel(): void {
     if (activeDraft.current) dispatch?.(null);
@@ -209,15 +213,16 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const rangeValid = !sourceFrames || (Number.isInteger(sourceFrames.first) && Number.isInteger(sourceFrames.last) &&
     sourceFrames.first >= firstSourceFrame && sourceFrames.first < sourceFrames.last && sourceFrames.last <= lastSourceFrame);
   return <div>
-    {occurrenceChoices.length>0?<label>试装范围<select aria-label="试装范围" value={scopeChoice || (needsExplicitScope?'':'source-shot')} disabled={layer.locked}
-      onChange={event=>{cancel();setError('');setScopeChoice(event.target.value);}}>
-      {needsExplicitScope&&<option value="">明确选择源镜头或一次出场</option>}
+    {(occurrenceChoices.length>0 || staleScope)?<label>试装范围<select aria-label="试装范围" value={staleScope?'':scopeChoice || (needsExplicitScope?'':'source-shot')} disabled={layer.locked}
+      onChange={event=>{if(staleScope&&!event.target.value)return;cancel();setError('');setScopeChoice(event.target.value);}}>
+      {(needsExplicitScope||staleScope)&&<option value="" disabled>明确选择源镜头或一次出场</option>}
       <option value="source-shot">修改源镜头（{following} 次跟随当前演法的出场）</option>
       {occurrenceChoices.map(({sequence,occurrence,index,key})=><option key={key} value={key}>
         仅 {sequence.name} · 第 {index+1} 次出场 · {characterActionSourceFrameIndexForTimeMs(occurrence.sourceInMs)}–{characterActionSourceFrameIndexForTimeMs(occurrence.sourceOutMs)}F
         {occurrence.takeId?` · ${takeSet?.takes.find(row=>row.id===occurrence.takeId)?.name??'演法失效'}`:''}
       </option>)}
     </select></label>:<p>试装范围：当前源镜头。</p>}
+    {staleScope&&<p role="status">所选出场已失效，请重新选择试装范围。原镜头未改动。</p>}
     {placementScope?.kind==='occurrence'&&<p>以源镜时间试装一次独立演法；采纳不会改源镜头或其他出场。</p>}
     {sourceWindow.blockedReason ? <p role="status">{sourceWindow.blockedReason}</p> : lastSourceFrame > firstSourceFrame ? <details className="animation-key-selection">
       <summary>选择源动作范围{source.occurrence ? `（当前出场 F${firstSourceFrame}–F${lastSourceFrame}）` : ''}</summary>

@@ -36,11 +36,19 @@ it('requires an explicit repeated occurrence, previews it without writes, and ac
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value')!.set!.call(element,value);
     element.dispatchEvent(new Event('change',{bubbles:true}));
   });
+  const render=async(key='same')=>{
+    const snapshot=editorProjectStore.getSnapshot()!;
+    const currentShot=snapshot.project.shots.find(row=>row.id===shot.id)!;
+    const currentLayer=currentShot.layers.find(row=>row.id===layer.id)!;
+    await act(async()=>root.render(createElement(AnimationCurveDraftDispatch.Provider,{value:preview},
+      createElement(CharacterMotionMappingControl,{key,snapshot,shot:currentShot,layer:currentLayer,embedded:true}))));
+  };
+  const sourceCount=()=>editorProjectStore.getSnapshot()!.project.shots.find(row=>row.id===shot.id)!.timelineEvents
+    .filter(row=>row.type==='character-action'&&row.layerId===layer.id).length;
   const counts=(value:typeof project)=>editorialClock(editorialView(value,sequenceId)).spans.map(span=>
     span.shot.timelineEvents.filter(row=>row.type==='character-action'&&row.layerId===layer.id).length);
   try{
-    await act(async()=>root.render(createElement(AnimationCurveDraftDispatch.Provider,{value:preview},
-      createElement(CharacterMotionMappingControl,{snapshot:initial,shot,layer,embedded:true}))));
+    await render();
     await select(host.querySelector('select')!,`${sourceId}:${actionId}`);
     expect(find('预览映射').disabled).toBe(true);
     await select(host.querySelector('select[aria-label="试装范围"]')!,`${sequenceId}:${a}`);
@@ -54,6 +62,37 @@ it('requires an explicit repeated occurrence, previews it without writes, and ac
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(editorProjectStore.undo()).toBe(true);
     expect(counts(editorProjectStore.getSnapshot()!.project)).toEqual([0,0]);
+    // #2025/02: leave this very form open, with the explicit occurrence
+    // selected and a live preview, then delete its entire sequence.
+    await render();
+    await act(async()=>find('预览映射').click());
+    expect(preview.mock.calls.at(-1)?.[0]).not.toBeNull();
+    await act(async()=>editorProjectStore.editProject(value=>ProjectSchema.parse({
+      ...value,editorialSequences:undefined,activeEditorialSequenceId:undefined,
+    }),'移除作品序列'));
+    await render();
+    expect(preview).toHaveBeenLastCalledWith(null);
+    expect(find('仅采纳所选出场')).toBeUndefined();
+    expect(find('预览映射').disabled).toBe(true);
+    expect(host.textContent).toContain('所选出场已失效，请重新选择');
+    await act(async()=>find('预览映射').click());
+    expect(sourceCount()).toBe(0);
+    expect(preview).toHaveBeenLastCalledWith(null);
+    await select(host.querySelector('select[aria-label="试装范围"]')!,'source-shot');
+    expect(find('预览映射').disabled).toBe(false);
+    await act(async()=>find('预览映射').click());
+    expect(sourceCount()).toBe(0);
+    await act(async()=>find('应用到当前实例').click());
+    expect(sourceCount()).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(sourceCount()).toBe(0);
+    // Fresh form on a genuinely unreferenced shot carries no stale choice.
+    await render('fresh');
+    await select(host.querySelector('select')!,`${sourceId}:${actionId}`);
+    expect(find('预览映射').disabled).toBe(false);
+    await act(async()=>find('预览映射').click());
+    await act(async()=>find('应用到当前实例').click());
+    expect(sourceCount()).toBe(1);
   }finally{
     await act(async()=>root.unmount());host.remove();editorProjectStore.clear();selectionStore.clear();vi.unstubAllGlobals();
   }
