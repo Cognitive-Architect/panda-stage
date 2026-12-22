@@ -100,6 +100,51 @@ it('reuses the decoder check only for the same verified bytes and profile in the
   }
 });
 
+async function plan(project: ReturnType<typeof buildProject>, scope?: { kind: 'range'; startMs: number; endMs: number }) {
+  const shots = scope ? resolveExportScope(project, scope).shots : project.shots;
+  const sources = collectExportPreparationMedia({ ...project, shots }, undefined, undefined, []);
+  const renderSettings = configureFormalOutput({
+    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
+  }, 'mp4');
+  const candidate = {
+    project, projectId: project.id, projectRoot: 'C:\\project', cameraMode: 'static', dirtyAtCapture: false,
+    renderSettings, scope,
+    mediaManifest: sources.map(({ asset }) => ({
+      assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
+      contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
+      mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
+      byteLength: 100, usages: [],
+    })),
+  } as unknown as Parameters<typeof planShotSegments>[0];
+  const frames = scope ? [...iterateScopedExportFrames(project, scope, 24)] : [...iterateFormalProjectFrameSchedule(project, 24)];
+  const layout = await planShotSegments(candidate, visualManifest(candidate, shots, 'font-session-1'),
+    frames, frames.length, 'renderer-1', 'encoder-1', true);
+  expect(layout).toBeDefined();
+  return layout!;
+}
+
+it('invalidates an episode segment when a single authored image frame changes inside a range', async () => {
+  const project = buildProject();
+  const first = project.shots[0]!;
+  first.durationMs = 4000;
+  project.shots = [first, { ...structuredClone(first), id: randomUUID() }];
+  const prop = first.layers[1]!;
+  prop.visualEffects = { blend: 'normal', blur: 1, glow: { radius: 0, color: '#fff4ad' },
+    outline: { radius: 0, color: '#000000' }, feather: 0 };
+  prop.shotMotion = { tracks: [{
+    target: { kind: 'layer', layerId: prop.id }, property: 'transform.offsetX',
+    keys: [0, 2000, 2042, 2083].map(timeMs => ({ timeMs, value: timeMs === 2042 ? 20 : 0, interpolationToNext: 'step' })),
+  }] };
+  const scope = { kind: 'range' as const, startMs: 1500, endMs: 6500 };
+  const full = await plan(ProjectSchema.parse(project));
+  const before = await plan(ProjectSchema.parse(project), scope);
+  expect(before[1]!.cacheKey).toBe(full[1]!.cacheKey);
+  // At 24 fps the sample at 2041 ms displays the image key authored at 2042 ms.
+  prop.shotMotion.tracks[0]!.keys[2]!.value = 220;
+  const after = await plan(ProjectSchema.parse(project), scope);
+  expect(after.map((chunk, i) => chunk.cacheKey === before[i]!.cacheKey)).toEqual([true, false, true, true]);
+});
+
 it('reuses shot-aligned and complex-shot segments when exporting a 5s cross-cut range from a longer episode', async () => {
   const base = buildProject();
   const extraImageId = randomUUID();
@@ -149,33 +194,6 @@ it('reuses shot-aligned and complex-shot segments when exporting a 5s cross-cut 
       },
     ],
   });
-  const renderSettings = configureFormalOutput({
-    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
-  }, 'mp4');
-  const buildCandidate = (proj: typeof project, scope?: { kind: 'range'; startMs: number; endMs: number }) => {
-    const selectedShots = scope ? resolveExportScope(proj, scope).shots : proj.shots;
-    const sources = collectExportPreparationMedia({ ...proj, shots: selectedShots }, undefined, undefined, []);
-    const mediaManifest = sources.map(({ asset }) => ({
-      assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
-      contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
-      mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
-      byteLength: 100, usages: [],
-    }));
-    return {
-      project: proj, projectId: proj.id, projectRoot: 'C:\\proj', cameraMode: 'static' as const,
-      dirtyAtCapture: false, renderSettings, mediaManifest, ...(scope ? { scope } : {}),
-    };
-  };
-  const plan = async (proj: typeof project, scope?: { kind: 'range'; startMs: number; endMs: number }) => {
-    const candidate = buildCandidate(proj, scope);
-    const shots = scope ? resolveExportScope(proj, scope).shots : proj.shots;
-    const visual = visualManifest(candidate as never, shots, 'font-session-1');
-    const frames = scope ? [...iterateScopedExportFrames(proj, scope, 24)] : [...iterateFormalProjectFrameSchedule(proj, 24)];
-    const layout = await planShotSegments(candidate as never, visual, frames, frames.length, 'renderer-1', 'encoder-1', true);
-    expect(layout).toBeDefined();
-    return layout!;
-  };
-
   const full = await plan(project);
   const range = await plan(project, { kind: 'range', startMs: 1500, endMs: 6500 });
   expect(range.map(({ shotId, localStartMs, count }) => [shotId, localStartMs, count])).toEqual([
@@ -187,7 +205,7 @@ it('reuses shot-aligned and complex-shot segments when exporting a 5s cross-cut 
   expect(range[1]!.cacheKey).toBe(full.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 2000)?.cacheKey);
   expect(range[2]!.cacheKey).toBe(full.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey);
 
-  // Editing one frame inside Shot 1 invalidates only Shot 1's affected segment while leaving Shot 2 reusable.
+  // Editing a subtitle inside Shot 1 invalidates only Shot 1's affected segment while leaving Shot 2 reusable.
   const edited = structuredClone(project);
   edited.shots[0]!.dialogues[0]!.text = '改了一个字';
   const rangeEdited = await plan(edited, { kind: 'range', startMs: 1500, endMs: 6500 });
@@ -195,7 +213,7 @@ it('reuses shot-aligned and complex-shot segments when exporting a 5s cross-cut 
   expect(rangeEdited[2]!.cacheKey).toBe(range[2]!.cacheKey);
 });
 
-it('absorbs a 1-2 frame bucket stub into its same-shot neighbor so aligned sibling segments keep closed-b3 reuse', async () => {
+it('keeps 1-2 frame edge stubs within encoder bounds without disturbing other aligned segments', async () => {
   const base = buildProject();
   const shot1Id = randomUUID();
   const shot2Id = randomUUID();
@@ -206,47 +224,23 @@ it('absorbs a 1-2 frame bucket stub into its same-shot neighbor so aligned sibli
       { ...base.shots[0]!, id: shot2Id, durationMs: 4084 },
     ],
   });
-  const renderSettings = configureFormalOutput({
-    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
-  }, 'mp4');
-  const buildCandidate = (scope?: { kind: 'range'; startMs: number; endMs: number }) => {
-    const selectedShots = scope ? resolveExportScope(project, scope).shots : project.shots;
-    const sources = collectExportPreparationMedia({ ...project, shots: selectedShots }, undefined, undefined, []);
-    return {
-      project, projectId: project.id, projectRoot: 'C:\\proj', cameraMode: 'static' as const,
-      dirtyAtCapture: false, renderSettings,
-      mediaManifest: sources.map(({ asset }) => ({
-        assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
-        contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
-        mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
-        byteLength: 100, usages: [],
-      })),
-      ...(scope ? { scope } : {}),
-    };
-  };
-  const plan = async (scope?: { kind: 'range'; startMs: number; endMs: number }) => {
-    const candidate = buildCandidate(scope);
-    const shots = scope ? resolveExportScope(project, scope).shots : project.shots;
-    const frames = scope ? [...iterateScopedExportFrames(project, scope, 24)] : [...iterateFormalProjectFrameSchedule(project, 24)];
-    return planShotSegments(
-      candidate as never, visualManifest(candidate as never, shots, 'font-session-1'),
-      frames, frames.length, 'renderer-1', 'encoder-1', true,
-    );
-  };
-  const full = await plan();
-  const alignedRange = await plan({ kind: 'range', startMs: 1500, endMs: 10084 });
-  const leadingStubRange = await plan({ kind: 'range', startMs: 1958, endMs: 6958 });
-  expect(full).toBeDefined();
-  expect(alignedRange).toBeDefined();
-  expect(leadingStubRange).toBeDefined();
-  expect(alignedRange!.every(chunk => chunk.count >= 3)).toBe(true);
-  expect(leadingStubRange!.every(chunk => chunk.count >= 3)).toBe(true);
-  expect(alignedRange!.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 4000)?.cacheKey)
-    .toBe(full!.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 4000)?.cacheKey);
-  expect(alignedRange!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey)
-    .toBe(full!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey);
-  expect(alignedRange!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 2000)?.cacheKey)
-    .toBe(full!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 2000)?.cacheKey);
+  const full = await plan(project);
+  const alignedRange = await plan(project, { kind: 'range', startMs: 1500, endMs: 10084 });
+  const leadingStubRange = await plan(project, { kind: 'range', startMs: 1958, endMs: 6958 });
+  for (const layout of [full, alignedRange, leadingStubRange]) {
+    expect(layout.every(chunk => chunk.count >= 3 && chunk.count <= 48)).toBe(true);
+  }
+  expect(leadingStubRange.reduce((count, chunk) => count + chunk.count, 0)).toBe(120);
+  // Starting off-grid yields 3999 ms here, so this is not a 4000 ms cache hit.
+  for (const chunk of leadingStubRange) {
+    expect(chunk.localStartMs).toBe(1958 + Math.floor(chunk.from * 1000 / 24) - (chunk.shotId === shot2Id ? 6000 : 0));
+  }
+  expect(alignedRange.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 4000)?.cacheKey)
+    .toBe(full.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 4000)?.cacheKey);
+  expect(alignedRange.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey)
+    .toBe(full.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey);
+  expect(alignedRange.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 2000)?.cacheKey)
+    .toBe(full.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 2000)?.cacheKey);
 });
 
 it('falls back to scope-wide visual identity when a shot uses a silent audioDurationMode dialogue', async () => {
@@ -280,38 +274,8 @@ it('falls back to scope-wide visual identity when a shot uses a silent audioDura
       },
     ],
   });
-  const renderSettings = configureFormalOutput({
-    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
-  }, 'mp4');
-  const buildCandidate = (scope?: { kind: 'range'; startMs: number; endMs: number }) => {
-    const selectedShots = scope ? resolveExportScope(project, scope).shots : project.shots;
-    const sources = collectExportPreparationMedia({ ...project, shots: selectedShots }, undefined, undefined, []);
-    return {
-      project, projectId: project.id, projectRoot: 'C:\\proj', cameraMode: 'static' as const,
-      dirtyAtCapture: false, renderSettings,
-      mediaManifest: sources.map(({ asset }) => ({
-        assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
-        contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
-        mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
-        byteLength: 100, usages: [],
-      })),
-      ...(scope ? { scope } : {}),
-    };
-  };
-  const fullCandidate = buildCandidate();
-  const fullFrames = [...iterateFormalProjectFrameSchedule(project, 24)];
-  const full = await planShotSegments(
-    fullCandidate as never, visualManifest(fullCandidate as never, project.shots, 'font-session-1'),
-    fullFrames, fullFrames.length, 'renderer-1', 'encoder-1', true,
-  );
-  const scope = { kind: 'range' as const, startMs: 0, endMs: 4000 };
-  const rangeCandidate = buildCandidate(scope);
-  const rangeShots = resolveExportScope(project, scope).shots;
-  const rangeFrames = [...iterateScopedExportFrames(project, scope, 24)];
-  const range = await planShotSegments(
-    rangeCandidate as never, visualManifest(rangeCandidate as never, rangeShots, 'font-session-1'),
-    rangeFrames, rangeFrames.length, 'renderer-1', 'encoder-1', true,
-  );
+  const full = await plan(project);
+  const range = await plan(project, { kind: 'range', startMs: 0, endMs: 4000 });
   // Silent audioDurationMode dialogues fall back conservatively to visual.common (different across full vs range).
-  expect(range![0]!.cacheKey).not.toBe(full![0]!.cacheKey);
+  expect(range[0]!.cacheKey).not.toBe(full[0]!.cacheKey);
 });

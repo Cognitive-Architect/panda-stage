@@ -958,19 +958,6 @@ describe('ExportService', () => {
       }));
       const fs = new MemoryFileSystem();
       const renderer = new MemoryRenderer();
-      const baseCreate = fs.createJobDirectory.bind(fs);
-      let prepareStartedBeforeStagingResolved = false;
-      let releaseStaging!: () => void;
-      let stagingResolved = false;
-      const stagingGate = new Promise<void>(resolve => { releaseStaging = () => { stagingResolved = true; resolve(); }; });
-      fs.createJobDirectory = async jobId => {
-        await stagingGate;
-        return baseCreate(jobId);
-      };
-      renderer.prepareJob = async () => {
-        if (!stagingResolved) prepareStartedBeforeStagingResolved = true;
-        releaseStaging();
-      };
       const base = buildProject();
       const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16) });
       const pngSha = createHash('sha256').update(png).digest('hex');
@@ -994,11 +981,19 @@ describe('ExportService', () => {
       const adapter = Object.assign(new MemoryMediaAdapter(fs), {
         getResumeEncoderIdentity: async () => 'encoder-id',
       });
-      const job = new ExportService(renderer, fs, adapter, visual).startFormalExport(input, async () => undefined);
-      const timer = setTimeout(() => releaseStaging(), 200);
-      await job.completion.catch(() => undefined);
-      clearTimeout(timer);
-      expect(prepareStartedBeforeStagingResolved).toBe(true);
+      // Stop at staging so an unrelated failure cannot count as a deferred start.
+      const startupOrder = async (request: FrozenExportInput) => {
+        const events: string[] = [];
+        renderer.prepareJob = async () => { events.push('renderer'); };
+        fs.createJobDirectory = async () => {
+          events.push('staging');
+          throw new Error('reached staging');
+        };
+        const job = new ExportService(renderer, fs, adapter, visual).startFormalExport(request, async () => undefined);
+        await expect(job.completion).rejects.toThrow('reached staging');
+        return events;
+      };
+      expect(await startupOrder(input)).toEqual(['renderer', 'staging']);
 
       // A matching silent.json marker for the exact export still defers Chromium launch.
       const visualInputs = frozenVisualInputs(input, input.candidate.project.shots);
@@ -1011,18 +1006,7 @@ describe('ExportService', () => {
         digest: '1'.repeat(64),
         size: 18,
       }));
-      prepareStartedBeforeStagingResolved = false;
-      stagingResolved = false;
-      const deferredGate = new Promise<void>(resolve => { releaseStaging = () => { stagingResolved = true; resolve(); }; });
-      fs.createJobDirectory = async jobId => {
-        await deferredGate;
-        return baseCreate(jobId);
-      };
-      const matchedJob = new ExportService(renderer, fs, adapter, visual).startFormalExport(input, async () => undefined);
-      const timer2 = setTimeout(() => releaseStaging(), 200);
-      await matchedJob.completion.catch(() => undefined);
-      clearTimeout(timer2);
-      expect(prepareStartedBeforeStagingResolved).toBe(false);
+      expect(await startupOrder(input)).toEqual(['staging']);
 
       // An edition marker alone must not defer Chromium when audio is disabled.
       const editionDir = path.join(cacheRoot, 'edition');
@@ -1041,32 +1025,9 @@ describe('ExportService', () => {
           renderSettings: { ...input.candidate.renderSettings, audio: false },
         },
       } as unknown as FrozenExportInput;
-      prepareStartedBeforeStagingResolved = false;
-      stagingResolved = false;
-      const silentGate = new Promise<void>(resolve => { releaseStaging = () => { stagingResolved = true; resolve(); }; });
-      fs.createJobDirectory = async jobId => {
-        await silentGate;
-        return baseCreate(jobId);
-      };
-      const silentJob = new ExportService(renderer, fs, adapter, visual).startFormalExport(silentInput, async () => undefined);
-      const timer3 = setTimeout(() => releaseStaging(), 200);
-      await silentJob.completion.catch(() => undefined);
-      clearTimeout(timer3);
-      expect(prepareStartedBeforeStagingResolved).toBe(true);
-
+      expect(await startupOrder(silentInput)).toEqual(['renderer', 'staging']);
       // The same edition marker defers Chromium when audio is enabled.
-      prepareStartedBeforeStagingResolved = false;
-      stagingResolved = false;
-      const editionAudioGate = new Promise<void>(resolve => { releaseStaging = () => { stagingResolved = true; resolve(); }; });
-      fs.createJobDirectory = async jobId => {
-        await editionAudioGate;
-        return baseCreate(jobId);
-      };
-      const editionAudioJob = new ExportService(renderer, fs, adapter, visual).startFormalExport(input, async () => undefined);
-      const timer4 = setTimeout(() => releaseStaging(), 200);
-      await editionAudioJob.completion.catch(() => undefined);
-      clearTimeout(timer4);
-      expect(prepareStartedBeforeStagingResolved).toBe(false);
+      expect(await startupOrder(input)).toEqual(['staging']);
     } finally {
       await rm(cacheRoot, { recursive: true, force: true });
     }

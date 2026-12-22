@@ -20,7 +20,7 @@ import {
   existingCacheFolder, MAX_EXPORT_SEGMENTS as maximumSegments, readSegmentSlots, SEGMENT_CACHE_BYTES as segmentCacheBytes,
 } from './export-cache-budget';
 import { isFrozenStill } from './export-still-shot';
-import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
 import { frozenVisualInputs, pictureSettings, shotVisualCommon, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
 
@@ -43,20 +43,26 @@ function shotSegmentInputs(shot: Shot) {
   const canSample = (!shot.camera || shot.camera.mode === 'static' || shot.camera.mode === 'manual') &&
     !shot.retainedBeyondDuration && !shot.layers.some(layer =>
       layer.endEffectorLocks?.length || layer.parentKeys?.length || layer.parentAttachment);
-  const samples: Array<Parameters<typeof evaluateAnimationTrackAtTime>[0]> = [];
+  const samples: Array<{ track: Parameters<typeof evaluateAnimationTrackAtTime>[0]; image: boolean }> = [];
   const layers = shot.layers.map(layer => {
     const motion = layer.shotMotion;
     if (!canSample || !motion || motion.graphicBasis || motion.adaptiveBasis || motion.nodeBases) return layer;
     const tracks = motion.tracks.map(track => {
       if (track.target.kind !== 'layer' || !track.property.startsWith('transform.')) return track;
-      samples.push(track);
+      samples.push({ track, image: layer.source.kind === 'asset' });
       return { ...track, keys: [] };
     });
     return { ...layer, shotMotion: { ...motion, tracks } };
   });
   const fixed = hash({ ...shot, layers });
-  return (times: number[]) => hash([fixed, times, samples.map(track =>
-    times.map(t => evaluateAnimationTrackAtTime(track, normalizeShotTimeMs(t, shot.durationMs))))]);
+  return (times: number[]) => hash([fixed, times, samples.map(({ track, image }) => {
+    // Image root keys use the authoring frame, just as in evaluateExportShotAtTime.
+    // Tag these samples so a segment saved under the former clock cannot match.
+    const values = times.map(t => evaluateAnimationTrackAtTime(track, image
+      ? resolveExportFrameAuthoringTime(t, shot.durationMs)
+      : normalizeShotTimeMs(t, shot.durationMs)));
+    return image ? ['image-frame', values] : values;
+  })]);
 }
 
 export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
@@ -83,14 +89,19 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   let shotGroups: number[][] = [];
   async function flushShot() {
     if (!shotGroups.length || !keyFor || !current) return true;
-    // Absorb a shot's leading or trailing 1-2 frame bucket stub into its adjacent
-    // same-shot chunk so matchSegmentSlots does not flip closed-b3 globally.
+    // Keep the same decoding delay without exceeding FFmpeg's two-second cap.
+    // Borrow only the missing frames when a whole stub would overflow its neighbor.
     if (shotGroups.length > 1 && shotGroups[0]!.length < 3) {
-      shotGroups[1]!.unshift(...shotGroups.shift()!);
+      const head = shotGroups[0]!;
+      const next = shotGroups[1]!;
+      if (head.length + next.length <= segmentSize) next.unshift(...shotGroups.shift()!);
+      else head.push(...next.splice(0, 3 - head.length));
     }
     if (shotGroups.length > 1 && shotGroups[shotGroups.length - 1]!.length < 3) {
-      const tail = shotGroups.pop()!;
-      shotGroups[shotGroups.length - 1]!.push(...tail);
+      const tail = shotGroups[shotGroups.length - 1]!;
+      const previous = shotGroups[shotGroups.length - 2]!;
+      if (previous.length + tail.length <= segmentSize) previous.push(...shotGroups.pop()!);
+      else tail.unshift(...previous.splice(previous.length - (3 - tail.length)));
     }
     for (const group of shotGroups) {
       if (layout.length >= maximumSegments) return false;
