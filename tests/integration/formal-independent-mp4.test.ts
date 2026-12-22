@@ -159,6 +159,16 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     const revisedPixels = await decoded(revised.outputPath);
     const firstPixels = await decoded(initial.outputPath);
     expect(revisedPixels).not.toEqual(firstPixels);
+    if (sameSession) {
+      // Switching A → B → A must preserve the checked bytes without a
+      // second mix, segment join, or a read from the user's old output.
+      await writeFile(initial.outputPath, 'user replaced this file');
+      const returned = await deliver('back-to-first', project, false, videoBitrateKbps, firstSession);
+      expect(returned.result.exportStats).toMatchObject({
+        route: 'edition', renderedFrames: 0, avMux: 'unchanged-edition',
+      });
+      expect(await readFile(returned.outputPath)).toEqual(await readFile(duplicate.outputPath));
+    }
     // Partial retry accepts intact first and replaced segment but redraws a
     // damaged 12-frame tail, preserving the exact decoded audio and video.
     const corrupt = path.join(mediaRoot, 'segments', '2', 'silent.track');

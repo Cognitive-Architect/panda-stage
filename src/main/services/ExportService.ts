@@ -306,6 +306,9 @@ async function deliveryIdentity(file: string) {
     ? [entry.dev, entry.ino, entry.size, entry.mtimeNs, entry.ctimeNs].join(':') : undefined;
 }
 
+type PublishedMp4 = { frames: number; edition?: string; picture?: string; shortKey?: string;
+  verified?: { tool: string; probe: VideoProbeResult } };
+
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
@@ -314,8 +317,8 @@ export class ExportService {
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
-  private lastMp4?: { frames: number; edition?: string; picture?: string;
-    verified?: { tool: string; probe: VideoProbeResult } };
+  private lastMp4?: PublishedMp4;
+  private previousMp4?: PublishedMp4 & { expiresAt: number };
   private readonly verifiedSegments = new Map<string, string>();
   private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
@@ -342,6 +345,10 @@ export class ExportService {
     const run = async () => {
       const result = await budget.manage(action, cacheOwner(root, projectId));
       if (clear) this.publishedVisuals.clear();
+      if (action.kind !== 'inspect') {
+        this.previousMp4 = undefined;
+        this.publishedVisuals.rememberEdition();
+      }
       const pixels = await storage.inspectPixels(clear).catch(() => { result.failed++; return 0; });
       return { ...result, rendererReady: storage.active, pixelBytes: clear ? 0 : pixels,
         removedBytes: result.removedBytes + (clear ? pixels : 0) };
@@ -1759,8 +1766,9 @@ export class ExportService {
         ? checkpoint?.encodedVideo(encoderIdentity, owner) : undefined;
       const signal = active.controller.signal;
       const probeMp4 = async (file: string, digest?: string) => {
-        const known = this.lastMp4;
-        // Only the last published, fully decoded edition can supply metadata.
+        const old = this.previousMp4;
+        const known = digest && digest === old?.edition && Date.now() < old.expiresAt ? old : this.lastMp4;
+        // Only a published, fully decoded edition can supply metadata.
         // restore() has already hashed this independent output, not just its marker.
         if (digest && known?.edition === digest && known.verified) {
           const tool = await probeIdentity();
@@ -1804,9 +1812,22 @@ export class ExportService {
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
           picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
+      const shortDelivery = record.totalFrames <= 5 * settings.fps;
+      const shortBudget = cachePlan?.writable ? Math.min(MAX_RAW_EXPORT_FRAME_BYTES, cachePlan.memoryBytes) : 0;
+      const shortKey = shortDelivery && edition && shortBudget
+        ? owner + ':' + edition.key : undefined;
+      const restoreEdition = async () => {
+        const slot = currentEdition();
+        if (!slot) return false;
+        if (await slot.restore(finalOutputStagingPath!, signal)) return true;
+        const old = this.previousMp4;
+        const bytes = this.publishedVisuals.previousEdition;
+        return !!(shortKey && old?.shortKey === shortKey && old.edition && Date.now() < old.expiresAt && bytes &&
+          await slot.restoreBytes(finalOutputStagingPath!, bytes, old.edition, signal));
+      };
       let restoredEdition = false;
       let reusedSoundtrack = false;
-      if (audioMixPlan && await currentEdition()?.restore(finalOutputStagingPath, signal)) {
+      if (audioMixPlan && await restoreEdition()) {
         try {
           mark('restoreEditionMs');
           const probe = await probeDelivery(finalOutputStagingPath, edition?.verifiedDigest);
@@ -1861,10 +1882,9 @@ export class ExportService {
         }
       }
       this.throwIfCancelled(active);
-      const shortDelivery = record.totalFrames <= 5 * settings.fps;
-      // Leave capacity for sustained encoding on smaller machines. Full
+      // Leave capacity for encoding ranges and longer deliveries. Full
       // speed remains selectable and explicit worker settings take priority.
-      const startBalanced = !shortDelivery && availableParallelism() <= 8 &&
+      const startBalanced = (!shortDelivery || exportScope?.kind === 'range') && availableParallelism() <= 8 &&
         !(Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS) >= 3);
       const loadDrawing = (renderer = this.renderer) =>
         renderer.loadFormal!({
@@ -1984,8 +2004,7 @@ export class ExportService {
           maxPendingWrites: segments ? 1 : pipe ? (rgbaAttemptId && rgbaFrameBytes * 2 <= MAX_RAW_EXPORT_FRAME_BYTES ? 2 : 1) : MAX_PENDING_FRAMES,
           rgbaAttemptId,
           coalesceFrameUpdates: true,
-          // A cache miss prepares the primary before allocating any helpers.
-          // Starting all three windows at once raises peak commit on Windows.
+          // Stagger three-window startup to limit peak commit on Windows.
           beforeCapture: () => rendererPrepared ? yieldToObservation() : prepareDrawing(),
           captureCompleted: shotId => {
             framesInTurn++;
@@ -2200,6 +2219,15 @@ export class ExportService {
           encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
           elapsedMs: Math.round(performance.now() - startedAt) };
       }
+      // Both the soundtrack and the final mux use the same private slot.
+      // Preserve the last short cut once, just before either can replace it.
+      const last = this.lastMp4;
+      if (!restoredEdition && shortKey && last?.shortKey && last.edition && last.shortKey !== shortKey) {
+        const prior = await currentEdition()?.displaced(last.edition, shortBudget);
+        if (prior && this.publishedVisuals.rememberEdition(prior.bytes)) {
+          this.previousMp4 = { ...last, expiresAt: prior.expiresAt };
+        }
+      }
       const deliveryPath = finalOutputStagingPath;
       if (audioMixPlan && !restoredEdition) {
         record.phase = 'muxing';
@@ -2277,11 +2305,10 @@ export class ExportService {
         await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
       }
       finalOutputStagingPath = null;
-      // The output was decoded and published. MP4 mux copies the silent
-      // H.264 stream. Remember just the last delivery, never persist trust.
+      // The output was decoded and published. Keep receipts in this session only.
       if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
-        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified,
+        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
       }
       mark('cleanupAndPublishMs');

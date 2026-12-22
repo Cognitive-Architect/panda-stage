@@ -1247,8 +1247,11 @@ export class FFmpegAdapter {
     try {
       // With no prior table we must decode anyway. Keep JSON packet output
       // bounded to short deliveries. Long clips and edits use compact rows.
-      const first = !previous || previous.rows.length !== frames + 1;
-      const probe = first && frames > 0 && frames <= Math.min(150, fps * 5)
+      // Moved cuts cannot reuse the previous packet table. Decode and read
+      // the new table together, just like the first short delivery.
+      const comparable = previous && previous.rows.length === frames + 1 &&
+        previous.starts.length === starts.length && starts.every((s, i) => previous.starts[i] === s);
+      const probe = !comparable && frames > 0 && frames <= Math.min(150, fps * 5)
         ? await this.probeVideo(file, signal, undefined, true) : undefined;
       const rows = probe ? this.firstPictureRows(probe, frames) : await this.mp4PictureTable(file, frames, signal);
       if (!rows || !rows[frames]!.includes('|1/' + fps * 1000 + '|') || starts[0] !== 0 ||
@@ -1258,8 +1261,7 @@ export class FFmpegAdapter {
       }
       const candidate = { starts, rows };
       if (probe) return { decoded: true, candidate, probe };
-      if (!previous || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames] ||
-          previous.starts.length !== starts.length || starts.some((s, i) => previous.starts[i] !== s)) {
+      if (!comparable || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames]) {
         return { decoded: false, candidate };
       }
       const changed = starts.flatMap((from, i) => {

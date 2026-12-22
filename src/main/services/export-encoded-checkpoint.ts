@@ -68,7 +68,7 @@ export class EncodedExportCheckpoint {
       const original = await lstat(video);
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
       const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
-      return { owner, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs };
+      return { owner, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: record.mtimeMs + ttlMs };
     } catch { return; }
   }
 
@@ -127,6 +127,30 @@ export class EncodedExportCheckpoint {
     } catch { return false; }
     finally {
       if (ownsDestination) await unlink(destination).catch(() => {});
+    }
+  }
+
+  /** Stage an independent delivery from a session copy. Verify the new file
+   * against the published receipt, never against a mutable disk marker. */
+  async restoreBytes(destination: string, bytes: Uint8Array, digest: string, signal: AbortSignal) {
+    this.checkedDigest = undefined;
+    let created = false;
+    try {
+      signal.throwIfAborted();
+      const file = await open(destination, 'wx', 0o600);
+      created = true;
+      try {
+        await file.writeFile(bytes, { signal });
+        const staged = await file.stat();
+        if (staged.size !== bytes.byteLength || await digestFile(destination, signal) !== digest) return false;
+        const live = await lstat(destination);
+        if (!live.isFile() || live.nlink !== 1 || live.dev !== staged.dev || live.ino !== staged.ino) return false;
+      } finally { await file.close(); }
+      this.checkedDigest = digest;
+      return true;
+    } catch { return false; }
+    finally {
+      if (created && !this.checkedDigest) await unlink(destination).catch(() => {});
     }
   }
 
