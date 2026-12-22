@@ -80,13 +80,13 @@ export class GenesisVisualService {
         const scope = resolveSkinRecolorSources(project, edit);
         skinImages = [];
         for (const { part, asset, operation } of scope.rows) {
-          const pixels = await readLocalPropPng(request.projectRoot, asset);
           if (operation.kind === 'replace') {
             const replacement = existing(operation.assetId);
             if (replacement.sha256 !== operation.sha256) throw new Error('补件版本已变化。');
             await readLocalPropPng(request.projectRoot, replacement);
             skinImages.push(replacement);
           } else {
+            const pixels = await readLocalPropPng(request.projectRoot, asset);
             skinImages.push(await prepare(recolorSkinPixels(pixels, operation.crop, operation.sourceColor,
               operation.targetColor, operation.tolerance), `${part.displayName ?? asset.name} · 服饰改色`, 'character',
               { origin: 'skin-recolor', sourceAssetId: asset.id, originalFormat: 'png' }));
@@ -235,7 +235,10 @@ export class GenesisVisualService {
                 if (original) await this.assertAvailable(request.projectRoot, original);
                 if (captured.edit.kind === 'skin-recolor') {
                   const scope = resolveSkinRecolorSources(base, captured.edit);
-                  for (const { asset } of scope.rows) await this.assertAvailable(request.projectRoot, asset);
+                  // A replacement preserves the recorded slot/size but does not read the old pixels.
+                  // Recoloring still requires its exact original; replacement bytes are checked below.
+                  for (const { asset, operation } of scope.rows) if (operation.kind === 'recolor')
+                    await this.assertAvailable(request.projectRoot, asset);
                   const images = skinImages!.map(row => mapped.get(row.id) ?? row);
                   for (const row of skinImages!) if (!mapped.has(row.id)) await this.assertAvailable(request.projectRoot, row);
                   return saveRecoloredSkin(base, captured.edit, result.skinId!, images).project;
