@@ -65,3 +65,41 @@ it('rejects a continuous-clock cut that would place a step at a non-grid key ins
     event.id===eventId?{...event,startMs:41}:event)}))});
   expect(()=>buildHistoricalFlashbackSource(bad,range,'第一集',randomUUID)).toThrow('帧网格');
 });
+
+
+it('ignores expired half-open mouth poses but preserves overlap, persistent point state and actual skin switches',()=>{
+  const f=buildBoneFixture(), actor=adaptiveCharacterOf(f.project,f.characterId);
+  const part=actor.parts[0]!, visual=resolveCharacterPartVisualSource(part);
+  if(visual.kind!=='image')throw Error('bitmap expected');
+  const actionId=randomUUID(), eventId=randomUUID(), skinId=randomUUID(), poseId=randomUUID();
+  const skin=upsertCharacterSkin(f.project, actor.id, {id:skinId,name:'旧衣服',partImages:{[part.partId]:{...visual,assetId:IDS.assetChar2}}});
+  const source=ProjectSchema.parse({...skin,characters:skin.characters.map(row=>row.id===actor.id?{...row,
+    mouthPoseSet:{driveMode:'mouth-poses',restPoseId:poseId,poses:[{id:poseId,name:'静止',source:{kind:'image',assetId:IDS.assetChar},target:{kind:'mouth',partId:part.partId}}],
+      analyzerMapping:{rest:poseId,open:poseId,round:poseId,wide:poseId,closed:poseId}},
+    actions:[{id:actionId,name:'见蛇',kind:'layered',tracks:[{partId:part.partId,property:'transform.rotationDeg',
+      keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:1000,value:100,interpolationToNext:'linear'}]}]}]}:row),
+    shots:skin.shots.map(row=>row.id===f.shotId?{...row,timelineEvents:[
+      {id:eventId,type:'character-action',layerId:f.layerId,actionId,startMs:500,endMs:1500},
+      {id:randomUUID(),type:'character-skin',layerId:f.layerId,skinId,startMs:500,endMs:500}]}:row)});
+  const range={seriesId:'s',resourceRecordId:'r',shotId:f.shotId,layerId:f.layerId,eventId,startMs:750,endMs:1250};
+  const extra=(event: import('../../src/domain/models/timeline-event').TimelineEvent)=>ProjectSchema.parse({...source,shots:source.shots.map(row=>row.id===f.shotId?{...row,timelineEvents:[...row.timelineEvents,event]}:row)});
+  const mouth={id:randomUUID(),type:'mouth-pose' as const,layerId:f.layerId,poseId,origin:'manual' as const,startMs:0,endMs:250};
+  for(const endMs of [250,750]){
+    const original=extra({...mouth,endMs});
+    const before=JSON.stringify(original);
+    const projected=buildHistoricalFlashbackSource(original,range,'第一集',randomUUID);
+    expect(projected.sourceSkinName).toBe('旧衣服');
+    expect(projected.project.shots[0]!.timelineEvents).toEqual([expect.objectContaining({type:'character-action',startMs:0,endMs:500})]);
+    expect(JSON.stringify(original)).toBe(before);
+  }
+  const reject=(event: Parameters<typeof extra>[0])=>expect(()=>buildHistoricalFlashbackSource(extra(event),range,'第一集',randomUUID)).toThrow('叠加');
+  reject({...mouth,endMs:792});
+  reject({...mouth,startMs:750,endMs:792});
+  const shake={id:randomUUID(),type:'shake' as const,layerId:f.layerId,startMs:250,endMs:500,amplitudeX:2,amplitudeY:2,frequencyHz:1};
+  expect(buildHistoricalFlashbackSource(extra(shake),range,'第一集',randomUUID).durationMs).toBe(500);
+  reject({...shake,endMs:750});
+  reject({id:randomUUID(),type:'move',layerId:f.layerId,startMs:0,endMs:250,from:{x:0,y:0},to:{x:50,y:50},easing:'linear'});
+  // A zero-duration point cue holds its state and must not be considered expired.
+  reject({id:randomUUID(),type:'mouth-cue',layerId:f.layerId,state:'open',startMs:250,endMs:250});
+  reject({id:randomUUID(),type:'character-skin',layerId:f.layerId,skinId:null,startMs:1000,endMs:1000});
+});

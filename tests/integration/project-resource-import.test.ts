@@ -3831,6 +3831,11 @@ it('finds approved story-time flashback, imports an independent old look and exa
   oldActor.skins=[{id:skinId,name:'旧造型',partImages:{[part.partId]:{kind:'image',assetId:old.bgAssetId,
     imageMapping:{sourceWidth:1,sourceHeight:1,crop:{x:0,y:0,width:1,height:1},exportScale:1}}}}];
   oldActor.defaultSkinId=skinId;
+  const poseId=randomUUID(), mouthPartId=randomUUID();
+  oldActor.parts.push({...oldActor.parts[0]!,partId:mouthPartId,displayName:'嘴',drawOrder:1,
+    source:{kind:'source-instance',sourceId:'src-part-mouth',sourcePoseFrame:0,effectiveFrame:0}});
+  oldActor.mouthPoseSet={driveMode:'mouth-poses',restPoseId:poseId,poses:[{id:poseId,name:'静止',source:{kind:'image',assetId:bitmap.id},target:{kind:'mouth',partId:mouthPartId}}],
+    analyzerMapping:{rest:poseId,open:poseId,round:poseId,wide:poseId,closed:poseId}};
   oldActor.actions=[{id:actionId,name:'见蛇',kind:'layered',tracks:[{partId:part.partId,property:'transform.rotationDeg',
     keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:500,value:50,interpolationToNext:'linear'},{timeMs:1000,value:100,interpolationToNext:'linear'}]}]}];
   const stage=(fixture:typeof old)=>{
@@ -3844,6 +3849,8 @@ it('finds approved story-time flashback, imports an independent old look and exa
   const secondReceiver=twoReceiverProject.characters.at(-1)!;
   if(secondReceiver.mode!=='adaptive-parts')throw Error('second receiver fixture');
   let oldProject=upsertCharacterActionEvent(source.project,source.shotId,source.layer.id,{actionId,startMs:500,endMs:1500});
+  oldProject=ProjectSchema.parse({...oldProject,shots:oldProject.shots.map(shot=>shot.id===source.shotId?{...shot,timelineEvents:[
+    ...shot.timelineEvents,{id:randomUUID(),type:'mouth-pose',origin:'manual',layerId:source.layer.id,poseId,startMs:0,endMs:250}]}:shot)});
   const voices=new DialogueService(),recording=await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
   const oldVoice=randomUUID();
   await writeFile(path.join(old.sourceRoot,'assets','old-voice.wav'),recording);

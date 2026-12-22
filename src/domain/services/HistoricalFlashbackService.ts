@@ -6,7 +6,23 @@ import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/l
 import { describeCharacterMotionSourceWindow } from './CharacterMotionMappingService';
 import { ProjectSchema, type Project } from '../models/project';
 import type { AnimationKey } from '../models/animationCore';
+import type { TimelineEvent } from '../models/timeline-event';
 import type { MuseHistorySelection } from '../../shared/muse-search-api';
+
+/** Match the runtime event clocks. A held switch/terminal value is not an
+ * expired range; only a skin already selected at the start can be projected. */
+function conflictsWithFlashback(event: TimelineEvent, range: Pick<MuseHistorySelection, 'startMs' | 'endMs'>): boolean {
+  if(event.startMs>=range.endMs)return false;
+  switch(event.type){
+    case 'character-skin': return event.startMs>range.startMs;
+    case 'character-action':
+    case 'mouth-pose':
+    case 'graphic-playback': return event.endMs>range.startMs;
+    // Shake evaluates its last millisecond inclusively.
+    case 'shake': return event.endMs>=range.startMs;
+    default: return true;
+  }
+}
 
 /** A read-only projection for the existing native whole-shot importer. Only the
  * authorized actor, selected appearance and selected action window are carried;
@@ -32,9 +48,7 @@ export function buildHistoricalFlashbackSource(source: Project, range: MuseHisto
     layer.controllerTracks?.length || layer.controllerValues || layer.proceduralMotion || layer.endEffectorLocks?.length ||
     actor.borrowedRig || actor.riglessAppearance || layer.characterAppearance?.rig || layer.characterAppearance?.rigless ||
     shot.recurringRules?.some(row=>row.layerId===layer.id) ||
-    shot.timelineEvents.some(row=>row.layerId===layer.id && row.id!==event.id && row.startMs<range.endMs &&
-      (row.type!=='character-skin' || row.startMs>range.startMs) &&
-      (row.type!=='character-action' || row.endMs>range.startMs)))
+    shot.timelineEvents.some(row=>row.layerId===layer.id && row.id!==event.id && conflictsWithFlashback(row,range)))
     throw new Error('该旧演法还含叠加、部件手修、切换或独立运动；请先选择单一稳定造型和动作片段。');
   const skinId=resolveActiveSkinIdAtTime(actor,layer,shot.timelineEvents,range.startMs);
   const appearance=resolveLayerCharacter(source,layer,skinId);
