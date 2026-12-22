@@ -1,4 +1,5 @@
 import type { MessageBoxOptions } from 'electron';
+import type { ProjectDocument, SavedPerformanceIssue } from '../../shared/project-api';
 import type { AutosaveTrackRequest } from '../../shared/recovery-api';
 import type {
   UnsavedCloseChoice,
@@ -48,6 +49,35 @@ export function createUnsavedCloseDialogOptions(
       ? '保存后切换、不保存直接切换，或取消并继续编辑当前项目。'
       : '保存后退出、不保存直接退出，或取消并继续编辑。',
   };
+}
+
+/** Warn on the saved project, but only offer retry for retained, writable history. */
+export async function confirmSavedPerformanceIssues(
+  saved: ProjectDocument,
+  prompt: (options: MessageBoxOptions) => Promise<{ response: number }>,
+  retry: (shotId: string) => Promise<SavedPerformanceIssue[]>,
+): Promise<void> {
+  const initial = saved.savedPerformanceIssues ?? [];
+  if (!initial.length) return;
+  const options = (issues: SavedPerformanceIssue[], canRetry: boolean): MessageBoxOptions => {
+    const name = (id: string) => saved.project.shots.find(shot => shot.id === id)?.name ?? id;
+    const pending = issues.filter(row => row.pending > 0);
+    const omitted = issues.filter(row => row.omitted > 0);
+    return {
+      type: 'warning', title: '工程已保存', message: '部分旧动作未存下，原工程与已有历史保持有效。',
+      detail: [
+        ...(pending.length ? [`待补存：${pending.map(row => `${name(row.shotId)}（${row.pending} 项）`).join('、')}。请检查磁盘和目录权限；退出软件后不能再补存这些待写入记录。`] : []),
+        ...(omitted.length ? [`已省略（不能补存）：${omitted.map(row => `${name(row.shotId)}（${row.omitted} 项）`).join('、')}。`] : []),
+      ].join('\n'),
+      buttons: canRetry ? ['重试补存', '继续'] : ['继续'], defaultId: 0, cancelId: canRetry ? 1 : 0,
+    };
+  };
+  const retryable = initial.filter(row => row.pending > 0);
+  const choice = await prompt(options(initial, retryable.length > 0));
+  if (!retryable.length || choice.response !== 0) return;
+  let remaining = initial;
+  for (const { shotId } of retryable) remaining = await retry(shotId).catch(() => remaining);
+  if (remaining.length) await prompt(options(remaining, false));
 }
 
 export class UnsavedCloseController {

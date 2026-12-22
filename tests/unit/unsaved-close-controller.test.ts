@@ -3,12 +3,14 @@ import { migrateProject } from '../../src/domain';
 import {
   UnsavedCloseController,
   createUnsavedCloseDialogOptions,
+  confirmSavedPerformanceIssues,
 } from '../../src/main/services/UnsavedCloseController';
 import {
   UnsavedCloseGuard,
   createCloseSyncFailureDialogOptions,
   promptRendererSyncFailureAction,
 } from '../../src/main/windows/unsaved-close-guard';
+import type { ProjectDocument, SavedPerformanceIssue } from '../../src/shared/project-api';
 import type { AutosaveTrackRequest } from '../../src/shared/recovery-api';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
@@ -604,5 +606,44 @@ describe('UnsavedCloseController', () => {
     expect(duringDialogQuit.preventDefault).toHaveBeenCalledOnce();
     expect(synchronize).toHaveBeenCalledOnce();
     expect(reportRendererSyncFailure).toHaveBeenCalledOnce();
+  });
+});
+
+describe('saved performance feedback before closing', () => {
+  const shotId = dirtyProject.project.shots[0]!.id;
+  const second = 'a0000000-0000-4000-8000-000000000082';
+  const saved = (issues: SavedPerformanceIssue[]): ProjectDocument => ({
+    projectRoot: dirtyProject.projectRoot, projectFilePath: dirtyProject.projectRoot + '/project.json',
+    project: dirtyProject.project, migrated: false, sourceVersion: dirtyProject.project.schemaVersion, savedPerformanceIssues: issues,
+  });
+  it('does not offer a useless retry for permanently omitted records', async () => {
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn(async () => []);
+    await confirmSavedPerformanceIssues(saved([{ shotId, pending: 0, omitted: 1 }]), prompt, retry);
+    expect(prompt).toHaveBeenCalledWith(expect.objectContaining({
+      buttons: ['继续'], cancelId: 0, detail: expect.stringContaining('已省略（不能补存）'),
+    }));
+    expect(retry).not.toHaveBeenCalled();
+  });
+  it('retries only writable records and distinguishes remaining omissions', async () => {
+    const original = [{ shotId, pending: 1, omitted: 1 }, { shotId: second, pending: 0, omitted: 2 }];
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn(async () => [{ ...original[0]!, pending: 0 }, original[1]!]);
+    await confirmSavedPerformanceIssues(saved(original), prompt, retry);
+    expect(prompt).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      buttons: ['重试补存', '继续'], detail: expect.stringContaining('待补存'),
+    }));
+    expect(retry).toHaveBeenCalledExactlyOnceWith(shotId);
+    expect(prompt).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      buttons: ['继续'], detail: expect.stringContaining('已省略（不能补存）'),
+    }));
+    expect(original[0]!.pending).toBe(1);
+  });
+  it('leaves the original saved history untouched if the author continues', async () => {
+    const prompt = vi.fn(async () => ({ response: 1 }));
+    const retry = vi.fn(async () => []);
+    await confirmSavedPerformanceIssues(saved([{ shotId, pending: 1, omitted: 0 }]), prompt, retry);
+    expect(retry).not.toHaveBeenCalled();
+    expect(prompt).toHaveBeenCalledTimes(1);
   });
 });

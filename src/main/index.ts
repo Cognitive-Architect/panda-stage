@@ -55,6 +55,7 @@ import { registerRecentProjectsIpcHandlers } from './ipc/register-recent-project
 import {
   UnsavedCloseController,
   createUnsavedCloseDialogOptions,
+  confirmSavedPerformanceIssues,
 } from './services/UnsavedCloseController';
 import {
   UnsavedCloseGuard,
@@ -1207,24 +1208,10 @@ async function initialize(): Promise<void> {
         snapshot.project,
         snapshot.revision,
       );
-      const issues = saved.savedPerformanceIssues;
-      if (issues?.length) {
-        const window = mainWindow;
-        if (window && !window.isDestroyed()) {
-          const names = issues.map(row => saved.project.shots.find(shot => shot.id === row.shotId)?.name ?? row.shotId);
-          const choice = await dialog.showMessageBox(window, { type: 'warning', title: '工程已保存',
-            message: `${names.join('、')} 有旧动作未存下。`,
-            detail: '请检查磁盘和目录权限。可以现在重试补存；退出软件后不能再补存这些待写入记录。',
-            buttons: ['重试补存', '继续'], defaultId: 0, cancelId: 1 });
-          if (choice.response === 0) {
-            let remaining = issues;
-            for (const row of issues) {
-              if (row.pending > 0) remaining = await performances.retrySavedPerformances(saved.project.id, saved.projectRoot, row.shotId).catch(() => remaining);
-            }
-            if (remaining.length) await dialog.showMessageBox(window, { type: 'warning', title: '工程已保存',
-              message: '部分旧动作仍未存下，原工程与已有历史保持有效。', buttons: ['继续'] });
-          }
-        }
+      const window = mainWindow;
+      if (window && !window.isDestroyed()) {
+        await confirmSavedPerformanceIssues(saved, options => dialog.showMessageBox(window, options),
+          shotId => performances.retrySavedPerformances(saved.project.id, saved.projectRoot, shotId));
       }
     },
     discard: async (snapshot) => {
