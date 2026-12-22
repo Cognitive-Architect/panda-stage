@@ -224,7 +224,7 @@ export function createDirectorReviewStore(userData: string) {
       }));
       return { reviews, nextReviewId: records.length > cursor + selected.length ? selected.at(-1)?.id ?? null : null,
         ...(savedShotId && { historyIssues: issues(base).filter(row => row.shotId === savedShotId),
-          ...(historyReadUnavailable && { historyReadUnavailable }) }) };
+          ...(historyReadUnavailable ? { historyReadUnavailable: true } : {}) }) };
     },
     async retainStill(projectId: string, root: string, receipt: DirectorReceipt, comparisonJobId: string,
       input: { shotId: string; shotTimeMs: number; before: Uint8Array; after: Uint8Array }) {
