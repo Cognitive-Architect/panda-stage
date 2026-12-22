@@ -117,7 +117,7 @@ const ImageDerivedSourceSchema = z
   .object({
     sourceAssetId: IdSchema.optional(),
     originalFormat: z.enum(['png', 'jpeg', 'webp', 'svg', 'psd']).optional(),
-    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer']),
+    origin: z.enum(['format-conversion', 'autorig-split', 'autorig-inpaint', 'autorig-extract', 'psd-layer', 'skin-recolor']),
     originalBasename: z.string().trim().min(1).max(260).optional(),
     partSlot: z.string().trim().min(1).max(64).optional(),
     psd: z.strictObject({ sha256: z.string().regex(/^[0-9a-f]{64}$/u), layerPath: z.array(z.int().min(0).max(160)).min(1).max(13) }).optional(),

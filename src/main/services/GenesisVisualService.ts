@@ -3,6 +3,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { genesisVisualNames, genesisVisualUsage, planGenesisVisual } from '../../domain/services/GenesisVisualService';
+import { resolveSkinRecolorSources, saveRecoloredSkin } from '../../domain/services/CharacterSkinRecolorService';
+import { recolorSkinPixels } from './skin-recolor-raster';
 import { externalPropReview, localPropCropSource } from '../../domain/services/LocalPropService';
 import type { ImageAsset } from '../../domain/models/asset';
 import type { Project } from '../../domain/models/project';
@@ -23,7 +25,7 @@ type Options = {
   settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
 };
 type Planned = { request: GenesisVisualPlanRequest; result: Extract<GenesisVisualPlanResponse, { ok: true }>;
-  staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset };
+  staged: { image: ImageAsset; bytes: Uint8Array }[]; image?: ImageAsset; repair?: ImageAsset; original?: ImageAsset; skinImages?: ImageAsset[] };
 
 export class GenesisVisualService {
   private readonly plans = new Map<string, Planned>();
@@ -36,16 +38,17 @@ export class GenesisVisualService {
     try {
       let project = request.project;
       const staged: Planned['staged'] = [];
-      const freshImageIds = edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder';
+      const freshImageIds = edit.kind === 'prop-cutout' || edit.kind === 'prop-placeholder' || edit.kind === 'skin-recolor';
       let image: ImageAsset | undefined;
       let repair: ImageAsset | undefined;
       let original: ImageAsset | undefined;
+      let skinImages: ImageAsset[] | undefined;
       const existing = (id: string) => {
         const asset = project.assets.find((row): row is ImageAsset => row.kind === 'image' && row.id === id);
         if (!asset?.sha256) throw new Error('请选择有确切版本的本地图片。');
         return asset;
       };
-      const prepare = async (bytes: Uint8Array, name: string, usage: ImageAsset['usage']) => {
+      const prepare = async (bytes: Uint8Array, name: string, usage: ImageAsset['usage'], derivedSource?: ImageAsset['derivedSource']) => {
         const sha256 = createHash('sha256').update(bytes).digest('hex');
         const saved = project.assets.find((item): item is ImageAsset => item.kind === 'image' && item.sha256 === sha256);
         if (saved && !freshImageIds) {
@@ -54,7 +57,7 @@ export class GenesisVisualService {
         }
         const id = randomUUID(), encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         const created: ImageAsset = { kind: 'image', id, name, relativePath: `assets/genesis-${id}.png`, sha256, mimeType: 'image/png',
-          width: encoded.readUInt32BE(16), height: encoded.readUInt32BE(20), usage, keywords: [] };
+          width: encoded.readUInt32BE(16), height: encoded.readUInt32BE(20), usage, keywords: [], ...(derivedSource ? { derivedSource } : {}) };
         staged.push({ image: created, bytes });
         project = { ...project, assets: [...project.assets, created] };
         return created;
@@ -73,7 +76,23 @@ export class GenesisVisualService {
         // Scope report only: no pending plan, transmission or execution.
         return { ok: true, token, shotId: edit.shotId, layerId: edit.propLayerId ?? edit.backgroundLayerId, project, externalReview: proof };
       }
-      if (edit.kind === 'create' || edit.kind === 'restyle') {
+      if (edit.kind === 'skin-recolor') {
+        const scope = resolveSkinRecolorSources(project, edit);
+        skinImages = [];
+        for (const { part, asset, operation } of scope.rows) {
+          const pixels = await readLocalPropPng(request.projectRoot, asset);
+          if (operation.kind === 'replace') {
+            const replacement = existing(operation.assetId);
+            if (replacement.sha256 !== operation.sha256) throw new Error('补件版本已变化。');
+            await readLocalPropPng(request.projectRoot, replacement);
+            skinImages.push(replacement);
+          } else {
+            skinImages.push(await prepare(recolorSkinPixels(pixels, operation.crop, operation.sourceColor,
+              operation.targetColor, operation.tolerance), `${part.displayName ?? asset.name} · 服饰改色`, 'character',
+              { origin: 'skin-recolor', sourceAssetId: asset.id, originalFormat: 'png' }));
+          }
+        }
+      } else if (edit.kind === 'create' || edit.kind === 'restyle') {
         image = await prepare(renderGenesisVisual(edit.art), genesisVisualNames[edit.art.style], genesisVisualUsage(edit.art.style));
       } else if (edit.kind === 'prop-cutout') {
         original = localPropCropSource(project, edit).asset;
@@ -91,15 +110,18 @@ export class GenesisVisualService {
         if (!registered) throw new Error('此图层没有独立道具登记。');
         image = await prepare(paintLocalPropPlaceholder(registered.crop, edit.color), '桌子 · 占位', 'prop');
       }
-      const plan = planGenesisVisual(project, edit, image, token, repair);
+      const plan = edit.kind === 'skin-recolor'
+        ? { ...saveRecoloredSkin(project, edit, token, skinImages!), note: '仅保存新的具名造型；旧镜头、默认皮肤与局部手修不变。' }
+        : planGenesisVisual(project, edit, image, token, repair);
       const asset = plan.layer.source.kind === 'asset'
         ? plan.project.assets.find(item => plan.layer.source.kind === 'asset' && item.id === plan.layer.source.assetId) : undefined;
       for (const live of [asset, repair]) if (live?.kind === 'image' && !staged.some(row => row.image.id === live.id))
         await this.assertAvailable(request.projectRoot, live);
       if (!this.sessionMatches(request)) throw new Error('工程已切换，请重新预演。');
       const result = { ok: true as const, token, shotId: edit.shotId, layerId: plan.layer.id, project: plan.project,
+        ...(edit.kind === 'skin-recolor' ? { skinId: token } : {}),
         ...(plan.note ? { note: plan.note } : {}) };
-      this.plans.set(token, { request, staged, result, image, repair, original });
+      this.plans.set(token, { request, staged, result, image, repair, original, skinImages });
       for (const old of this.plans.keys()) {
         if (this.plans.size <= 6) break;
         if (old !== this.settling) this.plans.delete(old);
@@ -124,8 +146,8 @@ export class GenesisVisualService {
   async commit(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse> {
     const prepared = this.plans.get(request.token);
     if (!prepared) return { ok: false, message: '预演已过期，请重新预演。', ...(request.checkOnly ? { uncertain: true } : {}) };
-    const { request: captured, result, staged, image, original, repair } = prepared;
-    const freshImageIds = captured.edit.kind === 'prop-cutout' || captured.edit.kind === 'prop-placeholder';
+    const { request: captured, result, staged, image, original, repair, skinImages } = prepared;
+    const freshImageIds = captured.edit.kind === 'prop-cutout' || captured.edit.kind === 'prop-placeholder' || captured.edit.kind === 'skin-recolor';
     if (request.projectRoot !== captured.projectRoot || request.openInstanceId !== captured.openInstanceId ||
       request.baseRevision !== captured.baseRevision || JSON.stringify(request.project) !== JSON.stringify(captured.project)) {
       return { ok: false, message: '工程已变更，请重新预演。' };
@@ -148,6 +170,37 @@ export class GenesisVisualService {
               JSON.stringify({ ...actual, source: expected.source }) === JSON.stringify(expected)
               : JSON.stringify(actual) === JSON.stringify(expected);
           };
+          if (captured.edit.kind === 'skin-recolor') {
+            const { character } = resolveSkinRecolorSources(captured.project, captured.edit);
+            const actual = project.characters.find(row => row.id === character.id);
+            const expected = result.project.characters.find(row => row.id === character.id);
+            if (actual?.mode !== 'adaptive-parts' || expected?.mode !== 'adaptive-parts') return false;
+            const skin = actual.skins?.find(row => row.id === result.skinId);
+            const proposed = expected.skins?.find(row => row.id === result.skinId);
+            if (!skin || !proposed || JSON.stringify(project.shots) !== JSON.stringify(captured.project.shots) ||
+              JSON.stringify({ ...actual, skins: actual.skins?.filter(row => row.id !== skin.id) }) !==
+              JSON.stringify({ ...expected, skins: expected.skins?.filter(row => row.id !== skin.id) })) return false;
+            const parts = Object.fromEntries(Object.entries(proposed.partImages ?? {}).map(([id, visual]) => {
+              const current = skin.partImages?.[id];
+              const candidate = staged.find(row => row.image.id === visual.assetId);
+              const actualAsset = project.assets.find(row => row.id === current?.assetId);
+              return [id, candidate && current && actualAsset?.sha256 === candidate.image.sha256
+                ? { ...visual, assetId: current.assetId } : visual];
+            }));
+            if (JSON.stringify(skin) !== JSON.stringify({ ...proposed, partImages: parts })) return false;
+            for (const [partId, visual] of Object.entries(proposed.partImages ?? {})) {
+              const real = skin.partImages?.[partId];
+              const candidate = staged.find(row => row.image.id === visual.assetId);
+              if (!candidate || !real) continue;
+              if (captured.project.assets.some(row => row.id === real.assetId)) return false;
+              const actualAsset = project.assets.find(row => row.id === real.assetId);
+              if (actualAsset?.kind !== 'image' || JSON.stringify(actualAsset.derivedSource) !== JSON.stringify(candidate.image.derivedSource)) return false;
+              const expectedNotes = result.project.partSourceEvidence?.filter(row => row.assetId === candidate.image.id) ?? [];
+              for (const note of expectedNotes) if (!project.partSourceEvidence?.some(row => row.assetId === real.assetId &&
+                row.version === note.version && JSON.stringify(row.declaration) === JSON.stringify(note.declaration))) return false;
+            }
+            return true;
+          }
           return sameLayer(result.layerId) && (captured.edit.kind !== 'prop-cutout' || sameLayer(captured.edit.backgroundLayerId));
         },
         success: project => ({ ok: true as const, operationId: request.token, shotId: result.shotId,
@@ -175,11 +228,18 @@ export class GenesisVisualService {
                     !(row.status === 'imported' || !freshImageIds && row.status === 'duplicate')) throw new Error('视觉素材未能完整保存。');
                   if (row.status === 'duplicate') await this.assertAvailable(request.projectRoot, actual);
                   mapped.set(source.image.id, row.status === 'imported'
-                    ? { ...actual, name: source.image.name, usage: source.image.usage } : actual);
+                    ? { ...actual, name: source.image.name, usage: source.image.usage, ...(source.image.derivedSource ? { derivedSource: source.image.derivedSource } : {}) } : actual);
                 }
                 const newRows = new Map([...mapped.values()].map(asset => [asset.id, asset]));
                 const base = { ...project, assets: project.assets.map(row => newRows.get(row.id) ?? row) };
                 if (original) await this.assertAvailable(request.projectRoot, original);
+                if (captured.edit.kind === 'skin-recolor') {
+                  const scope = resolveSkinRecolorSources(base, captured.edit);
+                  for (const { asset } of scope.rows) await this.assertAvailable(request.projectRoot, asset);
+                  const images = skinImages!.map(row => mapped.get(row.id) ?? row);
+                  for (const row of skinImages!) if (!mapped.has(row.id)) await this.assertAvailable(request.projectRoot, row);
+                  return saveRecoloredSkin(base, captured.edit, result.skinId!, images).project;
+                }
                 const applied = planGenesisVisual(base, captured.edit, image && (mapped.get(image.id) ?? image), result.layerId,
                   repair && (mapped.get(repair.id) ?? repair));
                 const layer = applied.layer;
