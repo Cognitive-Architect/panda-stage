@@ -1461,7 +1461,9 @@ function evaluatePreparedShot(
       } : {}),
       ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
-      ...(options?.graphicFrameTimeMs !== undefined ? { visualSwitchTimeMs: switchTimeMs } : {}),
+      ...(switchTimeMs !== timeMs && layerEvents.some(event =>
+        event.type === 'character-part-order' && event.startMs > timeMs && event.startMs <= switchTimeMs)
+        ? { visualSwitchTimeMs: switchTimeMs } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),
       ...(faceTransform ? { faceTransform } : {}),
       ...(characterBonePose?.length ? { characterBonePose } : {}),

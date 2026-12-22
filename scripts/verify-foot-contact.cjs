@@ -29,8 +29,8 @@ app.whenReady().then(() => Menu.setApplicationMenu(null));
 require('../dist-electron/main/index.js');
 
 const cli = async (name, args = {}) => {
-  const { stdout } = await promisify(execFile)(process.execPath, [path.join(__dirname, 'panda-live.cjs'),
-    '--session-dir', profile, name, JSON.stringify(args)], { timeout: 10000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+  const { stdout } = await promisify(execFile)('node', [path.join(__dirname, 'panda-live.cjs'),
+    '--session-dir', profile, name, JSON.stringify(args)], { timeout: 10000 });
   const result = JSON.parse(stdout);
   assert(result.ok, `${name}: ${JSON.stringify(result)}`);
   return result.data;
@@ -59,7 +59,8 @@ async function run() {
   win = await wait(() => BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.getTitle() === 'Panda Stage'), 'main window');
   const sessions = await wait(async () => {
     const result = await cli('sessions');
-    return result.sessions.length === 1 && result.sessions;
+    return result.sessions.length === 1 && win.webContents.getURL() &&
+      !win.webContents.isLoadingMainFrame() && result.sessions;
   }, 'authenticated desktop session');
   process.stdout.write('Desktop session ready; opening disposable fixture\n');
   await cli('project.open', { sessionId: sessions[0].sessionId, expected: null, projectRoot });
@@ -80,6 +81,8 @@ async function run() {
       stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: r.left + r.width * x,
         clientY: r.top + r.height * 0.6 }));
     }, offset);
+    await wait(() => js(text => [...document.querySelectorAll('button')].some(item => item.textContent === text),
+      label.replace('点', '重选')), label);
   }
   assert(await button('保存标定'));
   const ui = (await marker()).markers[0];
@@ -107,7 +110,20 @@ async function run() {
   process.stdout.write('Frame and both points preserved; testing desktop correction and reopen\n');
   const current = await cli('state');
   await cli('effects.marker.foot-contact', { session, expectedRevision: current.project.revision, shotId,
-    edit: { ...phaseEdit.footContact, frame: 38, range: { first: 20, last: 38 }, side: 'right', markerId: ui.id } });
+    edit: { ...phaseEdit.footContact, frame: 38, range: { first: 20, last: 38 }, side: 'right', markerId: ui.id,
+      phase: 'lift-off', intentionalAirborne: true } });
+  assert(await js(id => {
+    const selection = document.querySelector('select[aria-label="落脚标记"]');
+    if (!selection) return false;
+    selection.value = id;
+    selection.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }, ui.id));
+  await wait(() => button('点位留空'), 'retouch the marked lift-off');
+  await wait(() => button('保存标定'), 'save lift-off without points');
+  const retouched = (await marker()).markers.find(row => row.id === ui.id);
+  assert.equal(retouched.footContact.heel, undefined);
+  assert.equal(retouched.footContact.intentionalAirborne, true);
   await cli('navigate', { session, shotId, layerId, timeMs: 833 });
   assert(await js(() => {
     const selection = document.querySelector('select[aria-label="落脚标记"]');
@@ -143,6 +159,7 @@ async function run() {
   assert(reopened);
   assert.equal(reopened.id, ui.id);
   assert.equal(reopened.footContact.side, 'right');
+  assert.equal(reopened.footContact.intentionalAirborne, true);
   assert.deepEqual(reopened.footContact.source, ui.footContact.source);
   const newContact = restored.find(row => row.id !== ui.id);
   assert.equal(newContact.timeMs, 833);

@@ -57,6 +57,8 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
   const priorPoints = oldFrame === frame ? old?.footContact : undefined;
   const contact: FootContact = {
     ...requestedContact,
+    ...(old?.footContact?.intentionalAirborne && old.footContact.phase === requestedContact.phase
+      ? { intentionalAirborne: true } : {}),
     source: old?.footContact?.source ?? requestedContact.source,
     heel: requestedContact.heel ?? (clearPoints ? undefined : priorPoints?.heel),
     forefoot: requestedContact.forefoot ?? (clearPoints ? undefined : priorPoints?.forefoot),

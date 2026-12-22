@@ -70,11 +70,12 @@ export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: n
       frame: frameIndexForTimeMs(marker.timeMs, fps),
       side: marker.footContact.side,
       phase: marker.footContact.phase,
+      gaitLanding: marker.footContact.source.kind === 'gait-action' && marker.footContact.phase === 'landing',
       intentionalAirborne: Boolean(marker.footContact.intentionalAirborne),
     }] : [])
     .sort((a, b) => a.frame - b.frame || PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase] || a.side.localeCompare(b.side));
   const planted = new Set(['support', 'heel-lift', 'landing', 'pause']);
-  const left = { down: false }, right = { down: false };
+  const left = { down: false, gaitFrame: -1 }, right = { down: false, gaitFrame: -1 };
   const timelineFrames: Array<{ frame: number; state: FootSupportState; airborneFlag: boolean }> = [];
   for (let i = 0; i < markers.length;) {
     const frame = markers[i]!.frame;
@@ -82,6 +83,11 @@ export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: n
     while (i < markers.length && markers[i]!.frame === frame) {
       const m = markers[i]!;
       const target = m.side === 'left' ? left : right;
+      const other = m.side === 'left' ? right : left;
+      // Generated steps only mark landings. Transfer the previous inferred support,
+      // never a separately marked plant or another landing on this same frame.
+      if (m.gaitLanding && other.gaitFrame >= 0 && other.gaitFrame < frame) other.down = false;
+      target.gaitFrame = m.gaitLanding ? frame : -1;
       target.down = planted.has(m.phase);
       if (m.intentionalAirborne && !planted.has(m.phase)) airborneFlag = true;
       i++;

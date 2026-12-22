@@ -257,7 +257,8 @@ export class FlaStaticSnapshotCommitService {
 
     const sha256 = this.hashService.hashBytes(Buffer.from(bytes)).hex;
     const occupiedNames = collectFlaAssetFileNameIndex(current.project);
-    const existing = findMatchingFlaSnapshotAsset(current.project, confirmed.source.sha256, request.target)
+    const existing = findMatchingFlaSnapshotAsset(current.project,
+      confirmed.source.originalSourceSha256 ?? confirmed.source.sha256, request.target, sha256)
       ?? findFirstFlaImageAssetBySha256(current.project, sha256);
     const isFirst = !existing;
 

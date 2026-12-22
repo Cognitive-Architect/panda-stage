@@ -154,6 +154,21 @@ describe('Issue #1981 support-foot switching, finger preservation, and intention
     })).toThrow(/冲突/);
   });
 
+  it('reports both support changes in a generated three-step walk without inventing lift-off markers', () => {
+    const { project, layer, parts } = stepFixture();
+    const planned = planCharacterSteps(project, {
+      shotId: IDS.shot, layerId: layer.id, gait: 'walk', startMs: 0, endMs: 1000,
+      steps: 3, firstSide: 'left', direction: 1, parts,
+    });
+    const shot = planned.shots.find(row => row.id === IDS.shot)!;
+    const summary = summarizeFootSupportTimeline(shot, layer.id, planned.fps);
+    expect(summary.switches.map(row => [row.fromSide, row.toSide, row.midFrame])).toEqual([
+      ['left', 'right', 16], ['right', 'left', 24],
+    ]);
+    expect(summary.supportAtFrame(16)).toBe('right');
+    expect(summary.intentionalAirborneFrames).toEqual([]);
+  });
+
   it('summarizes supporting foot switches (before/mid/after) and preserves intentionalAirborne markers', () => {
     const { project: base, layer } = stepFixture();
     const source = (frame: number) => ({ version: 'trial', frame, fps: base.fps });
@@ -183,5 +198,11 @@ describe('Issue #1981 support-foot switching, finger preservation, and intention
     expect(summary.supportAtFrame(0)).toBe('left');
     expect(summary.supportAtFrame(8)).toBe('airborne');
     expect(summary.supportAtFrame(12)).toBe('right');
+    const lift = project.shots[0]!.timelineMarkers!.find(row => row.footContact?.phase === 'lift-off')!;
+    const retouched = setFootContactMarker(project, IDS.shot, {
+      markerId: lift.id, layerId: layer.id, side: 'left', occurrence: 1, phase: 'lift-off',
+      origin: 'manual', frame: 8, range, heel: { x: 15, y: 95 }, source: source(8),
+    }).project;
+    expect(summarizeFootSupportTimeline(retouched.shots[0]!, layer.id, base.fps).intentionalAirborneFrames).toEqual([8]);
   });
 });

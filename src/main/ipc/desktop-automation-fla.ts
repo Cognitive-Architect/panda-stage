@@ -41,6 +41,15 @@ type SequenceServices = {
 };
 
 type SnapshotImport = Extract<DesktopAutomationRendererRequest['command'], { name: 'fla.snapshot.import' }>;
+type SnapshotPreview = {
+  id: string;
+  target: FlaRenderTarget;
+  started?: boolean;
+  cancelled?: boolean;
+  response?: Pick<Extract<FlaStaticSnapshotPreviewResponse, { ok: true }>,
+    'ok' | 'sha256' | 'maskWarning' | 'ikPoseWarning' | 'projectionWarning'>
+    | Extract<FlaStaticSnapshotPreviewResponse, { ok: false }>;
+};
 type Job = {
   id: string;
   startedAt: number;
@@ -53,8 +62,8 @@ type Job = {
   sequence?: SequenceJob;
   video?: { id: string; status: 'running' | 'cancelled' | 'completed' | 'failed'; response?: FlaVideoPreviewResponse };
   targets?: Map<string, FlaRenderTarget>;
-  preview?: { id: string; target: FlaRenderTarget; response?: FlaStaticSnapshotPreviewResponse; cancelled?: boolean };
-  previews?: Map<string, { id: string; target: FlaRenderTarget; response?: FlaStaticSnapshotPreviewResponse; cancelled?: boolean }>;
+  previewTail?: Promise<void>;
+  previews?: Map<string, SnapshotPreview>;
   shown?: Map<string, SnapshotImport['snapshot']>;
   metrics?: { operationCount: number; preparedCount: number; refetchedCount: number; firstPreviewRequestedAt?: number; firstReadyMs?: number };
 };
@@ -87,14 +96,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   const ensureMetrics = (job: Job) => job.metrics ??= { operationCount: 0, preparedCount: 0, refetchedCount: 0 };
   const findPreview = (job: Job | undefined, previewId: string) => job?.previews?.get(previewId);
   function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, refetch = false) {
-    const previews = job.previews ??= new Map();
-    const selectedFrame = target.selectedFrameIndex ?? 0;
-    for (const [existingId, entry] of [...previews.entries()]) {
-      if (entry.response && entry.target.renderTargetId === target.renderTargetId &&
-          (entry.target.selectedFrameIndex ?? 0) === selectedFrame) {
-        previews.delete(existingId);
-      }
-    }
+    const previews = job.previews ??= new Map<string, SnapshotPreview>();
     while (previews.size >= MAX_RETAINED_PREVIEWS) {
       const oldestNonOk = [...previews.entries()].find(([, entry]) => entry.cancelled || (entry.response && !entry.response.ok));
       const oldestSettled = oldestNonOk ?? [...previews.entries()].find(([, entry]) => entry.response || entry.cancelled);
@@ -102,25 +104,43 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       previews.delete(oldestSettled[0]);
     }
     const id = randomUUID();
-    const preview: NonNullable<Job['preview']> = { id, target };
+    const preview: SnapshotPreview = { id, target };
     previews.set(id, preview);
-    job.preview = preview;
     const metrics = ensureMetrics(job);
     metrics.operationCount += 1;
     metrics.firstPreviewRequestedAt ??= Date.now();
     if (refetch) metrics.refetchedCount += 1;
     else metrics.preparedCount += 1;
-    const done = snapshots!.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: id,
-      sessionId, target }).then(response => {
-      if (preview.cancelled || job.cancelled) return;
-      preview.response = response;
-      if (response.ok && metrics.firstReadyMs === undefined && metrics.firstPreviewRequestedAt !== undefined) {
+    // Interactive previews supersede older requests in the render session. Desktop
+    // batches must finish one pose before handing the next one to that same session.
+    const render = async () => {
+      if (preview.cancelled || live(job.id)?.job !== job || previews.get(id) !== preview) return;
+      preview.started = true;
+      const response = await snapshots!.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId: id,
+        sessionId, target });
+      if (preview.cancelled || job.cancelled || previews.get(id) !== preview) return;
+      if (!response.ok) {
+        preview.response = response;
+        return;
+      }
+      // Only the render session owns PNGs and their eviction budget.
+      const { sha256, maskWarning, ikPoseWarning, projectionWarning } = response;
+      preview.response = { ok: true, sha256, maskWarning, ikPoseWarning, projectionWarning };
+      if (metrics.firstReadyMs === undefined && metrics.firstPreviewRequestedAt !== undefined) {
         metrics.firstReadyMs = Date.now() - metrics.firstPreviewRequestedAt;
       }
-    }, () => {
+      for (const [otherId, entry] of previews) {
+        if (otherId !== id && entry.response && entry.target.renderTargetId === target.renderTargetId &&
+            (entry.target.selectedFrameIndex ?? 0) === (target.selectedFrameIndex ?? 0)) {
+          previews.delete(otherId);
+        }
+      }
+    };
+    const done = (job.previewTail ?? Promise.resolve()).then(render).catch(() => {
       if (preview.cancelled || job.cancelled) return;
       preview.response = { ok: false, error: { requestId: id, code: 'RENDER_FAILED', message: 'The formal preview failed.' } };
     });
+    job.previewTail = done;
     return { preview, done };
   }
   function live(id: string) {
@@ -136,12 +156,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     }
     if (job.parts) parts?.cancel({ format: 'fla-part-preview-cancel', version: 1, requestId: job.parts.id });
     for (const preview of job.previews?.values() ?? []) {
-      if (!preview.response && !preview.cancelled) snapshots?.cancel({
+      if (preview.started && !preview.response && !preview.cancelled) snapshots?.cancel({
         format: 'fla-static-snapshot-cancel', version: 1, requestId: preview.id,
       });
     }
     job.previews?.clear();
-    job.preview = undefined;
+    job.previewTail = undefined;
     job.shown?.clear();
     if (job.result?.ok) service.cancel({ sessionId: job.result.sessionId });
     else if (!job.result && !job.cancelled) service.cancel({ requestId: job.id });
@@ -383,9 +403,11 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled' });
       if (!preview.response) return ok({ jobId: id, previewId, status: 'running' });
       if (!preview.response.ok) return ok({ jobId: id, previewId, status: 'failed', error: preview.response.error });
-      const { bytes, width, height, sha256, maskWarning, ikPoseWarning, projectionWarning } = preview.response;
+      const { maskWarning, ikPoseWarning, projectionWarning } = preview.response;
       // The formal renderer owns the retained image. Do not offer stale data for commit.
-      if (!snapshots?.getConfirmedPreview(previewId)) return missing();
+      const confirmed = snapshots?.getConfirmedPreview(previewId);
+      if (!confirmed || confirmed.sessionId !== current.result.sessionId) return missing();
+      const { pngBytes: bytes, width, height, sha256 } = confirmed;
       const { sourceLabel, sourceSha256 } = current.result.details;
       const snapshot = { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
         preview: { byteLength: bytes.byteLength, width, height, sha256 } };
@@ -406,8 +428,9 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (!preview) return missing();
       if (preview.cancelled) return ok({ jobId: id, previewId, status: 'cancelled', accepted: true });
       if (preview.response) return ok({ jobId: id, previewId, status: preview.response.ok ? 'completed' : 'failed', accepted: false });
-      const cancelled = snapshots?.cancel({ format: 'fla-static-snapshot-cancel', version: 1, requestId: previewId });
-      preview.cancelled = cancelled?.accepted;
+      preview.cancelled = !preview.started || snapshots?.cancel({
+        format: 'fla-static-snapshot-cancel', version: 1, requestId: previewId,
+      }).accepted;
       return ok({ jobId: id, previewId, status: preview.cancelled ? 'cancelled' : 'running', accepted: Boolean(preview.cancelled) });
     },
     snapshotSession(id: string, previewId: string): string | null {

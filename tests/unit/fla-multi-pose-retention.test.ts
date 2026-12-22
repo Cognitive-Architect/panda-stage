@@ -29,6 +29,25 @@ function fakeTarget(index: number): FlaRenderTarget {
   };
 }
 
+function inspectionService(sessionId: string, sourceSha: string) {
+  return {
+    inspectSource: vi.fn(async () => ({
+      ok: true as const,
+      sessionId,
+      ir: {
+        source: { basename: 'actor.fla', sha256: sourceSha, sizeBytes: 100 },
+        document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
+        summary: { sceneCount: 1, symbolCount: 4, layerCount: 1, frameCount: 1, elementCount: 4, mediaCount: 0, soundCount: 0, videoCount: 0 },
+        media: [],
+        compatibility: [],
+      },
+      diagnostics: [],
+    })),
+    cancel: vi.fn(),
+    getSession: vi.fn(() => ({ sessionId })),
+  };
+}
+
 describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse lookup, and metrics', () => {
   it('reuses already-imported ImageAssets via persisted asset.flaSnapshot metadata', () => {
     const base = buildProject();
@@ -39,6 +58,7 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
       ...base,
       assets: base.assets.map(asset => asset.id !== existing.id ? asset : {
         ...existing,
+        sha256: 'b'.repeat(64),
         flaSnapshot: {
           sourceBasename: 'actor.fla',
           sourceSha256: sha,
@@ -50,9 +70,11 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
         },
       }),
     });
-    expect(findMatchingFlaSnapshotAsset(project, sha, target)?.id).toBe(existing.id);
-    expect(findMatchingFlaSnapshotAsset(project, sha, fakeTarget(2))).toBeUndefined();
-    expect(findMatchingFlaSnapshotAsset(project, 'c'.repeat(64), target)).toBeUndefined();
+    const pixels = 'b'.repeat(64);
+    expect(findMatchingFlaSnapshotAsset(project, sha, target, pixels)?.id).toBe(existing.id);
+    expect(findMatchingFlaSnapshotAsset(project, sha, target, 'd'.repeat(64))).toBeUndefined();
+    expect(findMatchingFlaSnapshotAsset(project, sha, fakeTarget(2), pixels)).toBeUndefined();
+    expect(findMatchingFlaSnapshotAsset(project, 'c'.repeat(64), target, pixels)).toBeUndefined();
   });
 
   it('retains four distinct pose previews simultaneously and refreshes only the expired one', async () => {
@@ -61,24 +83,9 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
     const sourceSha = 'a'.repeat(64);
     const confirmed = new Map<string, { requestId: string; sessionId: string; target: FlaRenderTarget; sha256: string; pngBytes: Uint8Array; width: number; height: number; byteLength: number; source: { basename: string; sha256: string } }>();
     const previewCalls: string[] = [];
+    const transportBuffers: Uint8Array[] = [];
 
-    const service = {
-      inspectSource: vi.fn(async () => ({
-        ok: true as const,
-        sessionId,
-        ir: {
-          source: { basename: 'actor.fla', sha256: sourceSha, sizeBytes: 100 },
-          document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
-          summary: { sceneCount: 1, symbolCount: 4, layerCount: 1, frameCount: 1, elementCount: 4, mediaCount: 0, soundCount: 0, videoCount: 0 },
-          media: [],
-          compatibility: [],
-        },
-        diagnostics: [],
-      })),
-      cancel: vi.fn(),
-      getSession: vi.fn(() => ({ sessionId })),
-    };
-
+    const service = inspectionService(sessionId, sourceSha);
     const snapshots = {
       catalog: vi.fn(async () => ({
         ok: true as const,
@@ -92,6 +99,8 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
           requestId, sessionId, target, sha256, pngBytes: bytes, width: 10, height: 10, byteLength: bytes.byteLength,
           source: { basename: 'actor.fla', sha256: sourceSha },
         });
+        const transport = bytes.slice();
+        transportBuffers.push(transport);
         return {
           ok: true as const,
           requestId,
@@ -99,7 +108,7 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
           targetSelectedFrameIndex: 0,
           width: 10,
           height: 10,
-          bytes,
+          bytes: transport,
           sha256,
           wallClockMs: 5,
           isFirstPreviewForSession: previewCalls.length === 1,
@@ -132,6 +141,12 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
       if (queued.ok) previewIds.push(queued.data.previewId as string);
     }
     await new Promise(resolve => setTimeout(resolve, 10));
+
+    // Once the session has pinned the PNG, the transport's temporary buffer may be reused.
+    transportBuffers[0]!.fill(0);
+    expect(jobs.previewStatus(jobId, previewIds[0]!)).toMatchObject({
+      ok: true, data: { pngBase64: Buffer.from([1, 2, 3, 1]).toString('base64') },
+    });
 
     // All 4 distinct poses remain valid and commit-eligible simultaneously!
     for (const previewId of previewIds) {
@@ -204,7 +219,7 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
       const flaBytes = await zip.generateAsync({ type: 'uint8array' });
       const sourceSha = 'd'.repeat(64);
       const sessionId = randomUUID();
-      const pngBytes = Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) }));
+      let pngBytes = Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) }));
       const source = { bytes: flaBytes, basename: 'poses.fla', sha256: sourceSha };
       const session = new FlaStaticSnapshotRenderSession({
         sourceLookup: { getSource: (id) => (id === sessionId ? source : null) },
@@ -291,6 +306,51 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
         confirmed: true,
       });
       expect(committedB.ok, JSON.stringify(committedB)).toBe(true);
+      if (!committedB.ok) throw new Error(committedB.error.code);
+
+      // The same symbol and source frame can render differently after a renderer update.
+      pngBytes = Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(125) }));
+      const requestId = randomUUID();
+      const changed = await session.preview({
+        format: 'fla-static-snapshot-preview', version: 1, requestId, sessionId, target: poseB,
+      });
+      if (!changed.ok) throw new Error(changed.error.code);
+      const updated = await commitService.commit({
+        format: 'fla-static-snapshot-commit', version: 1, projectRoot, project: current.project,
+        baseRevision: current.revision, sessionId, confirmedPreviewRequestId: requestId,
+        source: { basename: 'poses.fla', sha256: sourceSha }, target: poseB, confirmed: true,
+        preview: { byteLength: pngBytes.byteLength, width: 2, height: 2, sha256: changed.sha256 },
+      });
+      if (!updated.ok) throw new Error(updated.error.code);
+      expect(updated.result.asset.sha256).toBe(changed.sha256);
+      expect(updated.result.assetId).not.toBe(committedB.result.assetId);
+      expect(updated.project.assets).toContainEqual(committedB.result.asset);
+      const jobs = createDesktopFlaInspectionJobs(
+        inspectionService(sessionId, sourceSha) as unknown as Parameters<typeof createDesktopFlaInspectionJobs>[0], session,
+      );
+      const started = jobs.start('D:/fixture/poses.fla');
+      if (!started.ok) throw new Error(started.message);
+      const jobId = started.data.jobId as string;
+      await vi.waitFor(() => expect(jobs.status(jobId, 0, 10)).toMatchObject({ data: { status: 'completed' } }));
+      await jobs.catalog(jobId, false, { search: '', offset: 0 });
+      const enqueue = (target: FlaRenderTarget) => {
+        const queued = jobs.preview(jobId, target.renderTargetId);
+        if (!queued.ok) throw new Error(queued.message);
+        return queued.data.previewId as string;
+      };
+      const first = enqueue(poseA);
+      const second = enqueue(poseB);
+      await vi.waitFor(() => {
+        expect(jobs.snapshotSession(jobId, first)).toBe(sessionId);
+        expect(jobs.snapshotSession(jobId, second)).toBe(sessionId);
+      });
+      const pending = enqueue(poseA);
+      const skipped = enqueue(poseB);
+      expect(jobs.cancelPreview(jobId, skipped)).toMatchObject({ data: { accepted: true } });
+      await vi.waitFor(() => expect(jobs.snapshotSession(jobId, pending)).toBe(sessionId));
+      expect(jobs.previewStatus(jobId, skipped)).toMatchObject({ data: { status: 'cancelled' } });
+      expect(session.isConfirmedPreviewRetained(sessionId, second)).toBe(true);
+      jobs.close();
       session.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
