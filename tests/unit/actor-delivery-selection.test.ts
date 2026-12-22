@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { expect, it, vi } from 'vitest';
@@ -20,7 +20,9 @@ vi.mock('node:fs/promises', async importOriginal => {
 });
 
 it.each(['replace', 'cancel'] as const)('does not consume an old native actor output choice if the pending selection is %s during final async conflict check', async mode => {
-  const sandbox = await mkdtemp(path.join(os.tmpdir(), 'panda-actor-choice-'));
+  // The production selection canonicalizes the destination directory.
+  // Windows temp roots can contain an 8.3 user-directory alias.
+  const sandbox = await realpath(await mkdtemp(path.join(os.tmpdir(), 'panda-actor-choice-')));
   const root = path.join(sandbox, 'project');
   await mkdir(root);
   const project = buildProject();
