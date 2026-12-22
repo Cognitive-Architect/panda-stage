@@ -116,6 +116,12 @@ export function GenesisCompletionPanel() {
           const plan = await actions.planFolderRelink!({ projectRoot: current.projectRoot, projectId: current.project.id,
             revision: current.revision, openInstanceId: instance });
           if (!plan.ok) throw Error(plan.message);
+          if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+          // A directory plan is evidence of missing files only when it was
+          // collected. Record it now; a later explicit check may supersede it.
+          const observed: CompletionHealth = { ...health };
+          for (const row of plan.rows) observed[row.assetId] = 'missing';
+          setChecked({ base: current, health: observed });
           setRelink({ base: current, plan, choices: Object.fromEntries(plan.rows.flatMap(row =>
             row.status === 'matched' ? [[row.assetId, row.candidates[0]!.id]] : [])) });
         })}>从目录重连缺失素材</Button>
@@ -141,12 +147,10 @@ export function GenesisCompletionPanel() {
             const unresolved = result.rows.filter(row => row.status === 'unavailable').map(row => current.project.assets.find(asset => asset.id === row.assetId)?.name ?? row.assetId);
             if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
             setRelink(undefined); setPreview(undefined);
-            // The directory preview already established these files were missing.
-            // Preserve prior health for all unrelated assets (including damage
-            // and unavailable files), and only invalidate the attempted files.
+            // Preserve the latest health observation, including an explicit
+            // file check performed after the directory plan was opened. Never
+            // reapply that older plan's missing rows.
             const merged: CompletionHealth = { ...health };
-            for (const row of currentRelink.plan.rows) merged[row.assetId] = 'missing';
-            setChecked({ base: current, health: merged });
             const affected = affectedAssetPathIds(current.project.assets, result.rows.map(row => row.assetId));
             const rechecked = await inspectGenesisFiles(current, instance, affected).catch(() => undefined);
             if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
