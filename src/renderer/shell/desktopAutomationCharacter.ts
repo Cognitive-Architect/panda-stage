@@ -1,4 +1,7 @@
 import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSource, type Project } from '../../domain';
+import type { CharacterPartVisualSource } from '../../domain';
+import { lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
+import { CharacterPartAttachmentEventService } from '../../domain/services/CharacterPartAttachmentEventService';
 import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
 import { characterPartPlacementForReplacement, characterPartSourceBounds, characterPartTransformFromStaticAdjustment, removeAdaptivePartFromDefinition } from '../../domain';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
@@ -10,6 +13,7 @@ import type { ProductionEdit } from '../../shared/desktop-automation-api';
 const characters = new CharacterService();
 const bones = new CharacterBoneService();
 const partInstances = new CharacterPartInstanceService();
+const partAttachments = new CharacterPartAttachmentEventService();
 const skins = new CharacterVectorSkinService();
 
 type CharacterEdit = Extract<ProductionEdit, {
@@ -251,23 +255,26 @@ function editPartInstance(
   assertAssetAvailable: (id: string) => void,
 ) {
   const target = { shotId, layerId, partId };
+  const assertVisualSourceAvailable = (source: CharacterPartVisualSource) => {
+    if (source.kind === 'image') assertAssetAvailable(source.assetId);
+    else {
+      const animation = project.animations.find(item => item.id === source.animationId);
+      if (animation) {
+        const face = resolveCharacterFaceSource(project, { kind: 'fla-graphic', animationId: animation.id,
+          firstFrame: animation.frames.findIndex(frame => frame.ordinal === (source.poseFrameOrdinal ?? animation.frames[0]?.ordinal)) });
+        for (const id of face.flaGraphic?.resourceAssetIds ?? []) assertAssetAvailable(id);
+        if (face.assetId) assertAssetAvailable(face.assetId);
+      }
+    }
+  };
   let next: Project;
   switch (edit.kind) {
     case 'replace': {
-      const source = edit.source;
-      if (source.kind === 'image') assertAssetAvailable(source.assetId);
-      else {
-        const animation = project.animations.find(item => item.id === source.animationId);
-        if (animation) {
-          const face = resolveCharacterFaceSource(project, { kind: 'fla-graphic', animationId: animation.id,
-            firstFrame: animation.frames.findIndex(frame => frame.ordinal === (source.poseFrameOrdinal ?? animation.frames[0]?.ordinal)) });
-          for (const id of face.flaGraphic?.resourceAssetIds ?? []) assertAssetAvailable(id);
-          if (face.assetId) assertAssetAvailable(face.assetId);
-        }
-      }
+      assertVisualSourceAvailable(edit.source);
       next = partInstances.replace(project, { ...target, source: edit.source,
         ...(edit.sizeMode !== undefined ? { sizeMode: edit.sizeMode } : {}),
         ...(edit.allowRigidFallback !== undefined ? { allowRigidFallback: edit.allowRigidFallback } : {}),
+        ...(edit.anchors !== undefined ? { anchors: edit.anchors } : {}),
       });
       break;
     }
@@ -279,9 +286,39 @@ function editPartInstance(
         ...(edit.visible !== undefined ? { visible: edit.visible } : {}),
       });
       break;
+    case 'attachment-key': {
+      if (edit.mode === 'source') {
+        assertVisualSourceAvailable(edit.source);
+        next = partAttachments.setSource(project, {
+          ...target, timeMs: edit.timeMs, source: edit.source,
+          ...(edit.sizeMode !== undefined ? { sizeMode: edit.sizeMode } : {}),
+          ...(edit.allowRigidFallback !== undefined ? { allowRigidFallback: edit.allowRigidFallback } : {}),
+          ...(edit.anchors !== undefined ? { anchors: edit.anchors } : {}),
+        });
+      } else if (edit.mode === 'inherit') {
+        next = partAttachments.setInherit(project, { ...target, timeMs: edit.timeMs });
+      } else {
+        const shot = project.shots.find(item => item.id === shotId);
+        if (!shot || edit.timeMs >= shot.durationMs) throw new Error('请把播放头移到镜头内的有效帧。');
+        const snapped = Math.min(resolveTimelineFrameTime(edit.timeMs, shot.durationMs), lastValidFrameTime(shot.durationMs - 1));
+        const event = shot.timelineEvents.find(
+          row => row.type === 'character-part-attachment' && row.layerId === layerId && row.partId === partId && row.startMs === snapped,
+        );
+        if (!event) throw new Error('这个换件键已不存在。');
+        next = partAttachments.delete(project, { shotId, layerId, eventId: event.id });
+      }
+      break;
+    }
   }
-  const layer = next.shots.find(shot => shot.id === shotId)?.layers.find(candidate => candidate.id === layerId);
+  const nextShot = next.shots.find(shot => shot.id === shotId);
+  const layer = nextShot?.layers.find(candidate => candidate.id === layerId);
+  const attachmentEvent = edit.kind === 'attachment-key' && nextShot && edit.timeMs < nextShot.durationMs
+    ? nextShot.timelineEvents.find(row =>
+        row.type === 'character-part-attachment' && row.layerId === layerId && row.partId === partId &&
+        row.startMs === Math.min(resolveTimelineFrameTime(edit.timeMs, nextShot.durationMs), lastValidFrameTime(nextShot.durationMs - 1))) ?? null
+    : undefined;
   return { project: next, label: '编辑镜头角色部件', value: {
     scope: 'instance', ...target, edit: edit.kind, override: layer?.characterPartOverrides?.[partId] ?? null,
+    ...(attachmentEvent !== undefined ? { attachmentEvent } : {}),
   } };
 }

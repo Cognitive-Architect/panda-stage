@@ -137,6 +137,7 @@ export interface EvaluatedLayer {
   animationTimeMs?: number;
   /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
   characterPartAttachments?: readonly CharacterPartAttachmentEvent[];
+  visualSwitchTimeMs?: number;
   /** Q70/Q75: Active named skin ID at this frame (null = default character art). */
   activeSkinId?: string | null;
   /** Transient evaluated Composite Face pose for Character Node Clip v3. */
@@ -1460,6 +1461,7 @@ function evaluatePreparedShot(
       } : {}),
       ...(actionMixedBoneValues && layer.endEffectorLocks?.length ? { actionBoneValues: boneEvalValues } : {}),
       ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
+      ...(options?.graphicFrameTimeMs !== undefined ? { visualSwitchTimeMs: switchTimeMs } : {}),
       ...(activeSkinId !== undefined ? { activeSkinId } : {}),
       ...(faceTransform ? { faceTransform } : {}),
       ...(characterBonePose?.length ? { characterBonePose } : {}),

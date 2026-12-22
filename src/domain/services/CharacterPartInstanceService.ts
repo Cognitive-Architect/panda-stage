@@ -31,6 +31,11 @@ export interface CharacterPartInstanceReplaceInput extends CharacterPartInstance
   /** Optional decoded bitmap bounds in actual bitmap pixels. */
   visibleBounds?: CharacterPartSourceBounds;
   originalVisibleBounds?: CharacterPartSourceBounds;
+  /** Optional explicit grip/registration anchors in source pixel space. */
+  anchors?: {
+    readonly original: { readonly x: number; readonly y: number };
+    readonly replacement: { readonly x: number; readonly y: number };
+  };
   allowRigidFallback?: boolean;
 }
 
@@ -139,7 +144,7 @@ export class CharacterPartInstanceService {
     const registeredGraphic = base.source.kind === 'fla-graphic' && source.kind === 'fla-graphic' &&
       !base.source.nodePath && !base.source.regionRef && !base.source.regionVector &&
       !source.nodePath && !source.regionRef && !source.regionVector;
-    const anchors = registeredGraphic ? {
+    const anchors = input.anchors ?? (registeredGraphic ? {
       original: { x: 0, y: 0 }, replacement: { x: 0, y: 0 },
     } : oldBoneAnchor ? {
       original: oldBoneAnchor,
@@ -147,7 +152,7 @@ export class CharacterPartInstanceService {
         x: newVisible.x + (oldBoneAnchor.x - oldVisible.x) / oldVisible.width * newVisible.width,
         y: newVisible.y + (oldBoneAnchor.y - oldVisible.y) / oldVisible.height * newVisible.height,
       },
-    } : undefined;
+    } : undefined);
     return CharacterPartInstanceVisualSchema.parse({
       source, alignment: characterPartInstanceAlignment({
         originalBounds: oldVisible, replacementBounds: newVisible, sizeMode: input.sizeMode ?? 'fit', anchors,

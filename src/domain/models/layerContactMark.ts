@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
 
 export const LayerContactPointSchema = z.strictObject({ x: FiniteNumberSchema, y: FiniteNumberSchema });
-export const LayerContactKindSchema = z.enum(['ground', 'seat', 'hinge', 'grip']);
+export const LayerContactKindSchema = z.enum(['ground', 'seat', 'hinge', 'grip', 'mouth']);
 export const LayerContactMarkSchema = z.strictObject({
   id: IdSchema, name: NameSchema, kind: LayerContactKindSchema,
   start: LayerContactPointSchema, end: LayerContactPointSchema.optional(),

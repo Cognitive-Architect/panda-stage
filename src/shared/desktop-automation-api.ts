@@ -710,14 +710,27 @@ const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.
       }).refine(changes => Object.keys(changes).length > 0, 'Provide part changes.') }),
     ]),
   });
+const partAnchorPairSchema = z.strictObject({
+  original: LayerContactPointSchema,
+  replacement: LayerContactPointSchema,
+});
 const characterPartInstanceEditStep = z.strictObject({ name: z.literal('character.part.instance.edit'), shotId: z.uuid(), layerId: z.uuid(), partId: z.uuid(),
-    edit: z.discriminatedUnion('kind', [
+    edit: z.union([
       z.strictObject({ kind: z.literal('replace'), source: CharacterPartVisualSourceSchema,
-        sizeMode: z.enum(['fit', 'original']).optional(), allowRigidFallback: z.boolean().optional() }),
+        sizeMode: z.enum(['fit', 'original']).optional(), allowRigidFallback: z.boolean().optional(),
+        anchors: partAnchorPairSchema.optional() }),
       z.strictObject({ kind: z.literal('restore') }),
       z.strictObject({ kind: z.literal('adjustment'), value: CharacterPartInstanceAdjustmentSchema }),
       z.strictObject({ kind: z.literal('appearance'), opacity: z.number().min(0).max(1).optional(), visible: z.boolean().optional() })
         .refine(value => value.opacity !== undefined || value.visible !== undefined, 'Provide opacity or visibility.'),
+      z.strictObject({ kind: z.literal('attachment-key'), timeMs: z.number().int().nonnegative(),
+        mode: z.literal('source'),
+        source: CharacterPartVisualSourceSchema,
+        sizeMode: z.enum(['fit', 'original']).optional(),
+        allowRigidFallback: z.boolean().optional(),
+        anchors: partAnchorPairSchema.optional() }),
+      z.strictObject({ kind: z.literal('attachment-key'), timeMs: z.number().int().nonnegative(),
+        mode: z.enum(['inherit', 'delete']) }),
     ]),
   });
 const characterBoneCreateStep = z.strictObject({ name: z.literal('character.bone.create'), characterId: z.uuid(),
