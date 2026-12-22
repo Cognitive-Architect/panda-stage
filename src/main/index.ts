@@ -599,6 +599,7 @@ async function initialize(): Promise<void> {
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
     root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery);
   const seriesContinuity = createDesktopAutomationSeries({
+    selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,

@@ -685,10 +685,18 @@ export const CharacterActionPlacementSchema = z.object({
   scale: FiniteNumberSchema.min(CHARACTER_PART_MIN_SCALE).max(CHARACTER_PART_MAX_SCALE),
 }).strict();
 
+export const BorrowedActionOccurrenceSchema = z.strictObject({
+  seriesId: z.string().min(1).max(128), resourceRecordId: z.string().min(1).max(128),
+  shotId: IdSchema, layerId: IdSchema, eventId: IdSchema,
+  startMs: z.number().int().nonnegative(), endMs: z.number().int().positive(),
+}).refine(row=>row.endMs>row.startMs,'Borrowed occurrence must have positive duration.');
+export type BorrowedActionOccurrence = z.infer<typeof BorrowedActionOccurrenceSchema>;
+
 const BorrowedCharacterActionSchema = z.strictObject({
   sourceProjectId: IdSchema, sourceCharacterId: IdSchema, sourceActionId: IdSchema,
   sourceProjectUpdatedAt: IsoDateTimeSchema,
   sourceDefinitionHash: z.string().regex(/^[0-9a-f]{64}$/u),
+  sourceOccurrence: BorrowedActionOccurrenceSchema.optional(),
   targetProjectId: IdSchema, targetCharacterId: IdSchema, targetActionId: IdSchema,
   bindingHash: z.string().regex(/^[0-9a-f]{64}$/u),
   importedContentHash: z.string().regex(/^[0-9a-f]{64}$/u),

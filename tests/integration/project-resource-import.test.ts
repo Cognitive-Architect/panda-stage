@@ -3803,3 +3803,136 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   }, snapshot)).rejects.toThrow('工程已变化');
   expect((await projects.openReadOnly(host.projectRoot)).project).toEqual(local.project);
 });
+
+it('finds approved story-time flashback, imports an independent old look and exact action, and retains usable action if old image is missing', async () => {
+  const old = await createSourceFixture(await makeTempDir('panda-flashback-old-'));
+  const next = await createSourceFixture(await makeTempDir('panda-flashback-new-'));
+  const projects = new ProjectService();
+  const oldActor = old.sourceProject.characters[0]!;
+  const nextActor = next.sourceProject.characters[0]!;
+  if(oldActor.mode!=='adaptive-parts'||nextActor.mode!=='adaptive-parts')throw Error('fixture actors');
+  const part=oldActor.parts[0]!, actionId=randomUUID(), skinId=randomUUID();
+  const bitmap=old.sourceProject.assets.find(row=>row.name==='BodyBitmap')!;
+  oldActor.parts[0]={...part,visualSource:{kind:'image',assetId:bitmap.id,
+    imageMapping:{sourceWidth:1,sourceHeight:1,crop:{x:0,y:0,width:1,height:1},exportScale:1}}};
+  oldActor.skins=[{id:skinId,name:'旧造型',partImages:{[part.partId]:{kind:'image',assetId:old.bgAssetId,
+    imageMapping:{sourceWidth:1,sourceHeight:1,crop:{x:0,y:0,width:1,height:1},exportScale:1}}}}];
+  oldActor.defaultSkinId=skinId;
+  oldActor.actions=[{id:actionId,name:'见蛇',kind:'layered',tracks:[{partId:part.partId,property:'transform.rotationDeg',
+    keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:500,value:50,interpolationToNext:'linear'},{timeMs:1000,value:100,interpolationToNext:'linear'}]}]}];
+  const stage=(fixture:typeof old)=>{
+    const project=new ShotService().create(fixture.sourceProject,{durationMs:2000,name:'试拍'});
+    const shotId=project.shots[0]!.id;
+    const placed=new LayerService().createFromAdaptiveCharacter(project,shotId,fixture.characterId,{x:400,y:300});
+    return {...placed,shotId};
+  };
+  const source=stage(old),target=stage(next);
+  let oldProject=upsertCharacterActionEvent(source.project,source.shotId,source.layer.id,{actionId,startMs:500,endMs:1500});
+  const voices=new DialogueService(),recording=await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+  const oldVoice=randomUUID();
+  await writeFile(path.join(old.sourceRoot,'assets','old-voice.wav'),recording);
+  oldProject=voices.create({...oldProject,assets:[...oldProject.assets,{id:oldVoice,kind:'audio',name:'旧录音',durationMs:250,
+    relativePath:'assets/old-voice.wav',mimeType:'audio/wav',sha256:sha256(recording)}]},
+    {shotId:source.shotId,characterId:oldActor.id,pointTimeMs:800,text:'旧台词'});
+  oldProject=voices.setTiming(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,startMs:800,endMs:1000});
+  oldProject=voices.bindAudio(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,assetId:oldVoice});
+
+  const event=oldProject.shots[0]!.timelineEvents.find(row=>row.type==='character-action')!;
+  await projects.save(old.sourceRoot,oldProject);
+  let live={project:(await projects.save(next.sourceRoot,target.project)).project,revision:0,openInstanceId:8,dirty:false};
+  const importer=new ProjectResourceImportService({projectService:projects,getCurrentProjectSnapshot:()=>live});
+  const series=createDesktopAutomationSeries({userData:await makeTempDir('panda-flashback-series-'),projectService:projects,
+    readLiveOpeningSnapshot:()=>live,selectFlashback:(...args)=>importer.selectSourceProject(...args)});
+  const send=async(command:DistributedOmitFlashback)=>{
+    const result=await series({name:'series.continuity',seriesId:'series',...command} as DesktopSeriesCommand);
+    if(!result.ok)throw Error(result.message);
+    return result.data;
+  };
+  await send({action:'link-episode',episode:{episodeId:'old',projectId:oldProject.id,projectRoot:old.sourceRoot,productionOrder:1,label:'第一集',story:{start:0,end:1000}}});
+  await send({action:'link-episode',episode:{episodeId:'new',projectId:live.project.id,projectRoot:next.sourceRoot,productionOrder:2,label:'第二集',story:{start:1000,end:2000}}});
+  const range={shotId:source.shotId,layerId:source.layer.id,eventId:event.id,startMs:750,endMs:1250};
+  await send({action:'save-resource',resource:{id:'snake',episodeId:'old',resourceId:actionId,kind:'character-action',
+    status:'unused-candidate',recordedBy:'作者',suitability:'见蛇',selection:range}});
+  const review=await send({action:'review-performance',resourceRecordId:'snake'});
+  await send({action:'approve-resource',resourceRecordId:'snake',expectedDefinitionHash:review.definitionHash as string,expectedPerformanceHash:review.performanceHash as string,
+    approval:{director:'作者',scope:{kind:'series'},note:'旧回忆',performance:{...range,usage:'example',purpose:'见蛇',conditions:'只借演员',reasonAuthor:'作者'}}});
+  const search={action:'search-performances',episodeId:'new',terms:['见蛇']} as const;
+  expect((await send({...search,terms:['见蛇'],storyTime:1500})).rows).toEqual([]);
+  const rows=(await send({...search,terms:['见蛇'],storyTime:500})).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
+  const occurrence=rows[0]?.source?.borrowOccurrence;
+  if(!occurrence)throw Error('approved locator missing');
+  const request={action:'prepare-flashback',episodeId:'new',occurrence} as const;
+  const prepared=await send(request);
+  expect(prepared).toMatchObject({sourceSkinName:'旧造型',sourceRange:{startMs:750,endMs:1250},items:[{supported:true}]});
+  const sourceFile=path.join(old.sourceRoot,'project.json');
+  const originalBytes=await readFile(sourceFile);
+  const scope=()=>({projectRoot:next.sourceRoot,project:live.project,baseRevision:live.revision,openInstanceId:live.openInstanceId});
+  const { ProjectResourceImportSelectionSchema }=await import('../../src/shared/project-resource-import-api');
+  const selection=ProjectResourceImportSelectionSchema.parse(prepared.selection);
+  const result=await importer.importResources({...scope(),sourceToken:prepared.sourceToken as string,resources:[selection],reuseIdenticalAssets:false});
+  expect(result.project.shots[0]).toEqual(live.project.shots[0]);
+  const flash=result.project.shots.at(-1)!;
+  expect(flash.id).not.toBe(source.shotId);
+  expect(flash.durationMs).toBe(500);
+  expect(flash.audioClips).toEqual([]);
+  expect(flash.timelineMarkers?.map(row=>row.name).join(' ')).toContain(event.id);
+  const copied=flash.layers[0]!, copiedActor=result.project.characters.find(row=>copied.source.kind==='character'&&row.id===copied.source.characterId);
+  if(copiedActor?.mode!=='adaptive-parts')throw Error('copied actor missing');
+  expect(copiedActor.id).not.toBe(nextActor.id);
+  expect(copiedActor.actions?.[0]).toMatchObject({tracks:[{keys:[{timeMs:0,value:25},{timeMs:250,value:50},{timeMs:500,value:75}]}]});
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  live={...live,project:result.project,revision:result.savedRevision};
+  const newEvent=flash.timelineEvents[0]!;
+  if(newEvent.type!=='character-action')throw Error('independent action missing');
+  let revised=resizeShotDurationNonDestructive(live.project,flash.id,1000).project;
+  revised=upsertCharacterActionEvent(revised,flash.id,copied.id,{actionId:newEvent.actionId,eventId:newEvent.id,startMs:250,endMs:1000});
+  const newVoice=randomUUID();
+  await writeFile(path.join(next.sourceRoot,'assets','new-voice.wav'),recording);
+  revised=voices.create({...revised,assets:[...revised.assets,{id:newVoice,kind:'audio',name:'新录音',durationMs:250,
+    relativePath:'assets/new-voice.wav',mimeType:'audio/wav',sha256:sha256(recording)}]},
+    {shotId:flash.id,characterId:copiedActor.id,pointTimeMs:500,text:'新台词'});
+  revised=voices.setTiming(revised,{shotId:flash.id,dialogueId:revised.shots.at(-1)!.dialogues[0]!.id,startMs:500,endMs:700});
+  revised=voices.bindAudio(revised,{shotId:flash.id,dialogueId:revised.shots.at(-1)!.dialogues[0]!.id,assetId:newVoice});
+  const reread=(await projects.save(next.sourceRoot,revised)).project;
+  live={...live,project:reread,revision:live.revision+1};
+  const reopened=(await projects.openReadOnly(next.sourceRoot)).project;
+  expect(reopened.shots).toEqual(live.project.shots);
+  expect(reopened.shots[0]).toEqual(result.project.shots[0]);
+  expect(reopened.shots.at(-1)?.timelineEvents[0]).toMatchObject({startMs:250,endMs:1000});
+  expect(reopened.shots.at(-1)?.dialogues[0]).toMatchObject({text:'新台词'});
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  expect(await readFile(path.join(old.sourceRoot,'assets','old-voice.wav'))).toEqual(recording);
+  await rename(path.join(old.sourceRoot,'assets/bg.png'),path.join(old.sourceRoot,'assets/bg.missing'));
+  const incomplete=await send(request);
+  expect(incomplete.items).toMatchObject([{supported:false,reason:expect.stringContaining('MountainBg')}]);
+  const actionOnly=await send({...request,currentCharacterId:nextActor.id});
+  expect(actionOnly.items).toMatchObject([{supported:true}]);
+  const partial=await importer.importResources({...scope(),sourceToken:actionOnly.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(actionOnly.selection)],reuseIdenticalAssets:false});
+  expect(partial.project.shots).toEqual(live.project.shots);
+  expect(partial.importedActions?.length).toBe(1);
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  live={...live,project:partial.project,revision:partial.savedRevision};
+  const borrowedId=partial.importedActions![0]!.actionId;
+  const borrowed=live.project.characters.find(row=>row.id===nextActor.id)?.actions?.find(row=>row.id===borrowedId);
+  const sourceOccurrence={seriesId:'series',resourceRecordId:'snake',...range};
+  expect(borrowed).toMatchObject({captureSource:{projectId:oldProject.id,shotId:source.shotId,layerId:source.layer.id,startFrame:18,endFrame:30},
+    borrowedAction:{sourceActionId:actionId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  const extra=new ShotService().create(live.project,{name:'现时造型的回忆动作例外',durationMs:800});
+  const extraId=extra.shots.at(-1)!.id;
+  const placed=new LayerService().createFromAdaptiveCharacter(extra,extraId,nextActor.id,{x:440,y:300});
+  const used=upsertCharacterActionEvent(placed.project,extraId,placed.layer.id,{actionId:borrowedId,startMs:0,endMs:500});
+  const usedEvent=used.shots.at(-1)!.timelineEvents[0]!;
+  live={...live,project:(await projects.save(next.sourceRoot,used)).project,revision:live.revision+1};
+  expect((await projects.openReadOnly(next.sourceRoot)).project.characters.find(row=>row.id===nextActor.id)?.actions?.find(row=>row.id===borrowedId))
+    .toMatchObject({borrowedAction:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  expect(await send({action:'locate-resource',resourceRecordId:'snake',target:{episodeId:'new',characterId:nextActor.id}}))
+    .toMatchObject({target:{status:'placed',actions:[{actionId:borrowedId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}]}});
+  expect(await send({action:'record-resource-use',resourceRecordId:'snake',use:{episodeId:'new',shotId:extraId,layerId:placed.layer.id,eventId:usedEvent.id}}))
+    .toMatchObject({status:'recorded',use:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  const pending=await send({...request,currentCharacterId:nextActor.id});
+  await send({action:'withdraw-approval',resourceRecordId:'snake'});
+  await expect(importer.importResources({...scope(),sourceToken:pending.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(pending.selection)],reuseIdenticalAssets:false})).rejects.toThrow('不再获准');
+});
+type DistributedOmitFlashback=DesktopSeriesCommand extends infer C?C extends DesktopSeriesCommand?Omit<C,'name'|'seriesId'>:never:never;

@@ -1,3 +1,6 @@
+import type { ProjectResourceImportSelection } from '../../shared/project-resource-import-api';
+import { commitCrossProjectResourceImport } from '../features/assets/projectResourceImportFlow';
+import { editorProjectStore } from '../stores/EditorProjectStore';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { DesktopSeriesCommand, SeriesPerformanceSearchRow, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { Button } from '../ui';
@@ -10,6 +13,9 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; permissionEpoch: number;
   onSourceInvalidated(): void;
 }) {
+  const [receiver,setReceiver]=useState('');
+  const [storyTime,setStoryTime]=useState('');
+  const [flashback,setFlashback]=useState<{sourceToken:string;shotId:string;selection:ProjectResourceImportSelection;sourceEpisode:string;sourceSkinName:string;sourceRange:{startMs:number;endMs:number};note:string;items:{supported:boolean;reason?:string}[]}>();
   const [input, setInput] = useState('');
   const [result, setResult] = useState<Result>();
   const [still, setStill] = useState<{ png: string; label: string }>();
@@ -17,16 +23,19 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   const [error, setError] = useState('');
   const request = useRef(0);
   useLayoutEffect(() => {
-    setResult(undefined); setStill(undefined); setBusy(false); setError('');
+    setResult(undefined); setStill(undefined); setFlashback(undefined); setBusy(false); setError('');
     return () => { request.current += 1; };
   }, [permissionEpoch]);
   const terms = input.split(/[,，\s]+/u).map(word => word.trim()).filter(Boolean);
   const base = { name: 'series.continuity', seriesId, episodeId } as const;
+  const story=storyTime.trim() ? Number(storyTime) : undefined;
+  const storyValid=story===undefined || Number.isSafeInteger(story) && story>=0;
+  const storyFilter=story===undefined?{}:{storyTime:story};
 
-  async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' }>,
+  async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' | 'prepare-flashback' }>,
     label?: string) {
     const serial = ++request.current;
-    setBusy(true); setError(''); setStill(undefined);
+    setBusy(true); setError(''); setStill(undefined); setFlashback(undefined);
     if (command.action === 'search-performances') setResult(undefined);
     try {
       const response = await window.pandaStage.project.seriesPerformance({ editor, command });
@@ -41,18 +50,38 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
         return;
       }
       if (command.action === 'search-performances') setResult(response.data as Result);
+      else if (command.action==='prepare-flashback') setFlashback(response.data as typeof flashback);
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (serial === request.current) setBusy(false); }
   }
 
+  async function applyFlashback(){
+    const active=flashback,live=editorProjectStore.getSnapshot();
+    if(!active || !live || live.project.id!==editor.projectId || live.revision!==editor.revision ||
+      editorProjectStore.getProjectInstanceId()!==editor.openInstanceId)return;
+    const serial=++request.current;
+    setBusy(true);setError('');
+    try{
+      const result=await commitCrossProjectResourceImport({sourceToken:active.sourceToken,resources:[active.selection],
+        reuseIdenticalAssets:false,historyLabel:'独立回忆镜头'});
+      if(serial!==request.current)return;
+      if(!result.ok){setError(result.message);return;}
+      setFlashback(undefined);onSourceInvalidated();
+    }catch(error){if(serial===request.current)setError(error instanceof Error?error.message:'回忆导入失败。');}
+    finally{if(serial===request.current)setBusy(false);}
+  }
+
+  const availableReceivers=editorProjectStore.getSnapshot()?.project.characters.filter(row=>row.mode==='adaptive-parts')??[];
   return <details>
     <summary>按剧情用途或角色找回已获准表演</summary>
-    <form onSubmit={event => { event.preventDefault(); if (!busy && terms.length > 0 && terms.length <= 6)
-      void run({ ...base, action: 'search-performances', terms }); }}>
+    <form onSubmit={event => { event.preventDefault(); if (!busy && storyValid && terms.length > 0 && terms.length <= 6)
+      void run({ ...base, action: 'search-performances', terms, ...storyFilter }); }}>
       <label>剧情用途或角色<input maxLength={256} placeholder="如：五湖，见蛇" disabled={busy} value={input}
-        onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined); }}/></label>
-      <Button type="submit" disabled={busy || terms.length === 0 || terms.length > 6}>查找获准旧作</Button>
+        onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined);setFlashback(undefined); }}/></label>
+      <label>剧情时点（可选）<input type="number" min={0} value={storyTime} disabled={busy}
+        onChange={event=>{setStoryTime(event.target.value);setResult(undefined);setStill(undefined);setFlashback(undefined);}} /></label>
+      <Button type="submit" disabled={busy || !storyValid || terms.length === 0 || terms.length > 6}>查找获准旧作</Button>
     </form>
     {result && !result.rows.length && <p>没有找到可显示的记录。可改用剧情用途、角色名或其他说法查找。</p>}
     {result?.nextSourceOffset != null && <p>本次只核对一批作品，还有其他来源。</p>}
@@ -65,11 +94,19 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       const conditions = [heading, reason].includes(row.conditions.trim()) ? '' : row.conditions.trim();
       const label = source && source.actorName + ' · ' + source.layerName + ' · ' + source.shotName;
       return <li key={JSON.stringify([row.sourceEpisodeId, row.resourceRecordId, row.scope, context?.occurrence.token])}>
-        <p>{row.episodeLabel} · {heading || '已认可表演'} · {scopeLabels[row.scope]} · {statuses[row.status]}</p>
+        <p>{row.episodeLabel} {row.story && `（剧情 ${row.story.start}–${row.story.end}）`} · {heading || '已认可表演'} · {scopeLabels[row.scope]} · {statuses[row.status]}</p>
         {row.status !== 'verified' ? <p>仅保留获准理由，例片不能借。</p> :
           (reason || conditions) && <p>{[reason, conditions && ('适用条件：' + conditions)].filter(Boolean).join(' · ')}</p>}
         {source && <><p>{label} · {source.actionName} · {source.startMs}–{source.endMs} ms
           {source.identities.length === 1 ? ` · 系列角色：${source.identities[0]!.label}` : ''}</p>
+          {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <Button variant="secondary" disabled={busy}
+            onClick={()=>void run({...base,action:'prepare-flashback',occurrence:source.borrowOccurrence!})}>借这段旧造型和动作拍回忆</Button>}
+          {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <div>
+            <label>保留现时造型，仅借动作至<select value={receiver} disabled={busy} onChange={event=>setReceiver(event.target.value)}>
+              <option value="">选择本集角色</option>{availableReceivers.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+            <Button variant="secondary" disabled={busy || !receiver} onClick={()=>void run({...base,action:'prepare-flashback',
+              occurrence:source.borrowOccurrence!,currentCharacterId:receiver})}>仅借动作（保留现时衣服）</Button>
+          </div>}
           <p>区间内本角色有 {source.expressionEventCount} 个表情事件。</p>
           {context ? <>
             <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；
@@ -82,9 +119,16 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       </li>;
     })}</ul>}
     {result?.nextOffset != null && <Button variant="secondary" disabled={busy}
-      onClick={() => void run({ ...base, action: 'search-performances', terms, offset: result.nextOffset!, sourceOffset: result.sourceOffset })}>下一页</Button>}
+      onClick={() => void run({ ...base, action: 'search-performances', terms, ...storyFilter, offset: result.nextOffset!, sourceOffset: result.sourceOffset })}>下一页</Button>}
     {result?.nextSourceOffset != null && <Button variant="secondary" disabled={busy}
-      onClick={() => void run({ ...base, action: 'search-performances', terms, sourceOffset: result.nextSourceOffset! })}>继续查下一批作品</Button>}
+      onClick={() => void run({ ...base, action: 'search-performances', terms, ...storyFilter, sourceOffset: result.nextSourceOffset! })}>继续查下一批作品</Button>}
+    {flashback && <section aria-label="回忆新镜确认">
+      <p>来源：{flashback.sourceEpisode} · {flashback.sourceSkinName} · {flashback.sourceRange.startMs}–{flashback.sourceRange.endMs}ms</p>
+      <p>{flashback.note}</p>
+      {flashback.items.filter(row=>!row.supported).map((row,index)=><p key={index}>{row.reason}</p>)}
+      <Button disabled={busy || !flashback.items.some(row=>row.supported)} onClick={()=>void applyFlashback()}>{flashback.selection.kind==='whole-shot'?'确认独立新镜':'确认只借动作'}</Button>
+      <Button disabled={busy} variant="secondary" onClick={()=>setFlashback(undefined)}>取消</Button>
+    </section>}
     {still && <figure><img src={still.png} alt={still.label} width={384}/><figcaption>{still.label}</figcaption></figure>}
   </details>;
 }

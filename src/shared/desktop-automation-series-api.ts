@@ -1,3 +1,4 @@
+import { BorrowedActionOccurrenceSchema } from '../domain/models/character';
 import { SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate } from './series-assembly-api';
 import { z } from 'zod';
 import { CharacterActionEventSchema } from '../domain/models/character-performance-event';
@@ -100,7 +101,7 @@ const savedUse = useTarget.extend({
   startMs: clock, endMs: clock, projectId: id, actionId: id, definitionHash,
   characterId: id.optional(), adaptation: z.enum(['as-imported', 'modified']).optional(),
   sourceProjectId: id.optional(), sourceCharacterId: id.optional(), sourceActionId: id.optional(),
-  sourceDefinitionHash: definitionHash.optional(), sourceProjectUpdatedAt: z.string().optional(),
+  sourceDefinitionHash: definitionHash.optional(), sourceOccurrence: BorrowedActionOccurrenceSchema.optional(), sourceProjectUpdatedAt: z.string().optional(),
 });
 const performanceSelection = z.strictObject({
   shotId: id, layerId: id, eventId: id, startMs: clock, endMs: clock,
@@ -206,10 +207,12 @@ const observeHistory = z.strictObject({ ...base, action: z.literal('observe-hist
 // resource name is never a substitute for its saved occurrence/version.
 const performanceLookup = { ...base, episodeId: id };
 const searchPerformances = z.strictObject({ ...performanceLookup, action: z.literal('search-performances'),
-  terms: z.array(label).min(1).max(6), offset: clock.max(100_000).optional(), sourceOffset: clock.max(100_000).optional() });
+  terms: z.array(label).min(1).max(6), offset: clock.max(100_000).optional(), sourceOffset: clock.max(100_000).optional(), storyTime: clock.optional() });
 const performanceLocator = z.strictObject({ sourceEpisodeId: id, resourceRecordId: id,
   shotId: id, layerId: id, eventId: id, startMs: clock, endMs: clock, token: reviewHash })
   .refine(item => item.startMs < item.endMs, 'Expected a nonempty saved occurrence.');
+const prepareFlashback = z.strictObject({ ...performanceLookup, action: z.literal('prepare-flashback'),
+  occurrence: performanceLocator, currentCharacterId: z.uuid().optional() });
 const observePerformance = z.strictObject({ ...performanceLookup, action: z.literal('observe-performance'),
   occurrence: performanceLocator, timeMs: clock, jobId: z.uuid() });
 export type SeriesPerformanceSearchRow = {
@@ -217,9 +220,10 @@ export type SeriesPerformanceSearchRow = {
   purpose: string; reason: string; conditions: string; sourceRecordedAt: string;
   status: 'verified' | 'stale' | 'unavailable' | 'mismatched';
   scope: 'series' | 'work';
+  story?: { start: number; end: number };
   source?: { currentSavedAt: string; shotName: string; actorName: string; layerName: string; characterId: string; actionName: string;
     identities: { identityId: string; label: string }[];
-    expressionEventCount: number; startMs: number; endMs: number;
+    expressionEventCount: number; startMs: number; endMs: number; borrowOccurrence?: z.infer<typeof performanceLocator>;
     context?: { manualCameraAtStart: { centerX: number; centerY: number; zoom: number; rotationDeg?: number };
       authoredAudio: { clipId: string; name: string; role: string; muted: boolean }[];
       occurrence: z.infer<typeof performanceLocator> }; };
@@ -242,7 +246,7 @@ const query = z.strictObject({
   limit: z.number().int().min(1).max(24).optional(), retainedOffset: clock.optional(),
 }).refine(row => !(row.openingSession || row.openingGoal || row.continuityIntent) || Boolean(row.episodeId && row.openingShotId),
   'Opening context requires an explicit episode and Shot.');
-export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, locateResource, assetReferences, query, rejectStyleSuggestion, prepareHandoff, previewHandoff, ...voiceActions]);
+export const DesktopSeriesCommandSchema = z.discriminatedUnion('action', [SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate, link, bind, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, record, capture, withdraw, saveResource, withdrawResource, recordUse, reviewPerformance, approve, withdrawApproval, setRecommendationExclusion, previewRemoval, clearPerformance, projectContext, locateEvidence, observeEvidence, observeHistory, searchPerformances, observePerformance, prepareFlashback, locateResource, assetReferences, query, rejectStyleSuggestion, prepareHandoff, previewHandoff, ...voiceActions]);
 export type DesktopSeriesCommand = z.infer<typeof DesktopSeriesCommandSchema>;
 
 // The trusted workbench exposes only continuity operations needed for performance review.
@@ -260,7 +264,7 @@ const workbenchExclude = z.strictObject({ ...base, action: z.literal('exclude-re
 export const WorkbenchPerformanceCommandSchema = z.union([
   SeriesAssemblyInspect, SeriesAssemblySave, SeriesAssemblyList, SeriesAssemblyWithdraw, SeriesAssemblyObserve, SeriesAssemblyLocate,
   projectContext, identityList, bindAppearance, previewIdentitySplit, applyIdentitySplit, resolveIdentityFact, workbenchSave, recordUse, reviewPerformance, approve, withdrawApproval, workbenchExclude,
-  previewRemoval, clearPerformance, workbenchQuery, rejectStyleSuggestion, searchPerformances, observePerformance, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
+  previewRemoval, clearPerformance, workbenchQuery, rejectStyleSuggestion, searchPerformances, observePerformance, prepareFlashback, prepareHandoff, previewHandoff, ...voiceActions, WorkbenchVoiceAuditionSchema,
 ]);
 export const WorkbenchPerformanceScopeSchema = z.strictObject({
   projectRoot: z.string().min(1).max(4096), projectId: z.uuid(), openInstanceId: clock, revision: clock, episodeId: id.optional(),

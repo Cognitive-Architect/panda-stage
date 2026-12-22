@@ -1,4 +1,8 @@
+import { actionBindingHash, actionDefinitionHash, borrowedActionContentHash } from '../../domain/services/BorrowedCharacterAction';
+import { characterActionSourceFrameIndexForTimeMs } from '../../domain/character-action-source-time';
+import type { BorrowedActionOccurrence } from '../../domain/models/character';
 import { reviewedLibraryProjectDigest } from './resource-library-review-seal';
+import { assertLibraryImageTransfer } from '../../domain/services/PartSourceEvidenceService';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { applyResourceLibraryCharacterSync, previewResourceLibraryCharacterSync, type ResourceLibrarySyncContext } from '../../domain/services/ResourceLibraryCharacterSync';
 import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
@@ -150,6 +154,7 @@ interface SelectionSession {
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
   appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
+  historicalFlashback?: { original: Project; projection: Project; selection: ProjectResourceImportSelection; occurrence: BorrowedActionOccurrence; authorize(): Promise<boolean> };
   library?: { entryId: string; versionId: string; characterId: string; reviewedDigest?: string; mode?: ResourceLibraryMode; nativeUpgrade?: { installationId: string; recommendation: ProjectResourceImportSelection }; resource?: { kind: ResourceLibraryResourceKind; id: string }; sync?: { installedCharacterId: string; previous: Project; context?: ResourceLibrarySyncContext } };
 }
 
@@ -237,6 +242,7 @@ export class ProjectResourceImportService {
     includeActions = false,
     includeWholeShots = false,
     library?: SelectionSession['library'],
+    historicalFlashback?: SelectionSession['historicalFlashback'],
   ): Promise<ProjectResourceImportChooseResponse> {
     const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
     const targetRoot = this.pathService.resolve(request.projectRoot);
@@ -287,10 +293,27 @@ export class ProjectResourceImportService {
       );
     }
 
+    if (historicalFlashback) {
+      if (!projectsEqual(sourceProject,historicalFlashback.original) || !await historicalFlashback.authorize())
+        throw this.error('PROJECT_RESOURCE_SELECTION_STALE', targetRoot, '回忆来源已变或不再获准。');
+      sourceProject=historicalFlashback.projection;
+    }
     const options = buildProjectResourceImportCatalog(
       sourceProject, target.project, includeActions, includeWholeShots,
-    ).filter(item => library?.resource ? item.kind === library.resource.kind && item.id === library.resource.id
+    ).filter(item => historicalFlashback ? item.kind === historicalFlashback.selection.kind && item.id === historicalFlashback.selection.id : library?.resource ? item.kind === library.resource.kind && item.id === library.resource.id
       : !library?.sync || item.kind === 'character' && item.id === library.characterId);
+    if (historicalFlashback) {
+      const closure=collectProjectResourceClosure(sourceProject,[historicalFlashback.selection]);
+      const missing:string[]=[...closure.issues];
+      if(closure.assets.length>256)missing.push('回忆造型依赖过多，请缩小片段。');
+      else for(const asset of closure.assets){
+        try{await this.preflightSourceAssets(sourceRoot,[asset],targetRoot);}
+        catch{missing.push(`${asset.name}：缺失、损坏或版本不符`);}
+      }
+      try{assertLibraryImageTransfer(historicalFlashback.original,closure.assets);}catch(error){missing.push(error instanceof Error?error.message:'旧造型转交受限。');}
+      if(missing.length)for(const option of options){option.supported=false;option.reason=missing.slice(0,10).join('；').slice(0,500);}
+      if(!await historicalFlashback.authorize())throw this.error('PROJECT_RESOURCE_SELECTION_STALE',targetRoot,'回忆来源许可已变。');
+    }
     this.pruneSelections();
     while (this.selections.size >= MAX_ACTIVE_SELECTIONS) {
       const oldest = this.selections.keys().next().value;
@@ -333,6 +356,7 @@ export class ProjectResourceImportService {
       sourceProject,
       sourceProjectName: sourceProject.name,
       ...(library ? { library } : {}),
+      ...(historicalFlashback ? { historicalFlashback } : {}),
       options,
       ...(request.forAppearance ? { appearanceImages, appearanceRigs } : {}),
     };
@@ -379,7 +403,7 @@ export class ProjectResourceImportService {
       return source;
     }
     const session = this.getSelection(sourceToken);
-    if (!session || session.appearanceImages || session.library || !this.pathService.same(session.targetRoot, root)) {
+    if (!session || session.appearanceImages || session.library || session.historicalFlashback || !this.pathService.same(session.targetRoot, root)) {
       throw new Error('摄影来源选择已失效，请重新选择原工程。');
     }
     this.assertTargetSnapshot(root, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
@@ -395,7 +419,7 @@ export class ProjectResourceImportService {
     const target = this.pathService.resolve(request.projectRoot);
     const session = this.getSelection(request.sourceToken);
     const unavailable = (message: string): ProjectResourceImportVisualResponse => ({ ok: false, message });
-    if (!session || session.appearanceImages || !this.pathService.same(session.targetRoot, target)) {
+    if (!session || session.appearanceImages || session.historicalFlashback || !this.pathService.same(session.targetRoot, target)) {
       return unavailable('来源选择已失效，请重新选择。');
     }
     this.assertTargetSnapshot(target, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
@@ -631,6 +655,10 @@ export class ProjectResourceImportService {
         session.library.sync.previous, session.sourceProject, session.library.sync.context);
       if (preview.mode !== 'follow') throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '只有跟随来源的角色可以同步。');
     }
+    if (session.historicalFlashback) {
+      this.resolveSelection(session, request.resources);
+      if (request.reuseDefinitions?.length) throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', targetRoot, '回忆镜头须独立复制角色与动作。');
+    }
     const plan = buildProjectResourceImportPreview(
       session.sourceProject,
       target.project,
@@ -638,7 +666,7 @@ export class ProjectResourceImportService {
       request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character'),
       request.reuseDefinitions ?? [],
       (source, candidate) => canShareAssetIdentity(target.project, session.sourceProject, session.library, source, candidate),
-      !session.library && request.resources.length === 1 && request.resources[0]?.kind === 'character-action',
+      !session.library && !session.historicalFlashback && request.resources.length === 1 && request.resources[0]?.kind === 'character-action',
     );
     return ProjectResourceImportPreviewResponseSchema.parse({
       ok: true,
@@ -701,7 +729,9 @@ export class ProjectResourceImportService {
         { cause: error },
       );
     }
-    if (!projectsEqual(latestSource, session.sourceProject)) {
+    if (session.historicalFlashback && (!await session.historicalFlashback.authorize() || request.reuseDefinitions?.length))
+      throw this.error('PROJECT_RESOURCE_SELECTION_STALE',targetRoot,'回忆来源不再获准，或试图共用当前造型。');
+    if (!projectsEqual(latestSource, session.historicalFlashback?.original ?? session.sourceProject)) {
       throw this.error(
         'PROJECT_RESOURCE_SELECTION_STALE',
         targetRoot,
@@ -722,6 +752,7 @@ export class ProjectResourceImportService {
         closure.issues.slice(0, 6).join('；'),
       );
     }
+    if(session.historicalFlashback)assertLibraryImageTransfer(session.historicalFlashback.original,closure.assets);
     const preflight = await this.preflightSourceAssets(
       session.sourceRoot,
       closure.assets,
@@ -931,9 +962,36 @@ export class ProjectResourceImportService {
             reusedAnimations: reusePlan.reusedAnimations,
             reusedCharacters: reusePlan.reusedCharacters,
             selections: selected,
-            trackBorrowedActions: !session.library && selected.length === 1 && selected[0]?.kind === 'character-action',
+            trackBorrowedActions: !session.library && !session.historicalFlashback && selected.length === 1 && selected[0]?.kind === 'character-action',
           });
 
+          // The generic borrower fingerprints the imported definition. This
+          // is a deliberately cropped definition, so stamp the actual approved
+          // source from the trusted original snapshot and its exact occurrence.
+          const historical=session.historicalFlashback;
+          if(historical?.selection.kind==='character-action'){
+            const selection=historical.selection;
+            const owner=historical.original.characters.find(row=>row.actions?.some(action=>action.id===selection.id));
+            const originalAction=owner?.actions?.find(row=>row.id===selection.id);
+            const imported=candidate.importedActions?.find(row=>row.sourceId===selection.id);
+            if(!owner || !originalAction || !imported || imported.reused || !selection.actionTarget)
+              throw new Error('无法核对独立旧动作的真实来源。');
+            const binding=selection.actionTarget;
+            candidate.project=ProjectSchema.parse({...candidate.project,characters:candidate.project.characters.map(actor=>
+              actor.id!==imported.characterId?actor:{...actor,actions:actor.actions?.map(action=>{
+                if(action.id!==imported.actionId)return action;
+                if(!('kind' in action))throw new Error('回忆动作必须保留原生分件轨。');
+                const captured={...action,captureSource:{projectId:historical.original.id,shotId:historical.occurrence.shotId,
+                  layerId:historical.occurrence.layerId,mode:'range' as const,
+                  startFrame:characterActionSourceFrameIndexForTimeMs(historical.occurrence.startMs),
+                  endFrame:characterActionSourceFrameIndexForTimeMs(historical.occurrence.endMs)}};
+                return {...captured,borrowedAction:{sourceProjectId:historical.original.id,sourceCharacterId:owner.id,sourceActionId:originalAction.id,
+                  sourceProjectUpdatedAt:historical.original.updatedAt,sourceDefinitionHash:actionDefinitionHash(originalAction),
+                  sourceOccurrence:historical.occurrence,targetProjectId:current.project.id,targetCharacterId:actor.id,targetActionId:action.id,
+                  bindingHash:actionBindingHash(binding.partMap,binding.boneMap??{}),importedContentHash:borrowedActionContentHash(captured),
+                }};
+              })})});
+          }
           let syncFiles: Set<string> | undefined;
           if (session.library?.sync) {
             const stagedCharacter = candidate.importedCharacters[0];
@@ -1015,6 +1073,8 @@ export class ProjectResourceImportService {
             }
           }
 
+          if (session.historicalFlashback && !await session.historicalFlashback.authorize())
+            throw this.error('PROJECT_RESOURCE_SELECTION_STALE', targetRoot, '保存前回忆来源已变或不再获准。');
           const savedRevision = request.baseRevision + 1;
           const document = await transaction.save(
             candidate.project,
@@ -1063,7 +1123,7 @@ export class ProjectResourceImportService {
       );
       this.selections.delete(request.sourceToken);
       // Failure to renew browsing cannot turn a committed write into an apply failure.
-      const continuation = request.continueSource
+      const continuation = request.continueSource && !session.historicalFlashback
         ? await this.continueSelection(session, operation).catch(() => undefined) : undefined;
       return continuation ? { ...operation, continuation } : operation;
     } catch (error) {
@@ -1118,6 +1178,9 @@ export class ProjectResourceImportService {
         `一次最多选择 ${MAX_SELECTIONS} 项。`,
       );
     }
+    if (session.historicalFlashback && (selections.length !== 1 ||
+      JSON.stringify(selections[0]) !== JSON.stringify(session.historicalFlashback.selection)))
+      throw this.error('PROJECT_RESOURCE_SELECTION_UNSUPPORTED', session.targetRoot, '只可导入已核对的独立回忆新镜。');
     const optionByKey = new Map(
       session.options.map((option) => [resourceKey(option), option]),
     );
