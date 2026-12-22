@@ -6,6 +6,7 @@ import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccu
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
+import { AnimatedContactComparisonControls } from './AnimatedContactComparisonControls';
 import { ComicBeatControls } from './ComicBeatControls';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
@@ -629,6 +630,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
       if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
     }} />
+    {currentProject?.id === projectId && <AnimatedContactComparisonControls key={shot.id} project={currentProject} shot={shot}
+      currentTimeMs={currentTimeMs} disabled={!visible || pending} />}
     <div className="rehearsal-workbench-edit">
       <label>试演对象 <select value={dialogueId} onChange={e => {
         setDialogueId(e.target.value);
