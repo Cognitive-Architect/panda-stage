@@ -8,14 +8,23 @@ import { Button } from '../ui';
 const statuses = { verified: '可核对', stale: '来源内容已变化', unavailable: '本机读不到原件', mismatched: '原工程身份不符' } as const;
 const scopeLabels = { series: '本系列', work: '仅本集' } as const;
 type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
+type Flashback = {sourceToken:string;shotId:string;selection:ProjectResourceImportSelection;sourceEpisode:string;sourceSkinName:string;sourceRange:{startMs:number;endMs:number};note:string;items:{supported:boolean;reason?:string}[]};
 
 export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch, onSourceInvalidated }: {
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; permissionEpoch: number;
   onSourceInvalidated(): void;
 }) {
   const [receiver,setReceiver]=useState('');
+  // A receiver change takes effect for pending callbacks before React renders the new selection.
+  const receiverChoice=useRef({id:'',version:0});
+  function chooseReceiver(id:string) {
+    if (receiverChoice.current.id===id) return;
+    receiverChoice.current={id,version:receiverChoice.current.version+1};
+    setReceiver(id);
+    setFlashback(current=>current?.selection.kind==='character-action'?undefined:current);
+  }
   const [storyTime,setStoryTime]=useState('');
-  const [flashback,setFlashback]=useState<{sourceToken:string;shotId:string;selection:ProjectResourceImportSelection;sourceEpisode:string;sourceSkinName:string;sourceRange:{startMs:number;endMs:number};note:string;items:{supported:boolean;reason?:string}[]}>();
+  const [flashback,setFlashback]=useState<Flashback & {receiverVersion?:number}>();
   const [input, setInput] = useState('');
   const [result, setResult] = useState<Result>();
   const [still, setStill] = useState<{ png: string; label: string }>();
@@ -34,6 +43,8 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
 
   async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' | 'prepare-flashback' }>,
     label?: string) {
+    const target=command.action==='prepare-flashback' && command.currentCharacterId ? receiverChoice.current : undefined;
+    if (target && command.action==='prepare-flashback' && target.id!==command.currentCharacterId) return;
     const serial = ++request.current;
     setBusy(true); setError(''); setStill(undefined); setFlashback(undefined);
     if (command.action === 'search-performances') setResult(undefined);
@@ -50,7 +61,16 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
         return;
       }
       if (command.action === 'search-performances') setResult(response.data as Result);
-      else if (command.action==='prepare-flashback') setFlashback(response.data as typeof flashback);
+      else if (command.action==='prepare-flashback') {
+        const prepared=response.data as Flashback;
+        if (target) {
+          if (target!==receiverChoice.current) return;
+          if (prepared.selection.kind!=='character-action' || prepared.selection.actionTarget?.characterId!==target.id) {
+            setError('接收角色已变化，请重新准备仅借动作。'); return;
+          }
+          setFlashback({...prepared,receiverVersion:target.version});
+        } else setFlashback(prepared);
+      }
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (serial === request.current) setBusy(false); }
@@ -60,6 +80,12 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
     const active=flashback,live=editorProjectStore.getSnapshot();
     if(!active || !live || live.project.id!==editor.projectId || live.revision!==editor.revision ||
       editorProjectStore.getProjectInstanceId()!==editor.openInstanceId)return;
+    if (active.selection.kind==='character-action' &&
+        (active.receiverVersion!==receiverChoice.current.version ||
+          active.selection.actionTarget?.characterId!==receiverChoice.current.id ||
+          !live.project.characters.some(row=>row.id===receiverChoice.current.id && row.mode==='adaptive-parts'))) {
+      setFlashback(undefined);setError('接收角色已变化，请重新准备仅借动作。');return;
+    }
     const serial=++request.current;
     setBusy(true);setError('');
     try{
@@ -102,7 +128,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
           {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <Button variant="secondary" disabled={busy}
             onClick={()=>void run({...base,action:'prepare-flashback',occurrence:source.borrowOccurrence!})}>借这段旧造型和动作拍回忆</Button>}
           {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <div>
-            <label>保留现时造型，仅借动作至<select value={receiver} disabled={busy} onChange={event=>setReceiver(event.target.value)}>
+            <label>保留现时造型，仅借动作至<select value={receiver} disabled={busy} onChange={event=>chooseReceiver(event.target.value)}>
               <option value="">选择本集角色</option>{availableReceivers.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
             <Button variant="secondary" disabled={busy || !receiver} onClick={()=>void run({...base,action:'prepare-flashback',
               occurrence:source.borrowOccurrence!,currentCharacterId:receiver})}>仅借动作（保留现时衣服）</Button>
