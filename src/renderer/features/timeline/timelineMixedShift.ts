@@ -323,7 +323,7 @@ export function previewMiddleBeat(project: Project, shotId: string, items: reado
     if (!layer || !track) throw new Error('选中的关键姿势已变化。');
     const selected = new Set(moves.filter(row => row.key.layerId === key.layerId && row.key.property === key.property &&
       sameAnimationTarget(row.key.target, key.target)).map(row => row.key.timeMs));
-    const left = track.keys.findLast(row => row.timeMs < key.timeMs && !selected.has(row.timeMs));
+    const left = [...track.keys].reverse().find(row => row.timeMs < key.timeMs && !selected.has(row.timeMs));
     const right = track.keys.find(row => row.timeMs > key.timeMs && !selected.has(row.timeMs));
     if (!left || !right) throw new Error('中间姿势的两侧需要已有固定关键帧。可继续使用普通整体平移。');
     if (toTimeMs <= left.timeMs || toTimeMs >= right.timeMs) throw new Error('中间姿势会越过固定关键帧；请减小移动量。');

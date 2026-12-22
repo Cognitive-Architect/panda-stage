@@ -15,7 +15,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
 }) {
   const line = snapshot.project.shots.find(row => row.id === shotId)?.dialogues.find(row => row.id === dialogueId);
   const oldAssetId = snapshot.project.shots.find(row => row.id === shotId)?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
-  const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && row.sha256 && row.durationMs && row.metadata?.status !== 'error');
+  const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && Boolean(row.sha256) && Boolean(row.durationMs) && row.metadata?.status !== 'error');
   const [assetId, chooseAsset] = useState('');
   const [cropStart, setCropStart] = useState('0');
   const [cropEnd, setCropEnd] = useState('');
