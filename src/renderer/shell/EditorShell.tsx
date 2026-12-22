@@ -164,6 +164,7 @@ import type { WorkbenchPanel } from './editorWorkbenchLayout';
 import { EditorWorkbench, type WorkbenchControls } from './EditorWorkbench';
 import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
 import { useEditorPlayback } from './useEditorPlayback';
+import { ExportForegroundPlaybackProvider } from './exportForegroundPlayback';
 import { TimelineDock } from '../features/timeline/TimelineDock';
 import { DockedAnimationCurve } from '../features/timeline/DockedAnimationCurve';
 import { CharacterFloatHost, type FloatingCharacterMode } from '../features/characters/characterFloatHost';
@@ -4640,7 +4641,10 @@ export function EditorShell(): React.JSX.Element {
     <LayerEffectPreviewDispatch.Provider value={setLayerEffectPreview}>
       <LayerEffectPreviewContext.Provider value={layerEffectPreview}>
         <AnimationCurveDraftDispatch.Provider value={setAnimationCurveDraft}>
-          <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
+          <ExportForegroundPlaybackProvider projectRoot={projectSnapshot?.projectRoot} projectId={projectSnapshot?.project.id}
+            openInstanceId={openInstanceId} editorPlaybackActive={editorPlaybackActive}>
+            <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
+          </ExportForegroundPlaybackProvider>
         </AnimationCurveDraftDispatch.Provider>
       </LayerEffectPreviewContext.Provider>
     </LayerEffectPreviewDispatch.Provider>

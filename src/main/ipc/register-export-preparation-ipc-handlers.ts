@@ -19,7 +19,7 @@ interface ExportPreparationIpcDependencies {
   service: ExportPreparationService;
   resources?: {
     getCurrentProjectSnapshot: ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
-    idle: Pick<IdleRenderService, 'command'>;
+    idle: Pick<IdleRenderService, 'command' | 'setForeground'>;
     exporter: Pick<ExportService, 'manageExportCache' | 'setDrawingMode'>;
   };
   queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -50,10 +50,17 @@ export function registerExportPreparationIpcHandlers(
       if (request.operation === 'drawing') return contract.response.parse({
         kind: 'drawing', accepted: resources.exporter.setDrawingMode(request.jobId, request.mode),
       });
-      const { projectRoot: root, projectId, openInstanceId: instanceId, revision } = request.context;
+      const { projectRoot: root, projectId, openInstanceId: instanceId } = request.context;
       const current = resources.getCurrentProjectSnapshot(root);
-      if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId ||
-          current.revision !== revision) return error('STALE');
+      if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId) return error('STALE');
+      // Playback is an advisory hold on the same open instance, not a
+      // revision-dependent edit. An edit while playing must not lose the hold.
+      if (request.operation === 'foreground') {
+        resources.idle.setForeground({ root, projectId, instanceId }, request.active);
+        return contract.response.parse({ kind: 'foreground', accepted: true });
+      }
+      const { revision } = request.context;
+      if (current.revision !== revision) return error('STALE');
       if (request.operation === 'idle') {
         const data = resources.idle.command({ root, projectId, instanceId, revision }, request.action);
         return contract.response.parse({ kind: 'idle', data });

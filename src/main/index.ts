@@ -254,9 +254,11 @@ async function createApplicationWindows(): Promise<void> {
   mainWindow = window;
   window.webContents.on('before-input-event', () => idleRendering?.activity());
   window.webContents.on('before-mouse-event', (_event, input) => {
-    if (input.type !== 'mouseMove') idleRendering?.activity();
+    if (input.type !== 'mouseMove' || input.modifiers?.some(modifier =>
+      modifier === 'leftbuttondown' || modifier === 'middlebuttondown' || modifier === 'rightbuttondown')) idleRendering?.activity();
   });
   window.webContents.on('media-started-playing', () => idleRendering?.activity());
+  window.webContents.on('render-process-gone', () => idleRendering?.stop());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {

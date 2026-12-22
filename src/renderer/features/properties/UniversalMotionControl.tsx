@@ -28,6 +28,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button, DecorativeIcon } from '../../ui';
+import { useExportForegroundPlayback } from '../../shell/exportForegroundPlayback';
 
 interface UniversalMotionControlProps {
   snapshot: EditorProjectSnapshot;
@@ -135,6 +136,7 @@ export function UniversalMotionControl({
 
   const activePreview =
     preview && preview.snapshot === snapshot && preview.instance === instance ? preview : null;
+  useExportForegroundPlayback(Boolean(activePreview && isPlayingPreview));
 
   // Cleanup non-mutating Stage preview draft on unmount or project/layer switch
   useEffect(() => {

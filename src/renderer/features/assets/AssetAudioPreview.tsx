@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { Pause, Play, Square } from 'lucide-react';
 import { formatAssetDuration } from './AssetCard';
 import { DecorativeIcon, IconButton } from '../../ui';
+import { useExportForegroundPlayback } from '../../shell/exportForegroundPlayback';
 
 type PreviewState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
@@ -16,11 +17,17 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
   readSavedRecording?(): Promise<{ bytes: Uint8Array; mimeType: string }>;
 }): React.JSX.Element {
   const [state, setState] = useState<PreviewState>('idle');
+  useExportForegroundPlayback(state === 'loading' || state === 'playing');
   const [error, setError] = useState('');
   const generation = useRef(0);
   const loading = useRef(false);
   const [position, setPosition] = useState<{ current: number; duration: number }>();
   const player = useRef<{ element: HTMLAudioElement; dispose(): void } | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const readSavedRef = useRef(readSavedRecording);
+  readSavedRef.current = readSavedRecording;
+  const savedRecording = Boolean(readSavedRecording);
 
   const stop = useCallback(() => {
     generation.current++;
@@ -29,7 +36,11 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
     player.current = null;
   }, []);
 
-  useLayoutEffect(() => stop, [stop]);
+  useLayoutEffect(() => {
+    setState('idle');
+    setPosition(undefined);
+    return stop;
+  }, [projectRoot, assetId, sha256, startMs, endMs, savedRecording, stop]);
 
   const start = useCallback(async () => {
     if (loading.current) return;
@@ -41,8 +52,19 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
     setError('');
     const activePlayer = player.current?.element;
     if (activePlayer) {
-      try { await activePlayer.play(); } catch {
-        if (player.current?.element === activePlayer) fail('无法继续播放此音频。');
+      if (!activePlayer.paused && !activePlayer.ended) return;
+      const requested = generation.current;
+      const isCurrent = () => generation.current === requested && player.current?.element === activePlayer;
+      loading.current = true;
+      setState('loading');
+      try {
+        await activePlayer.play();
+        if (isCurrent()) {
+          loading.current = false;
+          setState(activePlayer.paused || activePlayer.ended ? 'paused' : 'playing');
+        }
+      } catch {
+        if (isCurrent()) fail('无法继续播放此音频。');
       }
       return;
     }
@@ -53,8 +75,8 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
     setState('loading');
     try {
       let response: { bytes: Uint8Array; mimeType: string };
-      if (readSavedRecording) {
-        response = await readSavedRecording();
+      if (readSavedRef.current) {
+        response = await readSavedRef.current();
       } else {
         const request = { projectRoot, assetId, sha256 };
         const info = await window.pandaStage.assets.getAudioInfo(request);
@@ -72,8 +94,8 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
       const element = new Audio();
       const url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
       const onPlay = () => { if (isCurrent()) { loading.current = false; setState('playing'); } };
-      const onPause = () => { if (isCurrent() && !element.ended) setState('paused'); };
-      const onEnd = () => { if (isCurrent()) { stop(); onClose(); } };
+      const onPause = () => { if (isCurrent() && !element.ended) { loading.current = false; setState('paused'); } };
+      const onEnd = () => { if (isCurrent()) { stop(); setState('idle'); closeRef.current(); } };
       const onError = () => { if (isCurrent()) fail('此音频无法播放，请检查文件后重试。'); };
       const onMetadata = () => {
         if (!isCurrent()) return;
@@ -109,10 +131,14 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
       } };
       element.src = url;
       await element.play();
+      if (isCurrent()) {
+        loading.current = false;
+        setState(element.paused || element.ended ? 'paused' : 'playing');
+      }
     } catch {
       if (isCurrent()) fail('无法播放此音频，请检查文件后重试。');
     }
-  }, [assetId, endMs, onClose, readSavedRecording, projectRoot, sha256, startMs, stop]);
+  }, [assetId, endMs, savedRecording, projectRoot, sha256, startMs, stop]);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,7 +155,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
       icon={<DecorativeIcon icon={playing ? Pause : Play} size={16} />}
       onClick={() => { if (playing) player.current?.element.pause(); else void start(); }} />
     <IconButton variant="secondary" aria-label="停止试听" title="停止试听"
-      icon={<DecorativeIcon icon={Square} size={14} />} onClick={() => { stop(); onClose(); }} />
+      icon={<DecorativeIcon icon={Square} size={14} />} onClick={() => { stop(); setState('idle'); onClose(); }} />
     {position && <span className="asset-audio-preview-time">
       {formatAssetDuration(position.current)} / {formatAssetDuration(position.duration)}
     </span>}

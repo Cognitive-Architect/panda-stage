@@ -1,5 +1,6 @@
 import { createContext, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import type { Project } from '../../../domain';
+import { useExportForegroundPlayback } from '../../shell/exportForegroundPlayback';
 import type { CharacterInstanceEditScope, CharacterInstanceItemSelection } from '../../stores/selectionStore';
 
 export interface CanvasPropertyPreview {
@@ -23,6 +24,9 @@ export const SetCanvasPropertyPreviewContext = createContext<Dispatch<SetStateAc
 
 export function CanvasPropertyPreviewProvider({ children }: { children: ReactNode }): React.JSX.Element {
   const [preview, setPreview] = useState<CanvasPropertyPreview | null>(null);
+  // Only the existing running character-action audition uses this scope;
+  // static property drafts do not hold the renderer.
+  useExportForegroundPlayback(Boolean(preview?.characterActionScope && preview.previewTimeMs !== undefined));
   return <SetCanvasPropertyPreviewContext.Provider value={setPreview}>
     <CanvasPropertyPreviewContext.Provider value={preview}>{children}</CanvasPropertyPreviewContext.Provider>
   </SetCanvasPropertyPreviewContext.Provider>;

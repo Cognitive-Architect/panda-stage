@@ -124,6 +124,38 @@ it('leaves busy foreground work alone, keeps a pause over edits, and drops a sta
   expect(render).toHaveBeenCalledTimes(1);
 });
 
+it('holds an opted-in task while foreground playback is active, even without audio or further input', async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  let signal!: AbortSignal;
+  const render = vi.fn(async (_work, current: AbortSignal) => {
+    signal = current;
+    if (render.mock.calls.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+    return ready;
+  });
+  const service = new IdleRenderService(render, () => true);
+  service.setForeground(target, true);
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(render).not.toHaveBeenCalled();
+  service.setForeground(target, false);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(1);
+  service.setForeground(target, true);
+  expect(signal.aborted).toBe(true);
+  finish();
+  await vi.advanceTimersByTimeAsync(2_000);
+  service.setForeground({ ...target, instanceId: 6 }, false);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(status(service)).toMatchObject({ phase: 'waiting', interruptions: 1 });
+  service.setForeground(target, false);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+  expect(status(service)).toMatchObject({ phase: 'ready', result: ready });
+  service.stop();
+});
+
 it('accepts only an output configuration, never a user delivery path or approval', () => {
   expect(IdleRenderActionSchema.safeParse(schedule).success).toBe(true);
   expect(IdleRenderActionSchema.safeParse({ ...schedule, outputPath: 'C:/original.mp4' }).success).toBe(false);

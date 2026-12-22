@@ -1,3 +1,4 @@
+import { useExportForegroundPlayback } from './exportForegroundPlayback';
 import { loadSceneCutComparison, locateSceneCut, sceneCutPreviewAngles, SCENE_ANGLE_LABELS } from '../../domain/services/EditorialCameraCutService';
 import type { SceneAngle, SceneCutEdit } from '../../domain/models/editorialCameraCut';
 import { editorialView } from '../../domain/selectors/editorialClock';
@@ -222,6 +223,8 @@ export function ProductPreviewOverlay({
   const projectIdRef = useRef(project.id);
   const [initialReadiness, setInitialReadiness] =
     useState<ProductPreviewInitialReadiness>('preparing');
+  const [playbackStartPending, setPlaybackStartPending] = useState(false);
+  useExportForegroundPlayback(playing || playbackStartPending || initialReadiness === 'preparing');
   const [handoffPhase, setHandoffPhase] =
     useState<ProductPreviewHandoffPhase>('warming');
   const [showWarmupStatus, setShowWarmupStatus] = useState(false);
@@ -364,6 +367,7 @@ export function ProductPreviewOverlay({
     ): void => {
       playbackStartRequestRef.current += 1;
       playbackStartPendingRef.current = false;
+      setPlaybackStartPending(false);
       playbackClockGenerationRef.current += 1;
       playbackClockAnchorRef.current = next.playing
         ? { startedAtMs: anchoredAtMs, startTimeMs: next.timeMs, playbackRate: playbackRateRef.current }
@@ -451,11 +455,13 @@ export function ProductPreviewOverlay({
           );
         }
         playbackStartPendingRef.current = true;
+        setPlaybackStartPending(true);
         const requestId = ++playbackStartRequestRef.current;
         const clockGeneration = playbackClockGenerationRef.current;
         void audioController.prepareForPlayback(next.timeMs).then((preparation) => {
           if (requestId === playbackStartRequestRef.current) {
             playbackStartPendingRef.current = false;
+            setPlaybackStartPending(false);
           }
           if (preparation.reason === 'cancelled' ||
               requestId !== playbackStartRequestRef.current ||
@@ -960,12 +966,14 @@ export function ProductPreviewOverlay({
       if (!next.playing || initialAutoplayRequestRef.current) return;
       initialAutoplayRequestRef.current = true;
       playbackStartPendingRef.current = true;
+      setPlaybackStartPending(true);
       const requestId = ++playbackStartRequestRef.current;
       const clockGeneration = playbackClockGenerationRef.current;
       void audioController.prepareForPlayback(next.timeMs).then((preparation) => {
         initialAutoplayRequestRef.current = false;
         if (requestId === playbackStartRequestRef.current) {
           playbackStartPendingRef.current = false;
+          setPlaybackStartPending(false);
         }
         if (preparation.reason === 'cancelled' ||
             requestId !== playbackStartRequestRef.current ||
