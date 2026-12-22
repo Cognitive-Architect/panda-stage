@@ -181,22 +181,35 @@ const columns=candidates.map(candidate=>{
 let length=columns[0]?.frames.length??0;
 const opening=byId('opening-range'), openingLength=length;
 let awaitingTail=!!opening&&typeof globalThis.rehearsalPlayback?.onTail==='function';
-let heldAtFrontier=false, tailAudio, preferFullAudio=false, playedOnce=false;
-const displayedFrames=new Set();
-const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,fullReadyAtMs:awaitingTail?null:0,replayStartedMs:null,playCount:0,skippedCount:0,maxAudioDriftMs:0};
+let heldAtFrontier=false, tailAudio, preferFullAudio=false, playedOnce=false, pendingReplay=false;
+let run={number:0,displayed:new Set(),skipped:0,failed:false}, lastRun=null;
+let stallCount=0, stallTotalMs=0, stallStartedAt=null;
+const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,fullReadyAtMs:(awaitingTail||opening)?null:0,replayStartedMs:null,maxAudioDriftMs:0};
 const metricsEl=byId('playback-metrics'), metricsBody=byId('playback-metrics-body');
+function beginRun(){
+  if(run.number>0&&!run.failed)lastRun={displayed:run.displayed.size,skipped:run.skipped};
+  run={number:run.number+1,displayed:new Set(),skipped:0,failed:false};
+}
+function finishStall(){
+  if(stallStartedAt===null)return;
+  stallTotalMs+=Math.max(0,performance.now()-stallStartedAt);
+  stallStartedAt=null;
+}
 function snapshotMetrics(){
   const primary=columns[0]?.frames??[];
   const preparedCount=primary.filter(row=>row.image?.complete&&row.image.naturalWidth>0).length;
+  const liveStallMs=stallStartedAt===null?0:Math.max(0,performance.now()-stallStartedAt);
   return {firstFrameDisplayedMs:metrics.firstFrameDisplayedMs,firstAudibleStartMs:metrics.firstAudibleStartMs,
-    fullReadyAtMs:metrics.fullReadyAtMs,replayStartedMs:metrics.replayStartedMs,playCount:metrics.playCount,
-    preparedCount,displayedCount:displayedFrames.size,skippedCount:metrics.skippedCount,maxAudioDriftMs:metrics.maxAudioDriftMs};
+    fullReadyAtMs:metrics.fullReadyAtMs,replayStartedMs:metrics.replayStartedMs,
+    preparedCount,displayedCount:run.displayed.size,skippedCount:run.skipped,lastRun,
+    stallCount,stallMs:Math.round(stallTotalMs+liveStallMs),maxAudioDriftMs:metrics.maxAudioDriftMs};
 }
 function renderMetrics(){
   if(!metricsEl?.open||!metricsBody)return;
   const m=snapshotMetrics(), fmt=v=>v===null?'—':Math.round(v)+' ms';
+  const prev=m.lastRun?' · 上轮 实显 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧':'';
   metricsBody.textContent='自打开页：首画面 '+fmt(m.firstFrameDisplayedMs)+' · 首声 '+fmt(m.firstAudibleStartMs)+' · 尾段备齐 '+fmt(m.fullReadyAtMs)+' · 重播 '+fmt(m.replayStartedMs)+
-    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 实显 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧 · 最大音画差 '+m.maxAudioDriftMs+' ms';
+    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 实显 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms';
 }
 if(metricsEl)metricsEl.ontoggle=renderMetrics;
 seek.max=String(Math.max(0,length-1));
@@ -299,7 +312,7 @@ function render(){
       draw(overall,img,null);
       if(overall===columns[0]?.overall){
         if(metrics.firstFrameDisplayedMs===null)metrics.firstFrameDisplayedMs=performance.now();
-        if(playing&&row)displayedFrames.add(row.frameIndex);
+        if(playing&&row)run.displayed.add(row.frameIndex);
       }
       if(!foot.hidden)draw(foot,img,row.region);
     }
@@ -335,6 +348,8 @@ function selectedSound(position){
 }
 function audioFailed(epoch){
   if(epoch!==audioEpoch||!playing)return;
+  run.failed=true;
+  pendingReplay=false;
   stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
 }
 function applyAudioPosition(targetTime,rate){
@@ -351,7 +366,12 @@ function beginAudioPlayback(epoch){
   };
   audio.play().then(()=>{
     if(epoch!==audioEpoch||!playing)return;
-    if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=performance.now();
+    const now=performance.now();
+    if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
+    if(pendingReplay){
+      pendingReplay=false;
+      if(metrics.replayStartedMs===null)metrics.replayStartedMs=now;
+    }
     let buffering=false;
     audio.onwaiting=()=>{
       if(epoch!==audioEpoch||!playing||buffering)return;
@@ -375,12 +395,19 @@ function syncAudio(){
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
-  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';startClock(epoch);return;}
-  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
+  const stampSilentReplay=()=>{
+    if(playing&&pendingReplay){
+      pendingReplay=false;
+      if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
+    }
+  };
+  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';stampSilentReplay();startClock(epoch);return;}
+  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';stampSilentReplay();startClock(epoch);return;}
   if(heldAtFrontier){audioStatus.textContent='正在补齐后续画格…';return;}
   if(!src){
     if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
     audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
+    stampSilentReplay();
     startClock(epoch);
     return;
   }
@@ -407,6 +434,8 @@ function syncAudio(){
 }
 function stop(){
   playing=false;
+  pendingReplay=false;
+  finishStall();
   if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
   heldAtFrontier=false;invalidateClock();play.textContent='播放';renderMetrics();
 }
@@ -425,8 +454,13 @@ function queueSeek(){
   });
 }
 function holdFrontier(){
+  if(!heldAtFrontier){
+    if(length-1>index)run.skipped+=length-1-index-1;
+    stallCount++;stallStartedAt=performance.now();
+  }
   index=length-1;heldAtFrontier=true;invalidateClock();render();
   audioStatus.textContent='正在补齐后续画格…';
+  renderMetrics();
 }
 function scan(epoch,steps){
   const lower=firstFrame(), upper=lastFrame(), span=upper-lower;
@@ -472,7 +506,15 @@ function tick(now,epoch){
   if(tailAudio&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
       selectedSound(index)?.audioSrc!==selectedSound(openingLength)?.audioSrc)offset=openingLength;
   if(offset>=length&&!loop.checked){
-    if(!awaitingTail){move(length-1);return;}
+    if(!awaitingTail){
+      const endIndex=length-1;
+      if(endIndex>index){
+        run.skipped+=endIndex-index-1;
+        index=endIndex;
+        render();
+      }
+      move(endIndex);return;
+    }
     // Audio is physically limited to the verified opening. Preserve intent to
     // play, but keep the shared cursor inside the available frame intersection.
     holdFrontier();return;
@@ -483,25 +525,25 @@ function tick(now,epoch){
   const next=loop.checked
     ? wrapped ? audible ? loopStart : loopStart+(offset-loopStart)%(loopEnd-loopStart+1) : Math.max(loopStart,offset)
     : offset;
+  let changeSound=false;
+  if(wrapped){activateFullAudio();beginRun();}
   if(next!==index){
     // Keep the already playing WAV through the opening boundary. At the first
     // new frame seek the full, same-origin soundtrack on its original clock.
     const crossesTail=!!tailAudio&&!preferFullAudio&&((index<openingLength)!==(next<openingLength));
-    const changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
+    changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
     const clampedNext=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
-    if(!wrapped&&clampedNext>index+1)metrics.skippedCount+=clampedNext-index-1;
+    if(!wrapped&&clampedNext>index+1)run.skipped+=clampedNext-index-1;
     index=clampedNext;
     if(changeSound&&index>=openingLength)activateFullAudio();
     render();
-    if(changeSound){syncAudio();return;}
   }
   if(wrapped){
-    activateFullAudio();
+    if(audible){pendingReplay=true;syncAudio();return;}
     if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
-    if(audible){syncAudio();return;}
     // Subtract whole laps without losing the fractional part of this refresh.
     start-=offset-next;
-  }
+  }else if(changeSound){syncAudio();return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 play.onclick=()=>{if(playing){stop();return;} if(!length)return;
@@ -516,10 +558,10 @@ play.onclick=()=>{if(playing){stop();return;} if(!length)return;
   if(index===lower||index===upper)travel=index===upper?-1:1;
   activateFullAudio();
   if(playedOnce&&index===lower){
-    metrics.playCount++;
-    if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
+    beginRun();
+    pendingReplay=true;
   }else if(!playedOnce){
-    metrics.playCount++;
+    beginRun();
     playedOnce=true;
   }
   playing=true;play.textContent='暂停';render();syncAudio();
@@ -539,7 +581,7 @@ function setLoopBoundary(edge){
 loop.onchange=()=>{
   renderLoop();
   if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
-    heldAtFrontier=false;index=loopStart;render();syncAudio();
+    finishStall();heldAtFrontier=false;index=loopStart;render();syncAudio();
   }else{
     render();
     if(playing&&direction.value!=='forward')syncAudio();
@@ -555,6 +597,7 @@ viewClock.onchange=()=>{stop();render();syncAudio();};
 full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;listen.onchange=()=>{activateFullAudio();syncAudio();};
 direction.onchange=()=>{
   activateFullAudio();
+  finishStall();
   heldAtFrontier=false;
   travel=index===lastFrame()?-1:1;
   syncAudio();
@@ -576,8 +619,10 @@ function receiveTail(update){
   if(decodingTail){queuedTail={update};return;}
   const failTail=()=>{
     awaitingTail=false;
+    finishStall();
     if(heldAtFrontier)stop();
     opening.textContent='保留至 F'+columns[0].frames.at(-1).frameIndex+' 的已核验画格，后续未能完整补齐。';
+    renderMetrics();
   };
   const boundary=columns[0].frames.at(-1).frameIndex;
   const additional=update?.lanes?.[0]?.frames?.length??0;
@@ -615,7 +660,8 @@ function receiveTail(update){
     if(!explicitLoopEnd)loopEnd=length-1;
     opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
     if(heldAtFrontier){
-      heldAtFrontier=false;index=oldLength;render();syncAudio();
+      finishStall();
+      heldAtFrontier=false;index=oldLength;activateFullAudio();render();syncAudio();
     }else{
       render();
       if(playing&&direction.value!=='forward')syncAudio();

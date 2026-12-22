@@ -335,6 +335,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
   continuous: z.strictObject({
     projectTimeline: z.literal(true).optional(),
     editorialSequenceId: z.uuid().optional(),
+    editorialOccurrenceId: z.uuid().optional(),
     editorialReview: EditorialReviewClueSchema.optional(),
     startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), retryOf: z.uuid().optional(), reuseOf: z.uuid().optional(),
     reuseUnchangedShot: z.literal(true).optional(),
@@ -404,9 +405,11 @@ const ObserveRehearsalActionSchema = z.strictObject({
       'previewInitialPlayback', 'reuseOf', 'retryOf'].includes(key))),
   'Project playback uses the native cut and full composed frames.')
   .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
-    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialReview', 'startFrame', 'endFrame',
+    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialOccurrenceId', 'editorialReview', 'startFrame', 'endFrame',
       ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback'])].includes(key))),
   'Editorial comparison uses a bounded sequence range, not individual Shot probes or partial retries.')
+  .refine(a => !a.continuous?.editorialOccurrenceId || Boolean(a.continuous.editorialSequenceId && !a.continuous.editorialReview),
+  'Selecting an editorial occurrence requires a non-review editorial sequence range.')
   .refine(a => !a.continuous?.editorialReview || Boolean(a.continuous.editorialSequenceId &&
     a.candidateIds.length >= 2 && a.candidateIds[0] === a.setId && a.delivery !== 'geometry'),
   'Editorial review compares an exact appearance with the original and at least one candidate.')

@@ -1,4 +1,4 @@
-import { assertEditorialReviewRange, editorialReviewPosition, inspectEditorialRangeSupport, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, editorialReviewPosition, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
@@ -13,7 +13,7 @@ import type { EditorialReviewClue, RehearsalObservationAudit } from '../../share
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
-import { editorialView } from '../../domain/selectors/editorialClock';
+import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
 import { comparisonHtml, continuousFootRegions, relativePlaybackSource, writeContinuousComparison } from './desktop-automation-continuous-observation';
@@ -732,7 +732,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         batch.assessment.some(row => prefix.frames.some(frame => !retained.get(row.id)?.has(frame)))) return;
     const verify = verifiedFrameReader(prefix.owner);
     const lost = new Set(prefix.soundtracks.filter(track => !verifiedFrameReader(track.owner)(track.path)).map(track => track.path));
-    if (!lost.size) return { file: verify(prefix.path), frames: prefix.frames, audioUnavailable: false };
+    const defaultLaneId = batch.assessment[0]?.id;
+    const defaultSound = defaultLaneId ? batch.continuousRows?.get(defaultLaneId)?.prefixSoundtrack : undefined;
+    const defaultLaneAudible = Boolean(defaultSound && !lost.has(defaultSound.path) && verifiedFrameReader(defaultSound.owner)(defaultSound.path));
+    if (!lost.size) return { file: verify(prefix.path), frames: prefix.frames, audioUnavailable: false, defaultLaneAudible };
     const owned = prefix.owner.owned;
     // The first retained frame owns the directory. A different page may
     // still be usable even when the original HTML is no longer there.
@@ -758,9 +761,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         } catch { /* The prebuilt silent page is still safe. */ }
       }
       const file = page && verify(page);
-      if (file) return { file, frames: prefix.frames, audioUnavailable: false };
+      if (file) return { file, frames: prefix.frames, audioUnavailable: false, defaultLaneAudible };
     }
-    return { file: verify(prefix.silentPath ?? null), frames: prefix.frames, audioUnavailable: true };
+    return { file: verify(prefix.silentPath ?? null), frames: prefix.frames, audioUnavailable: true, defaultLaneAudible: false };
   };
   type RetainedContinuousFrames = ReturnType<typeof retainedContinuousFrames>;
   const retainedAuditPicture = (batch: Batch, retained: ReadonlyMap<string, RetainedContinuousFrames>) => {
@@ -1352,6 +1355,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return fail('COMMAND_FAILED', 'The Editor did not return the selected rehearsal candidates.');
     }
     const editorialSequenceId = action.continuous?.editorialSequenceId;
+    const editorialOccurrenceId = action.continuous?.editorialOccurrenceId;
     const editorialReview = action.continuous?.editorialReview;
     const projectTimeline = action.continuous?.projectTimeline;
     const acrossShots = projectTimeline || !!editorialSequenceId;
@@ -1362,6 +1366,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const { startFrame, endFrame } = action.continuous!;
         const { audition, range } = rehearsalEditorialObservation(baseline.project, editorialSequenceId, startFrame, endFrame);
         if (!range.shots.some(row => row.id === action.shotId)) throw new Error('起始镜头不在选定的出镜范围。');
+        if (editorialOccurrenceId) {
+          const sequence = audition.editorialSequences?.find(row => row.id === editorialSequenceId);
+          const occurrence = sequence?.occurrences.find(row => row.id === editorialOccurrenceId && row.shotId === action.shotId);
+          if (!occurrence || occurrence.exchange?.gap) {
+            throw new Error('指定的出镜不存在或不属于当前镜头。');
+          }
+          if (occurrence.takeId && !audition.shotTakes?.some(set => set.shotId === action.shotId && set.takes.some(take => take.id === occurrence.takeId))) {
+            throw new Error('指定出镜的演法已不存在。');
+          }
+          const clock = editorialClock(audition);
+          const span = clock.spans.find(row => row.occurrence?.id === editorialOccurrenceId);
+          const rangeStartMs = exportFrameTimeMs(startFrame, audition.fps);
+          const rangeEndMs = Math.min(clock.durationMs, exportFrameTimeMs(endFrame + 1, audition.fps));
+          if (!span || span.startMs >= rangeEndMs || span.endMs <= rangeStartMs) {
+            throw new Error('指定的出镜不在当前选定的帧范围内。');
+          }
+        }
         if (editorialReview) assertEditorialReviewRange(audition, action.shotId, editorialReview, startFrame, endFrame);
         const support = inspectEditorialRangeSupport(audition, startFrame, endFrame, action.shotId);
         if (support.blockedRanges.length) initialEditorialSupport = support;
@@ -1568,7 +1589,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const candidate = applyRehearsalChanges(frozenBaseline.project, changes, projection);
         if (candidate.conflicts.length) throw new Error('The rehearsal changes no longer apply to the baseline.');
         rehearsalChanges(frozenBaseline.project, candidate.project, frozenBaseline.project.shots.map(shot => shot.id), projection);
-        preview = ProjectSchema.parse(candidate.project);
+        const isolated = editorialSequenceId && editorialOccurrenceId
+          ? isolateEditorialOccurrenceShot(frozenBaseline.project, candidate.project, editorialSequenceId, editorialOccurrenceId, action.shotId, changes, projection)
+          : candidate.project;
+        preview = ProjectSchema.parse(isolated);
       }
       const editorial: EditorialObservation | undefined = acrossShots
         ? rehearsalEditorialObservation(preview, editorialSequenceId, action.continuous!.startFrame, action.continuous!.endFrame)
@@ -1828,11 +1852,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   if (verified?.file) {
                     const at = elapsed();
                     progress.firstPlayableMs = at;
-                    const defaultLaneId = batch.assessment[0]?.id;
-                    const defaultHasAudio = defaultLaneId
-                      ? Boolean(batch.continuousRows?.get(defaultLaneId)?.prefixSoundtrack)
-                      : false;
-                    if (!verified.audioUnavailable && defaultHasAudio && progress.firstAudiblePlayableMs === undefined) {
+                    if (!verified.audioUnavailable && verified.defaultLaneAudible && progress.firstAudiblePlayableMs === undefined) {
                       progress.firstAudiblePlayableMs = at;
                     }
                   }
@@ -2117,7 +2137,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             const at = elapsed();
             progress.firstPlayableMs ??= at;
             const defaultLaneId = batch.assessment[0]?.id;
-            if (defaultLaneId && batch.playback!.audible.has(defaultLaneId) && progress.firstAudiblePlayableMs === undefined) {
+            const defaultSound = defaultLaneId ? batch.playback!.audible.get(defaultLaneId) : undefined;
+            if (defaultSound && verifiedFrameReader(defaultSound.owner)(defaultSound.path) && progress.firstAudiblePlayableMs === undefined) {
               progress.firstAudiblePlayableMs = at;
             }
             progress.fullReadyMs = at;
@@ -2626,6 +2647,18 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return batch.status === 'completed' ? buildTail(from, needed.length) : null;
       };
     },
+    recordPlaybackOpened(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, openedPath?: string): void {
+      const consumer = consumers.get(jobId);
+      const batch = consumer?.batch ?? batches.get(jobId);
+      if (!batch || consumer?.cancelled || !matchesObservationScope(batch, root, session, expectedRevision)) return;
+      const retained = new Map(batch.assessment.map(row => [row.id, retainedContinuousFrames(batch, row.id)]));
+      const verified = verifiedPlayback(batch, retained);
+      if (!verified || (openedPath !== undefined && verified !== openedPath) || !batch.progress) return;
+      if (batch.openedCompleted && batch.progress.reopenedAtMs === undefined) {
+        batch.progress.reopenedAtMs = Math.round(performance.now() - batch.progress.admittedAt);
+      }
+      batch.openedCompleted = true;
+    },
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const consumer = consumers.get(jobId);
       const batch = consumer?.batch ?? batches.get(jobId);
@@ -2636,15 +2669,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (consumer?.cancelled) return fail('NOT_FOUND', '此观察已取消，请重新观察。');
         const retained = new Map(batch.assessment.map(row => [row.id, retainedContinuousFrames(batch, row.id)]));
         const playbackPath = verifiedPlayback(batch, retained);
-        if (playbackPath) {
-          if (batch.progress) {
-            if (batch.openedCompleted && batch.progress.reopenedAtMs === undefined) {
-              batch.progress.reopenedAtMs = Math.round(performance.now() - batch.progress.admittedAt);
-            }
-            batch.openedCompleted = true;
-          }
-          return ok({ playbackPath });
-        }
+        if (playbackPath) return ok({ playbackPath });
         const prefix = verifiedPrefix(batch, retained);
         return prefix?.file ? ok({ playbackPath: prefix.file, ...(prefix.audioUnavailable && { prefixAudioUnavailable: true }) })
           : fail('NOT_FOUND', prefix?.audioUnavailable ? '开头同期声已失效，静音预览不可用。' : '对照播放已不可用，请重新观察。');

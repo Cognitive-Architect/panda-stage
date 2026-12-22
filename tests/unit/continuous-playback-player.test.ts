@@ -13,7 +13,7 @@ type FakeAudio = HTMLAudioElement & {
   resolvePlay: () => void;
 };
 
-function mountPlayer(html: string) {
+function mountPlayer(html: string, options?: { withTail?: boolean }) {
   let tailHandler: ((update: unknown) => void) | undefined;
   let rafId = 1;
   const rafQueue = new Map<number, FrameRequestCallback>();
@@ -29,11 +29,15 @@ function mountPlayer(html: string) {
   vi.stubGlobal('cancelAnimationFrame', (id: number) => {
     rafQueue.delete(id);
   });
-  vi.stubGlobal('rehearsalPlayback', {
-    onTail: (handler: (update: unknown) => void) => {
-      tailHandler = handler;
-    },
-  });
+  if (options?.withTail === false) {
+    delete (globalThis as { rehearsalPlayback?: unknown }).rehearsalPlayback;
+  } else {
+    vi.stubGlobal('rehearsalPlayback', {
+      onTail: (handler: (update: unknown) => void) => {
+        tailHandler = handler;
+      },
+    });
+  }
 
   const images: Array<{
     complete: boolean;
@@ -250,6 +254,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(player.images[0]?._src).toBe('f0.png');
       play.click();
       expect(player.audio.getAttribute('src')).toBe('full.wav');
+      player.audio.resolvePlay();
+      await Promise.resolve();
       expect(player.readMetricsText()).toContain('重播 600 ms');
     } finally {
       player.cleanup();
@@ -317,6 +323,159 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(assignedAtStart).toBeLessThanOrEqual(5);
     } finally {
       player.cleanup();
+    }
+  });
+
+  it('counts stall wait on late tail, preserves pass-1 skips/displays on replay, omits tail-ready on static opening, and ignores failed replay', async () => {
+    // A) Static opening-only HTML (no onTail handler) must not claim tail ready at 0 ms.
+    const openingFrames = Array.from({ length: 12 }, (_, i) => ({
+      frameIndex: i, path: `/tmp/out/f${i}.png`, region: null,
+    }));
+    const staticHtml = comparisonHtml('/tmp/out', 24, [{ label: '原版', frames: openingFrames }], undefined, { endFrame: 14 });
+    const staticView = mountPlayer(staticHtml, { withTail: false });
+    try {
+      expect(staticView.readMetricsText()).toContain('尾段备齐 —');
+    } finally {
+      staticView.cleanup();
+    }
+
+    // B) Late tail stalls at F11, records stall count and elapsed wait, then resumes cleanly at F12 -> F14.
+    const streamedHtml = comparisonHtml('/tmp/out', 24, [{
+      label: '原版', audioPath: '/tmp/out/opening.wav', frames: openingFrames,
+    }], undefined, { endFrame: 14 });
+    const streamed = mountPlayer(streamedHtml);
+    try {
+      streamed.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      play.click();
+      streamed.audio.triggerMetadata();
+      streamed.audio.resolvePlay();
+      await Promise.resolve();
+      streamed.audio._currentTime = 0.5;
+      streamed.stepRaf(500);
+      expect(document.getElementById('audio-status')!.textContent).toBe('正在补齐后续画格…');
+      // 5.4s later still waiting -> stall readout reflects the real wait!
+      streamed.stepRaf(5400);
+      expect(streamed.readMetricsText()).toContain('停顿 1 次/5400 ms');
+      streamed.deliverTail({
+        afterFrame: 11,
+        lanes: [{
+          frames: [12, 13, 14].map(frameIndex => ({ frameIndex, src: `f${frameIndex}.png`, region: null })),
+          audioSrc: 'full.wav',
+        }],
+      });
+      streamed.loadAllAssignedImages();
+      expect(streamed.audio.getAttribute('src')).toBe('full.wav');
+      streamed.audio.triggerMetadata();
+      expect(streamed.currentTimeWrites).toContainEqual({ readyState: 1, src: 'full.wav', value: 12 / 24 });
+      streamed.audio.resolvePlay();
+      await Promise.resolve();
+      streamed.audio._currentTime = 14 / 24;
+      streamed.stepRaf(100);
+      expect(document.getElementById('frame')!.textContent).toBe('F14');
+      expect(streamed.readMetricsText()).toContain('停顿 1 次/5400 ms');
+    } finally {
+      streamed.cleanup();
+    }
+
+    // C) 5 frames drawing only F0, F2, F4 records 3 displayed / 2 skipped; pass 2 keeps pass 1 intact.
+    const fiveFrames = Array.from({ length: 5 }, (_, i) => ({
+      frameIndex: i, path: `/tmp/out/f${i}.png`, region: null,
+    }));
+    const five = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames: fiveFrames }]));
+    try {
+      five.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      play.click(); // F0
+      five.stepRaf(2 * 1000 / 24 + 2); // jump F0 -> F2 (skip F1)
+      five.loadAllAssignedImages();
+      five.stepRaf(3 * 1000 / 24 + 2); // jump F2 -> end (skip F3, draw F4)
+      expect(five.readMetricsText()).toContain('实显 3 帧 · 跳 2 帧');
+      // Replay smoothly across all 5 frames -> pass 1 remains reported as previous run!
+      play.click();
+      five.loadAllAssignedImages();
+      five.stepRaf(1000 / 24 + 1);
+      five.loadAllAssignedImages();
+      five.stepRaf(1000 / 24 + 1);
+      five.loadAllAssignedImages();
+      five.stepRaf(1000 / 24 + 1);
+      five.loadAllAssignedImages();
+      five.stepRaf(1000 / 24 + 1);
+      five.loadAllAssignedImages();
+      const text = five.readMetricsText();
+      expect(text).toContain('实显 5 帧 · 跳 0 帧');
+      expect(text).toContain('上轮 实显 3 帧 · 跳 2 帧');
+    } finally {
+      five.cleanup();
+    }
+
+    // D) Failed audible replay must not stamp replayStartedMs or overwrite pass 1 in lastRun on retry.
+    const twoFrames = [
+      { frameIndex: 0, path: '/tmp/out/0.png', region: null },
+      { frameIndex: 1, path: '/tmp/out/1.png', region: null },
+    ];
+    const failReplay = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', audioPath: '/tmp/out/a.wav', frames: twoFrames }]));
+    try {
+      failReplay.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      play.click();
+      failReplay.audio.triggerMetadata();
+      failReplay.audio.resolvePlay();
+      await Promise.resolve();
+      failReplay.stepRaf(100); // ends at F1 (2 displayed / 0 skipped)
+      const originalPlay = failReplay.audio.play;
+      failReplay.audio.play = vi.fn(() => Promise.reject(new Error('decode failed')));
+      play.click(); // replay fails!
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(failReplay.readMetricsText()).toContain('重播 —');
+      // Retry succeeds -> pass 1 stats stay preserved in 上轮.
+      failReplay.audio.play = originalPlay;
+      play.click();
+      failReplay.audio.resolvePlay();
+      await Promise.resolve();
+      expect(failReplay.readMetricsText()).toContain('上轮 实显 2 帧 · 跳 0 帧');
+    } finally {
+      failReplay.cleanup();
+    }
+
+    // E) Direction switch clears frontier stall timer; silent loop wrap credits loopStart to the new pass.
+    const stalledDir = mountPlayer(streamedHtml);
+    try {
+      stalledDir.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      const direction = document.getElementById('direction') as HTMLSelectElement;
+      play.click();
+      stalledDir.audio.triggerMetadata();
+      stalledDir.audio.resolvePlay();
+      await Promise.resolve();
+      stalledDir.audio._currentTime = 0.5;
+      stalledDir.stepRaf(500);
+      stalledDir.stepRaf(1000);
+      expect(stalledDir.readMetricsText()).toContain('停顿 1 次/1000 ms');
+      direction.value = 'reverse';
+      direction.dispatchEvent(new Event('change'));
+      stalledDir.stepRaf(2000);
+      expect(stalledDir.readMetricsText()).toContain('停顿 1 次/1000 ms');
+    } finally {
+      stalledDir.cleanup();
+    }
+
+    const looped = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames: twoFrames }]));
+    try {
+      looped.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      const loop = document.getElementById('loop') as HTMLInputElement;
+      loop.checked = true;
+      loop.dispatchEvent(new Event('change'));
+      play.click(); // F0
+      looped.stepRaf(1000 / 24 + 2); // F1
+      looped.stepRaf(1000 / 24 + 2); // wraps to F0 (new pass!)
+      const wrapped = looped.readMetricsText();
+      expect(wrapped).toContain('实显 1 帧 · 跳 0 帧');
+      expect(wrapped).toContain('上轮 实显 2 帧 · 跳 0 帧');
+    } finally {
+      looped.cleanup();
     }
   });
 });

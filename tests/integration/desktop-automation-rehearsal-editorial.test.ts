@@ -504,3 +504,257 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
     await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it('isolates candidate edits to the chosen occurrence even when the first occurrence has no pinned takeId', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-edit-occ-'));
+  const root = path.join(directory, 'story.pandastage');
+  const source = buildProject();
+  const first = source.shots[0]!, secondId = randomUUID(), sequenceId = randomUUID();
+  const appearances = [randomUUID(), randomUUID(), randomUUID()];
+  const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const image = { ...source.assets.find(asset => asset.id === IDS.assetBg)!, width: 2, height: 2,
+    relativePath: 'assets/item.png', sha256: hash(png) };
+  const layer = first.layers.find(item => item.id === IDS.layerAsset)!;
+  const motionTrack = (offsetX: number) => ({
+    tracks: [{ target: { kind: 'layer' as const, layerId: layer.id }, property: 'transform.offsetX' as const,
+      keys: [{ timeMs: 0, value: offsetX, interpolationToNext: 'linear' as const }] }],
+  });
+  const baseFirst = { ...first, durationMs: 3000, backgroundLayerId: null,
+    layers: [{ ...layer, x: 10, shotMotion: motionTrack(0) }],
+    dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  const baseSecond = { ...first, id: secondId, name: '间隔镜', durationMs: 3000, backgroundLayerId: null,
+    layers: [{ ...layer, x: 20 }], dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  // Neither occurrence of first.id has a pre-pinned takeId.
+  const project = ProjectSchema.parse({ ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: sequenceId,
+    shots: [baseFirst, baseSecond], assets: [image],
+    editorialSequences: [{ id: sequenceId, name: '未锁定双出场', occurrences: [
+      { id: appearances[0], shotId: first.id, sourceInMs: 0, sourceOutMs: 2000 },
+      { id: appearances[1], shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
+      { id: appearances[2], shotId: first.id, sourceInMs: 500, sourceOutMs: 2500 },
+    ] }],
+  });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, image.relativePath), png);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  let frozen: ExportLoadFormalRequest;
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('Expected formal capture'); },
+    loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      const mapped = mapProjectTime(frozen.project, request.timeMs);
+      const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
+      const data = new Uint8Array([evaluated.layers[0]!.x, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
+    },
+    cancelJob: () => true,
+  };
+  const ff = new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  });
+  const service = new ExportService(renderer, new FileSystemService(directory), ff);
+  editorProjectStore.open(root, project);
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const set = (await run('rehearsal', { session, action: {
+      kind: 'start', goal: '未锁定只改第二次出镜', expectedRevision: revision, shotIds: [first.id],
+      variants: [{ label: '二出场右移', operations: [{ name: 'layer.keyframe', shotId: first.id, layerId: layer.id,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 40 } } }] }],
+    } })).data;
+    const action = {
+      kind: 'observe', setId: set.setId, shotId: first.id, jobId: randomUUID(), expectedRevision: revision,
+      candidateIds: [set.setId, set.candidates[0].id], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: appearances[2], startFrame: 0, endFrame: 119 },
+    };
+    expect((await run('rehearsal', { session, action })).ok).toBe(true);
+    await observation.whenSettled(action.jobId);
+    const result = (await run('job.status', { jobId: action.jobId })).data;
+    expect(result, result.candidates[1]?.error).toMatchObject({ status: 'completed', playbackAvailable: true });
+    const xAt = async (frame: { path: string }) => decodeRgbaPng(await readFile(frame.path)).data[0];
+    expect([await xAt(result.candidates[0].frames[0]), await xAt(result.candidates[0].frames[72])]).toEqual([10, 10]);
+    expect([await xAt(result.candidates[1].frames[0]), await xAt(result.candidates[1].frames[48]), await xAt(result.candidates[1].frames[72])]).toEqual([10, 20, 50]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it('isolates edits on a pre-pinned occurrence without affecting unpinned siblings and captures the recommended usable range on video dissolve', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-edit-pinned-'));
+  const root = path.join(directory, 'story.pandastage');
+  const source = buildProject();
+  const first = source.shots[0]!, secondId = randomUUID(), videoShotId = randomUUID(), videoId = randomUUID();
+  const sequenceId = randomUUID(), dissolveSeqId = randomUUID(), activeTakeId = randomUUID(), altTakeId = randomUUID();
+  const appearances = [randomUUID(), randomUUID(), randomUUID()];
+  const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const image = { ...source.assets.find(asset => asset.id === IDS.assetBg)!, width: 2, height: 2,
+    relativePath: 'assets/item.png', sha256: hash(png) };
+  const layer = first.layers.find(item => item.id === IDS.layerAsset)!;
+  const motionTrack = (offsetX: number) => ({
+    tracks: [{ target: { kind: 'layer' as const, layerId: layer.id }, property: 'transform.offsetX' as const,
+      keys: [{ timeMs: 0, value: offsetX, interpolationToNext: 'linear' as const }] }],
+  });
+  const baseFirst = { ...first, durationMs: 3000, backgroundLayerId: null,
+    layers: [{ ...layer, x: 10, shotMotion: motionTrack(0) }],
+    dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  const altFirst = { ...baseFirst, layers: [{ ...layer, x: 10, shotMotion: motionTrack(5) }] };
+  const baseSecond = { ...first, id: secondId, name: '间隔镜', durationMs: 3000, backgroundLayerId: null,
+    layers: [{ ...layer, x: 20 }], dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  const videoShot = { ...first, id: videoShotId, name: '叠化视频镜', durationMs: 1000, backgroundLayerId: null,
+    layers: [{ ...layer, source: { kind: 'video' as const, assetId: videoId } }],
+    dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  const project = ProjectSchema.parse({ ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: sequenceId,
+    shots: [baseFirst, baseSecond, videoShot],
+    assets: [image, {
+      id: videoId, kind: 'video', name: '视频', relativePath: 'assets/v.mp4', mimeType: 'video/mp4',
+      width: 2, height: 2, sha256: 'a'.repeat(64),
+      videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 24,
+        presentationTicks: Array.from({ length: 24 }, (_, i) => i), hasAudio: false },
+    }],
+    shotTakes: [{ shotId: first.id, activeId: activeTakeId, takes: [
+      { id: activeTakeId, name: '默认演法', overrides: [] },
+      { id: altTakeId, name: '已锁定演法', overrides: shotTakeOverrides(baseFirst, altFirst) },
+    ] }],
+    editorialSequences: [
+      { id: sequenceId, name: '锁定目标出场', occurrences: [
+        { id: appearances[0], shotId: first.id, sourceInMs: 0, sourceOutMs: 2000 },
+        { id: appearances[1], shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
+        { id: appearances[2], shotId: first.id, takeId: altTakeId, sourceInMs: 500, sourceOutMs: 2500 },
+      ] },
+      { id: dissolveSeqId, name: '叠化视频', occurrences: [
+        { id: randomUUID(), shotId: first.id, sourceInMs: 0, sourceOutMs: 250 },
+        { id: randomUUID(), shotId: videoShotId, sourceInMs: 0, sourceOutMs: 250, transitionIn: { kind: 'dissolve', durationMs: 100 } },
+      ] },
+    ],
+  });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, image.relativePath), png);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  let frozen: ExportLoadFormalRequest;
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('Expected formal capture'); },
+    loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      const mapped = mapProjectTime(frozen.project, request.timeMs);
+      const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
+      const data = new Uint8Array([evaluated.layers[0]!.x, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
+    },
+    cancelJob: () => true,
+  };
+  const ff = new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  });
+  const service = new ExportService(renderer, new FileSystemService(directory), ff);
+  editorProjectStore.open(root, project);
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const set = (await run('rehearsal', { session, action: {
+      kind: 'start', goal: '已锁定出场隔离与叠化可用段', expectedRevision: revision, shotIds: [first.id],
+      variants: [{ label: '目标右移', operations: [{ name: 'layer.keyframe', shotId: first.id, layerId: layer.id,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 40 } } }] }],
+    } })).data;
+    const pinnedAction = {
+      kind: 'observe', setId: set.setId, shotId: first.id, jobId: randomUUID(), expectedRevision: revision,
+      candidateIds: [set.setId, set.candidates[0].id], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: appearances[2], startFrame: 0, endFrame: 119 },
+    };
+    await expect(run('rehearsal', { session, action: {
+      ...pinnedAction, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: appearances[2], startFrame: 0, endFrame: 23 },
+    } })).rejects.toThrow(/不在当前选定的帧范围内/);
+    expect((await run('rehearsal', { session, action: pinnedAction })).ok).toBe(true);
+    await observation.whenSettled(pinnedAction.jobId);
+    const pinned = (await run('job.status', { jobId: pinnedAction.jobId })).data;
+    expect(pinned, pinned.candidates[1]?.error).toMatchObject({ status: 'completed', playbackAvailable: true });
+    const xAt = async (frame: { path: string }) => decodeRgbaPng(await readFile(frame.path)).data[0];
+    expect([await xAt(pinned.candidates[0].frames[0]), await xAt(pinned.candidates[0].frames[48]), await xAt(pinned.candidates[0].frames[72])]).toEqual([10, 20, 15]);
+    expect([await xAt(pinned.candidates[1].frames[0]), await xAt(pinned.candidates[1].frames[48]), await xAt(pinned.candidates[1].frames[72])]).toEqual([10, 20, 50]);
+
+    // Video dissolve blocks F3–F5 and F6–F7 and recommends F0–F2, which then captures cleanly.
+    const blockedAction = {
+      kind: 'observe', setId: set.setId, shotId: first.id, jobId: randomUUID(), expectedRevision: revision,
+      candidateIds: [set.setId, set.candidates[0].id], output: { width: 2, height: 2 },
+      continuous: { editorialSequenceId: dissolveSeqId, startFrame: 0, endFrame: 7 },
+    };
+    expect((await run('rehearsal', { session, action: blockedAction })).ok).toBe(true);
+    await observation.whenSettled(blockedAction.jobId);
+    const blocked = (await run('job.status', { jobId: blockedAction.jobId })).data;
+    expect(blocked).toMatchObject({
+      status: 'failed', playbackAvailable: false,
+      editorialSupport: {
+        blockedRanges: [
+          expect.objectContaining({ startFrame: 3, endFrame: 5, reason: 'video-transition', transitionKind: 'dissolve', message: expect.stringContaining('叠化') }),
+          expect.objectContaining({ startFrame: 6, endFrame: 7, reason: 'embedded-video', shotId: videoShotId }),
+        ],
+        usableRanges: [{ startFrame: 0, endFrame: 2, containsTargetShot: true }],
+      },
+    });
+    const usable = blocked.editorialSupport.usableRanges[0]!;
+    const retryUsable = {
+      ...blockedAction, jobId: randomUUID(),
+      continuous: { editorialSequenceId: dissolveSeqId, startFrame: usable.startFrame, endFrame: usable.endFrame },
+    };
+    expect((await run('rehearsal', { session, action: retryUsable })).ok).toBe(true);
+    await observation.whenSettled(retryUsable.jobId);
+    const usableResult = (await run('job.status', { jobId: retryUsable.jobId })).data;
+    expect(usableResult, usableResult.candidates[0]?.error).toMatchObject({
+      status: 'completed', playbackAvailable: true, frameIndexes: [0, 1, 2],
+      candidates: [{ completedFrames: 3 }, { completedFrames: 3 }],
+    });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);

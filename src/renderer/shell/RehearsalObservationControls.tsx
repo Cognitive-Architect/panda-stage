@@ -49,7 +49,7 @@ const ObservationReceipt = z.object({
 type Receipt = z.infer<typeof ObservationReceipt>;
 const verifiedMotionCandidate = (receipt: Receipt, candidateId: string) =>
   receipt.status === 'completed' && receipt.candidates.some(row => row.id === candidateId && row.verifiedMotionFrames && !row.missing.length);
-type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true };
+type ObservationEntry = { action: ObserveRehearsalAction; receipt: Receipt; receiptOrder?: number; statusError?: string; controlError?: string; expired?: true; originSupport?: Receipt['editorialSupport'] };
 // Order responses by when status was requested, not when a prior file read began.
 function applyReceipt(entry: ObservationEntry, next: Receipt, order: number): ObservationEntry {
   if (order <= (entry.receiptOrder ?? 0) || next.revision !== entry.receipt.revision ||
@@ -122,11 +122,17 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
 
 function computeCutWindow(total: number, fps: number, first: number, after: number, cursorFrame: number, targetSeconds: number) {
   const count = Math.min(total, targetSeconds * fps, MAX_PROJECT_REHEARSAL_FRAMES);
-  const pose = Math.max(0, Math.min(total - 1, after - 1, cursorFrame));
-  // For a short Shot/occurrence include both cuts. For a longer one center on the cursor.
-  const middle = after - first < count ? Math.floor((first + after) / 2) : pose;
-  const startFrame = Math.max(0, Math.min(total - count, middle - Math.floor(count / 2)));
-  return { startFrame, endFrame: startFrame + count - 1, pose };
+  if (total <= count) {
+    return { startFrame: 0, endFrame: total - 1, pose: Math.max(0, Math.min(total - 1, cursorFrame)) };
+  }
+  // For a short Shot/occurrence include both cuts; for a longer one center on
+  // the cursor, and at a long sequence's tail play the remaining span rather
+  // than pulling backward to fill the full window.
+  const middle = after - first < count ? Math.floor((first + after) / 2) : Math.max(0, Math.min(total - 1, cursorFrame));
+  const startFrame = Math.max(0, middle - Math.floor(count / 2));
+  const endFrame = Math.min(total - 1, startFrame + count - 1);
+  const pose = Math.max(startFrame, Math.min(endFrame, cursorFrame));
+  return { startFrame, endFrame, pose };
 }
 
 type AdjacentShot = { id: string; label: string; frameCount: number };
@@ -332,7 +338,7 @@ export function RehearsalObservationControls({
     } catch { /* An unavailable status channel does not establish expiry. */ }
   }
 
-  async function perform(action: ObserveRehearsalAction, verifySource?: () => Promise<boolean>) {
+  async function perform(action: ObserveRehearsalAction, verifySource?: () => Promise<boolean>, originSupport?: Receipt['editorialSupport']) {
     if (busy) return;
     setBusy(true);
     setSubmissionError(undefined);
@@ -347,7 +353,7 @@ export function RehearsalObservationControls({
       }
       const receipt = ObservationReceipt.parse(response.data);
       setHistory(previous => ({ scope, entries: [
-        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt },
+        ...(previous?.scope === scope ? previous.entries.slice(-11) : []), { action, receipt, ...(originSupport ? { originSupport } : {}) },
       ] }));
       setJobId(action.jobId);
     } catch { setSubmissionError({ scope, message: '无法开始观察，请重新选择画格。' }); }
@@ -532,7 +538,8 @@ export function RehearsalObservationControls({
     );
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
-        editorialSequenceId: editorial.id, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: true,
+        editorialSequenceId: editorial.id, editorialOccurrenceId: selectedSeqOccurrence.id,
+        startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: true,
       } });
   }
 
@@ -650,7 +657,10 @@ export function RehearsalObservationControls({
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, last: event.target.value })} disabled={busy} /></label>
         <Button disabled={busy || !chosen.length || editorialInvalid} onClick={() => void perform({
           kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
-          continuous: { editorialSequenceId: editorial.id, startFrame: firstInSequence, endFrame: lastInSequence,
+          continuous: { editorialSequenceId: editorial.id,
+            ...(editorial.fps && selectedSeqOccurrence && selectedSeqOccurrence.first <= lastInSequence && selectedSeqOccurrence.last >= firstInSequence
+              ? { editorialOccurrenceId: selectedSeqOccurrence.id } : {}),
+            startFrame: firstInSequence, endFrame: lastInSequence,
             ...(lastInSequence - firstInSequence + 1 > 12 ? { previewInitialPlayback: true } : {}) },
         })}>跨切连续对照</Button>
         {!!editorial.reviewOccurrences?.length && <details>
@@ -918,12 +928,16 @@ export function RehearsalObservationControls({
           onClick={() => void perform({
             kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
             continuous: {
-              editorialSequenceId: priorRange.editorialSequenceId, startFrame: range.startFrame, endFrame: range.endFrame,
+              editorialSequenceId: priorRange.editorialSequenceId,
+              ...(priorRange.editorialOccurrenceId ? { editorialOccurrenceId: priorRange.editorialOccurrenceId } : {}),
+              startFrame: range.startFrame, endFrame: range.endFrame,
               ...(range.endFrame - range.startFrame + 1 > 12 ? { previewInitialPlayback: true } : {}),
             },
-          })}>查看可用片段 {formatEditorialFrameSpan(range.startFrame, range.endFrame)}</Button>)}
+          }, undefined, receipt.editorialSupport)}>查看可用片段 {formatEditorialFrameSpan(range.startFrame, range.endFrame)}</Button>)}
       </div>;
-    })() : null}
+    })() : (!expired && !running && priorRange?.editorialSequenceId && selected?.originSupport?.blockedRanges.length ? <div className="rehearsal-continuous-controls" role="status">
+      <span>原选段暂不支持：{selected.originSupport.blockedRanges.slice(0, 3).map(range => range.message).join('；')}{selected.originSupport.blockedRanges.length > 3 ? ' 等' : ''}</span>
+    </div> : null)}
     {submissionError?.scope === scope && <p role="alert">{submissionError.message}</p>}
     {expired ? <p role="alert">此观察已过期，请重新观察。</p> : <>
       {selected?.statusError && <p role="alert">{selected.statusError}</p>}

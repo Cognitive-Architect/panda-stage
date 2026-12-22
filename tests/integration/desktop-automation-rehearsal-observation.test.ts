@@ -129,9 +129,25 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   let dropFirstChunkFrame = false;
   let collidePlayback = false;
   let dropPriorityFrame = false;
+  let dropDefaultLaneOpeningAudio = false;
+  let defaultOpeningAudioPath: string | undefined;
   const observation = createDesktopFrameObservationJobs({
     getActiveJobId: service.getActiveJobId.bind(service), getJob: service.getJob.bind(service), cancelJob: service.cancelJob.bind(service),
-    renderObservationSoundtrack: service.renderObservationSoundtrack.bind(service),
+    renderObservationSoundtrack: async (...args) => {
+      const outPath = args[1];
+      const result = await service.renderObservationSoundtrack(...args);
+      if (dropDefaultLaneOpeningAudio) {
+        if (!defaultOpeningAudioPath) {
+          defaultOpeningAudioPath = outPath;
+        } else {
+          dropDefaultLaneOpeningAudio = false;
+          const victim = defaultOpeningAudioPath;
+          defaultOpeningAudioPath = undefined;
+          await unlink(victim);
+        }
+      }
+      return result;
+    },
     startPngSequenceExport: (...args) => {
       const job = service.startPngSequenceExport(...args);
       if (dropPriorityFrame) {
@@ -588,6 +604,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     if (!testAudio) expect(priorityResult.progress).not.toHaveProperty('firstAudiblePlayableMs');
     expect(observation.controls(prioritized.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
     expect(observation.controls(prioritized.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
+    const onlyPathFetched = (await run('job.status', { jobId: prioritized.jobId })).data;
+    expect(onlyPathFetched.progress).not.toHaveProperty('reopenedAtMs');
+    observation.recordPlaybackOpened(prioritized.jobId, root, session, revision, path.join(dir, 'wrong-page.html'));
+    observation.recordPlaybackOpened(prioritized.jobId, root, session, revision, path.join(dir, 'wrong-page.html'));
+    expect((await run('job.status', { jobId: prioritized.jobId })).data.progress).not.toHaveProperty('reopenedAtMs');
+    observation.recordPlaybackOpened(prioritized.jobId, root, session, revision, priorityResult.playbackPath);
+    observation.recordPlaybackOpened(prioritized.jobId, root, session, revision, priorityResult.playbackPath);
     const reopened = (await run('job.status', { jobId: prioritized.jobId })).data;
     expect(reopened.progress.reopenedAtMs).toEqual(expect.any(Number));
     expect(reopened.progress.reopenedAtMs).toBeGreaterThanOrEqual(reopened.progress.fullReadyMs);
@@ -920,6 +943,24 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(invalidated).not.toHaveProperty('playbackPath');
       expect(invalidated.candidates[1]).not.toHaveProperty('audioPath');
       expect(observation.controls(gap.jobId, root, session, revision, 'open')).toMatchObject({ ok: false });
+      // When the default lane's opening soundtrack is gone while another lane remains
+      // healthy, firstPlayableMs may still record but firstAudiblePlayableMs must not.
+      const defaultLost = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 2),
+        continuous: { startFrame: 20, endFrame: 32, previewInitialPlayback: true } };
+      let defaultLostPrefix: ReturnType<typeof observation.inspect> | undefined;
+      const beforeDefaultLost = renderedTimes.length;
+      dropDefaultLaneOpeningAudio = true;
+      onRenderedTime = () => {
+        if (renderedTimes.length === beforeDefaultLost + 25) {
+          defaultLostPrefix = observation.inspect({ name: 'job.status', jobId: defaultLost.jobId });
+        }
+      };
+      expect((await run('rehearsal', { session, action: defaultLost })).ok).toBe(true);
+      await observation.whenSettled(defaultLost.jobId);
+      onRenderedTime = undefined;
+      expect(defaultLostPrefix).toMatchObject({ ok: true, data: { status: 'running', progress: { firstPlayableMs: expect.any(Number) } } });
+      if (!defaultLostPrefix?.ok) throw new Error('Expected prefix status for lost default soundtrack.');
+      expect((defaultLostPrefix.data as { progress: Record<string, unknown> }).progress).not.toHaveProperty('firstAudiblePlayableMs');
     }
     let confirmation = (await run('rehearsal', { session, action: confirmAction })).data;
     if (confirmation.status === 'retention-incomplete') {
