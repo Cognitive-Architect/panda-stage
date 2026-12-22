@@ -136,7 +136,7 @@ export type StagePickVerifyResult =
   | { readonly valid: true }
   | { readonly valid: false; readonly reason: StagePickVerifyReason };
 
-function konvaTransformToMatrix(transform: {
+export function konvaTransformToMatrix(transform: {
   x: number;
   y: number;
   offsetX: number;
@@ -333,19 +333,23 @@ function isEditableFromReasons(reasons: readonly StagePickBlockedReason[]): bool
 function buildAvailableEdits(
   project: Project,
   layer: Layer,
+  evaluated: EvaluatedLayer,
   blockedReasons: readonly StagePickBlockedReason[],
 ): StagePickEditOption[] {
   const firstHard = blockedReasons.find((reason) => STAGE_PICK_BLOCKED_META[reason].hardBlocked);
   const hardBlocked = Boolean(firstHard);
+  const isScreenSpace = evaluated.effectiveCameraSpace === 'screen';
   const canKey = !hardBlocked && !blockedReasons.includes('unsupported-root-motion');
+  const canPlacePoints = canKey && !isScreenSpace;
   const keyReason = firstHard
     ? STAGE_PICK_BLOCKED_META[firstHard].reason
     : blockedReasons.includes('unsupported-root-motion')
       ? STAGE_PICK_BLOCKED_META['unsupported-root-motion'].reason
       : undefined;
+  const placeReason = keyReason ?? (isScreenSpace ? '屏幕空间图层暂不支持按世界接触点落点。' : undefined);
   const hardReason = firstHard ? STAGE_PICK_BLOCKED_META[firstHard].reason : undefined;
   const edits: StagePickEditOption[] = [
-    { command: 'layer.keyframe.place-points', enabled: canKey, ...(canKey ? {} : { reason: keyReason }) },
+    { command: 'layer.keyframe.place-points', enabled: canPlacePoints, ...(canPlacePoints ? {} : { reason: placeReason }) },
     { command: 'layer.keyframe.upsert', enabled: canKey, ...(canKey ? {} : { reason: keyReason }) },
     { command: 'layer.transform', enabled: !hardBlocked, ...(hardBlocked ? { reason: hardReason } : {}) },
   ];
@@ -512,7 +516,7 @@ function buildDescription(input: {
     editable,
     blockedReasons,
     missingAssetIds,
-    availableEdits: buildAvailableEdits(project, layer, blockedReasons),
+    availableEdits: buildAvailableEdits(project, layer, evaluated, blockedReasons),
     editableAlternatives: editable
       ? []
       : collectEditableAlternatives(shot, layer.id, activeParentId, sameSpotEditableIds, editableById),

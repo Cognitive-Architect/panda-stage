@@ -666,3 +666,196 @@ it('returns matching pick stack and editable object metadata through desktop aut
     editorProjectStore.clear();
   }
 });
+
+it('round-trips camera-projected editablePivot.stage through place-points without drifting', async () => {
+  const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+  const { editorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const scene = buildOverlappingScene();
+  editorProjectStore.open('stage-pick-roundtrip.pandastage', scene.project);
+  try {
+    const sessionId = randomUUID();
+    const before = queryDesktopProject(sessionId, {
+      kind: 'object',
+      shotId: IDS.shot,
+      layerId: scene.bagBackId,
+      timeMs: scene.tTarget,
+      throughCamera: true,
+      sequenceId: scene.sequenceId,
+      occurrenceId: scene.occurrence2Id,
+    });
+    expect(before.ok).toBe(true);
+    if (!before.ok) return;
+    const beforePick = (before.data.object as {
+      pick: { editablePivot: { world: { x: number; y: number }; stage: { x: number; y: number } }; pickToken: Record<string, unknown> };
+    }).pick;
+
+    // Feeding editablePivot.stage with stagePointSpace: 'stage' keeps the camera position unchanged.
+    const placedStage = applyDesktopLayerKeyframe(
+      scene.project,
+      {
+        name: 'layer.keyframe',
+        shotId: IDS.shot,
+        layerId: scene.bagBackId,
+        edit: {
+          kind: 'place-points',
+          anchorLayerId: scene.bagBackId,
+          stagePointSpace: 'stage',
+          throughCamera: true,
+          sequenceId: scene.sequenceId,
+          occurrenceId: scene.occurrence2Id,
+          expectedPick: beforePick.pickToken as never,
+          keys: [{ timeMs: scene.tTarget, localPoint: { x: 0, y: 0 }, stagePoint: beforePick.editablePivot.stage }],
+        },
+      },
+      { projectId: scene.project.id, instanceId: editorProjectStore.getProjectInstanceId() ?? 0 },
+    );
+    editorProjectStore.open('stage-pick-roundtrip-after.pandastage', placedStage.project);
+    const afterStage = queryDesktopProject(sessionId, {
+      kind: 'object',
+      shotId: IDS.shot,
+      layerId: scene.bagBackId,
+      timeMs: scene.tTarget,
+      throughCamera: true,
+      sequenceId: scene.sequenceId,
+      occurrenceId: placedStage.value.occurrenceId as string,
+    });
+    expect(afterStage.ok).toBe(true);
+    if (!afterStage.ok) return;
+    const afterStagePivot = (afterStage.data.object as {
+      pick: { editablePivot: { stage: { x: number; y: number } } };
+    }).pick.editablePivot.stage;
+    expect(afterStagePivot.x).toBeCloseTo(beforePick.editablePivot.stage.x, 4);
+    expect(afterStagePivot.y).toBeCloseTo(beforePick.editablePivot.stage.y, 4);
+
+    // Default world space still accepts editablePivot.world directly without drifting.
+    const placedWorld = applyDesktopLayerKeyframe(scene.project, {
+      name: 'layer.keyframe',
+      shotId: IDS.shot,
+      layerId: scene.bagBackId,
+      edit: {
+        kind: 'place-points',
+        anchorLayerId: scene.bagBackId,
+        keys: [{ timeMs: scene.tTarget, localPoint: { x: 0, y: 0 }, stagePoint: beforePick.editablePivot.world }],
+      },
+    });
+    const afterWorld = evaluateShotAtTime(placedWorld.project.shots[0]!, scene.tTarget, placedWorld.project)
+      .layers.find((row) => row.id === scene.bagBackId)!;
+    const worldMat = evaluatedLayerWorldMatrix(afterWorld);
+    expect(worldMat.tx).toBeCloseTo(beforePick.editablePivot.world.x, 4);
+    expect(worldMat.ty).toBeCloseTo(beforePick.editablePivot.world.y, 4);
+  } finally {
+    editorProjectStore.clear();
+  }
+});
+
+it('rejects reusing an occurrence 1 pickToken to edit occurrence 2 even when both share the same take and frame', async () => {
+  const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+  const { editorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const scene = buildOverlappingScene();
+  // Make occurrence 1 and occurrence 2 share the exact same takeId and frame.
+  const shared = ProjectSchema.parse({
+    ...scene.project,
+    editorialSequences: scene.project.editorialSequences!.map((seq) => ({
+      ...seq,
+      occurrences: seq.occurrences.map((occ) => ({ ...occ, takeId: scene.takeId })),
+    })),
+  });
+  editorProjectStore.open('stage-pick-cross-occ.pandastage', shared);
+  try {
+    const sessionId = randomUUID();
+    const instanceId = editorProjectStore.getProjectInstanceId() ?? 0;
+    const q1 = queryDesktopProject(sessionId, {
+      kind: 'object',
+      shotId: IDS.shot,
+      layerId: scene.bagBackId,
+      timeMs: scene.tTarget,
+      throughCamera: true,
+      sequenceId: scene.sequenceId,
+      occurrenceId: scene.occurrence1Id,
+    });
+    expect(q1.ok).toBe(true);
+    if (!q1.ok) return;
+    const token1 = (q1.data.object as { pick: { pickToken: Record<string, unknown> } }).pick.pickToken;
+
+    const tryApply = (override: Record<string, unknown>, ctxOverride?: { instanceId?: number; projectId?: string }) =>
+      applyDesktopLayerKeyframe(
+        shared,
+        {
+          name: 'layer.keyframe',
+          shotId: IDS.shot,
+          layerId: scene.bagBackId,
+          edit: {
+            kind: 'place-points',
+            anchorLayerId: scene.bagBackId,
+            sequenceId: scene.sequenceId,
+            occurrenceId: scene.occurrence2Id,
+            expectedPick: token1 as never,
+            keys: [{ timeMs: scene.tTarget, localPoint: { x: 0, y: 0 }, stagePoint: { x: 1000, y: 600 } }],
+            ...override,
+          },
+        },
+        { projectId: shared.id, instanceId, ...ctxOverride },
+      );
+
+    expect(() => tryApply({})).toThrow(/occurrence-changed/);
+    expect(() => tryApply({ occurrenceId: scene.occurrence1Id, throughCamera: false })).toThrow(/camera-mode-changed/);
+    expect(() => tryApply({ occurrenceId: scene.occurrence1Id }, { instanceId: instanceId + 1 })).toThrow(/instance-changed/);
+    expect(() => tryApply({ occurrenceId: scene.occurrence1Id, expectedPick: { ...token1, layerId: scene.handId } })).toThrow(/target-changed/);
+    // Neither occurrence gained a new take.
+    expect(shared.editorialSequences![0]!.occurrences.map((occ) => occ.takeId)).toEqual([scene.takeId, scene.takeId]);
+  } finally {
+    editorProjectStore.clear();
+  }
+});
+
+it('returns occurrence-scoped static info when object query omits timeMs and disables place-points for screen-space layers', async () => {
+  const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+  const { editorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const scene = buildOverlappingScene();
+  const screenProject = ProjectSchema.parse({
+    ...scene.project,
+    shots: scene.project.shots.map((shot) => ({
+      ...shot,
+      layers: shot.layers.map((layer) =>
+        layer.id === scene.bagTwinId ? { ...layer, cameraSpace: 'screen' as const } : layer,
+      ),
+    })),
+  });
+  editorProjectStore.open('stage-pick-occ-omit-time.pandastage', screenProject);
+  try {
+    const sessionId = randomUUID();
+    const omitted = queryDesktopProject(sessionId, {
+      kind: 'object',
+      shotId: IDS.shot,
+      layerId: scene.bagBackId,
+      sequenceId: scene.sequenceId,
+      occurrenceId: scene.occurrence2Id,
+    });
+    expect(omitted.ok).toBe(true);
+    if (!omitted.ok) return;
+    expect(omitted.data.object).toMatchObject({
+      id: scene.bagBackId,
+      missingTimeMs: true,
+      occurrence: expect.objectContaining({ occurrenceId: scene.occurrence2Id, takeId: scene.takeId }),
+    });
+
+    const timed = queryDesktopProject(sessionId, {
+      kind: 'object',
+      shotId: IDS.shot,
+      layerId: scene.bagTwinId,
+      timeMs: scene.tTarget,
+      throughCamera: true,
+      sequenceId: scene.sequenceId,
+      occurrenceId: scene.occurrence2Id,
+    });
+    expect(timed.ok).toBe(true);
+    if (!timed.ok) return;
+    const placeEdit = (timed.data.object as {
+      pick: { availableEdits: Array<{ command: string; enabled: boolean; reason?: string }> };
+    }).pick.availableEdits.find((row) => row.command === 'layer.keyframe.place-points');
+    expect(placeEdit?.enabled).toBe(false);
+    expect(placeEdit?.reason).toContain('屏幕空间');
+  } finally {
+    editorProjectStore.clear();
+  }
+});

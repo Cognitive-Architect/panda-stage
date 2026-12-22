@@ -361,36 +361,38 @@ export function ReviewInk({
           <IconButton variant="secondary" aria-label="关闭试演" title="关闭试演"
             icon={<DecorativeIcon icon={X} size={14} />} onClick={() => setReworkPlan(null)} />
         </div>
-        {activeRework.plan.moving.length > 0 && (
-          <p className="canvas-review-rework-line">
-            <span>随动：</span>
-            {activeRework.plan.moving.map(item =>
-              item.beforeMs !== undefined && item.afterMs !== undefined && item.beforeMs !== item.afterMs
-                ? `${item.label} ${item.beforeMs}→${item.afterMs} ms`
-                : item.label,
-            ).join('、')}
-          </p>
-        )}
-        {activeRework.plan.preserved.length > 0 && (
-          <p className="canvas-review-rework-line">
-            <span>保留：</span>
-            {activeRework.plan.preserved.map(item => item.label).slice(0, 6).join('、')}
-          </p>
-        )}
-        {activeRework.plan.conflicts.map((conflict, i) => (
-          <p key={i} className="canvas-review-rework-conflict" role="alert">
-            {conflict.actionLabel}：{conflict.message}
-          </p>
-        ))}
-        {activeRework.plan.independentOptions.length > 0 && (
-          <div className="canvas-review-rework-actions">
-            {activeRework.plan.independentOptions.map(option => (
-              <Button key={option.id} variant="secondary" onClick={() => openRework(option)}>
-                {option.label}
-              </Button>
-            ))}
-          </div>
-        )}
+        <div className="canvas-review-rework-body">
+          {activeRework.plan.moving.length > 0 && (
+            <p className="canvas-review-rework-line">
+              <span>随动：</span>
+              {activeRework.plan.moving.map(item =>
+                item.beforeMs !== undefined && item.afterMs !== undefined && item.beforeMs !== item.afterMs
+                  ? `${item.label} ${item.beforeMs}→${item.afterMs} ms`
+                  : item.label,
+              ).join('、')}
+            </p>
+          )}
+          {activeRework.plan.preserved.length > 0 && (
+            <p className="canvas-review-rework-line">
+              <span>保留：</span>
+              {activeRework.plan.preserved.map(item => item.label).slice(0, 6).join('、')}
+            </p>
+          )}
+          {activeRework.plan.conflicts.map((conflict, i) => (
+            <p key={i} className="canvas-review-rework-conflict" role="alert">
+              {conflict.actionLabel}：{conflict.message}
+            </p>
+          ))}
+          {activeRework.plan.independentOptions.length > 0 && (
+            <div className="canvas-review-rework-options">
+              {activeRework.plan.independentOptions.map(option => (
+                <Button key={option.id} variant="secondary" onClick={() => openRework(option)}>
+                  {option.label}
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
         <div className="canvas-review-rework-actions">
           {onPreviewRework && activeRework.plan.status === 'ready' && (
             <Button variant="secondary" onClick={() =>

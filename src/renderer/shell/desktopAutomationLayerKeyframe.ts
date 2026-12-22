@@ -17,7 +17,7 @@ const motion = new LayerMotionService();
 export function applyDesktopLayerKeyframe(
   project: Project,
   command: KeyframeCommand,
-  context?: { instanceId?: number },
+  context?: { projectId?: string; instanceId?: number; throughCamera?: boolean },
 ): {
   project: Project; label: string; value: Record<string, unknown>;
 } {
@@ -27,29 +27,40 @@ export function applyDesktopLayerKeyframe(
       ? { sequenceId: edit.sequenceId, occurrenceId: edit.occurrenceId }
       : undefined;
     const { shot: resolvedShot, occurrence } = resolveStagePickOccurrence(project, shotId, location);
+    const liveProjectId = context?.projectId ?? project.id;
+    const liveInstanceId = context?.instanceId ?? 0;
+    const throughCamera = edit.throughCamera ?? context?.throughCamera ?? true;
+    const currentContext = {
+      projectId: liveProjectId,
+      instanceId: liveInstanceId,
+      shotId,
+      timeMs: edit.keys[0]!.timeMs,
+      sequenceId: occurrence?.sequenceId,
+      occurrenceId: occurrence?.occurrenceId,
+      takeId: occurrence?.takeId,
+      throughCamera,
+    };
+    if (edit.expectedPick) {
+      if (edit.expectedPick.layerId !== layerId) {
+        throw new Error('目标校验已失效（target-changed），请重新点选后再落点。');
+      }
+      const verified = verifyStagePickTarget(project, edit.expectedPick, currentContext);
+      if (!verified.valid) {
+        throw new Error(`目标校验已失效（${verified.reason}），请重新点选后再落点。`);
+      }
+    }
     if (edit.expectedTakeId !== undefined || edit.expectedTimeMs !== undefined) {
-      const checkTimeMs = edit.expectedTimeMs ?? edit.keys[0]!.timeMs;
-      const instanceId = context?.instanceId ?? 0;
       const verified = verifyStagePickTarget(project, {
-        projectId: project.id,
-        instanceId,
+        projectId: liveProjectId,
+        instanceId: liveInstanceId,
         shotId,
         layerId,
-        timeMs: checkTimeMs,
+        timeMs: edit.expectedTimeMs ?? edit.keys[0]!.timeMs,
         sequenceId: edit.sequenceId,
         occurrenceId: edit.occurrenceId,
         takeId: edit.expectedTakeId,
-        throughCamera: true,
-      }, {
-        projectId: project.id,
-        instanceId,
-        shotId,
-        timeMs: edit.keys[0]!.timeMs,
-        sequenceId: edit.sequenceId,
-        occurrenceId: edit.occurrenceId,
-        takeId: occurrence?.takeId,
-        throughCamera: true,
-      });
+        throughCamera,
+      }, currentContext);
       if (!verified.valid) {
         throw new Error(`目标校验已失效（${verified.reason}），请重新点选后再落点。`);
       }
@@ -58,7 +69,10 @@ export function applyDesktopLayerKeyframe(
     const workingBase = occurrence
       ? { ...project, shots: project.shots.map(row => row.id === shotId ? resolvedShot : row) }
       : project;
-    const keys = planLayerPointKeys(workingBase, shotId, layerId, edit.anchorLayerId, edit.keys);
+    const keys = planLayerPointKeys(workingBase, shotId, layerId, edit.anchorLayerId, edit.keys, {
+      stagePointSpace: edit.stagePointSpace,
+      throughCamera,
+    });
     const guarded = edit.isolateFrame
       ? insertIsolatedPlacementGuards(workingBase, shotId, layerId, keys)
       : workingBase;

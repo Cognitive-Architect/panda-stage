@@ -7,7 +7,9 @@ import { createLayerAnimationClip, evaluateLayerRelativeMotionValues, layerPivot
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type { AnimationProperty, AnimationTrack, Project } from '../models';
 import { prepareShot } from '../prepared-shot';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
+import { konvaTransformToMatrix } from './StagePickService';
 
 type Placement = {
   timeMs: number; localPoint: Point; stagePoint: Point;
@@ -17,8 +19,14 @@ type Placement = {
 /** Move a layer or its direct controller so an authored local point lands on
  * a stage mark. Resolve every pose against the original animation, so adding
  * an earlier key cannot silently change the scale of a later contact. */
-export function planLayerPointKeys(project: Project, shotId: string, layerId: string, anchorLayerId: string,
-  keys: readonly Placement[]) {
+export function planLayerPointKeys(
+  project: Project,
+  shotId: string,
+  layerId: string,
+  anchorLayerId: string,
+  keys: readonly Placement[],
+  options?: { readonly stagePointSpace?: 'world' | 'stage'; readonly throughCamera?: boolean },
+) {
   const shot = project.shots.find(row => row.id === shotId);
   const layer = shot?.layers.find(row => row.id === layerId);
   const anchor = shot?.layers.find(row => row.id === anchorLayerId);
@@ -26,6 +34,9 @@ export function planLayerPointKeys(project: Project, shotId: string, layerId: st
   const clip = layerRootMotionClip(layer);
   const pivot = clip ? rootMotionLocalPivot(clip) : { x: 0, y: 0 };
   const prepared = prepareShot(project, shot);
+  const sampleCamera = options?.stagePointSpace === 'stage' && options.throughCamera !== false
+    ? prepareShotCamera(project, shot, 'static')
+    : undefined;
   // If any key in this batch edits rotation or scale, pin that channel on every
   // key in the batch so an earlier contact cannot silently alter a later one.
   const touchesRotation = keys.some(key => key.rotationDeg !== undefined);
@@ -46,9 +57,16 @@ export function planLayerPointKeys(project: Project, shotId: string, layerId: st
     const inverse = invertAffineMatrix(evaluatedLayerWorldMatrix(root));
     const parent = root.parentSpace && invertAffineMatrix(root.parentSpace);
     if (!inverse || parent === null) throw new Error('当前图层或父级变换不可逆。');
+    let worldPoint = key.stagePoint;
+    if (sampleCamera) {
+      const projection = resolveLayerCameraTransform(root, sampleCamera(timeMs), project.width, project.height);
+      const cameraInverse = projection ? invertAffineMatrix(konvaTransformToMatrix(projection)) : null;
+      if (!cameraInverse) throw new Error(`${timeMs} ms 时无法把画面坐标换算回世界坐标。`);
+      worldPoint = projectAffinePoint(cameraInverse, key.stagePoint);
+    }
     const local = anchor === layer ? key.localPoint
       : projectAffinePoint(inverse, projectAffinePoint(evaluatedLayerWorldMatrix(source), key.localPoint));
-    const target = parent ? projectAffinePoint(parent, key.stagePoint) : key.stagePoint;
+    const target = parent ? projectAffinePoint(parent, worldPoint) : worldPoint;
     const pre = evaluateLayerPreTrackState(shot, layer, timeMs, project);
     const base = { ...pre.motion.displayPosition, scaleX: pre.scaleX, scaleY: pre.scaleY, rotationDeg: pre.rotationDeg };
     const current = evaluateLayerRelativeMotionValues(clip, layerId, timeMs);

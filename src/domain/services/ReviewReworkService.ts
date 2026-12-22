@@ -1,3 +1,4 @@
+import { audioClipDurationMs } from '../audio-contract';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../layer-parent-space';
 import { effectDriverTime, type EffectCue, type EffectRetimeAudioPolicy } from '../models/effectCue';
@@ -5,10 +6,10 @@ import type { Project } from '../models/project';
 import type { ReviewMark } from '../models/reviewMark';
 import type { Shot } from '../models/shot';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
-import { editorialTimeForSource } from '../selectors/editorialTiming';
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 import { AudioClipService } from './AudioClipService';
-import { planEditorialCueRetime } from './EditorialCueRetimeService';
+import { planEditorialCueRetime, resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { planEffectCueRetime } from './EffectCueRetimeService';
 import { shotTakeOverrides } from './RehearsalChanges';
@@ -168,23 +169,35 @@ function matchCueForMark(shot: Shot, mark: ReviewMark, fps: number, explicitCueI
   readonly error?: string;
 } {
   const cues = shot.effectCues ?? [];
+  const layerId = mark.target?.layerId;
+  const twoFrameWindowMs = Math.max(1, frameTimeMs(2, fps));
+  const inMarkWindow = (timeMs: number) =>
+    mark.range
+      ? timeMs >= mark.range.startMs && timeMs < mark.range.endMs
+      : Math.abs(timeMs - mark.timeMs) <= twoFrameWindowMs;
   if (explicitCueId) {
     const found = cues.find((row) => row.id === explicitCueId);
-    return found ? { cue: found } : { error: '找不到指定的声画关联接点。' };
+    if (!found) return { error: '找不到指定的声画关联接点。' };
+    if (layerId && !cueTouchesLayer(shot, found, layerId)) {
+      return { error: '指定的声画关联接点不属于当前批注目标图层。' };
+    }
+    const timeMs = effectDriverTime(shot, found.driver);
+    if (timeMs === undefined) {
+      return { error: '指定接点的驱动事件或标记已失效。' };
+    }
+    if (!inMarkWindow(timeMs)) {
+      return { error: '指定的声画关联接点不在当前批注的时间范围内。' };
+    }
+    return { cue: found };
   }
-  const layerId = mark.target?.layerId;
   const candidateCues = layerId ? cues.filter((cue) => cueTouchesLayer(shot, cue, layerId)) : cues;
   if (candidateCues.length === 0) {
     return { error: '当前批注对象没有可改时的声画关联接点。' };
   }
-  const twoFrameWindowMs = Math.max(1, frameTimeMs(2, fps));
   const timed = candidateCues.flatMap((cue) => {
     const timeMs = effectDriverTime(shot, cue.driver);
     if (timeMs === undefined) return [];
-    const inRange = mark.range
-      ? timeMs >= mark.range.startMs && timeMs < mark.range.endMs
-      : Math.abs(timeMs - mark.timeMs) <= twoFrameWindowMs;
-    return inRange ? [{ cue, timeMs, distance: Math.abs(timeMs - mark.timeMs) }] : [];
+    return inMarkWindow(timeMs) ? [{ cue, timeMs, distance: Math.abs(timeMs - mark.timeMs) }] : [];
   });
   if (timed.length === 0) {
     return { error: '当前帧附近没有与批注对象匹配的动作／声音接点。' };
@@ -194,6 +207,110 @@ function matchCueForMark(shot: Shot, mark: ReviewMark, fps: number, explicitCueI
     return { error: `存在多个等近接点（${timed.map((row) => row.cue.name).join('、')}），请明确指定接点。` };
   }
   return { cue: timed[0]!.cue };
+}
+
+function validateStandaloneAudioMove(
+  project: Project,
+  resolvedShot: Shot,
+  mark: ReviewMark,
+  fps: number,
+  occurrence: StagePickOccurrence | undefined,
+  move: { readonly clipId: string; readonly startMs: number },
+  explicitCueId?: string,
+): {
+  readonly ok: true;
+  readonly cue: EffectCue;
+  readonly clip: Shot['audioClips'][number];
+  readonly duration: number;
+  readonly minStartMs: number;
+  readonly maxStartMs: number;
+} | {
+  readonly ok: false;
+  readonly scope: ReviewReworkConflict['scope'];
+  readonly message: string;
+  readonly label: string;
+} {
+  const cueMatch = matchCueForMark(resolvedShot, mark, fps, explicitCueId);
+  if (!cueMatch.cue) {
+    return { ok: false, scope: 'cue', label: mark.target?.name ?? '接点', message: cueMatch.error ?? '找不到可核对的声画关联接点。' };
+  }
+  const cue = cueMatch.cue;
+  const clip = resolvedShot.audioClips.find((row) => row.id === move.clipId);
+  if (!clip) {
+    return { ok: false, scope: 'audio', label: '声音片段', message: '找不到要独立移动的声音片段。' };
+  }
+  if (!cue.audioClipIds.includes(clip.id)) {
+    return { ok: false, scope: 'audio', label: clip.name, message: '该声音不属于当前批注关联的接点，不能通过本次返工移动。' };
+  }
+  if (clip.role === 'dialogue' || clip.role === 'bgm' || resolvedShot.dialogues.some((line) => line.audioClipId === clip.id)) {
+    return { ok: false, scope: 'audio', label: clip.name, message: '对白与背景音乐受保护，不能通过本次返工独立移动。' };
+  }
+  if (!Number.isSafeInteger(move.startMs)) {
+    return { ok: false, scope: 'audio', label: clip.name, message: '独立移音的目标时间必须是整数毫秒。' };
+  }
+  const duration = audioClipDurationMs(clip);
+  let minStartMs = 0;
+  let maxStartMs = resolvedShot.durationMs - duration;
+  if (occurrence) {
+    try {
+      const bounds = resolveOccurrenceExclusiveBounds(project, occurrence.sequenceId, occurrence.occurrenceId);
+      const { sourceMin, sourceMax, span } = bounds;
+      if (clip.startMs < sourceMin || clip.startMs >= sourceMax || clip.endMs > sourceMax) {
+        return {
+          ok: false,
+          scope: 'occurrence',
+          label: clip.name,
+          message: `原声音片段 [${clip.startMs}, ${clip.endMs}) ms 超出本次出镜独占范围 [${sourceMin}, ${sourceMax}) ms，无法独立移动。`,
+        };
+      }
+      minStartMs = Math.max(minStartMs, sourceMin);
+      maxStartMs = Math.min(maxStartMs, sourceMax - duration);
+      if (move.startMs >= sourceMax || move.startMs + duration > sourceMax) {
+        return {
+          ok: false,
+          scope: 'audio',
+          label: clip.name,
+          message: maxStartMs >= minStartMs
+            ? `独立移音目标 [${move.startMs}, ${move.startMs + duration}) ms 超出本次出镜裁切／转场独占范围 [${sourceMin}, ${sourceMax}) ms；可行起点范围为 [${minStartMs}, ${maxStartMs}] ms。`
+            : `片段时长 ${duration} ms 超出本次出镜独占范围 [${sourceMin}, ${sourceMax}) ms，无法独立移动。`,
+        };
+      }
+      if (span.rate !== 1) {
+        const editorialStart = editorialTimeForSource(span, move.startMs);
+        const editorialEnd = editorialTimeForSource(span, move.startMs + duration);
+        if (editorialStart < bounds.soleStart || editorialEnd > bounds.soleEnd) {
+          return {
+            ok: false,
+            scope: 'occurrence',
+            label: clip.name,
+            message: `变速出镜下目标声音超出独占区间，可行起点范围为 [${minStartMs}, ${maxStartMs}] ms。`,
+          };
+        }
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        scope: 'occurrence',
+        label: clip.name,
+        message: error instanceof Error ? error.message : '当前出镜不允许独立移动声音。',
+      };
+    }
+  }
+  if (maxStartMs < minStartMs) {
+    return { ok: false, scope: 'audio', label: clip.name, message: `片段时长 ${duration} ms 超出可用范围，无法独立移动。` };
+  }
+  if (move.startMs < minStartMs || move.startMs > maxStartMs) {
+    return {
+      ok: false,
+      scope: 'audio',
+      label: clip.name,
+      message: `独立移音目标 ${move.startMs} ms 超出可行范围 [${minStartMs}, ${maxStartMs}] ms（片段时长 ${duration} ms）。`,
+    };
+  }
+  if (move.startMs === clip.startMs) {
+    return { ok: false, scope: 'audio', label: clip.name, message: `声音已在 ${clip.startMs} ms，未产生变化。` };
+  }
+  return { ok: true, cue, clip, duration, minStartMs, maxStartMs };
 }
 
 function buildAdjacentContext(project: Project, shot: Shot, occurrence: StagePickOccurrence | undefined, fromMs: number, toMs: number) {
@@ -380,64 +497,94 @@ function collectIndependentOptions(
   project: Project,
   sourceShot: Shot,
   resolvedShot: Shot,
+  mark: ReviewMark,
+  fps: number,
   cue: EffectCue,
   targetTimeMs: number,
   deltaMs: number,
   occurrence: StagePickOccurrence | undefined,
   deltaFrames: number,
+  includePolicyOptions = true,
 ): ReviewReworkIndependentOption[] {
   const options: ReviewReworkIndependentOption[] = [];
   const audioService = new AudioClipService();
 
   for (const clipId of cue.audioClipIds) {
     const clip = resolvedShot.audioClips.find((row) => row.id === clipId);
-    if (!clip || clip.role === 'dialogue') continue;
-    for (const mode of ['lock', 'detach'] as const) {
-      const policy: EffectRetimeAudioPolicy = [{ clipId, mode }];
-      let viable = false;
-      if (occurrence) {
-        try {
-          planEditorialCueRetime(project, {
-            sequenceId: occurrence.sequenceId,
-            occurrenceId: occurrence.occurrenceId,
-            cueId: cue.id,
-            deltaFrames,
+    if (!clip || clip.role === 'dialogue' || clip.role === 'bgm') continue;
+    if (includePolicyOptions) {
+      for (const mode of ['lock', 'detach'] as const) {
+        const policy: EffectRetimeAudioPolicy = [{ clipId, mode }];
+        let viable = false;
+        if (occurrence) {
+          try {
+            planEditorialCueRetime(project, {
+              sequenceId: occurrence.sequenceId,
+              occurrenceId: occurrence.occurrenceId,
+              cueId: cue.id,
+              deltaFrames,
+              audioPolicy: policy,
+            });
+            viable = true;
+          } catch {
+            // Independent option is unavailable when editorial cue retime rejects it.
+          }
+        } else {
+          const trial = planEffectCueRetime(project, sourceShot.id, cue.id, targetTimeMs, policy);
+          viable = trial.receipt.conflicts.length === 0 && trial.receipt.changed;
+        }
+        if (viable) {
+          options.push({
+            id: `${mode}:${clipId}`,
+            label: mode === 'lock' ? `保留「${clip.name}」原时点并移动动作` : `断开「${clip.name}」并只移动动作`,
+            description: mode === 'lock' ? '动作改时，此声音留在原位且保留关联。' : '动作改时，此声音留在原位并解除本次联动。',
             audioPolicy: policy,
           });
-          viable = true;
-        } catch {
-          // Independent option is unavailable when editorial cue retime rejects it.
         }
-      } else {
-        const trial = planEffectCueRetime(project, sourceShot.id, cue.id, targetTimeMs, policy);
-        viable = trial.receipt.conflicts.length === 0 && trial.receipt.changed;
-      }
-      if (viable) {
-        options.push({
-          id: `${mode}:${clipId}`,
-          label: mode === 'lock' ? `保留「${clip.name}」原时点并移动动作` : `断开「${clip.name}」并只移动动作`,
-          description: mode === 'lock' ? '动作改时，此声音留在原位且保留关联。' : '动作改时，此声音留在原位并解除本次联动。',
-          audioPolicy: policy,
-        });
       }
     }
-    const candidateStartMs = clip.startMs + deltaMs;
-    if (candidateStartMs >= 0 && candidateStartMs + (clip.endMs - clip.startMs) <= resolvedShot.durationMs) {
+    let candidateStartMs = clip.startMs + deltaMs;
+    if (occurrence) {
       try {
-        if (occurrence) {
-          applyOccurrenceAudioMove(project, sourceShot, occurrence, clipId, candidateStartMs);
-        } else {
-          audioService.move(project, { shotId: sourceShot.id, clipId, startMs: candidateStartMs });
+        const bounds = resolveOccurrenceExclusiveBounds(project, occurrence.sequenceId, occurrence.occurrenceId);
+        if (bounds.span.rate !== 1) {
+          const sample = (frame: number) => exportFrameTimeMs(frame, fps);
+          const fromFrame = exportFrameIndexAtOrAfter(editorialTimeForSource(bounds.span, clip.startMs), fps);
+          const toFrame = fromFrame + deltaFrames;
+          const targetEditorial = sample(toFrame);
+          if (toFrame < 0 || targetEditorial < bounds.soleStart || targetEditorial >= bounds.soleEnd) {
+            continue;
+          }
+          candidateStartMs = editorialSourceTime(bounds.span, targetEditorial);
         }
-        options.push({
-          id: `audio-only:${clipId}`,
-          label: `仅独立移动声音「${clip.name}」`,
-          description: `单独移到 ${candidateStartMs} ms，动作保持原位。`,
-          standaloneAudioMove: { clipId, startMs: candidateStartMs },
-        });
       } catch {
-        // Sound cannot move independently either.
+        continue;
       }
+    }
+    const validation = validateStandaloneAudioMove(
+      project,
+      resolvedShot,
+      mark,
+      fps,
+      occurrence,
+      { clipId, startMs: candidateStartMs },
+      cue.id,
+    );
+    if (!validation.ok) continue;
+    try {
+      if (occurrence) {
+        applyOccurrenceAudioMove(project, sourceShot, occurrence, clipId, candidateStartMs);
+      } else {
+        audioService.move(project, { shotId: sourceShot.id, clipId, startMs: candidateStartMs });
+      }
+      options.push({
+        id: `audio-only:${clipId}`,
+        label: `仅独立移动声音「${clip.name}」`,
+        description: `单独移到 ${candidateStartMs} ms，动作保持原位。`,
+        standaloneAudioMove: { clipId, startMs: candidateStartMs },
+      });
+    } catch {
+      // Sound cannot move independently either.
     }
   }
   return options;
@@ -515,18 +662,21 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
   // Dedicated domain path for standalone independent sound move (never mutates the source shot for an occurrence!).
   if (input.standaloneAudioMove) {
     const { clipId, startMs } = input.standaloneAudioMove;
-    const clip = resolvedShot.audioClips.find((row) => row.id === clipId);
-    if (!clip) {
-      return baseBlocked('找不到要独立移动的声音片段。', 'audio', '移动独立声音', '声音片段', {
+    const validation = validateStandaloneAudioMove(
+      project, resolvedShot, mark, fps, occurrence, input.standaloneAudioMove, input.cueId,
+    );
+    if (!validation.ok) {
+      return baseBlocked(validation.message, validation.scope, '移动独立声音', validation.label, {
         layerId,
         layerName: targetLayer?.name ?? mark.target?.name,
         occurrence,
       });
     }
+    const { cue, clip } = validation;
     const deltaMs = startMs - clip.startMs;
     const deltaFrames = frameIndexForTimeMs(startMs, fps) - frameIndexForTimeMs(clip.startMs, fps);
     const adjacentContext = buildAdjacentContext(project, resolvedShot, occurrence, clip.startMs, startMs);
-    const preserved = buildPreservedItems(project, resolvedShot, undefined, layerId, occurrence, undefined, clipId);
+    const preserved = buildPreservedItems(project, resolvedShot, cue, layerId, occurrence, undefined, clipId);
     try {
       const moved = occurrence
         ? applyOccurrenceAudioMove(project, sourceShot, occurrence, clipId, startMs)
@@ -535,6 +685,25 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         ? editorialClock(editorialView(moved.project, occurrence.sequenceId))
             .spans.find((span) => span.occurrence?.id === occurrence!.occurrenceId)?.shot ?? resolvedShot
         : moved.project.shots.find((row) => row.id === sourceShot.id)!;
+      const movedClip = updatedShot.audioClips.find((row) => row.id === clipId);
+      if (!movedClip || movedClip.startMs !== startMs) {
+        return baseBlocked(
+          `实际声音落点 ${movedClip?.startMs ?? '未知'} ms 与请求 ${startMs} ms 不一致；可行起点范围为 [${validation.minStartMs}, ${validation.maxStartMs}] ms。`,
+          'audio',
+          '移动独立声音',
+          clip.name,
+          {
+            layerId,
+            layerName: targetLayer?.name ?? mark.target?.name,
+            occurrence,
+            cueId: cue.id,
+            preserved,
+            adjacentContext,
+          },
+        );
+      }
+      const actualDeltaMs = movedClip.startMs - clip.startMs;
+      const actualDeltaFrames = frameIndexForTimeMs(movedClip.startMs, fps) - frameIndexForTimeMs(clip.startMs, fps);
       const manualLandingPreserved = checkWorldLandingPreserved(
         project, resolvedShot, mark.timeMs, moved.project, updatedShot, mark.timeMs, layerId,
       );
@@ -545,14 +714,15 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         layerId,
         layerName: targetLayer?.name ?? mark.target?.name,
         occurrence,
+        cueId: cue.id,
         fps,
-        deltaFrames,
-        deltaMs,
+        deltaFrames: actualDeltaFrames,
+        deltaMs: actualDeltaMs,
         fromMs: clip.startMs,
-        toMs: startMs,
+        toMs: movedClip.startMs,
         ...(moved.takeId ? { takeId: moved.takeId } : {}),
         manualLandingPreserved,
-        moving: [{ kind: 'audio', id: clip.id, label: clip.name, beforeMs: clip.startMs, afterMs: startMs }],
+        moving: [{ kind: 'audio', id: clip.id, label: clip.name, beforeMs: clip.startMs, afterMs: movedClip.startMs }],
         preserved,
         conflicts: manualLandingPreserved ? [] : [manualLandingConflict(layerId, targetLayer?.name)],
         independentOptions: [],
@@ -561,7 +731,7 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
           name: 'audio.edit',
           shotId: sourceShot.id,
           clipId,
-          startMs,
+          startMs: movedClip.startMs,
           ...(occurrence ? { sequenceId: occurrence.sequenceId, occurrenceId: occurrence.occurrenceId } : {}),
         },
         project: moved.project,
@@ -571,6 +741,7 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         layerId,
         layerName: targetLayer?.name ?? mark.target?.name,
         occurrence,
+        cueId: cue.id,
         deltaFrames,
         deltaMs,
         fromMs: clip.startMs,
@@ -610,9 +781,12 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
     });
   }
   const baseFrame = frameIndexForTimeMs(fromMs, fps);
-  const toMs = fromMs === frameTimeMs(baseFrame, fps)
-    ? frameTimeMs(baseFrame + deltaFrames, fps)
+  const onGrid = fromMs === frameTimeMs(baseFrame, fps);
+  const targetFrame = baseFrame + deltaFrames;
+  const rawToMs = onGrid
+    ? (targetFrame >= 0 ? frameTimeMs(targetFrame, fps) : Math.round((targetFrame * 1_000) / fps))
     : fromMs + frameTimeMs(Math.abs(deltaFrames), fps) * Math.sign(deltaFrames);
+  const toMs = rawToMs;
   const deltaMs = toMs - fromMs;
   const preserved = buildPreservedItems(project, resolvedShot, cue, layerId, occurrence, input.audioPolicy);
   const adjacentContext = buildAdjacentContext(
@@ -656,6 +830,12 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         beforeMs: row.beforeMs,
         afterMs: row.afterMs,
       }));
+      const driftOptions = manualLandingPreserved
+        ? []
+        : collectIndependentOptions(
+            project, sourceShot, resolvedShot, mark, fps, cue, editorial.receipt.toMs,
+            editorial.receipt.toMs - editorial.receipt.fromMs, occurrence, deltaFrames, false,
+          );
       return {
         ...common,
         fromMs: editorial.receipt.fromMs,
@@ -665,8 +845,11 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
         status: manualLandingPreserved ? 'ready' : 'blocked',
         manualLandingPreserved,
         moving,
-        conflicts: manualLandingPreserved ? [] : [manualLandingConflict(layerId, targetLayer?.name)],
-        independentOptions: [],
+        conflicts: manualLandingPreserved ? [] : [{
+          ...manualLandingConflict(layerId, targetLayer?.name),
+          independentAllowed: driftOptions.length > 0,
+        }],
+        independentOptions: driftOptions,
         suggestedCommand: {
           name: 'editorial.cue-retime',
           sequenceId: occurrence.sequenceId,
@@ -679,7 +862,9 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : '无法在当前出镜改时。';
-      const independentOptions = collectIndependentOptions(project, sourceShot, resolvedShot, cue, toMs, deltaMs, occurrence, deltaFrames);
+      const independentOptions = collectIndependentOptions(
+        project, sourceShot, resolvedShot, mark, fps, cue, toMs, deltaMs, occurrence, deltaFrames,
+      );
       return {
         ...common,
         status: independentOptions.length > 0 ? 'partial-conflict' : 'blocked',
@@ -699,9 +884,36 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
     }
   }
 
+  if (rawToMs < 0 || rawToMs > resolvedShot.durationMs) {
+    const maxEarlyFrames = onGrid
+      ? baseFrame
+      : Math.max(0, Math.floor((fromMs * fps) / 1_000));
+    const maxEndMs = lastValidFrameTime(resolvedShot.durationMs, fps);
+    const maxLateFrames = Math.max(0, frameIndexForTimeMs(maxEndMs, fps) - baseFrame);
+    const hint = rawToMs < 0
+      ? `最多可提前 ${maxEarlyFrames} 帧至 0 ms`
+      : `最多可延后 ${maxLateFrames} 帧至 ${maxEndMs} ms`;
+    return baseBlocked(
+      `目标时间 ${rawToMs} ms 超出镜头范围 [0, ${resolvedShot.durationMs}] ms；${hint}。`,
+      'cue',
+      '核对改时范围',
+      cue.name,
+      {
+        layerId,
+        layerName: targetLayer?.name ?? mark.target?.name,
+        cueId: cue.id,
+        fromMs,
+        preserved,
+        adjacentContext,
+      },
+    );
+  }
+
   const planned = planEffectCueRetime(project, sourceShot.id, cue.id, toMs, input.audioPolicy);
   if (planned.receipt.conflicts.length > 0) {
-    const independentOptions = collectIndependentOptions(project, sourceShot, resolvedShot, cue, toMs, deltaMs, undefined, deltaFrames);
+    const independentOptions = collectIndependentOptions(
+      project, sourceShot, resolvedShot, mark, fps, cue, toMs, deltaMs, undefined, deltaFrames,
+    );
     const conflicts: ReviewReworkConflict[] = planned.receipt.conflicts.map((message) => ({
       scope: 'cue',
       targetId: cue.id,
@@ -720,10 +932,33 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
       project,
     };
   }
+  if (!planned.receipt.changed || planned.receipt.toMs !== toMs) {
+    return baseBlocked(
+      planned.receipt.changed
+        ? `实际目标时间 ${planned.receipt.toMs} ms 与请求 ${toMs} ms 不一致，未写入工程。`
+        : '本次改时未产生任何变化，未新建演法或撤销记录。',
+      'cue',
+      '核对改时结果',
+      cue.name,
+      {
+        layerId,
+        layerName: targetLayer?.name ?? mark.target?.name,
+        cueId: cue.id,
+        fromMs: planned.receipt.fromMs,
+        toMs: planned.receipt.toMs,
+        preserved,
+        adjacentContext,
+      },
+    );
+  }
 
+  const actualFromMs = planned.receipt.fromMs;
+  const actualToMs = planned.receipt.toMs;
+  const actualDeltaMs = actualToMs - actualFromMs;
+  const actualDeltaFrames = frameIndexForTimeMs(actualToMs, fps) - frameIndexForTimeMs(actualFromMs, fps);
   const updatedShot = planned.project.shots.find((row) => row.id === sourceShot.id)!;
   const manualLandingPreserved = checkWorldLandingPreserved(
-    project, resolvedShot, fromMs, planned.project, updatedShot, Math.min(updatedShot.durationMs, Math.max(0, toMs)), layerId,
+    project, resolvedShot, actualFromMs, planned.project, updatedShot, actualToMs, layerId,
   );
   const moving: ReviewReworkItem[] = planned.receipt.following.map((row) => ({
     kind: row.kind,
@@ -732,19 +967,31 @@ export function planReviewDelayRework(project: Project, input: ReviewReworkInput
     beforeMs: row.beforeMs,
     afterMs: row.afterMs,
   }));
+  const driftOptions = manualLandingPreserved
+    ? []
+    : collectIndependentOptions(
+        project, sourceShot, resolvedShot, mark, fps, cue, actualToMs, actualDeltaMs, undefined, actualDeltaFrames, false,
+      );
 
   return {
     ...common,
+    fromMs: actualFromMs,
+    toMs: actualToMs,
+    deltaMs: actualDeltaMs,
+    deltaFrames: actualDeltaFrames,
     status: manualLandingPreserved ? 'ready' : 'blocked',
     manualLandingPreserved,
     moving,
-    conflicts: manualLandingPreserved ? [] : [manualLandingConflict(layerId, targetLayer?.name)],
-    independentOptions: [],
+    conflicts: manualLandingPreserved ? [] : [{
+      ...manualLandingConflict(layerId, targetLayer?.name),
+      independentAllowed: driftOptions.length > 0,
+    }],
+    independentOptions: driftOptions,
     suggestedCommand: {
       name: 'effects.retime',
       shotId: sourceShot.id,
       cueId: cue.id,
-      targetTimeMs: toMs,
+      targetTimeMs: actualToMs,
       ...(input.audioPolicy ? { audioPolicy: input.audioPolicy } : {}),
     },
     project: planned.project,

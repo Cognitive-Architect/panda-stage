@@ -216,7 +216,10 @@ function applySharedAuthoringEdit(project: Project, operation: SharedAuthoringEd
   const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
   if (operation.name === 'asset.edit') return applyDesktopAssetEdit(project, operation.edit, checkAsset);
   if (operation.name === 'layer.keyframe') {
-    return applyDesktopLayerKeyframe(project, operation, { instanceId: editorProjectStore.getProjectInstanceId() ?? 0 });
+    return applyDesktopLayerKeyframe(project, operation, {
+      projectId: editorProjectStore.getSnapshot()?.project.id ?? project.id,
+      instanceId: editorProjectStore.getProjectInstanceId() ?? 0,
+    });
   }
   return applyDesktopCharacterEdit(project, operation, checkAsset);
 }

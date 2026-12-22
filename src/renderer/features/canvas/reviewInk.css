@@ -69,6 +69,8 @@
   left: 50%;
   transform: translateX(-50%);
   width: min(440px, calc(100% - 24px));
+  max-height: calc(100% - 56px);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -82,9 +84,22 @@
 }
 .canvas-review-rework-header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.canvas-review-rework-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.canvas-review-rework-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .canvas-review-rework-line {
   margin: 0;
@@ -101,6 +116,7 @@
 }
 .canvas-review-rework-actions {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;

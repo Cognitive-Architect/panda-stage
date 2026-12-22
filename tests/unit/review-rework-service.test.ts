@@ -551,3 +551,141 @@ it('supports preview without writes, single undo/redo, save, and reopen through 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('rejects standalone audio moves outside occurrence trim, unrelated clips, and mismatched explicit cueId', () => {
+  const fixture = buildDelayedBagProject();
+  const sequenceId = randomUUID();
+  const occTrimmed = randomUUID();
+  const trimmed = ProjectSchema.parse({
+    ...fixture.project,
+    activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{
+      id: sequenceId,
+      name: '短裁切',
+      occurrences: [{ id: occTrimmed, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 625 }],
+    }],
+    shots: fixture.project.shots.map((shot) =>
+      shot.id !== IDS.shot ? shot : {
+        ...shot,
+        reviewMarks: shot.reviewMarks?.map((mark) =>
+          mark.id === fixture.markId ? { ...mark, occurrence: { sequenceId, occurrenceId: occTrimmed } } : mark,
+        ),
+      },
+    ),
+  });
+
+  // Whole-cue delay pushes 500 ms -> 625 ms outside [0, 625); bogus standalone 625 ms option must NOT be offered.
+  const trimmedPlan = planReviewDelayRework(trimmed, { shotId: IDS.shot, markId: fixture.markId });
+  expect(trimmedPlan.status).not.toBe('ready');
+  expect(trimmedPlan.independentOptions.some((opt) => opt.standaloneAudioMove?.clipId === fixture.landingClipId)).toBe(false);
+  const directOutOfTrim = planReviewDelayRework(trimmed, {
+    shotId: IDS.shot,
+    markId: fixture.markId,
+    standaloneAudioMove: { clipId: fixture.landingClipId, startMs: 625 },
+  });
+  expect(directOutOfTrim.status).toBe('blocked');
+  expect(directOutOfTrim.conflicts[0]?.message).toContain('[0, 505]');
+
+  // Unrelated shell crack sound and BGM cannot be moved via the annotated bag mark.
+  const moveCrack = planReviewDelayRework(fixture.project, {
+    shotId: IDS.shot,
+    markId: fixture.markId,
+    standaloneAudioMove: { clipId: fixture.shellCrackClipId, startMs: 1_025 },
+  });
+  expect(moveCrack.status).toBe('blocked');
+  const moveMusic = planReviewDelayRework(fixture.project, {
+    shotId: IDS.shot,
+    markId: fixture.markId,
+    standaloneAudioMove: { clipId: fixture.musicClipId, startMs: 125 },
+  });
+  expect(moveMusic.status).toBe('blocked');
+
+  // Explicit cueId bound to a different layer must be rejected against the mark's target layer.
+  const otherMarker = setEffectMarker(fixture.project, IDS.shot, { name: '其他图层节拍', timeMs: fixture.landMs });
+  const otherBound = bindEffectCue(otherMarker.project, IDS.shot, {
+    name: '其他图层节拍',
+    driver: { kind: 'marker', id: otherMarker.marker.id },
+    sourceLayerId: IDS.layerAsset,
+    layerIds: [IDS.layerAsset],
+    eventIds: [],
+    audioClipIds: [fixture.shellCrackClipId],
+  });
+  const wrongCue = planReviewDelayRework(otherBound.project, {
+    shotId: IDS.shot,
+    markId: fixture.markId,
+    cueId: otherBound.cue.id,
+  });
+  expect(wrongCue.status).toBe('blocked');
+  expect(wrongCue.conflicts[0]?.message).toContain('不属于当前批注目标图层');
+});
+
+it('rejects out-of-range frame shifts and clamped standalone audio moves with feasible ranges', () => {
+  const fixture = buildDelayedBagProject();
+  // Remove bag motion track (keeping marker & sound) and ask for -15 frames from frame 12 (500 ms).
+  const noMotion = ProjectSchema.parse({
+    ...fixture.project,
+    shots: fixture.project.shots.map((shot) =>
+      shot.id !== IDS.shot ? shot : {
+        ...shot,
+        layers: shot.layers.map((layer) =>
+          layer.id === fixture.bagId ? { ...layer, shotMotion: undefined } : layer,
+        ),
+      },
+    ),
+  });
+  const tooEarly = planReviewDelayRework(noMotion, {
+    shotId: IDS.shot,
+    markId: fixture.markId,
+    deltaFrames: -15,
+  });
+  expect(tooEarly.status).toBe('blocked');
+  expect(tooEarly.project).toBe(noMotion);
+  expect(tooEarly.conflicts[0]?.message).toContain('最多可提前 12 帧至 0 ms');
+
+  // Moving 120 ms landing clip in a 2000 ms shot to 1990 ms must reject rather than silently clamping to 1880 ms.
+  const tooLateAudio = planReviewDelayRework(fixture.project, {
+    shotId: IDS.shot,
+    markId: fixture.markId,
+    standaloneAudioMove: { clipId: fixture.landingClipId, startMs: 1_990 },
+  });
+  expect(tooLateAudio.status).toBe('blocked');
+  expect(tooLateAudio.project).toBe(fixture.project);
+  expect(tooLateAudio.conflicts[0]?.message).toContain('[0, 1880]');
+});
+
+it('blocks whole-cue adoption when parent motion shifts the landing point while keeping standalone audio move available', () => {
+  const fixture = buildDelayedBagProject();
+  const parentId = randomUUID();
+  let withParent = ProjectSchema.parse({
+    ...fixture.project,
+    shots: fixture.project.shots.map((shot) =>
+      shot.id !== IDS.shot ? shot : {
+        ...shot,
+        layers: [
+          ...shot.layers.map((layer) =>
+            layer.id === fixture.bagId
+              ? { ...layer, parentLayerId: parentId, parentSpaceOffset: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } }
+              : layer,
+          ),
+          {
+            id: parentId,
+            name: '移动父级',
+            source: { kind: 'control' as const },
+            anchor: 'center' as const,
+            x: 0, y: 0, scaleX: 1, scaleY: 1, flipX: false, rotationDeg: 0, opacity: 1, visible: true, locked: false, zIndex: 1,
+          },
+        ],
+      },
+    ),
+  });
+  const motion = new LayerMotionService();
+  withParent = motion.applyKeys(withParent, { shotId: IDS.shot, layerId: parentId, timeMs: 0 }, { 'transform.offsetX': 0 });
+  withParent = motion.applyKeys(withParent, { shotId: IDS.shot, layerId: parentId, timeMs: frameTimeMs(24) }, { 'transform.offsetX': 240 });
+
+  const plan = planReviewDelayRework(withParent, { shotId: IDS.shot, markId: fixture.markId });
+  expect(plan.manualLandingPreserved).toBe(false);
+  expect(plan.status).toBe('blocked');
+  expect(plan.conflicts[0]?.independentAllowed).toBe(true);
+  expect(plan.independentOptions.some((opt) => opt.standaloneAudioMove?.clipId === fixture.landingClipId)).toBe(true);
+  expect(plan.independentOptions.every((opt) => Boolean(opt.standaloneAudioMove))).toBe(true);
+});

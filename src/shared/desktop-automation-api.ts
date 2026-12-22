@@ -602,10 +602,24 @@ const BoneKeyValuesSchema = z.partialRecord(z.enum(['transform.offsetX', 'transf
 const assetEditStep = z.strictObject({ name: z.literal('asset.edit'), edit: AssetAuthorEditSchema });
 const layerKeyframeValues = z.partialRecord(TransformAnimationPropertySchema, z.number().finite())
   .refine(values => Object.keys(values).length > 0, 'Provide at least one authored root key value.');
+const StagePickTokenSchema = z.strictObject({
+  projectId: z.uuid(),
+  instanceId: z.number().int().nonnegative(),
+  shotId: z.uuid(),
+  layerId: z.uuid(),
+  timeMs: TimeMsSchema,
+  sequenceId: z.uuid().optional(),
+  occurrenceId: z.uuid().optional(),
+  takeId: z.uuid().optional(),
+  throughCamera: z.boolean(),
+});
 const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: layerKeyframeValues }),
     z.strictObject({ kind: z.literal('place-points'), anchorLayerId: z.uuid(), isolateFrame: z.boolean().optional(),
+      stagePointSpace: z.enum(['world', 'stage']).optional(),
+      throughCamera: z.boolean().optional(),
       sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+      expectedPick: StagePickTokenSchema.optional(),
       expectedTakeId: z.uuid().optional(), expectedTimeMs: TimeMsSchema.optional(),
       keys: z.array(z.strictObject({
       timeMs: TimeMsSchema, localPoint: ArrayPoint, stagePoint: ArrayPoint,
