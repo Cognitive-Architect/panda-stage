@@ -19,9 +19,10 @@ export function separateArtworkOccurrence(project: Project, sequenceId: string, 
   if (reason || take) throw Error(reason ?? '此处有独立演法，请在演法中分别检查。');
   if (sequencesReferencingShot(project, source.id).flatMap(row => row.occurrenceIds).length < 2)
     throw Error('此镜头无重复出场，可以直接选择源镜校准。');
+  // Explicit subtitles use the unchanged work clock, not occurrence or shot IDs.
   if (occurrence.exchange?.gap || occurrence.rehearsalDraft || occurrence.selectionReasonTakeId ||
       sequence.reveals?.length || sequence.cameraBorrow || sequence.verticalCut || sequence.cameraCut ||
-      sequence.audioMix?.mutedNativeClipIds?.length || sequence.subtitleCues?.length)
+      sequence.audioMix?.mutedNativeClipIds?.length)
     throw Error('此序列含需重新确认的出场级绑定；未分离原出场。');
   if (source.layers.some(layer => layer.doorGrip))
     throw Error('此源镜含门把手握持回执；无法无损复制，原镜未改。');

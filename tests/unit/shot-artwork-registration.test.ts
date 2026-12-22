@@ -11,6 +11,7 @@ import { applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges } from 
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { separateArtworkOccurrence } from '../../src/domain/services/EditorialArtworkOccurrenceService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -100,14 +101,15 @@ it('limits replacement to selected shots while preserving old copies and the sou
   expect(two.assets).toEqual(multiple.assets);
 });
 
-it('separates only the selected repeated occurrence, preserving the old artwork and the second grip on the export clock', () => {
+it.each([false, true])('separates only the selected repeated occurrence, preserving the old artwork and the second grip on the export clock (editorial subtitles: %s)', (withSubtitle) => {
   const initial = setup();
   const shot = initial.shots[0]!;
   const sequenceId = crypto.randomUUID(), firstId = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const subtitle = { id: crypto.randomUUID(), text: '第一次出场', startMs: 0, endMs: 100, styleId: IDS.subtitle, anchorY: 0.73 };
   const before = saveEditorialSequence(initial, { id: sequenceId, name: '两次出场', occurrences: [
     { id: firstId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
     { id: secondId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs },
-  ] });
+  ], ...(withSubtitle && { subtitleCues: [subtitle] }) });
   expect(planShotArtworkReturn(before, input).rows.find(row => row.layerId === IDS.layerAsset)?.blocked).toContain('独立复制');
   const separated = separateArtworkOccurrence(before, sequenceId, secondId);
   expect(separated.shots.find(row => row.id === shot.id)).toEqual(shot);
@@ -115,7 +117,22 @@ it('separates only the selected repeated occurrence, preserving the old artwork 
   const prop = copied.layers.find(layer => layer.name === '道具')!;
   const registered = planShotArtworkReturn(separated, { ...input, targets: [{ layerId: prop.id }] }, copied.id).project;
   const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(registered)));
-  const { spans } = editorialClock(editorialView(reopened, sequenceId));
+  const view = editorialView(reopened, sequenceId);
+  const { spans, durationMs } = editorialClock(view);
+  const originalSequence = before.editorialSequences![0]!;
+  expect(reopened.editorialSequences![0]).toEqual({ ...originalSequence, occurrences: [originalSequence.occurrences[0], {
+    ...originalSequence.occurrences[1], shotId: copied.id,
+  }] });
+  expect(durationMs).toBe(6000);
+  expect(spans.map(span => [span.startMs, span.endMs])).toEqual([[0, 3000], [3000, 6000]]);
+  if (withSubtitle) {
+    expect(sequenceSubtitleCaptions(view, 0)).toEqual([{
+      id: subtitle.id, text: subtitle.text, anchorY: subtitle.anchorY, style: before.subtitleStyles[0],
+    }]);
+    expect(sequenceSubtitleCaptions(view, 99)?.[0]?.id).toBe(subtitle.id);
+    expect(sequenceSubtitleCaptions(view, 100)).toEqual([]);
+    expect(sequenceSubtitleCaptions(view, 3000)).toEqual([]);
+  }
   expect(spans.map(span => span.occurrence?.id)).toEqual([firstId, secondId]);
   expect(spans[0]!.shot).toEqual(shot);
   const outputFrames = [...iterateScopedExportFrames(reopened, { kind: 'sequence', sequenceId }, 24)];
