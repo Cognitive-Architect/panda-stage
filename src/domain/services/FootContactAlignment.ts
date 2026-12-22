@@ -46,6 +46,80 @@ function editableContact(project: Scope, shot: Shot, contact: FootContact, timeM
   return gaitLanding && placements.length !== 1 ? [] : placements;
 }
 
+export type FootSupportState = 'left' | 'right' | 'double' | 'airborne' | 'unknown';
+export interface FootSupportSwitch {
+  readonly fromSide: 'left' | 'right';
+  readonly toSide: 'left' | 'right';
+  readonly beforeFrame: number;
+  readonly midFrame: number;
+  readonly afterFrame?: number;
+}
+export interface FootSupportTimelineSummary {
+  readonly layerId: string;
+  readonly intentionalAirborneFrames: readonly number[];
+  readonly switches: readonly FootSupportSwitch[];
+  readonly supportAtFrame: (frame: number) => FootSupportState;
+}
+
+const PHASE_ORDER = { support: 0, landing: 1, pause: 2, 'heel-lift': 3, 'lift-off': 4, passing: 5 } as const;
+
+/** Derive supporting foot intervals, A->B switch moments, and explicit air-off frames from footContact markers. */
+export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: number = TIMELINE_FPS): FootSupportTimelineSummary {
+  const markers = (shot.timelineMarkers ?? [])
+    .flatMap(marker => marker.footContact?.layerId === layerId ? [{
+      frame: frameIndexForTimeMs(marker.timeMs, fps),
+      side: marker.footContact.side,
+      phase: marker.footContact.phase,
+      intentionalAirborne: Boolean(marker.footContact.intentionalAirborne),
+    }] : [])
+    .sort((a, b) => a.frame - b.frame || PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase] || a.side.localeCompare(b.side));
+  const planted = new Set(['support', 'heel-lift', 'landing', 'pause']);
+  const left = { down: false }, right = { down: false };
+  const timelineFrames: Array<{ frame: number; state: FootSupportState; airborneFlag: boolean }> = [];
+  for (let i = 0; i < markers.length;) {
+    const frame = markers[i]!.frame;
+    let airborneFlag = false;
+    while (i < markers.length && markers[i]!.frame === frame) {
+      const m = markers[i]!;
+      const target = m.side === 'left' ? left : right;
+      target.down = planted.has(m.phase);
+      if (m.intentionalAirborne && !planted.has(m.phase)) airborneFlag = true;
+      i++;
+    }
+    const state: FootSupportState = left.down && right.down ? 'double'
+      : left.down ? 'left' : right.down ? 'right' : 'airborne';
+    timelineFrames.push({ frame, state, airborneFlag });
+  }
+  const intentionalAirborneFrames = timelineFrames
+    .filter(row => row.airborneFlag && row.state === 'airborne')
+    .map(row => row.frame);
+  const supportAtFrame = (frame: number): FootSupportState => {
+    let latest: FootSupportState = 'unknown';
+    for (const row of timelineFrames) {
+      if (row.frame > frame) break;
+      latest = row.state;
+    }
+    return latest;
+  };
+  const switches: FootSupportSwitch[] = [];
+  let lastSide: { side: 'left' | 'right'; frame: number } | undefined;
+  for (let i = 0; i < timelineFrames.length; i++) {
+    const row = timelineFrames[i]!;
+    if (row.state === 'left' || row.state === 'right') {
+      if (lastSide && lastSide.side !== row.state) {
+        const beforeFrame = timelineFrames[i - 1]?.frame ?? lastSide.frame;
+        const afterFrame = timelineFrames[i + 1]?.frame;
+        switches.push({
+          fromSide: lastSide.side, toSide: row.state, beforeFrame, midFrame: row.frame,
+          ...(afterFrame !== undefined ? { afterFrame } : {}),
+        });
+      }
+      lastSide = { side: row.state, frame: row.frame };
+    }
+  }
+  return { layerId, intentionalAirborneFrames, switches, supportAtFrame };
+}
+
 export function footContactObservation(project: Scope, shot: Shot, layerId: string, fromMs: number, throughMs: number) {
   return (shot.timelineMarkers ?? []).flatMap(marker => {
     const contact = marker.footContact;

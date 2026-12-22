@@ -318,14 +318,33 @@ export const CharacterEndEffectorLockSchema = z
     activeRange: CharacterEndEffectorLockActiveRangeSchema.optional(),
   });
 
+export function endEffectorLockRangesOverlap(
+  a: Pick<CharacterEndEffectorLock, 'activeRange'>,
+  b: Pick<CharacterEndEffectorLock, 'activeRange'>,
+): boolean {
+  const aStart = a.activeRange?.startMs ?? -Infinity;
+  const aEnd = a.activeRange?.endMs ?? Infinity;
+  const bStart = b.activeRange?.startMs ?? -Infinity;
+  const bEnd = b.activeRange?.endMs ?? Infinity;
+  return aStart < bEnd && bStart < aEnd;
+}
+
 export const CharacterEndEffectorLocksSchema = z
   .array(CharacterEndEffectorLockSchema)
   .max(16)
   .refine(
-    (locks) =>
-      new Set(locks.map(({ id }) => id)).size === locks.length &&
-      new Set(locks.map(({ boneId }) => boneId)).size === locks.length,
-    'End-effector lock ids and Bones must be unique.',
+    (locks) => {
+      if (new Set(locks.map(({ id }) => id)).size !== locks.length) return false;
+      for (let i = 0; i < locks.length; i++) {
+        for (let j = i + 1; j < locks.length; j++) {
+          if (locks[i]!.boneId === locks[j]!.boneId && endEffectorLockRangesOverlap(locks[i]!, locks[j]!)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    },
+    'End-effector lock ids must be unique and intervals on the same Bone must not overlap.',
   );
 
 export type CharacterEndEffectorLock = z.infer<typeof CharacterEndEffectorLockSchema>;

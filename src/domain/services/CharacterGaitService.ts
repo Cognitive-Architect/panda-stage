@@ -250,10 +250,38 @@ export function planCharacterSteps(project: Project, input: CharacterStepsInput,
       track.keys.some(({ value }) => value !== (track.property.startsWith('transform.scale') ? 1 : 0)))) {
     throw new Error('原腿部已有逐键动画。选择空闲实例或先留存原表演。');
   }
+  const legBoneIds = new Set<string>();
+  const bones = character.bones ?? [];
+  const boneById = new Map(bones.map(bone => [bone.id, bone]));
+  const childrenByParent = new Map<string, string[]>();
+  for (const bone of bones) {
+    if (bone.parentBoneId === null) continue;
+    const list = childrenByParent.get(bone.parentBoneId) ?? [];
+    list.push(bone.id);
+    childrenByParent.set(bone.parentBoneId, list);
+  }
+  const boundLegBones = bones.filter(bone => bone.partId && partIds.includes(bone.partId));
+  for (const bone of boundLegBones) {
+    let cursor: string | null = bone.id;
+    while (cursor && !legBoneIds.has(cursor)) {
+      const current = boneById.get(cursor);
+      if (!current) break;
+      legBoneIds.add(cursor);
+      cursor = current.parentBoneId;
+    }
+    const queue = [...(childrenByParent.get(bone.id) ?? [])];
+    while (queue.length) {
+      const childId = queue.pop()!;
+      if (legBoneIds.has(childId)) continue;
+      legBoneIds.add(childId);
+      queue.push(...(childrenByParent.get(childId) ?? []));
+    }
+  }
   if (shot.timelineEvents.some(event => event.layerId === layer.id && event.startMs <= endMs && event.endMs > startMs &&
     (['move', 'shake', 'scale', 'flip'].includes(event.type) ||
       (event.type === 'character-action' && character.actions?.some(action => action.id === event.actionId &&
-        (!('kind' in action) || action.tracks.some(track => partIds.includes(track.partId)) || !!action.boneTracks?.length)))))) {
+        (!('kind' in action) || action.tracks.some(track => partIds.includes(track.partId)) ||
+          (action.boneTracks?.some(track => legBoneIds.has(track.boneId)) ?? false))))))) {
     throw new Error('步态或停点与现有位移或腿部动作冲突。原表演未改。');
   }
   if ((character.actions?.length ?? 0) + steps > 64) throw new Error('角色动作库没有足够空间容纳各步。');

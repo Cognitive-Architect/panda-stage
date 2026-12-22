@@ -14,6 +14,7 @@ import {
   CharacterEndEffectorLockService,
   clampCharacterBonePoseRotation,
   characterBoneProtectedPartIds,
+  characterEndEffectorLockActiveAt,
   characterEndEffectorLayerStageMatrix,
   evaluateCharacterBonePose,
   resolveCharacterBoneTree,
@@ -223,8 +224,12 @@ export function CharacterBonePoseOverlay({
   const endEffectorMarksRef = useRef<CharacterBoneEndEffectorCanvasMark[]>([]);
   endEffectorMarksRef.current = endEffectorMarks;
   const lockByBoneId = useMemo(
-    () => new Map(endEffectorLocks.map((lock) => [lock.boneId, lock])),
-    [endEffectorLocks],
+    () => new Map(
+      endEffectorLocks
+        .filter((lock) => characterEndEffectorLockActiveAt(lock, timeMs))
+        .map((lock) => [lock.boneId, lock]),
+    ),
+    [endEffectorLocks, timeMs],
   );
   // Direct Canvas foot pinning: only a solvable non-protected leaf Bone can hold
   // an end-effector lock (the domain short-chain rule is reused, never re-derived).
@@ -274,14 +279,18 @@ export function CharacterBonePoseOverlay({
       const currentLayer = state.project.shots
         .find(({ id }) => id === shot.id)?.layers
         .find(({ id }) => id === layer.id);
-      const existing = (currentLayer?.endEffectorLocks ?? [])
-        .find((lock) => lock.boneId === boneId);
+      const boneLocks = (currentLayer?.endEffectorLocks ?? []).filter((lock) => lock.boneId === boneId);
+      const existing = boneLocks.find((lock) => characterEndEffectorLockActiveAt(lock, timeMs));
       if (existing) {
         const next = endEffectorLockService.removeLock(state.project, address, existing.id);
         if (next !== state.project) {
           editorProjectStore.updateProject(next, '移除末端锁定');
         }
         onStatus('已解除末端锁定。');
+        return;
+      }
+      if (boneLocks.length > 0) {
+        onStatus('此骨骼已有分段锁定，请在属性栏调整区间。');
         return;
       }
       const result = endEffectorLockService.pinFromCurrentPose(
