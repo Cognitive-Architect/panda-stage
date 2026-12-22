@@ -47,12 +47,14 @@ it('uses distinct visual and inner-voice lines and releases even when the pendin
     const text = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('对白触发字'))!.querySelector('input')!;
     act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(text, '线索');
       text.dispatchEvent(new Event('input', { bubbles: true })); });
-    const start = [...host.querySelectorAll('button')].find(row => row.textContent === '试播三版')!;
+    const start = [...host.querySelectorAll('button')].find(row => row.textContent === '试播三版及仅反应')!;
     expect(start.disabled).toBe(false);
     act(() => start.click());
     const request = run.mock.calls[0]?.[0] as { variants: { operations: { input: ComicPerfCue }[] }[] } | undefined;
     expect(request?.variants[0]?.operations[0]?.input.cue?.dialogueId).toBe(visual);
     expect(request?.variants[1]?.operations[0]?.input.linePresentation?.dialogueId).toBe(inner);
+    expect(request?.variants[2]?.operations).toHaveLength(1);
+    expect(request?.variants[2]?.operations[0]?.input).toEqual({ omitReactionEventId: reactionId });
     act(() => root.unmount());
     await act(async () => { settle({ setId: 'late-set', candidates: [] }); await task; });
     expect(release).toHaveBeenCalledExactlyOnceWith('late-set');

@@ -238,9 +238,11 @@ it('makes original, omitted reaction and silence versions through the formal reh
       variants: [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: IDS.shot,
         input: { omitReactionEventId: reactionId, cue: trigger, target: { kind: 'visibility', layerId: IDS.layerAsset, visible: false } } }] },
       { label: 'C · 静默', operations: [{ name: 'shot.comic-cue', shotId: IDS.shot, input: { muteEffects: [fx],
-        linePresentation: { dialogueId: inner, muteInnerVoice: true, subtitleHidden: true } } }] }] });
+        linePresentation: { dialogueId: inner, muteInnerVoice: true, subtitleHidden: true } } }] },
+      { label: 'D · 仅采纳少一拍反应（其他内容不变）', operations: [{ name: 'shot.comic-cue', shotId: IDS.shot,
+        input: { omitReactionEventId: reactionId } }] }] });
     if (!started.ok) throw Error(started.message);
-    expect(started).toMatchObject({ ok: true, data: { candidates: [{ label: 'A · 原版' }, { label: 'B · 少一拍' }, { label: 'C · 静默' }] } });
+    expect(started).toMatchObject({ ok: true, data: { candidates: [{ label: 'A · 原版' }, { label: 'B · 少一拍' }, { label: 'C · 静默' }, { label: 'D · 仅采纳少一拍反应（其他内容不变）' }] } });
     const setId = started.data.setId;
     const candidates = started.data.candidates as { id: string; version: number }[];
     for (const candidate of candidates) {
@@ -250,7 +252,7 @@ it('makes original, omitted reaction and silence versions through the formal reh
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(seen[0]!.shots).toEqual(before.project.shots);
     expect(seen.every(row => row.shots[0]!.durationMs === project.shots[0]!.durationMs)).toBe(true);
-    const less = seen[1]!.shots[0]!, quiet = seen[2]!.shots[0]!;
+    const less = seen[1]!.shots[0]!, quiet = seen[2]!.shots[0]!, reactionOnly = seen[3]!.shots[0]!;
     expect(less.timelineEvents.some(row => row.id === reactionId)).toBe(false);
     expect(less.audioClips).toEqual(before.project.shots[0]!.audioClips);
     expect(quiet.timelineEvents).toEqual(before.project.shots[0]!.timelineEvents);
@@ -258,8 +260,11 @@ it('makes original, omitted reaction and silence versions through the formal reh
     expect(quiet.audioClips.find(row => row.id === innerClip)?.muted).toBe(true);
     expect(quiet.dialogues.find(row => row.id === inner)).toMatchObject({ subtitleHidden: true, autoSpeechDisabled: true });
     expect(quiet.dialogues.filter(row => row.id !== inner)).toEqual(before.project.shots[0]!.dialogues.filter(row => row.id !== inner));
-    expect(run({ kind: 'confirm', setId, candidateId: candidates[1]!.id, expectedRevision: before.revision })).toMatchObject({ ok: true, data: { changed: true } });
-    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips);
+    const expected = { ...before.project.shots[0]!, timelineEvents: before.project.shots[0]!.timelineEvents.filter(row => row.id !== reactionId) };
+    expect(less.timelineEvents.filter(row => row.type === 'visibility')).toHaveLength(2);
+    expect(reactionOnly).toEqual(expected);
+    expect(run({ kind: 'confirm', setId, candidateId: candidates[3]!.id, expectedRevision: before.revision })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(expected);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
   } finally { editorProjectStore.clear(); }

@@ -93,13 +93,16 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
           }) };
         const data = await run({ kind: 'start', goal: '反应节拍三版', shotIds: [shot.id], expectedRevision: revision,
           variants: [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: omit }] },
-            { label: 'C · 静默', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: quiet }] }] });
+            { label: 'C · 静默', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: quiet }] },
+            ...(omit.target ? [{ label: 'D · 仅采纳少一拍反应（其他内容不变）', operations: [{
+              name: 'shot.comic-cue' as const, shotId: shot.id, input: { omitReactionEventId: reactionId },
+            }] }] : [])] });
         const id = String(data.setId);
         if (!life.current) { await release(id); return; }
         owned.current = { id, release };
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
-      })}>试播三版</Button>
+      })}>{visual && visualLine ? '试播三版及仅反应' : '试播三版'}</Button>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
       {group.candidates.map(candidate => <div key={candidate.id}>
