@@ -5,8 +5,9 @@ import { expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationCommandSchema } from '../../src/shared/desktop-automation-api';
 import { ProjectSchema } from '../../src/domain/models/project';
+import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
-import { editorialReviewOccurrences, editorialReviewPosition, editorialReviewTargets } from '../../src/shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, editorialReviewPosition, editorialReviewTargets, inspectEditorialRangeSupport, rehearsalEditorialObservation } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject } from './domain/testProject';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
 
@@ -923,6 +924,195 @@ it('offers the selected take’s exact event at the output sample beyond the fir
     await act(async () => choose('疑点出镜', firstId));
     expect(options()).not.toContain('timeline-event:' + alternate[50]!.id);
     expect(editorialReviewTargets({ ...project, shotTakes: [] }, shot.id, secondId, 13, takeId)).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, clamps short tails, and offers usable ranges when a video transition blocks', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const sequenceId = crypto.randomUUID(), firstOcc = crypto.randomUUID(), secondOcc = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
+    .mockResolvedValueOnce({
+      ok: true, data: {
+        revision: 4, status: 'failed', playbackAvailable: false,
+        editorialSupport: {
+          blockedRanges: [{ startFrame: 120, endFrame: 125, reason: 'video-transition', shotId: crypto.randomUUID(), shotName: '视频镜', message: 'F120–F125 过渡叠加了视频源' }],
+          usableRanges: [{ startFrame: 72, endFrame: 119, containsTargetShot: true }],
+        },
+        candidates: [{ id: candidateId, label: '二出场微调', completedFrames: 0, totalFrames: 72, missing: [], error: '本版未能取全，请查看缺帧范围。' }],
+      },
+    })
+    .mockResolvedValue({
+      ok: true, data: {
+        revision: 4, status: 'completed', playbackAvailable: true,
+        candidates: [{ id: candidateId, label: '二出场微调', completedFrames: 48, totalFrames: 48, missing: [] }],
+      },
+    });
+  try {
+    const render = (frameCount: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '二出场微调' }],
+      currentFrame: 2, frameCount, output: { width: 320, height: 240 }, submit,
+      editorialObservation: {
+        id: sequenceId, label: '双次出镜', frameCount, fps: 24,
+        reviewOccurrences: [
+          { id: firstOcc, label: '出镜 1 · 0–1000 ms', first: 0, last: 23 },
+          { id: secondOcc, label: '出镜 2 · 4000–5000 ms', first: 96, last: 119 },
+        ],
+      },
+    })));
+    await render(200);
+    const details = [...host.querySelectorAll('details')].find(section => section.textContent?.includes('跨切对照'))!;
+    const occSelect = details.querySelector<HTMLSelectElement>('select[aria-label="序列出镜"]')!;
+    expect(occSelect).toBeDefined();
+    await act(async () => {
+      occSelect.value = secondOcc;
+      occSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const btn3 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 3 秒')!;
+    await act(async () => btn3.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 72, endFrame: 143, priorityFrames: [96], previewInitialPlayback: true },
+    }));
+    const usableBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '查看可用片段 F72–F119')!;
+    expect(host.textContent).toContain('F120–F125 过渡叠加了视频源');
+    expect(usableBtn).toBeDefined();
+    await act(async () => usableBtn.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 72, endFrame: 119, previewInitialPlayback: true },
+    }));
+    // Retrying the recommended usable segment keeps the transition location & reason hint visible.
+    expect(host.textContent).toContain('原选段暂不支持：F120–F125 过渡叠加了视频源');
+    const btn5 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 5 秒')!;
+    await act(async () => btn5.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96], previewInitialPlayback: true },
+    }));
+    const manual = [...details.querySelectorAll('button')].find(b => b.textContent === '跨切连续对照')!;
+    await act(async () => manual.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({ editorialOccurrenceId: secondOcc, startFrame: 96, endFrame: 119 }),
+    }));
+    // Manual sequence range accepts 120 frames (0..119).
+    const [start, end] = details.querySelectorAll<HTMLInputElement>('input[type=number]');
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(start, '0'); start!.dispatchEvent(new Event('input', { bubbles: true }));
+      setValue.call(end, '119'); end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const manualBtn = [...details.querySelectorAll('button')].find(b => b.textContent === '跨切连续对照')!;
+    expect(manualBtn.disabled).toBe(false);
+    await act(async () => manualBtn.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
+    }));
+    await act(async () => {
+      setValue.call(end, '23'); end!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(manual.disabled).toBe(true);
+    expect(host.textContent).toContain('选段需包含所选出镜');
+    // Sequence shorter than 5s plays available duration cleanly.
+    await render(100);
+    const tailBtn = [...details.querySelectorAll('button')].find(b => b.textContent === '连看余段')!;
+    expect(tailBtn).toBeDefined();
+    await act(async () => tailBtn.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 99, priorityFrames: [96], previewInitialPlayback: true },
+    }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('pinpoints video-transition overlaps separately from usable frames in editorial range inspection', () => {
+  const source = buildProject();
+  const base = source.shots[0]!, layer = base.layers[0]!;
+  const videoId = crypto.randomUUID(), videoShotId = crypto.randomUUID(), sequenceId = crypto.randomUUID();
+  const project = ProjectSchema.parse({
+    ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: sequenceId,
+    shots: [
+      { ...base, durationMs: 1000, backgroundLayerId: null, layers: [layer], dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] },
+      { ...base, id: videoShotId, name: '过渡视频镜', durationMs: 1000, backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [],
+        layers: [{ ...layer, source: { kind: 'video', assetId: videoId } }] },
+    ],
+    assets: [...source.assets, {
+      id: videoId, kind: 'video', name: '视频', relativePath: 'assets/v.mp4', mimeType: 'video/mp4',
+      width: 2, height: 2, sha256: 'a'.repeat(64),
+      videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 24,
+        presentationTicks: Array.from({ length: 24 }, (_, i) => i), hasAudio: false },
+    }],
+    editorialSequences: [{ id: sequenceId, name: '过渡检查', occurrences: [
+      { id: crypto.randomUUID(), shotId: base.id, sourceInMs: 0, sourceOutMs: 250 },
+      { id: crypto.randomUUID(), shotId: videoShotId, sourceInMs: 0, sourceOutMs: 250,
+        transitionIn: { kind: 'dissolve', durationMs: 100 } },
+    ] }],
+  });
+  const support = inspectEditorialRangeSupport(project, 0, 9, base.id);
+  expect(support.blockedRanges).toEqual([
+    expect.objectContaining({ startFrame: 3, endFrame: 5, reason: 'video-transition', transitionKind: 'dissolve', message: expect.stringContaining('叠化') }),
+    expect.objectContaining({ startFrame: 6, endFrame: 9, reason: 'embedded-video', shotId: videoShotId }),
+  ]);
+  expect(support.usableRanges).toEqual([{ startFrame: 0, endFrame: 2, containsTargetShot: true }]);
+  const rangeHasVideo = (endFrame: number) => {
+    const { audition, range } = rehearsalEditorialObservation(project, sequenceId, 0, endFrame);
+    return collectExportPreparationMedia({ ...audition, shots: range.shots }).some(media => media.asset.id === videoId);
+  };
+  expect(rangeHasVideo(3)).toBe(true);
+  expect(rangeHasVideo(2)).toBe(false);
+});
+
+it('does not pull a long-sequence tail occurrence back to frame 120 when watching 5s', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const sequenceId = crypto.randomUUID(), occ1 = crypto.randomUUID(), occLast = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: true, candidates: [] },
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '片尾微调' }],
+      currentFrame: 0, frameCount: 24, output: { width: 320, height: 240 }, submit,
+      editorialObservation: {
+        id: sequenceId, label: '240帧长序列', frameCount: 240, fps: 24,
+        reviewOccurrences: [
+          { id: occ1, label: '出镜 1 · 0–1000 ms', first: 0, last: 23 },
+          { id: occLast, label: '出镜 2 · 9000–10000 ms', first: 216, last: 239 },
+        ],
+      },
+    })));
+    const details = [...host.querySelectorAll('details')].find(section => section.textContent?.includes('跨切对照'))!;
+    const occSelect = details.querySelector<HTMLSelectElement>('select[aria-label="序列出镜"]')!;
+    await act(async () => {
+      occSelect.value = occLast;
+      occSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const btn5 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 5 秒')!;
+    await act(async () => btn5.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({
+        editorialSequenceId: sequenceId, editorialOccurrenceId: occLast, startFrame: 168, endFrame: 239,
+      }),
+    }));
+    const btn3 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 3 秒')!;
+    await act(async () => btn3.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({
+        editorialSequenceId: sequenceId, editorialOccurrenceId: occLast, startFrame: 192, endFrame: 239,
+      }),
+    }));
   } finally {
     await act(async () => root.unmount());
     host.remove();

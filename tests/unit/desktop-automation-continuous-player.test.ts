@@ -99,7 +99,9 @@ async function withComparisonPlayer(test: (player: {
     await test({
       view, seek: doc.querySelector<HTMLInputElement>('#seek')!, loop: doc.querySelector<HTMLInputElement>('#loop')!,
       listen: doc.querySelector<HTMLSelectElement>('#listen')!, audio: doc.querySelector<HTMLAudioElement>('#audio')!,
-      play: () => click('#play'), toggleFull: () => doc.querySelector('#full')!.dispatchEvent(new view.Event('change')),
+      // These streaming tests exercise immediate opening playback, including delayed appends.
+      play: () => click(doc.querySelector('#play-opening')!.hasAttribute('hidden') ? '#play' : '#play-opening'),
+      toggleFull: () => doc.querySelector('#full')!.dispatchEvent(new view.Event('change')),
       frame: () => doc.querySelector('#frame')!.textContent,
       status: () => doc.querySelector('#audio-status')!.textContent,
       playLabel: () => doc.querySelector('#play')!.textContent,

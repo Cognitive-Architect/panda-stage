@@ -1,3 +1,9 @@
+import { z } from 'zod';
+import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
+import { applyRehearsalChanges, readRehearsalValue, readShotTake, shotTakeOverrides, type RehearsalChange, type RehearsalScopeOptions } from '../domain/services/RehearsalChanges';
+import { rehearsalSemanticContext } from '../domain/services/rehearsal-semantic-guards';
+import { reachableCompositionShots } from '../domain/composition-playback';
+import type { EditorialTransition } from '../domain/models/editorialSequence';
 import { ANY_EVENT_TYPE_LABEL } from '../domain/services/TimelineEventBatchService';
 import type { Project } from '../domain/models/project';
 import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
@@ -166,4 +172,239 @@ export function assertEditorialReviewRange(audition: Project, shotId: string, cl
       !editorialReviewPosition(audition, shotId, clue)) {
     throw new Error('疑点帧不是该镜头的指定出镜，或范围不是相邻三帧；未回退到同源镜头。');
   }
+}
+
+export const EditorialBlockedRangeSchema = z.strictObject({
+  startFrame: z.int().nonnegative(),
+  endFrame: z.int().nonnegative(),
+  reason: z.enum(['embedded-video', 'video-transition']),
+  shotId: z.uuid(),
+  shotName: z.string(),
+  occurrenceId: z.uuid().optional(),
+  occurrenceIndex: z.int().nonnegative().optional(),
+  transitionKind: z.string().optional(),
+  message: z.string(),
+});
+export const EditorialUsableRangeSchema = z.strictObject({
+  startFrame: z.int().nonnegative(),
+  endFrame: z.int().nonnegative(),
+  containsTargetShot: z.boolean(),
+});
+export const EditorialRangeSupportSchema = z.strictObject({
+  blockedRanges: z.array(EditorialBlockedRangeSchema),
+  usableRanges: z.array(EditorialUsableRangeSchema),
+});
+export type EditorialBlockedReason = z.infer<typeof EditorialBlockedRangeSchema>['reason'];
+export type EditorialBlockedRange = z.infer<typeof EditorialBlockedRangeSchema>;
+export type EditorialUsableRange = z.infer<typeof EditorialUsableRangeSchema>;
+export type EditorialRangeSupport = z.infer<typeof EditorialRangeSupportSchema>;
+
+const TRANSITION_KIND_LABELS: Readonly<Record<EditorialTransition['kind'], string>> = {
+  cut: '硬切',
+  dissolve: '叠化',
+  fade: '淡出淡入',
+  flash: '闪白',
+  wipe: '擦除',
+};
+
+export function formatEditorialFrameSpan(startFrame: number, endFrame: number): string {
+  return startFrame === endFrame ? `F${startFrame}` : `F${startFrame}–F${endFrame}`;
+}
+
+function shotHasVideoLayer(audition: Project, shot: Project['shots'][number], videoAssetIds: ReadonlySet<string>): boolean {
+  const candidates = [shot, ...reachableCompositionShots(audition, [shot], undefined, true)];
+  return candidates.some(row => row.layers.some(layer => layer.source.kind === 'video' && videoAssetIds.has(layer.source.assetId)));
+}
+
+function blockedLabel(entry: Omit<EditorialBlockedRange, 'message'>): string {
+  const span = formatEditorialFrameSpan(entry.startFrame, entry.endFrame);
+  const appearance = entry.occurrenceIndex !== undefined ? `第 ${entry.occurrenceIndex + 1} 次出镜「${entry.shotName}」` : `镜头「${entry.shotName}」`;
+  if (entry.reason === 'video-transition') {
+    const label = entry.transitionKind && entry.transitionKind in TRANSITION_KIND_LABELS
+      ? TRANSITION_KIND_LABELS[entry.transitionKind as EditorialTransition['kind']] : undefined;
+    return `${span}（${appearance}）过渡叠加了视频源${label ? `（${label}）` : ''}`;
+  }
+  return `${span}（${appearance}）包含嵌入视频`;
+}
+
+/** Isolate candidate edits on shotId to a single editorial occurrence without mutating other occurrences or history. */
+export function isolateEditorialOccurrenceShot(
+  baseline: Project,
+  edited: Project,
+  sequenceId: string,
+  occurrenceId: string,
+  shotId: string,
+  changes: readonly RehearsalChange[],
+  projection: RehearsalScopeOptions,
+): Project {
+  const sequence = edited.editorialSequences?.find(row => row.id === sequenceId);
+  const occurrence = sequence?.occurrences.find(row => row.id === occurrenceId);
+  if (!sequence || !occurrence || occurrence.shotId !== shotId) {
+    throw new Error('指定的出镜不存在或不属于当前镜头。');
+  }
+  const shotBefore = baseline.shots.find(shot => shot.id === shotId);
+  const shotAfter = edited.shots.find(shot => shot.id === shotId);
+  if (!shotBefore || !shotAfter) throw new Error('指定出镜的镜头已不存在。');
+  const hasNonTargetChange = changes.some(change =>
+    !(change.path[0] && 'field' in change.path[0] && change.path[0].field === 'shots' &&
+      change.path[1] && 'id' in change.path[1] && change.path[1].id === shotId));
+  if (hasNonTargetChange || shotBefore.name !== shotAfter.name ||
+      stableReceiptJson(shotBefore.sharedSceneLink ?? null) !== stableReceiptJson(shotAfter.sharedSceneLink ?? null)) {
+    throw new Error('按单次出镜试改暂不支持同时修改其他镜头、共享定义或镜头身份信息。');
+  }
+  if (stableReceiptJson(shotBefore) === stableReceiptJson(shotAfter)) return edited;
+  const existingSet = edited.shotTakes?.find(set => set.shotId === shotId);
+  let targetShot = shotAfter;
+  if (occurrence.takeId && occurrence.takeId !== existingSet?.activeId) {
+    const existingTake = existingSet?.takes.find(take => take.id === occurrence.takeId);
+    if (!existingTake) throw new Error('指定出镜的演法已不存在。');
+    const oldShot = readShotTake(shotBefore, existingTake.overrides);
+    const oldProject = { ...baseline, shots: baseline.shots.map(shot => shot.id === shotId ? oldShot : shot) };
+    const scalar = (value: unknown) => value === null || (typeof value !== 'object' && typeof value !== 'function');
+    const shotOnlyChanges = changes.map(change => {
+      if (change.semantics && (rehearsalSemanticContext(oldProject, change.path) ?? null) !== change.semantics.before) return change;
+      const actual = readRehearsalValue(oldProject, change.path);
+      return actual.found && actual.value !== undefined && change.before !== undefined &&
+        scalar(actual.value) && scalar(change.before) && scalar(change.after)
+        ? { ...change, before: actual.value }
+        : change;
+    });
+    const applied = applyRehearsalChanges(oldProject, shotOnlyChanges, projection);
+    if (applied.conflicts.length) throw new Error('候选改动与该出镜已锁定的演法冲突。');
+    targetShot = applied.project.shots.find(shot => shot.id === shotId)!;
+  }
+  const previewTakeId = globalThis.crypto.randomUUID();
+  const activeId = existingSet?.activeId ?? globalThis.crypto.randomUUID();
+  const usedNames = new Set(existingSet?.takes.map(take => take.name) ?? []);
+  const previewName = usedNames.has('候选出镜') ? `候选出镜 ${previewTakeId.slice(0, 8)}` : '候选出镜';
+  const previewTake = { id: previewTakeId, name: previewName, overrides: shotTakeOverrides(shotBefore, targetShot) };
+  const nextSet = existingSet
+    ? { ...existingSet, takes: [...existingSet.takes, previewTake] }
+    : { shotId, activeId, takes: [{ id: activeId, name: '原版', overrides: [] }, previewTake] };
+  const nextShotTakes = existingSet
+    ? edited.shotTakes!.map(set => set.shotId === shotId ? nextSet : set)
+    : [...(edited.shotTakes ?? []), nextSet];
+  const nextSequences = edited.editorialSequences!.map(row => row.id !== sequenceId ? row : {
+    ...row,
+    occurrences: row.occurrences.map(occ => occ.id === occurrenceId ? { ...occ, takeId: previewTakeId } : occ),
+  });
+  return {
+    ...edited,
+    // Keep the baseline shot active so unpinned sibling occurrences stay unchanged.
+    shots: edited.shots.map(shot => shot.id === shotId ? shotBefore : shot),
+    shotTakes: nextShotTakes,
+    editorialSequences: nextSequences,
+  };
+}
+
+/** Classify each output frame in [startFrame, endFrame] using full half-open frame intervals [frameStartMs, frameEndMs). */
+export function inspectEditorialRangeSupport(
+  audition: Project,
+  startFrame: number,
+  endFrame: number,
+  targetShotId?: string,
+  targetOccurrenceId?: string,
+): EditorialRangeSupport {
+  const videoAssetIds = new Set(audition.assets.filter(asset => asset.kind === 'video').map(asset => asset.id));
+  const { spans, durationMs } = editorialClock(audition);
+  const lastAvailableFrame = Math.min(endFrame, exportFrameIndexAtOrAfter(durationMs, audition.fps) - 1);
+  if (lastAvailableFrame < startFrame) return { blockedRanges: [], usableRanges: [] };
+  const shotHasVideo = new Map<number, boolean>();
+  const hasVideo = (span: (typeof spans)[number]) => {
+    const cached = shotHasVideo.get(span.index);
+    if (cached !== undefined) return cached;
+    const value = videoAssetIds.size > 0 && shotHasVideoLayer(audition, span.shot, videoAssetIds);
+    shotHasVideo.set(span.index, value);
+    return value;
+  };
+  const blocked: EditorialBlockedRange[] = [];
+  const usable: EditorialUsableRange[] = [];
+  let usableStart: number | undefined;
+  let usableHasTarget = false;
+  let activeBlocked: Omit<EditorialBlockedRange, 'message'> | undefined;
+  const flushBlocked = () => {
+    if (!activeBlocked) return;
+    blocked.push({ ...activeBlocked, message: blockedLabel(activeBlocked) });
+    activeBlocked = undefined;
+  };
+  const flushUsable = () => {
+    if (usableStart === undefined) return;
+    usable.push({ startFrame: usableStart, endFrame: lastUsableFrame, containsTargetShot: usableHasTarget });
+    usableStart = undefined;
+    usableHasTarget = false;
+  };
+  let lastUsableFrame = startFrame;
+  for (let frame = startFrame; frame <= lastAvailableFrame; frame++) {
+    const frameStartMs = exportFrameTimeMs(frame, audition.fps);
+    const frameEndMs = Math.min(durationMs, exportFrameTimeMs(frame + 1, audition.fps));
+    const overlapping = spans.filter(span => span.startMs < frameEndMs && span.endMs > frameStartMs);
+    let reason: EditorialBlockedReason | undefined;
+    let offendingSpan = overlapping[0];
+    let transitionKind: string | undefined;
+    if (videoAssetIds.size) {
+      for (const span of overlapping) {
+        const previous = spans[span.index - 1];
+        const inTransition = span.transitionMs > 0 && previous &&
+          frameStartMs < span.startMs + span.transitionMs && frameEndMs > span.startMs;
+        if (inTransition && (hasVideo(span) || hasVideo(previous))) {
+          reason = 'video-transition';
+          offendingSpan = span;
+          transitionKind = span.occurrence?.transitionIn?.kind;
+          break;
+        }
+        if (hasVideo(span) && !reason) {
+          reason = 'embedded-video';
+          offendingSpan = span;
+        }
+      }
+    }
+    if (reason && offendingSpan) {
+      flushUsable();
+      const occurrenceId = offendingSpan.occurrence?.id;
+      const sameGroup = activeBlocked && activeBlocked.endFrame === frame - 1 &&
+        activeBlocked.reason === reason && activeBlocked.shotId === offendingSpan.shot.id &&
+        activeBlocked.occurrenceId === occurrenceId && activeBlocked.transitionKind === transitionKind;
+      if (sameGroup) {
+        activeBlocked!.endFrame = frame;
+      } else {
+        flushBlocked();
+        activeBlocked = {
+          startFrame: frame, endFrame: frame, reason, shotId: offendingSpan.shot.id, shotName: offendingSpan.shot.name,
+          ...(occurrenceId ? { occurrenceId } : {}),
+          ...(offendingSpan.occurrence ? { occurrenceIndex: offendingSpan.index } : {}),
+          ...(transitionKind ? { transitionKind } : {}),
+        };
+      }
+      continue;
+    }
+    flushBlocked();
+    const touchesTarget = overlapping.some(span =>
+      (!targetShotId || span.shot.id === targetShotId) &&
+      (!targetOccurrenceId || span.occurrence?.id === targetOccurrenceId));
+    if (usableStart === undefined) {
+      usableStart = frame;
+      usableHasTarget = touchesTarget;
+    } else {
+      usableHasTarget ||= touchesTarget;
+    }
+    lastUsableFrame = frame;
+  }
+  flushBlocked();
+  flushUsable();
+  return { blockedRanges: blocked, usableRanges: usable };
+}
+
+export function formatEditorialSupportMessage(support: EditorialRangeSupport): { problem: string; nextStep: string } {
+  const details = support.blockedRanges.slice(0, 3).map(range => range.message).join('、');
+  const overflow = support.blockedRanges.length > 3 ? ' 等' : '';
+  const hasVideoTransition = support.blockedRanges.some(range => range.reason === 'video-transition');
+  const problem = hasVideoTransition
+    ? `当前选段过渡叠加了视频源（${details}${overflow}），无法同时验证两个视频取帧。`
+    : `当前选段包含嵌入视频（${details}${overflow}）；跨切对照尚不能按独立出镜核验视频供帧。`;
+  const usable = support.usableRanges.filter(range => range.containsTargetShot);
+  const usableText = usable.slice(0, 3).map(range => formatEditorialFrameSpan(range.startFrame, range.endFrame)).join('、');
+  const nextStep = usableText
+    ? `可先查看可用片段 ${usableText}，或将视频所在过渡改为硬切／在单镜入口查看视频。`
+    : '缩小到无嵌入视频的范围，或将视频所在过渡改为硬切／在单镜入口查看视频。';
+  return { problem, nextStep };
 }

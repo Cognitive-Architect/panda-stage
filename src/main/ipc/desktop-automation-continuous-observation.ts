@@ -90,7 +90,7 @@ button,select,input{font:inherit}h1,h2{font-size:1em}
 ${prefix ? '<p role="status" id="opening-range">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
       candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
 ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
-<header><button id="play" type="button">播放</button><button id="prev" type="button" aria-label="上一帧">−1</button>
+<header><button id="play" type="button">播放</button><button id="play-opening" type="button" hidden>先播开头</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
 <label id="clock-mode" hidden>时钟 <select id="view-clock"><option value="real">真实时间</option><option value="aligned">落脚对齐</option></select></label>
 <label>播放方向 <select id="direction"><option value="forward">正放</option><option value="reverse">倒放</option><option value="bounce">往返</option></select></label>
@@ -105,6 +105,7 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <label id="overlay-control" hidden>画面对照 <select id="overlay"><option value="">关闭</option></select></label>
 <label id="comparison-mode-control" hidden>对照方式 <select id="comparison-mode"><option value="overlay">同帧叠加</option>
 <option value="ghost">上一帧残影</option><option value="difference">同帧视觉差异</option></select></label></header>
+<details id="playback-metrics"><summary>回放统计</summary><output id="playback-metrics-body"></output></details>
 <section id="overlay-pane" hidden aria-label="画面对照"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
 <main id="lanes"></main>
 <script>
@@ -116,7 +117,7 @@ const overlay=byId('overlay'), overlayPane=byId('overlay-pane'), overlayPicture=
 const loop=byId('loop'), loopRange=byId('loop-range'), loopFrames=byId('loop-frames');
 const direction=byId('direction'), speed=byId('speed'), customSpeed=byId('custom-speed');
 const comparisonMode=byId('comparison-mode'), comparisonModeControl=byId('comparison-mode-control');
-let customRate=1, travel=1, scanOrigin=0, differenceLayer;
+let customRate=1, travel=1, scanOrigin=0, scanSteps=0, differenceLayer;
 const firstFrame=()=>loop.checked?loopStart:0;
 const playRate=()=>speed.value==='custom'?customRate:Number(speed.value);
 byId('overlay-control').hidden=candidates.length<2;
@@ -180,7 +181,55 @@ const columns=candidates.map(candidate=>{
 let length=columns[0]?.frames.length??0;
 const opening=byId('opening-range'), openingLength=length;
 let awaitingTail=!!opening&&typeof globalThis.rehearsalPlayback?.onTail==='function';
-let heldAtFrontier=false, tailAudio;
+const playOpening=byId('play-opening');
+let queuedFullPlay=false;
+function updatePlayControls(){
+  const canQueue=awaitingTail&&!loop.checked&&direction.value==='forward';
+  playOpening.hidden=!canQueue||playing;
+  play.textContent=playing?'暂停':queuedFullPlay?'取消等待':canQueue?'整段连播':'播放';
+}
+function cancelQueuedPlay(){
+  if(!queuedFullPlay)return;
+  queuedFullPlay=false;
+  audioStatus.textContent='';
+  updatePlayControls();
+}
+let heldAtFrontier=false, tailAudio, preferFullAudio=false, playedOnce=false, pendingReplay=false;
+let run={number:0,displayed:new Set(),skipped:0,failed:false}, lastRun=null;
+let stallCount=0, stallTotalMs=0, stallStartedAt=null;
+const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,fullReadyAtMs:(awaitingTail||opening)?null:0,replayStartedMs:null,maxAudioDriftMs:0};
+const metricsEl=byId('playback-metrics'), metricsBody=byId('playback-metrics-body');
+function beginRun(){
+  if(run.number>0&&!run.failed)lastRun={displayed:run.displayed.size,skipped:run.skipped};
+  run={number:run.number+1,displayed:new Set(),skipped:0,failed:false};
+}
+function beginStall(){
+  if(stallStartedAt!==null)return;
+  stallCount++;stallStartedAt=performance.now();
+  renderMetrics();
+}
+function finishStall(){
+  if(stallStartedAt===null)return;
+  stallTotalMs+=Math.max(0,performance.now()-stallStartedAt);
+  stallStartedAt=null;
+}
+function snapshotMetrics(){
+  const primary=columns[0]?.frames??[];
+  const preparedCount=primary.filter(row=>row.image?.complete&&row.image.naturalWidth>0).length;
+  const liveStallMs=stallStartedAt===null?0:Math.max(0,performance.now()-stallStartedAt);
+  return {firstFrameDisplayedMs:metrics.firstFrameDisplayedMs,firstAudibleStartMs:metrics.firstAudibleStartMs,
+    fullReadyAtMs:metrics.fullReadyAtMs,replayStartedMs:metrics.replayStartedMs,
+    preparedCount,displayedCount:run.displayed.size,skippedCount:run.skipped,lastRun,
+    stallCount,stallMs:Math.round(stallTotalMs+liveStallMs),maxAudioDriftMs:metrics.maxAudioDriftMs};
+}
+function renderMetrics(){
+  if(!metricsEl?.open||!metricsBody)return;
+  const m=snapshotMetrics(), fmt=v=>v===null?'—':Math.round(v)+' ms';
+  const prev=m.lastRun?' · 上轮 实显 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧':'';
+  metricsBody.textContent='自打开页：首画面 '+fmt(m.firstFrameDisplayedMs)+' · 首声 '+fmt(m.firstAudibleStartMs)+' · 尾段备齐 '+fmt(m.fullReadyAtMs)+' · 重播 '+fmt(m.replayStartedMs)+
+    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 实显 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms';
+}
+if(metricsEl)metricsEl.ontoggle=renderMetrics;
 seek.max=String(Math.max(0,length-1));
 let loopStart=0, loopEnd=Math.max(0,length-1), explicitLoopEnd=false;
 const lastFrame=()=>loop.checked?loopEnd:length-1;
@@ -193,8 +242,11 @@ const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
-  canvas.width=region.width; canvas.height=region.height;
-  canvas.getContext('2d').drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
+  if(canvas.width!==region.width)canvas.width=region.width;
+  if(canvas.height!==region.height)canvas.height=region.height;
+  const ctx=canvas.getContext('2d');
+  ctx.globalCompositeOperation='copy';
+  ctx.drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
 }
 function renderReference(){
   if(!referenceImage)return;
@@ -261,15 +313,22 @@ function render(){
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
   byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
-  for(const {overall,foot,status,frames,alignment,follow} of columns){
+  for(const column of columns){
+    const {overall,foot,status,frames,alignment,follow}=column;
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
     const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
     const wantedPosition=frames.indexOf(wanted);
     for(const [position,row] of frames.entries()){
       if(!row.image)continue;
-      if(row.appended || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
+      if(row.appended || (opening&&position<openingLength) || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
         if(!row.image.hasAttribute('src'))row.image.src=row.src;
       }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
+    }
+    // Image load completion does not imply the PNG is decoded for drawing.
+    if(playing&&!alignedView()&&direction.value==='forward'&&column.lastWarm!==index){
+      const firstAhead=column.lastWarm===index-1?2:1;
+      column.lastWarm=index;
+      for(let ahead=firstAhead;ahead<=2;ahead++)frames[index+ahead]?.image?.decode?.().catch(()=>{});
     }
     const row=wanted, img=row?.image, available=!!img?.complete&&img.naturalWidth>0;
     overall.hidden=!available; foot.hidden=!available||!row.region||full.checked;
@@ -277,25 +336,43 @@ function render(){
     if(alignedView()) status.textContent=mapped?
       'F'+mapped.frameIndex+' · '+(mapped.deltaMs>=0?'+':'')+mapped.deltaMs+' ms'+(status.textContent?' · '+status.textContent:''):
       '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(status.textContent?' · '+status.textContent:'');
-    if(available){draw(overall,img,null);if(!foot.hidden)draw(foot,img,row.region);}
+    if(available){
+      draw(overall,img,null);
+      if(overall===columns[0]?.overall){
+        if(metrics.firstFrameDisplayedMs===null)metrics.firstFrameDisplayedMs=performance.now();
+        if(playing&&row)run.displayed.add(row.frameIndex);
+      }
+      if(!foot.hidden)draw(foot,img,row.region);
+    }
   }
   renderOverlay();
 }
 function invalidateClock(){
+  if(!heldAtFrontier)finishStall();
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
-  audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=null;
+  audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=audio.onloadedmetadata=null;
   audio.pause();
   return epoch;
 }
 function startClock(epoch,position=index){
   if(!playing||epoch!==audioEpoch)return;
+  finishStall();
+  playedOnce=true;
+  if(pendingReplay){
+    pendingReplay=false;
+    if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
+  }
   start=position;clock=performance.now();
   // Re-anchor after a speed/range change without flipping the current leg.
   const lower=firstFrame(), span=lastFrame()-lower;
+  scanSteps=0;
   scanOrigin=travel===1?index-lower:2*span-(index-lower);
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
+}
+function activateFullAudio(){
+  if(tailAudio)preferFullAudio=true;
 }
 function selectedSound(position){
   const candidate=Number(listen.value);
@@ -303,9 +380,53 @@ function selectedSound(position){
   // A known unusable opening track stays muted in this window. A clip that
   // legitimately starts only in the verified tail can still enter at its cue.
   if(recorded?.audioError&&!recorded.audioSrc)return recorded;
-  return (tailAudio&&position>=openingLength?tailAudio:candidates)[candidate];
+  return (tailAudio&&(preferFullAudio||position>=openingLength)?tailAudio:candidates)[candidate];
+}
+function audioFailed(epoch){
+  if(epoch!==audioEpoch||!playing)return;
+  run.failed=true;
+  pendingReplay=false;
+  stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
+}
+function applyAudioPosition(targetTime,rate){
+  audio.playbackRate=rate;
+  try{audio.currentTime=targetTime;}catch{/* Clamped once metadata arrives. */}
+}
+function beginAudioPlayback(epoch){
+  if(epoch!==audioEpoch||!playing)return;
+  const failed=()=>audioFailed(epoch);
+  audio.onerror=failed;
+  if(opening&&!preferFullAudio&&index<openingLength)audio.onended=()=>{
+    if(epoch!==audioEpoch||!playing||scheduled!==null)return;
+    startClock(epoch,audio.currentTime*fps);
+  };
+  audio.play().then(()=>{
+    if(epoch!==audioEpoch||!playing)return;
+    const now=performance.now();
+    if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
+    let buffering=false;
+    audio.onwaiting=()=>{
+      if(epoch!==audioEpoch||!playing||buffering)return;
+      buffering=true;
+      beginStall();
+      if(scheduled!==null)cancelAnimationFrame(scheduled);
+      scheduled=null;
+      audioStatus.textContent=audioLoading;
+    };
+    audio.onplaying=()=>{
+      if(epoch!==audioEpoch||!playing||!buffering)return;
+      buffering=false;
+      audioStatus.textContent='';
+      startClock(epoch,audio.currentTime*fps);
+      renderMetrics();
+    };
+    audioStatus.textContent='';
+    startClock(epoch);
+    renderMetrics();
+  },failed);
 }
 function syncAudio(){
+  cancelQueuedPlay();
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
@@ -319,46 +440,33 @@ function syncAudio(){
     return;
   }
   audioStatus.textContent='';
-  if(audio.getAttribute('src')!==src)audio.src=src;
-  audio.playbackRate=playRate();
-  audio.currentTime=index/fps;
-  if(!playing)return;
-  // The media promise settles when playback actually starts, not just
-  // when metadata arrives. A superseded play must not start the picture.
-  audioStatus.textContent=audioLoading;
-  const failed=()=>{
-    if(epoch!==audioEpoch||!playing)return;
-    stop();audioStatus.textContent='同期声无法播放；请重试或选择静音';
-  };
-  audio.onerror=failed;
-  if(opening&&index<openingLength)audio.onended=()=>{
-    if(epoch!==audioEpoch||!playing||scheduled!==null)return;
-    startClock(epoch,audio.currentTime*fps);
-  };
-  audio.play().then(()=>{
-    if(epoch!==audioEpoch||!playing)return;
-    let buffering=false;
-    audio.onwaiting=()=>{
-      if(epoch!==audioEpoch||!playing||buffering)return;
-      buffering=true;
-      if(scheduled!==null)cancelAnimationFrame(scheduled);
-      scheduled=null;
-      audioStatus.textContent=audioLoading;
+  const targetTime=index/fps, rate=playRate();
+  const changed=audio.getAttribute('src')!==src;
+  const needsReload=!changed&&!!audio.error;
+  if(changed)audio.src=src;
+  else if(needsReload)audio.load();
+  applyAudioPosition(targetTime,rate);
+  if(changed||needsReload||audio.readyState<1){
+    // Re-apply once metadata arrives so Chromium does not drop currentTime back
+    // to 0 after switching WAV sources or reloading from a paused load error.
+    audio.onloadedmetadata=()=>{
+      if(epoch!==audioEpoch)return;
+      audio.onloadedmetadata=null;
+      applyAudioPosition(targetTime,rate);
     };
-    audio.onplaying=()=>{
-      if(epoch!==audioEpoch||!playing||!buffering)return;
-      buffering=false;
-      audioStatus.textContent='';
-      startClock(epoch,audio.currentTime*fps);
-    };
-    audioStatus.textContent='';
-    startClock(epoch);
-  },failed);
+  }
+  if(playing){
+    audioStatus.textContent=audioLoading;
+    beginAudioPlayback(epoch);
+  }
 }
 function stop(){
+  cancelQueuedPlay();
   playing=false;
+  pendingReplay=false;
+  finishStall();
   if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
-  heldAtFrontier=false;invalidateClock();play.textContent='播放';
+  heldAtFrontier=false;invalidateClock();updatePlayControls();renderMetrics();
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
@@ -375,49 +483,83 @@ function queueSeek(){
   });
 }
 function holdFrontier(){
+  if(!heldAtFrontier){
+    if(length-1>index)run.skipped+=length-1-index-1;
+    beginStall();
+  }
   index=length-1;heldAtFrontier=true;invalidateClock();render();
   audioStatus.textContent='正在补齐后续画格…';
+  renderMetrics();
 }
 function scan(epoch,steps){
   const lower=firstFrame(), upper=lastFrame(), span=upper-lower;
   if(span<=0){move(lower);return;}
+  const reverse=direction.value==='reverse';
+  const limit=reverse?start-lower:2*span-scanOrigin;
+  const finished=!loop.checked&&steps>limit;
+  if(finished)steps=limit;
+  const elapsedSteps=steps-scanSteps;
+  scanSteps=steps;
   let next;
-  if(direction.value==='reverse'){
+  if(reverse){
     next=start-steps;
     if(next<lower){
-      if(!loop.checked){move(lower);return;}
       const frames=span+1;
       next=upper-((lower-1-next)%frames);
     }
   }else{
     const end=2*span, distance=scanOrigin+steps;
-    if(distance>end&&!loop.checked){move(lower);return;}
     const phase=distance%end;
     travel=phase<span?1:-1;
     next=phase<=span?lower+phase:upper-(phase-span);
   }
-  if(next!==index){index=next;render();}
+  if(elapsedSteps>0){
+    run.skipped+=elapsedSteps-1;
+    index=next;render();
+  }
+  if(finished){move(lower);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 function tick(now,epoch){
   if(!playing||epoch!==audioEpoch)return;
   scheduled=null;
-  const delta=(now-clock)*fps/1000*playRate();
+  const delta=Math.max(0,now-clock)*fps/1000*playRate();
   if(direction.value!=='forward'){scan(epoch,Math.floor(delta));return;}
   const audible=!alignedView()&&audio.hasAttribute('src');
   // Follow the media clock when it drifts. Never seek over a slow audio buffer.
   let offset=Math.floor(start+delta);
-  if(audible&&!audio.paused&&!audio.ended&&Math.abs(audio.currentTime-offset/fps)>.16){
-    start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
+  if(audible&&!audio.paused&&!audio.ended){
+    const drift=audio.currentTime-offset/fps;
+    const driftMs=Math.round(Math.abs(drift)*1000);
+    if(driftMs>metrics.maxAudioDriftMs)metrics.maxAudioDriftMs=driftMs;
+    if(Math.abs(drift)>.16){
+      start=audio.currentTime*fps;clock=now;offset=Math.floor(start);
+    }
   }
+  // If one refresh is late but the audio has not reached the next frame
+  // yet, show the intervening pose now and catch up on the next refresh.
+  if(audible&&!audio.paused&&!audio.ended&&offset===index+2&&offset<length&&
+      audio.currentTime>index/fps&&audio.currentTime<offset/fps)offset--;
   // A nearby RAF clock can be slightly ahead of the media. Do not replace a
   // still-playing opening WAV before it has actually reached its boundary.
-  if(audible&&(awaitingTail||tailAudio)&&index<openingLength&&offset>=openingLength&&
+  if(audible&&(awaitingTail||tailAudio)&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&
       !audio.ended&&audio.currentTime<openingLength/fps)offset=openingLength-1;
-  if(tailAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
+  if(tailAudio&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
       selectedSound(index)?.audioSrc!==selectedSound(openingLength)?.audioSrc)offset=openingLength;
+  // The first RAF can lead actual sound output by one audio buffer. Let
+  // the last syllable finish on the media clock before stopping the run.
+  if(!awaitingTail&&!loop.checked&&offset>=length&&audible&&!audio.paused&&!audio.ended&&
+      Number.isFinite(audio.duration)&&audio.currentTime<Math.min(audio.duration,length/fps))offset=length-1;
   if(offset>=length&&!loop.checked){
-    if(!awaitingTail){move(length-1);return;}
+    if(!awaitingTail){
+      const endIndex=length-1;
+      if(endIndex>index){
+        run.skipped+=endIndex-index-1;
+        index=endIndex;
+        render();
+      }
+      move(endIndex);return;
+    }
     // Audio is physically limited to the verified opening. Preserve intent to
     // play, but keep the shared cursor inside the available frame intersection.
     holdFrontier();return;
@@ -428,34 +570,63 @@ function tick(now,epoch){
   const next=loop.checked
     ? wrapped ? audible ? loopStart : loopStart+(offset-loopStart)%(loopEnd-loopStart+1) : Math.max(loopStart,offset)
     : offset;
-  if(next!==index){
+  let changeSound=false;
+  if(wrapped){
+    run.skipped+=Math.max(0,loopEnd-index);
+    activateFullAudio();
+    beginRun();
+    run.skipped=next-loopStart;
+  }
+  if(next!==index||wrapped){
     // Keep the already playing WAV through the opening boundary. At the first
     // new frame seek the full, same-origin soundtrack on its original clock.
-    const crossesTail=!!tailAudio&&((index<openingLength)!==(next<openingLength));
-    const changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
-    index=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
+    const crossesTail=!!tailAudio&&!preferFullAudio&&((index<openingLength)!==(next<openingLength));
+    changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
+    const clampedNext=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
+    if(!wrapped&&clampedNext>index+1)run.skipped+=clampedNext-index-1;
+    index=clampedNext;
+    if(changeSound&&index>=openingLength)activateFullAudio();
     render();
-    if(changeSound){syncAudio();return;}
   }
   if(wrapped){
-    if(audible){syncAudio();return;}
+    if(audible){pendingReplay=true;syncAudio();return;}
+    if(metrics.replayStartedMs===null)metrics.replayStartedMs=performance.now();
     // Subtract whole laps without losing the fractional part of this refresh.
     start-=offset-next;
-  }
+  }else if(changeSound){syncAudio();return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
-play.onclick=()=>{if(playing){stop();return;} if(!length)return;
+function startPlayback(previewOnly){
+  if(playing){stop();return;}
+  if(!length)return;
   if(pendingSeek!==null)move(pendingSeek);
+  // Start a continuous pass on one soundtrack. The separate opening preview
+  // remains immediately available even when rendering is slower than playback.
+  if(!previewOnly&&awaitingTail&&!loop.checked&&direction.value==='forward'){
+    queuedFullPlay=true;
+    audioStatus.textContent='整段备齐后自动播放';
+    updatePlayControls();
+    return;
+  }
   if(direction.value==='forward'&&awaitingTail&&!loop.checked&&index===lastFrame()){
-    playing=true;play.textContent='暂停';holdFrontier();return;
+    playing=true;updatePlayControls();holdFrontier();return;
   }
   const lower=firstFrame(), upper=lastFrame();
   if(direction.value==='reverse'&&(index<=lower||index>upper))index=upper;
   if(direction.value==='bounce'&&(index<lower||index>upper))index=lower;
   if(direction.value==='forward'&&(index<lower||index>=upper))index=lower;
   if(index===lower||index===upper)travel=index===upper?-1:1;
-  playing=true;play.textContent='暂停';render();syncAudio();
-};
+  activateFullAudio();
+  if(playedOnce&&index===lower){
+    beginRun();
+    pendingReplay=true;
+  }else if(!playedOnce){
+    beginRun();
+  }
+  playing=true;updatePlayControls();render();syncAudio();
+}
+play.onclick=()=>queuedFullPlay?cancelQueuedPlay():startPlayback(false);
+playOpening.onclick=()=>{cancelQueuedPlay();startPlayback(true);};
 function setLoopBoundary(edge){
   if(!loop.checked||!length)return;
   const position=pendingSeek??index;
@@ -469,9 +640,11 @@ function setLoopBoundary(edge){
   move(position);renderLoop();syncAudio();
 }
 loop.onchange=()=>{
+  cancelQueuedPlay();
+  updatePlayControls();
   renderLoop();
   if(playing&&loop.checked&&(heldAtFrontier||index<loopStart||index>loopEnd)){
-    heldAtFrontier=false;index=loopStart;render();syncAudio();
+    finishStall();heldAtFrontier=false;index=loopStart;render();syncAudio();
   }else{
     render();
     if(playing&&direction.value!=='forward')syncAudio();
@@ -482,10 +655,13 @@ byId('mark-loop-end').onclick=()=>setLoopBoundary('end');
 byId('clear-loop-range').onclick=()=>setLoopBoundary('all');
 byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>move((pendingSeek??index)+1);
 seek.oninput=queueSeek;
-seek.onchange=()=>{move(Number(seek.value));syncAudio();};
+seek.onchange=()=>{activateFullAudio();move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;listen.onchange=syncAudio;
+full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;listen.onchange=()=>{activateFullAudio();syncAudio();};
 direction.onchange=()=>{
+  updatePlayControls();
+  activateFullAudio();
+  finishStall();
   heldAtFrontier=false;
   travel=index===lastFrame()?-1:1;
   syncAudio();
@@ -497,9 +673,14 @@ customSpeed.onchange=()=>{
   customRate=value;
   syncAudio();
 };
-for(const column of columns)for(const row of column.frames)if(row.image){row.image.onload=render;row.image.onerror=render;}
+for(const column of columns)for(const row of column.frames)if(row.image){
+  row.image.onload=row.image.onerror=()=>{
+    // A prefetched neighbour finishing its load need not redraw every lane.
+    if(!playing||alignedView()||overlay.value||column.frames[index]===row)render();
+  };
+}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-syncAudio();renderLoop();render();
+updatePlayControls();syncAudio();renderLoop();render();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
 let decodingTail=false, queuedTail;
 function receiveTail(update){
@@ -507,8 +688,12 @@ function receiveTail(update){
   if(decodingTail){queuedTail={update};return;}
   const failTail=()=>{
     awaitingTail=false;
+    cancelQueuedPlay();
+    updatePlayControls();
+    finishStall();
     if(heldAtFrontier)stop();
     opening.textContent='保留至 F'+columns[0].frames.at(-1).frameIndex+' 的已核验画格，后续未能完整补齐。';
+    renderMetrics();
   };
   const boundary=columns[0].frames.at(-1).frameIndex;
   const additional=update?.lanes?.[0]?.frames?.length??0;
@@ -536,18 +721,28 @@ function receiveTail(update){
       for(const row of ready)row.image.onload=row.image.onerror=render;
       column.frames.push(...ready);
     }
-    if(!awaitingTail)tailAudio=update.lanes;
+    if(!awaitingTail){
+      tailAudio=update.lanes;
+      metrics.fullReadyAtMs=performance.now();
+      if(!playing||index>=openingLength)preferFullAudio=true;
+    }
     const oldLength=length;
     length+=end-published;published=end;seek.max=String(length-1);
     if(!explicitLoopEnd)loopEnd=length-1;
     opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
-    if(heldAtFrontier){
-      heldAtFrontier=false;index=oldLength;render();syncAudio();
+    updatePlayControls();
+    if(queuedFullPlay&&!awaitingTail){
+      cancelQueuedPlay();
+      startPlayback(false);
+    }else if(heldAtFrontier){
+      finishStall();
+      heldAtFrontier=false;index=oldLength;activateFullAudio();render();syncAudio();
     }else{
       render();
       if(playing&&direction.value!=='forward')syncAudio();
     }
     renderLoop();
+    renderMetrics();
     if(decodingTail)return;
     const next=queuedTail;queuedTail=undefined;
     if(next&&awaitingTail)receiveTail(next.update);
