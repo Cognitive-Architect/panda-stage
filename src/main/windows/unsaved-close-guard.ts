@@ -13,7 +13,7 @@ export interface UnsavedCloseGuardDependencies {
   closeWindow: () => void;
   quitApplication: () => void;
   forceQuitApplication?: () => void;
-  synchronizeRenderer: () => Promise<RendererCloseSyncResult>;
+  synchronizeRenderer: (recheckOf?: string) => Promise<RendererCloseSyncResult>;
   confirmPendingWork?: (intent: CloseIntent) => Promise<boolean>;
   reportRendererSyncFailure?: (
     error: string,
@@ -113,7 +113,12 @@ export class UnsavedCloseGuard {
       return;
     }
     try {
-      const outcome = await this.dependencies.controller.requestClose();
+      let lastRequestId = synchronized.requestId;
+      const outcome = await this.dependencies.controller.requestClose(async () => {
+        const latest = await this.dependencies.synchronizeRenderer(lastRequestId);
+        if (!latest.ok) throw new Error(latest.error);
+        lastRequestId = latest.requestId;
+      });
       if (outcome === 'allow-close') this.approveClose(intent);
     } catch (error) {
       await this.handleRendererSyncFailure(error instanceof Error ? error.message : String(error), intent);

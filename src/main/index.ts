@@ -279,8 +279,8 @@ async function createApplicationWindows(): Promise<void> {
           showMessageBox: (target, options) =>
             dialog.showMessageBox(target, options),
         }),
-      synchronizeRenderer: () =>
-        rendererCloseSynchronizer?.synchronize() ??
+      synchronizeRenderer: (recheckOf) =>
+        rendererCloseSynchronizer?.synchronize(recheckOf) ??
         Promise.resolve({
           ok: false as const,
           error: 'Renderer close synchronizer is unavailable.',
@@ -1191,6 +1191,7 @@ async function initialize(): Promise<void> {
   unsavedCloseController = new UnsavedCloseController({
     getDirtyProject: () =>
       autosaveService?.getDirtyProjectSnapshot() ?? null,
+    getCurrentProject: () => autosaveService?.getSingleTrackedProjectSnapshot() ?? null,
     prompt: async (project, intent) => {
       const window = mainWindow;
       if (!window || window.isDestroyed()) return 'cancel';

@@ -10,6 +10,7 @@ import type {
 
 export interface UnsavedCloseControllerDependencies {
   getDirtyProject: () => AutosaveTrackRequest | null;
+  getCurrentProject?: () => AutosaveTrackRequest | null;
   prompt: (
     project: AutosaveTrackRequest,
     intent: UnsavedChangesIntent,
@@ -110,6 +111,12 @@ export async function confirmSavedPerformanceIssues(
   if (remaining.length || unavailable(remaining)) await prompt(options(remaining, false));
 }
 
+function sameCloseSnapshot(before: AutosaveTrackRequest | null, after: AutosaveTrackRequest | null): boolean {
+  if (!before || !after) return before === after;
+  return before.projectRoot === after.projectRoot && before.project.id === after.project.id &&
+    before.openInstanceId === after.openInstanceId && before.revision === after.revision && before.dirty === after.dirty;
+}
+
 export class UnsavedCloseController {
   private inFlight: Promise<UnsavedChangesResolution> | null = null;
   private explicitSwitchInFlight = false;
@@ -118,10 +125,12 @@ export class UnsavedCloseController {
     private readonly dependencies: UnsavedCloseControllerDependencies,
   ) {}
 
-  async requestClose(): Promise<UnsavedCloseOutcome> {
+  async requestClose(resynchronize?: () => Promise<void>): Promise<UnsavedCloseOutcome> {
     const resolution = await this.request(
       this.dependencies.getDirtyProject(),
       'close',
+      undefined,
+      resynchronize,
     );
     return resolution === 'clean' ||
       resolution === 'saved' ||
@@ -148,10 +157,11 @@ export class UnsavedCloseController {
     project: AutosaveTrackRequest | null,
     intent: UnsavedChangesIntent,
     choice?: UnsavedCloseChoice,
+    resynchronize?: () => Promise<void>,
   ): Promise<UnsavedChangesResolution> {
     if (this.inFlight) return choice || this.explicitSwitchInFlight ? Promise.resolve('cancelled') : this.inFlight;
     this.explicitSwitchInFlight = Boolean(choice);
-    const operation = this.run(project, intent, choice).finally(() => {
+    const operation = this.run(project, intent, choice, resynchronize).finally(() => {
       if (this.inFlight === operation) {
         this.inFlight = null;
         this.explicitSwitchInFlight = false;
@@ -161,15 +171,30 @@ export class UnsavedCloseController {
     return operation;
   }
 
+  private closeSnapshot(): AutosaveTrackRequest | null {
+    return this.dependencies.getDirtyProject() ?? this.dependencies.getCurrentProject?.() ?? null;
+  }
+
   private async run(
     project: AutosaveTrackRequest | null,
     intent: UnsavedChangesIntent,
     selectedChoice?: UnsavedCloseChoice,
+    resynchronize?: () => Promise<void>,
   ): Promise<UnsavedChangesResolution> {
-    if (!project) {
-      if (intent === 'close') await this.dependencies.confirmHistoryBeforeExit?.(null);
-      return 'clean';
+    // The history check can wait on disk or a native dialog. Its clean-close
+    // permission only belongs to the instance and revision checked at entry.
+    while (!project && intent === 'close') {
+      const before = this.closeSnapshot();
+      if (this.dependencies.confirmHistoryBeforeExit) {
+        await this.dependencies.confirmHistoryBeforeExit(before);
+        // The Renderer may have a newer edit queued that Main has not received.
+        // Probe the actual editor; its existing sync skips unchanged snapshots.
+        await resynchronize?.();
+      }
+      if (sameCloseSnapshot(before, this.closeSnapshot())) return 'clean';
+      project = this.dependencies.getDirtyProject();
     }
+    if (!project) return 'clean';
     const choice = selectedChoice ?? await this.dependencies.prompt(project, intent);
     if (choice === 'cancel') return 'cancelled';
     if (choice === 'discard') {

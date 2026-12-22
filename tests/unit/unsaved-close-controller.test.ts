@@ -155,6 +155,66 @@ describe('UnsavedCloseController', () => {
     expect(discard).toHaveBeenCalledTimes(choice === 'discard' ? 1 : 0);
   });
 
+  it('rechecks a dirty revision that arrives during an initially clean history wait', async () => {
+    let current: AutosaveTrackRequest = {...dirtyProject, dirty: false, revision: 3, openInstanceId: 1};
+    let release!: () => void;
+    const history = new Promise<void>(resolve => { release = resolve; });
+    const prompt = vi.fn(async () => 'cancel' as const);
+    const save = vi.fn(), discard = vi.fn();
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => current.dirty ? current : null,
+      prompt, save, discard, confirmHistoryBeforeExit: () => history,
+      reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const close = value.requestClose();
+    current = {...current, dirty: true, revision: 4};
+    release();
+    await expect(close).resolves.toBe('cancelled');
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(current, 'close');
+    expect(save).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+  });
+
+  it.each(['unchanged', 'instance', 'revision', 'dirty', 'sync-failed'] as const)(
+    'probes actual renderer freshness and only repeats decisions after change: %s', async change => {
+      let current: AutosaveTrackRequest = {...dirtyProject, dirty: false, openInstanceId: 1};
+      let release!: () => void;
+      const history = new Promise<void>(resolve => { release = resolve; });
+      const confirmHistoryBeforeExit = vi.fn(async () => history);
+      const prompt = vi.fn(async () => 'cancel' as const);
+      const value = new UnsavedCloseController({
+        getDirtyProject: () => current.dirty ? current : null,
+        getCurrentProject: () => ({...current}),
+        prompt, save: vi.fn(), discard: vi.fn(), confirmHistoryBeforeExit,
+        reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+      });
+      let requestNumber = 0;
+      const synchronize = vi.fn(async () => ({ok: true as const, requestId: `sync-${++requestNumber}`}));
+      if (change === 'sync-failed') synchronize.mockImplementationOnce(async () => ({ok: true as const, requestId: 'sync-1'}))
+        .mockImplementationOnce(async () => { throw new Error('resync failed'); });
+      const closeWindow = vi.fn(), reportRendererSyncFailure = vi.fn(async () => 'continue' as const);
+      const guard = new UnsavedCloseGuard({controller: value, synchronizeRenderer: synchronize, closeWindow,
+        quitApplication: vi.fn(), reportRendererSyncFailure});
+      const event = {preventDefault: vi.fn()};
+      guard.handleWindowClose(event);
+      await vi.waitFor(() => expect(confirmHistoryBeforeExit).toHaveBeenCalledOnce());
+      if (change === 'instance') current = {...current, openInstanceId: 2};
+      if (change === 'revision' || change === 'sync-failed') current = {...current, revision: 5};
+      if (change === 'dirty') current = {...current, dirty: true};
+      release();
+      await guard.waitForIdle();
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect(synchronize).toHaveBeenCalledTimes(change === 'instance' || change === 'revision' ? 3 : 2);
+      expect(synchronize).toHaveBeenNthCalledWith(1);
+      expect(synchronize).toHaveBeenNthCalledWith(2, 'sync-1');
+      if (change === 'instance' || change === 'revision') expect(synchronize).toHaveBeenNthCalledWith(3, 'sync-2');
+      expect(confirmHistoryBeforeExit).toHaveBeenCalledTimes(change === 'instance' || change === 'revision' ? 2 : 1);
+      expect(prompt).toHaveBeenCalledTimes(change === 'dirty' ? 1 : 0);
+      expect(closeWindow).toHaveBeenCalledTimes(change === 'dirty' || change === 'sync-failed' ? 0 : 1);
+      expect(reportRendererSyncFailure).toHaveBeenCalledTimes(change === 'sync-failed' ? 1 : 0);
+    },
+  );
+
   it('keeps a clean Main mirror open when Renderer synchronization fails', async () => {
     const prompt = vi.fn();
     const value = new UnsavedCloseController({

@@ -112,6 +112,8 @@ import {
   clearPendingFlaCharacterCreateCredential,
   decideCommittedSettlementForOpenProject,
   decideFlaCharacterNativeClose,
+  resolveFlaCharacterNativeCloseArm,
+  type FlaCharacterNativeCloseProbeAuthorization,
   isFlaCharacterOperationLocked,
   queryPendingFlaCharacterCreateStatus,
   readPendingFlaCharacterCreateRecord,
@@ -1287,6 +1289,7 @@ export function EditorShell(): React.JSX.Element {
     flaCharacterRecoveryRecord.kind === 'none' ? 'terminal' : 'unknown',
   );
   const safeFlaCharacterCloseArmedRef = useRef<string | null>(null);
+  const safeFlaCharacterCloseProbeRef = useRef<FlaCharacterNativeCloseProbeAuthorization | null>(null);
   const flaCharacterCommitActiveRef = useRef(
     flaCharacterRecoveryRecord.kind !== 'none',
   );
@@ -2103,10 +2106,12 @@ export function EditorShell(): React.JSX.Element {
   }, [openInstanceId, projectSnapshot?.projectRoot, recoveryCandidate, session]);
 
   useEffect(() => {
-    return window.pandaStage.nativeClose.onSyncRequest(({ requestId }) => {
+    return window.pandaStage.nativeClose.onSyncRequest(({ requestId, recheckOf }) => {
       const pendingRecord = flaCharacterRecoveryRecordRef.current;
       const persistedRecord = readPendingFlaCharacterCreateRecord();
-      const armedOperationId = safeFlaCharacterCloseArmedRef.current;
+      const previousProbe = safeFlaCharacterCloseProbeRef.current;
+      safeFlaCharacterCloseProbeRef.current = null;
+      const armedOperationId = resolveFlaCharacterNativeCloseArm(safeFlaCharacterCloseArmedRef.current, previousProbe, pendingRecord, recheckOf);
       const currentSnapshot = editorProjectStore.getSnapshot();
       const closeDecision = decideFlaCharacterNativeClose({
         operationLocked: flaCharacterCommitActiveRef.current,
@@ -2171,7 +2176,7 @@ export function EditorShell(): React.JSX.Element {
               operationLocked: flaCharacterCommitActiveRef.current,
               pendingRecord: latestPendingRecord,
               persistedRecord: latestPersistedRecord,
-              armedOperationId: safeFlaCharacterCloseArmedRef.current,
+              armedOperationId: resolveFlaCharacterNativeCloseArm(safeFlaCharacterCloseArmedRef.current, previousProbe, latestPendingRecord, recheckOf),
               operationState: flaCharacterOperationStateRef.current,
               currentProject: snapshot
                 ? {
@@ -2192,6 +2197,9 @@ export function EditorShell(): React.JSX.Element {
         })
         .then(() => {
           safeFlaCharacterCloseArmedRef.current = null;
+          if (allowPersistedFlaRecoveryClose && pendingRecord.kind === 'valid' && pendingRecord.credential.operationId === armedOperationId) {
+            safeFlaCharacterCloseProbeRef.current = { requestId, credential: pendingRecord.credential };
+          }
           window.pandaStage.nativeClose.respondSync({
             ok: true,
             requestId,

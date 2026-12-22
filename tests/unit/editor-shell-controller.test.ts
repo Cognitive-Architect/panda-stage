@@ -276,6 +276,21 @@ describe('EditorShell ProjectSessionController ownership', () => {
     }));
   });
 
+  it('probes a previously synchronized snapshot without writing again, but flushes a new renderer-only edit', async () => {
+    const harness = createHarness();
+    const project = migrateProject(exampleProject);
+    harness.store.open('D:\\projects\\shell.pandastage', project);
+    await harness.session.prepareForNativeClose(harness.store.getSnapshot);
+    await harness.session.prepareForNativeClose(harness.store.getSnapshot);
+    expect(harness.update).toHaveBeenCalledOnce();
+    harness.store.updateProject({...project, name: '等待历史回调时新编辑'});
+    expect(harness.update).toHaveBeenCalledOnce();
+    await harness.session.prepareForNativeClose(harness.store.getSnapshot);
+    expect(harness.update).toHaveBeenCalledTimes(2);
+    expect(harness.update).toHaveBeenLastCalledWith(expect.objectContaining({dirty: true, revision: 1,
+      project: expect.objectContaining({name: '等待历史回调时新编辑'})}));
+  });
+
   it('acknowledges revisions created while native-close synchronization is in flight', async () => {
     const harness = createHarness();
     const project = migrateProject(exampleProject);

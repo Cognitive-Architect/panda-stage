@@ -17,6 +17,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { RecoveryFileSystemService } from '../../src/main/services/RecoveryFileSystemService';
 import { UnsavedCloseController } from '../../src/main/services/UnsavedCloseController';
+import type { AutosaveTrackRequest } from '../../src/shared/recovery-api';
 import { UnsavedCloseGuard } from '../../src/main/windows/unsaved-close-guard';
 
 const temporaryDirectories: string[] = [];
@@ -130,6 +131,58 @@ describe('unsaved close integration lifecycle', () => {
     ).toMatchObject({ name: '保存后退出' });
     expect((await readdir(root)).some(name => name.endsWith('.tmp'))).toBe(false);
     expect((await readdir(recoveryDirectory)).some(name => name.endsWith('.tmp'))).toBe(false);
+    await autosave.stopAll();
+  });
+
+  it.each(['mirrored', 'renderer-only'] as const)('retains %s edits during a clean history wait, then saves the latest revision', async editLocation => {
+    const root = await projectRoot();
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({recoveryService: new RecoveryService(), coordinator, clock: inertClock});
+    const projects = new ProjectService({coordinator, createId: () => IDS[0]!,
+      onProjectSaved: (_root, project, revision) => autosave.markFormalSaved(root, project, revision!)});
+    const created = await projects.create(root, {name: '干净的项目'});
+    const clean = {projectRoot: root, project: created.project, revision: 0, dirty: false, openInstanceId: 1};
+    autosave.track(clean);
+    const before = await readFile(path.join(root, 'project.json'));
+    let releaseHistory!: () => void;
+    const history = new Promise<void>(resolve => { releaseHistory = resolve; });
+    const confirmHistoryBeforeExit = vi.fn(async () => history);
+    const save = vi.fn(async (snapshot: AutosaveTrackRequest) => { await projects.save(snapshot.projectRoot, snapshot.project, snapshot.revision); });
+    const prompt = vi.fn(async (): Promise<'save' | 'cancel'> => 'save').mockResolvedValueOnce('cancel');
+    const controller = new UnsavedCloseController({getDirtyProject: () => autosave.getDirtyProjectSnapshot(),
+      getCurrentProject: () => autosave.getSingleTrackedProjectSnapshot(), confirmHistoryBeforeExit, prompt, save,
+      discard: vi.fn(), reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn()});
+    const updated = {...clean, dirty: true, revision: 1, project: {...created.project, name: '等待期间编辑'}};
+    const latest = {...updated, revision: 2, project: {...updated.project, name: '重新同步的最新编辑'}};
+    const synchronize = vi.fn(async () => ({ok: true as const}));
+    // The second native sync flushes a newer queued renderer revision.
+    synchronize.mockImplementationOnce(synchronizeRenderer).mockImplementationOnce(async () => {
+      autosave.update(latest);
+      return {ok: true as const};
+    });
+    const closeWindow = vi.fn();
+    const guard = new UnsavedCloseGuard({controller, synchronizeRenderer: synchronize, closeWindow, quitApplication: vi.fn()});
+    guard.handleWindowClose({preventDefault: vi.fn()});
+    await vi.waitFor(() => expect(confirmHistoryBeforeExit).toHaveBeenCalledOnce());
+    if (editLocation === 'mirrored') autosave.update(updated);
+    else expect(autosave.getDirtyProjectSnapshot()).toBeNull();
+    // The renderer-only case has no tracked dirty signal until the final
+    // native sync flushes the pending renderer snapshot into Main.
+    releaseHistory();
+    await guard.waitForIdle();
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(latest, 'close');
+    expect(autosave.getDirtyProjectSnapshot()).toEqual(latest);
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(before);
+    expect(save).not.toHaveBeenCalled();
+    expect(synchronize).toHaveBeenCalledTimes(2);
+    guard.handleWindowClose({preventDefault: vi.fn()});
+    await guard.waitForIdle();
+    expect(save).toHaveBeenCalledExactlyOnceWith(latest);
+    expect(closeWindow).toHaveBeenCalledOnce();
+    expect((await projects.openReadOnly(root)).project.name).toBe(latest.project.name);
+    expect(autosave.getDirtyProjectSnapshot()).toBeNull();
+    expect(confirmHistoryBeforeExit).toHaveBeenCalledOnce();
     await autosave.stopAll();
   });
 

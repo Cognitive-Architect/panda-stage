@@ -11,6 +11,7 @@ import {
   decideFlaCharacterCreateCommittedOutcome,
   decideFlaCharacterCreateStatus,
   decideFlaCharacterNativeClose,
+  resolveFlaCharacterNativeCloseArm,
   isFlaCharacterOperationLocked,
   matchesPendingFlaCharacterCreateOutcome,
   queryPendingFlaCharacterCreateStatus,
@@ -380,6 +381,20 @@ describe('FLA Character create recovery credentials', () => {
       },
     };
 
+    const prior = {requestId: 'sync-1', credential};
+    expect(decideFlaCharacterNativeClose({...base,
+      armedOperationId: resolveFlaCharacterNativeCloseArm(null, prior, base.pendingRecord, 'sync-1'),
+    })).toEqual({allowed: true, skipAutosave: true, reason: null});
+    for (const recheckOf of [undefined, 'another-sync']) {
+      expect(decideFlaCharacterNativeClose({...base,
+        armedOperationId: resolveFlaCharacterNativeCloseArm(null, prior, base.pendingRecord, recheckOf),
+      })).toMatchObject({allowed: false, reason: 'not-armed'});
+    }
+    expect(decideFlaCharacterNativeClose({...base,
+      armedOperationId: resolveFlaCharacterNativeCloseArm(null, prior, base.pendingRecord, 'sync-1'),
+      currentProject: {...base.currentProject, dirty: true},
+    })).toMatchObject({allowed: false, reason: 'dirty-project'});
+    expect(resolveFlaCharacterNativeCloseArm(null, prior, {kind: 'valid', credential: {...credential, poseIdentity: 'd'.repeat(64)}}, 'sync-1')).toBeNull();
     expect(decideFlaCharacterNativeClose(base)).toEqual({
       allowed: true,
       skipAutosave: true,

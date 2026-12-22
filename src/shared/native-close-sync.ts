@@ -5,6 +5,8 @@ const RequestIdSchema = z.string().trim().min(1).max(200);
 export const NativeCloseSyncRequestSchema = z
   .object({
     requestId: RequestIdSchema,
+    // A final freshness probe belongs to the already approved sync attempt.
+    recheckOf: RequestIdSchema.optional(),
   })
   .strict();
 
