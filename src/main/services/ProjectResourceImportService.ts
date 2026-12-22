@@ -19,6 +19,7 @@ import { scanAssetReferences, type ImageAsset } from '../../domain';
 import { AssetCanvasImageService } from './AssetCanvasImageService';
 import { commitTrackedGenesisProject } from './GenesisActorCreation';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -145,6 +146,7 @@ interface SelectionSession {
   sourceToken: string;
   createdAt: number;
   targetRoot: string;
+  targetRealRoot: string;
   targetProject: Project;
   targetRevision: number;
   targetOpenInstanceId: number | null;
@@ -247,6 +249,7 @@ export class ProjectResourceImportService {
     const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
     const targetRoot = this.pathService.resolve(request.projectRoot);
     let sourceRoot: string;
+    let targetRealRoot: string;
     try {
       sourceRoot = this.pathService.resolve(rawSourceRoot);
       const [realTargetRoot, realSourceRoot] = await Promise.all([
@@ -262,6 +265,7 @@ export class ProjectResourceImportService {
       }
       // Pin the same canonical directory as series provenance, even through a Windows alias.
       sourceRoot = realSourceRoot;
+      targetRealRoot = realTargetRoot;
     } catch (error) {
       if (error instanceof ProjectResourceImportServiceError) throw error;
       throw this.error(
@@ -349,6 +353,7 @@ export class ProjectResourceImportService {
       sourceToken,
       createdAt: this.now().getTime(),
       targetRoot,
+      targetRealRoot,
       targetProject: target.project,
       targetRevision: target.revision,
       targetOpenInstanceId: request.openInstanceId ?? target.openInstanceId ?? null,
@@ -635,15 +640,11 @@ export class ProjectResourceImportService {
     rawRequest: ProjectResourceImportPreviewRequest,
   ): ProjectResourceImportPreviewResponse {
     const request = ProjectResourceImportPreviewRequestSchema.parse(rawRequest);
-    const targetRoot = this.pathService.resolve(request.projectRoot);
+    const requestedRoot = this.pathService.resolve(request.projectRoot);
     const session = this.getSelection(request.sourceToken);
-    if (!session || !this.pathService.same(session.targetRoot, targetRoot)) {
-      throw this.error(
-        'PROJECT_RESOURCE_SELECTION_STALE',
-        targetRoot,
-        '来源选择已过期，请重新选择来源项目。',
-      );
-    }
+    this.assertSelectionRoot(session, requestedRoot);
+    // Snapshot lookup and receipts use the selected editor root; disk writes use the pinned physical root.
+    const targetRoot = session.historicalFlashback ? session.targetRoot : requestedRoot;
     const target = this.assertTargetSnapshot(
       targetRoot,
       request.project,
@@ -678,15 +679,11 @@ export class ProjectResourceImportService {
     rawRequest: ProjectResourceImportApplyRequest,
   ): Promise<ProjectResourceImportOperation> {
     const request = ProjectResourceImportApplyRequestSchema.parse(rawRequest);
-    const targetRoot = this.pathService.resolve(request.projectRoot);
+    const requestedRoot = this.pathService.resolve(request.projectRoot);
     const session = this.getSelection(request.sourceToken);
-    if (!session || !this.pathService.same(session.targetRoot, targetRoot)) {
-      throw this.error(
-        'PROJECT_RESOURCE_SELECTION_STALE',
-        targetRoot,
-        '来源选择已过期，请重新选择来源项目。',
-      );
-    }
+    this.assertSelectionRoot(session, requestedRoot);
+    // Snapshot lookup and receipts use the selected editor root; disk writes use the pinned physical root.
+    const targetRoot = session.historicalFlashback ? session.targetRoot : requestedRoot;
     if ((request.expectedSourceProjectId && request.expectedSourceProjectId !== session.sourceProject.id) ||
         (request.expectedSourceRoot && !this.pathService.same(request.expectedSourceRoot, session.sourceRoot)) ||
         (request.expectedSourceUpdatedAt && request.expectedSourceUpdatedAt !== session.sourceProject.updatedAt)) {
@@ -760,11 +757,15 @@ export class ProjectResourceImportService {
     );
 
     const copiedPaths: string[] = [];
+    // Never dereference a movable editor alias for copy/save/rollback.
+    // Keep its spelling exclusively for the live snapshot and receipt.
+    const transactionRoot = session.historicalFlashback ? session.targetRealRoot : targetRoot;
 
     try {
       const operation = await this.projectService.transact(
-        targetRoot,
+        transactionRoot,
         async (transaction) => {
+          this.assertSelectionRoot(session, requestedRoot);
           const current = this.assertTargetSnapshot(
             targetRoot,
             request.project,
@@ -1080,6 +1081,7 @@ export class ProjectResourceImportService {
             candidate.project,
             savedRevision,
             () => {
+              this.assertSelectionRoot(session, requestedRoot);
               this.assertTargetSnapshot(
                 targetRoot,
                 request.project,
@@ -1120,6 +1122,7 @@ export class ProjectResourceImportService {
             nameConflicts: candidate.nameConflicts,
           };
         },
+        session.historicalFlashback ? targetRoot : undefined,
       );
       this.selections.delete(request.sourceToken);
       // Failure to renew browsing cannot turn a committed write into an apply failure.
@@ -1421,6 +1424,19 @@ export class ProjectResourceImportService {
       sha256,
       extension: '.svg',
     };
+  }
+
+  private assertSelectionRoot(session: SelectionSession | null, requestedRoot: string): asserts session is SelectionSession {
+    // Historical series records use a canonical path, while the live editor
+    // may retain a junction/Windows short path. Physical identity is required
+    // for both spellings, even when their lexical keys match the selection.
+    if (session?.historicalFlashback) {
+      try {
+        if (this.pathService.same(realpathSync(session.targetRoot), session.targetRealRoot) &&
+          this.pathService.same(realpathSync(requestedRoot), session.targetRealRoot)) return;
+      } catch { /* missing or retargeted directory: require reselection */ }
+    } else if (session && this.pathService.same(session.targetRoot, requestedRoot)) return;
+    throw this.error('PROJECT_RESOURCE_SELECTION_STALE', requestedRoot, '来源选择已过期，请重新选择来源项目。');
   }
 
   private assertTargetSnapshot(

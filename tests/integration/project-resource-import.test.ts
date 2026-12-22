@@ -13,7 +13,8 @@ import { ExportPreparationService, readFrozenMediaBytes } from '../../src/main/s
 import { AudioClipService } from '../../src/domain/services/AudioClipService';
 import { captureBorrowedGaitRhythms } from '../../src/domain/services/CharacterGaitRhythm';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { commitCrossProjectResourceImport } from '../../src/renderer/features/assets/projectResourceImportFlow';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { bindEffectCue, followEffectCues, setFootContactMarker } from '../../src/domain/services/EffectCueService';
 import { frameIndexForTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -72,11 +73,15 @@ import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/proje
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
-import { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectService, type ProjectServiceOptions } from '../../src/main/services/ProjectService';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
 import {
   ProjectResourceImportService,
   ProjectResourceImportServiceError,
+  type ProjectResourceImportOperation,
 } from '../../src/main/services/ProjectResourceImportService';
 
 // Minimal valid 1x1 RGBA PNG buffer
@@ -3807,7 +3812,14 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
 it('finds approved story-time flashback, imports an independent old look and exact action, and retains usable action if old image is missing', async () => {
   const old = await createSourceFixture(await makeTempDir('panda-flashback-old-'));
   const next = await createSourceFixture(await makeTempDir('panda-flashback-new-'));
-  const projects = new ProjectService();
+  const autosave=new AutosaveService({recoveryService:new RecoveryService(),
+    clock:{setInterval:()=>0 as unknown as ReturnType<typeof setInterval>,clearInterval:()=>undefined}});
+  const savedNotification=vi.fn<NonNullable<ProjectServiceOptions['onProjectSaved']>>((root,project,revision,context)=>{
+    if(revision!==undefined)autosave.markFormalSaved(context?.editorRoot??root,project,revision);
+  });
+  const coordinator=new ProjectOperationCoordinator();
+  const locks=vi.spyOn(coordinator,'runExclusive');
+  const projects = new ProjectService({onProjectSaved:savedNotification,coordinator});
   const oldActor = old.sourceProject.characters[0]!;
   const nextActor = next.sourceProject.characters[0]!;
   if(oldActor.mode!=='adaptive-parts'||nextActor.mode!=='adaptive-parts')throw Error('fixture actors');
@@ -3840,9 +3852,21 @@ it('finds approved story-time flashback, imports an independent old look and exa
   const event=oldProject.shots[0]!.timelineEvents.find(row=>row.type==='character-action')!;
   await projects.save(old.sourceRoot,oldProject);
   let live={project:(await projects.save(next.sourceRoot,target.project)).project,revision:0,openInstanceId:8,dirty:false};
-  const importer=new ProjectResourceImportService({projectService:projects,getCurrentProjectSnapshot:()=>live});
+  const canonicalRoot=await realpath(next.sourceRoot);
+  const alias=path.join(await makeTempDir('panda-flashback-alias-'),'opening.pandastage');
+  await symlink(canonicalRoot,alias,'junction');
+  let activeRoot=canonicalRoot;
+  const readActive=(root:string)=>root===activeRoot?live:null;
+  let copyBarrier:(()=>Promise<void>)|undefined;
+  const copyLocations:string[]=[],rollbackLocations:string[]=[];
+  const fileSystem=new AssetImportFileSystemService({
+    beforeCopy:async()=>{if(copyBarrier){const run=copyBarrier;copyBarrier=undefined;await run();}},
+    afterTemporarySync:async context=>{copyLocations.push(await realpath(context.temporaryPath));},
+    beforeRollbackRemove:async file=>{rollbackLocations.push(await realpath(file));},
+  });
+  const importer=new ProjectResourceImportService({projectService:projects,getCurrentProjectSnapshot:readActive,fileSystem});
   const series=createDesktopAutomationSeries({userData:await makeTempDir('panda-flashback-series-'),projectService:projects,
-    readLiveOpeningSnapshot:()=>live,selectFlashback:(...args)=>importer.selectSourceProject(...args)});
+    readLiveOpeningSnapshot:readActive,selectFlashback:(...args)=>importer.selectSourceProject(...args)});
   const send=async(command:DistributedOmitFlashback)=>{
     const result=await series({name:'series.continuity',seriesId:'series',...command} as DesktopSeriesCommand);
     if(!result.ok)throw Error(result.message);
@@ -3866,10 +3890,66 @@ it('finds approved story-time flashback, imports an independent old look and exa
   expect(prepared).toMatchObject({sourceSkinName:'旧造型',sourceRange:{startMs:750,endMs:1250},items:[{supported:true}]});
   const sourceFile=path.join(old.sourceRoot,'project.json');
   const originalBytes=await readFile(sourceFile);
-  const scope=()=>({projectRoot:next.sourceRoot,project:live.project,baseRevision:live.revision,openInstanceId:live.openInstanceId});
+  const scope=()=>({projectRoot:alias,project:live.project,baseRevision:live.revision,openInstanceId:live.openInstanceId});
   const { ProjectResourceImportSelectionSchema }=await import('../../src/shared/project-resource-import-api');
   const selection=ProjectResourceImportSelectionSchema.parse(prepared.selection);
-  const result=await importer.importResources({...scope(),sourceToken:prepared.sourceToken as string,resources:[selection],reuseIdenticalAssets:false});
+  const apply={...scope(),sourceToken:prepared.sourceToken as string,resources:[selection],reuseIdenticalAssets:false};
+  const other=path.join(await makeTempDir('panda-flashback-same-id-other-'),'copy.pandastage');
+  await mkdir(path.join(other,'assets'),{recursive:true});
+  await writeFile(path.join(other,'project.json'),await readFile(path.join(canonicalRoot,'project.json')));
+  for(const file of await readdir(path.join(canonicalRoot,'assets')))
+    await writeFile(path.join(other,'assets',file),await readFile(path.join(canonicalRoot,'assets',file)));
+  const otherBytes=await readFile(path.join(other,'project.json'));
+  await expect(importer.importResources({...apply,projectRoot:other})).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_STALE'});
+  expect(await readFile(path.join(other,'project.json'))).toEqual(otherBytes);
+  expect(importer.previewImport(apply)).toMatchObject({ok:true,issues:[]});
+  await expect(importer.importResources({...apply,openInstanceId:live.openInstanceId+1})).rejects.toMatchObject({code:'PROJECT_RESOURCE_TARGET_STALE'});
+  await expect(importer.importResources({...apply,baseRevision:live.revision+1})).rejects.toMatchObject({code:'PROJECT_RESOURCE_TARGET_STALE'});
+  // Retarget the live alias after transaction entry, while an actual asset
+  // copy is in progress. The independent same-ID copy must never be written
+  // to or rolled back, even temporarily.
+  activeRoot=alias;
+  const localPrepared=await series({name:'series.continuity',seriesId:'series',...request},{
+    projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+  if(!localPrepared.ok)throw Error(localPrepared.message);
+  const localApply={...scope(),sourceToken:localPrepared.data.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(localPrepared.data.selection)],reuseIdenticalAssets:false};
+  const assetSnapshot=async(root:string)=>Object.fromEntries(await Promise.all((await readdir(path.join(root,'assets'))).map(async name=>
+    [name,await readFile(path.join(root,'assets',name))])));
+  const originalAssets=await assetSnapshot(canonicalRoot),otherAssets=await assetSnapshot(other);
+  const targetOriginalBytes=await readFile(path.join(canonicalRoot,'project.json'));
+  copyBarrier=async()=>{
+    await rm(alias,{force:true});
+    await symlink(other,alias,'junction');
+  };
+  // A normal save on the lexical editor alias must serialize with this
+  // physical-root transaction. Keep its lock until the import has queued.
+  let pendingImport:Promise<ProjectResourceImportOperation>|undefined;
+  await coordinator.runExclusive(alias,async()=>{
+    locks.mockClear();
+    pendingImport=importer.importResources(localApply);
+    // Attach the rejection observer before allowing the I/O to start.
+    void pendingImport.catch(()=>undefined);
+    await vi.waitFor(()=>expect(locks.mock.calls.some(([root])=>root===alias)).toBe(true));
+    expect(copyLocations).toEqual([]);
+    expect(copyBarrier).toBeDefined();
+  });
+  await expect(pendingImport).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_STALE'});
+  expect(locks.mock.calls.some(([root])=>root===canonicalRoot)).toBe(true);
+  expect(copyLocations.length).toBeGreaterThan(0);
+  expect(rollbackLocations.length).toBeGreaterThan(0);
+  const physicalAssets=await realpath(path.join(canonicalRoot,'assets'));
+  expect([...copyLocations,...rollbackLocations].every(file=>path.dirname(file)===physicalAssets)).toBe(true);
+  expect(await assetSnapshot(other)).toEqual(otherAssets);
+  expect(await assetSnapshot(canonicalRoot)).toEqual(originalAssets);
+  expect(await readFile(path.join(other,'project.json'))).toEqual(otherBytes);
+  expect(await readFile(path.join(canonicalRoot,'project.json'))).toEqual(targetOriginalBytes);
+  await rm(alias,{force:true});
+  await symlink(canonicalRoot,alias,'junction');
+  activeRoot=canonicalRoot;
+  // Also retain the original native temp-root spelling (8.3 alias on Windows CI).
+  const result=await importer.importResources({...apply,projectRoot:next.sourceRoot});
+  expect(result.projectRoot).toBe(canonicalRoot);
   expect(result.project.shots[0]).toEqual(live.project.shots[0]);
   const flash=result.project.shots.at(-1)!;
   expect(flash.id).not.toBe(source.shotId);
@@ -3905,10 +3985,45 @@ it('finds approved story-time flashback, imports an independent old look and exa
   await rename(path.join(old.sourceRoot,'assets/bg.png'),path.join(old.sourceRoot,'assets/bg.missing'));
   const incomplete=await send(request);
   expect(incomplete.items).toMatchObject([{supported:false,reason:expect.stringContaining('MountainBg')}]);
-  const actionOnly=await send({...request,currentCharacterId:nextActor.id});
+  // Actual workbench may be opened on a junction/short-path spelling, while
+  // series records retain the canonical path. Prepare must use that editor.
+  activeRoot=alias;
+  const store=new EditorProjectStore();
+  store.open(alias,reopened);
+  // Reopening creates a new editor instance/revision with the saved document.
+  live={...live,project:store.getSnapshot()!.project,revision:store.getSnapshot()!.revision,openInstanceId:store.getProjectInstanceId()!};
+  autosave.track({projectRoot:alias,...live});
+  const prepareLocal=async()=>{
+    const response=await series({name:'series.continuity',seriesId:'series',...request,currentCharacterId:nextActor.id},{
+      projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+    if(!response.ok)throw Error(response.message);
+    return response.data;
+  };
+  const actionOnly=await prepareLocal();
   expect(actionOnly.items).toMatchObject([{supported:true}]);
-  const partial=await importer.importResources({...scope(),sourceToken:actionOnly.sourceToken as string,
-    resources:[ProjectResourceImportSelectionSchema.parse(actionOnly.selection)],reuseIdenticalAssets:false});
+  const actionApply={...scope(),sourceToken:actionOnly.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(actionOnly.selection)],reuseIdenticalAssets:false};
+  const targetBytes=await readFile(path.join(canonicalRoot,'project.json'));
+  await rm(alias,{force:true});
+  await symlink(other,alias,'junction');
+  expect(()=>importer.previewImport(actionApply)).toThrow('来源选择已过期');
+  await expect(importer.importResources(actionApply)).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_STALE'});
+  expect(await readFile(path.join(other,'project.json'))).toEqual(otherBytes);
+  expect(await readFile(path.join(canonicalRoot,'project.json'))).toEqual(targetBytes);
+  await rm(alias,{force:true});
+  await symlink(canonicalRoot,alias,'junction');
+  let partial:ProjectResourceImportOperation|undefined;
+  const adopted=await commitCrossProjectResourceImport({store,sourceToken:actionApply.sourceToken,
+    resources:actionApply.resources,reuseIdenticalAssets:false,api:{apply:async input=>{
+      partial=await importer.importResources(input);
+      return ProjectResourceImportApplyResponseSchema.parse({ok:true,status:'completed',...partial});
+    }}});
+  expect(adopted).toMatchObject({ok:true,borrowedActionCount:1});
+  if(!partial)throw Error('formal import receipt missing');
+  expect(partial.projectRoot).toBe(alias);
+  expect(store.getSnapshot()).toMatchObject({projectRoot:alias,project:partial.project,revision:partial.savedRevision,dirty:false});
+  expect(autosave.getProjectSnapshot(alias)).toMatchObject({projectRoot:alias,project:partial.project,revision:partial.savedRevision,dirty:false,openInstanceId:live.openInstanceId});
+  expect(savedNotification).toHaveBeenLastCalledWith(canonicalRoot,partial.project,partial.savedRevision,expect.objectContaining({source:'transaction',editorRoot:alias}));
   expect(partial.project.shots).toEqual(live.project.shots);
   expect(partial.importedActions?.length).toBe(1);
   expect(await readFile(sourceFile)).toEqual(originalBytes);
@@ -3930,7 +4045,7 @@ it('finds approved story-time flashback, imports an independent old look and exa
     .toMatchObject({target:{status:'placed',actions:[{actionId:borrowedId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}]}});
   expect(await send({action:'record-resource-use',resourceRecordId:'snake',use:{episodeId:'new',shotId:extraId,layerId:placed.layer.id,eventId:usedEvent.id}}))
     .toMatchObject({status:'recorded',use:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
-  const pending=await send({...request,currentCharacterId:nextActor.id});
+  const pending=await prepareLocal();
   await send({action:'withdraw-approval',resourceRecordId:'snake'});
   await expect(importer.importResources({...scope(),sourceToken:pending.sourceToken as string,
     resources:[ProjectResourceImportSelectionSchema.parse(pending.selection)],reuseIdenticalAssets:false})).rejects.toThrow('不再获准');

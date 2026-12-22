@@ -49,7 +49,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
     project: Project,
     revision?: number,
-    context?: { source: ProjectSaveSource; previous?: Project },
+    context?: { source: ProjectSaveSource; previous?: Project; editorRoot?: string },
   ) => void | SavedPerformanceIssue[] | Promise<void | SavedPerformanceIssue[]>;
   onProjectOpened?: (
     projectRoot: string,
@@ -494,9 +494,16 @@ export class ProjectService {
   async transact<T>(
     rawProjectRoot: string,
     operation: (transaction: ProjectTransaction) => Promise<T>,
+    // A previously verified editor alias preserves the live-editor lock and
+    // save notification; all disk I/O remains on rawProjectRoot.
+    editorRoot?: string,
   ): Promise<T> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
-    return this.coordinator.runExclusive(projectRoot, async () => {
+    // Normal editor saves lock their exact lexical root. When the importer
+    // uses a pinned physical root, hold both keys in a stable order. Different
+    // spellings that resolve to the same key must never acquire it twice.
+    const roots = [...new Set([projectRoot, ...(editorRoot ? [this.pathService.resolve(editorRoot)] : [])])].sort();
+    const run = async () => {
       const existingDocument = await this.open(projectRoot);
       return operation({
         projectRoot,
@@ -509,9 +516,15 @@ export class ProjectService {
             existingDocument,
             commitGuard,
             false,
+            editorRoot,
           ),
       });
-    });
+    };
+    const lock = (index: number): Promise<T> => {
+      const root = roots[index];
+      return root ? this.coordinator.runExclusive(root, () => lock(index + 1)) : run();
+    };
+    return lock(0);
   }
 
   private async saveExclusive(
@@ -521,6 +534,7 @@ export class ProjectService {
     knownExistingDocument?: ProjectDocument,
     commitGuard?: () => void,
     enforceAuthoritativeSnapshot = false,
+    editorRoot?: string,
   ): Promise<ProjectDocument> {
     const existingDocument =
       knownExistingDocument ?? (await this.open(projectRoot));
@@ -554,7 +568,7 @@ export class ProjectService {
 
     return this.commitValidatedProject(
       projectRoot, project, revision,
-      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', existingDocument.project, combinedCommitGuard,
+      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', existingDocument.project, combinedCommitGuard, false, editorRoot,
     );
   }
 
@@ -576,6 +590,7 @@ export class ProjectService {
     previous: Project,
     commitGuard?: () => void,
     tracked = false,
+    editorRoot?: string,
   ): Promise<ProjectDocument> {
     try {
       this.assertNoCompositionProjection(projectRoot, project);
@@ -586,7 +601,7 @@ export class ProjectService {
       );
       let savedPerformanceIssues: void | SavedPerformanceIssue[] = undefined;
       try {
-        savedPerformanceIssues = await this.onProjectSaved?.(projectRoot, project, revision, { source, previous });
+        savedPerformanceIssues = await this.onProjectSaved?.(projectRoot, project, revision, { source, previous, ...(editorRoot ? { editorRoot } : {}) });
       } catch (error) {
         this.onPostSaveError(error);
       }

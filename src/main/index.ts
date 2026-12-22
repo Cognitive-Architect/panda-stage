@@ -557,9 +557,12 @@ async function initialize(): Promise<void> {
     },
     onProjectSaved: async (projectRoot, project, revision, context) => {
       const source = context?.source ?? 'explicit-save';
+      // The transaction may write a pinned physical root while an editor is
+      // tracked under an alias. Only memory bookkeeping uses the alias.
+      const editorRoot = context?.editorRoot ?? projectRoot;
       try {
         const settled = autosaveService?.getSettledRecoveryFileNames(
-          projectRoot,
+          editorRoot,
           source,
         );
         if (settled) {
@@ -569,7 +572,7 @@ async function initialize(): Promise<void> {
               project.id,
               { onlyFileNames: settled },
             );
-            autosaveService?.markRecoverySettled(projectRoot, settled);
+            autosaveService?.markRecoverySettled(editorRoot, settled);
           }
         } else if (source === 'explicit-save') {
           await recoveryService.cleanupAfterFormalSave(
@@ -582,7 +585,7 @@ async function initialize(): Promise<void> {
       } finally {
         if (revision !== undefined) {
           autosaveService?.markFormalSaved(
-            projectRoot,
+            editorRoot,
             project,
             revision,
           );

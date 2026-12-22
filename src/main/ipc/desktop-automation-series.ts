@@ -1381,12 +1381,17 @@ export function createDesktopAutomationSeries(options: {
     const source=inSeries.episodes.find(row=>row.episodeId===selected.sourceEpisodeId);
     if(!target || !source || source.episodeId===target.episodeId || !options.selectFlashback)
       return reject('请选择另一集的已认可旧出场。');
-    const editor=workbench?matchedEditor(workbench):options.readLiveOpeningSnapshot?.(target.projectRoot);
+    // The series stores a real path; an opened editor may retain an alias.
+    // Use the authorized editor spelling for its importer token/transaction.
+    const editorScopeRoot=workbench?.projectRoot ?? target.projectRoot;
+    const editor=workbench?matchedEditor(workbench):options.readLiveOpeningSnapshot?.(editorScopeRoot);
     if(!editor || editor.project.id!==target.projectId || editor.openInstanceId==null || editor.dirty)
       return reject('请先打开并保存接收回忆的当前集。');
     const range={seriesId:inSeries.id,resourceRecordId:selected.resourceRecordId,shotId:selected.shotId,
       layerId:selected.layerId,eventId:selected.eventId,startMs:selected.startMs,endMs:selected.endMs};
     const check=async()=>{
+      const physicalRoot=await canonicalEditorRoot(editorScopeRoot);
+      if(!physicalRoot || !samePath(target.projectRoot,physicalRoot))return undefined;
       const checked=await searchApprovedRange(range,editor.project,target.projectRoot);
       if(!checked || checked.episodeId!==source.episodeId || checked.project.id!==source.projectId || !checked.presentation.saved) return undefined;
       const current=await latestPerformanceSeries(inSeries.id);
@@ -1421,7 +1426,7 @@ export function createDesktopAutomationSeries(options: {
         selection=ProjectResourceImportSelectionSchema.parse({kind:'character-action',id:action.id,
           actionTarget:{characterId:receiver.id,partMap,boneMap}});
       }
-      const result=await options.selectFlashback({projectRoot:target.projectRoot,project:editor.project,baseRevision:editor.revision,
+      const result=await options.selectFlashback({projectRoot:editorScopeRoot,project:editor.project,baseRevision:editor.revision,
         openInstanceId:editor.openInstanceId},checked.root,!!command.currentCharacterId,true,undefined,{
           original:checked.project,projection:projection.project,selection,occurrence:range,authorize:async()=>!!await check()});
       if(!result.ok || result.status!=='selected')return reject('回忆来源暂不可用。');
