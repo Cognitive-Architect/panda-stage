@@ -15,6 +15,7 @@ import { referenceContactPlayback } from '../../domain/services/ReferenceContact
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
+import { sequenceSubtitleCaptions } from '../../domain/services/EditorialPresentationService';
 import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { detectFrameObservationAnomalies } from '../../domain/services/observationAnomalies';
 import { comparisonHtml, continuousFootRegions, relativePlaybackSource, writeContinuousComparison } from './desktop-automation-continuous-observation';
@@ -343,6 +344,7 @@ type Batch = {
   reusableRenderScope?: string;
   reusableVariants?: Map<string, string>;
   reusableNativeChanges?: Map<string, string>;
+  cutFrameKeys?: Map<string, Map<number, string>>;
   flatScope?: string;
   flatLanes?: Map<string, FlatShotProof | null>;
   motionScope?: string;
@@ -1497,6 +1499,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const reuseMotion = Boolean(motion?.sourceCandidateId);
     const verifiedFlatReuse = reuseUnchangedShot || reuseMotion;
     const verifyCutReuse = Boolean(acrossShots && !editorialReview && !geometryOnly && !continuous?.retryOf);
+    if (verifyCutReuse) batch.cutFrameKeys = new Map();
     const admittedFlatEpoch = verifiedFlatReuse ? readVisualEpoch?.() : undefined;
     const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
     function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string) {
@@ -1842,14 +1845,58 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         attachBorrowed(source, false);
       }
 
+      function cutFrameKeys(variant: RehearsalObservationVariant, editorial?: EditorialObservation) {
+        const existing = batch.cutFrameKeys!.get(variant.id);
+        if (existing) return existing;
+        const keys = new Map<number, string>();
+        batch.cutFrameKeys!.set(variant.id, keys);
+        if ((action.cameraMode ?? 'static') !== 'static') return keys;
+        const { audition } = editorial ?? prepareVariant(variant).editorial!;
+        const projection = { ...audition, activeEditorialSequenceId: undefined, editorialSequences: undefined, shotTakes: undefined };
+        // Limit v1 to the same ordinary native still-image motion already
+        // certified by cross-revision single-Shot reuse. Other visual paths
+        // still use exact-lane borrowing or the formal renderer.
+        const poses = new Map<Shot, ((time: number) => string | undefined) | undefined>();
+        for (const index of frameIndexes!) {
+          const time = exportFrameTimeMs(index, audition.fps);
+          const { shot, transition, occurrenceId, shotLocalTimeMs } = mapProjectTime(audition, time);
+          if (!shot || transition || sequenceSubtitleCaptions(audition, time)?.length) continue;
+          if (!poses.has(shot)) {
+            const proof = flatMotionProof(projection, shot);
+            const pose = proof && prepareRepeatFrame({ project: projection, cameraMode: 'static' }, shot, imageDigestUrls(proof.assets));
+            poses.set(shot, pose && (local => {
+              const sample = pose(local);
+              return sample && JSON.stringify([proof.key, sample]);
+            }));
+          }
+          const key = poses.get(shot)?.(shotLocalTimeMs);
+          if (key) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key]));
+        }
+        return keys;
+      }
+
       async function borrowVerifiedCutFrames(source: Batch) {
         const epoch = readVisualEpoch?.();
         if (!epoch || !batches.has(source.id)) return;
+        const reserved = new Set([...reusable.values()].map(loan => loan.sourceId));
         for (const variant of variants) {
-          const loan = reusable.get(variant.id);
-          if (!loan) continue;
+          let loan = reusable.get(variant.id);
           reusable.delete(variant.id);
           try {
+            if (!loan) {
+              const keys = cutFrameKeys(variant);
+              // Bind each source lane to at most one recipient. Audio is
+              // recomputed below, with its own receipt and lifetime.
+              for (const [sourceId, prior] of source.cutFrameKeys ?? []) {
+                if (reserved.has(sourceId)) continue;
+                const frames = new Map([...matchingFrames(source, sourceId, epoch)].filter(([index]) =>
+                  keys.has(index) && keys.get(index) === prior.get(index)));
+                if (!frames.size) continue;
+                loan = { sourceId, frames };
+                break;
+              }
+            }
+            if (!loan) continue;
             const projected = prepareVariant(variant);
             // Include both sides of a transition, and resolve repeated takes
             // before enumerating image dependencies. No video/animated bitmap
@@ -1864,8 +1911,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               .map(entry => entry.asset);
             if (assets.length && !await batch.frozenMedia.verifyFrozenImages(projectRoot, audition, assets, source.frozenMedia)) continue;
             if (!batches.has(source.id) || batch.cancelling || invalidateStaleContinuous(batch)) continue;
-            const frames = matchingFrames(source, loan.sourceId, epoch);
-            if (frames.size) reusable.set(variant.id, { ...loan, frames });
+            const frames = new Map([...matchingFrames(source, loan.sourceId, epoch)].filter(([index]) => loan!.frames.has(index)));
+            if (frames.size) {
+              reusable.set(variant.id, { ...loan, frames });
+              reserved.add(loan.sourceId);
+            }
           } catch { /* Unproved picture follows the normal capture path. */ }
         }
         if (readVisualEpoch?.() !== epoch || !batches.has(source.id) || batch.cancelling ||
@@ -1880,7 +1930,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       try {
         if (invalidateStaleContinuous(batch)) return;
         if (verifiedFlatReuse && previousBatch) await borrowVerifiedFlatFrames(previousBatch);
-        else if (verifyCutReuse && previousBatch && reusable.size) await borrowVerifiedCutFrames(previousBatch);
+        else if (verifyCutReuse && previousBatch?.status === 'completed') await borrowVerifiedCutFrames(previousBatch);
         if (batch.cancelling || invalidateStaleContinuous(batch)) return;
         // A failed loan discards its tentative reader. Fresh captures and
         // subsequent loans must use the same final set of fingerprints.
@@ -1927,6 +1977,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
             if (!priorityOnly && priority.size && !admitted.has(variant.id)) continue;
             const { preview, target, plan, times, editorial } = prepareVariant(variant);
+            if (!priorityOnly && batch.cutFrameKeys && !batch.cutFrameKeys.has(variant.id)) {
+              try { cutFrameKeys(variant, editorial); } catch { /* No formal image proof for this lane. */ }
+            }
             if (batch.continuousRows) {
               const continuous = batch.continuousRows.get(variant.id)!;
               if (editorialReview && editorial) continuous.editorialPosition =
@@ -2642,6 +2695,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!sameSnapshot(getSnapshot(root), baseline) || accessibleBatch(jobId) !== batch) {
         return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
       }
+      if (invalidateFlatReuse(batch)) return fail('NOT_FOUND', '优先画格在读取时失效，请补取缺帧。');
       return ok({ jobId, frameIndex, rows });
     },
     playbackTail(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,

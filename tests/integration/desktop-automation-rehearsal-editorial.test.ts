@@ -598,10 +598,13 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
   } };
   let frozen: ExportLoadFormalRequest;
+  const capturedTimes: number[] = [];
+  let rendererEpoch = 'stable-renderer';
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Expected formal capture'); },
     loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
+      capturedTimes.push(request.timeMs);
       const mapped = mapProjectTime(frozen.project, request.timeMs);
       const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
       const data = new Uint8Array([evaluated.layers[0]!.x, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -620,7 +623,7 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
   const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
     const current = editorProjectStore.getSnapshot();
     return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
-  }, directory);
+  }, directory, undefined, undefined, undefined, undefined, () => rendererEpoch);
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
     userData: directory, appVersion: 'test', frameObservation: observation,
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
@@ -645,6 +648,31 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     const xAt = async (frame: { path: string }) => decodeRgbaPng(await readFile(frame.path)).data[0];
     expect([await xAt(result.candidates[0].frames[0]), await xAt(result.candidates[0].frames[72])]).toEqual([10, 10]);
     expect([await xAt(result.candidates[1].frames[0]), await xAt(result.candidates[1].frames[48]), await xAt(result.candidates[1].frames[72])]).toEqual([10, 20, 50]);
+    const derived = (await run('rehearsal', { session, action: {
+      kind: 'derive', setId: set.setId, candidateId: set.candidates[0].id,
+      variant: { label: '第二次出镜只微调中段', operations: [1000, 1500, 2000].map(timeMs => ({
+        name: 'layer.keyframe', shotId: first.id, layerId: layer.id, edit: { kind: 'upsert', timeMs,
+          values: { 'transform.offsetX': timeMs === 1500 ? 58 : 40 } },
+      })) },
+    } })).data.candidate;
+    const refined = { ...action, jobId: randomUUID(), candidateIds: [set.setId, derived.id] };
+    capturedTimes.length = 0;
+    await run('rehearsal', { session, action: refined });
+    await observation.whenSettled(refined.jobId);
+    const revised = (await run('job.status', { jobId: refined.jobId })).data;
+    expect(revised.status, revised.candidates[1]?.error).toBe('completed');
+    const work = [...capturedTimes];
+    expect(work).toHaveLength(23);
+    expect(work.every(time => time > 3500 && time < 4500)).toBe(true);
+    expect(revised.candidates[0].frames.map((f: { path: string }) => f.path))
+      .toEqual(result.candidates[0].frames.map((f: { path: string }) => f.path));
+    rendererEpoch = 'force-independent-recapture';
+    const cold = { ...refined, jobId: randomUUID() };
+    await run('rehearsal', { session, action: cold });
+    await observation.whenSettled(cold.jobId);
+    const full = (await run('job.status', { jobId: cold.jobId })).data;
+    const allPng = (lane: { frames: { path: string }[] }) => Promise.all(lane.frames.map(f => readFile(f.path)));
+    expect(await allPng(revised.candidates[1])).toEqual(await allPng(full.candidates[1]));
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     observation.cancelActiveCapture();
