@@ -1,4 +1,5 @@
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
+import { GazeFollowControl } from '../features/properties/GazeFollowControl';
 import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
 import { KneeAuditionControl, type KneePoseHandoff } from '../features/properties/KneeAuditionControl';
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
@@ -356,6 +357,7 @@ export function focusLayerParentBinding(): void {
 export interface RightInspectorProps {
   layerListDocked?: boolean;
   editingSuspended?: boolean;
+  autoCameraEnabled?: boolean;
   onClose?(): void;
   onPreviewDraft?(project: Project, startMs: number, fullProject?: boolean): void;
 }
@@ -365,6 +367,7 @@ export function RightInspector({
   onPreviewDraft,
   layerListDocked = false,
   editingSuspended = false,
+  autoCameraEnabled = false,
 }: RightInspectorProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -932,6 +935,8 @@ export function RightInspector({
       {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && characterSelected && <GazeFollowControl key={`gaze:${projectInstance}:${currentShot.id}:${selection.layer.id}`} autoCameraEnabled={autoCameraEnabled}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && characterSelected && <AppearanceTurnControl key={"turn:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}

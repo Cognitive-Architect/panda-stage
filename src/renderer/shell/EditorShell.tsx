@@ -4395,7 +4395,7 @@ export function EditorShell(): React.JSX.Element {
                                   if (ids.length) selectionStore.setSelectedLayerIds(ids, ids[0]);
                                   closeCreativeDraft();
                                 }} />
-                            : <RightInspector layerListDocked onPreviewDraft={openDraftPreview}
+                            : <RightInspector layerListDocked autoCameraEnabled={autoCameraEnabled} onPreviewDraft={openDraftPreview}
                               editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
