@@ -1,0 +1,84 @@
+import { expect, it } from 'vitest';
+import { buildProject, IDS } from './domain/testProject';
+import { LayerMotionService, LayerService, ProjectSchema, evaluateShotAtTime, type Project } from '../../src/domain';
+import { editLayerEffectStack, type LayerEffectStackEdit } from '../../src/domain/services/LayerEffectStackService';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+
+it('authors and retimes four independent local phases with stable effect identity and native export parity', () => {
+  const fixture = buildProject(), wave = crypto.randomUUID();
+  const base = ProjectSchema.parse({ ...fixture, assets: [...fixture.assets, { id: wave, name: '门响', kind: 'audio',
+    mimeType: 'audio/wav', durationMs: 200, relativePath: 'door.wav', sha256: 'b'.repeat(64) }],
+    shots: fixture.shots.map(shot => ({ ...shot, audioClips: [{ id: crypto.randomUUID(), assetId: wave, name: '门响',
+      startMs: 750, endMs: 900, role: 'sfx' }] })) });
+  const service = new LayerService(), motion = new LayerMotionService();
+  const placed = service.createFromAsset(base, IDS.shot, { type: 'asset-image', assetId: IDS.assetBg, position: { x: 600, y: 400 } });
+  const moved = motion.applyTransform(placed.project, { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 750, autoKey: true },
+    { x: 700, y: 500, rotationDeg: 90 });
+  const original = editLayerEffectStack(moved, IDS.shot, [IDS.layerAsset], { kind: 'add', settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1, contrast: 1 } });
+  const editor = new EditorProjectStore();
+  editor.open('door.pandastage', original);
+  const shot = (p: Project) => p.shots[0]!, door = (p: Project) => shot(p).layers.find(row => row.id === IDS.layerAsset)!;
+  const schedule: LayerEffectStackEdit = { kind: 'path-glow.schedule', settings: { kind: 'path-glow', points: [{ x: .1, y: .5 }, { x: .6, y: .2 }, { x: .9, y: .7 }],
+    radius: 4, color: '#ffcc88', width: 3, progress: 0, strength: 0 }, startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000 };
+  DesktopAutomationRendererRequestSchema.parse({ requestId: crypto.randomUUID(), sessionId: crypto.randomUUID(), deadlineMs: Date.now()+5000, appVersion: 'test',
+    command: { name: 'effects.stack.edit', session: { projectId: base.id, instanceId: editor.getProjectInstanceId()!, sessionId: crypto.randomUUID() },
+      expectedRevision: 0, shotId: IDS.shot, layerIds: [IDS.layerAsset], edit: schedule } });
+  const saved = editor.editProject(p => editLayerEffectStack(p, IDS.shot, [IDS.layerAsset], schedule));
+  const effect = door(saved).effectStack!.at(-1)!;
+  const state = (p: Project, t: number, formal = false) => {
+    const frame = formal ? evaluateExportShotAtTime(p, shot(p), t) : evaluateShotAtTime(shot(p),t,p);
+    return frame.layers.find(row => row.id === IDS.layerAsset)!.effectStack?.find(row => row.id === effect.id)?.settings;
+  };
+  expect([0,100,300,500,800,900,1000].map(t => state(saved,t))).toEqual(
+    [[0,0],[0,1],[.5,1],[1,1],[1,1],[1,.5],[1,0]].map(([progress,strength]) => ({ ...schedule.settings, progress, strength })));
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(saved)));
+  for (const t of [0,100,300,500,750,900,1000,300,750]) expect(state(reopened,t,true)).toEqual(state(saved,t));
+  const retimed = editor.editProject(p => editLayerEffectStack(p, IDS.shot, [IDS.layerAsset], { ...schedule, effectId: effect.id, startMs: 150, endMs: 1200 }));
+  expect(door(retimed).effectStack?.at(-1)?.id).toBe(effect.id);
+  expect(door(retimed).effectStack?.[0]).toEqual(door(original).effectStack?.[0]);
+  expect(door(retimed).shotMotion).toEqual(door(original).shotMotion);
+  expect(shot(retimed).timelineEvents).toEqual(shot(original).timelineEvents);
+  expect(shot(retimed).audioClips).toEqual(shot(original).audioClips);
+  expect(retimed.assets).toEqual(original.assets);
+  expect(shot(retimed).layers.filter(row => row.id !== IDS.layerAsset)).toEqual(shot(original).layers.filter(row => row.id !== IDS.layerAsset));
+  const copied = editLayerEffectStack(retimed, IDS.shot, [placed.layer.id], { kind: 'copy', sourceLayerId: IDS.layerAsset, effectIds: [effect.id] });
+  const copy = shot(copied).layers.find(row => row.id === placed.layer.id)!.effectStack![0]!;
+  expect(copy.id).not.toBe(effect.id);
+  const changed = editLayerEffectStack(copied, IDS.shot, [placed.layer.id], { kind: 'settings', effectId: copy.id, settings: { ...schedule.settings, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] } });
+  expect(door(changed).effectStack).toEqual(door(retimed).effectStack);
+  const disabled = editLayerEffectStack(changed, IDS.shot, [IDS.layerAsset], { kind: 'enable', effectIds: [effect.id], enabled: false });
+  expect(state(disabled,750,true)).toBeUndefined();
+  expect(editor.history.getSnapshot().undoCount).toBe(2);
+  expect(editor.undo()).toBe(true);
+  expect(door(editor.getSnapshot()!.project).effectStack).toEqual(door(saved).effectStack);
+  expect(() => editLayerEffectStack(saved, IDS.shot, [IDS.layerChar], schedule)).toThrow();
+  expect(() => editLayerEffectStack(saved, IDS.shot, [IDS.layerAsset], { ...schedule, endMs: 90 })).toThrow();
+});
+
+it('fails closed for artwork-registered bitmaps at the authoritative schema, add, schedule, and copy entry points', () => {
+  const initial = buildProject();
+  const source = initial.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!;
+  if (source.source.kind !== 'asset') throw Error('fixture');
+  const copy = new LayerService().createFromAsset(initial, IDS.shot, { type: 'asset-image', assetId: source.source.assetId, position: { x: 900, y: 500 } });
+  const target = copy.layer.id;
+  const registered = ProjectSchema.parse({ ...copy.project, shots: copy.project.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id !== target ? layer : {
+      ...layer, source: { kind: 'asset', assetId: source.source.assetId,
+        artworkRegistration: { x: 10, y: 20, scale: 1.5, rotationDeg: 40 } },
+    }),
+  })) });
+  const settings = { kind: 'path-glow' as const, points: [{ x: .2, y: .2 }, { x: .8, y: .8 }], radius: 4, width: 3, color: '#ffffff', progress: 0, strength: 0 };
+  const edit = { kind: 'path-glow.schedule' as const, settings, startMs: 0, fullMs: 100, fadeMs: 300, endMs: 500 };
+  expect(() => editLayerEffectStack(registered, IDS.shot, [target], edit)).toThrow(/未注册校准/);
+  expect(() => editLayerEffectStack(registered, IDS.shot, [target], { kind: 'add', settings })).toThrow(/未注册校准/);
+  const supported = editLayerEffectStack(registered, IDS.shot, [source.id], edit);
+  const effect = supported.shots[0]!.layers.find(row => row.id === source.id)!.effectStack![0]!;
+  expect(() => editLayerEffectStack(supported, IDS.shot, [target], { kind: 'copy', sourceLayerId: source.id, effectIds: [effect.id] })).toThrow(/未注册校准/);
+  expect(ProjectSchema.safeParse({ ...registered, shots: registered.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(row => row.id === target ? { ...row, effectStack: [effect] } : row),
+  })) }).success).toBe(false);
+  // Other existing effects are still supported for a registered bitmap.
+  expect(() => editLayerEffectStack(registered, IDS.shot, [target], { kind: 'add', settings: { kind: 'glow', radius: 4, color: '#ffffff' } })).not.toThrow();
+});

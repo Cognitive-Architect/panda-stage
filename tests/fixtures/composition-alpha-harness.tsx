@@ -1,5 +1,7 @@
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { projectEditorialPresentation, saveSequencePresentation, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
+import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
+import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
 import { captureExportStageCanvas, resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
@@ -488,7 +490,43 @@ async function verify() {
     portrait: await captureCaption(projectEditorialPresentation(active, id, spec).project, true),
     hidden: await captureCaption(projectEditorialPresentation(saveSequencePresentation(active, id,
       { ...active.editorialSequences![0]!.presentations![0]!, hideSubtitles: true }), id, spec).project, true) };
-  output.textContent = JSON.stringify({ ...alpha, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  // Actual StageRenderer and formal evaluation share the evolving local light surface.
+  const doorId = crypto.randomUUID(), blockerId = crypto.randomUUID();
+  const door = LayerSchema.parse({ id: doorId, name: 'door', source: { kind: 'asset', assetId: mediaIds[0] },
+    x: 30, y: 30, anchor: 'center', zIndex: 0, locked: false, flipX: false });
+  const blocker = LayerSchema.parse({ id: blockerId, name: 'foreground', source: { kind: 'asset', assetId: mediaIds[1] },
+    x: 60, y: 70, scaleX: .25, scaleY: .25, anchor: 'center', zIndex: 1, locked: false, flipX: false });
+  let doorProject = ProjectSchema.parse({ ...base, shots: [{ ...base.shots[0]!, layers: [door, blocker],
+    timelineEvents: [], backgroundLayerId: null }] });
+  const doorMotion = new LayerMotionService();
+  doorProject = doorMotion.applyTransform(doorProject, { shotId, layerId: doorId, timeMs: 500, autoKey: true }, { x: 31, y: 31, rotationDeg: 1 });
+  doorProject = doorMotion.applyTransform(doorProject, { shotId, layerId: doorId, timeMs: 750, autoKey: true }, { x: 60, y: 60, rotationDeg: 90 });
+  doorProject = editLayerEffectStack(doorProject, shotId, [doorId], { kind: 'path-glow.schedule',
+    settings: { kind: 'path-glow', points: [{ x: .1, y: .5 }, { x: .9, y: .5 }], progress: 0, strength: 0, width: 3, radius: 2, color: '#ffffff' },
+    startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000 });
+  const effectId = doorProject.shots[0]!.layers[0]!.effectStack![0]!.id;
+  const disabledDoor = editLayerEffectStack(doorProject, shotId, [doorId], { kind: 'enable', effectIds: [effectId], enabled: false });
+  const png = (color: string) => { pixelContext.fillStyle = color; pixelContext.fillRect(0,0,24,20); return pixel.toDataURL('image/png'); };
+  const doorUrls = { [mediaIds[0]!]: png('#201008'), [mediaIds[1]!]: png('#00ff00') };
+  const probePath = async (time: number, formal: boolean, disabled = false) => {
+    const source = disabled ? disabledDoor : doorProject;
+    const project = formal ? ProjectSchema.parse(JSON.parse(JSON.stringify(source))) : source;
+    const shot = project.shots[0]!;
+    const evaluatedShot = formal ? evaluateFormalExportFrame(project, shot, time, []).evaluatedShot : evaluateShotAtTime(shot,time,project);
+    const canvas = await new Promise<HTMLCanvasElement>((resolve,reject) => flushSync(() => tree.render(<StageRenderer
+      project={project} stageSize={{ width: 100, height: 100 }} evaluatedShot={evaluatedShot} caption={null}
+      assetUrls={doorUrls} drawMode="explicit-sync" showStageLabel={false} onError={reject}
+      renderToken={'path-glow-' + ++captureIndex} onReady={ready => resolve(captureExportStageCanvas(ready).canvas)} />)));
+    const read = (x: number,y: number) => [...canvas.getContext('2d')!.getImageData(x,y,1,1).data];
+    return { start: read(22,30), end: read(38,30), rotatedStart: read(60,52), rotatedEnd: read(60,68),
+      rotatedMiddle: read(60,60), outside: read(48,52), png: canvas.toDataURL('image/png') };
+  };
+  const dark = await probePath(0,false), growth = await probePath(300,false), full = await probePath(500,false);
+  const rotated = await probePath(750,false), fade = await probePath(900,false), gone = await probePath(1000,false);
+  const noEffect = await probePath(1000,false,true), revisit = await probePath(300,false);
+  const pathGlow = { dark, growth, full, rotated, fade, gone, disabled: noEffect,
+    sameSeek: revisit.png === growth.png, sameFormal: (await probePath(750,true)).png === rotated.png };
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

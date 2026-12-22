@@ -129,7 +129,46 @@ function blendWithBackdrop(image: ImageData, backdrop: ImageData | undefined, mo
   }
 }
 
+/** Rasterize the revealed prefix by arc length, in the same local surface as the owner.
+ * The existing layer cache and transform carry both the core and halo through preview/export. */
+function pathGlow(image: ImageData, settings: Extract<LayerEffectSettings, { kind: 'path-glow' }>, bounds: Rect) {
+  if (settings.progress <= 0 || settings.strength <= 0) return;
+  const points = settings.points.map(point => ({ x: bounds.x + point.x * bounds.width, y: bounds.y + point.y * bounds.height }));
+  const lengths = points.slice(1).map((point, index) => Math.hypot(point.x - points[index]!.x, point.y - points[index]!.y));
+  let remaining = lengths.reduce((sum, length) => sum + length, 0) * settings.progress;
+  if (remaining <= 0) return;
+  const surface = localCanvas(image.width, image.height);
+  surface.putImageData(image, 0, 0);
+  const core = localCanvas(image.width, image.height);
+  core.strokeStyle = settings.color;
+  core.lineWidth = settings.width;
+  core.lineJoin = 'round'; core.lineCap = 'round';
+  core.beginPath(); core.moveTo(points[0]!.x, points[0]!.y);
+  for (const [i, distance] of lengths.entries()) {
+    if (distance <= 0) continue;
+    const a = points[i]!, b = points[i + 1]!;
+    const fraction = Math.min(1, remaining / distance);
+    core.lineTo(a.x + (b.x - a.x) * fraction, a.y + (b.y - a.y) * fraction);
+    remaining -= distance;
+    if (remaining <= 0) break;
+  }
+  core.stroke();
+  const glow = localCanvas(image.width, image.height);
+  if (settings.radius > 0) {
+    glow.filter = `blur(${settings.radius}px)`;
+    glow.drawImage(core.canvas, 0, 0);
+    glow.filter = 'none';
+  }
+  glow.drawImage(core.canvas, 0, 0);
+  // Source-atop keeps the door's alpha (including soft edges and holes) unchanged.
+  surface.globalCompositeOperation = 'source-atop';
+  surface.globalAlpha = settings.strength;
+  surface.drawImage(glow.canvas, 0, 0);
+  image.data.set(surface.getImageData(0, 0, image.width, image.height).data);
+}
+
 function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds: Rect, backdrop?: ImageData): void {
+  if (settings.kind === 'path-glow') return pathGlow(image, settings, bounds);
   if (settings.kind === 'blend') return blendWithBackdrop(image, backdrop, settings.mode, settings.strength);
   if (settings.kind === 'glow' || settings.kind === 'outline') {
     applySpatialEffects(image, { ...defaultLayerVisualEffects, [settings.kind]: { radius: Math.round(settings.radius), color: settings.color } }, bounds);

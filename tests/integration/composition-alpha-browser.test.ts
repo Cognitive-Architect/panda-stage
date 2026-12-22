@@ -73,6 +73,19 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     await writeFile(page, `<!doctype html><div id="mount"></div><pre>pending</pre><script>globalThis.process={env:{NODE_ENV:'development'}};</script><script>${chunk.code.replace(/<\/script/gi, '<\\/script')}</script>`);
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
+    const { pathGlow } = JSON.parse(report!) as { pathGlow: Record<string, { start: number[]; end: number[]; rotatedStart: number[]; rotatedEnd: number[]; rotatedMiddle: number[]; outside: number[]; png: string }> & { sameSeek: boolean; sameFormal: boolean } };
+    expect(pathGlow.dark!.start).toEqual([32,16,8,255]);
+    expect(pathGlow.growth!.start[0]).toBeGreaterThan(220);
+    expect(pathGlow.growth!.end).toEqual(pathGlow.dark!.end);
+    expect(pathGlow.full!.end[0]).toBeGreaterThan(220);
+    expect(pathGlow.rotated!.rotatedStart[0]).toBeGreaterThan(220);
+    expect(pathGlow.rotated!.rotatedEnd).toEqual([0,255,0,255]);
+    expect(pathGlow.rotated!.outside).toEqual([0,0,0,0]);
+    expect(pathGlow.fade!.rotatedMiddle[0]).toBeLessThan(pathGlow.rotated!.rotatedMiddle[0]!);
+    expect(pathGlow.gone!.png).toBe(pathGlow.disabled!.png);
+    expect(pathGlow.sameSeek).toBe(true);
+    expect(pathGlow.sameFormal).toBe(true);
+
     const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
     const { portraitCaptions } = JSON.parse(report!) as { portraitCaptions: Record<'horizontal' | 'portrait' | 'hidden', { count: number; minX: number; maxX: number; boxes: { y: number; height: number }[] }> };
     expect(portraitCaptions.horizontal.count).toBeGreaterThan(10);

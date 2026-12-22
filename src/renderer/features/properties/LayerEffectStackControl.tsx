@@ -9,11 +9,11 @@ import { useTimelineUi } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 
 const titles: Record<LayerEffectSettings['kind'], string> = {
-  glow: '发光', outline: '描边', blur: '高斯模糊', feather: '羽化', silhouette: '剪影',
+  'path-glow': '局部路径光效', glow: '发光', outline: '描边', blur: '高斯模糊', feather: '羽化', silhouette: '剪影',
   shadow: '阴影', 'directional-blur': '方向模糊', grade: '调色', ripple: '波纹', jitter: '抖动', distort: '扭曲', blend: '混合', afterimage: '实时残影', trail: '时间拖尾', 'motion-blur': '运动模糊',
 };
 const properties: Record<string, string> = {
-  radius: '半径', color: '颜色', x: '水平', y: '垂直', strength: '强度', angle: '角度', hue: '色调',
+  progress: '生长进度', width: '光线宽度', radius: '半径', color: '颜色', x: '水平', y: '垂直', strength: '强度', angle: '角度', hue: '色调',
   saturation: '饱和度', brightness: '亮度', contrast: '对比度', amplitude: '幅度', period: '周期',
   phase: '相位', seed: '种子', mode: '混合模式', enabled: '启用', count: '样本数', tint: '着色',
   offsetMs: '回采偏移（ms）', intervalMs: '采样间隔（ms）', decay: '衰减',
@@ -45,7 +45,7 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
   return <details className="animation-key-selection inspector-layer-tool" data-testid="layer-effect-stack">
     <summary>有序效果（{stack.length}）</summary>
     <label>新效果<select value={kind} onChange={event => setKind(event.target.value as LayerEffectSettings['kind'])}>
-      {Object.entries(titles).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+      {Object.entries(titles).filter(([id]) => id !== 'path-glow').map(([id, title]) => <option key={id} value={id}>{title}</option>)}
     </select></label>
     <Button type="button" disabled={layer.locked} variant="secondary"
       onClick={() => run({ kind: 'add', settings: orderedEffectDefaults[kind] }, true)}>添加到所选图层</Button>
@@ -66,7 +66,7 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
       })}>在播放头切换启用</Button>
       <Button type="button" disabled={index === 0 || layer.locked} variant="secondary" onClick={() => reorder(effect.id, -1)}>上移</Button>
       <Button type="button" disabled={index === stack.length - 1 || layer.locked} variant="secondary" onClick={() => reorder(effect.id, 1)}>下移</Button>
-      {Object.entries(effect.settings).filter(([key]) => key !== 'kind').map(([property, base]) => {
+      {Object.entries(effect.settings).filter(([key]) => key !== 'kind' && key !== 'points').map(([property, base]) => {
         const key = effect.id + ':' + property;
         const current = drafts[key] ?? base as LayerEffectKey['value'];
         const update = (value: LayerEffectKey['value']) => setDrafts({ ...drafts, [key]: value });

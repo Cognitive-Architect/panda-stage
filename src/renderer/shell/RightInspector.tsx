@@ -1,4 +1,5 @@
 import { PropGroupControl } from '../features/properties/PropGroupControl';
+import { PathGlowControl } from '../features/properties/PathGlowControl';
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
 import { GazeFollowControl } from '../features/properties/GazeFollowControl';
 import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
@@ -843,6 +844,8 @@ export function RightInspector({
   const effectsControl = snapshot && currentShot && selection.layer && selection.layer.id !== currentShot.backgroundLayerId ?
         <div key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}>
           <LayerEffectsPreviewControl snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} />
+          <PathGlowControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
+            timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
           {(selection.layer.source.kind !== 'control' || selection.layer.adjustment) && <LayerEffectStackControl shotId={currentShot.id} layer={selection.layer} />}
         </div> : null;
   const parentControl = snapshot && currentShot && selection.layer ? (
