@@ -1,8 +1,9 @@
 import { useContext, useState } from 'react';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
-import { animatedContactEffectLayers, animatedContactPoints, planAnimatedContactComparison, retainAnimatedContactComparison } from '../../domain/services/AnimatedContactComparisonService';
+import { animatedContactEffectLayers, animatedContactPoints, planAnimatedContactComparison, retainAnimatedContactComparison, type AnimatedContactInput } from '../../domain/services/AnimatedContactComparisonService';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../domain/timeline/frame-grid';
+import { planAnimatedPropComparison, retainAnimatedPropComparison, type AnimatedPropPick } from '../../domain/services/AnimatedPropComparisonService';
 import { GenesisScriptContext } from '../features/shots/GenesisScriptContext';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
@@ -22,11 +23,15 @@ export function AnimatedContactComparisonControls({ project, shot, currentTimeMs
   const [delay, setDelay] = useState(2);
   const [pauseActor, setPauseActor] = useState<'attack' | 'reaction' | ''>('');
   const [pauseFrame, setPauseFrame] = useState<number>();
+  const [withProps, setWithProps] = useState(false);
+  const blankProp = (): AnimatedPropPick => ({ layerId: '', gripMarkId: '', encounterMarkId: '' });
+  const [propPicks, setPropPicks] = useState<[AnimatedPropPick, AnimatedPropPick]>(() => [blankProp(), blankProp()]);
+  const [front, setFront] = useState<'first' | 'second' | ''>('');
   const [quiet, setQuiet] = useState(true);
   const [effects, setEffects] = useState<string[]>([]);
   const [sounds, setSounds] = useState<string[]>([]);
   const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; instanceId: number | null;
-    from: number; trial: ReturnType<typeof planAnimatedContactComparison> }>();
+    from: number; trial: ReturnType<typeof planAnimatedContactComparison>; propTrial?: ReturnType<typeof planAnimatedPropComparison> }>();
   const [seen, setSeen] = useState<('original' | 'candidate')[]>([]);
   const [notice, setNotice] = useState('');
   const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
@@ -39,6 +44,10 @@ export function AnimatedContactComparisonControls({ project, shot, currentTimeMs
   const change = (index: number, patch: Partial<Pick>) => {
     clear();
     setPicks(previous => previous.map((item, i) => i === index ? { ...item, ...patch } : item) as [Pick, Pick]);
+  };
+  const changeProp = (index: number, patch: Partial<AnimatedPropPick>) => {
+    clear();
+    setPropPicks(previous => previous.map((item, i) => i === index ? { ...item, ...patch } : item) as [AnimatedPropPick, AnimatedPropPick]);
   };
   return <details onToggle={event => setExpanded(event.currentTarget.open)}><summary>双人表演 · 接触／躲避试拍</summary>
     {expanded && <fieldset disabled={disabled}>
@@ -67,18 +76,39 @@ export function AnimatedContactComparisonControls({ project, shot, currentTimeMs
         {shot.audioClips.filter(row => row.role === 'sfx').map(row => <label key={row.id}><input type="checkbox" checked={sounds.includes(row.id)}
           onChange={e => { clear(); setSounds(old => e.target.checked ? [...old, row.id] : old.filter(id => id !== row.id)); }} />{row.name}</label>)}
       </details>
-      <Button disabled={!actions || !chosen[0] || !chosen[1] || !picks.every(row => row.partId)} onClick={() => {
+      <label><input type="checkbox" checked={withProps} onChange={e => { clear(); setWithProps(e.target.checked); }} />同一回合换成两件动画道具</label>
+      {withProps && <>
+        {propPicks.map((pick, i) => {
+          const layer = shot.layers.find(row => row.id === pick.layerId);
+          return <div key={i}><label>{i === 0 ? '起手演员道具' : '反应演员道具'}<select value={pick.layerId}
+            onChange={e => changeProp(i, { layerId: e.target.value, gripMarkId: '', encounterMarkId: '' })}>
+            <option value="">选择已有带标记的图像道具</option>{shot.layers.filter(row => row.source.kind === 'asset' && !row.locked &&
+              (row.contactMarks?.length ?? 0) > 1).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>
+            {layer && <><label>对应握点<select value={pick.gripMarkId} onChange={e => changeProp(i, { gripMarkId: e.target.value })}><option value="">选择握点</option>
+              {layer.contactMarks?.filter(row => row.kind === 'grip').map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+              <label>交会标记<select value={pick.encounterMarkId} onChange={e => changeProp(i, { encounterMarkId: e.target.value })}><option value="">选择另一个标记</option>
+                {layer.contactMarks?.filter(row => row.id !== pick.gripMarkId).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+              <label>脱离帧（留空持续握住）<input type="number" min={first+1} max={last} value={pick.releaseFrame ?? ''} onChange={e => changeProp(i, { releaseFrame: e.target.value === '' ? undefined : Number(e.target.value) })} /></label></>}
+          </div>;
+        })}
+        <label>两件道具画面层排序<select value={front} onChange={e => { clear(); setFront(e.target.value as typeof front); }}>
+          <option value="">沿用当前层序</option><option value="first">第一件在前</option><option value="second">第二件在前</option></select></label>
+      </>}
+      <Button disabled={!actions || !chosen[0] || !chosen[1] || !picks.every(row => row.partId) || (withProps && (!propPicks.every(row => row.layerId && row.gripMarkId && row.encounterMarkId) || propPicks[0].layerId === propPicks[1].layerId))} onClick={() => {
         try {
           const snapshot = editorProjectStore.getSnapshot();
           if (!snapshot || snapshot.project !== project || snapshot.project.shots.find(row => row.id === shot.id) !== shot)
             throw new Error('镜头已改变，请重新选择。');
-          const trial = planAnimatedContactComparison(project, shot.id, {
+          const input: AnimatedContactInput = {
             attackEventId: picks[0].eventId, reactionEventId: picks[1].eventId,
             attackPoint: { layerId: chosen[0]!.layerId, partId: picks[0].partId, x: picks[0].x, y: picks[0].y },
             reactionPoint: { layerId: chosen[1]!.layerId, partId: picks[1].partId, x: picks[1].x, y: picks[1].y },
             firstFrame: first, lastFrame: last, delayFrames: delay, ...(pauseActor ? { pause: { actor: pauseActor, frame: pauseFrame ?? Math.min(first + 6, last) } } : {}), effectLayerIds: effects, effectAudioIds: sounds,
-          });
-          setPlan({ snapshot, instanceId: editorProjectStore.getProjectInstanceId(), from: first, trial }); setSeen([]); setNotice('');
+          };
+          const propTrial = withProps ? planAnimatedPropComparison(project, shot.id, input, { props: propPicks, ...(front ? { front } : {}) }) : undefined;
+          const trial = propTrial ?? planAnimatedContactComparison(project, shot.id, input);
+          setPlan({ snapshot, instanceId: editorProjectStore.getProjectInstanceId(), from: first, trial, propTrial }); setSeen([]); setNotice('');
         } catch (cause) { clear(); setNotice(String(cause instanceof Error ? cause.message : cause)); }
       }}>比较两版</Button>
       {plan && !current && <p role="status">原镜头已变化，请重新试拍。</p>}
@@ -86,8 +116,16 @@ export function AnimatedContactComparisonControls({ project, shot, currentTimeMs
         <label><input type="checkbox" checked={quiet} onChange={e => { setQuiet(e.target.checked); }} />盲看关闭上述效果</label>
         {(['original', 'candidate'] as const).map(id => {
           const version = current.trial[id], closest = version.evidence.closest;
+          const propEvidence = current.propTrial?.[id].evidence;
+          const maxGrip = propEvidence ? Math.max(0, ...propEvidence.samples.flatMap(row => row.gripGaps.filter((gap): gap is number => gap !== undefined))) : undefined;
           return <div key={id}><span>{id === 'original' ? '原演法' : '反应改时版'} · {closest ? '舞台标点最近 F' + closest.frame + '，' + closest.gapPx.toFixed(1) + ' px' : '没有足够可见标点'}
-            {version.evidence.missing ? ' · 缺 ' + version.evidence.missing + ' 帧标点' : ''}</span>
+            {version.evidence.missing ? ' · 缺 ' + version.evidence.missing + ' 帧标点' : ''}
+            {propEvidence && ' · 握点最大偏差 ' + maxGrip!.toFixed(2) + ' px · 交会画格 ' + (propEvidence.frontAtClosest === 'first' ? '第一件在前' : '第二件在前')}</span>
+            {closest && <Button variant="secondary" onClick={() => {
+              if (editorProjectStore.getSnapshot() !== current.snapshot || editorProjectStore.getProjectInstanceId() !== current.instanceId) return;
+              actions?.preview(quiet ? version.quiet : version.project, shot.id, 'shot', {
+                width: project.width, height: project.height, fit: 'contain', startTimeMs: closest.timeMs, startPaused: true });
+            }}>回到最近画格</Button>}
             <Button variant="secondary" onClick={() => {
               if (editorProjectStore.getSnapshot() !== current.snapshot || editorProjectStore.getProjectInstanceId() !== current.instanceId) return;
               const show = quiet ? version.quiet : version.project;
@@ -100,12 +138,20 @@ export function AnimatedContactComparisonControls({ project, shot, currentTimeMs
               try {
                 if (editorProjectStore.getSnapshot() !== current.snapshot || editorProjectStore.getProjectInstanceId() !== current.instanceId)
                   throw new Error('镜头已经变化，请重新试拍。');
-                editorProjectStore.updateProject(retainAnimatedContactComparison(project, shot.id, current.trial.candidate.project, id === 'candidate'), '保留双人接触比较');
+                editorProjectStore.updateProject(current.propTrial ? retainAnimatedPropComparison(project, shot.id, current.propTrial, id) :
+                  retainAnimatedContactComparison(project, shot.id, current.trial.candidate.project, id === 'candidate'), '保留双人接触比较');
                 clear(); setNotice('原版和改时版已作为正式演法保留；可切回或撤销。');
               } catch (cause) { setNotice(String(cause instanceof Error ? cause.message : cause)); }
             }}>保留并采用此版</Button>
           </div>;
         })}
+        {current.propTrial && <div>
+          {(['unarmedOriginal', 'unarmedCandidate'] as const).map((key, index) => <Button key={key} variant="secondary" onClick={() => {
+            if (editorProjectStore.getSnapshot() !== current.snapshot || editorProjectStore.getProjectInstanceId() !== current.instanceId) return;
+            actions?.preview(current.propTrial![key], shot.id, 'shot', { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(current.from) });
+          }}>徒手{index ? '改时版' : '原版'}回看</Button>)}
+          <span>采纳后四版均使用独立原生演法；道具、角色动作以及音效分别可编辑。</span>
+        </div>}
         <p>只比较选定画面标点的距离，不自动判定命中或替导演选择。正式采纳保留原效果与声音；带效果原速复看后再选择。</p>
         <Button variant="secondary" onClick={clear}>取消试拍</Button>
       </>}
