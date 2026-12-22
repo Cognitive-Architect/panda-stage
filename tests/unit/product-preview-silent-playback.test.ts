@@ -1,0 +1,104 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain';
+import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOverlay';
+import { ProductPreviewAudioTransport, useProductPreviewAudio } from '../../src/renderer/shell/productPreviewAudio';
+import { buildProject, IDS } from './domain/testProject';
+
+const assetId = '10000000-0000-4000-8000-000000002008';
+const fixture = () => {
+  const base = buildProject();
+  return ProjectSchema.parse({ ...base, assets: [...base.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })),
+    { id: assetId, kind: 'audio', name: '声音', relativePath: 'voice.wav', mimeType: 'audio/wav', sha256: 'b'.repeat(64), durationMs: 3000 }],
+    shots: [{ ...base.shots[0], backgroundLayerId: null, layers: base.shots[0]!.layers.filter(row => row.id === IDS.layerChar),
+      audioClips: [{ id: crypto.randomUUID(), assetId, name: '声音', role: 'sfx', startMs: 500, endMs: 2500, offsetMs: 0, volume: 1 }] }],
+  });
+};
+
+it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary'] as const)('starts real preview transport only when preparation permits: %s', async mode => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readCanvasImage: vi.fn(async ({ assetId }: { assetId: string }) =>
+    ({ ok: true, status: 'ready', assetId, mimeType: 'image/png', width: 1, height: 1, byteLength: 1, bytes: new Uint8Array([1]) })),
+    readAudio: vi.fn() } });
+  vi.spyOn(HTMLImageElement.prototype, 'src', 'set').mockImplementation(function (this: HTMLImageElement) {
+    queueMicrotask(() => this.dispatchEvent(new Event('load')));
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => new Proxy({
+    measureText: () => ({ width: 0 }), getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+  }, { get: (target, prop) => Reflect.get(target, prop) ?? (() => undefined) })) as unknown as typeof HTMLCanvasElement.prototype.getContext);
+  let now = 1000, frameId = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.spyOn(window.performance, 'now').mockImplementation(() => now);
+  vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => { frames.set(++frameId, callback); return frameId; });
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+  const advanceFrame = async (ms = 16) => { await act(async () => {
+    now += ms;
+    const pending = [...frames]; frames.clear();
+    for (const [, callback] of pending) callback(now);
+  }); };
+  const prepare = vi.spyOn(ProductPreviewAudioTransport.prototype, 'prepareForPlayback').mockResolvedValue(mode === 'ordinary'
+    ? { ready: true, reason: 'ready', waitedMs: 0 } : { ready: false, reason: 'cancelled', waitedMs: 0 });
+  const sync = vi.spyOn(ProductPreviewAudioTransport.prototype, 'sync');
+  const project = fixture();
+  const mount = document.createElement('div'); document.body.append(mount);
+  const root = createRoot(mount);
+  const props = { projectRoot: '/preview', project, shotId: IDS.shot, initialRange: 'shot' as const, initialTimeMs: 500,
+    embedded: true, surfaceActive: true, previewClip: { startMs: 500, endMs: 2500 },
+    suppressAudio: mode === 'suppressed', outputLayerId: mode === 'layer' ? IDS.layerChar : undefined,
+    autoCameraEnabled: false, onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose: vi.fn() };
+  const overlay = () => mount.querySelector('[data-preview-playing]')!;
+  const playing = () => overlay().getAttribute('data-preview-playing');
+  const time = () => Number(overlay().getAttribute('data-preview-time'));
+  const press = async (name: string) => { await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="' + name + '"]')!.click()); };
+  const reveal = async () => {
+    for (let i = 0; i < 10 && overlay().getAttribute('data-preview-surface') !== 'active'; i += 1) await advanceFrame();
+    expect(overlay().getAttribute('data-preview-surface')).toBe('active');
+  };
+  try {
+    await act(async () => root.render(createElement(ProductPreviewOverlay, props))); await reveal();
+    await press('播放');
+    if (mode === 'ordinary-cancelled') {
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(playing()).toBe('false');
+      return;
+    }
+    expect(playing()).toBe('true');
+    await advanceFrame(80);
+    expect(time()).toBeGreaterThan(500);
+    if (mode === 'ordinary') {
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(sync.mock.calls.some(([input]) => input.playing)).toBe(true);
+      await press('暂停'); expect(playing()).toBe('false');
+      return;
+    }
+    await press('暂停'); expect(playing()).toBe('false');
+    await press('重播'); expect(playing()).toBe('true'); expect(time()).toBeGreaterThanOrEqual(500);
+    await act(async () => root.render(createElement(ProductPreviewOverlay, { ...props, key: 'autoplay', autoPlay: true }))); await reveal();
+    expect(playing()).toBe('true');
+    await advanceFrame(2100);
+    expect(playing()).toBe('false');
+    expect(time()).toBe(2500);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    expect(window.pandaStage.assets.readAudio).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals();
+  }
+});
+
+it('keeps absent input cancelled rather than treating every null input as intentional silence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const mount = document.createElement('div');
+  const root = createRoot(mount);
+  let controller: ReturnType<typeof useProductPreviewAudio> | undefined;
+  function Harness() { controller = useProductPreviewAudio(null); return null; }
+  try {
+    await act(async () => root.render(createElement(Harness)));
+    expect(await controller!.prepareForPlayback(0)).toEqual({ ready: false, reason: 'cancelled', waitedMs: 0 });
+  } finally {
+    await act(async () => root.unmount()); vi.unstubAllGlobals();
+  }
+});

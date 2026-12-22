@@ -2182,19 +2182,26 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioSource): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioSource,
+  intentionallySilent = false): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
+  const silentRef = useRef(intentionallySilent);
+  silentRef.current = intentionallySilent;
   useEffect(() => {
+    if (intentionallySilent) { setWarning(null); return; }
     const transport = new ProductPreviewAudioTransport({ ...source, onWarning: setWarning });
     transportRef.current = transport;
     return () => { transport.dispose(); transportRef.current = null; };
-  }, [source]);
+  }, [source, intentionallySilent]);
   useEffect(() => {
-    if (input) transportRef.current?.sync(input);
+    if (input && !intentionallySilent) transportRef.current?.sync(input);
     else transportRef.current?.cancelPlaybackImmediately();
-  }, [input, source]);
+  }, [input, source, intentionallySilent]);
   const prepareForPlayback = useCallback((startTimeMs: number) => {
+    // An explicitly picture-only preview has no audio prerequisite.
+    // Absent input in an ordinary editor remains a cancelled preparation.
+    if (silentRef.current) return Promise.resolve({ ready: true, reason: 'no-audio' as const, waitedMs: 0 });
     if (!input) return Promise.resolve({ ready: false, reason: 'cancelled' as const, waitedMs: 0 });
     const preparation = transportRef.current?.prepareForPlayback(input, startTimeMs);
     return preparation?.catch(() => {
@@ -2209,7 +2216,7 @@ export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | nul
     transportRef.current?.cancelPlaybackImmediately();
   }, []);
   const syncImmediately = useCallback((nextInput: ProductPreviewAudioSyncInput) => {
-    transportRef.current?.sync(nextInput);
+    if (!silentRef.current) transportRef.current?.sync(nextInput);
   }, []);
   return { warning, prepareForPlayback, cancelPendingStartPreparation, cancelPlaybackImmediately, syncImmediately };
 }

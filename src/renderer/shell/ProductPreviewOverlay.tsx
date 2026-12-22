@@ -357,7 +357,8 @@ export function ProductPreviewOverlay({
   );
   const audioInputRef = useRef(audioInput);
   audioInputRef.current = audioInput;
-  const audioController = useProductPreviewAudio(outputLayerId || suppressAudio ? null : audioInput, mediaSource?.audio);
+  const intentionallySilent = Boolean(outputLayerId || suppressAudio);
+  const audioController = useProductPreviewAudio(intentionallySilent ? null : audioInput, mediaSource?.audio, intentionallySilent);
   const historicalMediaWarning = mediaSource?.missingAudioOrVideo
     ? '部分历史音视频未留存；不会用当前素材替代。' : undefined;
   const audioWarning = audioController.warning || historicalMediaWarning;
@@ -440,12 +441,14 @@ export function ProductPreviewOverlay({
       const currentTimeMs = anchor
         ? resolveProductPreviewClockTime(anchor, now, durationMs).timeMs
         : displayedTimeMs;
-      const next = resolveProductPreviewTransportAction(
+      const resolved = resolveProductPreviewTransportAction(
         action.type === 'play' && previewClip && (currentTimeMs < previewClip.startMs || currentTimeMs >= previewClip.endMs)
           ? previewClip.startMs : currentTimeMs,
         durationMs,
         action,
       );
+      const next = action.type === 'replay' && previewClip
+        ? { ...resolved, timeMs: previewClip.startMs } : resolved;
       if (next.playing && document.visibilityState !== 'visible') return;
       if (next.playing) {
         if (action.type === 'replay') {
