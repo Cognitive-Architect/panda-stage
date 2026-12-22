@@ -1,5 +1,8 @@
 import type { SeriesAudioBus } from '../../shared/series-audio-delivery';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
+import { formatEditorialSupportMessage, inspectEditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
+import { exportFrameIndexAtOrAfter } from '../../domain/timeline/frame-grid';
 import { selectEditorialAudioBus, selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport } from '../../shared/composition-export';
@@ -730,17 +733,27 @@ export class ExportPreparationService {
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
         sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
+      const editorialSupportForScope = () => {
+        if (!scope) return undefined;
+        const startFrame = exportFrameIndexAtOrAfter(scope.startMs, renderSettings.fps);
+        const endFrame = Math.max(startFrame, exportFrameIndexAtOrAfter(scope.endMs, renderSettings.fps) - 1);
+        const support = inspectEditorialRangeSupport(project, startFrame, endFrame);
+        return support.blockedRanges.length ? formatEditorialSupportMessage(support) : undefined;
+      };
       if (editorialRange && selection.pngSequence && media.some(({ asset }) => asset.kind === 'video')) {
+        const summary = editorialSupportForScope();
         return this.block(request.attemptId, [{ code: 'UNSUPPORTED_IN_CURRENT_EXPORT_SLICE', location: '作品跨切对照',
-          problem: '当前选段包含嵌入视频；跨切对照尚不能按独立出镜核验视频供帧。',
-          nextStep: '缩小到无嵌入视频的范围，或在单镜入口查看视频。' }], 'embedded video in editorial observation');
+          problem: summary?.problem ?? '当前选段包含嵌入视频；跨切对照尚不能按独立出镜核验视频供帧。',
+          nextStep: summary?.nextStep ?? '缩小到无嵌入视频的范围，或在单镜入口查看视频。' }], 'embedded video in editorial observation');
       }
       const overlapShots = scope?.spans.flatMap((span, index, all) => span.transitionMs > 0 && (scope?.startMs ?? Infinity) < span.startMs + span.transitionMs && (scope?.endMs ?? 0) > span.startMs
         ? [span.shot, ...(all[index - 1] ? [all[index - 1]!.shot] : [])] : []) ?? [];
-      if (!audioOnly && overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }, undefined, undefined, []).some(({ asset }) => asset.kind === 'video'))
+      if (!audioOnly && overlapShots.length && collectExportPreparationMedia({ ...project, shots: overlapShots }, undefined, undefined, []).some(({ asset }) => asset.kind === 'video')) {
+        const summary = editorialRange && selection.pngSequence ? editorialSupportForScope() : undefined;
         return this.block(request.attemptId, [{ code: 'INVALID_PROJECT', location: '作品过渡',
-          problem: '当前过渡叠加了视频源，无法同时验证两个视频取帧。',
-          nextStep: '仅将这一处过渡改为硬切，或先渲染该视频组合，再重新准备。' }], 'video in overlapping editorial transition');
+          problem: summary?.problem ?? '当前过渡叠加了视频源，无法同时验证两个视频取帧。',
+          nextStep: summary?.nextStep ?? '仅将这一处过渡改为硬切，或先渲染该视频组合，再重新准备。' }], 'video in overlapping editorial transition');
+      }
       const mediaSizes = new Map<string, number>();
       const budgetEntries: Array<{ byteLength: number; location: string; kind: Asset['kind'] }> = [];
 
@@ -1634,11 +1647,11 @@ export class ExportPreparationService {
 }
 
 function projectSignature(project: Project): string {
-  return createHash('sha256').update(JSON.stringify(project)).digest('hex');
+  return createHash('sha256').update(stableReceiptJson(project)).digest('hex');
 }
 
 function projectsEqual(left: Project, right: Project): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return stableReceiptJson(left) === stableReceiptJson(right);
 }
 
 interface CapturedTarget {

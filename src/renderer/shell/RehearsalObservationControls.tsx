@@ -1,4 +1,4 @@
-import type { editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
+import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
 import { MAX_PROJECT_REHEARSAL_FRAMES, observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -36,6 +36,7 @@ const ObservationReceipt = z.object({
   flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']) }).optional(),
   sheetError: z.string().optional(),
   editorialReview: EditorialReviewClueSchema.optional(),
+  editorialSupport: EditorialRangeSupportSchema.optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
     verifiedMotionFrames: z.int().positive().optional(), reusedFrames: z.int().nonnegative().optional(),
@@ -119,6 +120,15 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
   </details>;
 }
 
+function computeCutWindow(total: number, fps: number, first: number, after: number, cursorFrame: number, targetSeconds: number) {
+  const count = Math.min(total, targetSeconds * fps, MAX_PROJECT_REHEARSAL_FRAMES);
+  const pose = Math.max(0, Math.min(total - 1, after - 1, cursorFrame));
+  // For a short Shot/occurrence include both cuts. For a longer one center on the cursor.
+  const middle = after - first < count ? Math.floor((first + after) / 2) : pose;
+  const startFrame = Math.max(0, Math.min(total - count, middle - Math.floor(count / 2)));
+  return { startFrame, endFrame: startFrame + count - 1, pose };
+}
+
 type AdjacentShot = { id: string; label: string; frameCount: number };
 export interface RehearsalObservationControlsProps {
   setId: string;
@@ -132,7 +142,7 @@ export interface RehearsalObservationControlsProps {
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
   projectWindow?: { first: number; after: number; total: number; fps: number };
-  editorialObservation?: { id: string; label: string; frameCount: number;
+  editorialObservation?: { id: string; label: string; frameCount: number; fps?: number;
     reviewOccurrences?: readonly { id: string; label: string; first: number; last: number; takeId?: string }[];
     reviewTargets?: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) => ReturnType<typeof editorialReviewTargets> };
   contactLayers?: readonly { id: string; label: string }[];
@@ -187,12 +197,16 @@ export function RehearsalObservationControls({
   });
   const clueValid = clue.success && frameInAppearance && (!editorial?.reviewTargets || clueTargets) &&
     (!clueSource || clueNative) && (!clueLayer || clueTargets && clueTargets.layers.some(row => row.id === clueLayer));
+  const [seqOccBinding, setSeqOccBinding] = useState<{ scope: string; occurrenceId: string }>();
+  const seqOccurrences = editorial?.reviewOccurrences ?? [];
+  const selectedSeqOccurrence = (seqOccBinding?.scope === clueScope
+    ? seqOccurrences.find(row => row.id === seqOccBinding.occurrenceId) : undefined) ?? seqOccurrences[0];
   const sequenceRange = editorialDraft?.sequenceId === editorial?.id && editorialDraft
     ? editorialDraft : { first: '0', last: String(Math.max(0, Math.min((editorial?.frameCount ?? 0) - 1, 23))) };
   const firstInSequence = Number(sequenceRange.first), lastInSequence = Number(sequenceRange.last);
   const editorialInvalid = !editorial || !sequenceRange.first.trim() || !sequenceRange.last.trim() ||
     !Number.isSafeInteger(firstInSequence) || !Number.isSafeInteger(lastInSequence) ||
-    firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= 24;
+    firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= MAX_PROJECT_REHEARSAL_FRAMES;
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
   const [format, setFormat] = useState<'default' | '720p'>('default');
   const [cropWidth, setCropWidth] = useState<number>();
@@ -503,14 +517,22 @@ export function RehearsalObservationControls({
   function watchCut() {
     if (!projectWindow) return;
     const { first, after, total, fps } = projectWindow;
-    const count = Math.min(total, 5 * fps, MAX_PROJECT_REHEARSAL_FRAMES);
-    const pose = Math.min(after - 1, first + currentFrame);
-    // For a short shot include both cuts. For a longer one center on the cursor.
-    const middle = after - first < count ? Math.floor((first + after) / 2) : pose;
-    const startFrame = Math.max(0, Math.min(total - count, middle - Math.floor(count / 2)));
+    const { startFrame, endFrame, pose } = computeCutWindow(total, fps, first, after, first + currentFrame, 5);
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
-        projectTimeline: true, startFrame, endFrame: startFrame + count - 1, priorityFrames: [pose], previewInitialPlayback: true,
+        projectTimeline: true, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: true,
+      } });
+  }
+
+  function watchEditorialCut(targetSeconds: 3 | 5) {
+    if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0) return;
+    const { first, last } = selectedSeqOccurrence;
+    const { startFrame, endFrame, pose } = computeCutWindow(
+      editorial.frameCount, editorial.fps, first, last + 1, first, targetSeconds,
+    );
+    return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+      candidateIds: selectedCandidates, output, continuous: {
+        editorialSequenceId: editorial.id, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: true,
       } });
   }
 
@@ -607,14 +629,29 @@ export function RehearsalObservationControls({
         (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
         <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {editorial && <details><summary>跨切对照 · {editorial.label}</summary>
-        <p>作品序列帧从 0 开始。一次最多 24 帧，请选中包含本镜头的切口两侧。</p>
+        <p>作品序列帧从 0 开始。一次最多 {MAX_PROJECT_REHEARSAL_FRAMES} 帧，可按选定出镜跨切连看。</p>
+        {editorial.fps && selectedSeqOccurrence && <div className="rehearsal-continuous-controls">
+          {seqOccurrences.length > 1 && <label>出镜 <select aria-label="序列出镜" value={selectedSeqOccurrence.id} disabled={busy}
+            onChange={event => setSeqOccBinding({ scope: clueScope, occurrenceId: event.target.value })}>
+            {seqOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+          </select></label>}
+          {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length}
+            onClick={() => void watchEditorialCut(3)}>连看 3 秒</Button>}
+          <Button variant="secondary" disabled={busy || !chosen.length}
+            onClick={() => void watchEditorialCut(5)}>
+            {editorial.frameCount >= 5 * editorial.fps
+              ? 5 * editorial.fps <= MAX_PROJECT_REHEARSAL_FRAMES ? '连看 5 秒' : '连看 ' + MAX_PROJECT_REHEARSAL_FRAMES + ' 帧'
+              : '连看余段'}
+          </Button>
+        </div>}
         <label>序列起始帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.first}
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, first: event.target.value })} disabled={busy} /></label>
         <label>序列结束帧 <input type="number" min={0} max={editorial.frameCount - 1} value={sequenceRange.last}
           onChange={event => setEditorialDraft({ ...sequenceRange, sequenceId: editorial.id, last: event.target.value })} disabled={busy} /></label>
         <Button disabled={busy || !chosen.length || editorialInvalid} onClick={() => void perform({
           kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
-          continuous: { editorialSequenceId: editorial.id, startFrame: firstInSequence, endFrame: lastInSequence },
+          continuous: { editorialSequenceId: editorial.id, startFrame: firstInSequence, endFrame: lastInSequence,
+            ...(lastInSequence - firstInSequence + 1 > 12 ? { previewInitialPlayback: true } : {}) },
         })}>跨切连续对照</Button>
         {!!editorial.reviewOccurrences?.length && <details>
           <summary>指定出镜疑点</summary>
@@ -872,6 +909,21 @@ export function RehearsalObservationControls({
         </details>}
       </li>)}
     </ul>}
+    {!running && priorRange?.editorialSequenceId && receipt?.editorialSupport?.blockedRanges.length ? (() => {
+      const blocked = receipt.editorialSupport.blockedRanges;
+      const usable = receipt.editorialSupport.usableRanges.filter(range => range.containsTargetShot);
+      return <div className="rehearsal-continuous-controls" role="status">
+        <span>暂不支持：{blocked.slice(0, 3).map(range => range.message).join('；')}{blocked.length > 3 ? ' 等' : ''}</span>
+        {usable.map(range => <Button key={range.startFrame + ':' + range.endFrame} variant="secondary" disabled={busy || !chosen.length}
+          onClick={() => void perform({
+            kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision, candidateIds: selectedCandidates, output,
+            continuous: {
+              editorialSequenceId: priorRange.editorialSequenceId, startFrame: range.startFrame, endFrame: range.endFrame,
+              ...(range.endFrame - range.startFrame + 1 > 12 ? { previewInitialPlayback: true } : {}),
+            },
+          })}>查看可用片段 {formatEditorialFrameSpan(range.startFrame, range.endFrame)}</Button>)}
+      </div>;
+    })() : null}
     {submissionError?.scope === scope && <p role="alert">{submissionError.message}</p>}
     {expired ? <p role="alert">此观察已过期，请重新观察。</p> : <>
       {selected?.statusError && <p role="alert">{selected.statusError}</p>}

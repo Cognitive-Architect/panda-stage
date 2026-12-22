@@ -357,18 +357,19 @@ const ObserveRehearsalActionSchema = z.strictObject({
       occludedFrames: z.array(z.int().nonnegative()).max(24).optional(),
       tracks: FollowTracksSchema.optional(),
     }).optional(),
-  }).refine(({ projectTimeline, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
+  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
+    !(projectTimeline && editorialSequenceId) &&
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
     (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
     (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || retryOf || replaceQueuedJobId) &&
       Boolean(flatMotionReuse.sourceCandidateId) === Boolean(reuseOf)) &&
-    endFrame >= startFrame && endFrame - startFrame < (projectTimeline ? MAX_PROJECT_REHEARSAL_FRAMES : 2 * MAX_OBSERVATION_SAMPLES) &&
+    endFrame >= startFrame && endFrame - startFrame < (projectTimeline || editorialSequenceId ? MAX_PROJECT_REHEARSAL_FRAMES : 2 * MAX_OBSERVATION_SAMPLES) &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
     [audit?.fixedSupport, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),
-    'Select up to 24 Shot frames or 120 consecutive project frames.').optional(),
+    'Select up to 24 Shot frames or 120 consecutive project or sequence frames.').optional(),
   perCandidateSamples: z.array(z.strictObject({
     candidateId: z.uuid(), samples: ObservationSamplesSchema,
     beatLabels: z.array(z.string().trim().min(1).max(64)).max(MAX_OBSERVATION_SAMPLES).optional(),
@@ -402,9 +403,10 @@ const ObserveRehearsalActionSchema = z.strictObject({
     Object.keys(a.continuous).every(key => ['projectTimeline', 'startFrame', 'endFrame', 'priorityFrames',
       'previewInitialPlayback', 'reuseOf', 'retryOf'].includes(key))),
   'Project playback uses the native cut and full composed frames.')
-  .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory &&
-    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialReview', 'startFrame', 'endFrame'].includes(key))),
-  'Editorial comparison uses a complete bounded sequence range, not individual Shot probes or partial retries.')
+  .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
+    Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialReview', 'startFrame', 'endFrame',
+      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback'])].includes(key))),
+  'Editorial comparison uses a bounded sequence range, not individual Shot probes or partial retries.')
   .refine(a => !a.continuous?.editorialReview || Boolean(a.continuous.editorialSequenceId &&
     a.candidateIds.length >= 2 && a.candidateIds[0] === a.setId && a.delivery !== 'geometry'),
   'Editorial review compares an exact appearance with the original and at least one candidate.')

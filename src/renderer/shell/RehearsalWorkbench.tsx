@@ -190,6 +190,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   } : undefined;
   const editorialObservation = workingSequence && currentProject && workingClock?.spans.some(span => span.shot.id === shot.id)
     ? { id: workingSequence.id, label: workingSequence.name, frameCount: exportFrameIndexAtOrAfter(workingClock.durationMs, currentProject.fps),
+      fps: currentProject.fps,
       reviewOccurrences: editorialReviewOccurrences(currentProject, shot.id),
       reviewTargets: (occurrenceId: string, frame: number, takeId: string | null, layerId?: string) =>
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }

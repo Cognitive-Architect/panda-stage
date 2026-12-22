@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
 import { editorialReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
@@ -127,7 +128,11 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
       ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
   });
   const service = new ExportService(renderer, new FileSystemService(directory), ff);
-  editorProjectStore.open(root, project);
+  // Round-trip through JSON so activeEditorialSequenceId is omitted (not an
+  // undefined own key), matching real project.json files loaded from disk.
+  const jsonProject = JSON.parse(JSON.stringify(project));
+  delete jsonProject.activeEditorialSequenceId;
+  editorProjectStore.open(root, ProjectSchema.parse(jsonProject));
   const before = editorProjectStore.getSnapshot()!;
   const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
     const current = editorProjectStore.getSnapshot();
@@ -257,7 +262,13 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     await observation.whenSettled(video.jobId);
     const blocked = (await run('job.status', { jobId: video.jobId })).data;
     expect(blocked).toMatchObject({ status: 'failed', playbackAvailable: false,
+      editorialSupport: {
+        blockedRanges: [expect.objectContaining({ startFrame: 3, endFrame: 7, reason: 'embedded-video', shotId: videoShotId })],
+        usableRanges: [{ startFrame: 2, endFrame: 2, containsTargetShot: true }],
+      },
       candidates: expect.arrayContaining([expect.objectContaining({ completedFrames: 0, error: expect.stringContaining('嵌入视频') })]) });
+    expect(blocked.candidates[0].error).toContain('F3–F7');
+    expect(blocked.candidates[0].error).not.toContain('F2');
     expect(editorProjectStore.getSnapshot()).toBe(before);
 
     // Five seconds across the native cut, with the selected key pose first.
@@ -315,3 +326,181 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     await rm(directory, { recursive: true, force: true });
   }
 }, 20_000);
+
+it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) across cuts with independent repeated occurrences', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-edit-120-'));
+  const root = path.join(directory, 'story.pandastage');
+  const source = buildProject();
+  const first = source.shots[0]!, secondId = randomUUID();
+  const assetId = randomUUID(), sequenceId = randomUUID(), firstTakeId = randomUUID(), altTakeId = randomUUID();
+  const appearances = [randomUUID(), randomUUID(), randomUUID()];
+  const png = encodeRgbaPng({ width: 2, height: 2, data: Buffer.alloc(16, 255) });
+  const wave = Buffer.alloc(44 + 48_000 * 2);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(48_000, 24); wave.writeUInt32LE(96_000, 28);
+  wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write('data', 36);
+  wave.writeUInt32LE(wave.length - 44, 40);
+  for (let i = 44; i < wave.length; i += 2) wave.writeInt16LE(6000 * Math.sin((i - 44) * Math.PI * 440 / 48_000), i);
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const image = { ...source.assets.find(asset => asset.id === IDS.assetBg)!, width: 2, height: 2,
+    relativePath: 'assets/item.png', sha256: hash(png) };
+  const layer = first.layers.find(item => item.id === IDS.layerAsset)!;
+  const motionTrack = (offsetX: number) => ({
+    tracks: [{ target: { kind: 'layer' as const, layerId: layer.id }, property: 'transform.offsetX' as const,
+      keys: [{ timeMs: 0, value: offsetX, interpolationToNext: 'linear' as const }] }],
+  });
+  const baseFirst = { ...first, durationMs: 3000, backgroundLayerId: null,
+    layers: [{ ...layer, x: 10, shotMotion: motionTrack(0) }],
+    dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  const altFirst = { ...baseFirst, layers: [{ ...layer, x: 10, shotMotion: motionTrack(5) }] };
+  const baseSecond = { ...first, id: secondId, name: '过渡镜', durationMs: 3000, backgroundLayerId: null,
+    layers: [{ ...layer, x: 20 }], dialogues: [], audioClips: [], timelineEvents: [], timelineMarkers: [] };
+  // Sequence: occ0=first[0..2000] (pinned altTakeId, x=15), occ1=second[0..2000, rate=2] (1000ms, x=20), occ2=first[500..2500] (active shot, x=10 -> candidate moves to x=50).
+  // Total = 5000ms = 120 frames at 24fps.
+  const project = ProjectSchema.parse({ ...source, characters: [], voiceProfiles: [], activeEditorialSequenceId: sequenceId,
+    shots: [baseFirst, baseSecond],
+    assets: [image, { id: assetId, kind: 'audio', name: '跨切声', relativePath: 'assets/cut.wav',
+      mimeType: 'audio/wav', durationMs: 1000, sha256: hash(wave) }],
+    shotTakes: [{ shotId: first.id, activeId: firstTakeId, takes: [
+      { id: firstTakeId, name: '主演法', overrides: [] },
+      { id: altTakeId, name: '锁定旧演法', overrides: shotTakeOverrides(baseFirst, altFirst) },
+    ] }],
+    editorialSequences: [{ id: sequenceId, name: '长序列', occurrences: [
+      { id: appearances[0], shotId: first.id, takeId: altTakeId, sourceInMs: 0, sourceOutMs: 2000 },
+      { id: appearances[1], shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
+      { id: appearances[2], shotId: first.id, sourceInMs: 500, sourceOutMs: 2500 },
+    ], audioMix: { clips: [{ id: randomUUID(), assetId, name: '跨切声', bus: 'effects',
+      startMs: 1800, endMs: 2800, offsetMs: 0, gain: 1 }] } }],
+  });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, image.relativePath), png);
+  await writeFile(path.join(root, 'assets/cut.wav'), wave);
+
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  let frozen: ExportLoadFormalRequest;
+  const renderedOrder: number[] = [];
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw new Error('Expected formal capture'); },
+    loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      renderedOrder.push(request.timeMs);
+      const mapped = mapProjectTime(frozen.project, request.timeMs);
+      const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
+      const data = new Uint8Array([evaluated.layers[0]!.x, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
+    },
+    cancelJob: () => true,
+  };
+  const ff = new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  });
+  const service = new ExportService(renderer, new FileSystemService(directory), ff);
+  // Round-trip through JSON so activeEditorialSequenceId is omitted (not an
+  // undefined own key), matching real project.json files loaded from disk.
+  const jsonProject = JSON.parse(JSON.stringify(project));
+  delete jsonProject.activeEditorialSequenceId;
+  editorProjectStore.open(root, ProjectSchema.parse(jsonProject));
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const set = (await run('rehearsal', { session, action: {
+      kind: 'start', goal: '仅改第二次出镜', expectedRevision: revision, shotIds: [first.id],
+      variants: [{ label: '二出场右移', operations: [{ name: 'layer.keyframe', shotId: first.id, layerId: layer.id,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 40 } } }] }],
+    } })).data;
+    const base = { kind: 'observe', setId: set.setId, shotId: first.id, expectedRevision: revision,
+      candidateIds: [set.setId, set.candidates[0].id], output: { width: 2, height: 2 } };
+    await expect(run('rehearsal', { session, action: { ...base, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, projectTimeline: true, startFrame: 0, endFrame: 10 } } })).rejects.toThrow();
+    await expect(run('rehearsal', { session, action: { ...base, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 120 } } })).rejects.toThrow();
+
+    // 24-frame baseline over the cut (frames 60..83) for exact parity with 3s/5s runs.
+    const baseline24 = { ...base, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, startFrame: 60, endFrame: 83 } };
+    expect((await run('rehearsal', { session, action: baseline24 })).ok).toBe(true);
+    await observation.whenSettled(baseline24.jobId);
+    const base24Result = (await run('job.status', { jobId: baseline24.jobId })).data;
+    expect(base24Result.status).toBe('completed');
+
+    // 3s (72 frames) across cuts, centered around cut 2 into the 2nd appearance of first.id.
+    renderedOrder.length = 0;
+    const threeSec = { ...base, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, startFrame: 24, endFrame: 95, priorityFrames: [73], previewInitialPlayback: true } };
+    expect((await run('rehearsal', { session, action: threeSec })).ok).toBe(true);
+    await observation.whenSettled(threeSec.jobId);
+    const threeResult = (await run('job.status', { jobId: threeSec.jobId })).data;
+    expect(threeResult, threeResult.candidates[0]?.error).toMatchObject({ status: 'completed', playbackAvailable: true,
+      priorityFramesReady: true, candidates: [{ completedFrames: 72 }, { completedFrames: 72 }] });
+    expect(renderedOrder[0]).toBe(3041);
+    const xAt = async (frame: { path: string }) => decodeRgbaPng(await readFile(frame.path)).data[0];
+    // Overlapping frames 60..83 in 3s match the 24-frame baseline identically.
+    expect(await Promise.all(threeResult.candidates[1].frames.slice(36, 60).map(xAt)))
+      .toEqual(await Promise.all(base24Result.candidates[1].frames.map(xAt)));
+    expect(threeResult.candidates[1].frames.slice(36, 60).map((f: { editorial: unknown }) => f.editorial))
+      .toEqual(base24Result.candidates[1].frames.map((f: { editorial: unknown }) => f.editorial));
+
+    // 5s (120 frames) covering both appearances + cut transitions + rate=2 middle occurrence.
+    const fiveSec = { ...base, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [72], previewInitialPlayback: true } };
+    expect((await run('rehearsal', { session, action: fiveSec })).ok).toBe(true);
+    await observation.whenSettled(fiveSec.jobId);
+    const fiveResult = (await run('job.status', { jobId: fiveSec.jobId })).data;
+    expect(fiveResult, fiveResult.candidates[0]?.error).toMatchObject({ status: 'completed', playbackAvailable: true,
+      priorityFramesReady: true, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    const [original, edited] = fiveResult.candidates;
+    // First appearance (frames 0..47) pinned to altTakeId stays x=15; middle (48..71) stays x=20; 2nd appearance (72..119) changes to x=50.
+    expect(await xAt(original.frames[0])).toBe(15);
+    expect(await xAt(original.frames[48])).toBe(20);
+    expect(await xAt(original.frames[72])).toBe(10);
+    expect(await xAt(edited.frames[0])).toBe(15);
+    expect(await xAt(edited.frames[48])).toBe(20);
+    expect(await xAt(edited.frames[72])).toBe(50);
+    expect(await xAt(edited.frames[119])).toBe(50);
+    expect(edited.frames[0].editorial.occurrenceId).toBe(appearances[0]);
+    expect(edited.frames[48].editorial.occurrenceId).toBe(appearances[1]);
+    expect(edited.frames[72].editorial.occurrenceId).toBe(appearances[2]);
+    // Overlapping frames 60..83 in 5s match the 24-frame baseline identically.
+    expect(await Promise.all(edited.frames.slice(60, 84).map(xAt)))
+      .toEqual(await Promise.all(base24Result.candidates[1].frames.map(xAt)));
+    // Sound spans 1800..2800ms inside the 5s window.
+    expect((await ff.probeAudioFile(edited.audioPath)).durationSeconds).toBeCloseTo(5, 2);
+    // Tail (< 5s): end at frame 119 starting from frame 60 (60 frames = 2.5s, overlaps audio 2500..2800ms).
+    const shortTail = { ...base, jobId: randomUUID(),
+      continuous: { editorialSequenceId: sequenceId, startFrame: 60, endFrame: 119, previewInitialPlayback: true } };
+    expect((await run('rehearsal', { session, action: shortTail })).ok).toBe(true);
+    await observation.whenSettled(shortTail.jobId);
+    const shortResult = (await run('job.status', { jobId: shortTail.jobId })).data;
+    expect(shortResult, shortResult.candidates[0]?.error).toMatchObject({ status: 'completed', playbackAvailable: true,
+      progress: { firstAudiblePlayableMs: expect.any(Number) },
+      candidates: [{ completedFrames: 60 }, { completedFrames: 60 }] });
+    expect((await ff.probeAudioFile(shortResult.candidates[1].audioPath)).durationSeconds).toBeCloseTo(60 / 24, 2);
+  } finally {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);

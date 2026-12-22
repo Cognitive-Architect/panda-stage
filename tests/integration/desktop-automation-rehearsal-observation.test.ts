@@ -528,8 +528,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ available: [{ startFrame: 27, endFrame: 27 }],
         missing: [{ startFrame: 20, endFrame: 26 }, { startFrame: 28, endFrame: 34 }] })) } });
     expect(prefix).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false,
-      progress: { firstPlayableMs: expect.any(Number) },
+      progress: testAudio ? { firstPlayableMs: expect.any(Number), firstAudiblePlayableMs: expect.any(Number) }
+        : { firstPlayableMs: expect.any(Number) },
       prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 20 + i), prefixPlaybackPath: expect.any(String) } });
+    if (!testAudio) {
+      if (!prefix?.ok) throw new Error('Expected prefix status.');
+      expect((prefix.data as { progress: Record<string, unknown> }).progress).not.toHaveProperty('firstAudiblePlayableMs');
+    }
     expect(openedPrefix).toMatchObject({ ok: true, data: { playbackPath: expect.any(String) } });
     if (!openedPrefix?.ok) throw new Error('The playable prefix was not available during capture.');
     const initialPlayer = await readFile(openedPrefix.data.playbackPath as string, 'utf8');
@@ -577,8 +582,15 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       priorityFrames: [27], priorityFramesReady: true,
       progress: { projectionBuilds: 4, projectionReuses: testAudio ? 8 : 12,
         firstReadableFrameMs: expect.any(Number), prioritiesReadableMs: expect.any(Number),
-        firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number), settledMs: expect.any(Number) },
+        firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number), settledMs: expect.any(Number),
+        ...(testAudio && { firstAudiblePlayableMs: expect.any(Number) }) },
     });
+    if (!testAudio) expect(priorityResult.progress).not.toHaveProperty('firstAudiblePlayableMs');
+    expect(observation.controls(prioritized.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
+    expect(observation.controls(prioritized.jobId, root, session, revision, 'open')).toMatchObject({ ok: true });
+    const reopened = (await run('job.status', { jobId: prioritized.jobId })).data;
+    expect(reopened.progress.reopenedAtMs).toEqual(expect.any(Number));
+    expect(reopened.progress.reopenedAtMs).toBeGreaterThanOrEqual(reopened.progress.fullReadyMs);
     const readiness = priorityResult.progress;
     expect([readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
       readiness.fullReadyMs, readiness.settledMs]).toEqual([
