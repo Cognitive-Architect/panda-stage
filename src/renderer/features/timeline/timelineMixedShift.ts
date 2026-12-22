@@ -12,6 +12,7 @@ import {
   type CrossTypeBatchShiftPlan,
   type DiscretePropertyKeyMovePlan,
   type Project,
+  type AudioClip,
   type SharedAudioClipPolicy,
   type TimelineClipRef,
 } from '../../../domain';
@@ -301,6 +302,12 @@ function materializeMixedShift(project: Project, plan: MixedTimelineShiftPlan,
   return next;
 }
 
+export interface MiddleBeatSoundWindow {
+  startMs: number; endMs: number;
+  /** Actual candidate clips, not an immediate original-source snippet. */
+  clips: AudioClip[];
+}
+
 /** Narrow creator-facing preview: exact selected middle poses and optional effects only.
  * The ordinary mixed shift remains unchanged for deliberate reordering. */
 export function previewMiddleBeat(project: Project, shotId: string, items: readonly TimelineTimeSelectionRef[],
@@ -352,7 +359,24 @@ export function previewMiddleBeat(project: Project, shotId: string, items: reado
       beforeEndMs: before.endMs, endMs: after.endMs,
       overlaps: next.dialogues.filter(line => overlap(line, after) > overlap(line, before)).map(line => line.text) };
   });
-  return { project: shifted, plan, fixed, sound,
+  // Compare every candidate against the same authored reference clock.
+  // Distant endpoint poses use a bounded lead-in to the original sound,
+  // never a moving window anchored to the shifted sound.
+  let soundWindow: MiddleBeatSoundWindow | undefined;
+  if (sound.length) {
+    const originalSoundMs = Math.min(...sound.map(row => row.fromMs));
+    const referenceMs = Math.min(...fixed.map(row => row.atMs), ...moves.map(row => row.key.timeMs), originalSoundMs);
+    const startMs = Math.max(0, referenceMs, originalSoundMs - 750);
+    const endMs = Math.min(next.durationMs, startMs + 1800);
+    const clips = next.audioClips.filter(clip => plan.standaloneAudioClipIds.includes(clip.id));
+    // Do not hide a changed timing by clipping off its lead silence, or
+    // audition just an inaudible fragment of a late candidate.
+    const fits = clips.every(clip => clip.startMs >= startMs &&
+      Math.min(clip.endMs, clip.startMs + 1000) <= endMs) &&
+      moves.every(move => move.toTimeMs >= startMs && move.toTimeMs < endMs);
+    if (fits && endMs > startMs && clips.length) soundWindow = { startMs, endMs, clips };
+  }
+  return { project: shifted, plan, fixed, sound, soundWindow,
     impactStartMs: Math.min(...fixed.map(row => row.atMs), ...sound.map(row => Math.min(row.fromMs, row.toMs))),
     impactEndMs: Math.max(...fixed.map(row => row.atMs), ...sound.map(row => Math.max(row.beforeEndMs, row.endMs))) };
 }

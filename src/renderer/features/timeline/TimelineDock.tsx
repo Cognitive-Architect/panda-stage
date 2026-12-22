@@ -557,16 +557,24 @@ export function TimelineDock({
     return () => { observer.disconnect(); };
   }, [panelVisible, hasShot, ui.expanded, currentShotId]);
 
-  const waveformCandidates = panelVisible ? shot?.audioClips.filter(clip => visibleMedia.has(clip.role) &&
-    projectWaveformViewport(clip, pixelsPerMs, ui.scrollPx, viewportWidth, laneLabelWidth)) ?? [] : [];
+  // Selected sound effects stay in the bounded waveform window while
+  // working on the middle pose even after the viewport scrolls.
+  const middleSoundIds = new Set(batchTimeOpen ? batchTimeSelection?.flatMap(row =>
+    row.kind === 'clip' && row.clipKind === 'sfx' ? [row.clipId] : []) : []);
+  const waveformCandidates = panelVisible ? [...(shot?.audioClips.filter(clip => middleSoundIds.has(clip.id)) ?? []),
+    ...(shot?.audioClips.filter(clip => !middleSoundIds.has(clip.id) && visibleMedia.has(clip.role) &&
+      projectWaveformViewport(clip, pixelsPerMs, ui.scrollPx, viewportWidth, laneLabelWidth)) ?? [])] : [];
   const timelineAudio = useTimelineAudio(currentShotId, focusedAudio, panelVisible && ui.expanded && !productPreviewOpen, waveformCandidates);
+  useLayoutEffect(() => {
+    if (!scrubAudio || productPreviewOpen || playbackActive || !panelVisible || !ui.expanded || !batchTimeOpen) timelineAudio.stopCandidateAudition();
+  }, [scrubAudio, productPreviewOpen, playbackActive, panelVisible, ui.expanded, batchTimeOpen, timelineAudio.stopCandidateAudition]);
   useLayoutEffect(() => {
     if (!auditionStopRef) return;
     const samples = timelineAudio.samples;
-    const stop = () => { samples?.stop(); lastAudition.current = null; };
+    const stop = () => { samples?.stop(); timelineAudio.stopCandidateAudition(); lastAudition.current = null; };
     auditionStopRef.current = stop;
     return () => { if (auditionStopRef.current === stop) auditionStopRef.current = null; stop(); };
-  }, [auditionStopRef, timelineAudio.samples]);
+  }, [auditionStopRef, timelineAudio.samples, timelineAudio.stopCandidateAudition]);
 
   const waveformFor = (clip: ProjectAudioClip): React.ReactNode => {
     const result = timelineAudio.waveform(clip);
@@ -1386,21 +1394,15 @@ export function TimelineDock({
           project={snapshot.project}
           shot={shot}
           timeSelection={batchTimeSelection}
-          auditionMiddleSound={(clipId, atMs) => {
+          auditionMiddleSound={window => {
             if (!scrubAudio || productPreviewOpen || playbackActive) return false;
-            const clip = shot.audioClips.find(row => row.id === clipId);
-            const lease = clip && timelineAudio.waveform(clip);
-            if (lease?.status !== 'ready') return false;
-            void lease.samples.audition(atMs).catch(() => undefined);
-            return true;
+            const rows = window.clips.flatMap(candidate => {
+              const source = shot.audioClips.find(row => row.id === candidate.id);
+              return source ? [{ source, candidate }] : [];
+            });
+            return timelineAudio.auditionCandidate(window, rows);
           }}
-          stopMiddleSound={() => {
-            for (const item of batchTimeSelection ?? []) if (item.kind === 'clip' && item.clipKind === 'sfx') {
-              const clip = shot.audioClips.find(row => row.id === item.clipId);
-              const lease = clip && timelineAudio.waveform(clip);
-              if (lease?.status === 'ready') lease.samples.stop();
-            }
-          }}
+          stopMiddleSound={timelineAudio.stopCandidateAudition}
           suspended={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded}
           onClose={() => {
             setBatchTimeOpen(false);

@@ -1,10 +1,11 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { AudioClip } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
   isAudioWorkingSetCapacityError,
   ProductPreviewAudioTransport,
   type EditorAudioClipSamples,
+  type EditorAuditionWindow,
 } from '../../shell/productPreviewAudio';
 import { planWaveformLeases } from './waveformLeasePolicy';
 
@@ -21,6 +22,12 @@ type WaveformLease = { controller: AbortController; read?: TimelineWaveformRead 
 export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefined, enabled: boolean,
   visible: readonly AudioClip[] = []) {
   const transport = useRef<ProductPreviewAudioTransport | null>(null);
+  const candidateAudition = useRef<AbortController | undefined>(undefined);
+  const stopCandidateAudition = useCallback(() => {
+    candidateAudition.current?.abort();
+    candidateAudition.current = undefined;
+  }, []);
+
   const leases = useRef(new Map<string, WaveformLease>());
   const failures = useRef(new Set<string>());
   const plannedKeys = useRef<string | null>(null);
@@ -47,13 +54,14 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     const owner = new ProductPreviewAudioTransport();
     transport.current = owner;
     return () => {
+      stopCandidateAudition();
       for (const lease of leases.current.values()) lease.controller.abort();
       leases.current.clear();
       failures.current.clear();
       transport.current = null;
       owner.dispose();
     };
-  }, [enabled, instance, shotId]);
+  }, [enabled, instance, shotId, stopCandidateAudition]);
 
   useLayoutEffect(() => {
     const owner = transport.current;
@@ -123,9 +131,25 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     return leases.current.get(key)?.read ??
       (failures.current.has(key) ? { status: 'unavailable', samples: null } : undefined);
   };
+  const auditionCandidate = (window: EditorAuditionWindow, rows: readonly { source: AudioClip; candidate: AudioClip }[]) => {
+    stopCandidateAudition();
+    const owner = transport.current;
+    if (!enabled || !owner) return false;
+    const entries = rows.flatMap(({ source, candidate }) => {
+      const lease = waveform(source);
+      return lease?.status === 'ready' ? [{ samples: lease.samples, clip: candidate }] : [];
+    });
+    if (!entries.length) return false;
+    const controller = new AbortController();
+    candidateAudition.current = controller;
+    void owner.auditionEditorWindow(entries, window, controller.signal).catch(() => undefined);
+    return true;
+  };
   const selected = clip ? waveform(clip) : undefined;
   return {
     waveform,
+    auditionCandidate,
+    stopCandidateAudition,
     samples: selected?.status === 'ready' ? selected.samples : null,
     status: selected?.status ?? null,
     leaseCount: leases.current.size,
