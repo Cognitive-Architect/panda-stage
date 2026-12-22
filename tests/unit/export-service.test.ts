@@ -1023,6 +1023,50 @@ describe('ExportService', () => {
       await matchedJob.completion.catch(() => undefined);
       clearTimeout(timer2);
       expect(prepareStartedBeforeStagingResolved).toBe(false);
+
+      // An edition marker alone must not defer Chromium when audio is disabled.
+      const editionDir = path.join(cacheRoot, 'edition');
+      await mkdir(editionDir, { recursive: true });
+      await rm(framesDir, { recursive: true, force: true });
+      await writeFile(path.join(editionDir, 'silent.track'), 'cached edition');
+      await writeFile(path.join(editionDir, 'silent.json'), JSON.stringify({
+        key: `mp4-${'a'.repeat(64)}-${attemptId}`,
+        digest: '2'.repeat(64),
+        size: 14,
+      }));
+      const silentInput = {
+        ...input,
+        candidate: {
+          ...input.candidate,
+          renderSettings: { ...input.candidate.renderSettings, audio: false },
+        },
+      } as unknown as FrozenExportInput;
+      prepareStartedBeforeStagingResolved = false;
+      stagingResolved = false;
+      const silentGate = new Promise<void>(resolve => { releaseStaging = () => { stagingResolved = true; resolve(); }; });
+      fs.createJobDirectory = async jobId => {
+        await silentGate;
+        return baseCreate(jobId);
+      };
+      const silentJob = new ExportService(renderer, fs, adapter, visual).startFormalExport(silentInput, async () => undefined);
+      const timer3 = setTimeout(() => releaseStaging(), 200);
+      await silentJob.completion.catch(() => undefined);
+      clearTimeout(timer3);
+      expect(prepareStartedBeforeStagingResolved).toBe(true);
+
+      // The same edition marker defers Chromium when audio is enabled.
+      prepareStartedBeforeStagingResolved = false;
+      stagingResolved = false;
+      const editionAudioGate = new Promise<void>(resolve => { releaseStaging = () => { stagingResolved = true; resolve(); }; });
+      fs.createJobDirectory = async jobId => {
+        await editionAudioGate;
+        return baseCreate(jobId);
+      };
+      const editionAudioJob = new ExportService(renderer, fs, adapter, visual).startFormalExport(input, async () => undefined);
+      const timer4 = setTimeout(() => releaseStaging(), 200);
+      await editionAudioJob.completion.catch(() => undefined);
+      clearTimeout(timer4);
+      expect(prepareStartedBeforeStagingResolved).toBe(false);
     } finally {
       await rm(cacheRoot, { recursive: true, force: true });
     }

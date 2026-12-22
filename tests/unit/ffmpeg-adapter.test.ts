@@ -247,6 +247,26 @@ describe('FFmpegAdapter', () => {
     expect(runner.calls).toHaveLength(4);
   });
 
+  it('does not cache missing encoder results so repeat failures preserve diagnostics', async () => {
+    const exe = path.join(temporaryRoot, 'ffmpeg-no-aac.exe');
+    await writeFile(exe, 'no-aac');
+    const encoders = {
+      code: 0, signal: null,
+      stdout: ' V..... libx264 H.264 encoder\n', stderr: 'missing-aac-stderr',
+    };
+    const runner = new FakeRunner([VERSION_RESULT, encoders, VERSION_RESULT, encoders]);
+    const adapter = new FFmpegAdapter({ ffmpegPath: exe, runner });
+    await expect(adapter.validateAudioMuxExecutable()).rejects.toMatchObject({
+      code: 'ENCODER_UNAVAILABLE',
+      diagnostics: expect.objectContaining({ exitCode: 0, stderr: 'missing-aac-stderr' }),
+    });
+    await expect(adapter.validateAudioMuxExecutable()).rejects.toMatchObject({
+      code: 'ENCODER_UNAVAILABLE',
+      diagnostics: expect.objectContaining({ exitCode: 0, stderr: 'missing-aac-stderr' }),
+    });
+    expect(runner.calls).toHaveLength(4);
+  });
+
   describe('hardware H.264 selection', () => {
     const options = { width: 1280, height: 720, fps: 24, videoBitrateKbps: 2000 };
     const encoded: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };

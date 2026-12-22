@@ -11,7 +11,7 @@ import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { ExportCacheAction } from '../../shared/export-cache';
-import { openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
+import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
@@ -1603,11 +1603,13 @@ export class ExportService {
       const rgbaFrameBytes = settings.width * settings.height * 4;
       const hasVideoMedia = input.media.some(entry => entry.kind === 'video');
       const solidClear = 'transparent' in settings && !settings.transparent && !settings.background;
-      const mayProbeHardware = Boolean(hardwarePreference && !gif && !webmAlpha && !hasVideoMedia &&
+      const mayProbeHardware = Boolean(hardwarePreference && !hasVideoMedia &&
         this.supportsRawFrames(settings) && 'format' in settings && settings.format === 'mp4' &&
-        'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined);
-      // Defer Chromium only when an existing cached edition or track marker
-      // actually matches this export's visual and encoder identity.
+        'videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined && adapter.probeRawH264Encoder);
+      const wantsEdition = !idle && !('audio' in settings && !settings.audio);
+      // Defer Chromium when a matching track marker exists, or (for non-idle
+      // audio MP4 exports) an edition marker matches this picture key (mixKey
+      // is only known after audio preparation).
       let deferRenderer = false;
       if (this.visualIntermediate?.active && !this.renderer.directTargetOutput && !input.candidate.stageSize &&
           !hasVideoMedia && !mayProbeHardware && process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
@@ -1615,7 +1617,7 @@ export class ExportService {
         const checkpointDir = this.visualIntermediate.checkpointDirectory;
         const [frameMarker, editionMarker] = await Promise.all([
           EncodedExportCheckpoint.inspect(checkpointDir),
-          EncodedExportCheckpoint.inspect(path.join(path.dirname(checkpointDir), 'edition')),
+          wantsEdition ? inspectEditionPictureMarker(path.dirname(checkpointDir)) : Promise.resolve(undefined),
         ]);
         if (frameMarker || editionMarker) {
           const visual = frozenVisualInputs(input, range?.shots ?? project.shots, this.visualIntermediate.subtitleEnvironment);
@@ -1628,7 +1630,7 @@ export class ExportService {
             );
             deferRenderer = Boolean(
               frameMarker?.key === encodedTrackKey(attemptId, encoder) ||
-              (editionMarker?.key.startsWith('mp4-') && editionMarker.key.endsWith('-' + attemptId)),
+              (wantsEdition && matchesEditionPictureKey(editionMarker?.key, attemptId)),
             );
           }
         }

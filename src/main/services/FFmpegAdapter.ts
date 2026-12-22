@@ -413,8 +413,15 @@ export class FFmpegAdapter {
       throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
     }
     const identity = await this.getResumeEncoderIdentity();
+    if (signal?.aborted) {
+      throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+    }
     if (identity && this.validatedMp4Capabilities?.identity === identity) {
-      return this.validatedMp4Capabilities;
+      return {
+        versionLine: this.validatedMp4Capabilities.versionLine,
+        hasLibx264: true as const,
+        hasAac: true as const,
+      };
     }
     const versionLine = await this.getVersion(signal);
     const args = ['-hide_banner', '-encoders'];
@@ -442,22 +449,26 @@ export class FFmpegAdapter {
         },
       );
     }
-    const capabilities = {
+    const hasLibx264 = /\blibx264\b/u.test(encoderOutput);
+    const hasAac = /^\s*A\S*\s+aac\s/imu.test(encoderOutput);
+    if (identity && hasLibx264 && hasAac) {
+      const postIdentity = await this.getResumeEncoderIdentity();
+      if (postIdentity === identity) {
+        this.validatedMp4Capabilities = {
+          identity,
+          versionLine,
+          hasLibx264: true,
+          hasAac: true,
+        };
+      }
+    }
+    return {
       versionLine,
       args,
       result,
-      hasLibx264: /\blibx264\b/u.test(encoderOutput),
-      hasAac: /^\s*A\S*\s+aac\s/imu.test(encoderOutput),
+      hasLibx264,
+      hasAac,
     };
-    if (identity) {
-      this.validatedMp4Capabilities = {
-        identity,
-        versionLine: capabilities.versionLine,
-        hasLibx264: capabilities.hasLibx264,
-        hasAac: capabilities.hasAac,
-      };
-    }
-    return capabilities;
   }
 
   async validateExecutable(signal?: AbortSignal): Promise<FFmpegValidationResult> {
@@ -468,12 +479,10 @@ export class FFmpegAdapter {
         '当前 FFmpeg 不包含 libx264，无法生成符合要求的 H.264 视频。',
         {
           executable: this.ffmpegPath,
-          args: 'args' in capabilities ? capabilities.args : ['-hide_banner', '-encoders'],
-          ...('result' in capabilities ? {
-            exitCode: capabilities.result.code,
-            signal: capabilities.result.signal,
-            stderr: technicalTail(capabilities.result.stderr),
-          } : {}),
+          args: capabilities.args,
+          exitCode: capabilities.result.code,
+          signal: capabilities.result.signal,
+          stderr: technicalTail(capabilities.result.stderr),
         },
       );
     }
@@ -505,12 +514,10 @@ export class FFmpegAdapter {
         '当前 FFmpeg 不包含 AAC 编码器，无法合成带声音的视频。',
         {
           executable: this.ffmpegPath,
-          args: 'args' in capabilities ? capabilities.args : ['-hide_banner', '-encoders'],
-          ...('result' in capabilities ? {
-            exitCode: capabilities.result.code,
-            signal: capabilities.result.signal,
-            stderr: technicalTail(capabilities.result.stderr),
-          } : {}),
+          args: capabilities.args,
+          exitCode: capabilities.result.code,
+          signal: capabilities.result.signal,
+          stderr: technicalTail(capabilities.result.stderr),
         },
       );
     }

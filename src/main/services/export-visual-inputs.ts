@@ -55,10 +55,22 @@ export function shotVisualCommon(
   candidate: FrozenExportInput['candidate'],
   visual: Extract<ReturnType<typeof visualManifest>, { common: string }>,
   shot: Shot,
-  visualShot: Shot,
 ): string | undefined {
   const { project } = candidate;
   if (editorialSequence(project)) return undefined;
+  // collectExportPreparationMedia omits skin mouthOpen overrides and silent
+  // audioDurationMode talking-animation frames; stay conservative in those cases.
+  const charactersById = new Map(project.characters.map(character => [character.id, character]));
+  if (shot.layers.some(layer => {
+    if (layer.source.kind !== 'character') return false;
+    const character = charactersById.get(layer.source.characterId);
+    return Boolean(character && 'skins' in character && character.skins?.length);
+  })) {
+    return undefined;
+  }
+  if (shot.dialogues.some(dialogue => !dialogue.audioClipId && Boolean(dialogue.audioDurationMode) && !dialogue.autoSpeechDisabled)) {
+    return undefined;
+  }
   const sources = collectExportPreparationMedia({ ...project, shots: [shot] }, undefined, undefined, []);
   const shotImageIds = new Set<string>();
   for (const entry of sources) {
@@ -73,7 +85,7 @@ export function shotVisualCommon(
   const assetsById = new Map(project.assets.map(asset => [asset.id, asset]));
   const shotAssets = sortedIds.map(id => assetsById.get(id)).filter(Boolean);
   const shotImages = sortedIds.map(id => [id, visual.images.get(id)!] as const);
-  const hasDialogue = visualShot.dialogues.length > 0;
+  const hasDialogue = shot.dialogues.length > 0;
   return digest([
     'shot-visual-inputs-v1', visualCatalog(project), candidate.cameraMode,
     hasDialogue ? visual.fontSession : null,

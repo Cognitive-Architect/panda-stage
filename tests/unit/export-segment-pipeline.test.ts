@@ -194,3 +194,124 @@ it('reuses shot-aligned and complex-shot segments when exporting a 5s cross-cut 
   expect(rangeEdited[1]!.cacheKey).not.toBe(range[1]!.cacheKey);
   expect(rangeEdited[2]!.cacheKey).toBe(range[2]!.cacheKey);
 });
+
+it('absorbs a 1-2 frame bucket stub into its same-shot neighbor so aligned sibling segments keep closed-b3 reuse', async () => {
+  const base = buildProject();
+  const shot1Id = randomUUID();
+  const shot2Id = randomUUID();
+  const project = ProjectSchema.parse({
+    ...base,
+    shots: [
+      { ...base.shots[0]!, id: shot1Id, durationMs: 6000 },
+      { ...base.shots[0]!, id: shot2Id, durationMs: 4084 },
+    ],
+  });
+  const renderSettings = configureFormalOutput({
+    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
+  }, 'mp4');
+  const buildCandidate = (scope?: { kind: 'range'; startMs: number; endMs: number }) => {
+    const selectedShots = scope ? resolveExportScope(project, scope).shots : project.shots;
+    const sources = collectExportPreparationMedia({ ...project, shots: selectedShots }, undefined, undefined, []);
+    return {
+      project, projectId: project.id, projectRoot: 'C:\\proj', cameraMode: 'static' as const,
+      dirtyAtCapture: false, renderSettings,
+      mediaManifest: sources.map(({ asset }) => ({
+        assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
+        contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
+        mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
+        byteLength: 100, usages: [],
+      })),
+      ...(scope ? { scope } : {}),
+    };
+  };
+  const plan = async (scope?: { kind: 'range'; startMs: number; endMs: number }) => {
+    const candidate = buildCandidate(scope);
+    const shots = scope ? resolveExportScope(project, scope).shots : project.shots;
+    const frames = scope ? [...iterateScopedExportFrames(project, scope, 24)] : [...iterateFormalProjectFrameSchedule(project, 24)];
+    return planShotSegments(
+      candidate as never, visualManifest(candidate as never, shots, 'font-session-1'),
+      frames, frames.length, 'renderer-1', 'encoder-1', true,
+    );
+  };
+  const full = await plan();
+  const alignedRange = await plan({ kind: 'range', startMs: 1500, endMs: 10084 });
+  const leadingStubRange = await plan({ kind: 'range', startMs: 1958, endMs: 6958 });
+  expect(full).toBeDefined();
+  expect(alignedRange).toBeDefined();
+  expect(leadingStubRange).toBeDefined();
+  expect(alignedRange!.every(chunk => chunk.count >= 3)).toBe(true);
+  expect(leadingStubRange!.every(chunk => chunk.count >= 3)).toBe(true);
+  expect(alignedRange!.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 4000)?.cacheKey)
+    .toBe(full!.find(chunk => chunk.shotId === shot1Id && chunk.localStartMs === 4000)?.cacheKey);
+  expect(alignedRange!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey)
+    .toBe(full!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 0)?.cacheKey);
+  expect(alignedRange!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 2000)?.cacheKey)
+    .toBe(full!.find(chunk => chunk.shotId === shot2Id && chunk.localStartMs === 2000)?.cacheKey);
+});
+
+it('falls back to scope-wide visual identity when a shot uses a silent audioDurationMode dialogue', async () => {
+  const base = buildProject();
+  const extraImageId = randomUUID();
+  const shot1Id = randomUUID();
+  const project = ProjectSchema.parse({
+    ...base,
+    assets: [
+      ...base.assets,
+      {
+        id: extraImageId, kind: 'image', name: 'extra.png', relativePath: 'assets/extra.png',
+        mimeType: 'image/png', sha256: 'd'.repeat(64), width: 64, height: 64, usage: 'uncategorized', keywords: [],
+      },
+    ],
+    shots: [
+      {
+        ...base.shots[0]!, id: shot1Id, durationMs: 4000,
+        layers: base.shots[0]!.layers.map((layer, idx) => idx === 1 ? { ...layer, visualEffects: { blend: 'normal', blur: 1, glow: { radius: 0, color: '#fff4ad' }, outline: { radius: 0, color: '#000000' }, feather: 0 } } : layer),
+        dialogues: [
+          { id: randomUUID(), text: '无声自动口型', startMs: 0, endMs: 2500, subtitleStyleId: IDS.subtitle,
+            characterId: IDS.character, voiceProfileId: IDS.voiceProfile, audioDurationMode: 'manual' },
+        ],
+      },
+      {
+        ...base.shots[0]!, id: randomUUID(), durationMs: 4000,
+        layers: [
+          ...base.shots[0]!.layers,
+          { ...base.shots[0]!.layers[0]!, id: randomUUID(), name: 'Extra', source: { kind: 'asset', assetId: extraImageId }, zIndex: 9 },
+        ],
+      },
+    ],
+  });
+  const renderSettings = configureFormalOutput({
+    ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24, quality: 'standard', videoBitrateKbps: 4800,
+  }, 'mp4');
+  const buildCandidate = (scope?: { kind: 'range'; startMs: number; endMs: number }) => {
+    const selectedShots = scope ? resolveExportScope(project, scope).shots : project.shots;
+    const sources = collectExportPreparationMedia({ ...project, shots: selectedShots }, undefined, undefined, []);
+    return {
+      project, projectId: project.id, projectRoot: 'C:\\proj', cameraMode: 'static' as const,
+      dirtyAtCapture: false, renderSettings,
+      mediaManifest: sources.map(({ asset }) => ({
+        assetId: asset.id, kind: asset.kind, sourceRelativePath: asset.relativePath,
+        contentHandleId: randomUUID(), contentRelativePath: asset.relativePath,
+        mimeType: asset.mimeType, sha256: asset.sha256 ?? createHash('sha256').update(asset.id).digest('hex'),
+        byteLength: 100, usages: [],
+      })),
+      ...(scope ? { scope } : {}),
+    };
+  };
+  const fullCandidate = buildCandidate();
+  const fullFrames = [...iterateFormalProjectFrameSchedule(project, 24)];
+  const full = await planShotSegments(
+    fullCandidate as never, visualManifest(fullCandidate as never, project.shots, 'font-session-1'),
+    fullFrames, fullFrames.length, 'renderer-1', 'encoder-1', true,
+  );
+  const scope = { kind: 'range' as const, startMs: 0, endMs: 4000 };
+  const rangeCandidate = buildCandidate(scope);
+  const rangeShots = resolveExportScope(project, scope).shots;
+  const rangeFrames = [...iterateScopedExportFrames(project, scope, 24)];
+  const range = await planShotSegments(
+    rangeCandidate as never, visualManifest(rangeCandidate as never, rangeShots, 'font-session-1'),
+    rangeFrames, rangeFrames.length, 'renderer-1', 'encoder-1', true,
+  );
+  // Silent audioDurationMode dialogues fall back conservatively to visual.common (different across full vs range).
+  expect(range![0]!.cacheKey).not.toBe(full![0]!.cacheKey);
+});
