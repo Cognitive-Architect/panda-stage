@@ -16,10 +16,12 @@ it('requires an explicit repeated occurrence, previews it without writes, and ac
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
   const f=buildLegPairFixture();
   const target=f.project.characters.find((row):row is AdaptivePartsCharacter=>row.id===f.characterId && row.mode==='adaptive-parts')!;
-  const sourceId=crypto.randomUUID(),actionId=crypto.randomUUID(),voiceId=crypto.randomUUID();
+  const sourceId=crypto.randomUUID(),actionId=crypto.randomUUID(),otherActionId=crypto.randomUUID(),voiceId=crypto.randomUUID();
   const source:AdaptivePartsCharacter={...target,id:sourceId,name:'借动作源',defaultVoiceProfileId:voiceId,actions:[{
     id:actionId,name:'行走',kind:'layered',tracks:[{partId:f.partIds[0]!,property:'transform.rotationDeg',
-      keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:500,value:30,interpolationToNext:'linear'}]}]}]};
+      keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:500,value:30,interpolationToNext:'linear'}]}]},
+    {id:otherActionId,name:'停步',kind:'layered',tracks:[{partId:f.partIds[0]!,property:'transform.rotationDeg',
+      keys:[{timeMs:0,value:30,interpolationToNext:'linear'},{timeMs:500,value:0,interpolationToNext:'linear'}]}]}]};
   const sequenceId=crypto.randomUUID(),a=crypto.randomUUID(),b=crypto.randomUUID();
   const project=ProjectSchema.parse({...f.project,characters:[...f.project.characters,source],
     voiceProfiles:[...f.project.voiceProfiles,{...f.project.voiceProfiles[0]!,id:voiceId,characterId:sourceId}],
@@ -78,6 +80,20 @@ it('requires an explicit repeated occurrence, previews it without writes, and ac
     await act(async()=>find('预览映射').click());
     expect(sourceCount()).toBe(0);
     expect(preview).toHaveBeenLastCalledWith(null);
+    // #2026/19: changing the borrowed action (or remounting the tool) does
+    // not change the still-invalid destination choice.
+    for(const choice of ['',actionId,otherActionId,actionId]){
+      await select(host.querySelector('select')!,choice ? `${sourceId}:${choice}` : '');
+      if(!choice) continue;
+      expect(find('预览映射').disabled).toBe(true);
+      expect(host.textContent).toContain('所选出场已失效，请重新选择');
+      await act(async()=>find('预览映射').click());
+      expect(sourceCount()).toBe(0);
+    }
+    await render('remounted');
+    await select(host.querySelector('select')!,`${sourceId}:${otherActionId}`);
+    expect(find('预览映射').disabled).toBe(true);
+    expect(sourceCount()).toBe(0);
     await select(host.querySelector('select[aria-label="试装范围"]')!,'source-shot');
     expect(find('预览映射').disabled).toBe(false);
     await act(async()=>find('预览映射').click());
@@ -93,6 +109,26 @@ it('requires an explicit repeated occurrence, previews it without writes, and ac
     await act(async()=>find('预览映射').click());
     await act(async()=>find('应用到当前实例').click());
     expect(sourceCount()).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    // A genuine new editor instance with the same project/shot/layer IDs
+    // is not the stale destination of the previous editing session.
+    await act(async()=>editorProjectStore.editProject(value=>ProjectSchema.parse({
+      ...value,editorialSequences:project.editorialSequences,activeEditorialSequenceId:sequenceId,
+    }),'恢复作品序列'));
+    await render();
+    await select(host.querySelector('select')!,`${sourceId}:${actionId}`);
+    await select(host.querySelector('select[aria-label="试装范围"]')!,`${sequenceId}:${a}`);
+    await act(async()=>editorProjectStore.editProject(value=>ProjectSchema.parse({
+      ...value,editorialSequences:undefined,activeEditorialSequenceId:undefined,
+    }),'移除作品序列'));
+    await render();
+    expect(find('预览映射').disabled).toBe(true);
+    const unreferenced=editorProjectStore.getSnapshot()!.project;
+    await act(async()=>editorProjectStore.open('D:/mapping-new-instance',unreferenced));
+    await render();
+    await select(host.querySelector('select')!,`${sourceId}:${actionId}`);
+    expect(find('预览映射').disabled).toBe(false);
+    expect(sourceCount()).toBe(0);
   }finally{
     await act(async()=>root.unmount());host.remove();editorProjectStore.clear();selectionStore.clear();vi.unstubAllGlobals();
   }

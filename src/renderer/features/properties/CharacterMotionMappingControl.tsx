@@ -29,13 +29,44 @@ type Source = { character: AdaptivePartsCharacter; action: LayeredCharacterActio
 const sourceKey = ({ character, action, occurrence }: Source) =>
   `${character.id}:${action.id}${occurrence ? `:${occurrence.shotId}:${occurrence.eventId}` : ''}`;
 
+// Explicit occurrence intent belongs to the destination instance, not to
+// the selected borrowed action or a transient inspector mount. Keep only
+// the current open project's choices, and remove them on explicit source
+// selection. These are UI choices, never serialized or written to History.
+let occurrenceScopeSession: number | null = null;
+const occurrenceScopes = new Map<string, string>();
+
 export function CharacterMotionMappingControl(props: CharacterMotionMappingControlProps): React.JSX.Element | null {
-  const { embedded = false, taskActive = true } = props;
   const targetId = props.layer.source.kind === 'character' ? props.layer.source.characterId : undefined;
   const target = props.snapshot.project.characters.find(({ id }) => id === targetId);
+  const instance = editorProjectStore.getProjectInstanceId();
+  if (target?.mode !== 'adaptive-parts') return null;
+  const targetKey = JSON.stringify([props.shot.id, props.layer.id, target.id]);
+  return <TargetMappingControl key={JSON.stringify([instance, targetKey])} {...props} target={target}
+    instance={instance} targetKey={targetKey} />;
+}
+
+function TargetMappingControl(props: CharacterMotionMappingControlProps & {
+  target: AdaptivePartsCharacter;
+  instance: number | null;
+  targetKey: string;
+}): React.JSX.Element | null {
+  const { embedded = false, taskActive = true, target, instance, targetKey } = props;
+  const targetId = target.id;
   const [sourceId, setSourceId] = useState('');
   const [open, setOpen] = useState(false);
-  if (target?.mode !== 'adaptive-parts') return null;
+  const [scopeChoice, setScopeChoice] = useState(() =>
+    occurrenceScopeSession === instance ? occurrenceScopes.get(targetKey) ?? '' : '');
+  function chooseScope(choice: string): void {
+    if (instance !== editorProjectStore.getProjectInstanceId()) return;
+    if (occurrenceScopeSession !== instance) {
+      occurrenceScopes.clear();
+      occurrenceScopeSession = instance;
+    }
+    if (choice && choice !== 'source-shot') occurrenceScopes.set(targetKey, choice);
+    else occurrenceScopes.delete(targetKey);
+    setScopeChoice(choice);
+  }
   const sources: Source[] = props.snapshot.project.characters.flatMap((character) => {
     if (character.mode !== 'adaptive-parts' || character.id === targetId) return [];
     return (character.actions ?? []).flatMap((action): Source[] => {
@@ -61,7 +92,7 @@ export function CharacterMotionMappingControl(props: CharacterMotionMappingContr
       <option value="">选择动作</option>
       {sources.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>{entry.character.name} · {entry.action.name}{entry.occurrenceLabel ? `（${entry.occurrenceLabel}）` : ''}</option>)}
     </select></label>
-    {source ? <MappingForm key={`${editorProjectStore.getProjectInstanceId()}:${target.id}:${sourceKey(source)}`} {...props} taskActive={formActive} source={source} target={target} /> : null}
+    {source ? <MappingForm key={sourceKey(source)} {...props} taskActive={formActive} source={source} target={target} scopeChoice={scopeChoice} onScopeChoice={chooseScope} /> : null}
   </>;
   if (embedded) {
     return <div className="animation-key-selection" data-testid="character-motion-mapping">{body}</div>;
@@ -73,9 +104,11 @@ export function CharacterMotionMappingControl(props: CharacterMotionMappingContr
   </details>;
 }
 
-function MappingForm({ snapshot, shot, layer, source, target, taskActive = true }: CharacterMotionMappingControlProps & {
+function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onScopeChoice, taskActive = true }: CharacterMotionMappingControlProps & {
   source: Source;
   target: AdaptivePartsCharacter;
+  scopeChoice: string;
+  onScopeChoice(choice: string): void;
 }): React.JSX.Element {
   const dispatch = useContext(AnimationCurveDraftDispatch);
   const { currentTimeMs } = useTimelineUi();
@@ -85,7 +118,6 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const [rules, setRules] = useState(() => structuredClone(saved?.rules ?? suggestCharacterMotionMapping(source.character, source.action, target)));
   const [boneRules, setBoneRules] = useState(() => structuredClone(saved?.boneRules ??
     suggestCharacterBoneMotionMapping(source.character, source.action, target)));
-  const [scopeChoice,setScopeChoice]=useState('');
   const takeSet=snapshot.project.shotTakes?.find(row=>row.shotId===shot.id);
   const occurrenceChoices=(snapshot.project.editorialSequences??[]).flatMap(sequence=>sequence.occurrences.flatMap((occurrence,index)=>
     occurrence.shotId===shot.id?[{sequence,occurrence,index,key:`${sequence.id}:${occurrence.id}`}]:[]));
@@ -123,8 +155,6 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
     ? pending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
-
-  useLayoutEffect(()=>{setScopeChoice('');},[instance,shot.id,layer.id]);
 
   useLayoutEffect(() => {
     setPending(undefined);
@@ -214,7 +244,7 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
     sourceFrames.first >= firstSourceFrame && sourceFrames.first < sourceFrames.last && sourceFrames.last <= lastSourceFrame);
   return <div>
     {(occurrenceChoices.length>0 || staleScope)?<label>试装范围<select aria-label="试装范围" value={staleScope?'':scopeChoice || (needsExplicitScope?'':'source-shot')} disabled={layer.locked}
-      onChange={event=>{if(staleScope&&!event.target.value)return;cancel();setError('');setScopeChoice(event.target.value);}}>
+      onChange={event=>{if(staleScope&&!event.target.value)return;cancel();setError('');onScopeChoice(event.target.value);}}>
       {(needsExplicitScope||staleScope)&&<option value="" disabled>明确选择源镜头或一次出场</option>}
       <option value="source-shot">修改源镜头（{following} 次跟随当前演法的出场）</option>
       {occurrenceChoices.map(({sequence,occurrence,index,key})=><option key={key} value={key}>
