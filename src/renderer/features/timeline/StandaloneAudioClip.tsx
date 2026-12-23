@@ -1,3 +1,5 @@
+import { ImpactTrimConflict } from '../../../domain/services/AudioClipService';
+import { useImpactTrim } from '../timeline/useImpactTrim';
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
 import type { AudioClip, Project } from '../../../domain';
@@ -26,6 +28,7 @@ interface Drag {
   scale: number;
   origin: AudioClip;
   draft: AudioClip;
+  conflict?: ImpactTrimConflict;
 }
 
 export function StandaloneAudioClip({
@@ -62,6 +65,7 @@ export function StandaloneAudioClip({
     suspended,
   );
   const [error, setError] = useState<string | null>(null);
+  const { resolveTrim, confirmDialog } = useImpactTrim(shotId, clip, setError);
   const selectedTimeItems = useSyncExternalStore(
     selectionStore.subscribe,
     selectionStore.getSelectedTimeItems,
@@ -75,11 +79,16 @@ export function StandaloneAudioClip({
     if (!selected) gesture.finish();
   }, [selected]);
 
-  const attempt = (action: () => void): void => {
+  const attempt = (action: () => void, drag?: Drag): void => {
     try {
       action();
       setError(null);
     } catch (reason) {
+      if (reason instanceof ImpactTrimConflict) {
+        if (drag) { drag.conflict = reason; setPreview(null); }
+        else void resolveTrim(reason);
+        return;
+      }
       setError(reason instanceof Error ? reason.message : '音频片段调整失败。');
     }
   };
@@ -185,6 +194,7 @@ export function StandaloneAudioClip({
             if (!drag) return;
             event.stopPropagation();
             attempt(() => {
+              drag.conflict = undefined;
               let draft = standaloneAudioPreview(
                 drag.project,
                 shotId,
@@ -235,7 +245,7 @@ export function StandaloneAudioClip({
               }
               drag.draft = draft;
               setPreview(drag.draft);
-            });
+            }, drag);
           }}
           onPointerUp={(event) => {
             const drag = gesture.finish(event);
@@ -257,6 +267,7 @@ export function StandaloneAudioClip({
               return;
             }
             attempt(() => {
+              if (drag.conflict) throw drag.conflict;
               if (drag.kind === 'move') audioClipStore.move(clip.id, drag.draft.startMs);
               else if (drag.kind === 'start') audioClipStore.trimStart(clip.id, drag.draft.startMs);
               else audioClipStore.trimEnd(clip.id, drag.draft.endMs);
@@ -305,6 +316,7 @@ export function StandaloneAudioClip({
           ) : null}
         </div>
       </ContextMenu.Trigger>
+      {confirmDialog}
       <ContextMenu.Portal>
         <ContextMenu.Content className="workbench-menu">
           <ContextMenu.Item

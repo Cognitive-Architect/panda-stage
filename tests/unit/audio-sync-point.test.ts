@@ -1,3 +1,4 @@
+import { AudioClipService, ImpactTrimConflict } from '../../src/domain/services/AudioClipService';
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
@@ -235,4 +236,21 @@ it('rejects the exclusive source end when choosing or aligning an impact (#2153 
   expect(() => setAudioClipSyncPoint(f.project, f.shotId, clip.id, 120)).toThrow();
   expect(planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, clip.id, { syncPointSourceMs: 120 }).ok).toBe(false);
   expect(planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, clip.id, { syncPointSourceMs: 119 }).ok).toBe(true);
+});
+
+it('formal trims preserve the late frame or allow explicit re-picking before commit (#2153 R3)', () => {
+  const f = buildShot16Fixture();
+  const service = new AudioClipService();
+  const target = { shotId: f.shotId, clipId: f.bagClipId };
+  const project = planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, f.bagClipId,
+    { syncPointSourceMs: 120, cueOffsetMs: 42 }).project;
+  const bag = (p: typeof project) => p.shots[0]!.audioClips.find(c => c.id === target.clipId)!;
+  const start = bag(project).startMs;
+  expect(bag(service.trimStart(project, { ...target, startMs: start + 50 }))).toMatchObject({
+    offsetMs: 50, startMs: 805, syncPointSourceMs: 120 });
+  expect(() => service.trimStart(project, { ...target, startMs: start + 150 })).toThrow(ImpactTrimConflict);
+  expect(() => service.trimEnd(project, { ...target, endMs: start + 120 })).toThrow(ImpactTrimConflict);
+  expect(bag(project)).toMatchObject({ startMs: 755, offsetMs: 0, syncPointSourceMs: 120 });
+  expect(bag(service.trimImpact(project, { ...target, offsetMs: 150, durationMs: 450, replacementMs: 180 })))
+    .toMatchObject({ offsetMs: 150, startMs: 845, syncPointSourceMs: 180 });
 });

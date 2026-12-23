@@ -1,3 +1,4 @@
+import { planAudioClipTrimWithCueSync, setAudioClipSyncPoint } from './EffectCueService';
 import { ProjectSchema, type Project } from '../models/project';
 import type { AudioClip } from '../models/audio';
 import type { Shot } from '../models/shot';
@@ -17,6 +18,12 @@ export interface CreateAudioClipInput {
   offsetMs?: number;
   name?: string;
   volume?: number;
+}
+
+export class ImpactTrimConflict extends Error {
+  constructor(readonly offsetMs: number, readonly durationMs: number, message: string) {
+    super(message);
+  }
 }
 
 /** Pure Shot-local standalone authoring. Dialogue audio remains DialogueService-owned. */
@@ -86,6 +93,19 @@ export class AudioClipService {
     });
   }
 
+  trimImpact(project: Project, input: AudioClipTarget & { offsetMs: number; durationMs: number; replacementMs?: number }): Project {
+    const { shot, clip } = this.target(project, input);
+    const selected = input.replacementMs === undefined ? project
+      : setAudioClipSyncPoint(project, shot.id, clip.id, input.replacementMs);
+    const plan = planAudioClipTrimWithCueSync(selected, shot.id, clip.id, input);
+    if (plan.status === 'aligned') return plan.project;
+    if (clip.syncPointSourceMs !== undefined && (clip.syncPointSourceMs < input.offsetMs ||
+        clip.syncPointSourceMs >= input.offsetMs + input.durationMs) && input.replacementMs === undefined) {
+      throw new ImpactTrimConflict(input.offsetMs, input.durationMs, plan.reason ?? '请重新选择响点。');
+    }
+    throw new Error(plan.reason ?? '无法对准响点。');
+  }
+
   trimStart(project: Project, input: AudioClipTarget & { startMs: number }): Project {
     const { shot, clip } = this.target(project, input);
     this.integer(input.startMs);
@@ -93,6 +113,9 @@ export class AudioClipService {
       Math.max(0, clip.startMs - clip.offsetMs),
       Math.min(input.startMs, clip.endMs - 1),
     );
+    if (clip.syncPointSourceMs !== undefined) return this.trimImpact(project, {
+      ...input, offsetMs: clip.offsetMs + startMs - clip.startMs, durationMs: clip.endMs - startMs,
+    });
     return this.replace(project, shot, clip, {
       ...clip,
       startMs,
@@ -109,6 +132,9 @@ export class AudioClipService {
       clip.startMs + asset.durationMs! - clip.offsetMs,
     );
     const endMs = Math.max(clip.startMs + 1, Math.min(input.endMs, maxEnd));
+    if (clip.syncPointSourceMs !== undefined) return this.trimImpact(project, {
+      ...input, offsetMs: clip.offsetMs, durationMs: endMs - clip.startMs,
+    });
     return this.replace(project, shot, clip, { ...clip, endMs });
   }
 
