@@ -29,6 +29,7 @@
     "ci:verify": "node scripts/ci-local.cjs verify",
     "ci:watch:renderer": "tsc --noEmit --watch --preserveWatchOutput",
     "ci:watch:electron": "tsc -p tsconfig.electron.json --noEmit --watch --preserveWatchOutput",
+    "ci:measure": "node scripts/ci-measure.cjs",
     "ci:feedback": "node scripts/ci-routing.cjs local",
     "ci:full": "pnpm typecheck && pnpm lint && pnpm test:unit --maxWorkers=2 && pnpm test:integration --maxWorkers=2 && pnpm build:renderer && pnpm build:electron",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",

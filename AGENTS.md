@@ -131,6 +131,10 @@ pnpm build
 
 开发阶段使用定向测试组；交付时按上表与自然 CI 核对完整证据。不新增或假设不存在的脚本。
 
+**Flash CI 施工反馈（见 [CI 路由](./docs/ci-routing.md)）**：先用 `pnpm ci:feedback` 获取当前工作区定向反馈；未知范围或退出码 2 扩展验证。可按需使用 `pnpm ci:types`、`pnpm ci:lint` 及独立的 noEmit watch，缓存仅减少计算，不证明检查通过。多个 Agent 避免争写；同一会话干净候选可用 `pnpm ci:verify <现有 verify:... 命令名>` 共享一次构建，各验证主体必须实际执行，产物或输入失效则重建。
+
+完整检查使用 `pnpm ci:full` 或当前候选的自然 CI；Draft 快反馈不代替 Ready/最终合并候选的 Core 与 Final。回执区分实际执行、可信复用、合法跳过及缺证，记录候选和范围，不接受过时或缺失分片。新并行路径未证实覆盖与成本等价时保留完整串行兼容路径。性能目标不新增审批或合并门禁。
+
 ## 11. Windows 实际验收
 
 - Windows Electron 是正式运行环境。大型夹具和验收产物放在明确授权的独立目录（如 `D:\PandaStage-Acceptance\`），不污染仓库或删除未知目录内容。

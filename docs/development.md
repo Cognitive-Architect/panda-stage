@@ -44,7 +44,11 @@ temporary-write, sync, close, and same-directory rename protocol.
 
 [Core CI](ci-routing.md) defines PR checks and the policy for known unrelated
 failures. [package.json](../package.json) is the command index; choose the
-smallest applicable unit, integration or real Electron check. Manual diagnostics
+smallest applicable unit, integration or real Electron check. During continuous
+work use `pnpm ci:feedback`, optional native incremental `pnpm ci:types` and
+`pnpm ci:lint`, and `pnpm ci:verify` for supported clean-candidate verifier
+batches. `pnpm ci:full` stays the explicit full-check entry. Early feedback
+and calculation caches do not represent final-candidate acceptance. Manual diagnostics
 below are not additional merge gates. Save generated evidence outside the
 repository or under ignored `dist/verification/`.
 

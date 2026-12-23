@@ -49,7 +49,11 @@ jobs:
       - name: Install dependencies
         if: steps.scope.outputs.selection == 'related'
         run: pnpm install --frozen-lockfile
-      - name: Early feedback (not full CI)
+      - name: Early feedback (selected range)
+        if: steps.scope.outputs.selection == 'docs' || steps.scope.outputs.selection == 'related'
+        run: node scripts/ci-routing.cjs feedback
+      - name: Scope expanded to complete checks
+        if: steps.scope.outputs.selection == 'full'
         run: node scripts/ci-routing.cjs feedback
 
   route:
