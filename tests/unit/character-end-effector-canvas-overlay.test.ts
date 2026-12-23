@@ -628,3 +628,80 @@ describe('Canvas end-effector feedback under pelvis posing (#1491)', () => {
     }
   });
 });
+
+describe('FootSupportCanvasOverlay (#1981 / #2032)', () => {
+  it('shows matching support-foot verdicts for left, right, double, intentional airborne, and unknown without bone selection, and stays out of export stage', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { FootSupportCanvasOverlay } = await import('../../src/renderer/features/canvas/FootSupportCanvasOverlay');
+    const { setFootContactMarker } = await import('../../src/domain/services/EffectCueService');
+    const { summarizeFootSupportTimeline } = await import('../../src/domain/services/FootContactAlignment');
+    const fixture = canvasFixture({ noLocks: true });
+    const range = { first: 0, last: 30 };
+    const source = (frame: number) => ({ version: 'trial', frame, fps: fixture.project.fps });
+    let project = setFootContactMarker(fixture.project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'left', occurrence: 1, phase: 'support', origin: 'manual', frame: 2, range,
+      heel: { x: 400, y: 600 }, forefoot: { x: 420, y: 600 }, source: source(2),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'right', occurrence: 1, phase: 'landing', origin: 'manual', frame: 4, range,
+      heel: { x: 460, y: 600 }, forefoot: { x: 480, y: 600 }, source: source(4),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'left', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 6, range,
+      source: source(6),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'right', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 8, range,
+      intentionalAirborne: true, source: source(8),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'right', occurrence: 2, phase: 'landing', origin: 'manual', frame: 12, range,
+      heel: { x: 500, y: 600 }, forefoot: { x: 520, y: 600 }, source: source(12),
+    }).project;
+    const shot = project.shots.find(s => s.id === fixture.shotId)!;
+    const layer = shot.layers.find(l => l.id === fixture.layerId)!;
+    const evaluated = evaluatedLayer(project, fixture);
+    const summary = summarizeFootSupportTimeline(shot, layer.id, project.fps);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      for (const frame of [0, 2, 4, 6, 8, 10, 12]) {
+        await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+          shot, layer, evaluated, scale: 1, frame, fps: project.fps,
+        })));
+        const overlay = host.querySelector('[data-testid="canvas-foot-support-overlay"]')!;
+        const expected = summary.describeAtFrame(frame);
+        expect(overlay.getAttribute('data-support')).toBe(expected.support);
+        expect(overlay.getAttribute('data-intentional-airborne')).toBe(String(expected.intentionalAirborne));
+      }
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('右脚撑地');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 10, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toContain('有意离地');
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')?.getAttribute('data-foot-state')).toBe('intentional-airborne');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 4, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('双脚支撑');
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      expect(host.querySelector('[data-testid="canvas-foot-support-right"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 0, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('未标定');
+      await act(async () => root.unmount());
+    } finally {
+      document.body.innerHTML = '';
+    }
+
+    // Export stage must never reference the editor-only support-foot overlay or footContact markers.
+    const exportStage = fs.readFileSync(path.resolve('src/renderer/stage/CanvasStage.tsx'), 'utf8');
+    const stageRenderer = fs.readFileSync(path.resolve('src/renderer/stage/StageRenderer.tsx'), 'utf8');
+    for (const sourceText of [exportStage, stageRenderer]) {
+      expect(sourceText).not.toMatch(/FootSupportCanvasOverlay|footContact|canvas-foot-support/);
+    }
+  });
+});

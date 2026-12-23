@@ -9,7 +9,7 @@ import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../do
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
-import { frameTimeMs } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
@@ -1705,10 +1705,24 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.inspect') {
       const shot = current.project.shots.find(row => row.id === command.shotId);
       if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
+      const fps = current.project.fps;
+      const queryTimeMs = command.frame !== undefined
+        ? frameTimeMs(command.frame, fps)
+        : command.timeMs ?? timelineUiStore.getSnapshot().currentTimeMs;
+      const frame = frameIndexForTimeMs(queryTimeMs, fps);
       const footLayers = [...new Set((shot.timelineMarkers ?? []).flatMap(m => m.footContact ? [m.footContact.layerId] : []))];
       const footSupport = footLayers.map(layerId => {
-        const summary = summarizeFootSupportTimeline(shot, layerId, current.project.fps);
-        return { layerId, intentionalAirborneFrames: summary.intentionalAirborneFrames, switches: summary.switches };
+        const summary = summarizeFootSupportTimeline(shot, layerId, fps);
+        const status = summary.describeAtFrame(frame);
+        return {
+          layerId,
+          frame: status.frame,
+          support: status.support,
+          intentionalAirborne: status.intentionalAirborne,
+          intentionalAirborneFrames: summary.intentionalAirborneFrames,
+          intentionalAirborneRanges: summary.intentionalAirborneRanges,
+          switches: summary.switches,
+        };
       });
       return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
         markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [], footSupport });

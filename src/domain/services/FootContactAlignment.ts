@@ -47,21 +47,48 @@ function editableContact(project: Scope, shot: Shot, contact: FootContact, timeM
 }
 
 export type FootSupportState = 'left' | 'right' | 'double' | 'airborne' | 'unknown';
+export const footSupportStateLabel: Record<FootSupportState, string> = {
+  left: '左脚撑地',
+  right: '右脚撑地',
+  double: '双脚支撑',
+  airborne: '无支撑（腾空）',
+  unknown: '未标定',
+};
+export interface FootSupportIntentionalAirborneRange {
+  readonly startFrame: number;
+  readonly endFrame?: number;
+  readonly side: 'left' | 'right';
+}
+export interface FootSupportFrameStatus {
+  readonly frame: number;
+  readonly support: FootSupportState;
+  readonly intentionalAirborne: boolean;
+}
 export interface FootSupportSwitch {
   readonly fromSide: 'left' | 'right';
   readonly toSide: 'left' | 'right';
   readonly beforeFrame: number;
+  readonly beforeSupport: FootSupportState;
   readonly midFrame: number;
+  readonly midSupport: FootSupportState;
   readonly afterFrame?: number;
+  readonly afterSupport?: FootSupportState;
 }
 export interface FootSupportTimelineSummary {
   readonly layerId: string;
   readonly intentionalAirborneFrames: readonly number[];
+  readonly intentionalAirborneRanges: readonly FootSupportIntentionalAirborneRange[];
   readonly switches: readonly FootSupportSwitch[];
   readonly supportAtFrame: (frame: number) => FootSupportState;
+  readonly describeAtFrame: (frame: number) => FootSupportFrameStatus;
 }
 
 const PHASE_ORDER = { support: 0, landing: 1, pause: 2, 'heel-lift': 3, 'lift-off': 4, passing: 5 } as const;
+const PLANTED_FOOT_PHASES = new Set<FootContact['phase']>(['support', 'heel-lift', 'landing', 'pause']);
+
+export function isAirborneFootContactPhase(phase: FootContact['phase']): boolean {
+  return !PLANTED_FOOT_PHASES.has(phase);
+}
 
 /** Derive supporting foot intervals, A->B switch moments, and explicit air-off frames from footContact markers. */
 export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: number = TIMELINE_FPS): FootSupportTimelineSummary {
@@ -74,12 +101,12 @@ export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: n
       intentionalAirborne: Boolean(marker.footContact.intentionalAirborne),
     }] : [])
     .sort((a, b) => a.frame - b.frame || PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase] || a.side.localeCompare(b.side));
-  const planted = new Set(['support', 'heel-lift', 'landing', 'pause']);
   const left = { down: false, gaitFrame: -1 }, right = { down: false, gaitFrame: -1 };
-  const timelineFrames: Array<{ frame: number; state: FootSupportState; airborneFlag: boolean }> = [];
+  const timelineFrames: Array<{ frame: number; state: FootSupportState; airborneFlag: boolean; airborneSide?: 'left' | 'right' }> = [];
   for (let i = 0; i < markers.length;) {
     const frame = markers[i]!.frame;
     let airborneFlag = false;
+    let airborneSide: 'left' | 'right' | undefined;
     while (i < markers.length && markers[i]!.frame === frame) {
       const m = markers[i]!;
       const target = m.side === 'left' ? left : right;
@@ -88,17 +115,39 @@ export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: n
       // never a separately marked plant or another landing on this same frame.
       if (m.gaitLanding && other.gaitFrame >= 0 && other.gaitFrame < frame) other.down = false;
       target.gaitFrame = m.gaitLanding ? frame : -1;
-      target.down = planted.has(m.phase);
-      if (m.intentionalAirborne && !planted.has(m.phase)) airborneFlag = true;
+      target.down = !isAirborneFootContactPhase(m.phase);
+      if (m.intentionalAirborne && isAirborneFootContactPhase(m.phase)) {
+        airborneFlag = true;
+        airborneSide = m.side;
+      }
       i++;
     }
     const state: FootSupportState = left.down && right.down ? 'double'
       : left.down ? 'left' : right.down ? 'right' : 'airborne';
-    timelineFrames.push({ frame, state, airborneFlag });
+    timelineFrames.push({ frame, state, airborneFlag, airborneSide });
   }
   const intentionalAirborneFrames = timelineFrames
     .filter(row => row.airborneFlag && row.state === 'airborne')
     .map(row => row.frame);
+  const intentionalAirborneRanges: FootSupportIntentionalAirborneRange[] = [];
+  for (let i = 0; i < timelineFrames.length; i++) {
+    const row = timelineFrames[i]!;
+    if (!row.airborneFlag || row.state !== 'airborne' || !row.airborneSide) continue;
+    const prevRange = intentionalAirborneRanges.at(-1);
+    if (prevRange && prevRange.endFrame === undefined) continue;
+    let endFrame: number | undefined;
+    for (let j = i + 1; j < timelineFrames.length; j++) {
+      if (timelineFrames[j]!.state !== 'airborne') {
+        endFrame = Math.max(row.frame, timelineFrames[j]!.frame - 1);
+        break;
+      }
+    }
+    intentionalAirborneRanges.push({
+      startFrame: row.frame,
+      ...(endFrame !== undefined ? { endFrame } : {}),
+      side: row.airborneSide,
+    });
+  }
   const supportAtFrame = (frame: number): FootSupportState => {
     let latest: FootSupportState = 'unknown';
     for (const row of timelineFrames) {
@@ -106,6 +155,13 @@ export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: n
       latest = row.state;
     }
     return latest;
+  };
+  const describeAtFrame = (frame: number): FootSupportFrameStatus => {
+    const support = supportAtFrame(frame);
+    const intentionalAirborne = support === 'airborne' && intentionalAirborneRanges.some(
+      range => frame >= range.startFrame && (range.endFrame === undefined || frame <= range.endFrame),
+    );
+    return { frame, support, intentionalAirborne };
   };
   const switches: FootSupportSwitch[] = [];
   let lastSide: { side: 'left' | 'right'; frame: number } | undefined;
@@ -116,14 +172,19 @@ export function summarizeFootSupportTimeline(shot: Shot, layerId: string, fps: n
         const beforeFrame = timelineFrames[i - 1]?.frame ?? lastSide.frame;
         const afterFrame = timelineFrames[i + 1]?.frame;
         switches.push({
-          fromSide: lastSide.side, toSide: row.state, beforeFrame, midFrame: row.frame,
-          ...(afterFrame !== undefined ? { afterFrame } : {}),
+          fromSide: lastSide.side,
+          toSide: row.state,
+          beforeFrame,
+          beforeSupport: supportAtFrame(beforeFrame),
+          midFrame: row.frame,
+          midSupport: row.state,
+          ...(afterFrame !== undefined ? { afterFrame, afterSupport: supportAtFrame(afterFrame) } : {}),
         });
       }
       lastSide = { side: row.state, frame: row.frame };
     }
   }
-  return { layerId, intentionalAirborneFrames, switches, supportAtFrame };
+  return { layerId, intentionalAirborneFrames, intentionalAirborneRanges, switches, supportAtFrame, describeAtFrame };
 }
 
 export function footContactObservation(project: Scope, shot: Shot, layerId: string, fromMs: number, throughMs: number) {

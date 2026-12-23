@@ -40,6 +40,8 @@ import {
 import type { AssetDropPayload } from '../assets/AssetDropPayload';
 import { CharacterArmAssemblyOverlay, characterArmAssemblyPrompt } from './CharacterArmAssemblyOverlay';
 import { CharacterBonePoseOverlay } from './CharacterBonePoseOverlay';
+import { FootSupportCanvasOverlay } from './FootSupportCanvasOverlay';
+import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
 import { characterArmChainLabels, updateArmAssemblyPart, useCharacterArmAssembly, useCharacterArmTool } from './CharacterArmTool';
 import { CharacterArmHandle } from './CharacterArmHandle';
 import type { AnimationCurveDraft } from '../timeline/AnimationCurveDraft';
@@ -3960,6 +3962,22 @@ export function CanvasStage({
                   onPreviewProject={setCharacterBonePreviewProject}
                   onSelectBone={selectBoneForPose}
                   onStatus={setInteractionStatus}
+                />
+              ) : null}
+              {!playbackActive && !activeScenePreview && snapshot && shot && selectedStageLayer &&
+                  selectedStageLayer.layer.source.kind === 'character' &&
+                  (shot.timelineMarkers ?? []).some(marker => marker.footContact?.layerId === selectedStageLayer.layer.id) ? (
+                <FootSupportCanvasOverlay
+                  camera={displayCamera}
+                  evaluated={selectedStageLayer.evaluated}
+                  fps={snapshot.project.fps}
+                  frame={frameIndexForTimeMs(
+                    resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs, snapshot.project.fps),
+                    snapshot.project.fps,
+                  )}
+                  layer={selectedStageLayer.layer}
+                  scale={transform.scale}
+                  shot={shot}
                 />
               ) : null}
               {snapshot && shot && selectedLayerId && activeCharacterInstanceScope && characterInstanceTool === 'bones' &&

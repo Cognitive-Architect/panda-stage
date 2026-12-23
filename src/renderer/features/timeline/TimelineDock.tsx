@@ -1,6 +1,7 @@
 import { FootContactReference } from './FootContactReference';
 import { LayerContactControls } from './LayerContactControls';
 import { FootContactControls, type RequestFootContactPick } from './FootContactControls';
+import { footSupportStateLabel, summarizeFootSupportTimeline } from '../../../domain/services/FootContactAlignment';
 import { CreativeIntentEditor, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { TimelineLayerTracks } from './TimelineLayerTracks';
 import { TimelineGraphEditor } from './TimelineGraphEditor';
@@ -1299,6 +1300,18 @@ export function TimelineDock({
             onCancelFootContactPick?.();
             setContactTarget(contactOpen || !shot || !selectedLayerId ? null : { instance: projectInstance, shotId: shot.id, layerId: selectedLayerId });
           }}>落脚标定</button>}
+        {shot && selectedLayerId && canMarkContact &&
+          (shot.timelineMarkers ?? []).some(marker => marker.footContact?.layerId === selectedLayerId) && (() => {
+            const fps = snapshot?.project.fps;
+            const frame = frameIndexForTimeMs(ui.currentTimeMs, fps);
+            const status = summarizeFootSupportTimeline(shot, selectedLayerId, fps).describeAtFrame(frame);
+            const label = status.intentionalAirborne
+              ? `${footSupportStateLabel[status.support]} · 有意离地`
+              : footSupportStateLabel[status.support];
+            return <span className="timeline-selection-chip" data-testid="timeline-foot-support-status"
+              data-layer-id={selectedLayerId} data-frame={frame} data-support={status.support}
+              data-intentional-airborne={status.intentionalAirborne ? 'true' : 'false'}>{label}</span>;
+          })()}
         {onPickFootContact && shot && surfaceLayer && !clipGesturesSuspended && <button type="button"
           className="timeline-selection-btn" aria-pressed={surfaceMatches} onClick={() => {
             onCancelFootContactPick?.();

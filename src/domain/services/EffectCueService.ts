@@ -5,6 +5,7 @@ import { effectDriverTime, normalizeEffectCues, FootContactEditSchema, type Foot
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { LayerService, type RadialBurstInput } from './LayerService';
+import { isAirborneFootContactPhase, summarizeFootSupportTimeline } from './FootContactAlignment';
 
 const update = (project: Project, shot: Shot) =>
   ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row), updatedAt: new Date().toISOString() });
@@ -33,7 +34,7 @@ export const footContactPhaseLabel = {
 } as const;
 
 export function setFootContactMarker(project: Project, shotId: string, input: FootContactEdit) {
-  const { frame: requestedFrame, alignment, range, markerId, clearPoints, ...requestedContact } = FootContactEditSchema.parse(input);
+  const { frame: requestedFrame, alignment, range, markerId, clearPoints, clearIntentionalAirborne, ...requestedContact } = FootContactEditSchema.parse(input);
   const { frame: sourceFrame, fps } = requestedContact.source;
   const elapsedSourceMs = ((sourceFrame - (alignment?.sourceStartFrame ?? 0)) / fps) * 1000;
   if (!Number.isFinite(elapsedSourceMs) || (requestedFrame === undefined && elapsedSourceMs < 0)) {
@@ -55,10 +56,18 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
       || old.footContact.occurrence !== requestedContact.occurrence)) throw new Error('所选落脚已失效。');
   const oldFrame = old ? frameIndexForTimeMs(old.timeMs) : frame;
   const priorPoints = oldFrame === frame ? old?.footContact : undefined;
+  if (requestedContact.intentionalAirborne && !isAirborneFootContactPhase(requestedContact.phase)) {
+    throw new Error('仅可在离地或经过阶段标记有意离地。');
+  }
+  const keepIntentionalAirborne = !clearIntentionalAirborne
+    && Boolean(old?.footContact?.intentionalAirborne)
+    && old?.footContact?.phase === requestedContact.phase
+    && isAirborneFootContactPhase(requestedContact.phase);
+  let intentionalAirborne: true | undefined =
+    requestedContact.intentionalAirborne || keepIntentionalAirborne ? true : undefined;
   const contact: FootContact = {
     ...requestedContact,
-    ...(old?.footContact?.intentionalAirborne && old.footContact.phase === requestedContact.phase
-      ? { intentionalAirborne: true } : {}),
+    ...(intentionalAirborne ? { intentionalAirborne } : {}),
     source: old?.footContact?.source ?? requestedContact.source,
     heel: requestedContact.heel ?? (clearPoints ? undefined : priorPoints?.heel),
     forefoot: requestedContact.forefoot ?? (clearPoints ? undefined : priorPoints?.forefoot),
@@ -68,9 +77,23 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
       && row.footContact.phase === contact.phase)) throw new Error('此脚的该次动作阶段已有标记。');
   const timeMs = frameTimeMs(frame);
   if (oldFrame < range.first || oldFrame > range.last) throw new Error('原落脚帧不在所选范围内。');
-  const marker = { id: markerId ?? crypto.randomUUID(),
+  const candidateMarker = { id: markerId ?? crypto.randomUUID(),
     name: `${contact.side === 'left' ? '左' : '右'}脚 ${contact.occurrence} · ${footContactPhaseLabel[contact.phase]}`,
     timeMs, footContact: contact };
+  const candidateMarkers = old ? markers.map(row => row.id === old.id ? candidateMarker : row) : [...markers, candidateMarker];
+  if (intentionalAirborne) {
+    const resultingSupport = summarizeFootSupportTimeline({ ...shot, timelineMarkers: candidateMarkers }, contact.layerId).supportAtFrame(frame);
+    if (resultingSupport !== 'airborne') {
+      if (requestedContact.intentionalAirborne) {
+        throw new Error('当前帧另一只脚仍撑地，无法标记有意离地。');
+      }
+      intentionalAirborne = undefined;
+    }
+  }
+  const finalContact: FootContact = intentionalAirborne
+    ? contact
+    : (({ intentionalAirborne: _removed, ...rest }) => rest)(contact);
+  const marker = finalContact === contact ? candidateMarker : { ...candidateMarker, footContact: finalContact };
   const isSameCycle = (foot: FootContact) => foot.layerId === contact.layerId &&
     foot.occurrence === contact.occurrence && foot.source.version === contact.source.version;
   const isReliable = (foot: FootContact) => foot.origin === 'manual' || foot.origin === 'observed';
