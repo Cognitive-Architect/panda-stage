@@ -226,3 +226,13 @@ describe('audio clip sync point selection and cue alignment (#2135)', () => {
     expect(reopened.shots[0]!.effectCues![0]!.audioSyncOffsets).toEqual([{ clipId: f.bagClipId, offsetMs: 42 }]);
   });
 });
+
+it('rejects the exclusive source end when choosing or aligning an impact (#2153 R3)', () => {
+  const f = buildShot16Fixture();
+  const clip = f.project.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+  clip.endMs = clip.startMs + 120;
+  expect(resolveClipSyncPoint({ ...clip, syncPointSourceMs: 120 })?.outOfTrimRange).toBe(true);
+  expect(() => setAudioClipSyncPoint(f.project, f.shotId, clip.id, 120)).toThrow();
+  expect(planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, clip.id, { syncPointSourceMs: 120 }).ok).toBe(false);
+  expect(planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, clip.id, { syncPointSourceMs: 119 }).ok).toBe(true);
+});
