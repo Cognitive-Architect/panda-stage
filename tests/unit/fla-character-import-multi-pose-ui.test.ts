@@ -248,7 +248,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         onCreateCharacter: async (_preview, name) => {
           const characterId = randomUUID();
           createdCharacters.push(name);
-          return { ok: true, status: 'COMMITTED', characterId } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+          return { characterId } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
         },
         onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
         onCreatedCharacter: () => true,
@@ -349,7 +349,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
             attempt: makeAttempt(),
             onCreateCharacter: async (_preview, name) => {
               createdCharacters.push(name);
-              return { ok: true, status: 'COMMITTED', characterId: randomUUID() } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+              return { characterId: randomUUID() } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
             },
             onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
             onCreatedCharacter: () => true,
@@ -364,6 +364,106 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         host2.remove();
       }
     } finally {
+      host.remove();
+    }
+  });
+
+  it('distinguishes PNG snapshot reuse from created characters (F5) and evicts cached A when 9th plan exceeds 8 plans (F3)', async () => {
+    const sourceSha = 'f'.repeat(64);
+    const entries = Array.from({ length: 9 }, (_, i) => makePoseEntry(i + 1, `姿势${i + 1}`));
+    const base = buildProject();
+    const firstAsset = base.assets.find(a => a.kind === 'image')!;
+    const projectWithSnapshot = {
+      ...base,
+      assets: [
+        ...base.assets,
+        {
+          ...firstAsset,
+          id: randomUUID(),
+          name: '静态快照',
+          relativePath: 'assets/snap.png',
+          flaSnapshot: {
+            sourceBasename: 'actor.fla',
+            sourceSha256: sourceSha,
+            targetName: entries[0]!.target.userLabel,
+            renderTargetId: entries[0]!.target.renderTargetId,
+            selectedFrameIndex: 0,
+            previewSha256: '1'.repeat(64),
+          },
+        },
+      ],
+    };
+    editorProjectStore.open('fla-f3-f5-ui', projectWithSnapshot);
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const partCalls: string[] = [];
+    vi.stubGlobal('URL', Object.assign(URL, {
+      createObjectURL: vi.fn(() => `blob:mock-${randomUUID()}`),
+      revokeObjectURL: vi.fn(),
+    }));
+    vi.stubGlobal('localStorage', { getItem: vi.fn(() => null), setItem: vi.fn(), removeItem: vi.fn() });
+    vi.stubGlobal('pandaStage', {
+      fla: {
+        chooseAndInspect: vi.fn(async () => ({
+          ok: true,
+          sessionId: randomUUID(),
+          ir: {
+            source: { basename: 'actor.fla', sha256: sourceSha, sizeBytes: 100 },
+            document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
+            summary: { sceneCount: 1, symbolCount: 9, layerCount: 1, frameCount: 1, elementCount: 9, mediaCount: 0, soundCount: 0, videoCount: 0 },
+            media: [],
+            compatibility: [],
+          },
+          diagnostics: [],
+        })),
+        onInspectionStarted: vi.fn(() => () => {}),
+        cancel: vi.fn(async () => ({ cancelled: true })),
+        staticSnapshotCatalog: vi.fn(async () => ({ ok: true, entries, omittedCandidateCount: 0 })),
+        staticSnapshotCancel: vi.fn(async () => ({ accepted: true })),
+        staticSnapshotPreview: vi.fn(async () => ({ ok: false, error: { code: 'RENDER_CANCELLED', message: 'skip' } })),
+        partPreviewCancel: vi.fn(async () => ({ accepted: true })),
+        partPreview: vi.fn(async (req: { requestId: string; sessionId: string; generation: number; target: { renderTargetId: string; selectedFrameIndex: number } }) => {
+          partCalls.push(req.target.renderTargetId);
+          return makePartPreviewResponse(req, entries.find(e => e.target.renderTargetId === req.target.renderTargetId)!.target.userLabel, randomUUID());
+        }),
+      },
+    });
+    const makeAttempt = () => {
+      const lifecycle = new FlaInspectionLifecycle({
+        chooseAndInspect: (reqId) => window.pandaStage.fla.chooseAndInspect(reqId),
+        onInspectionStarted: (cb) => window.pandaStage.fla.onInspectionStarted(cb),
+        cancel: (sid) => window.pandaStage.fla.cancel(sid),
+      });
+      return { lifecycle, operation: lifecycle.start() };
+    };
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(createElement(FlaCharacterImportFlow, {
+          snapshot,
+          attempt: makeAttempt(),
+          onCreateCharacter: async () => ({ characterId: randomUUID() }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>,
+          onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
+          onCreatedCharacter: () => true,
+          onClose: () => {},
+        }));
+      });
+      await vi.waitFor(() => expect(document.body.querySelectorAll('[data-testid="fla-character-import-target"]')).toHaveLength(9));
+      const btns = [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="fla-character-import-target"]')];
+      // F5: PNG-only snapshot must show '已存快照', never '已导入'.
+      expect(btns[0]!.textContent).toContain('已存快照');
+      expect(btns[0]!.textContent).not.toContain('已导入');
+
+      // F3: prepare 1..8, then 9 (evicts 1!), returning to 1 must call partPreview again (total 10 calls).
+      for (const btn of btns) {
+        await act(async () => btn.click());
+        await vi.waitFor(() => expect(btn.getAttribute('aria-pressed')).toBe('true'));
+      }
+      expect(partCalls).toHaveLength(9);
+      await act(async () => btns[0]!.click());
+      await vi.waitFor(() => expect(partCalls).toHaveLength(10));
+    } finally {
+      await act(async () => root.unmount());
       host.remove();
     }
   });

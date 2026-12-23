@@ -138,25 +138,58 @@ export function planPropMouthAction(
       { x: leaf.tx, y: leaf.ty },
     );
   };
-  // Snap the prop's actual grip mark onto the hand bone at graspFrame so the prop
-  // pivots cleanly around its grip mark (works for eccentric grips as well).
   const graspMs = frameTimeMs(graspFrame, saved.fps);
-  const preSample = sampleLayers(saved, shotNow(saved), graspMs);
-  const preActor = findVisible(preSample, actor);
-  const preProp = findVisible(preSample, prop);
-  const preHandStage = handStageOf(preActor);
-  const preGripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(preProp), gripMark.start);
-  const prePivot = worldPivot(preProp);
-  const snappedOrigin: Point = {
-    x: prePivot.x + (preHandStage.x - preGripStage.x),
-    y: prePivot.y + (preHandStage.y - preGripStage.y),
-  };
-  let next = layers.updatePosition(saved, shotId, prop.id, snappedOrigin);
   const partTarget = handBone.partId ? { target: { kind: 'character-part' as const, partId: handBone.partId } } : {};
-  next = layers.setParentKey(next, shotId, prop.id, graspMs, actor.id, {
-    ...partTarget,
-    depthMode: input.depthMode ?? 'preserve',
-  });
+  let next: Project;
+  if (graspFrame > 0) {
+    // Preserve every pre-grasp frame untouched: parent at graspMs first, then
+    // key [graspFrame - 1, graspFrame] in each frame's own parent space so the
+    // prop's static base position and earlier trajectory never shift.
+    const prevMs = frameTimeMs(graspFrame - 1, saved.fps);
+    const prePrevProp = findVisible(sampleLayers(saved, shotNow(saved), prevMs), prop);
+    const prevPivot = worldPivot(prePrevProp);
+    next = layers.setParentKey(saved, shotId, prop.id, graspMs, actor.id, {
+      ...partTarget,
+      depthMode: input.depthMode ?? 'preserve',
+    });
+    const postParentSample = sampleLayers(next, shotNow(next), graspMs);
+    const postActor = findVisible(postParentSample, actor);
+    const postProp = findVisible(postParentSample, prop);
+    const postHandStage = handStageOf(postActor);
+    const postGripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(postProp), gripMark.start);
+    const postPivot = worldPivot(postProp);
+    const snappedAtGrasp: Point = {
+      x: postPivot.x + (postHandStage.x - postGripStage.x),
+      y: postPivot.y + (postHandStage.y - postGripStage.y),
+    };
+    next = motion.applyStagedPositionSamples(
+      next,
+      { shotId, layerId: prop.id },
+      [
+        { timeMs: prevMs, point: prevPivot },
+        { timeMs: graspMs, point: snappedAtGrasp },
+      ],
+      false,
+    );
+    // Keep a crisp hold before graspFrame (no drift between prevMs and graspMs).
+    next = motion.setKeyEasing(next, { shotId, layerId: prop.id, timeMs: prevMs }, 'step');
+  } else {
+    const preSample = sampleLayers(saved, shotNow(saved), graspMs);
+    const preActor = findVisible(preSample, actor);
+    const preProp = findVisible(preSample, prop);
+    const preHandStage = handStageOf(preActor);
+    const preGripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(preProp), gripMark.start);
+    const prePivot = worldPivot(preProp);
+    const snappedOrigin: Point = {
+      x: prePivot.x + (preHandStage.x - preGripStage.x),
+      y: prePivot.y + (preHandStage.y - preGripStage.y),
+    };
+    next = layers.updatePosition(saved, shotId, prop.id, snappedOrigin);
+    next = layers.setParentKey(next, shotId, prop.id, graspMs, actor.id, {
+      ...partTarget,
+      depthMode: input.depthMode ?? 'preserve',
+    });
+  }
   // Align the hand bone so the prop's *actual grip mark* sits on the actor's
   // evaluated mouth mark across [mouthFrame, openEndFrame] (tracks head & body).
   const lockEndMs = Math.min(shot.durationMs, frameTimeMs(openEndFrame + 1, next.fps));

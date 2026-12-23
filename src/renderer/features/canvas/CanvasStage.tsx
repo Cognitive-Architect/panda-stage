@@ -4033,6 +4033,8 @@ export function CanvasStage({
                   (shot.timelineMarkers ?? []).some(marker => marker.footContact?.layerId === selectedStageLayer.layer.id) ? (
                 <FootSupportCanvasOverlay
                   camera={displayCamera}
+                  character={snapshot.project.characters.find(c =>
+                    selectedStageLayer.layer.source.kind === 'character' && c.id === selectedStageLayer.layer.source.characterId)}
                   evaluated={selectedStageLayer.evaluated}
                   fps={snapshot.project.fps}
                   frame={frameIndexForTimeMs(

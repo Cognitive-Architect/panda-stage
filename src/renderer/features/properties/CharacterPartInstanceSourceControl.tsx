@@ -27,7 +27,7 @@ import {
   type CharacterPartAttachmentWriteTarget,
 } from '../characters/characterPartInstanceEdit';
 import type { ThumbnailState } from '../assets/AssetCard';
-import { HandGripAnchorEditor, type HandGripAnchors } from '../characters/HandGripAnchorEditor';
+import { HandGripAnchorEditor, type HandAnchorBounds, type HandGripAnchors } from '../characters/HandGripAnchorEditor';
 import { visibleImageRect } from '../characters/characterAssemblyPreview';
 import { measureImageVisibleBounds } from '../characters/measureImageVisibleBounds';
 
@@ -42,8 +42,11 @@ type Replacement = PickRequest & { source: CharacterPartVisualSource; anchors?: 
 
 const EMPTY_IMAGES: readonly ImageAsset[] = [];
 
-function defaultAnchor(width: number, height: number) {
-  return { x: Math.round(width * 5) / 10, y: Math.round(height * 5) / 10 };
+function defaultAnchor(bounds: HandAnchorBounds) {
+  return {
+    x: Math.round((bounds.x + bounds.width * 0.5) * 10) / 10,
+    y: Math.round((bounds.y + bounds.height * 0.5) * 10) / 10,
+  };
 }
 
 function sourceThumbnailUrl(
@@ -101,11 +104,24 @@ export function CharacterPartInstanceSourceControl({
   const [error, setError] = useState('');
   const returnFocus = useRef<HTMLElement | null>(null);
   const editLifetime = useRef<object | null>(null);
+  const submitTokenRef = useRef<object | null>(null);
   const pickerRef = useRef<PickRequest | null>(null);
   pickerRef.current = picker;
   useLayoutEffect(() => {
     editLifetime.current = disabled ? null : {};
-    return () => { editLifetime.current = null; };
+    if (disabled) {
+      submitTokenRef.current = null;
+      setBusy(false);
+      setPicker(null);
+      setPendingSwap(null);
+      setGripAnchors(null);
+      setFallback(null);
+      setError('');
+    }
+    return () => {
+      editLifetime.current = null;
+      submitTokenRef.current = null;
+    };
   }, [disabled]);
 
   const { project, projectRoot } = snapshot;
@@ -124,9 +140,15 @@ export function CharacterPartInstanceSourceControl({
   const sourceName = nameOf(source);
   const baseName = nameOf(baseSource);
 
+  const invalidatePendingSubmission = () => {
+    submitTokenRef.current = null;
+    setBusy(false);
+  };
+
   const openPicker = (sizeMode: SizeMode, trigger: HTMLButtonElement) => {
     const target = captureCharacterPartInstanceEditTarget(partId);
     if (!target || !canReplace || busy) return;
+    invalidatePendingSubmission();
     returnFocus.current = trigger;
     setError('');
     setFallback(null);
@@ -138,12 +160,15 @@ export function CharacterPartInstanceSourceControl({
   const submit = async (request: Replacement, allowRigidFallback = false): Promise<boolean> => {
     const lifetime = editLifetime.current;
     if (!lifetime) return false;
-    const isCurrent = () => editLifetime.current === lifetime;
+    const token = {};
+    submitTokenRef.current = token;
+    const isCurrent = () => editLifetime.current === lifetime && submitTokenRef.current === token;
     setBusy(true);
     setError('');
     setFallback(null);
     try {
       const changed = await replaceCharacterPartInstanceSource({ ...request, allowRigidFallback, isCurrent });
+      if (!isCurrent()) return false;
       return changed;
     } catch (cause) {
       if (!isCurrent()) return false;
@@ -151,14 +176,17 @@ export function CharacterPartInstanceSourceControl({
       setError(cause instanceof Error ? cause.message : '无法替换此部件素材。');
       return false;
     } finally {
-      if (isCurrent()) setBusy(false);
+      if (isCurrent()) {
+        submitTokenRef.current = null;
+        setBusy(false);
+      }
     }
   };
 
   const confirm = (value: ResourceSwapValue) => {
     const request = picker;
     const anchors = gripAnchors ?? undefined;
-    if (!request || disabled) return;
+    if (!request || disabled || busy) return;
     const current = request.currentSource;
     let nextSource: CharacterPartVisualSource | null;
     if ((value.kind === 'image' && current.kind === 'image' && value.assetId === current.assetId) ||
@@ -179,6 +207,8 @@ export function CharacterPartInstanceSourceControl({
         setPicker(null);
         setPendingSwap(null);
         setGripAnchors(null);
+        setFallback(null);
+        setError('');
       }
     });
   };
@@ -198,18 +228,30 @@ export function CharacterPartInstanceSourceControl({
   const replacementSourceBounds = picker && replacementSource
     ? characterPartInstanceSourceBounds(project, partId, replacementSource)
     : undefined;
-  const originalAnchorDims = originalSourceBounds
-    ? { width: originalSourceBounds.width, height: originalSourceBounds.height }
+  const originalAnchorBounds: HandAnchorBounds | null = originalSourceBounds
+    ? {
+        x: originalSourceBounds.x,
+        y: originalSourceBounds.y,
+        width: originalSourceBounds.width,
+        height: originalSourceBounds.height,
+      }
     : baseImageAsset && originalSource.kind === 'image'
       ? {
+          x: 0,
+          y: 0,
           width: originalSource.imageMapping?.sourceWidth ?? baseImageAsset.width,
           height: originalSource.imageMapping?.sourceHeight ?? baseImageAsset.height,
         }
       : null;
-  const replacementAnchorDims = replacementSourceBounds
-    ? { width: replacementSourceBounds.width, height: replacementSourceBounds.height }
+  const replacementAnchorBounds: HandAnchorBounds | null = replacementSourceBounds
+    ? {
+        x: replacementSourceBounds.x,
+        y: replacementSourceBounds.y,
+        width: replacementSourceBounds.width,
+        height: replacementSourceBounds.height,
+      }
     : replacementImageAsset
-      ? { width: replacementImageAsset.width, height: replacementImageAsset.height }
+      ? { x: 0, y: 0, width: replacementImageAsset.width, height: replacementImageAsset.height }
       : null;
   const originalLabel = nameOf(originalSource) ?? '原素材';
   const replacementLabel = replacementSource ? (nameOf(replacementSource) ?? '新素材') : '新素材';
@@ -217,17 +259,17 @@ export function CharacterPartInstanceSourceControl({
   const replacementSrc = sourceThumbnailUrl(thumbnails, replacementImageAsset?.id);
   const originalVisibleBounds = useMeasuredVisibleBounds(
     picker && baseImageAsset ? originalSrc : null,
-    originalAnchorDims?.width ?? 0,
-    originalAnchorDims?.height ?? 0,
+    originalAnchorBounds?.width ?? 0,
+    originalAnchorBounds?.height ?? 0,
   );
   const replacementVisibleBounds = useMeasuredVisibleBounds(
     picker && replacementImageAsset ? replacementSrc : null,
-    replacementAnchorDims?.width ?? 0,
-    replacementAnchorDims?.height ?? 0,
+    replacementAnchorBounds?.width ?? 0,
+    replacementAnchorBounds?.height ?? 0,
   );
   // Always preview with the exact same anchors passed to confirm() so default
   // and reset modes use CharacterPartInstanceService's joint/visible-bounds rule.
-  const anchorPreview = picker && replacementSource && originalAnchorDims && replacementAnchorDims
+  const anchorPreview = picker && replacementSource && originalAnchorBounds && replacementAnchorBounds
     ? planCharacterPartReplacementPreview({
         target: picker.target,
         source: replacementSource,
@@ -238,12 +280,12 @@ export function CharacterPartInstanceSourceControl({
       })
     : null;
   const resolvedAnchors: HandGripAnchors | null =
-    picker && originalAnchorDims && replacementAnchorDims
+    picker && originalAnchorBounds && replacementAnchorBounds
       ? gripAnchors ?? (anchorPreview?.ok
           ? anchorPreview.effectiveAnchors
           : {
-              original: defaultAnchor(originalAnchorDims.width, originalAnchorDims.height),
-              replacement: defaultAnchor(replacementAnchorDims.width, replacementAnchorDims.height),
+              original: defaultAnchor(originalAnchorBounds),
+              replacement: defaultAnchor(replacementAnchorBounds),
             })
       : null;
 
@@ -283,6 +325,7 @@ export function CharacterPartInstanceSourceControl({
       <div className="fla-subtree-action-row">
         <label className="part-attachment-write-target">写入 <select aria-label="部件素材写入目标" value={writeTarget} disabled={disabled || busy}
           onChange={event => {
+            invalidatePendingSubmission();
             setError('');
             setFallback(null);
             setWriteTarget(event.currentTarget.value as CharacterPartAttachmentWriteTarget);
@@ -311,47 +354,81 @@ export function CharacterPartInstanceSourceControl({
           aria-label="删除此帧换件点" title="删除此帧换件点" icon={<DecorativeIcon icon={Trash2} size={15} />}
           data-testid="character-instance-source-key-delete" onClick={deletePoint} />}
       </div>
-      {busy && <span role="status">正在准备素材…</span>}
-      {error && <p role="alert">{error}</p>}
-      {fallback && (
+      {!picker && busy && <span role="status">正在准备素材…</span>}
+      {!picker && error && <p role="alert">{error}</p>}
+      {!picker && fallback && (
         <div className="fla-subtree-action-row">
           <Button type="button" variant="secondary" disabled={disabled || busy}
-            onClick={() => { setFallback(null); setError(''); }}>保留原素材</Button>
+            onClick={() => { invalidatePendingSubmission(); setFallback(null); setError(''); }}>保留原素材</Button>
           <Button type="button" variant="primary" disabled={disabled || busy}
             onClick={() => void submit(fallback, true)}>替换并保留刚性绑定</Button>
         </div>
       )}
       {picker && !disabled && (
-        <CharacterResourceSwapDialog open currentValue={currentValue}
+        <CharacterResourceSwapDialog open currentValue={currentValue} confirmDisabled={busy}
           title={`替换素材 · ${partName}`} graphicDefinitions={graphics} graphicSelectionMode="definition"
           thumbnails={thumbnails} imageAssets={images} onThumbnailError={onThumbnailError}
-          context={resolvedAnchors && originalAnchorDims && replacementAnchorDims ? (
-            <HandGripAnchorEditor
-              originalLabel={originalLabel}
-              originalSrc={originalSrc}
-              originalWidth={originalAnchorDims.width}
-              originalHeight={originalAnchorDims.height}
-              replacementLabel={replacementLabel}
-              replacementSrc={replacementSrc}
-              replacementWidth={replacementAnchorDims.width}
-              replacementHeight={replacementAnchorDims.height}
-              anchors={resolvedAnchors}
-              alignment={anchorPreview?.ok ? anchorPreview.visual.alignment : null}
-              previewError={anchorPreview && !anchorPreview.ok ? anchorPreview.message : undefined}
-              onChange={setGripAnchors}
-              onReset={() => setGripAnchors(null)}
-            />
+          context={(resolvedAnchors && originalAnchorBounds && replacementAnchorBounds) || busy || error || fallback ? (
+            <>
+              {resolvedAnchors && originalAnchorBounds && replacementAnchorBounds && (
+                <HandGripAnchorEditor
+                  originalLabel={originalLabel}
+                  originalSrc={originalSrc}
+                  originalBounds={originalAnchorBounds}
+                  replacementLabel={replacementLabel}
+                  replacementSrc={replacementSrc}
+                  replacementBounds={replacementAnchorBounds}
+                  anchors={resolvedAnchors}
+                  alignment={anchorPreview?.ok ? anchorPreview.visual.alignment : null}
+                  previewError={anchorPreview && !anchorPreview.ok ? anchorPreview.message : undefined}
+                  onChange={(next) => { setGripAnchors(next); setFallback(null); }}
+                  onReset={() => { setGripAnchors(null); setFallback(null); }}
+                />
+              )}
+              {busy && <span role="status">正在准备素材…</span>}
+              {error && <p role="alert" data-testid="character-swap-error">{error}</p>}
+              {fallback && (
+                <div className="fla-subtree-action-row" data-testid="character-swap-rigid-fallback">
+                  <Button type="button" variant="secondary" disabled={disabled || busy}
+                    onClick={() => { invalidatePendingSubmission(); setFallback(null); setError(''); }}>保留原素材</Button>
+                  <Button type="button" variant="primary" disabled={disabled || busy}
+                    onClick={() => {
+                      const req = fallback;
+                      const lifetime = editLifetime.current;
+                      void submit(req, true).then((changed) => {
+                        const activePicker = pickerRef.current;
+                        if (changed && editLifetime.current === lifetime &&
+                          activePicker?.target === req.target &&
+                          activePicker.sizeMode === req.sizeMode &&
+                          activePicker.currentSource === req.currentSource) {
+                          setPicker(null);
+                          setPendingSwap(null);
+                          setGripAnchors(null);
+                          setFallback(null);
+                          setError('');
+                        }
+                      });
+                    }}>替换并保留刚性绑定</Button>
+                </div>
+              )}
+            </>
           ) : undefined}
           onSelectionChange={(value) => {
+            invalidatePendingSubmission();
             setPendingSwap(value);
             setGripAnchors(null);
+            setFallback(null);
+            setError('');
           }}
           returnFocusTo={returnFocus.current} allowSameValueConfirm={Boolean(pickerIsKey || (overridden &&
             (pickerSource.kind === 'image' || (!pickerSource.nodePath && !pickerSource.regionRef && !pickerSource.regionVector))))}
           onCancel={() => {
+            invalidatePendingSubmission();
             setPicker(null);
             setPendingSwap(null);
             setGripAnchors(null);
+            setFallback(null);
+            setError('');
           }} onConfirm={confirm} />
       )}
     </details>

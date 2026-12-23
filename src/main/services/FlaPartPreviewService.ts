@@ -3800,8 +3800,8 @@ export class FlaPartPreviewService {
       this.deleteHeldPlan(oldestId);
     }
     this.heldResultsByPlanId.set(planId, heldResult);
-    const timer = setTimeout(() => {
-      if (this.heldResultsByPlanId.get(planId) === heldResult) this.deleteHeldPlan(planId);
+    const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
+      if (this.expiryTimersByPlanId.get(planId) === timer) this.deleteHeldPlan(planId);
     }, FLA_PART_PREVIEW_LIMITS.planLifetimeMs);
     this.expiryTimersByPlanId.set(planId, timer);
   }

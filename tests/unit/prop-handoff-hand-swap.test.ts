@@ -453,6 +453,88 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
     expect(splitAmb.frontOverlaysAfterPropId.size).toBe(0);
   });
 
+  it('prefers explicit hand-bone branch ancestry over reused opposite-side artwork names (F2 #2119)', async () => {
+    const base = buildProject();
+    const baseAsset = base.assets.find(a => a.id === IDS.assetChar);
+    if (baseAsset?.kind !== 'image') throw new Error('Missing fixture image');
+    const makePart = (sourceId: string, drawOrder: number): CharacterPart => ({
+      partId: randomUUID(),
+      assetId: baseAsset.id,
+      source: { kind: 'manual', sourceId },
+      drawOrder,
+      visible: true,
+      imageMapping: { sourceWidth: 640, sourceHeight: 640, crop: { x: 0, y: 0, width: 640, height: 640 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    });
+    const palmL = makePart('hand:palm:left', 0);
+    const thumbL = makePart('hand:thumb:left', 1);
+    const palmR = makePart('hand:palm:right', 2);
+    // Reused left-thumb artwork attached to the RIGHT hand bone branch!
+    const thumbR = makePart('thumb.left', 3);
+    let project = new CharacterService().createAdaptiveParts(base, {
+      name: 'Branch priority actor',
+      parts: [palmL, thumbL, palmR, thumbR],
+      sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    });
+    const characterId = project.characters.at(-1)!.id;
+    const rootId = '00000000-0000-4000-8000-000000000901';
+    const palmLBoneId = '00000000-0000-4000-8000-000000000902';
+    const thumbLBoneId = '00000000-0000-4000-8000-000000000903';
+    const palmRBoneId = '00000000-0000-4000-8000-000000000904';
+    const thumbRBoneId = '00000000-0000-4000-8000-000000000905';
+    const bones: CharacterBone[] = [
+      { id: rootId, name: '躯干', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+      { id: palmLBoneId, name: '左掌', semanticSlot: 'hand.L', parentBoneId: rootId, restLocal: { x: -40, y: 0, rotationDeg: 0 }, partId: palmL.partId },
+      { id: thumbLBoneId, name: '拇指A', parentBoneId: palmLBoneId, restLocal: { x: -10, y: -10, rotationDeg: 0 }, partId: thumbL.partId },
+      { id: palmRBoneId, name: '右掌', semanticSlot: 'hand.R', parentBoneId: rootId, restLocal: { x: 40, y: 0, rotationDeg: 0 }, partId: palmR.partId },
+      { id: thumbRBoneId, name: '拇指B', parentBoneId: palmRBoneId, restLocal: { x: 10, y: -10, rotationDeg: 0 }, partId: thumbR.partId },
+    ];
+    project = withBones(project, characterId, bones);
+    const layers = new LayerService();
+    const placedChar = layers.createFromAdaptiveCharacter(project, IDS.shot, characterId, { x: 500, y: 400 });
+    const propL = randomUUID();
+    project = ProjectSchema.parse({
+      ...placedChar.project,
+      shots: placedChar.project.shots.map(s => s.id !== IDS.shot ? s : {
+        ...s,
+        layers: [
+          ...s.layers,
+          {
+            id: propL, name: 'Left prop', source: { kind: 'asset' as const, assetId: baseAsset.id },
+            x: 500, y: 400, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, locked: false,
+            anchor: 'center' as const, flipX: false, zIndex: 99,
+          },
+        ],
+      }),
+    });
+    project = layers.setParentKey(project, IDS.shot, propL, 0, placedChar.layer.id, {
+      target: { kind: 'character-part', partId: palmL.partId }, depthMode: 'preserve',
+    });
+    const reopened = await saveAndReopenProject(project);
+    const shot = reopened.shots[0]!;
+    const assetUrls = Object.fromEntries(reopened.assets.filter(a => a.kind === 'image').map(a => [a.id, `asset://${a.id}`]));
+    for (const exportMode of [false, true]) {
+      const evaluated = exportMode
+        ? evaluateFormalExportFrame(reopened, shot, frameTimeMs(2), []).evaluatedShot
+        : evaluateShotAtTime(shot, frameTimeMs(2), reopened);
+      const model = buildStageRenderModel(reopened, evaluated, assetUrls);
+      const split = resolveCharacterPropOcclusionSplits({
+        project: reopened, shot, timeMs: frameTimeMs(2),
+        layers: model.layers.flatMap(stageLayer => {
+          const sourceLayer = shot.layers.find(r => r.id === stageLayer.id);
+          if (!sourceLayer) return [];
+          return [{
+            id: stageLayer.id, layer: sourceLayer, effectiveDepth: stageLayer.effectiveDepth,
+            visible: stageLayer.render.visible, opacity: stageLayer.render.opacity,
+            parts: stageLayer.parts.map(p => ({ characterPartId: p.characterPartId, drawOrder: p.drawOrder })),
+          }];
+        }),
+      });
+      expect([...split.hiddenPartIdsByCharacterId.get(placedChar.layer.id) ?? []]).toEqual([thumbL.partId]);
+      expect(split.frontOverlaysAfterPropId.get(propL)?.[0]?.characterPartIds.has(thumbR.partId)).toBe(false);
+    }
+  });
+
   it('tracks mouth contact mark with head/body motion, aligns prop at shell-open, and detaches cleanly on release', async () => {
     const base = buildProject();
     const baseAsset = base.assets.find(a => a.id === IDS.assetChar);
@@ -572,5 +654,28 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
       .layers.find(l => l.id === propLayerId)!;
     expect(propAt12After.x).toBeCloseTo(propAt12Before.x, 3);
     expect(propAt12After.y).toBeCloseTo(propAt12Before.y, 3);
+
+    // Delayed grasp (F1 #2119): graspFrame = 2 must leave F0 and F1 untouched at (540, 420)!
+    const delayed = planPropMouthAction(headRotated, IDS.shot, {
+      propId: propLayerId,
+      actorId: placed.layer.id,
+      handId: handBoneId,
+      gripMarkId: gripMark.id,
+      mouthMarkId: mouthMark.id,
+      graspFrame: 2,
+      mouthFrame: 4,
+      openEndFrame: 6,
+      releaseFrame: 8,
+      flightEndFrame: 12,
+      releasePush: { x: 10, y: -2 },
+    });
+    const delayedReopened = await saveAndReopenProject(delayed.project);
+    const propAt0 = evaluateShotAtTime(delayedReopened.shots[0]!, frameTimeMs(0), delayedReopened).layers.find(l => l.id === propLayerId)!;
+    const propAt1 = evaluateShotAtTime(delayedReopened.shots[0]!, frameTimeMs(1), delayedReopened).layers.find(l => l.id === propLayerId)!;
+    expect(propAt0.x).toBeCloseTo(540, 3);
+    expect(propAt0.y).toBeCloseTo(420, 3);
+    expect(propAt1.x).toBeCloseTo(540, 3);
+    expect(propAt1.y).toBeCloseTo(420, 3);
+    expect(delayed.maxMouthGapPx).toBeLessThanOrEqual(2);
   });
 });

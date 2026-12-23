@@ -149,20 +149,20 @@ interface ActiveRequest {
   poseKey?: string;
 }
 
-const completedPosesByInstanceSource = new Map<string, Set<string>>();
+const completedPosesByInstanceSource = new Map<string, Map<string, string>>();
 const MAX_CACHED_POSE_PLANS = 8;
 
-function getOrCreateCompletedPoseSet(key: string): Set<string> {
-  let set = completedPosesByInstanceSource.get(key);
-  if (!set) {
+function getOrCreateCompletedPoseMap(key: string): Map<string, string> {
+  let map = completedPosesByInstanceSource.get(key);
+  if (!map) {
     if (completedPosesByInstanceSource.size >= 32) {
       const oldest = completedPosesByInstanceSource.keys().next().value;
       if (oldest !== undefined) completedPosesByInstanceSource.delete(oldest);
     }
-    set = new Set<string>();
-    completedPosesByInstanceSource.set(key, set);
+    map = new Map<string, string>();
+    completedPosesByInstanceSource.set(key, map);
   }
-  return set;
+  return map;
 }
 
 function poseKeyOf(renderTargetId: string, frameIndex: number): string {
@@ -328,6 +328,9 @@ export function FlaCharacterImportFlow({
   const poseCacheRef = useRef(new Map<string, FlaPartPreviewResponse>());
   const poseCachedAtRef = useRef(new Map<string, number>());
   const posePlanGenerationRef = useRef(new Map<string, number>());
+  // Mirror every server-held plan slot (both whole poses and picked partial plans)
+  // so picking a part or adding an 8th+ plan evicts the exact oldest cached pose.
+  const retainedServerSlotKeysRef = useRef<string[]>([]);
   const batchPrepTokenRef = useRef(0);
   const compareModeByPoseRef = useRef(new Map<string, 'reassembled' | 'source' | 'split'>());
   const isPoseCacheFresh = (key: string): boolean => {
@@ -338,11 +341,33 @@ export function FlaCharacterImportFlow({
     poseCacheRef.current.clear();
     poseCachedAtRef.current.clear();
     posePlanGenerationRef.current.clear();
+    retainedServerSlotKeysRef.current = [];
   };
   const evictPoseCacheKey = (key: string): void => {
+    const pickSlotKey = `${key}#pick`;
     poseCacheRef.current.delete(key);
     poseCachedAtRef.current.delete(key);
     posePlanGenerationRef.current.delete(key);
+    retainedServerSlotKeysRef.current = retainedServerSlotKeysRef.current.filter(
+      (item) => item !== key && item !== pickSlotKey,
+    );
+  };
+  const recordRetainedServerPlanSlot = (poseKey: string, isPicked: boolean): void => {
+    const slotKey = isPicked ? `${poseKey}#pick` : poseKey;
+    const pickSlotKey = `${poseKey}#pick`;
+    const slots = retainedServerSlotKeysRef.current.filter(
+      (item) => item !== poseKey && item !== pickSlotKey,
+    );
+    while (slots.length >= MAX_CACHED_POSE_PLANS) {
+      const oldest = slots.shift();
+      if (oldest && !oldest.endsWith('#pick')) {
+        poseCacheRef.current.delete(oldest);
+        poseCachedAtRef.current.delete(oldest);
+        posePlanGenerationRef.current.delete(oldest);
+      }
+    }
+    slots.push(slotKey);
+    retainedServerSlotKeysRef.current = slots;
   };
   const [inspectUnitId, setInspectUnitId] = useState<string>('');
   const [refetchingUnitId, setRefetchingUnitId] = useState<string | null>(null);
@@ -564,16 +589,17 @@ export function FlaCharacterImportFlow({
         activePartRequestRef.current?.poseKey !== poseKey
       ) return;
       activePartRequestRef.current = null;
-      if (response.ok && response.status === 'PREVIEW_READY' && !pick) {
-        evictPoseCacheKey(poseKey);
-        while (poseCacheRef.current.size >= MAX_CACHED_POSE_PLANS) {
-          const oldest = poseCacheRef.current.keys().next().value;
-          if (oldest === undefined) break;
-          evictPoseCacheKey(oldest);
+      if (response.ok && response.status === 'PREVIEW_READY') {
+        if (pick) {
+          evictPoseCacheKey(poseKey);
+          recordRetainedServerPlanSlot(poseKey, true);
+        } else {
+          evictPoseCacheKey(poseKey);
+          recordRetainedServerPlanSlot(poseKey, false);
+          poseCacheRef.current.set(poseKey, response);
+          poseCachedAtRef.current.set(poseKey, Date.now());
+          posePlanGenerationRef.current.set(poseKey, generation);
         }
-        poseCacheRef.current.set(poseKey, response);
-        poseCachedAtRef.current.set(poseKey, Date.now());
-        posePlanGenerationRef.current.set(poseKey, generation);
       }
       setPreview(response);
       if (response.ok && response.status === 'PREVIEW_READY') {
@@ -1068,10 +1094,15 @@ export function FlaCharacterImportFlow({
     })();
   };
 
-  const chooseTarget = (entry: FlaRenderableTargetCatalogEntry): void => {
+  const clearGraphicSelectionState = (): void => {
     setActiveGraphicTargetId(null);
     graphicPlanHeldRef.current = false;
     setGraphicErrorRetryable(false);
+  };
+
+  const chooseTarget = (entry: FlaRenderableTargetCatalogEntry): void => {
+    batchPrepTokenRef.current += 1;
+    clearGraphicSelectionState();
     const frameIndex = entry.target.selectedFrameIndex ?? 0;
     setStatusMessage('正在准备角色…');
     void prepareTarget(entry, frameIndex, sessionIdRef.current ?? '');
@@ -1528,9 +1559,16 @@ export function FlaCharacterImportFlow({
     onCommittingChange?.(true);
     try {
       const result = await onCreateCharacter(preview, name.trim(), operationId);
-      if (sourceSha256Ref.current && selectedTargetId && currentOpenInstanceId !== null) {
+      if (
+        result.characterId &&
+        sourceSha256Ref.current &&
+        currentOpenInstanceId !== null
+      ) {
         const doneKey = JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]);
-        getOrCreateCompletedPoseSet(doneKey).add(poseKeyOf(selectedTargetId, selectedFrameIndex));
+        getOrCreateCompletedPoseMap(doneKey).set(
+          poseKeyOf(preview.target.renderTargetId, preview.target.selectedFrameIndex),
+          result.characterId,
+        );
       }
       completeCommittedOperation(result);
     } catch (error) {
@@ -1680,7 +1718,7 @@ export function FlaCharacterImportFlow({
                   entry.previewSupported && !entry.isBlank &&
                   checkedPoseKeys.has(poseKeyOf(entry.target.renderTargetId, entry.target.selectedFrameIndex ?? 0)),
                 );
-                if (eligibleCheckedTargets.length === 0 || !sessionIdRef.current || hasPendingOperation) return null;
+                if (eligibleCheckedTargets.length === 0 || !sessionIdRef.current || hasPendingOperation || phase === 'committing') return null;
                 return (
                   <button
                     className="fla-character-import-change-file"
@@ -1688,6 +1726,7 @@ export function FlaCharacterImportFlow({
                     onClick={() => void (async () => {
                       const ownedSessionId = sessionIdRef.current;
                       if (!ownedSessionId) return;
+                      clearGraphicSelectionState();
                       const token = ++batchPrepTokenRef.current;
                       for (const entry of eligibleCheckedTargets) {
                         const expectedFlowGen = flowGenerationRef.current;
@@ -1749,7 +1788,7 @@ export function FlaCharacterImportFlow({
                     cachedEntry.status === 'PREVIEW_READY' &&
                     isPoseCacheFresh(entryPoseKey),
                   );
-                  const persistedMatch = Boolean(
+                  const snapshotMatch = Boolean(
                     sourceSha256Ref.current &&
                     snapshot?.project.assets.some(asset =>
                       asset.kind === 'image' &&
@@ -1757,10 +1796,12 @@ export function FlaCharacterImportFlow({
                       asset.flaSnapshot.renderTargetId === targetId &&
                       asset.flaSnapshot.selectedFrameIndex === entryFrame),
                   );
-                  const completedOnReopen = persistedMatch || Boolean(
-                    sourceSha256Ref.current &&
-                    currentOpenInstanceId !== null &&
-                    completedPosesByInstanceSource.get(JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]))?.has(entryPoseKey),
+                  const createdCharacterId = sourceSha256Ref.current && currentOpenInstanceId !== null
+                    ? completedPosesByInstanceSource.get(JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]))?.get(entryPoseKey)
+                    : undefined;
+                  const completedCharacterOnReopen = Boolean(
+                    createdCharacterId &&
+                    snapshot?.project.characters.some(character => character.id === createdCharacterId),
                   );
                   const image = selected && previewImages
                     ? previewImages.source
@@ -1803,11 +1844,13 @@ export function FlaCharacterImportFlow({
                           <small>{entry.target.kind === 'graphic-symbol'
                             ? '独立 Graphic 姿势'
                             : enabled ? `${entry.target.frameCount} 个整体姿势` : '暂不可用'}</small>
-                          {completedOnReopen
+                          {completedCharacterOnReopen
                             ? <span className="fla-character-import-pose-badge">已导入</span>
-                            : cachedReady
-                              ? <span className="fla-character-import-pose-badge">已保留预览</span>
-                              : null}
+                            : snapshotMatch
+                              ? <span className="fla-character-import-pose-badge">已存快照</span>
+                              : cachedReady
+                                ? <span className="fla-character-import-pose-badge">已保留预览</span>
+                                : null}
                           {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
                         </span>
                       </button>

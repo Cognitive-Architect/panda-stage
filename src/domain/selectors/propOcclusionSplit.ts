@@ -161,12 +161,22 @@ export function resolveCharacterPropOcclusionSplits(input: {
       if (!labels) return undefined;
       const slotSide = slotHandSide(labels.bone?.semanticSlot);
       if (slotSide) return slotSide;
+      const ancestors = ancestorBonesOf(labels.bone?.parentBoneId);
+      // Explicit hand-bone branch ancestry beats reused asset/source names (e.g., thumb.left art on hand.R bone).
+      for (const ancestor of ancestors) {
+        const ancSlot = slotHandSide(ancestor.semanticSlot);
+        if (ancSlot) return ancSlot;
+      }
+      for (const ancestor of ancestors) {
+        if (!isPalmLikePart(ancestor.name, undefined)) continue;
+        const ancSide = inferHandSide(ancestor.name);
+        if (ancSide === 'ambiguous') return undefined;
+        if (ancSide) return ancSide;
+      }
       const ownSide = inferHandSide(labels.bone?.name, labels.sourceId, labels.assetName);
       if (ownSide === 'ambiguous') return undefined;
       if (ownSide) return ownSide;
-      for (const ancestor of ancestorBonesOf(labels.bone?.parentBoneId)) {
-        const ancSlot = slotHandSide(ancestor.semanticSlot);
-        if (ancSlot) return ancSlot;
+      for (const ancestor of ancestors) {
         const ancSide = inferHandSide(ancestor.name);
         if (ancSide === 'ambiguous') return undefined;
         if (ancSide) return ancSide;
@@ -232,6 +242,9 @@ export function resolveCharacterPropOcclusionSplits(input: {
       if (!isFrontThumbPart(labels.label, labels.sourceId) && !isFrontThumbPart(labels.assetName, labels.sourceId)) continue;
       const thumbSide = sideOfPart(part.characterPartId);
       const inSameBranch = Boolean(branchBoneIds && labels.bone && branchBoneIds.has(labels.bone.id));
+      // When both the bound palm and the candidate thumb have explicit bone branches,
+      // branch membership is authoritative (prevents reused opposite-side artwork from leaking).
+      if (branchBoneIds && labels.bone && !inSameBranch) continue;
       const sideMatches = targetSide !== undefined && thumbSide === targetSide;
       const branchMatches = inSameBranch && (targetSide === undefined || thumbSide === undefined || thumbSide === targetSide);
       if (!sideMatches && !branchMatches) continue;

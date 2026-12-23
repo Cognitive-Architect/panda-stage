@@ -3,10 +3,14 @@ import {
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
   type CameraView,
+  type Character,
   type EvaluatedLayer,
   type Layer,
   type Shot,
 } from '../../../domain';
+import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
+import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
+import { resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import {
   formatFootSupportLabel,
   summarizeFootSupportTimeline,
@@ -21,6 +25,7 @@ import './character-bone-pose.css';
 export interface FootSupportCanvasOverlayProps {
   readonly shot: Shot;
   readonly layer: Layer;
+  readonly character?: Character;
   readonly evaluated: EvaluatedLayer;
   readonly camera?: CameraView;
   readonly scale: number;
@@ -48,6 +53,7 @@ function projectPoint(
 export function FootSupportCanvasOverlay({
   shot,
   layer,
+  character,
   evaluated,
   camera,
   scale,
@@ -73,6 +79,21 @@ export function FootSupportCanvasOverlay({
           space: evaluated.effectiveCameraSpace ?? 'world',
         })
       : null;
+    const boneFootPoint = (side: 'left' | 'right'): FootMarkerAnchor | null => {
+      if (!character || character.mode !== 'adaptive-parts' || !evaluated.characterBonePose?.length) return null;
+      const slot = side === 'left' ? 'foot.L' : 'foot.R';
+      const rig = resolveEffectiveRig(character, layer);
+      const matches = (rig.bones ?? []).filter((bone) => bone.semanticSlot === slot);
+      if (matches.length !== 1) return null;
+      const pose = evaluated.characterBonePose.find((entry) => entry.boneId === matches[0]!.id);
+      if (!pose) return null;
+      const center = hasAdaptiveBasis(layer.shotMotion)
+        ? layer.shotMotion.adaptiveBasis.fixedCharacterCenter
+        : { x: 0, y: 0 };
+      const stageMatrix = characterEndEffectorLayerStageMatrix(evaluated, center);
+      const stagePoint = applyCharacterBoneCanvasMatrix(stageMatrix, { x: pose.world.tx, y: pose.world.ty });
+      return { ...projectPoint(stagePoint, cameraToStage), side };
+    };
     const currentFramePoint = (side: 'left' | 'right'): FootMarkerAnchor | null => {
       let best: { x: number; y: number } | undefined;
       for (const marker of markers) {
@@ -86,8 +107,8 @@ export function FootSupportCanvasOverlay({
       }
       return best ? { ...projectPoint(best, cameraToStage), side } : null;
     };
-    const left = currentFramePoint('left');
-    const right = currentFramePoint('right');
+    const left = boneFootPoint('left') ?? currentFramePoint('left');
+    const right = boneFootPoint('right') ?? currentFramePoint('right');
     const visibleFeet = [left, right].filter((foot): foot is FootMarkerAnchor => foot !== null);
     let badgeCenter: { readonly x: number; readonly y: number };
     if (visibleFeet.length > 0) {
@@ -100,7 +121,7 @@ export function FootSupportCanvasOverlay({
       badgeCenter = { x: center.x, y: center.y + (scale > 0 ? 28 / scale : 28) };
     }
     return { feet: visibleFeet, badge: badgeCenter };
-  }, [camera, evaluated.effectiveCameraSpace, evaluated.effectiveDepth, evaluated.x, evaluated.y, fps, frame, markers, scale]);
+  }, [camera, character, evaluated, fps, frame, layer, markers, scale]);
 
   if (!status || !anchors) return null;
 

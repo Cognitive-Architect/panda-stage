@@ -15,6 +15,7 @@ import { shotStore } from '../../src/renderer/stores/shotStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { CharacterPartInstanceSourceControl } from '../../src/renderer/features/properties/CharacterPartInstanceSourceControl';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
+import { HandGripAnchorEditor } from '../../src/renderer/features/characters/HandGripAnchorEditor';
 import { IDS, buildProject } from './domain/testProject';
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -238,5 +239,120 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       visibleBounds: { x: 60, y: 30, width: 40, height: 40 },
     }).shots[0]!.layers.find(l => l.id === placed.layer.id)!.characterPartOverrides![handPart.partId]!.visual!;
     expect(committed.alignment).toEqual(planned.visual.alignment);
+  });
+
+  it('cancels an in-flight slow decode with Escape without mutating the project and keeps reopening usable (S1 #2119)', async () => {
+    const base = buildProject();
+    const baseAsset = base.assets.find((a): a is ImageAsset => a.id === IDS.assetChar && a.kind === 'image')!;
+    const closeUpAsset: ImageAsset = {
+      ...baseAsset,
+      id: randomUUID(),
+      name: '慢图手型',
+      relativePath: 'assets/slow-hand.png',
+      width: 240,
+      height: 160,
+      sha256: 'a'.repeat(64),
+    };
+    const handPart: CharacterPart = {
+      partId: randomUUID(),
+      assetId: baseAsset.id,
+      source: { kind: 'manual', sourceId: 'hand:right' },
+      drawOrder: 0,
+      visible: true,
+      imageMapping: { sourceWidth: 160, sourceHeight: 160, crop: { x: 0, y: 0, width: 160, height: 160 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    };
+    const originalNoHash = { ...baseAsset, width: 160, height: 160, sha256: undefined };
+    const created = new CharacterService().createAdaptiveParts({
+      ...base,
+      assets: base.assets.map(a => a.id === baseAsset.id ? originalNoHash : a).concat(closeUpAsset),
+    }, { name: 'Slow decode actor', parts: [handPart], sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } });
+    const placed = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, created.characters.at(-1)!.id, { x: 300, y: 300 });
+    editorProjectStore.open('s1-slow-decode', placed.project);
+    shotStore.select(IDS.shot);
+    timelineUiStore.seek(0, placed.project.shots[0]!.durationMs);
+    expect(selectionStore.enterCharacterInstanceEdit(placed.layer.id)).toBe(true);
+    selectionStore.selectCharacterInstanceItem('part', handPart.partId);
+
+    let resolveSlowImage!: (res: unknown) => void;
+    const readCanvasImage = vi.fn(() => new Promise((resolve) => { resolveSlowImage = resolve; }));
+    vi.stubGlobal('pandaStage', {
+      assets: {
+        readThumbnail: vi.fn(async () => ({ ok: true, status: 'ready', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' })),
+        readCanvasImage,
+      },
+    });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const source = { kind: 'image' as const, assetId: originalNoHash.id, imageMapping: handPart.imageMapping! };
+    try {
+      await act(async () => {
+        root.render(createElement(CharacterPartInstanceSourceControl, {
+          snapshot, partId: handPart.partId, partName: '右手', source, baseSource: source,
+          autoKey: false, legalKeyFrame: true, overridden: false, disabled: false,
+        }));
+      });
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-instance-source-replace"]')!.click());
+      const assetBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes(closeUpAsset.name))!;
+      await act(async () => assetBtn.click());
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="character-swap-confirm"]')!.click());
+      await vi.waitFor(() => expect(readCanvasImage).toHaveBeenCalledTimes(1));
+
+      // Press Escape via dialog cancel button while slow decode is pending.
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="character-swap-cancel"]')!.click());
+      const afterCancelRev = editorProjectStore.getSnapshot()!.revision;
+      await act(async () => {
+        resolveSlowImage({ ok: true, status: 'missing' });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(afterCancelRev);
+      expect(editorProjectStore.getSnapshot()!.dirty).toBe(false);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === placed.layer.id)?.characterPartOverrides).toBeUndefined();
+      // Reopen dialog still works cleanly.
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-instance-source-replace"]')!.click());
+      expect(document.body.querySelector('[data-testid="character-swap-confirm"]')).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('respects non-zero Graphic origin bounds in HandGripAnchorEditor (S3 #2119)', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const changes: Array<{ original: { x: number; y: number }; replacement: { x: number; y: number } }> = [];
+    const bounds = { x: -50, y: -50, width: 100, height: 100 };
+    try {
+      await act(async () => {
+        root.render(createElement(HandGripAnchorEditor, {
+          originalLabel: '原 Graphic',
+          originalSrc: null,
+          originalBounds: bounds,
+          replacementLabel: '新 Graphic',
+          replacementSrc: null,
+          replacementBounds: bounds,
+          anchors: { original: { x: 0, y: 0 }, replacement: { x: 0, y: 0 } },
+          alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+          onChange: (next) => changes.push(next),
+          onReset: () => {},
+        }));
+      });
+      const surface = host.querySelector<HTMLDivElement>('[data-testid="hand-grip-pick-original"]')!;
+      const crosshair = surface.querySelector<HTMLElement>('.hand-grip-crosshair')!;
+      expect(crosshair.style.left).toBe('50%');
+      expect(crosshair.style.top).toBe('50%');
+      vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue({
+        left: 0, top: 0, width: 100, height: 100, right: 100, bottom: 100, x: 0, y: 0, toJSON: () => ({}),
+      });
+      await act(async () => surface.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 50 })));
+      expect(changes.at(-1)?.original).toEqual({ x: 0, y: 0 });
+      await act(async () => surface.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 0, clientY: 0 })));
+      expect(changes.at(-1)?.original).toEqual({ x: -50, y: -50 });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });
