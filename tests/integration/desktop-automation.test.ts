@@ -413,10 +413,24 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       draft: { version: 1, fields: privateFields, source: { appVersion: '1.2.3', submittedRevision: 7, unitCount: 1, succeededUnitCount: 1 } } } });
     expect(savedDraft.data.preview).not.toContain('private');
     expect(await run('production.feedback-draft', { ...privateRequest, action: { kind: 'open' } })).toEqual(savedDraft);
+    const expensive = { ...privateFields, cause: 'defect', repeatCount: 1, errorCostMinutes: 25, potentialSavedMinutes: 20,
+      availableEntry: 'production.status' };
+    expect(await run('production.feedback-draft', { session, operationId: rejected.operationId,
+      action: { kind: 'save', expectedVersion: 0, fields: expensive } })).toMatchObject({ ok: true });
+    const rankRequest = { ...privateRequest, action: { kind: 'rank', otherOperationId: rejected.operationId } };
+    const rank = await run('production.feedback-draft', rankRequest);
+    expect(rank).toMatchObject({ ok: true, data: { draftOnly: true, ranking: { mechanical: [
+      { operationId: args.operationId, metrics: { activeMinutes: null } },
+      { operationId: rejected.operationId, metrics: { errorCostMinutes: 25 }, entry: { name: 'production.status', registered: true } },
+    ], rankings: { errorCostMinutes: { known: [rejected.operationId], unknown: [args.operationId] } } } } });
+    await expect(run('production.feedback-draft', { ...rankRequest, action: { kind: 'rank', otherOperationId: randomUUID() } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('NOT_FOUND') });
+
     const workbench = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
     expect(await workbench({ sender, senderFrame: mainFrame }, {
       name: 'production.feedback-draft', ...privateRequest, action: { kind: 'open' },
     })).toEqual(savedDraft);
+    expect(await workbench({ sender, senderFrame: mainFrame }, { name: 'production.feedback-draft', ...rankRequest })).toEqual(rank);
     await expect(run('production.feedback-draft', { ...privateRequest, action: { kind: 'save', expectedVersion: 0, fields: privateFields } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(run('production.feedback-draft', { ...privateRequest, session: { ...session, instanceId: 2 }, action: { kind: 'open' } }))

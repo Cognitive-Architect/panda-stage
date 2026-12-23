@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { createProductionFeedbackDraftStore } from '../../src/main/ipc/desktop-production-feedback-drafts';
-import { feedbackDraftPreview, type FeedbackDraft } from '../../src/shared/production-feedback-draft';
+import { feedbackDraftPreview, rankFeedbackDrafts, type FeedbackDraft } from '../../src/shared/production-feedback-draft';
 
 it('reopens a single project-bound feedback draft without native or remote writes', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'muse-feedback-'));
@@ -32,4 +32,35 @@ it('reopens a single project-bound feedback draft without native or remote write
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+it('ranks only explicitly selected saved mechanical feedback, keeping unknown and creative choices separate', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'muse-feedback-rank-'));
+  const root = path.join(dir, 'project');
+  try {
+    await mkdir(root);
+    const project = randomUUID(), store = createProductionFeedbackDraftStore(path.join(dir, 'home'));
+    const source = { appVersion: '1.0.0', submittedRevision: 12, unitCount: 3, succeededUnitCount: 3 };
+    const common = { expected: '有带声结果', observed: '实际绕路', workaround: '手工', remaining: '核实', outcome: 'still-observed' as const };
+    const repeated = await store.save(root, project, randomUUID(), undefined, 0, { ...common, cause: 'entry-discovery', repeatCount: 3,
+      activeMinutes: 12, errorCostMinutes: 1, potentialSavedMinutes: 10, availableEntry: 'production.status' }, source);
+    const costly = await store.save(root, project, randomUUID(), undefined, 0, { ...common, cause: 'missing-material', repeatCount: 1,
+      errorCostMinutes: 25, potentialSavedMinutes: 20 }, { ...source, submittedRevision: 15 });
+    const creative = await store.save(root, project, randomUUID(), undefined, 0, { ...common, cause: 'creative-choice', repeatCount: 99,
+      activeMinutes: 1000, errorCostMinutes: 500, potentialSavedMinutes: 1000 }, source);
+    if (!repeated || !costly || !creative || repeated === 'conflict' || costly === 'conflict' || creative === 'conflict') throw Error('draft missing');
+    const reopened = createProductionFeedbackDraftStore(path.join(dir, 'home'));
+    const rows = await Promise.all([repeated, costly, creative].map(row => reopened.get(root, project, row.operationId)));
+    const ranking = rankFeedbackDrafts(rows.filter((row): row is FeedbackDraft => Boolean(row)), name => name === 'production.status');
+    expect(ranking.mechanical.map(row => [row.operationId, row.source.submittedRevision, row.metrics.activeMinutes, row.entry?.registered])).toEqual([
+      [repeated.operationId, 12, 12, true], [costly.operationId, 15, null, undefined],
+    ]);
+    expect(ranking.rankings.repeatCount).toEqual({ known: [repeated.operationId, costly.operationId], unknown: [] });
+    expect(ranking.rankings.activeMinutes).toEqual({ known: [repeated.operationId], unknown: [costly.operationId] });
+    expect(ranking.rankings.errorCostMinutes.known).toEqual([costly.operationId, repeated.operationId]);
+    expect(ranking.rankings.potentialSavedMinutes.known).toEqual([costly.operationId, repeated.operationId]);
+    expect(ranking.creative.map(row => row.operationId)).toEqual([creative.operationId]);
+    expect(await reopened.get(root, project, costly.operationId)).toEqual(costly);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

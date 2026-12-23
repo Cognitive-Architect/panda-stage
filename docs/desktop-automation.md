@@ -818,7 +818,7 @@ Agent 用 `editorial.camera-cut`（`session/expectedRevision/action`）。`three
 
 候选组匿名、顺序打散。用普通 `preview` 原速看匿名版；盲看投影保留口型时钟，但隐藏原生字幕和界面提示，静音，不会删除画面素材本身画进去的文字。每个匿名候选看过后用 `intent-note {setId,candidateId,expectedRevision,saw,unclear}` 记录实际看到的掩饰与不清楚之处。再用 `intent-reveal {setId,expectedRevision}` 查看意图与可用停顿；盲看期间不能读差异、留存或采纳。导演可还原声音后原速复看，选择其一并填 `confirm.directorNote` 走现有正式采纳；没有自动胜出或替导演宣称验收。
 
-**回访制作私稿（M64/M66）**：在场记的返工回执对照中填写本次制作操作编号，展开「回访私稿」。桌面与 CLI 使用同一套 `production.feedback-draft`，传当前 `session`、原 `operationId`、对应 `generation`（如有）和 `action`。`{kind:"open"}` 读取同一工程根和操作的本机私稿；`{kind:"save",expectedVersion:0,fields:{expected,observed,workaround,remaining,cause,outcome}}` 须有本会话同工程的已结束回执才可新建，后续更新先读取当前版本。缺少耗时不填，主动审美选择不计作机械负担，回访状态由作者自报而非应用验收。可选 `issueNumber`、`repeatCount` 和 `activeMinutes`。脱敏预览仅输出允许的分类和统计，不包含自由文本、路径或操作编号；本入口没有发布、上传或写回工单的操作。
+**回访制作私稿（M64/M66）**：在场记的返工回执对照中填写本次制作操作编号，展开「回访私稿」。桌面与 CLI 使用同一套 `production.feedback-draft`，传当前 `session`、原 `operationId`、对应 `generation`（如有）和 `action`。`{kind:"open"}` 读取同一工程根和操作的本机私稿；`{kind:"save",expectedVersion:0,fields:{expected,observed,workaround,remaining,cause,outcome}}` 须有本会话同工程的已结束回执才可新建，后续更新先读取当前版本。缺少耗时不填，主动审美选择不计作机械负担，回访状态由作者自报而非应用验收。可选 `issueNumber`、`repeatCount`、`activeMinutes`、`errorCostMinutes`（自报）、`potentialSavedMinutes`（估计）及 `availableEntry`（已知命令名）。在已有两次操作对照中使用 `{kind:"rank",otherOperationId:"<上次操作号>"}`，只比较同工程及同批次的两份已保存私稿。按各项分别由高到低列出有值记录，未知另列，主动审美选择不计入；命令登记不等于当前可执行，不新增采集或外发。脱敏预览仅输出允许的分类和统计，不包含自由文本、路径或操作编号；本入口没有发布、上传或写回工单的操作。
 
 
 正式桌面整段排练失败会自动留存原计划及可核验的成功前缀，第一步失败也保留原计划。保存中 `sequence-status` 仍返回 `running`，并标记 `retainingFailure:true`；确认落盘后返回 `failed` 和 `failureRetention:"retained"`。无法留存时标记 `failureRetention:"unavailable"`，可在原会话用 `sequence-retain` 重试；重复留存使用同一回执。这个过程不保存正式工程，不增加撤销。

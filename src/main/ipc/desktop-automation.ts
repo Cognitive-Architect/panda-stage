@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 import { createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
-import { feedbackDraftPreview } from '../../shared/production-feedback-draft';
+import { feedbackDraftPreview, rankFeedbackDrafts } from '../../shared/production-feedback-draft';
 import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
@@ -2026,6 +2026,18 @@ export async function startDesktopAutomation(options: {
             unitCount: prior.steps?.length ?? 0,
             succeededUnitCount: prior.steps?.filter(step => step.status === 'succeeded').length ?? 0,
           } : undefined;
+          if (action.kind === 'rank') {
+            if (operationId === action.otherOperationId) { reply(failure('INVALID_REQUEST', 'Choose two distinct private drafts.')); return; }
+            const drafts = await Promise.all([operationId, action.otherOperationId].map(id =>
+              feedbackDrafts.get(scope.root, projectId, id, generation)));
+            const confirmed = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, requested, undefined, resolve));
+            if (!confirmed.ok) { reply(confirmed); return; }
+            if (confirmed.root !== scope.root) { reply(failure('STALE_SESSION', '工程路径已变化，请重新打开场记。')); return; }
+            if (!drafts[0] || !drafts[1]) { reply(failure('NOT_FOUND', 'Both selected private drafts must exist.')); return; }
+            reply({ ok: true, data: { draftOnly: true, ranking: rankFeedbackDrafts([drafts[0], drafts[1]], name => commandOptions.has(name)) } });
+            return;
+          }
           const draft = action.kind === 'open' ? await feedbackDrafts.get(scope.root, projectId, operationId, generation)
             : await feedbackDrafts.save(scope.root, projectId, operationId, generation, action.expectedVersion, action.fields, source);
           const confirmed = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>

@@ -86,8 +86,14 @@ export function ProductionFeedbackDraft({ projectId, instanceId, operationId, ge
       </select></label>
       <label>原工单编号（可选）<input type="number" min={1} max={10_000_000} value={draft.issueNumber ?? ''}
         onChange={event => update({ issueNumber: event.target.value === '' ? undefined : Number(event.target.value) })} /></label>
-      {draft.cause !== 'creative-choice' && <label>主动耗时（分钟，可留空）<input type="number" min={0} max={30_000} value={draft.activeMinutes ?? ''}
-        onChange={event => update({ activeMinutes: event.target.value === '' ? undefined : Number(event.target.value) })} /></label>}
+      {draft.cause !== 'creative-choice' && <>
+        {([['repeatCount', '发生次数', 1, 10_000], ['activeMinutes', '主动耗时（分钟）', 0, 30_000],
+          ['errorCostMinutes', '出错代价（分钟，自报）', 0, 30_000], ['potentialSavedMinutes', '潜在节省（分钟，估计）', 0, 30_000]] as const).map(([key, label, min, max]) =>
+          <label key={key}>{label}（可留空）<input type="number" min={min} max={max} value={draft[key] ?? ''}
+            onChange={event => update({ [key]: event.target.value === '' ? undefined : Number(event.target.value) })} /></label>)}
+        <label>已知命令入口（可留空）<input value={draft.availableEntry ?? ''} maxLength={100}
+          onChange={event => update({ availableEntry: event.target.value.trim() || undefined })} /></label>
+      </>}
       <Button variant="secondary" disabled={!FeedbackDraftFieldsSchema.safeParse(draft).success} onClick={() => void request('save')}>保存本机私稿</Button>
     </fieldset>
     {dirty && <Button variant="secondary" disabled={busy} onClick={() => { setDraft(saved); setDirty(false); setError(''); }}>放弃未保存的改动</Button>}
