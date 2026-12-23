@@ -1119,3 +1119,55 @@ it('does not pull a long-sequence tail occurrence back to frame 120 when watchin
     vi.unstubAllGlobals();
   }
 });
+
+it('submits a bounded calibrated reach window and jumps to the measured candidate peak without requesting image evidence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID(), layerId = crypto.randomUUID();
+  const tipId = crypto.randomUUID(), torsoId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const probe = { tip: { layerId, boneId: tipId, x: 1, y: 2 }, torsoBox: { layerId, boneId: torsoId, x: 0, y: 0, width: 20, height: 30 } };
+  const jumpToAudit = vi.fn();
+  const submit = vi.fn(async () => ({ ok: true as const, data: { status: 'completed', revision: 4, playbackAvailable: false,
+    candidates: [{ id: candidateId, label: '弯腕', version: 1, completedFrames: 14, totalFrames: 14, missing: [],
+      geometry: { reach: { basis: 'authored-torso-box', visibility: 'unknown-not-measured', probe,
+        coverageWindow: { startFrame: 114, endFrame: 128, expectedFrames: 15, measuredFrames: 14, missingFrames: [{ startFrame: 120, endFrame: 120 }] },
+        outsideIntervals: [{ startFrame: 114, endFrame: 119, startMs: 4750, endMs: 5000, durationMs: 250 }],
+        peakOutsideSample: { frameIndex: 121, shotTimeMs: 5042, protrusionPx: 12 } } },
+    }] } }));
+  const field = (label: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!;
+  async function edit(label: string, value: string) {
+    const input = field(label).querySelector('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  async function choose(label: string, value: string) {
+    const select = field(label).querySelector('select')!;
+    await act(async () => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); });
+  }
+  try {
+    const render = (version: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '弯腕', version }],
+      currentFrame: 114, frameCount: 160, output: { width: 640, height: 360 }, submit, jumpToAudit,
+      reachBones: [{ key: tipId, label: '指尖', layerId, boneId: tipId }, { key: torsoId, label: '躯干', layerId, boneId: torsoId }],
+    })));
+    await render(1);
+    await edit('结束帧', '128'); await choose('指尖骨点', tipId); await choose('躯干骨点', torsoId);
+    await edit('指尖局部坐标', '1,2'); await edit('躯干局部框', '0,0,20,30'); await edit('暂不测的帧', '120');
+    const button = [...host.querySelectorAll('button')].find(row => row.textContent === '只测几何外伸')!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ delivery: 'geometry', reachProbe: probe,
+      samples: { kind: 'reach-window', startFrame: 114, endFrame: 128, omitFrames: [120] } }));
+    expect(host.textContent).toContain('已测 14/15 帧');
+    expect(host.textContent).toContain('未覆盖：F120–F120');
+    expect(host.textContent).toContain('可见比例未知');
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '定位峰值')!.click());
+    expect(jumpToAudit).toHaveBeenCalledWith(shotId, { timeMs: 5042, layerIds: [layerId], boneId: tipId }, 4, candidateId, 1);
+    await render(2);
+    expect([...host.querySelectorAll('button')].find(row => row.textContent === '定位峰值')).toBeUndefined();
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

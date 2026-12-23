@@ -452,6 +452,7 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
 }).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+  .refine(command => command.samples.kind !== 'reach-window' || !!command.reachProbe && command.delivery === 'geometry', 'Reach window requires a native geometry reach probe.')
   .refine(command => !command.silhouetteProbe || !(command.output || command.region || command.compareToJobId ||
     command.reachProbe || command.cameraMode || command.layerIds || command.delivery), 'Silhouette measurement uses the native transparent output grid.');
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;

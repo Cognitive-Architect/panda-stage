@@ -307,7 +307,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     jumpToEditorialClue(exact.sequenceId, { ...exact.clue, ...(appearance.clue.source && { source: appearance.clue.source }) }, observedRevision, exact.takeId);
   }
 
-  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
+  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string, observedCandidateVersion?: number) {
     const current = editorProjectStore.getEditingSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
         current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shotId) {
@@ -318,12 +318,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }
     if (candidateId !== observationSetId) {
       const candidate = observationGroups.find(group => group.setId === observationSetId)?.candidates.find(row => row.id === candidateId);
-      if (!candidate || (observedStance && !checkedStance(observedStance))) {
+      if (!candidate || observedCandidateVersion !== undefined && candidate.version !== observedCandidateVersion || (observedStance && !checkedStance(observedStance))) {
         setError('已找不到该候选，请重新观察。'); return;
       }
       handle(async run => {
         await run({ kind: 'preview', setId: observationSetId, candidateId, shotId, auditLocation: { ...finding, revision: observedRevision },
-          ...(observedStance && { currentCandidate: { revision: observedRevision, version: candidate.version } }) });
+          ...((observedCandidateVersion !== undefined || observedStance) && { currentCandidate: { revision: observedRevision, version: observedCandidateVersion ?? candidate.version } }) });
       });
       return;
     }
@@ -961,6 +961,6 @@ function GroupObservation({ boneGroups, ...controls }: Omit<ComponentProps<typeo
         </optgroup>)}
       </select>
     </details>}
-    <RehearsalObservationControls {...controls} followTargets={followTargets} />
+    <RehearsalObservationControls {...controls} followTargets={followTargets} reachBones={boneGroups.flatMap(group => group.bones.map(bone => ({ ...bone, label: group.label + ' · ' + bone.label })))} />
   </>;
 }

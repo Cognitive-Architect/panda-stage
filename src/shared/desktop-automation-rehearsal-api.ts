@@ -423,6 +423,8 @@ const ObserveRehearsalActionSchema = z.strictObject({
     a.candidateIds.length >= 2 && a.candidateIds[0] === a.setId && a.delivery !== 'geometry'),
   'Editorial review compares an exact appearance with the original and at least one candidate.')
   .refine(a => !a.reachProbe || a.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+  .refine(a => !(a.samples?.kind === 'reach-window' || a.perCandidateSamples?.some(row => row.samples.kind === 'reach-window')) ||
+    !!a.reachProbe && a.delivery === 'geometry', 'Reach window requires a native geometry reach probe.')
   .refine(a => a.delivery !== 'geometry' || !(a.includeContactSheet || a.region || a.output), 'Geometry has no image output.');
 export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema>;
 

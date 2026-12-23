@@ -269,6 +269,29 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       peakOutsideSample: { frameIndex: 0 },
     } });
     for (const row of reachResult.geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
+    const window = { ...geometryInput, samples: { kind: 'reach-window', startFrame: 114, endFrame: 128, omitFrames: [120] } };
+    const gap = (await run('observe.frames', { ...window, session, jobId: randomUUID() })).data;
+    expect(gap.geometry.reach).toMatchObject({ coverageWindow: {
+      startFrame: 114, endFrame: 128, expectedFrames: 15, measuredFrames: 14, missingFrames: [{ startFrame: 120, endFrame: 120 }],
+    }, outsideSampleRuns: [{ startFrame: 114, endFrame: 119 }, { startFrame: 121, endFrame: 128 }] });
+    const complete = (await run('observe.frames', { ...window, samples: { ...window.samples, omitFrames: [] }, session, jobId: randomUUID() })).data;
+    expect(complete.geometry.reach).toMatchObject({ coverageWindow: { measuredFrames: 15, missingFrames: [] },
+      completeConsecutiveFrames: true, outsideSampleRuns: [{ startFrame: 114, endFrame: 128 }] });
+    const candidateWindow = randomUUID();
+    await run('rehearsal', { session, action: { kind: 'observe', ...window, setId: started.setId, candidateIds: candidateIds.slice(0, 2), jobId: candidateWindow } });
+    await observation.whenSettled(candidateWindow);
+    const candidateReceipt = (await run('job.status', { jobId: candidateWindow })).data;
+    expect(candidateReceipt.candidates).toHaveLength(2);
+    const observed = candidateReceipt.candidates[0];
+    await expect(run('rehearsal', { session, action: { kind: 'preview', setId: started.setId, candidateId: observed.id,
+      shotId: IDS.shot, auditLocation: { timeMs: frameTimeMs(121, project.fps), layerIds: [IDS.layerChar], revision },
+      currentCandidate: { revision, version: observed.version + 1 } } })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+
+    for (const row of candidateReceipt.candidates) expect(row.geometry.reach.coverageWindow).toMatchObject({
+      expectedFrames: 15, measuredFrames: 14, missingFrames: [{ startFrame: 120, endFrame: 120 }],
+    });
+    expect(loads).toHaveLength(count);
+
 
     const unknownId = randomUUID();
     await run('rehearsal', { session, action: { kind: 'observe', ...geometryInput, jobId: unknownId,

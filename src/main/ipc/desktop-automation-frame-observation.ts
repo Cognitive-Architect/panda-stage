@@ -35,7 +35,7 @@ import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/R
 import type { ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe } from '../../shared/desktop-frame-observation';
+import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
@@ -63,6 +63,15 @@ type Samples = ObservationCommand['samples'];
 type Marker = 'opening' | 'closing' | 'dialogue-start' | 'dialogue-end' | 'event-start' | 'event-end' | 'camera-key' | 'spacing';
 type Milestone = { timeMs: number; reasons: Marker[] };
 function observationTimes(samples: Exclude<Samples, { kind: 'milestones' }>, durationMs: number, fps: number): number[] {
+  if (samples.kind === 'reach-window') {
+    const { startFrame, endFrame, omitFrames = [] } = samples;
+    if (endFrame < startFrame || endFrame - startFrame >= 24 || frameTimeMs(endFrame, fps) >= durationMs ||
+        omitFrames.some(frame => frame < startFrame || frame > endFrame))
+      throw Error('Reach window must lie within the selected Shot, up to 24 frames.');
+    const skipped = new Set(omitFrames);
+    return Array.from({ length: endFrame - startFrame + 1 }, (_, i) => startFrame + i)
+      .filter(frame => !skipped.has(frame)).map(frame => frameTimeMs(frame, fps));
+  }
   const count = samples.kind === 'sequence' ? samples.count
     : samples.kind === 'times' ? samples.timesMs.length : samples.frameIndexes.length;
   if (!Number.isSafeInteger(count) || count < 1 || count > MAX_OBSERVATION_SAMPLES) {
@@ -173,6 +182,7 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
     if (points.every(point => point !== undefined)) footPoints = points;
   }
   let reachPx: number | null = null;
+  let reachScreen: { tip: { x: number; y: number }; torso: readonly { x: number; y: number }[] } | undefined;
   if (reachProbe) {
     const { tip, torsoBox: box } = reachProbe;
     const point = projectAnchor(tip, false)?.(tip.x, tip.y);
@@ -184,6 +194,7 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
       const bottomLeft = torsoPoint(box.x, box.y + box.height);
       if (topLeft && topRight && bottomRight && bottomLeft) {
         reachPx = distanceOutsideAuthoredBox(point, [topLeft, topRight, bottomRight, bottomLeft]);
+        if (reachPx !== null) reachScreen = { tip: point, torso: [topLeft, topRight, bottomRight, bottomLeft] };
       }
     }
   }
@@ -191,7 +202,7 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
   return {
     ...(auditSupportPoint && { auditSupportPoint }),
     ...(footPoints && { footPoints }),
-    ...(reachProbe && { reachPx }),
+    ...(reachProbe && { reachPx, reachScreen }),
     frameIndex: isValidFrameTime(timeMs, project.fps) ? frameIndexForTimeMs(timeMs, project.fps) : null,
     shotTimeMs: timeMs, evaluatedTimeMs: evaluated.timeMs, anomalies,
     state: {
@@ -214,15 +225,15 @@ function readGeometry(project: Project, shot: Shot, times: readonly number[], cm
   const cameraAt = prepareShotCamera(project, shot, cmd.cameraMode ?? 'static');
   const selected = cmd.layerIds ? new Set(cmd.layerIds) : undefined;
   const samples = times.map(time => evaluateSample(project, shot, time, cameraAt, selected, undefined, undefined, cmd.reachProbe));
-  return geometryFromSamples(project, samples, cmd.reachProbe);
+  return geometryFromSamples(project, samples, cmd.reachProbe, cmd.samples.kind === 'reach-window' ? cmd.samples : undefined, shot.durationMs);
 }
 
-function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[], reachProbe?: ObservationReachProbe) {
+function geometryFromSamples(project: Project, samples: ReturnType<typeof evaluateSample>[], reachProbe?: ObservationReachProbe, window?: ReachFrameWindow, durationMs?: number) {
   const layerIds = new Set(samples.flatMap(sample => sample.state.layers.map(layer => layer.layerId)));
   return {
     source: 'formal-evaluation',
     pixelCapture: false,
-    ...(reachProbe && { reach: summarizeAuthoredReach(reachProbe, samples) }),
+    ...(reachProbe && { reach: summarizeAuthoredReach(reachProbe, samples, project.fps, window, durationMs) }),
     samples: samples.map(({ frameIndex, shotTimeMs, evaluatedTimeMs, anomalies }) => ({ frameIndex, shotTimeMs, evaluatedTimeMs, ...(anomalies.length && { anomalies }) })),
     camera: samples.map(sample => sample.state.camera ?? {
       centerX: project.width / 2, centerY: project.height / 2, zoom: 1, rotationDeg: 0,
@@ -1251,7 +1262,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describeProgress(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
-    if ((geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
+    if ((cmd.samples.kind === 'reach-window' && (!geometryOnly || !cmd.reachProbe)) || (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
     }
     if (disposed || (!geometryOnly && !canLeaseRenderer() && !waitForRenderer)) {
@@ -1635,6 +1646,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const target = preview.shots.find(shot => shot.id === action.shotId);
       if (!target || action.layerIds?.some(id => !target.layers.some(l => l.id === id))) throw new Error('Missing Shot or Layer.');
       const plan = per.get(variant.id);
+      // The full requested geometry window, including intentionally omitted
+      // endpoints, must fit this exact candidate; omissions are not permission
+      // to report beyond its actual Shot boundary.
+      const samplePlan = plan?.samples ?? action.samples;
+      if (samplePlan?.kind === 'reach-window') resolveTimes(samplePlan, target);
       const times = common ?? (plan && resolveTimes(plan.samples, target));
       if (!times || (plan?.beatLabels && plan.beatLabels.length !== times.length)) throw new Error('Select one label per sample.');
       return { preview, target, plan, times, editorial };
@@ -2217,7 +2233,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               const camera = prepareShotCamera(preview, target, action.cameraMode ?? 'static');
               const selected = action.layerIds && new Set(action.layerIds);
               job.samples = times.map(t => evaluateSample(preview, target, t, camera, selected, undefined, undefined, action.reachProbe));
-              job.geometry = geometryFromSamples(preview, job.samples, action.reachProbe);
+              const samplePlan = plan?.samples ?? action.samples;
+              job.geometry = geometryFromSamples(preview, job.samples, action.reachProbe,
+                samplePlan?.kind === 'reach-window' ? samplePlan : undefined, target.durationMs);
               delete job.rehearsal;
               job.status = 'completed';
               row.job = job;

@@ -1,5 +1,5 @@
 import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
-import { MAX_PROJECT_REHEARSAL_FRAMES, observationRegionFits } from '../../shared/desktop-frame-observation';
+import { MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { z } from 'zod';
@@ -21,6 +21,14 @@ const ObservedContact = z.object({
 export type ObservedContactTarget = z.infer<typeof ObservedContact>;
 export type ContactJump = { kind: 'contact' } | { kind: 'action'; eventId: string } |
   { kind: 'audio'; id: string } | { kind: 'camera'; timeMs: number };
+const ReachRun = z.object({ startFrame: z.int(), endFrame: z.int() });
+const ReachReadout = z.object({
+  basis: z.literal('authored-torso-box'), visibility: z.literal('unknown-not-measured'), probe: ObservationReachProbeSchema,
+  coverageWindow: z.object({ startFrame: z.int(), endFrame: z.int(), expectedFrames: z.int(), measuredFrames: z.int(),
+    missingFrames: z.array(ReachRun) }).nullable().optional(),
+  outsideIntervals: z.array(ReachRun.extend({ startMs: z.int(), endMs: z.int(), durationMs: z.number() })).optional(),
+  peakOutsideSample: z.object({ frameIndex: z.int().nullable(), shotTimeMs: z.int(), protrusionPx: z.number().nullable() }).nullable(),
+});
 const ObservationReceipt = z.object({
   jobId: z.uuid().optional(),
   revision: z.int().nonnegative(),
@@ -43,7 +51,7 @@ const ObservationReceipt = z.object({
     error: z.string().optional(), audioError: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
     followFallbackFrames: z.array(z.int().nonnegative()).optional(),
-    version: z.int().positive().optional(), editorialEvidence: EditorialReviewEvidenceSchema.optional(), audit: RehearsalAuditReportSchema.optional(),
+    version: z.int().positive().optional(), geometry: z.object({ reach: ReachReadout.optional() }).optional(), editorialEvidence: EditorialReviewEvidenceSchema.optional(), audit: RehearsalAuditReportSchema.optional(),
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
@@ -141,7 +149,8 @@ export interface RehearsalObservationControlsProps {
   shotId: string;
   revision: number;
   session: RehearsalObservationControl['session'];
-  candidates: readonly { id: string; label: string }[];
+  candidates: readonly { id: string; label: string; version?: number }[];
+  reachBones?: readonly { key: string; label: string; layerId: string; boneId: string }[];
   currentFrame: number;
   frameCount: number;
   output: { width: number; height: number };
@@ -155,14 +164,14 @@ export interface RehearsalObservationControlsProps {
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
-  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string) => void;
+  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string, observedCandidateVersion?: number) => void;
   jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToEditorialClue, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -226,6 +235,19 @@ export function RehearsalObservationControls({
   const followInvalid = Boolean(followTargets?.length && (!Number.isInteger(followWidth) || followWidth < 2 || followWidth > output.width ||
     !Number.isInteger(followHeight) || followHeight < 2 || followHeight > output.height));
 
+  const [reachTip, setReachTip] = useState('');
+  const [reachTorso, setReachTorso] = useState('');
+  const [reachOffset, setReachOffset] = useState('');
+  const [reachBox, setReachBox] = useState('');
+  const [reachOmit, setReachOmit] = useState('');
+  const tipBone = reachBones?.find(row => row.key === reachTip);
+  const torsoBone = reachBones?.find(row => row.key === reachTorso);
+  const numbers = (value: string) => value.split(/[,，]/u).map(row => row.trim() ? Number(row) : NaN);
+  const [tipX, tipY] = numbers(reachOffset), [boxX, boxY, boxW, boxH] = numbers(reachBox);
+  const reachProbe = ObservationReachProbeSchema.safeParse({ tip: tipBone && { layerId: tipBone.layerId, boneId: tipBone.boneId, x: tipX, y: tipY },
+    torsoBox: torsoBone && { layerId: torsoBone.layerId, boneId: torsoBone.boneId, x: boxX, y: boxY, width: boxW, height: boxH } });
+  const reachWindow = ObservationSamplesSchema.safeParse({ kind: 'reach-window', startFrame: first, endFrame: last,
+    omitFrames: reachOmit.trim() ? numbers(reachOmit) : undefined });
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
   const [followMethodText, setFollowMethodText] = useState('');
@@ -597,6 +619,24 @@ export function RehearsalObservationControls({
   }
 
   return <section className="rehearsal-continuous" aria-label="连续对照">
+    {!!reachBones?.length && <details><summary>几何外伸与缺帧</summary>
+      <p>按校准骨点与躯干矩形求值，不传图，不代表实际轮廓或可见比例。</p>
+      <label>指尖骨点<select value={reachTip} disabled={busy} onChange={e => setReachTip(e.target.value)}>
+        <option value="">选择指尖</option>{reachBones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+      </select></label>
+      <label>指尖局部坐标<input value={reachOffset} disabled={busy} placeholder="x,y" onChange={e => setReachOffset(e.target.value)} /></label>
+      <label>躯干骨点<select value={reachTorso} disabled={busy} onChange={e => setReachTorso(e.target.value)}>
+        <option value="">选择躯干</option>{reachBones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+      </select></label>
+      <label>躯干局部框（排除手臂）<input value={reachBox} disabled={busy} placeholder="x,y,宽,高" onChange={e => setReachBox(e.target.value)} /></label>
+      <label>暂不测的帧（可选）<input value={reachOmit} disabled={busy} placeholder="120,122" onChange={e => setReachOmit(e.target.value)} /></label>
+      <Button variant="secondary" disabled={busy || invalid || !reachProbe.success || !reachWindow.success || numbers(reachOffset).length !== 2 ||
+        numbers(reachBox).length !== 4 || !chosen.length || reachWindow.data.kind !== 'reach-window'}
+        onClick={() => { if (!reachProbe.success || !reachWindow.success || reachWindow.data.kind !== 'reach-window') return;
+          void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+            candidateIds: selectedCandidates, samples: reachWindow.data, delivery: 'geometry', reachProbe: reachProbe.data }); }}>只测几何外伸</Button>
+    </details>}
+
     <div className="rehearsal-continuous-controls">
       <label>起始帧 <input type="number" min={0} max={frameCount - 1} value={Number.isNaN(first) ? '' : first}
         onChange={event => setFirst(event.target.valueAsNumber)} disabled={busy} /></label>
@@ -892,6 +932,19 @@ export function RehearsalObservationControls({
           row.followFallbackFrames.map(frame => 'F' + frame).join('、') + '（保留原景，可手标）'}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
           range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}
+        {!running && row.geometry?.reach && (() => {
+          const reach = row.geometry.reach;
+          const coverage = reach.coverageWindow;
+          return <div><p>校准框外伸（非实际轮廓）· 已测 {coverage?.measuredFrames ?? row.completedFrames}/{coverage?.expectedFrames ?? row.totalFrames} 帧；可见比例未知</p>
+            {!!coverage?.missingFrames.length && <p>未覆盖：{coverage.missingFrames.map(gap => 'F' + gap.startFrame + '–F' + gap.endFrame).join('、')}</p>}
+            {reach.outsideIntervals?.map(run => <p key={run.startFrame}>外伸 F{run.startFrame}–F{run.endFrame} · {run.durationMs} ms</p>)}
+            {reach.peakOutsideSample && <p>已测峰值 {reach.peakOutsideSample.protrusionPx?.toFixed(2)} px · F{reach.peakOutsideSample.frameIndex}
+              {jumpToAudit && (row.id === setId || row.version !== undefined && candidates.some(candidate => candidate.id === row.id && candidate.version === row.version)) &&
+                <Button variant="secondary" disabled={busy} onClick={() => jumpToAudit(shotId, {
+                  timeMs: reach.peakOutsideSample!.shotTimeMs, layerIds: [reach.probe.tip.layerId], boneId: reach.probe.tip.boneId,
+                }, receipt.revision, row.id, row.version)}>定位峰值</Button>}</p>}
+          </div>;
+        })()}
         {!running && row.editorialEvidence && <p>
           {row.editorialEvidence.position ? '核对位置：作品 ' + row.editorialEvidence.position.timeMs + ' ms / 源镜 ' +
             row.editorialEvidence.position.sourceTimeMs + ' ms' : '未定位到同一实际出镜'}
