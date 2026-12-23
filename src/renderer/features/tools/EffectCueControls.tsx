@@ -4,7 +4,7 @@ import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
 import { planSourceCueRetime } from '../../../domain/services/EffectCueSourceImpact';
 import { AudioClipService } from '../../../domain/services/AudioClipService';
-import { bindEffectCue, effectDrivers, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
@@ -162,10 +162,37 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         });
         const driverMarker = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
         const contact = shot.timelineMarkers?.find(marker => marker.id === driverMarker)?.footContact;
-        return [<li key={id}>{clip.name} · {locked ? '时间已锁定' : `偏移 ${offset > 0 ? '+' : ''}${offset} ms`}{' '}
+        return [<li key={id}>{clip.name} · {locked ? '时间已锁定' : `偏移 ${offset > 0 ? '+' : ''}${offset} ms`}
+          {clip.syncPointSourceMs !== undefined ? ` · 响点 ${clip.syncPointSourceMs}ms` : ''}{' '}
           <Button type="button" variant="secondary" onClick={() => timing(locked ? 'follow' : 'lock')}>
             {locked ? '恢复声音跟随' : '锁定声音时间'}
           </Button>{' '}<Button type="button" variant="secondary" onClick={() => timing('detach')}>仅断开此声音</Button>
+          {clip.role !== 'dialogue' && <details>
+            <summary>片内响点对位</summary>
+            <label>片内响点（ms）<input type="number" min={clip.offsetMs} max={clip.offsetMs + (clip.endMs - clip.startMs)} step={1}
+              defaultValue={clip.syncPointSourceMs ?? clip.offsetMs}
+              onBlur={event => {
+                const parsed = Math.round(Number(event.target.value));
+                if (!Number.isSafeInteger(parsed)) return;
+                run(() => {
+                  if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
+                  editorProjectStore.editProject(project => {
+                    const res = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, id, { syncPointSourceMs: parsed });
+                    if (!res.ok) throw new Error(res.reason ?? '无法对准动作标记。');
+                    return res.project;
+                  }, '对准撞击响点');
+                });
+              }} /></label>
+            <Button type="button" variant="secondary" onClick={() => run(() => {
+              if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
+              const syncMs = clip.syncPointSourceMs ?? clip.offsetMs;
+              editorProjectStore.editProject(project => {
+                const res = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, id, { syncPointSourceMs: syncMs });
+                if (!res.ok) throw new Error(res.reason ?? '无法对准动作标记。');
+                return res.project;
+              }, '对准撞击响点');
+            })}>用当前响点对准动作标记</Button>
+          </details>}
           {!contact && (cue.driver.kind === 'event' || cue.driver.kind === 'marker') && <label>本次移动时怎样处理 {clip.name}
             <select value={(policyDrafts[cue.id] ?? []).find(row => row.clipId === id)?.mode ?? ''}
               onChange={event => {

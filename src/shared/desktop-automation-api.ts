@@ -945,6 +945,8 @@ const effectBindStep = z.strictObject({ name: z.literal('effects.bind'), shotId:
 });
 const effectAudioTimingStep = z.strictObject({ name: z.literal('effects.audio.timing'), shotId: z.uuid(),
   cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) });
+const effectAudioSyncPointStep = z.strictObject({ name: z.literal('effects.audio.sync-point'), shotId: z.uuid(),
+  cueId: z.uuid(), clipId: z.uuid(), syncPointSourceMs: TimeMsSchema, cueOffsetMs: z.number().int().min(-10_000).max(10_000).optional() });
 const effectRetimeStep = z.strictObject({ name: z.literal('effects.retime'), shotId: z.uuid(),
   cueId: z.uuid(), targetTimeMs: TimeMsSchema, audioPolicy: EffectRetimeAudioPolicySchema.optional() });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });
@@ -1176,6 +1178,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
+  effectAudioSyncPointStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape, preview: z.enum(['original','candidate']).optional() }),
   z.strictObject({ name: z.literal('editorial.cue-retime.apply'), ...EditorialCueRetimeShape }),
   z.strictObject({ name: z.literal('editorial.cue-retime.withdraw'), ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), confirm: z.literal(true) }),

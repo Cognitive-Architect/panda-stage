@@ -70,7 +70,7 @@ import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeServic
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
-import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1958,6 +1958,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.audio.timing') {
       editorProjectStore.editProject(project => setEffectCueAudioTiming(project, command.shotId, command.cueId, command.clipId, command.mode), '设置声音联动');
       return outcome(current.revision, { command: command.name, cueId: command.cueId, clipId: command.clipId, mode: command.mode });
+    }
+    if (command.name === 'effects.audio.sync-point') {
+      const planned = planAlignAudioClipSyncPointToCue(current.project, command.shotId, command.cueId, command.clipId, {
+        syncPointSourceMs: command.syncPointSourceMs,
+        cueOffsetMs: command.cueOffsetMs,
+      });
+      if (!planned.ok) return fail('COMMAND_FAILED', planned.reason ?? '片内响点对位失败。');
+      editorProjectStore.editProject(() => planned.project, '对准撞击响点');
+      return outcome(current.revision, {
+        command: command.name, cueId: command.cueId, clipId: command.clipId,
+        syncPointSourceMs: command.syncPointSourceMs, impactShotMs: planned.impactShotMs,
+        preRollMs: planned.preRollMs, shortfallMs: planned.shortfallMs,
+      });
     }
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
