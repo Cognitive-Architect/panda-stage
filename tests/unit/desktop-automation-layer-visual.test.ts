@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { defaultLayerVisualEffects } from '../../src/domain/models/layerVisualEffects';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -7,8 +8,7 @@ import { buildProject, IDS } from './domain/testProject';
 
 const sessionId = '72300000-0000-4000-8000-000000000001';
 afterEach(() => editorProjectStore.clear());
-function setup() {
-  const project = buildProject();
+function setup(project = buildProject()) {
   editorProjectStore.open('C:/temp/visual-contract.pandastage', project);
   const session = { sessionId, instanceId: editorProjectStore.getProjectInstanceId()!, projectId: project.id };
   const execute = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
@@ -97,4 +97,37 @@ it('configures or disables one live contact controller without baking the layer 
   expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: { activeIds: [id], contactId: id } } } });
   expect(run(IDS.layerChar, { kind: 'motion.controllers', controllers: [{ ...controller, enabled: false }] })).toMatchObject({ ok: true });
   expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: null } } });
+});
+
+it('reports actual object restrictions separately without blocking other legal appearance operations', () => {
+  const { run, query } = setup();
+  const before = editorProjectStore.getSnapshot()!;
+  expect(query(IDS.layerBg, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: false, reason: expect.stringContaining('背景') },
+    coverageMask: { create: { available: false }, clear: { available: false } },
+  } } });
+  expect(query(IDS.layerChar, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: false, reason: expect.stringContaining('仅普通位图') },
+    coverageMask: { create: { available: true }, clear: { available: true } },
+  } } });
+  expect(query(IDS.layerAsset, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: true }, coverageMask: { create: { available: true }, clear: { available: true } },
+  } } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] })).toMatchObject({ ok: true });
+  expect(query(IDS.layerChar, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    coverageMask: { create: { available: false, reason: expect.stringContaining('其他遮罩覆盖') }, clear: { available: true } },
+  } } });
+});
+
+it('reports final-shot authoring restrictions without suggesting a preview is a writable edit', () => {
+  const { run, query } = setup(editShotApproval(buildProject(), IDS.shot, 'finalize'));
+  const before = editorProjectStore.getSnapshot()!;
+  expect(query(IDS.layerAsset, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: false, reason: expect.stringContaining('定稿') },
+    coverageMask: { create: { available: false, reason: expect.stringContaining('定稿') }, clear: { available: false } },
+  } } });
+  expect(run(IDS.layerAsset, { kind: 'warp.bind', timeMs: 0 })).toMatchObject({ ok: false });
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
 });

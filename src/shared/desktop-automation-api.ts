@@ -863,6 +863,15 @@ const layerTemporalEditStep = z.strictObject({ name: z.literal('layer.temporal.e
     z.strictObject({ kind: z.literal('animation.source-loop'), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
       throughLayerId: z.uuid().optional(), closingReference: z.boolean().optional() }),
   ]) });
+// Both editing and native rehearsal use the same pin identity/topology contract.
+const warpControlEdits = [
+  z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1).optional(),
+    pinId: PinWarpIdSchema.optional(), topologyVersion: TimeMsSchema.optional(), point: PinWarpPointSchema })
+    .refine(edit => (edit.pinId === undefined) !== (edit.pinIndex === undefined), 'Specify the stable point ID or the versioned ordinal, not both.'),
+  z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
+  z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
+] as const;
+
 const layerVisualEditStep = z.strictObject({ name: z.literal('layer.visual.edit'), shotId: z.uuid(), layerId: z.uuid(),
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('coverage-mask'), targetLayerIds: LayerCoverageMaskTargetsSchema.nullable() }),
@@ -872,7 +881,7 @@ const layerVisualEditStep = z.strictObject({ name: z.literal('layer.visual.edit'
     z.strictObject({ kind: z.literal('depth.key'), timeMs: TimeMsSchema, depth: LayerDepthSchema.optional() }),
     z.strictObject({ kind: z.literal('depth.remove-key'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.enum(['warp.bind', 'warp.add-pose', 'warp.remove-pose', 'warp.reset-pose']), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1), point: PinWarpPointSchema }),
+    ...warpControlEdits,
     z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
     z.strictObject({ kind: z.literal('warp.clear') }),
   ]) });
@@ -1564,11 +1573,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('depth.key'), timeMs: TimeMsSchema, depth: LayerDepthSchema.optional() }),
       z.strictObject({ kind: z.literal('depth.remove-key'), timeMs: TimeMsSchema }),
       z.strictObject({ kind: z.enum(['warp.bind', 'warp.add-pose', 'warp.remove-pose', 'warp.reset-pose']), timeMs: TimeMsSchema }),
-      z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1).optional(),
-        pinId: PinWarpIdSchema.optional(), topologyVersion: TimeMsSchema.optional(), point: PinWarpPointSchema })
-        .refine(edit => (edit.pinId === undefined) !== (edit.pinIndex === undefined), 'Specify the stable point ID or the versioned ordinal, not both.'),
-      z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
-      z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
+      ...warpControlEdits,
       z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
       z.strictObject({ kind: z.literal('motion.bake'), startMs: TimeMsSchema, endMs: TimeMsSchema,
         proceduralIds: z.array(z.uuid()).max(12), characterControllerIds: z.array(z.uuid()).max(12).optional() }),

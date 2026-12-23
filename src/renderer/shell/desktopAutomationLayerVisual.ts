@@ -15,6 +15,7 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
   const warp = active?.pinWarp;
   return {
     shotId: shot.id, layerId: layer.id,
+    capabilities: new LayerService().inspectVisualEditCapabilities(project, shot.id, layer.id),
     authored: { contactMarks: layer.contactMarks ?? [],
       ...(layer.doorGrip && { doorGrip: { actorLayerId: layer.doorGrip.actorLayerId, sourceEventId: layer.doorGrip.sourceEventId,
         hingeMarkId: layer.doorGrip.hingeMarkId, gripMarkId: layer.doorGrip.gripMarkId, handBoneId: layer.doorGrip.handBoneId,

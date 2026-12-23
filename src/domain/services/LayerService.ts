@@ -1,3 +1,4 @@
+import { assertShotEditable } from '../models/shotFinal';
 import { LayerProceduralControllersSchema, type LayerProceduralController } from '../models/layerProceduralMotion';
 import { parkedRigRecords } from '../selectors/parkedRigResources';
 import { resolveLayerAnimationTimeLink } from '../animation-time-link';
@@ -3157,6 +3158,50 @@ export class LayerService {
     });
   }
 
+  private coverageMaskTarget(project: Project, shotId: string, layerId: string) {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    if (layer.source.kind === 'control') {
+      throw new LayerServiceError(
+        'COVERAGE_MASK_CONTROL_LAYER',
+        '控制层没有可用于遮罩的画面。',
+      );
+    }
+    return { shot, layer };
+  }
+
+  private assertCanBecomeCoverageMask(shot: Shot, layer: Layer) {
+    if (resolveShotCoverageMasks(shot).maskLayerIdByTarget.has(layer.id)) {
+      throw new LayerServiceError(
+        'COVERAGE_MASK_LAYER_CONFLICT',
+        `图层“${layer.name}”当前被其他遮罩覆盖，不能同时作为遮罩。请先解除原遮罩。`,
+      );
+    }
+  }
+
+  /** Read only: report the same source/lock rules used by the writers.
+   * Specific mask target IDs and a warp pose are still validated on planning. */
+  inspectVisualEditCapabilities(project: Project, shotId: string, layerId: string) {
+    const check = (operation: () => unknown) => {
+      try { assertShotEditable(project, shotId); operation(); return { available: true as const }; }
+      catch (error) {
+        return { available: false as const, reason: error instanceof Error ? error.message : '此图层不支持此操作。' };
+      }
+    };
+    return {
+      warp: check(() => this.pinWarpTarget(project, shotId, layerId)),
+      coverageMask: {
+        create: check(() => {
+          const { shot, layer } = this.coverageMaskTarget(project, shotId, layerId);
+          this.assertCanBecomeCoverageMask(shot, layer);
+        }),
+        clear: check(() => this.coverageMaskTarget(project, shotId, layerId)),
+      },
+    };
+  }
+
   /**
    * Sets (or clears) an author-level coverage mask relationship (#1454).
    * A Layer with `maskTargets` present is a mask layer and is not drawn as
@@ -3169,16 +3214,7 @@ export class LayerService {
     layerId: string,
     targetLayerIds: readonly string[] | null,
   ): Project {
-    const shot = this.shot(project, shotId);
-    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
-    this.assertContentLayer(shot, layer);
-    this.assertEditable(shot, layer);
-    if (layer.source.kind === 'control') {
-      throw new LayerServiceError(
-        'COVERAGE_MASK_CONTROL_LAYER',
-        '控制层没有可用于遮罩的画面。',
-      );
-    }
+    const { shot, layer } = this.coverageMaskTarget(project, shotId, layerId);
     if (targetLayerIds === null) {
       if (layer.maskTargets === undefined) return project;
       const { maskTargets: _previous, ...base } = layer;
@@ -3188,14 +3224,7 @@ export class LayerService {
         layers: shot.layers.map((entry) => (entry === layer ? base : entry)),
       });
     }
-    const claimedMaskLayerId = resolveShotCoverageMasks(shot)
-      .maskLayerIdByTarget.get(layer.id);
-    if (claimedMaskLayerId !== undefined) {
-      throw new LayerServiceError(
-        'COVERAGE_MASK_LAYER_CONFLICT',
-        `图层“${layer.name}”当前被其他遮罩覆盖，不能同时作为遮罩。请先解除原遮罩。`,
-      );
-    }
+    this.assertCanBecomeCoverageMask(shot, layer);
     const parsed = LayerCoverageMaskTargetsSchema.parse([...targetLayerIds]);
     const previous = layer.maskTargets;
     if (
