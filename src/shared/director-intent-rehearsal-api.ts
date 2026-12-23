@@ -50,6 +50,19 @@ export const DirectorStyleSoundStart = z.strictObject({
 export const DirectorStyleReactionReceiptSchema = z.strictObject({ ...styleReactionFields, sourceExitMs: clock });
 export type DirectorStyleReactionReceipt = z.infer<typeof DirectorStyleReactionReceiptSchema>;
 export type DirectorStyleComparison = z.infer<typeof DirectorStyleComparisonSchema>;
+const styleGazeFields = {
+  shotId: Id, layerId: Id, targetLayerId: Id, originPartId: Id,
+  headPartIds: z.array(Id).min(1).max(12), eyePartIds: z.array(Id).max(8),
+  cueFrame: clock, segment: range, holdFrames: clock.min(1).max(100),
+  headTravel: z.number().finite().min(0).max(200), eyeTravel: z.number().finite().min(0).max(200),
+  inheritedStyleId: DirectorStyleId, inheritedReactionMs: clock.max(3000), exceptionDelayMs: clock.max(3000),
+  comparison: DirectorStyleComparisonSchema.optional(),
+};
+export const DirectorStyleGazeStart = z.strictObject({
+  kind: z.literal('style-gaze-start'), expectedRevision: clock, ...styleGazeFields,
+}).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide distinct gaze timings.');
+export const DirectorStyleGazeReceiptSchema = z.strictObject(styleGazeFields);
+export type DirectorStyleGazeReceipt = z.infer<typeof DirectorStyleGazeReceiptSchema>;
 export const IntentRehearsalNote = z.strictObject({
   kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,
   saw: z.string().trim().min(1).max(240), unclear: z.string().trim().min(1).max(240),

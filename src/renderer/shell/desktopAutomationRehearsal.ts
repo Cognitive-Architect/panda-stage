@@ -21,8 +21,9 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
+import { planGazeFollow } from '../../domain/services/GazeFollowService';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
-import type { DirectorStyleReactionReceipt, IntentNote } from '../../shared/director-intent-rehearsal-api';
+import type { DirectorStyleGazeReceipt, DirectorStyleReactionReceipt, IntentNote } from '../../shared/director-intent-rehearsal-api';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
@@ -121,7 +122,7 @@ type Set = {
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera' | 'style-sound'; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze'; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -1052,10 +1053,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return result({ setId: set.id, revision: set.revision, candidates, limitations });
     }
 
-    if (action.kind === 'intent-start' || action.kind === 'style-camera-start' || action.kind === 'style-sound-start') {
+    if (action.kind === 'intent-start' || action.kind === 'style-camera-start' || (action.kind === 'style-sound-start' || action.kind === 'style-gaze-start')) {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
       const base = editor.current.project;
       const style = action.kind !== 'intent-start';
+      let styleGaze: DirectorStyleGazeReceipt | undefined;
       let styleReaction: DirectorStyleReactionReceipt | undefined;
       let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
       let styleGoal = '机位风格盲比';
@@ -1131,11 +1133,43 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         draft = { trials: [{ title: '自由 · 保留原声', project: base },
           trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), inherited),
           trial('破例 · 本次指定反应节拍', exception)], skipped: [] };
+      } else if (action.kind === 'style-gaze-start') {
+        const shot = base.shots.find(row => row.id === action.shotId);
+        const rule = base.directorStyles?.find(row => row.id === action.inheritedStyleId);
+        if (!shot || !rule || resolveDirectorStyle(base, rule.id) !== rule || rule.reactionMs !== action.inheritedReactionMs)
+          throw Error('请选择有效镜头和已保存的导演反应规则。');
+        // Legacy shots derive their framing from the live playback preference.
+        // This blind set must not infer a static view or silently change it.
+        if (!shot.camera) throw Error('请先在当前镜头明确保存机位模式，再试演局部目光；不会修改全局机位偏好。');
+        const cueMs = frameTimeMs(action.cueFrame);
+        const frames = [rule.reactionMs, action.exceptionDelayMs].map(delay => frameIndexForTimeMs(cueMs + delay));
+        if (frames[0] === frames[1] || action.segment.endMs > shot.durationMs || cueMs < action.segment.startMs || cueMs >= action.segment.endMs ||
+            frames.some(frame => frame < 1 || frameTimeMs(frame - 1) < action.segment.startMs || frameTimeMs(frame + action.holdFrames) >= action.segment.endMs))
+          throw Error('两种目光节拍、保护帧及恢复帧必须完整落在所选戏段内，且落在不同帧。');
+        const trial = (title: string, frame: number) => {
+          const planned = planGazeFollow(base, shot.id, { layerId: action.layerId, targetLayerId: action.targetLayerId,
+            originPartId: action.originPartId, headPartIds: action.headPartIds, eyePartIds: action.eyePartIds,
+            headStartFrame: frame, endFrame: frame + action.holdFrames, leadFrames: 0, eyeTravel: action.eyeTravel,
+            headTravel: action.headTravel, unavailable: 'release' });
+          if (planned.unavailableFrames.length) throw Error('所选戏段存在不可定位的目光目标；保留原版或调整范围。');
+          const changes = rehearsalChanges(base, planned.project, [shot.id]);
+          if (!changes.length || changes.some(row => stableReceiptJson(row.path.slice(0, 5)) !== stableReceiptJson([
+            { field: 'shots' }, { id: shot.id }, { field: 'layers' }, { id: action.layerId }, { field: 'shotMotion' }])))
+            throw Error('无法仅调整所选角色的局部目光。');
+          return { title, project: planned.project };
+        };
+        const { kind: _kind, expectedRevision: _revision, ...receipt } = action;
+        void _kind; void _revision;
+        styleGaze = receipt;
+        styleGoal = '局部目光风格盲比 · 已保存规则 ' + rule.id + ' / ' + rule.reactionMs + ' ms';
+        draft = { trials: [{ title: '自由 · 保留原表演', project: base },
+          trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), frames[0]!),
+          trial('破例 · 本次指定反应节拍', frames[1]!)], skipped: [] };
       } else draft = planDirectorIntentTrials(base, action);
       const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
-          ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : 'style-camera' as const } : {}),
-          ...(styleReaction && { styleReaction }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
+          ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : 'style-camera' as const } : {}),
+          ...(styleReaction && { styleReaction }), ...(styleGaze && { styleGaze }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
       const candidates = order.map(({ row }, index) => {
@@ -1144,7 +1178,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       });
       sets.set(set.id, set);
       return result({ setId: set.id, revision: set.revision, candidates, blind: true, countUnavailable: draft.skipped.length,
-        ...(styleReaction && { comparisonStatus: styleReaction.comparison ? 'requested-not-verified' : 'local-only' }) });
+        ...((styleReaction || styleGaze) && { comparisonStatus: (styleReaction ?? styleGaze)?.comparison ? 'requested-not-verified' : 'local-only' }) });
     }
 
     if (action.kind === 'casting-audition') {
@@ -2284,6 +2318,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(comic && { comicChoiceHistory: comic }),
         ...(beforeConfirmation && set.comicLiveArtwork?.has(candidate.id) && { comicLiveArtwork: set.comicLiveArtwork.get(candidate.id) }),
         ...(set.intent?.styleReaction && { styleReaction: set.intent.styleReaction }),
+        ...(set.intent?.styleGaze && { styleGaze: set.intent.styleGaze }),
         ...(set.repair || set.repairReadOnly || set.intent?.mode ? { repairReadOnly: true } : {}),
       });
     };

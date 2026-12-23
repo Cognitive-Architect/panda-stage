@@ -23,7 +23,7 @@ import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../share
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { gridCatalogDigest, gridMediaConflict, gridMediaReady, pinGridMedia, pinProjectMedia, type GridMediaPin } from './desktop-automation-grid-media';
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
-import type { DirectorStyleComparison, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
+import type { DirectorStyleComparison, DirectorStyleGazeReceipt, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
@@ -417,6 +417,7 @@ export async function startDesktopAutomation(options: {
   }
   type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
     receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
+  const styleGazeProofs = new Map<string, { session: ProductionReceipt['session']; root: string; revision: number; receipt: DirectorStyleGazeReceipt }>();
   const styleSoundProofs = new Map<string, StyleProof>();
   async function pinStyleSound(root: string, session: ProductionReceipt['session'], revision: number,
     input: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>): Promise<StyleProof | undefined> {
@@ -2779,6 +2780,28 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal') {
         const action = command.action;
+        if (action.kind === 'style-gaze-start') {
+          const { kind: _kind, expectedRevision, ...receipt } = action;
+          void _kind;
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            void (async () => {
+              if (receipt.comparison && !await verifiedStyleComparison(receipt.comparison, scope.root, command.session, expectedRevision)) {
+                reply(failure('REVISION_CONFLICT', '对照的已认可原戏或授权已变化，请重新查找。')); return;
+              }
+              if (socket.destroyed) return;
+              dispatch(readyWindow, command, undefined, result => {
+                if (!result.ok) return result;
+                if (typeof result.data.setId !== 'string' || result.data.revision !== expectedRevision)
+                  return failure('REVISION_CONFLICT', '无法核对目光排练回执。');
+                styleGazeProofs.set(result.data.setId, { session: command.session, root: scope.root, revision: expectedRevision, receipt });
+                if (styleGazeProofs.size > 128) styleGazeProofs.delete(styleGazeProofs.keys().next().value!);
+                return { ...result, data: { ...result.data, ...(receipt.comparison && { comparisonStatus: 'approved-scene-checked' }) } };
+              });
+            })().catch(() => reply(failure('COMMAND_FAILED', '无法核对目光排练原戏。')));
+          });
+          return;
+        }
         if (action.kind === 'style-sound-start') {
           const { kind: _kind, expectedRevision, ...input } = action;
           void _kind;
@@ -2808,6 +2831,14 @@ export async function startDesktopAutomation(options: {
           return;
         }
         if (action.kind === 'release' && !action.candidateId) {
+          const gaze = styleGazeProofs.get(action.setId);
+          if (gaze && sameProductionSession(gaze.session, command.session)) {
+            dispatch(readyWindow, command, undefined, result => {
+              if (result.ok) styleGazeProofs.delete(action.setId);
+              return result;
+            });
+            return;
+          }
           const proof = styleSoundProofs.get(action.setId);
           if (proof && sameProductionSession(proof.session, command.session)) {
             dispatch(readyWindow, command, undefined, result => {
@@ -3348,7 +3379,12 @@ export async function startDesktopAutomation(options: {
             };
             if ((reaction || styleProof) && !await currentStyleSound())
               return failure('REVISION_CONFLICT', '原声或反应音效的实际素材版本已变化，未采纳。');
-            const comparison = reaction?.comparison;
+            const gaze = draft.data.styleGaze, gazeProof = styleGazeProofs.get(setId);
+            if ((gaze || gazeProof) && (!gaze || !gazeProof ||
+              !sameProductionSession(gazeProof.session, command.session) || gazeProof.root !== scope.root ||
+              gazeProof.revision !== beforeRevision || !isDeepStrictEqual(gazeProof.receipt, gaze)))
+              return failure('REVISION_CONFLICT', '原目光排练依据已变化，未采纳。');
+            const comparison = reaction?.comparison ?? gaze?.comparison;
             if (comparison && !await verifiedStyleComparison(comparison, scope.root, command.session, beforeRevision))
               return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
             const sequenceMedia = z.array(SequenceMediaIdentitySchema).min(1).max(16).optional().safeParse(prepared.data.sequenceMedia);

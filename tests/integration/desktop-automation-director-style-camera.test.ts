@@ -179,3 +179,111 @@ it('blind compares one reaction sound within an explicit segment without changin
     expect(editor.getSnapshot()!.project).toEqual(original.project);
   } finally { editor.clear(); await rm(folder, { recursive: true, force: true }); }
 });
+
+it('blind compares native local gaze timing, preserves exact original and supports one undo', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const { evaluateShotAtTime } = await import('../../src/domain/evaluate-shot-at-time');
+  const { frameTimeMs } = await import('../../src/domain/timeline/frame-grid');
+  const f = buildBoneFixture();
+  const [eye, head] = f.partIds;
+  if (!eye || !head) throw Error('fixture parts missing');
+  const savedRule = { id: 'look-restraint', name: '克制目光', pace: 1, spacing: 1, cameraZoom: 1, reactionMs: 150,
+    intensity: 0.6, tailMs: 200, composition: 'wide' };
+  const project = ProjectSchema.parse({ ...f.project, directorStyles: [savedRule], shots: f.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+  })) });
+  editor.open('local-gaze.pandastage', project);
+  try {
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editor.getProjectInstanceId() };
+    const original = editor.getSnapshot()!;
+    let preview: Project | undefined;
+    const run = (action: object, context: Record<string, unknown> = {}) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      ...context, appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId: session.sessionId,
+      command: DesktopAutomationSocketCommandSchema.parse({ name: 'rehearsal', session, action }),
+    }), value => { preview = value; return true; });
+    const start = { kind: 'style-gaze-start', expectedRevision: original.revision, shotId: f.shotId, layerId: f.layerId,
+      targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [eye],
+      cueFrame: 3, segment: { startMs: 0, endMs: frameTimeMs(28) }, holdFrames: 5, headTravel: 5, eyeTravel: 10,
+      inheritedStyleId: savedRule.id, inheritedReactionMs: 150, exceptionDelayMs: 500 };
+    expect(run({ ...start, inheritedReactionMs: 151 })).toMatchObject({ ok: false });
+    expect(run({ ...start, segment: { startMs: 0, endMs: frameTimeMs(8) } })).toMatchObject({ ok: false });
+    const begun = run(start);
+    if (!begun.ok) throw Error(begun.message);
+    const { setId } = begun.data;
+    const candidates = begun.data.candidates as { id: string; label: string }[];
+    expect(candidates.map(row => row.label)).toEqual(['盲看 1', '盲看 2', '盲看 3']);
+    const x = (p: Project, frame: number) => evaluateShotAtTime(p.shots[0]!, frameTimeMs(frame), p).layers
+      .find(row => row.id === f.layerId)?.animationValues?.find(v => v.target.kind === 'character-part' && v.target.partId === head && v.property === 'transform.offsetX')?.value ?? 0;
+    const readings: [boolean, boolean][] = [];
+    for (const { id } of candidates) {
+      expect(run({ kind: 'preview', setId, candidateId: id, shotId: f.shotId })).toMatchObject({ ok: true, data: { silent: false } });
+      const watched = preview!;
+      const baseline = original.project.shots[0]!, actual = watched.shots[0]!;
+      expect({ ...actual, layers: baseline.layers }).toEqual(baseline);
+      expect(actual.layers.filter(row => row.id !== f.layerId)).toEqual(baseline.layers.filter(row => row.id !== f.layerId));
+      expect(watched.characters).toEqual(original.project.characters);
+      expect(x(watched, 3)).toBe(0);
+      expect(x(watched, 24)).toBe(0);
+      readings.push([x(watched, 7) > 0, x(watched, 15) > 0]);
+      expect(run({ kind: 'intent-note', setId, candidateId: id, expectedRevision: original.revision, saw: '看道具', unclear: '意图待导演判断' })).toMatchObject({ ok: true });
+    }
+    expect(readings).toEqual(expect.arrayContaining([[false, false], [true, false], [false, true]]));
+    expect(editor.getSnapshot()).toBe(original);
+    const reveal = run({ kind: 'intent-reveal', setId, expectedRevision: original.revision });
+    if (!reveal.ok) throw Error(reveal.message);
+    const choice = (reveal.data.candidates as typeof candidates).find(row => row.label.startsWith('继承'))!;
+    const confirm = { kind: 'confirm', setId, candidateId: choice.id, expectedRevision: original.revision, directorNote: '不突然特写，只借目光反应节拍' };
+    const prepared = run(confirm, { prepareRehearsalConfirmation: true });
+    expect(prepared).toMatchObject({ ok: true, data: { retainedDraft: { repairReadOnly: true, styleGaze: { shotId: f.shotId, layerId: f.layerId, inheritedStyleId: savedRule.id } } } });
+    expect(run(confirm)).toMatchObject({ ok: true, data: { changed: true } });
+    const adopted = editor.getSnapshot()!.project;
+    expect(x(adopted, 7)).toBeGreaterThan(0);
+    expect(x(ProjectSchema.parse(JSON.parse(JSON.stringify(adopted))), 7)).toBeGreaterThan(0);
+    expect(adopted.directorStyles).toEqual(original.project.directorStyles);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(original.project);
+  } finally { editor.clear(); }
+});
+
+it('requires explicit shot camera for style gaze when legacy static and automatic framing differ', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const { DialogueService } = await import('../../src/domain');
+  const { frameTimeMs } = await import('../../src/domain/timeline/frame-grid');
+  const { planGazeFollow } = await import('../../src/domain/services/GazeFollowService');
+  const f = buildBoneFixture(), [eye, head] = f.partIds;
+  if (!eye || !head) throw Error('fixture parts missing');
+  const legacy = ProjectSchema.parse({ ...f.project, directorStyles: [{ id: 'look', name: '目光', pace: 1, spacing: 1, cameraZoom: 1, reactionMs: 150,
+    intensity: 0.6, tailMs: 200, composition: 'wide' }], shots: f.project.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === f.layerId ? { ...layer, x: 200 } : layer.id === IDS.layerAsset ?
+      { ...layer, x: 1800, scaleX: 0.1, scaleY: 0.1, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+  })) });
+  const talking = new DialogueService().createManyTimed(legacy, { shotId: f.shotId, lines: [{ characterId: f.characterId, speakerLayerId: f.layerId,
+    text: '说话人', startMs: frameTimeMs(8), endMs: 1000 }] }).project;
+  const geometry = { layerId: f.layerId, targetLayerId: IDS.layerAsset, originPartId: head, eyePartIds: [eye], headPartIds: [head],
+    headStartFrame: 6, endFrame: 14, leadFrames: 2, eyeTravel: 10, headTravel: 5, unavailable: 'hold' as const };
+  expect(planGazeFollow(talking, f.shotId, { ...geometry, cameraMode: 'static' }).unavailableFrames).toEqual([]);
+  expect(planGazeFollow(talking, f.shotId, { ...geometry, cameraMode: 'speaker-focus' }).unavailableFrames).toContain(12);
+  editor.open('legacy-gaze.pandastage', talking);
+  try {
+    const session = { sessionId: randomUUID(), projectId: talking.id, instanceId: editor.getProjectInstanceId() };
+    const before = editor.getSnapshot()!;
+    const run = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId: session.sessionId,
+      command: DesktopAutomationSocketCommandSchema.parse({ name: 'rehearsal', session, action }),
+    }), () => true);
+    const start = { kind: 'style-gaze-start', expectedRevision: before.revision, shotId: f.shotId, layerId: f.layerId,
+      targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [eye], cueFrame: 2,
+      segment: { startMs: 0, endMs: frameTimeMs(30) }, holdFrames: 8, headTravel: 5, eyeTravel: 10,
+      inheritedStyleId: 'look', inheritedReactionMs: 150, exceptionDelayMs: 500 };
+    expect(run(start)).toMatchObject({ ok: false, message: expect.stringContaining('明确保存机位模式') });
+    expect(editor.getSnapshot()).toBe(before);
+    editor.editProject(project => ({ ...project, shots: project.shots.map(shot => ({ ...shot, camera: { mode: 'speaker-focus', keys: [] } })) }), '明确自动机位');
+    const focus = editor.getSnapshot()!;
+    expect(run({ ...start, expectedRevision: focus.revision })).toMatchObject({ ok: false, message: expect.stringContaining('不可定位') });
+    expect(editor.getSnapshot()).toBe(focus);
+    editor.editProject(project => ({ ...project, shots: project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] } })) }), '明确全景');
+    const wide = editor.getSnapshot()!;
+    expect(run({ ...start, expectedRevision: wide.revision })).toMatchObject({ ok: true, data: { blind: true } });
+    expect(editor.getSnapshot()).toBe(wide);
+  } finally { editor.clear(); }
+});

@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import type { CharacterActionEvent, Project, Shot } from '../../domain/models';
 import { DirectorIntentLabels, type DirectorStyleComparison, type IntentInput } from '../../shared/director-intent-rehearsal-api';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
+import { resolveEffectiveRig, activeRiglessAppearance } from '../../domain/selectors/layerCharacterAppearance';
 import { Button } from '../ui';
 import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
@@ -51,11 +52,20 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
 }) {
   const [selectedEvent, setEvent] = useState('');
   const [dialogue, setDialogue] = useState('');
-  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera' | 'style-sound'>('intent');
+  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera' | 'style-sound' | 'style-gaze'>('intent');
   const [cameraTime, setCameraTime] = useState('');
   const [inheritedZoom, setInheritedZoom] = useState('');
   const [inheritedStyleId, setInheritedStyleId] = useState('');
   const [exceptionZoom, setExceptionZoom] = useState('');
+  const [gazeLayer, setGazeLayer] = useState('');
+  const [gazeTarget, setGazeTarget] = useState('');
+  const [gazeOrigin, setGazeOrigin] = useState('');
+  const [gazeHead, setGazeHead] = useState<string[]>([]);
+  const [gazeEyes, setGazeEyes] = useState<string[]>([]);
+  const [gazeCue, setGazeCue] = useState('');
+  const [gazeHold, setGazeHold] = useState('12');
+  const [gazeTravel, setGazeTravel] = useState('8');
+  const [gazeEyeTravel, setGazeEyeTravel] = useState('4');
   const [reactionClip, setReactionClip] = useState('');
   const [reactionLine, setReactionLine] = useState('');
   const [reactionStart, setReactionStart] = useState('');
@@ -96,7 +106,16 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const isReady = !!event && !!actor && !!dialogue && (mode === 'wait' ? !!rowFor('suspicion').purpose.trim() :
     readings.every(reading => rowFor(reading).purpose.trim())) && (mode === 'intent' && !start && !end || !!start && !!end && Number(start) < Number(end));
   const styleCamera = mode === 'style-camera';
-  const styleSound = mode === 'style-sound', styleBlind = styleCamera || styleSound;
+  const styleSound = mode === 'style-sound', styleGaze = mode === 'style-gaze', styleBlind = styleCamera || styleSound || styleGaze;
+  const gazeActors = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character' &&
+    characters.some(character => character.id === (layer.source.kind === 'character' ? layer.source.characterId : '') &&
+      character.mode === 'adaptive-parts' && !activeRiglessAppearance(character, layer)));
+  const gazeActorLayer = gazeActors.find(row => row.id === gazeLayer);
+  const gazeActor = characters.find(row => row.id === (gazeActorLayer?.source.kind === 'character' ? gazeActorLayer.source.characterId : '') && row.mode === 'adaptive-parts');
+  const gazeRig = gazeActor?.mode === 'adaptive-parts' && gazeActorLayer ? resolveEffectiveRig(gazeActor, gazeActorLayer) : undefined;
+  const gazeParts = gazeRig?.parts.filter(part => part.visible && !gazeRig.bitmapSkins?.some(row => row.partId === part.partId) &&
+    !gazeRig.vectorSkins?.some(row => row.partId === part.partId)) ?? [];
+  const gazeTargets = shot.layers.filter(row => row.id !== shot.backgroundLayerId && (row.source.kind === 'asset' || row.source.kind === 'animation'));
   const manualKeys = shot.camera?.mode === 'manual' && !shot.camera.overrides?.length && !shot.sharedSceneLink
     ? shot.camera.keys.filter(row => !row.dialogueAnchorId) : [];
   const pickedKey = manualKeys.find(row => String(row.timeMs) === cameraTime);
@@ -104,17 +123,23 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const zooms = [inheritedStyleId ? inheritedStyle?.cameraZoom ?? NaN : Number(inheritedZoom), Number(exceptionZoom)];
   const cameraReady = !!pickedKey && zooms.every(zoom => Number.isFinite(zoom) && zoom >= 0.01 && zoom <= 20 && zoom !== pickedKey.zoom)
     && zooms[0] !== zooms[1];
-  const soundReady = !!inheritedStyle && !!reactionLine && !!reactionClip && !!reactionStart.trim() && !!reactionEnd.trim() &&
+  const segmentReady = !!inheritedStyle && !!reactionStart.trim() && !!reactionEnd.trim() &&
     Number.isSafeInteger(Number(reactionStart)) && Number.isSafeInteger(Number(reactionEnd)) &&
     Number(reactionStart) >= 0 && Number(reactionStart) < Number(reactionEnd) && Number(reactionEnd) <= shot.durationMs &&
     !!exceptionDelay.trim() && Number.isSafeInteger(Number(exceptionDelay)) && Number(exceptionDelay) >= 0 &&
     Number(exceptionDelay) <= 3000 && Number(exceptionDelay) !== inheritedStyle.reactionMs && (!reference || !!referenceNote.trim());
 
+  const soundReady = segmentReady && !!reactionLine && !!reactionClip;
+  const gazeReady = !!shot.camera && segmentReady && !!gazeActor && !!gazeTarget && !!gazeOrigin && !!gazeCue.trim() &&
+    [gazeCue, gazeHold, gazeTravel, gazeEyeTravel].every(value => value.trim() && Number.isFinite(Number(value))) &&
+    Number.isSafeInteger(Number(gazeCue)) && Number(gazeCue) >= 0 && Number.isSafeInteger(Number(gazeHold)) &&
+    Number(gazeHold) >= 1 && Number(gazeHold) <= 100 && Number(gazeTravel) >= 0 && Number(gazeTravel) <= 200 &&
+    Number(gazeEyeTravel) >= 0 && Number(gazeEyeTravel) <= 200;
   return <details><summary>导演意图试演与盲看</summary>
     {!choices ? <>
-      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : e.target.value === 'style-sound' ? 'style-sound' : 'intent')}>
+      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : e.target.value === 'style-sound' ? 'style-sound' : e.target.value === 'style-gaze' ? 'style-gaze' : 'intent')}>
         <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option>
-        <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option></select></label>
+        <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option><option value="style-gaze">局部目光：自由、继承、破例</option></select></label>
       {styleCamera ? <>
         <label>手动机位关键帧<select value={cameraTime} onChange={e => setCameraTime(e.target.value)}>
           <option value="">选择不带对白锚点的关键帧</option>
@@ -135,11 +160,29 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0);
           setOpened(''); setRest();
         })}>生成机位盲比</Button>
-      </> : styleSound ? <>
+      </> : styleSound || styleGaze ? <>
         <label>已保存反应节拍<select value={inheritedStyleId} onChange={event => setInheritedStyleId(event.target.value)}>
           <option value="">选择本地导演规则</option>{directorStyles?.map(row => <option key={row.id} value={row.id}>{row.name} · {row.reactionMs} ms</option>)}
         </select></label>
-        <label>反应所依据的对白录音<select value={reactionLine} onChange={event => setReactionLine(event.target.value)}>
+        {styleGaze ? <>
+          {!shot.camera && <p role="status">先在当前镜头保存明确机位模式，再试演局部目光；不修改全局机位偏好。</p>}
+          <label>目光演员<select value={gazeLayer} onChange={event => { setGazeLayer(event.target.value); setGazeOrigin(''); setGazeEyes([]); setGazeHead([]); }}>
+            <option value="">选择分件演员</option>{gazeActors.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+          <label>目光目标<select value={gazeTarget} onChange={event => setGazeTarget(event.target.value)}>
+            <option value="">选择道具</option>{gazeTargets.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+          <label>头部参考<select value={gazeOrigin} onChange={event => { setGazeOrigin(event.target.value); setGazeHead([]); setGazeEyes([]); }}>
+            <option value="">选择头部</option>{gazeParts.map(row => <option key={row.partId} value={row.partId}>{row.displayName ?? row.partId}</option>)}</select></label>
+          {gazeOrigin && <details><summary>目光部件与幅度</summary>
+            <label>其他随头部件<select multiple value={gazeHead} onChange={event => setGazeHead(Array.from(event.target.selectedOptions, row => row.value))}>
+              {gazeParts.filter(row => row.partId !== gazeOrigin && !gazeEyes.includes(row.partId)).map(row => <option key={row.partId} value={row.partId}>{row.displayName ?? row.partId}</option>)}</select></label>
+            <label>独立眼睛<select multiple value={gazeEyes} onChange={event => setGazeEyes(Array.from(event.target.selectedOptions, row => row.value))}>
+              {gazeParts.filter(row => row.partId !== gazeOrigin && !gazeHead.includes(row.partId)).map(row => <option key={row.partId} value={row.partId}>{row.displayName ?? row.partId}</option>)}</select></label>
+            <label>头部移动像素<input type="number" min={0} max={200} value={gazeTravel} onChange={event => setGazeTravel(event.target.value)} /></label>
+            <label>眼睛移动像素<input type="number" min={0} max={200} value={gazeEyeTravel} onChange={event => setGazeEyeTravel(event.target.value)} /></label>
+          </details>}
+          <label>反应线索（帧）<input type="number" min={0} value={gazeCue} onChange={event => setGazeCue(event.target.value)} /></label>
+          <label>目光停留帧数<input type="number" min={1} max={100} value={gazeHold} onChange={event => setGazeHold(event.target.value)} /></label>
+        </> : <><label>反应所依据的对白录音<select value={reactionLine} onChange={event => setReactionLine(event.target.value)}>
           <option value="">选择原声</option>{shot.dialogues.filter(row => row.audioClipId || row.voiceSplice).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
         </select></label>
         <label>局部反应声<select value={reactionClip} onChange={event => setReactionClip(event.target.value)}>
@@ -147,6 +190,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
             !shot.effectCues?.some(cue => cue.audioClipIds.includes(row.id) || cue.driver.kind === 'audio' && cue.driver.id === row.id))
             .map(row => <option key={row.id} value={row.id}>{row.name} · {row.startMs} ms</option>)}
         </select></label>
+        </>}
         <label>局部戏段起点 (ms)<input type="number" min={0} value={reactionStart} onChange={event => setReactionStart(event.target.value)} /></label>
         <label>局部戏段终点 (ms)<input type="number" min={0} max={shot.durationMs} value={reactionEnd} onChange={event => setReactionEnd(event.target.value)} /></label>
         <label>破例反应延迟 (ms)<input type="number" min={0} max={3000} value={exceptionDelay} onChange={event => setExceptionDelay(event.target.value)} /></label>
@@ -157,16 +201,23 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           <label>本次与旧戏的区别<input maxLength={140} value={referenceNote} onChange={event => setReferenceNote(event.target.value)} /></label>
           <Button variant="secondary" onClick={() => { setReference(undefined); setReferenceNote(''); }}>清除原戏对照</Button>
         </> : <p>未选已认可原戏；只试本地明确规则，不认作近期相似戏核对。</p>}
-        <p>只借所选规则的反应延迟，从原声实际退出点移动一个已有音效，保持宽窄机位、原声和其他表演不动。</p>
-        <Button disabled={blocked || !soundReady} onClick={() => dispatch(async run => {
+        {styleGaze ? <p>只借所选规则的反应延迟，以选定线索帧安排局部目光，保持原机位、声音和其他表演不动。</p>
+          : <p>只借所选规则的反应延迟，从原声实际退出点移动一个已有音效，保持宽窄机位、原声和其他表演不动。</p>}
+        <Button disabled={blocked || !(styleGaze ? gazeReady : soundReady)} onClick={() => dispatch(async run => {
           if (!inheritedStyle) return;
-          const data = await run({ kind: 'style-sound-start', expectedRevision: revision, shotId: shot.id, dialogueId: reactionLine, clipId: reactionClip,
+          const data = await run(styleGaze ? { kind: 'style-gaze-start', expectedRevision: revision, shotId: shot.id,
+            layerId: gazeLayer, targetLayerId: gazeTarget, originPartId: gazeOrigin, headPartIds: [gazeOrigin, ...gazeHead], eyePartIds: gazeEyes,
+            cueFrame: Number(gazeCue), holdFrames: Number(gazeHold), headTravel: Number(gazeTravel), eyeTravel: Number(gazeEyeTravel),
+            segment: { startMs: Number(reactionStart), endMs: Number(reactionEnd) }, inheritedStyleId: inheritedStyle.id,
+            inheritedReactionMs: inheritedStyle.reactionMs, exceptionDelayMs: Number(exceptionDelay),
+            ...(reference && { comparison: { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() } }) }
+            : { kind: 'style-sound-start', expectedRevision: revision, shotId: shot.id, dialogueId: reactionLine, clipId: reactionClip,
             segment: { startMs: Number(reactionStart), endMs: Number(reactionEnd) }, inheritedStyleId: inheritedStyle.id,
             inheritedReactionMs: inheritedStyle.reactionMs, exceptionDelayMs: Number(exceptionDelay),
             ...(reference && { comparison: { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() } }) });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0); setOpened(''); setRest();
           setReferenceChecked(data.comparisonStatus === 'approved-scene-checked');
-        })}>生成局部反应声盲比</Button>
+        })}>{styleGaze ? '生成局部目光盲比' : '生成局部反应声盲比'}</Button>
       </> : <>
       <label>固定录音<select value={dialogue} onChange={e => setDialogue(e.target.value)}>
         <option value="">选择已录制对白</option>{shot.dialogues.filter(row => row.audioClipId).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
@@ -228,7 +279,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
     </> : <>
       <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : styleBlind ?
         '只隐藏版本名，保留原声和字幕。看完再写观察。' : '隐藏版本名、提示、字幕与声音。看完再写观察。'}</p>
-      {revealed && styleSound && <p>{referenceChecked && reference ? '已核对原戏 ' + reference.label + ' · ' +
+      {revealed && (styleSound || styleGaze) && <p>{referenceChecked && reference ? '已核对原戏 ' + reference.label + ' · ' +
         (relationship === 'callback' ? '有意回扣' : '避免重复') + ' · ' + referenceNote : '本次只有本地反应节拍，未核对旧戏。'}</p>}
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}

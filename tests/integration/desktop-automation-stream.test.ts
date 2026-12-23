@@ -1599,9 +1599,16 @@ it('checks a selected approved saved scene before audible style comparison and r
   await projects.save(sourceRoot, originalScene);
   for (const asset of originalScene.assets) await writeFile(path.join(sourceRoot, asset.relativePath), image);
   const oldBytes = await readFile(path.join(sourceRoot, 'project.json'));
-  const base = buildProject(), shot = base.shots[0]!, voiceId = randomUUID(), clipId = randomUUID(), lineId = randomUUID(), voiceAssetId = randomUUID(), assetId = randomUUID();
-  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const { frameTimeMs } = await import('../../src/domain/timeline/frame-grid');
+  const bone = buildBoneFixture();
+  const [eye, head] = bone.partIds;
+  if (!eye || !head) throw Error('fixture parts missing');
+  const base = ProjectSchema.parse({ ...bone.project, shots: bone.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+    layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+  })) }), shot = base.shots[0]!, voiceId = randomUUID(), clipId = randomUUID(), lineId = randomUUID(), voiceAssetId = randomUUID(), assetId = randomUUID();
   const assets = await Promise.all(base.assets.map(async asset => {
+    if (asset.kind !== 'image') throw Error('expected fixture image');
+    const png = encodeRgbaPng({ width: asset.width, height: asset.height, data: new Uint8Array(asset.width * asset.height * 4).fill(255) });
     const relativePath = 'assets/' + asset.relativePath;
     await writeFile(path.join(root, relativePath), png);
     return { ...asset, relativePath, sha256: createHash('sha256').update(png).digest('hex') };
@@ -1663,6 +1670,23 @@ it('checks a selected approved saved scene before audible style comparison and r
   const start = { kind: 'style-sound-start', expectedRevision: before.revision, shotId: shot.id, clipId, dialogueId: lineId,
     segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500, comparison };
   try {
+    const gazeStart = { kind: 'style-gaze-start', expectedRevision: before.revision, shotId: shot.id,
+      layerId: bone.layerId, targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [eye],
+      cueFrame: 3, segment: { startMs: 0, endMs: frameTimeMs(28) }, holdFrames: 5, headTravel: 5, eyeTravel: 10,
+      inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500, comparison };
+    expect(await gui({ ...gazeStart, comparison: { ...comparison, token: '0'.repeat(64) } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const glimpse = await gui(gazeStart);
+    expect(glimpse).toMatchObject({ ok: true, data: { comparisonStatus: 'approved-scene-checked' } });
+    if (!glimpse.ok) throw Error(glimpse.message);
+    const gazeSet = glimpse.data.setId;
+    for (const { id } of glimpse.data.candidates as { id: string }[]) {
+      expect(await gui({ kind: 'preview', setId: gazeSet, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true });
+      expect(await gui({ kind: 'intent-note', setId: gazeSet, candidateId: id, expectedRevision: before.revision, saw: '道具目光', unclear: '意图未知' })).toMatchObject({ ok: true });
+    }
+    const gazeReveal = await gui({ kind: 'intent-reveal', setId: gazeSet, expectedRevision: before.revision });
+    if (!gazeReveal.ok) throw Error(gazeReveal.message);
+    const gazeChoice = (gazeReveal.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith('继承'))!;
+    const gazeConfirm = { kind: 'confirm', setId: gazeSet, candidateId: gazeChoice.id, expectedRevision: before.revision, directorNote: '局部目光而非特写' };
     expect(await gui({ ...start, comparison: { ...comparison, token: '0'.repeat(64) } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     await rm(voiceFile);
     const { comparison: _reference, ...localStart } = start;
@@ -1688,9 +1712,34 @@ it('checks a selected approved saved scene before audible style comparison and r
     expect(editorProjectStore.getSnapshot()).toBe(before);
     await writeFile(reactionFile, wave);
     await data({ action: 'withdraw-approval', resourceRecordId: 'approved-scene', approvalScope: { kind: 'series' }, performanceUsage: 'example' });
+    expect(await gui(gazeConfirm)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('对照的原戏') });
+    await gui({ kind: 'release', setId: gazeSet });
     expect(await gui(confirm)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('对照的原戏') });
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(await readFile(path.join(sourceRoot, 'project.json'))).toEqual(oldBytes);
     await gui({ kind: 'release', setId });
+    const { comparison: _gazeReference, ...localGaze } = gazeStart;
+    void _gazeReference;
+    const local = await gui(localGaze);
+    if (!local.ok) throw Error(local.message);
+    const localSet = local.data.setId;
+    for (const { id } of local.data.candidates as { id: string }[]) {
+      expect(await gui({ kind: 'preview', setId: localSet, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true });
+      expect(await gui({ kind: 'intent-note', setId: localSet, candidateId: id, expectedRevision: before.revision, saw: '局部目光', unclear: '意图未知' })).toMatchObject({ ok: true });
+    }
+    const names = await gui({ kind: 'intent-reveal', setId: localSet, expectedRevision: before.revision });
+    if (!names.ok) throw Error(names.message);
+    const localChoice = (names.data.candidates as { id: string; label: string }[]).find(row => row.label.startsWith('继承'))!;
+    expect(await gui({ kind: 'confirm', setId: localSet, candidateId: localChoice.id, expectedRevision: before.revision, directorNote: '局部目光' }))
+      .toMatchObject({ ok: true, data: { changed: true } });
+    const adopted = editorProjectStore.getSnapshot()!.project;
+    expect(adopted.shots[0]!.layers.find(row => row.id === bone.layerId)?.shotMotion)
+      .not.toEqual(before.project.shots[0]!.layers.find(row => row.id === bone.layerId)?.shotMotion);
+    expect(adopted.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips);
+    expect(adopted.directorStyles).toEqual(before.project.directorStyles);
+    const saved = await projects.save(root, adopted);
+    expect((await projects.openReadOnly(root)).project).toEqual(saved.project);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 30000);
