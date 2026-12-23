@@ -11,7 +11,12 @@ import { ShotSchema } from '../../src/domain/models/shot';
 import { projectCompositionExport } from '../../src/shared/composition-export';
 import { formalFrameCount, iterateScopedExportFrames, resolveExportScope } from '../../src/shared/export-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
-import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { canvasViewportStore } from '../../src/renderer/stores/canvasViewportStore';
 import { buildProject, IDS } from './domain/testProject';
 
 it.each([[1, 60, 41], [2, 83, 83], [4, 167, 166]])(
@@ -227,12 +232,7 @@ it('keeps a formal composition edit when an unchanged temporary editing shot exi
   expect(store.getSnapshot()?.project).toEqual(original);
 });
 
-it('uses the normal Animator edit path inside a stable composition and restores the outer selection', async () => {
-  const [{ executeDesktopAutomation }, { editorProjectStore }, { shotStore }, { selectionStore }, { DesktopAutomationRendererRequestSchema }] =
-    await Promise.all([import('../../src/renderer/shell/desktopAutomationCommands'),
-      import('../../src/renderer/stores/EditorProjectStore'), import('../../src/renderer/stores/shotStore'),
-      import('../../src/renderer/stores/selectionStore'), import('../../src/shared/desktop-automation-api')]);
-  const { canvasViewportStore } = await import('../../src/renderer/stores/canvasViewportStore');
+it('uses the normal Animator edit path inside a stable composition and restores the outer selection', () => {
   const sessionId = randomUUID();
   editorProjectStore.open('D:/sandbox-composition-animator', buildProject());
   function run(command: Record<string, unknown>) {
