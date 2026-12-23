@@ -1,3 +1,8 @@
+import { assemblyHandRepairFixture } from '../helpers/assemblyHandRepairFixture';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -220,4 +225,131 @@ it('reopens real native office/restaurant assemblies, scopes retries, retains hi
       { kind: 'prop', status: 'retest', reason: '此项当前原件或精确部件无法核对。' },
     ]) });
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+it('returns to the exact saved stand-in, rechecks legal files after reopen and adopts one native attachment edit', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-assembly-hand-repair-'));
+  const service = new ProjectService();
+  const userData = path.join(directory, 'profile');
+  const root = path.join(directory, 'episode.pandastage');
+  await mkdir(userData);
+  const created = await service.create(root, { name: '借手补拍' });
+  const fixture = assemblyHandRepairFixture();
+  const { project: source, guard: raw } = fixture;
+  const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+  const assets = await Promise.all(source.assets.map(async asset => {
+    if (asset.kind !== 'image') throw Error('fixture image');
+    const buffer = encodeRgbaPng({ width: asset.width, height: asset.height, data:
+      new Uint8Array(asset.width * asset.height * 4).fill(asset.id === raw.replacementAssetId ? 180 : 255) });
+    const relativePath = 'assets/' + asset.id + '.png';
+    await writeFile(path.join(root, relativePath), buffer);
+    return { ...asset, relativePath, sha256: hash(buffer) };
+  }));
+  const audioId = randomUUID(), clipId = randomUUID();
+  const recording = Buffer.alloc(44 + 16000);
+  recording.write('RIFF'); recording.writeUInt32LE(recording.length - 8, 4); recording.write('WAVEfmt ', 8);
+  recording.writeUInt32LE(16, 16); recording.writeUInt16LE(1, 20); recording.writeUInt16LE(1, 22);
+  recording.writeUInt32LE(8000, 24); recording.writeUInt32LE(16000, 28); recording.writeUInt16LE(2, 32);
+  recording.writeUInt16LE(16, 34); recording.write('data', 36); recording.writeUInt32LE(16000, 40);
+  await writeFile(path.join(root, 'assets/voice.wav'), recording);
+  let project = ProjectSchema.parse({ ...source, id: created.project.id, partSourceEvidence: [],
+    assets: [...assets, { id: audioId, name: '原声', kind: 'audio', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav', durationMs: 1000, sha256: hash(recording) }],
+    shots: source.shots.map(shot => shot.id === fixture.shotId ? { ...shot,
+      dialogues: shot.dialogues.map(line => ({ ...line, audioClipId: clipId })),
+      audioClips: [{ id: clipId, assetId: audioId, name: '原声', role: 'dialogue', startMs: 0, endMs: 667, offsetMs: 0, volume: 1 }],
+    } : shot) });
+  for (const asset of assets) project = recordPartSourceEvidence(project, asset.id, asset.sha256,
+    { use: 'project-use', decision: 'allowed', basis: '获准本地合成验收素材' });
+  await service.save(root, project);
+  const reopen = async () => { editorProjectStore.clear(); editorProjectStore.open(root, (await service.openReadOnly(root)).project); };
+  await reopen();
+  const make = () => createDesktopAutomationSeries({ userData, projectService: service,
+    readLiveOpeningSnapshot: () => { const current = editorProjectStore.getSnapshot(); return current && {
+      project: current.project, revision: current.revision, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: current.dirty };
+    } });
+  let run = make();
+  const base = { name: 'series.continuity', seriesId: 'repair' };
+  const submit = async (action: { action: string; [key: string]: unknown }, gui = false) => {
+    const command = DesktopSeriesCommandSchema.parse(DesktopAutomationSocketCommandSchema.parse({ ...base, ...(action.action !== 'link-episode' && { episodeId: 'episode' }), ...action }));
+    const current = editorProjectStore.getSnapshot()!;
+    return gui ? run(command, { projectRoot: root, projectId: current.project.id, revision: current.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId()!, episodeId: 'episode' }) : run(command);
+  };
+  const data = async (action: { action: string; [key: string]: unknown }, gui = false) => {
+    const result = await submit(action, gui);
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+  try {
+    await data({ action: 'link-episode', episode: { episodeId: 'episode', projectId: project.id, projectRoot: root,
+      label: '本集', productionOrder: 1, story: { start: 0, end: 1 } } });
+    const inspected = await data({ action: 'inspect-assembly', selection: raw.selection }, true);
+    await data({ action: 'save-assembly', recordId: 'borrow', selection: raw.selection, reviewHash: inspected.reviewHash,
+      director: 'creator', reason: '缺正式手势，借手试演', conditions: '同一注册', approve: false, alternatives: [] }, true);
+    // A separate saved hand edit while waiting must survive, not invalidate the exact stand-in key.
+    const manual = ProjectSchema.parse({ ...editorProjectStore.getSnapshot()!.project, shots: editorProjectStore.getSnapshot()!.project.shots.map(shot =>
+      shot.id === fixture.shotId ? { ...shot, name: '完成无关手修' } : shot) });
+    await service.save(root, manual); await reopen(); run = make();
+    let initial = editorProjectStore.getSnapshot()!;
+    const request = { action: 'prepare-assembly-hand-repair', recordId: 'borrow', attachmentEventId: raw.attachmentEventId,
+      replacementAssetId: raw.replacementAssetId, expectedRevision: initial.revision };
+    let planned = await data(request, true);
+    expect(planned.review).toMatchObject({ contactVerified: false, authoredHandoffs: expect.any(Array) });
+    expect(await data(request)).toEqual(planned); // the Agent and GUI resolve the exact same formal operation.
+    // Reuse of the same attachment UUID must not reinterpret a subsequent hand-authored source swap.
+    const changedKey = ProjectSchema.parse({ ...initial.project, shots: initial.project.shots.map(shot =>
+      shot.id !== fixture.shotId ? shot : { ...shot, timelineEvents: shot.timelineEvents.map(event =>
+        event.id !== raw.attachmentEventId || event.type !== 'character-part-attachment' ||
+        event.attachment.kind !== 'source' || event.attachment.visual.source.kind !== 'image' ? event : {
+          ...event, attachment: { ...event.attachment, visual: { ...event.attachment.visual, source: {
+            ...event.attachment.visual.source, assetId: raw.replacementAssetId,
+          } } },
+        }) }) });
+    await service.save(root, changedKey); await reopen(); run = make();
+    expect(await submit({ ...request, expectedRevision: editorProjectStore.getSnapshot()!.revision }))
+      .toMatchObject({ ok: false, message: expect.stringContaining('手工修改') });
+    await service.save(root, initial.project); await reopen(); run = make();
+    initial = editorProjectStore.getSnapshot()!;
+    request.expectedRevision = initial.revision;
+    planned = await data(request, true);
+    const newFile = path.join(root, assets.find(asset => asset.id === raw.replacementAssetId)!.relativePath);
+    const bytes = await readFile(newFile);
+    await writeFile(newFile, Buffer.from('changed'));
+    expect(await submit({ ...request, expectedDigest: planned.digest })).toMatchObject({ ok: false, message: expect.stringContaining('实际文件') });
+    await writeFile(newFile, bytes);
+    expect(await data({ ...request, expectedDigest: planned.digest })).toEqual(planned);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const native = (action: object, extra: object = {}) => {
+      const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(),
+        sessionId: session.sessionId, deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action }, ...extra }), () => true);
+      if (!response.ok) throw Error(response.message);
+      return response.data;
+    };
+    const opened = native({ kind: 'start', expectedRevision: initial.revision, goal: '场记正式回填', shotIds: [fixture.shotId],
+      variants: [{ label: '正式手势', operations: [planned.operation] }] });
+    const candidate = (opened.candidates as { id: string; changed: number }[]).find(row => row.changed > 0)!;
+    expect(native({ kind: 'preview', setId: opened.setId, candidateId: candidate.id, shotId: fixture.shotId }).status).toBe('previewed');
+    const confirm = { kind: 'confirm', setId: opened.setId, candidateId: candidate.id, expectedRevision: initial.revision };
+    const prepared = native(confirm, { prepareRehearsalConfirmation: true });
+    expect(prepared).toMatchObject({ status: 'confirmation-draft-ready', retainedDraft: {
+      assemblyHandRepair: planned.operation.edit.assemblyRepair,
+      artworkVersions: [{ before: { id: raw.originalAssetId }, after: { id: raw.replacementAssetId } }],
+    } });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(native(confirm, { rehearsalConfirmationId: prepared.confirmationId })).toMatchObject({ status: 'confirmed', changed: true });
+    const final = editorProjectStore.getSnapshot()!.project;
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(final.shots[0]!.name).toBe('完成无关手修');
+    expect(final.shots[0]!.layers).toEqual(initial.project.shots[0]!.layers);
+    expect(final.shots[0]!.audioClips).toEqual(initial.project.shots[0]!.audioClips);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(initial.project.shots);
+    expect(editorProjectStore.redo()).toBe(true);
+    await service.save(root, editorProjectStore.getSnapshot()!.project);
+    await reopen();
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.find(event => event.id === raw.attachmentEventId))
+      .toMatchObject({ attachment: { visual: { source: { assetId: raw.replacementAssetId } } } });
+  } finally { editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 });

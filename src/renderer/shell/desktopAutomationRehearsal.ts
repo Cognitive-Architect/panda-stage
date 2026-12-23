@@ -1,3 +1,7 @@
+import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import type { z as Z } from 'zod';
+import type { AssemblyHandRepairOperationGuardSchema } from '../../shared/series-assembly-api';
 import { sequenceCheckpointContentDigest, sequencePrefixProof } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -80,6 +84,8 @@ type Set = {
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
+  assemblyHandRepair?: Z.infer<typeof AssemblyHandRepairOperationGuardSchema>;
+  assemblyHandPreviewed?: boolean;
   liveComicCue?: true;
   explicitBatchArtwork?: true;
   castingOnly?: true;
@@ -618,6 +624,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   const batchRow = ({ id, label, direction, gridRow, status, attempts, error }: BatchRow) =>
     ({ id, label, ...(direction && { direction }), ...(gridRow && { gridRow }), status, attempts, ...(error && { error }) });
   function build(set: Set, variant: Variant, parent?: Candidate, compactId?: string) {
+    const handRepair = variant.operations.find(op => op.name === 'character.part.instance.edit' && op.edit.kind === 'attachment-key' &&
+      op.edit.mode === 'source' && op.edit.assemblyRepair);
+    if (handRepair && !set.assemblyHandRepair) throw Error('场记回填只能使用独立候选，不能混入其他排练操作。');
     if (!set.liveComicCue && variant.operations.some(operation => operation.name === 'shot.comic-cue'))
       throw new Error('喜剧节拍请从当前镜头另开现场排练。');
     const explicitArtwork = set.batch || set.explicitBatchArtwork;
@@ -634,7 +643,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     let moves = inheritedMoves;
     const direct = variant.operations.reduce((next, operation, index) => {
       try {
-        const updated = editor.edit(next, operation);
+        const updated = operation.name === 'character.part.instance.edit' && operation.edit.kind === 'attachment-key' &&
+          operation.edit.mode === 'source' && operation.edit.assemblyRepair
+          ? applyDesktopCharacterEdit(next, operation, id => editorProjectStore.assertAssetNotDeleting(id), true).project
+          : editor.edit(next, operation);
         moves = advanceDirectRootMoves(next, updated, operation, moves);
         return updated;
       } catch (error) {
@@ -645,6 +657,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const project = followEffectCues(base, direct);
     const batchArtwork: BatchArtworkBinding[] = [];
     const artworkVersions = variant.operations.flatMap(operation => {
+      const repair = operation.name === 'character.part.instance.edit' && operation.edit.kind === 'attachment-key' &&
+        operation.edit.mode === 'source' ? operation.edit.assemblyRepair : undefined;
+      if (repair) return [{ shotId: repair.selection.shotId,
+        before: { id: repair.originalAssetId, sha256: repair.originalSha256 },
+        after: { id: repair.replacementAssetId, sha256: repair.replacementSha256 } }];
       if (operation.name !== 'shot.artwork-return') return [];
       const version = (id: string) => {
         const asset = base.assets.find(row => row.id === id && row.kind === 'image');
@@ -935,6 +952,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }) };
       const limitations: string[] = [];
       const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
+      const handOperation = action.variants.flatMap(row => row.operations).find(op => op.name === 'character.part.instance.edit' &&
+        op.edit.kind === 'attachment-key' && op.edit.mode === 'source' && op.edit.assemblyRepair);
+      if (handOperation) {
+        if (handOperation.name !== 'character.part.instance.edit' || handOperation.edit.kind !== 'attachment-key' ||
+            handOperation.edit.mode !== 'source' || !handOperation.edit.assemblyRepair || action.variants.length !== 1 ||
+            action.variants[0]?.operations.length !== 1 || action.shotIds.length !== 1 ||
+            action.shotIds[0] !== handOperation.shotId || handOperation.edit.assemblyRepair.proof.expectedRevision !== action.expectedRevision)
+          throw Error('场记回填必须独立试演一个确切换件。');
+        set.assemblyHandRepair = handOperation.edit.assemblyRepair;
+      }
       const candidates = hasLocalSteps ? [summary(makeCandidate(set, 'A · 原版', set.base, []), set.base)] : [];
       for (const variant of action.variants) {
         try {
@@ -1235,6 +1262,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           pinned.get(asset.id)?.kind === 'video' ? pinned.get(asset.id)! : asset),
           ...[...pinned.values()].filter(asset => !ids.has(asset.id))] });
       }
+      if (draft.assemblyHandRepair) throw Error('场记回填需按当前原场记重新核对，不能直接恢复旧候选。');
       const verifiedProject = parseProjection(presentation);
       const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
         revision: editor.current.revision, base: parseProjection(base), scopeOptions, retainedOrigin: draft,
@@ -1491,6 +1519,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     } else if (action.kind === 'intent-note' || action.kind === 'intent-reveal') {
       return { ok: false, code: 'INVALID_REQUEST', message: '这不是导演意图排练组。' };
     }
+    if (set.assemblyHandRepair && !['compare', 'preview', 'confirm', 'release'].includes(action.kind))
+      return { ok: false, code: 'INVALID_REQUEST', message: '场记回填只能独立试看和采纳。' };
+    if (set.assemblyHandRepair && action.kind === 'confirm' && !set.assemblyHandPreviewed)
+      return { ok: false, code: 'INVALID_REQUEST', message: '场记回填请先试看。' };
     if (set.retainedOrigin?.historicalConflict && !['compare', 'preview', 'retain', 'release'].includes(action.kind))
       return { ok: false, code: 'INVALID_REQUEST', message: '这份冲突留存只用于比较。请从当前工程重新试演后再采纳。' };
     if (set.castingOnly && action.kind !== 'compare' && action.kind !== 'observe' && action.kind !== 'preview' && action.kind !== 'release')
@@ -1618,6 +1650,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(framingBaseline?.length ? { framingBaseline } : {}),
         ...(images.length ? { images } : {}),
         ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
+        ...(set.assemblyHandRepair ? { assemblyHandRepair: set.assemblyHandRepair } : {}),
         ...(set.batch || set.explicitBatchArtwork ? { explicitBatchArtwork: true } : {}),
         ...(audio.length ? { audio } : {}),
         ...(videos.length ? { videos } : {}),
@@ -2138,6 +2171,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return { ok: false, code: 'COMMAND_FAILED', message: 'Select a Shot in this rehearsal and close any existing preview first.' };
         }
         if (!action.auditLocation) set.voiceAudition?.previewed.add(candidate.id);
+        if (set.assemblyHandRepair && set.revision === editor.current.revision) set.assemblyHandPreviewed = true;
         if (!action.auditLocation && repair && set.revision === editor.current.revision && action.shotId === repair.scope.shotId && candidate.changes.length) {
           repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
         }
@@ -2190,6 +2224,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return result({ status: 'draft-ready', retainedDraft: draft, revision: editor.current.revision });
       }
       case 'confirm': {
+        if (set.assemblyHandRepair && !editor.prepareConfirmation && !editor.confirmationId)
+          return { ok: false, code: 'UNAVAILABLE', message: '场记回填须经主进程重新核对原记录和许可。' };
         if (repair?.scope.durableLocalBudget && !editor.prepareConfirmation && !checkedRepair('confirm'))
           return { ok: false, code: 'UNAVAILABLE', message: '没有对应的本地试修核对回执；没有采纳候选。' };
         if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current Project revision.' };

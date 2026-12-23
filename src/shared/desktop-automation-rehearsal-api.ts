@@ -1,3 +1,4 @@
+import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { ArtworkCalibrationSchema } from '../domain/models/artworkRegistration';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { EditorialReviewClueSchema, RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
@@ -206,6 +207,7 @@ export const RehearsalDraftSchema = z.strictObject({
   version: z.literal(1), id: RehearsalDraftIdSchema, projectId: z.uuid(), projectSchemaVersion: z.number().int().positive(),
   source: DraftSourceSchema,
   retainedForConfirmation: z.literal(true).optional(),
+  assemblyHandRepair: AssemblyHandRepairOperationGuardSchema.optional(),
   historicalConflict: z.literal(true).optional(),
   adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),

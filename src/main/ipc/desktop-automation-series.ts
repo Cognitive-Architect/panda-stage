@@ -1,3 +1,7 @@
+import { resolveCharacterPartAttachmentAtTime } from '../../domain/character-part-instance';
+import { planAssemblyHandRepair } from '../../domain/services/AssemblyHandRepairService';
+import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
+import { matchesManagedBytes } from './desktop-automation-series-assembly';
 import { suggestCharacterMotionMapping, suggestCharacterBoneMotionMapping } from '../../domain/services/CharacterMotionMappingService';
 import { ProjectResourceImportSelectionSchema } from '../../shared/project-resource-import-api';
 import { buildHistoricalFlashbackSource } from '../../domain/services/HistoricalFlashbackService';
@@ -491,7 +495,7 @@ export function createDesktopAutomationSeries(options: {
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
       command.action === 'identity-list' || command.action === 'preview-identity-split' ||
-      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' || command.action === 'locate-assembly' ||
+      command.action === 'inspect-assembly' || command.action === 'list-assemblies' || command.action === 'observe-assembly' || command.action === 'locate-assembly' || command.action === 'prepare-assembly-hand-repair' ||
       (isVoiceOperation(command) && command.action !== 'voice-approve' && command.action !== 'voice-withdraw' && command.action !== 'voice-audition')) {
       const precedingWrites = tail;
       return precedingWrites.then(() => execute(command, workbench)).catch(() =>
@@ -656,9 +660,9 @@ export function createDesktopAutomationSeries(options: {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程检查或更正本集角色绑定。');
         if (editor?.dirty && command.action !== 'identity-list') return reject('请先保存当前工程，再更正系列角色绑定。');
       } else if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
-        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly') {
+        command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly' || command.action === 'prepare-assembly-hand-repair') {
         if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
-          (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
+          (command.action === 'inspect-assembly' || command.action === 'save-assembly' || command.action === 'prepare-assembly-hand-repair')))
           return reject('请在当前已保存的分集中核对组合。');
       } else if (command.action === 'search-performances' || command.action === 'observe-performance' || command.action === 'prepare-flashback') {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能查找当前分集获准访问的表演。');
@@ -730,7 +734,7 @@ export function createDesktopAutomationSeries(options: {
       });
     }
     if (command.action === 'inspect-assembly' || command.action === 'list-assemblies' ||
-      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly') {
+      command.action === 'save-assembly' || command.action === 'withdraw-assembly' || command.action === 'observe-assembly' || command.action === 'locate-assembly' || command.action === 'prepare-assembly-hand-repair') {
       const active = series.episodes.find(row => row.episodeId === command.episodeId);
       if (!active) return reject('当前分集未关联系列。');
       const rows = series.assemblies ?? [];
@@ -761,6 +765,56 @@ export function createDesktopAutomationSeries(options: {
         return before && checked.status === 'verified' && checked.root === root && before === await projectFileVersion(root).catch(() => undefined)
           ? { ...checked, version: before } : undefined;
       };
+      if (command.action === 'prepare-assembly-hand-repair') {
+        if (!prior || prior.episodeId !== active.episodeId || prior.status === 'withdrawn')
+          return reject('请选择本集仍有效的替代场记。');
+        if (!prior.originalHand) return reject('原场记未冻结借手换件版本，请重新明确记录本处替代手势。');
+        const current = await readPinned(active);
+        if (!current) return reject('来源工程不可用，原场记保留；请重新打开合法来源。');
+        const liveRoot = workbench?.projectRoot ?? active.projectRoot;
+        const live = options.readLiveOpeningSnapshot?.(liveRoot);
+        if (!live || live.project.id !== current.project.id || live.revision !== command.expectedRevision || live.dirty ||
+            await canonicalEditorRoot(liveRoot) !== current.root ||
+            JSON.stringify({ ...live.project, updatedAt: current.project.updatedAt }) !== JSON.stringify(current.project))
+          return reject('请打开并保存该场记的确切原工程，再核对修改。');
+        const shot = current.project.shots.find(row => row.id === prior.selection.shotId);
+        const key = shot?.timelineEvents.find(row => row.id === command.attachmentEventId && row.type === 'character-part-attachment');
+        if (key?.type !== 'character-part-attachment' || key.attachment.kind !== 'source' || key.attachment.visual.source.kind !== 'image')
+          return reject('原借手换件键已不存在；可在准确位置另选合法材料。');
+        const original = current.project.assets.find(row => row.id === (key.attachment.kind === 'source' && key.attachment.visual.source.kind === 'image' && key.attachment.visual.source.assetId));
+        const replacement = current.project.assets.find(row => row.id === command.replacementAssetId);
+        if (!original?.sha256 || !replacement?.sha256 || !await matchesManagedBytes(current.root, original) ||
+            !await matchesManagedBytes(current.root, replacement))
+          return reject('原件或正式手势的实际文件已缺失／变更；原场记保留，不擅自替用。');
+        if (prior.originalHand.attachmentEventId !== key.id || prior.originalHand.assetId !== original.id ||
+            prior.originalHand.sha256 !== original.sha256 || prior.originalHand.keyDigest !== assemblyHash(key))
+          return reject('原借手换件已被手工修改；保留现有手修，不自动回填。');
+        const sourceRights = readImageSourceEvidence(current.project, replacement.id, 'project-use');
+        if (sourceRights.library && lookup(sourceRights.library.entryId, sourceRights.library.versionId) !== 'available')
+          return reject('正式手势关联的资源库版本已退役或无法核对，未采用。');
+        const guard = { selection: prior.selection, attachmentEventId: key.id, originalAssetId: original.id,
+          replacementAssetId: replacement.id, originalSha256: original.sha256, replacementSha256: replacement.sha256 };
+        let plan: ReturnType<typeof planAssemblyHandRepair>;
+        try { plan = planAssemblyHandRepair(current.project, guard); }
+        catch (error) { return reject(error instanceof Error ? error.message : '不能安全回填正式手势。'); }
+        const { project: candidate, source, target, ...review } = plan;
+        void candidate;
+        const operation = { name: 'character.part.instance.edit' as const, shotId: target.shotId, layerId: target.layerId,
+          partId: target.partId, edit: { kind: 'attachment-key' as const, mode: 'source' as const, timeMs: target.timeMs,
+            sizeMode: 'original' as const, source, assemblyRepair: guard } };
+        const digest = assemblyHash([prior.id, current.version, command.expectedRevision, operation, review]);
+        if (command.expectedDigest && command.expectedDigest !== digest) return reject('原场记、素材或工程版本已变化，请重新核对。');
+        const latest = options.readLiveOpeningSnapshot?.(liveRoot);
+        if (!latest || latest.dirty || latest.project.id !== live.project.id || latest.revision !== live.revision || latest.openInstanceId !== live.openInstanceId ||
+            current.version !== await projectFileVersion(current.root).catch(() => undefined) ||
+            workbench && !matchedEditor(workbench))
+          return reject('核对期间工程已变化，请重试。');
+        return ok({ recordId: prior.id, digest, revision: live.revision, shotId: target.shotId,
+          operation: { ...operation, edit: { ...operation.edit, assemblyRepair: { ...guard, proof: {
+            seriesId: command.seriesId, episodeId: command.episodeId, recordId: prior.id, digest,
+            expectedRevision: command.expectedRevision, attachmentEventId: key.id, replacementAssetId: replacement.id,
+          } } } }, review });
+      }
       if (command.action === 'locate-assembly') {
         const source = prior && series.episodes.find(row => row.episodeId === prior.episodeId);
         const captured = command.alternativeIndex === undefined ? prior : prior?.alternatives[command.alternativeIndex];
@@ -849,7 +903,17 @@ export function createDesktopAutomationSeries(options: {
           retryAssemblyContact(checked.project, item.selection) });
       }
       if (checked.version !== await projectFileVersion(checked.root).catch(() => undefined)) return reject('保存期间工程已变化。');
-      const record = { id: command.recordId, episodeId: active.episodeId, selection: command.selection, projection,
+      const pick = command.selection;
+      const nativeShot = checked.project.shots.find(row => row.id === pick.shotId);
+      const originalKey = nativeShot && pick.calibration?.kind === 'grip' && (pick.standIn === 'borrow-hand' || pick.standIn === 'repair-part')
+        ? resolveCharacterPartAttachmentAtTime(nativeShot.timelineEvents, pick.actorLayerId, pick.calibration.partId, pick.contactMs) : undefined;
+      const oldAssetId = originalKey?.attachment.kind === 'source' && originalKey.attachment.visual.source.kind === 'image'
+        ? originalKey.attachment.visual.source.assetId : undefined;
+      const oldAsset = checked.project.assets.find(row => row.id === oldAssetId);
+      const originalHand = originalKey && oldAsset?.sha256 && await matchesManagedBytes(checked.root, oldAsset)
+        ? { attachmentEventId: originalKey.id, assetId: oldAsset.id, sha256: oldAsset.sha256, keyDigest: assemblyHash(originalKey) } : undefined;
+      if (checked.version !== await projectFileVersion(checked.root).catch(() => undefined)) return reject('保存期间工程已变化。');
+      const record = { id: command.recordId, episodeId: active.episodeId, selection: command.selection, projection, originalHand,
         status: command.approve ? 'approved' as const : 'recorded' as const,
         director: command.director, reason: command.reason, conditions: command.conditions, alternatives,
         trial: command.selection.calibration && retryAssemblyContact(checked.project, command.selection) };

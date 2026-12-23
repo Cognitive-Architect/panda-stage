@@ -3060,6 +3060,21 @@ export async function startDesktopAutomation(options: {
               }
               permit = { kind: 'checked', action: 'confirm', setId, ...repairBudgetCounts(status), limit: tracked.limit };
             }
+            if (stored.assemblyHandRepair) {
+              const guard = stored.assemblyHandRepair;
+              const { digest, seriesId, episodeId, recordId, attachmentEventId, replacementAssetId, expectedRevision } = guard.proof;
+              const verified = expectedRevision === beforeRevision && await seriesContinuity({
+                name: 'series.continuity', action: 'prepare-assembly-hand-repair', seriesId, episodeId,
+                recordId, attachmentEventId, replacementAssetId, expectedRevision, expectedDigest: digest,
+              }, { projectRoot: scope.root, projectId: command.session.projectId, openInstanceId: command.session.instanceId,
+                revision: beforeRevision, episodeId }).catch(() => undefined);
+              const operation = verified && verified.ok ? verified.data.operation : undefined;
+              const actual = operation && typeof operation === 'object' && 'edit' in operation ? operation.edit : undefined;
+              if (!actual || typeof actual !== 'object' || !('assemblyRepair' in actual) || !isDeepStrictEqual(actual.assemblyRepair, guard)) {
+                release?.();
+                return failure('REVISION_CONFLICT', '原场记、许可、换件或实际文件已变化，未采纳正式手势。');
+              }
+            }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;

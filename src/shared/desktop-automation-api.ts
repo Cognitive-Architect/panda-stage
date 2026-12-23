@@ -1,3 +1,4 @@
+import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { CrowdReactionEditSchema } from '../domain/models/crowdReaction';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 import type { StagePickToken } from '../domain/services/StagePickService';
@@ -732,6 +733,7 @@ const characterPartInstanceEditStep = z.strictObject({ name: z.literal('characte
         .refine(value => value.opacity !== undefined || value.visible !== undefined, 'Provide opacity or visibility.'),
       z.strictObject({ kind: z.literal('attachment-key'), timeMs: z.number().int().nonnegative(),
         mode: z.literal('source'),
+        assemblyRepair: AssemblyHandRepairOperationGuardSchema.optional(),
         source: CharacterPartVisualSourceSchema,
         sizeMode: z.enum(['fit', 'original']).optional(),
         allowRigidFallback: z.boolean().optional(),
