@@ -103,7 +103,21 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
     {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
       {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
-    {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，跳过固定支撑检查。</p>}
+    {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，仅豁免固定支撑规则。</p>}
+    {report.supportEvidence && (() => {
+      const evidence = report.supportEvidence, peak = evidence.peakChecked;
+      return <section aria-label="支撑骨点测量">
+        <p>舞台世界骨点（非脚底像素）· {evidence.samples.filter(row => row.status === 'checked').length} 帧固定支撑测量，
+          {evidence.samples.filter(row => row.status === 'intentional').length} 帧有意滑行仍留测量，
+          {evidence.samples.filter(row => row.status === 'missing').length} 帧未核验。</p>
+        {peak && <p>非豁免已测峰值 F{peak.frame} · {peak.distance.toFixed(1)} px
+          {jump && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs,
+            layerIds: [evidence.layerId], boneId: evidence.boneId })}>定位支撑峰值</Button>}</p>}
+        <details><summary>逐帧骨点坐标</summary><ul>{evidence.samples.map(row => <li key={row.frame}>F{row.frame}
+          {row.status === 'missing' ? ' · 未核验：' + (row.reason === 'frame-missing' ? '画格缺失' : '骨点不可用') + (row.intentional ? '（有意段）' : '') :
+            ' · ' + (row.status === 'intentional' ? '有意滑行' : '固定支撑测量') + ' (' + row.x.toFixed(1) + ',' + row.y.toFixed(1) + ')'}</li>)}</ul></details>
+      </section>;
+    })()}
     {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
     {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
     <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.clipId].join(':')}>

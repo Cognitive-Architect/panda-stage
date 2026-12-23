@@ -118,6 +118,11 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     shotId, requested: { startFrame: 20, endFrame: 38 }, outsideSelection: [{ startFrame: 39, endFrame: 70 }],
     retainedFrames: [{ startFrame: 20, endFrame: 38 }], missingFrames: [], geometryLayerIds: [layerId],
     geometryIncomplete: false, supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured',
+    supportEvidence: { layerId, boneId, basis: 'stage-world-bone-origin', tolerance: 2,
+      samples: [{ status: 'checked', frame: 32, timeMs: location.timeMs, x: 11, y: 90, distance: 12 },
+        { status: 'intentional', frame: 33, timeMs: 1375, x: 30, y: 90 },
+        { status: 'missing', frame: 34, intentional: true, reason: 'frame-missing' }],
+      peakChecked: { frame: 32, timeMs: location.timeMs, x: 11, y: 90, distance: 12 } },
     soundClock: 'not-requested', findings: [{
       code: 'contact-sound-clock', evidence: 'authored-clock', actualOffsetMs: 120, expectedOffsetMs: 0, frame: 32, ...location, message: 'not necessarily a visible fault', firstCertainInRange: true,
     }], omittedFindings: 0, authoredNotes: [],
@@ -160,6 +165,12 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     await act(async () => referenceJump.click());
     expect(jumpToAudit).toHaveBeenNthCalledWith(3, shotId, expect.objectContaining({ timeMs: location.timeMs, layerIds: [layerId] }), 5, candidateId, 3);
     expect(jumpToAudit).toHaveBeenNthCalledWith(4, shotId, { timeMs: location.timeMs, layerIds: [] }, 5, setId, 1);
+    expect(host.textContent).toContain('舞台世界骨点（非脚底像素）');
+    expect(host.textContent).toContain('帧有意滑行仍留测量');
+    const peaks = [...host.querySelectorAll('button')].filter(row => row.textContent === '定位支撑峰值');
+    expect(peaks).toHaveLength(2);
+    await act(async () => peaks[1]!.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(5, shotId, { timeMs: location.timeMs, layerIds: [layerId], boneId }, 5, candidateId, 3);
     const [, locator, observedRevision, selected] = jumpToAudit.mock.calls[1]!;
     await expect(preload.api!.desktopAutomation.rehearsal({ name: 'rehearsal', session,
       action: { kind: 'preview', setId, candidateId: selected, shotId,

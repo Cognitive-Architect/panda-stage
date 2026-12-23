@@ -382,6 +382,13 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect.objectContaining({ code: 'contact-sound-clock', evidence: 'authored-clock', frame: 20,
         layerIds: [IDS.layerChar], clipId: audioClipId, retainedFrame: true }),
     ]) });
+    const focusedNote = (await run('rehearsal.frame.summary', { session, expectedRevision: revision,
+      shotId: IDS.shot, jobId: continuousId, focusFrames: [23], budget: { level: 'custom', maxImages: 1 } })).data;
+    expect(focusedNote).toMatchObject({ renderedFrames: 0, imageBytesReturned: 0,
+      groups: [{ frameIndex: 23, reason: 'focus', completeGroup: false, references: [{
+        candidateId: candidateIds[0], candidateVersion: continuous.candidates[1].version,
+        read: { name: 'rehearsal.frame.read', candidateId: candidateIds[0], frameIndex: 23, jobId: continuousId },
+      }] }], auditEvidence: { referencesOmitted: expect.arrayContaining([{ candidateId: candidateIds[0], candidateVersion: continuous.candidates[1].version, frame: 32 }]) } });
     expect(renderedTimes).toHaveLength(renderingBeforeSummary);
     expect(JSON.stringify(auditedSummary)).not.toContain('.png');
 

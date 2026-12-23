@@ -2726,7 +2726,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (focusFrames.some(frame => !frames.includes(frame))) return fail('INVALID_REQUEST', '关注帧必须在本次连续观察范围内。');
       const limit = budget.level === 'custom' ? budget.maxImages :
         { minimal: 4, economy: 6, balanced: 8, detailed: 24 }[budget.level];
-      const lanes = batch.assessment.map(row => ({ id: row.id, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
+      const lanes = batch.assessment.map(row => ({ id: row.id, version: row.version, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
       const retained = new Map(lanes.map(lane => [lane.id, lane.frames]));
       const picture = retainedAuditPicture(batch, retained);
       const findingsPerLane = 6;
@@ -2738,17 +2738,30 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const findings = audit.findings.slice(0, findingsPerLane).map(finding => ({
           ...finding, retainedFrame: lane.frames.has(finding.frame),
         }));
-        return [{ candidateId: lane.id, geometryIncomplete: audit.geometryIncomplete,
-          supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
+        return [{ candidateId: lane.id, candidateVersion: lane.version, geometryIncomplete: audit.geometryIncomplete,
+          supportEvidence: audit.supportEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
           authoredNotes: audit.authoredNotes, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
-      type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'evaluation-signal' | 'boundary' | 'sample';
+      type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'audit-evidence' | 'evaluation-signal' | 'boundary' | 'sample';
       const order = new Map<number, Reason>();
       const nominate = (frame: number, reason: Reason) => { if (!order.has(frame)) order.set(frame, reason); };
       focusFrames.forEach(frame => nominate(frame, 'focus'));
       batch.priorityFrames?.forEach(frame => nominate(frame, 'priority'));
       picture?.changes.forEach(row => nominate(row.frame, 'recorded-pixel-change'));
+      const auditOwners = new Map<number, Set<string>>();
+      const nominateAudit = (candidateId: string, frame: number) => {
+        if (!retained.get(candidateId)?.has(frame)) return;
+        const owners = auditOwners.get(frame) ?? new Set<string>();
+        owners.add(candidateId);
+        auditOwners.set(frame, owners);
+        nominate(frame, 'audit-evidence');
+      };
+      for (const lane of auditedLanes) {
+        if (lane.supportEvidence?.peakChecked) nominateAudit(lane.candidateId, lane.supportEvidence.peakChecked.frame);
+        for (const finding of lane.findings) nominateAudit(lane.candidateId, finding.frame);
+        for (const note of lane.authoredNotes) nominateAudit(lane.candidateId, note.frame);
+      }
       for (const frame of frames) {
         if (lanes.some(lane => lane.frames.get(frame)?.frame.anomalies.length)) nominate(frame, 'evaluation-signal');
       }
@@ -2769,17 +2782,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       let remaining = limit;
       const picked = new Map<string, Set<number>>();
-      type FrameReference = { candidateId: string; label: string; width: number; height: number;
+      type FrameReference = { candidateId: string; candidateVersion: number; label: string; width: number; height: number;
         read: Pick<DesktopRehearsalFrameReadCommand, 'name' | 'jobId' | 'shotId' | 'candidateId' | 'frameIndex'> };
       const groups: { frameIndex: number; reason: Reason; completeGroup: boolean; references: FrameReference[] }[] = [];
       for (const [frameIndex, reason] of order) {
-        const available = lanes.filter(lane => lane.frames.has(frameIndex));
+        const owners = auditOwners.get(frameIndex);
+        const available = lanes.filter(lane => lane.frames.has(frameIndex))
+          .sort((a, b) => Number(!!owners?.has(b.id)) - Number(!!owners?.has(a.id)));
         const references = available.slice(0, remaining).map((lane): FrameReference => {
           const captured = lane.frames.get(frameIndex)!;
           const selected = picked.get(lane.id) ?? new Set<number>();
           selected.add(frameIndex);
           picked.set(lane.id, selected);
-          return { candidateId: lane.id, label: lane.label, width: captured.frame.width, height: captured.frame.height,
+          return { candidateId: lane.id, candidateVersion: lane.version, label: lane.label, width: captured.frame.width, height: captured.frame.height,
             read: { name: 'rehearsal.frame.read', jobId, shotId, candidateId: lane.id, frameIndex } };
         });
         if (!references.length) continue;
@@ -2788,10 +2803,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!remaining) break;
       }
       const focusIncomplete = focusFrames.filter(frame => !groups.some(row => row.frameIndex === frame && row.completeGroup));
+      const auditReferencesOmitted = [...auditOwners].flatMap(([frame, owners]) =>
+        [...owners].filter(id => !picked.get(id)?.has(frame)).map(candidateId => ({ candidateId,
+          candidateVersion: lanes.find(lane => lane.id === candidateId)!.version, frame })));
       return ok({ jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
         imageBudget: limit, imageReferences: limit - remaining, imageBytesReturned: 0, renderedFrames: 0,
         scope: 'representative-references-not-full-review', requestedFrameCount: frames.length, focusIncomplete, groups,
-        ...(batch.audit && { auditEvidence: { candidates: auditedLanes, picture } }),
+        ...(batch.audit && { auditEvidence: { candidates: auditedLanes, picture, referencesOmitted: auditReferencesOmitted } }),
         candidates: lanes.map(lane => ({
           id: lane.id, label: lane.label,
           available: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame))),

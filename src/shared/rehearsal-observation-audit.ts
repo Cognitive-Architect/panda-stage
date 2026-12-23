@@ -97,10 +97,22 @@ const RetainedNoteEvidence = z.strictObject({
   reference: z.strictObject({ candidateId: z.uuid(), candidateVersion: z.int().positive(),
     picture: z.enum(['retained-not-inspected', 'missing']), timeMs: Frame.optional() }).optional(),
 });
+const MeasuredSupportPoint = z.strictObject({ frame: Frame, timeMs: Frame, x: z.number().finite(), y: z.number().finite() });
+export const RehearsalSupportEvidenceSchema = z.strictObject({
+  layerId: z.uuid(), boneId: z.uuid(), basis: z.literal('stage-world-bone-origin'), tolerance: z.number().positive(),
+  samples: z.array(z.discriminatedUnion('status', [
+    MeasuredSupportPoint.extend({ status: z.literal('checked'), distance: z.number().nonnegative() }),
+    MeasuredSupportPoint.extend({ status: z.literal('intentional') }),
+    z.strictObject({ frame: Frame, status: z.literal('missing'), intentional: z.boolean(),
+      reason: z.enum(['frame-missing', 'point-unavailable']) }),
+  ])).max(24),
+  peakChecked: MeasuredSupportPoint.extend({ distance: z.number().nonnegative() }).optional(),
+});
+export type RehearsalSupportEvidence = z.infer<typeof RehearsalSupportEvidenceSchema>;
 export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
-  supportUnchecked: z.array(Range).max(24), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
+  supportUnchecked: z.array(Range).max(24), supportEvidence: RehearsalSupportEvidenceSchema.optional(), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
   stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
   pictureReview: z.literal('not-inspected'),
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),

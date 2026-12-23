@@ -1,4 +1,4 @@
-import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditLocator, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
+import type { AuthoredReviewSource, RehearsalAuditFinding, RehearsalAuditLocator, RehearsalAuditGroup, RehearsalAuditReport, RehearsalObservationAudit, RehearsalSupportEvidence } from '../../shared/rehearsal-observation-audit';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
@@ -74,6 +74,8 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
   let supportCertain = true;
   let anchor: Points | undefined;
   const uncheckedSupport: number[] = [];
+  const supportSamples: RehearsalSupportEvidence['samples'] = [];
+  let peakChecked: RehearsalSupportEvidence['peakChecked'];
   const expectedOverlap = rules.stagedOverlap;
   const excludedOverlapFrames = new Set<number>();
   for (const frame of requestedFrames) {
@@ -93,15 +95,22 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     const rule = rules.fixedSupport;
     if (!rule || frame < rule.startFrame || frame > rule.endFrame) continue;
     const exception = rules.intentionalSlide;
-    if (exception && exception.layerId === rule.layerId && frame >= exception.startFrame && frame <= exception.endFrame) {
-      // A following intentional slide can establish a new plant, never compare
-      // the next segment against its pre-slide coordinate.
-      anchor = undefined;
+    const intentional = Boolean(exception && exception.layerId === rule.layerId && frame >= exception.startFrame && frame <= exception.endFrame);
+    // An intentional slide suppresses the fixed-support rule, not native
+    // measurements. A subsequent plant starts from its own coordinate.
+    if (intentional) anchor = undefined;
+    if (!sample?.support) {
+      if (!intentional) supportCertain = false;
+      uncheckedSupport.push(frame);
+      supportSamples.push({ frame, status: 'missing', intentional, reason: sample ? 'point-unavailable' : 'frame-missing' });
       continue;
     }
-    if (!sample?.support) { supportCertain = false; uncheckedSupport.push(frame); continue; }
+    const point = { frame, timeMs: sample.shotTimeMs, ...sample.support };
+    if (intentional) { supportSamples.push({ ...point, status: 'intentional' }); continue; }
     anchor ??= sample.support;
     const distance = Math.hypot(sample.support.x - anchor.x, sample.support.y - anchor.y);
+    supportSamples.push({ ...point, status: 'checked', distance });
+    if (!peakChecked || distance > peakChecked.distance) peakChecked = { ...point, distance };
     if (distance > (rule.tolerance ?? 2)) note('support:' + rule.layerId, {
       code: 'support-drift', evidence: 'world-support', frame, timeMs: sample.shotTimeMs,
       layerIds: [rule.layerId], boneId: rule.boneId, message: 'Fixed ground check: the selected bone moved in stage-world space.',
@@ -123,7 +132,10 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     retainedFrames: rehearsalAuditRanges(requestedFrames.filter(frame => received.has(frame))),
     missingFrames: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame))),
     geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
-    supportUnchecked: rehearsalAuditRanges(uncheckedSupport), intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
+    supportUnchecked: rehearsalAuditRanges(uncheckedSupport),
+    ...(rules.fixedSupport && { supportEvidence: { layerId: rules.fixedSupport.layerId, boneId: rules.fixedSupport.boneId,
+      basis: 'stage-world-bone-origin' as const, tolerance: rules.fixedSupport.tolerance ?? 2, samples: supportSamples, peakChecked } }),
+    intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
     ...(expectedOverlap && { stagedOverlap: { ...expectedOverlap, excluded: rehearsalAuditRanges([...excludedOverlapFrames]) } }),
     soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
     findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),

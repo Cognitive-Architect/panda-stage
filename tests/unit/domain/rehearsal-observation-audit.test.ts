@@ -38,7 +38,15 @@ it('reports the first exact retained hint across chunks without converting camer
     findings: [{ code: 'off-canvas', frame: 32 }],
   });
   expect(audit(samples, true)).toMatchObject({ findings: [{ code: 'off-canvas', frame: 32 }],
-    intentionalSlide: { layerId, startFrame: 32, endFrame: 33 } });
+    intentionalSlide: { layerId, startFrame: 32, endFrame: 33 },
+    supportEvidence: { layerId, boneId, basis: 'stage-world-bone-origin', samples: expect.arrayContaining([
+      { frame: 32, timeMs: frameTimeMs(32), status: 'intentional', x: 350, y: 900 },
+      { frame: 34, timeMs: frameTimeMs(34), status: 'checked', distance: 0, x: 350, y: 900 },
+    ]), peakChecked: { frame: 20, distance: 0 } } });
+  expect(audit(samples.filter(row => row.frameIndex !== 32), true)).toMatchObject({
+    supportUnchecked: [{ startFrame: 32, endFrame: 32 }],
+    supportEvidence: { samples: expect.arrayContaining([{ frame: 32, status: 'missing', intentional: true, reason: 'frame-missing' }]) },
+  });
   expect(audit(samples.filter(row => row.frameIndex !== 31))).toMatchObject({
     missingFrames: [{ startFrame: 31, endFrame: 31 }], supportUnchecked: [{ startFrame: 31, endFrame: 31 }],
     findings: [{ frame: 32, firstCertainInRange: false }, { frame: 32, firstCertainInRange: false }],
@@ -151,4 +159,40 @@ it('exempts only the chosen pair and authored overlap frames without hiding unre
       { code: 'off-canvas', frame: 20 }, { code: 'layer-overlap', frame: 23, layerIds: pair, firstCertainInRange: false }],
     pictureReview: 'not-inspected',
   });
+});
+
+
+it('retains real adaptive rear-foot geometry through drift, an intentional slide and missing point, without conflating sound clock', () => {
+  const rig = buildLegPairFixture(), boneId = LEG_PAIR_BONE_IDS.rightFoot;
+  const frames = [0, 1, 2, 3, 4, 5];
+  const rule = { layerId: rig.layerId, boneId, startFrame: 0, endFrame: 5 };
+  const shifts = [0, 12, 0, 30, 30, 30];
+  const samples = frames.filter(frame => frame !== 4).map(frame => {
+    const project = structuredClone(rig.project);
+    const shot = project.shots.find(row => row.id === rig.shotId)!;
+    const layer = shot.layers.find(row => row.id === rig.layerId)!;
+    layer.x += shifts[frame]!;
+    const shotTimeMs = frameTimeMs(frame, project.fps);
+    const { layers } = evaluateExportShotAtTime(project, shot, shotTimeMs);
+    const support = readAuditSupportPoint(project, shot, layers, rule);
+    expect(support).toBeDefined();
+    return { frameIndex: frame, shotTimeMs, layerIds: [layer.id], anomalies: [], truncated: false, support };
+  });
+  const clipId = randomUUID();
+  const report = RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: rig.shotId,
+    requestedFrames: frames, finalShotFrame: 5, samples,
+    rules: { fixedSupport: rule, intentionalSlide: { layerId: rig.layerId, startFrame: 3, endFrame: 4 },
+      contactSound: { cueId: randomUUID(), clipId, expectedOffsetMs: 0 } },
+    soundtrack: false, audioClock: { kind: 'checked', frame: 3, timeMs: frameTimeMs(3), clipId,
+      layerIds: [rig.layerId], actualOffsetMs: -100, expectedOffsetMs: 0, toleranceMs: 20 },
+  }));
+  expect(report.supportEvidence?.samples[1]).toMatchObject({ frame: 1, status: 'checked', distance: expect.closeTo(12, 5) });
+  expect(report.supportEvidence?.peakChecked).toMatchObject({ frame: 1, distance: expect.closeTo(12, 5) });
+  expect(report.supportEvidence?.samples[3]).toMatchObject({ status: 'intentional', x: expect.closeTo(samples[0]!.support!.x + 30, 5) });
+  expect(report.supportEvidence?.samples[4]).toMatchObject({ status: 'missing', intentional: true, reason: 'frame-missing' });
+  expect(report.supportEvidence?.samples[5]).toMatchObject({ status: 'checked', distance: 0 });
+  expect(report.findings).toMatchObject([{ code: 'support-drift', frame: 1, boneId },
+    { code: 'contact-sound-clock', frame: 3, actualOffsetMs: -100 }]);
+  expect(report.pictureReview).toBe('not-inspected');
+  expect(report.soundReview).toBe('not-captured');
 });
