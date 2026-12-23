@@ -37,6 +37,8 @@ export type CrossProjectResourceImportCommitResult =
       importedShotTemplateIds?: string[];
       /** Requested definition reuses that the formal transaction copied instead. */
       degradedReuseCount: number;
+      /** Actual ordinary asset copies after target-file verification failed. */
+      degradedAssetReuseCount?: number;
       continuation?: ProjectResourceImportContinuation;
     }
   | {
@@ -102,8 +104,9 @@ export function describeCrossProjectImportResult(
   if (result.createdShotCount > 0) {
     parts.push(`新建 ${result.createdShotCount} 个镜头`);
   }
-  if (result.degradedReuseCount > 0) {
-    parts.push(`有 ${result.degradedReuseCount} 项复用未成立，已按复制导入`);
+  const degradedReuseCount = result.degradedReuseCount + (result.degradedAssetReuseCount ?? 0);
+  if (degradedReuseCount > 0) {
+    parts.push(`有 ${degradedReuseCount} 项复用未成立，已按复制导入`);
   }
 
   const detail = parts.length > 0 ? `：${parts.join('；')}` : '';
@@ -226,6 +229,7 @@ export async function commitCrossProjectResourceImport(options: {
       ...(response.importedActionRecipeIds?.length ? { importedActionRecipeIds: response.importedActionRecipeIds } : {}),
       ...(response.importedShotTemplateIds?.length ? { importedShotTemplateIds: response.importedShotTemplateIds } : {}),
       degradedReuseCount,
+      degradedAssetReuseCount: response.degradedAssetReuseCount ?? 0,
       ...(response.continuation ? { continuation: response.continuation } : {}),
     };
   } catch (error) {

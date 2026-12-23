@@ -95,6 +95,7 @@ export function registerProjectResourceImportIpcHandlers(
         if ('museOpened' in result && result.museOpened) return contract.response.parse({ status: 'muse-opened' });
         if ('museSearch' in result && result.museSearch) return contract.response.parse({ status: 'muse-search', museSearch: result.museSearch });
         if ('selection' in result && result.selection) return contract.response.parse({ status: 'source', selection: result.selection, sync: result.sync });
+        if ('trialPreview' in result && result.trialPreview) return contract.response.parse({ status: 'trial-preview', trialPreview: result.trialPreview });
         if ('sync' in result && result.sync) return contract.response.parse({ status: 'sync-plan', sync: result.sync, retired: result.retired });
         if ('installation' in result && result.installation) return contract.response.parse({ status: 'installation', installation: result.installation });
         if ('plan' in result && result.plan) return contract.response.parse({ status: 'purge-plan', plan: result.plan });

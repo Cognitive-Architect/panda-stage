@@ -1,12 +1,12 @@
-import type { SeriesArtifactInspection } from '../../shared/series-delivery-response';
+import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from './delivery-provenance';
-import type { SeriesRetarget } from '../../shared/series-delivery-api';
+import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
-import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
+import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryFormat, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
 import { DeliveryError } from './delivery-review';
@@ -16,6 +16,8 @@ import { readDeliveryIdentity, sameTargetIdentity, assertFrozenOutputUnchanged, 
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 import { withPresentationViewport } from '../../shared/export-output-profile';
+import { resolveExportScope } from '../../shared/export-types';
+import { summarizeExportDeliveryTiming } from '../../shared/export-production-check';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 
 type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
@@ -24,7 +26,7 @@ type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalEx
   'interruptIdle' | 'cancelJob'> & Partial<Pick<ExportService, 'renderSeriesAudio'>>;
 type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
   dialogueSilence?: FrozenExportInput['candidate']['dialogueSilence'] };
-type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortController; publishing?: boolean };
+type Current = { id: string; nativeId?: string; stop?: boolean; yielded?: boolean; work?: AbortController; publishing?: boolean };
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
 
@@ -59,12 +61,33 @@ function mediaFingerprint(manifest: FrozenExportInput['candidate']['mediaManifes
 
 // Urgency substitutes at the next slot already belonging to that batch. It
 // does not move the ordinary queue or jump an unrelated item at its head.
+function sameSeriesBatch(a: QueueItem, b: QueueItem) {
+  return Boolean(a.series && b.series && a.series.batchId === b.series.batchId &&
+    a.series.requestFingerprint === b.series.requestFingerprint);
+}
+
 function nextQueueItem(index: QueueIndex) {
-  const head = index.items.find(item => item.state === 'queued' || item.state === 'preparing');
-  const batch = head?.series;
-  const urgent = batch && index.items.find(item => item.state === 'queued' && item.snapshotId && item.seriesUrgentNext &&
-    item.series?.batchId === batch.batchId && item.series.requestFingerprint === batch.requestFingerprint);
-  return urgent || (head?.state === 'queued' ? head : undefined);
+  const waiting = index.items.filter(item => item.state === 'queued' || item.state === 'preparing');
+  const head = waiting[0];
+  if (!head) return undefined;
+  const urgent = waiting.find(item => item.state === 'queued' && item.snapshotId && item.seriesUrgentNext &&
+    sameSeriesBatch(head, item));
+  if (urgent || head.state === 'queued') return urgent || head;
+  // A missing/slow input may prepare independently of the media worker. Do
+  // not idle the latter when an adjacent episode from the same batch is frozen.
+  // Never cross an unrelated queue slot without an explicit urgency reservation.
+  for (const candidate of waiting.slice(1)) {
+    if (!sameSeriesBatch(head, candidate)) break;
+    if (candidate.state === 'queued' && candidate.snapshotId) return candidate;
+  }
+  return undefined;
+}
+
+function canYieldTo(index: QueueIndex, active: QueueItem, urgent: QueueItem) {
+  if (active.state !== 'running' || urgent.state !== 'queued' || !urgent.seriesUrgentNext ||
+      !sameSeriesBatch(active, urgent)) return false;
+  const candidateOrder = { ...index, items: index.items.map(item => item === active ? { ...item, state: 'queued' as const } : item) };
+  return nextQueueItem(candidateOrder)?.jobId === urgent.jobId;
 }
 
 export class ExportQueue {
@@ -75,12 +98,14 @@ export class ExportQueue {
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private storageError = false;
+  private audioInspectionBusy = false;
 
   constructor(private readonly store: Store, private readonly exporter: Exporter,
     private readonly foregroundBusy: () => boolean = () => false,
     private readonly onCompleted?: (output: string) => void,
     private readonly onPriority?: () => void,
-    private readonly processDelivery?: DeliveryProcessor) {}
+    private readonly processDelivery?: DeliveryProcessor,
+    private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>) {}
 
   async open() {
     const index = await this.store.load();
@@ -140,17 +165,40 @@ export class ExportQueue {
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
   }
 
-  async inspectSeriesArtifact(jobId: string): Promise<SeriesArtifactInspection> {
+  async inspectSeriesArtifact(jobId: string, window?: DeliveryAudioWindow): Promise<SeriesArtifactInspection> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item?.series) throw new QueueCommandError('UNKNOWN_JOB');
-    const common = { jobId, state: item.state, outputPath: item.outputPath, series: item.series };
-    if (item.state !== 'completed') return { ...common, verification: 'not-completed' };
-    if (!item.sourceIdentity || (item.series.audioStem ? !item.stemMedia : !item.media)) return { ...common, verification: 'no-media-evidence' };
+    const common = { jobId, state: item.state, outputPath: item.outputPath, series: item.series, ...(window && { attempts: item.attempts }) };
+    const unknown = (reason: NonNullable<DeliveryAudioWindowEvidence['reason']>) => window
+      ? { audioWindow: { ...window, thresholdDbfs: -50 as const, status: 'unknown' as const, reason } } : {};
+    if (item.state !== 'completed') return { ...common, verification: 'not-completed', ...unknown('not-verified') };
+    if (!item.sourceIdentity || (item.series.audioStem ? !item.stemMedia : !item.media))
+      return { ...common, verification: 'no-media-evidence', ...unknown('not-verified') };
     const observed = await readDeliveryIdentity(item.outputPath).catch(() => null);
-    return sameTargetIdentity(item.sourceIdentity, observed)
-      ? { ...common, verification: 'verified', ...(item.series.audioStem ? { stemMedia: item.stemMedia } : { media: item.media }) }
-      : { ...common, verification: 'changed-or-unavailable' };
+    if (!sameTargetIdentity(item.sourceIdentity, observed))
+      return { ...common, verification: 'changed-or-unavailable', ...unknown('not-verified') };
+    const verified = { ...common, verification: 'verified' as const, ...(item.series.audioStem ? { stemMedia: item.stemMedia } : { media: item.media }) };
+    if (!window) return verified;
+    // Only ordinary native film artifacts with a recorded duration. Stems
+    // have a distinct clock/origin, so don't pretend a film window covers them.
+    if (!item.media || item.series.audioStem) return { ...verified, ...unknown('unavailable') };
+    if (window.endMs > item.media.durationMs) return { ...verified, ...unknown('outside-output') };
+    if (!item.media.audio) return { ...verified, audioWindow: { ...window, thresholdDbfs: -50, status: 'no-track' } };
+    if (!this.inspectAudioWindow || this.audioInspectionBusy) return { ...verified, ...unknown('unavailable') };
+    this.audioInspectionBusy = true;
+    let result: DeliveryAudioWindowEvidence | undefined;
+    try { result = await this.inspectAudioWindow(item.sourceIdentity.canonicalPath, window); }
+    catch { /* unavailable is not evidence of silence */ }
+    finally { this.audioInspectionBusy = false; }
+    await this.pending;
+    const current = find(this.index, jobId);
+    const after = await readDeliveryIdentity(item.outputPath).catch(() => null);
+    if (!current || current.state !== item.state || current.outputPath !== item.outputPath ||
+        current.attempts !== item.attempts || !sameTargetIdentity(item.sourceIdentity, current.sourceIdentity ?? null) ||
+        !sameTargetIdentity(item.sourceIdentity, after))
+      return { ...common, verification: 'changed-or-unavailable', ...unknown('not-verified') };
+    return { ...verified, ...(result ? { audioWindow: result } : unknown('unavailable')) };
   }
 
   async derive(request: Derivative) {
@@ -185,7 +233,7 @@ export class ExportQueue {
     return this.receipt(result);
   }
 
-  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string) {
+  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string, formats?: DeliveryFormat[]) {
     const mutedRoles = [...new Set([...source.candidate.mutedRoles ?? [], ...edition?.mutedRoles ?? []])];
     const input = edition ? { ...source, candidate: { ...source.candidate,
       project: deliveryPicture(source.candidate.project, edition), ...(mutedRoles.length ? { mutedRoles } : {}) } } : source;
@@ -212,6 +260,23 @@ export class ExportQueue {
           width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps }, portrait) },
         cameraMode: input.candidate.cameraMode });
     }
+    if (formats?.length) {
+      if (pngSequence || format !== 'mp4' || !('fit' in renderSettings) || input.candidate.presentationId ||
+          input.candidate.composition || input.candidate.actorDelivery) throw new QueueCommandError('INVALID_FORMAT');
+      const scope = input.candidate.scope ?? { kind: 'project' };
+      const firstShot = resolveExportScope(project, scope).shots[0];
+      if (!firstShot) throw new QueueCommandError('INVALID_FORMAT');
+      const { width, height, fit, fps, background, cropPosition, quality } = renderSettings;
+      const output = { width, height, fit, fps, background, cropPosition, quality, audio: false, transparent: false };
+      const { dir, name } = path.parse(outputIntent.targetPath);
+      for (const target of new Set(formats)) {
+        const suffix = target === 'gif' ? '.gif' : '-PNG';
+        additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + suffix),
+          target: target === 'gif' ? { format: 'gif', scope, output: { ...output, fps: fps > 30 ? 30 : fps } } :
+            { format: 'png-sequence', scope, options: { shotId: firstShot.id, transparent: false }, output },
+          cameraMode: input.candidate.cameraMode });
+      }
+    }
     if (copies?.length) {
       if (pngSequence || !('fit' in renderSettings) || format !== 'mp4') throw new QueueCommandError('INVALID_FORMAT');
       const { width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps } = renderSettings;
@@ -235,6 +300,7 @@ export class ExportQueue {
         if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
         const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
           signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
+          submittedAt: input.candidate.preparationTiming?.submittedAt ?? new Date().toISOString(),
           outputPath: outputIntent.targetPath, attempts: 0, hasStarted: false, state: 'queued' };
         index.items.push(entry);
         return entry;
@@ -289,7 +355,7 @@ export class ExportQueue {
         throw new QueueCommandError('JOB_ID_CONFLICT');
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
-        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
+        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), submittedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
         ...(request.series ? { series: request.series } : {}), ...(request.actorDelivery ? { actorDelivery: request.actorDelivery, actorProjectRoot: root, actorOutput: request.target.output } : {}) };
       draft.items.push(item);
       return { item, created: true };
@@ -501,10 +567,36 @@ export class ExportQueue {
         delete item.reason;
       } else if (!finished(item)) throw new QueueCommandError('INVALID_STATE');
     });
+    if (action.kind === 'series-urgency' && action.urgent) await this.yieldSeriesRender(action.jobId);
     if (action.kind === 'dismiss') await this.store.removeDeliveryProvenance?.(action.jobId).catch(() => undefined);
     if (action.kind === 'cancel' && this.current?.id !== action.jobId) await this.release(action.jobId);
     this.wake();
     return view();
+  }
+
+  private async yieldSeriesRender(urgentId: string, expected?: Current) {
+    if (!this.current?.nativeId) return;
+    // Persist the reservation before requesting cancellation. The native
+    // exporter drains checkpoint writes and settles cleanup before the queue
+    // releases its single worker. Do not interrupt encode/mux/publish tails.
+    await this.change(index => {
+      const current = this.current;
+      if (!current?.nativeId || (expected && current !== expected) || current.stop || index.paused) return;
+      const active = find(index, current.id), urgent = find(index, urgentId);
+      if (!active || !urgent || !canYieldTo(index, active, urgent)) return;
+      const native = this.exporter.getJob(current.nativeId);
+      if (native?.status !== 'running' || native.phase !== 'rendering' || native.completedFrames >= native.totalFrames) return;
+      try { this.interrupt(active.jobId); }
+      catch (error) {
+        if (error instanceof QueueCommandError && error.message === 'FINISHING') return;
+        throw error;
+      }
+      current.yielded = true;
+      active.state = 'queued';
+      // The next native attempt validates the retained frame/segment cache;
+      // this is not a completion receipt for an unfinished output.
+      delete active.seriesUrgentNext;
+    });
   }
 
   private interrupt(id: string) {
@@ -610,8 +702,18 @@ export class ExportQueue {
         return;
       }
       const check = () => assertFrozenOutputUnchanged(input.candidate);
+      // A reservation made while acquiring/preparing is checked at the
+      // native ordered frame boundary. No reservation means no async work.
+      const beforeFormalFrame = () => {
+        if (current.stop || this.stopped || this.storageError || this.current !== current || this.index.paused) return;
+        const active = find(this.index, current.id);
+        const urgent = this.index.items.find(row => row.state === 'queued' && row.snapshotId &&
+          row.seriesUrgentNext && sameSeriesBatch(item, row));
+        if (!active || !urgent || !canYieldTo(this.index, active, urgent)) return;
+        return this.yieldSeriesRender(urgent.jobId, current);
+      };
       const handle = input.candidate.pngSequence ? this.exporter.startPngSequenceExport(input, check) :
-        this.exporter.startFormalExport(input, check);
+        this.exporter.startFormalExport(input, check, item.series ? beforeFormalFrame : undefined);
       current.nativeId = handle.jobId;
       const result: { outputPath: string; probe?: import('../../shared/ffmpeg-types').VideoProbeResult } = await handle.completion;
       const { outputPath } = result;
@@ -637,11 +739,23 @@ export class ExportQueue {
         if (record?.exportStats) {
           const { renderedByShot, ...summary } = record.exportStats;
           void renderedByShot;
-          entry.stats = summary;
+          entry.stats = { ...summary, ...(summary.deliveryTiming && {
+            deliveryTiming: summarizeExportDeliveryTiming(summary.deliveryTiming.preparation, summary.deliveryTiming.publishedAt,
+              entry.completedAt, entry.submittedAt ?? summary.deliveryTiming.submittedAt),
+          }) };
         }
       });
       if (!input.candidate.pngSequence) this.onCompleted?.(outputPath);
     } catch (error) {
+      if (current.yielded && !this.stopped && !this.storageError && current.nativeId &&
+          this.exporter.getJob(current.nativeId)?.status === 'failed') {
+        // Cancellation normally drains all staging. If cleanup did not
+        // succeed, leave this job actionable instead of silently reusing it.
+        await this.change(index => {
+          const entry = find(index, id);
+          if (entry?.state === 'queued') { entry.state = 'attention'; entry.reason = 'EXPORT_FAILED'; }
+        });
+      }
       if (current.stop || this.stopped || this.storageError) return;
       const { reason, attention, retry: temporary } = failure(error);
       await this.change(index => {

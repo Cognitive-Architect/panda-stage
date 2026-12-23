@@ -1,3 +1,5 @@
+import { sceneCameraCutFixture } from '../../helpers/sceneCameraCutFixture';
+import { planSceneCuts } from '../../../src/domain/services/EditorialCameraCutService';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -8,7 +10,7 @@ import { frameTimeMs as exportTime } from '../../../src/shared/export-types';
 import { ProjectSchema, evaluateShotAtTime, DialogueService, upsertCharacterActionEvent, type Project } from '../../../src/domain';
 import { hasSharedFollowAnchor } from '../../../src/domain/services/FootContactAlignment';
 import { rehearseComicPerfCue } from '../../../src/domain/services/ComicPerfCueService';
-import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../../src/domain/services/EditorialTransitionChoiceService';
+import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../../src/domain/services/EditorialTransitionChoiceService';
 import { editorialView } from '../../../src/domain/selectors/editorialClock';
 import { resolveEditorialAudioMix } from '../../../src/domain/selectors/editorialMix';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
@@ -140,6 +142,91 @@ describe('one scoped cross-shot transition choice', () => {
     } finally { await rm(temp, { recursive: true, force: true }); }
   });
 
+  it('keeps a durable choice receipt through independent later edits, disk reopen, reverse and restore', async () => {
+    const temp = await mkdtemp(path.join(os.tmpdir(), 'panda-transition-receipts-'));
+    try {
+      const disk = new ProjectService(), root = path.join(temp, 'receipt.pandastage');
+      const native = await disk.create(root, { name: '声画选择' });
+      const source = { ...fixture(), id: native.project.id };
+      const first = planEditorialTransitionChoice(source, input);
+      const applied = commitEditorialTransitionChoice(source, first.choice, false).project;
+      const later = planEditorialTransitionChoice(applied, { sequenceId, outgoingId: right, incomingId: last,
+        transition: { kind: 'fade', durationMs: 80 }, trigger: { kind: 'shape', note: '后镜独立选择' } });
+      const both = commitEditorialTransitionChoice(applied, later.choice, false).project;
+      await disk.save(root, both);
+      const saved = (await disk.open(root)).project;
+      const receipts = saved.editorialSequences![0]!.transitionChoices!;
+      expect(receipts.map(row => row.applied)).toEqual([true, true]);
+      const reversed = commitEditorialTransitionChoice(saved, receipts[0]!.choice, true).project;
+      expect(reversed.editorialSequences![0]!.transitionChoices?.map(row => row.applied)).toEqual([false, true]);
+      expect(reversed.editorialSequences![0]!.occurrences[2]?.transitionIn).toEqual(later.choice.after.transition);
+      expect(reversed.editorialSequences![0]!.audioMix?.clips?.map(row => row.id)).toEqual([separate]);
+      expect(reversed.shots).toEqual(source.shots);
+      await disk.save(root, reversed);
+      const reopened = (await disk.open(root)).project;
+      const restored = commitEditorialTransitionChoice(reopened, reopened.editorialSequences![0]!.transitionChoices![0]!.choice, false).project;
+      expect(restored.editorialSequences).toEqual(saved.editorialSequences);
+    } finally { await rm(temp, { recursive: true, force: true }); }
+  });
+
+  it('refuses earlier overlap reversal if it would detach a later adopted sound from its own cut', () => {
+    const source = fixture();
+    const first = planEditorialTransitionChoice(source, input);
+    const applied = commitEditorialTransitionChoice(source, first.choice, false).project;
+    const second = planEditorialTransitionChoice(applied, { sequenceId, outgoingId: right, incomingId: last,
+      transition: { kind: 'fade', durationMs: 80 }, trigger: { kind: 'sound', note: '第二个跨镜声音' },
+      clip: { ...input.clip, id: randomUUID(), startMs: 1740, endMs: 1880 } });
+    const both = commitEditorialTransitionChoice(applied, second.choice, false).project;
+    const before = JSON.stringify(both);
+    expect(() => commitEditorialTransitionChoice(both, first.choice, true)).toThrow(/另一条已采用的跨镜声音/u);
+    expect(JSON.stringify(both)).toBe(before);
+    const laterReversed = commitEditorialTransitionChoice(both, second.choice, true).project;
+    const bothReversed = commitEditorialTransitionChoice(laterReversed, first.choice, true).project;
+    expect(bothReversed.shots).toEqual(source.shots);
+    expect(bothReversed.editorialSequences![0]!.audioMix?.clips).toEqual(source.editorialSequences![0]!.audioMix?.clips);
+    expect(bothReversed.editorialSequences![0]!.transitionChoices?.map(row => row.applied)).toEqual([false, false]);
+  });
+
+  it('reclaims a full choice archive by discarding the exact reversed receipt, without changing any native cut or mix', () => {
+    const source = fixture(), plan = planEditorialTransitionChoice(source, input);
+    const full = ProjectSchema.parse({ ...source, editorialSequences: source.editorialSequences!.map(sequence => ({
+      ...sequence, transitionChoices: Array.from({ length: 64 }, (_, i) => ({ applied: false,
+        choice: { ...plan.choice, trigger: { ...plan.choice.trigger, note: '旧试剪 ' + i } } })),
+    })) });
+    expect(() => commitEditorialTransitionChoice(full, plan.choice, false)).toThrow(/留档已满/u);
+    const old = full.editorialSequences![0]!.transitionChoices![0]!;
+    expect(() => discardEditorialTransitionReceipt(full, { ...old, applied: true })).toThrow(/已经变化/u);
+    const reclaimed = discardEditorialTransitionReceipt(full, old);
+    expect(reclaimed.editorialSequences![0]!.occurrences).toEqual(full.editorialSequences![0]!.occurrences);
+    expect(reclaimed.editorialSequences![0]!.audioMix).toEqual(full.editorialSequences![0]!.audioMix);
+    expect(reclaimed.editorialSequences![0]!.transitionChoices).toHaveLength(63);
+    expect(commitEditorialTransitionChoice(reclaimed, plan.choice, false).project.editorialSequences![0]!.transitionChoices).toHaveLength(64);
+  });
+
+  it('does not copy source choice receipts into real camera comparison sequences', () => {
+    const { base, input: cameraInput, previousId, targetId } = sceneCameraCutFixture();
+    const candidate = planEditorialTransitionChoice(base, { sequenceId: cameraInput.sourceSequenceId,
+      outgoingId: previousId, incomingId: targetId, transition: { kind: 'dissolve', durationMs: 100 },
+      trigger: { kind: 'sound', note: '原序列独立留档' },
+      clip: { ...input.clip, assetId: base.assets.find(row => row.kind === 'audio')!.id, startMs: 1050, endMs: 1250 } });
+    const source = commitEditorialTransitionChoice(base, candidate.choice, false).project;
+    const forks = planSceneCuts(source, cameraInput);
+    const originals = forks.project.editorialSequences!.find(row => row.id === cameraInput.sourceSequenceId)!;
+    expect(originals.transitionChoices).toEqual([{ choice: candidate.choice, applied: true }]);
+    for (const id of forks.sequenceIds) {
+      const fork = forks.project.editorialSequences!.find(row => row.id === id)!;
+      expect(fork.transitionChoices).toBeUndefined();
+      expect(fork.audioMix).toEqual(originals.audioMix);
+      const local = planEditorialTransitionChoice(forks.project, { sequenceId: id, outgoingId: previousId, incomingId: targetId,
+        transition: { kind: 'dissolve', durationMs: 100 }, trigger: { kind: 'sound', note: '局部重新选择' },
+        clip: { ...candidate.choice.after.clip!, gain: .5 } });
+      const adopted = commitEditorialTransitionChoice(forks.project, local.choice, false).project;
+      const discard = discardEditorialTransitionReceipt(adopted, { choice: local.choice, applied: true });
+      expect(discard.editorialSequences!.find(row => row.id === id)!.transitionChoices).toEqual([]);
+      expect(discard.editorialSequences!.find(row => row.id === cameraInput.sourceSequenceId)).toEqual(originals);
+    }
+  });
+
   it('refuses to own an existing unrelated mixer clip if the old state cannot be restored', () => {
     const project = fixture();
     expect(() => planEditorialTransitionChoice(project, { ...input, clip: { ...input.clip, id: separate } }))
@@ -166,11 +253,16 @@ describe('one scoped cross-shot transition choice', () => {
       expect(editorProjectStore.getSnapshot()!.revision).toBe(before);
       expect(run({ kind: 'transition.apply', choice: planned.data.choice })).toMatchObject({ ok: true });
       const applied = editorProjectStore.getSnapshot()!;
+      expect(applied.project.editorialSequences![0]!.transitionChoices).toEqual([{ choice: planned.data.choice, applied: true }]);
       const repeat = run({ kind: 'transition.plan', input });
       if (!repeat.ok) throw new Error(repeat.message);
       expect(run({ kind: 'transition.apply', choice: repeat.data.choice })).toMatchObject({ ok: true });
       expect(editorProjectStore.getSnapshot()!.revision).toBe(applied.revision);
       expect(run({ kind: 'transition.apply', choice: planned.data.choice, reverse: true }, before)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(run({ kind: 'transition.discard', receipt: applied.project.editorialSequences![0]!.transitionChoices![0], confirm: true }))
+        .toMatchObject({ ok: true, data: { status: 'receipt-discarded' } });
+      expect(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences).toEqual(applied.project.editorialSequences![0]!.occurrences);
+      expect(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.transitionChoices).toEqual([]);
     } finally { editorProjectStore.clear(); }
   });
 });

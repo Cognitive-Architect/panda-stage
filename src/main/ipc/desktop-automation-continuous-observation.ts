@@ -438,7 +438,7 @@ function cancelQueuedPlay(){
   audioStatus.textContent='';
   updatePlayControls();
 }
-let heldAtFrontier=false, tailAudio, preferFullAudio=false, playedOnce=false, pendingReplay=false;
+let heldAtFrontier=false, tailAudio, audioBase=candidates, audioFrontier=length, audioReadyLength=length, playedOnce=false, pendingReplay=false;
 function createLaneRun(){return {displayed:new Set(),undecoded:new Set(),skipped:new Set()};}
 function createRun(number){return {number,lanes:columns.map(createLaneRun),allDisplayed:new Set(),failed:false};}
 let run=createRun(0), lastRun=null;
@@ -744,7 +744,7 @@ function startClock(epoch,position=index){
   scheduled=requestAnimationFrame(now=>tick(now,epoch));
 }
 function activateFullAudio(){
-  if(tailAudio)preferFullAudio=true;
+  if(tailAudio){audioBase=tailAudio;audioFrontier=audioReadyLength;tailAudio=undefined;}
 }
 function selectedSound(position){
   const candidate=Number(listen.value);
@@ -752,7 +752,7 @@ function selectedSound(position){
   // A known unusable opening track stays muted in this window. A clip that
   // legitimately starts only in the verified tail can still enter at its cue.
   if(recorded?.audioError&&!recorded.audioSrc)return recorded;
-  return (tailAudio&&(preferFullAudio||position>=openingLength)?tailAudio:candidates)[candidate];
+  return (tailAudio&&position>=audioFrontier?tailAudio:audioBase)[candidate];
 }
 function audioFailed(epoch){
   if(epoch!==audioEpoch||!playing)return;
@@ -770,7 +770,7 @@ function beginAudioPlayback(epoch,openingReady){
   audio.onerror=failed;
   const start=()=>{
     if(epoch!==audioEpoch||!playing)return;
-    if(opening&&!preferFullAudio&&index<openingLength)audio.onended=()=>{
+    if(opening&&(awaitingTail||tailAudio)&&index<audioFrontier)audio.onended=()=>{
       if(epoch!==audioEpoch||!playing||scheduled!==null)return;
       startClock(epoch,audio.currentTime*fps);
     };
@@ -943,10 +943,10 @@ function tick(now,epoch){
       audio.currentTime>index/fps&&audio.currentTime<offset/fps)offset--;
   // A nearby RAF clock can be slightly ahead of the media. Do not replace a
   // still-playing opening WAV before it has actually reached its boundary.
-  if(audible&&(awaitingTail||tailAudio)&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&
-      !audio.ended&&audio.currentTime<openingLength/fps)offset=openingLength-1;
-  if(tailAudio&&!preferFullAudio&&index<openingLength&&offset>=openingLength&&(!loop.checked||loopEnd>=openingLength)&&
-      selectedSound(index)?.audioSrc!==selectedSound(openingLength)?.audioSrc)offset=openingLength;
+  if(audible&&(awaitingTail||tailAudio)&&index<audioFrontier&&offset>=audioFrontier&&
+      !audio.ended&&audio.currentTime<audioFrontier/fps)offset=audioFrontier-1;
+  if(tailAudio&&index<audioFrontier&&offset>=audioFrontier&&(!loop.checked||loopEnd>=audioFrontier)&&
+      selectedSound(index)?.audioSrc!==selectedSound(audioFrontier)?.audioSrc)offset=audioFrontier;
   // The first RAF can lead actual sound output by one audio buffer. Let
   // the last syllable finish on the media clock before stopping the run.
   if(!awaitingTail&&!loop.checked&&offset>=length&&audible&&!audio.paused&&!audio.ended&&
@@ -981,12 +981,12 @@ function tick(now,epoch){
   if(next!==index||wrapped){
     // Keep the already playing WAV through the opening boundary. At the first
     // new frame seek the full, same-origin soundtrack on its original clock.
-    const crossesTail=!!tailAudio&&!preferFullAudio&&((index<openingLength)!==(next<openingLength));
+    const crossesTail=!!tailAudio&&((index<audioFrontier)!==(next<audioFrontier));
     changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
-    const clampedNext=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
+    const clampedNext=changeSound&&!wrapped&&next>=audioFrontier?audioFrontier:next;
     if(!wrapped&&clampedNext>index+1)markSkippedRange(index,clampedNext);
     index=clampedNext;
-    if(changeSound&&index>=openingLength)activateFullAudio();
+    if(crossesTail&&index>=audioFrontier)activateFullAudio();
     render();
   }
   if(wrapped){
@@ -1099,7 +1099,7 @@ function receiveTail(update){
   const boundary=columns[0].frames.at(-1).frameIndex;
   const additional=update?.lanes?.[0]?.frames?.length??0;
   if(!additional||update.afterFrame!==boundary||update.lanes.length!==columns.length||
-      ((update.more||length>openingLength)&&(candidates.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc)))||
+      (!update.progressiveAudio&&(update.more||length>openingLength)&&(audioBase.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc)))||
       update.lanes.some(lane=>lane.frames.length!==additional||
         lane.frames.some((row,i)=>row.frameIndex!==boundary+i+1||!row.src))){
     failTail();return;
@@ -1107,7 +1107,7 @@ function receiveTail(update){
   decodingTail=true;
   const rows=update.lanes.map(lane=>lane.frames.map(row=>({...row,image:new Image(),appended:true})));
   const remaining=Array(additional).fill(columns.length);
-  const wholeTail=candidates.some(lane=>lane.follow||lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc);
+  const wholeTail=update.progressiveAudio||candidates.some(lane=>lane.follow)||audioBase.some(lane=>lane.audioSrc)||update.lanes.some(lane=>lane.audioSrc);
   let published=0;
   function publishReady(){
     let end=published;
@@ -1128,13 +1128,14 @@ function receiveTail(update){
       });
       column.frames.push(...ready);
     }
-    if(!awaitingTail){
-      tailAudio=update.lanes;
-      metrics.fullReadyAtMs=performance.now();
-      if(!playing||index>=openingLength)preferFullAudio=true;
-    }
     const oldLength=length;
     length+=end-published;published=end;seek.max=String(length-1);
+    if(!awaitingTail||update.progressiveAudio){
+      tailAudio=update.lanes;
+      audioReadyLength=length;
+      if(!awaitingTail)metrics.fullReadyAtMs=performance.now();
+      if(!playing||index>=audioFrontier)activateFullAudio();
+    }
     if(!explicitLoopEnd)loopEnd=length-1;
     opening.textContent='已补齐至 F'+columns[0].frames.at(-1).frameIndex+(awaitingTail?'，剩余画格仍在生成。':'。');
     updatePlayControls();

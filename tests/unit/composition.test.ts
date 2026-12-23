@@ -11,7 +11,12 @@ import { ShotSchema } from '../../src/domain/models/shot';
 import { projectCompositionExport } from '../../src/shared/composition-export';
 import { formalFrameCount, iterateScopedExportFrames, resolveExportScope } from '../../src/shared/export-types';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
-import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { canvasViewportStore } from '../../src/renderer/stores/canvasViewportStore';
 import { buildProject, IDS } from './domain/testProject';
 
 it.each([[1, 60, 41], [2, 83, 83], [4, 167, 166]])(
@@ -227,12 +232,7 @@ it('keeps a formal composition edit when an unchanged temporary editing shot exi
   expect(store.getSnapshot()?.project).toEqual(original);
 });
 
-it('uses the normal Animator edit path inside a stable composition and restores the outer selection', async () => {
-  const [{ executeDesktopAutomation }, { editorProjectStore }, { shotStore }, { selectionStore }, { DesktopAutomationRendererRequestSchema }] =
-    await Promise.all([import('../../src/renderer/shell/desktopAutomationCommands'),
-      import('../../src/renderer/stores/EditorProjectStore'), import('../../src/renderer/stores/shotStore'),
-      import('../../src/renderer/stores/selectionStore'), import('../../src/shared/desktop-automation-api')]);
-  const { canvasViewportStore } = await import('../../src/renderer/stores/canvasViewportStore');
+it('uses the normal Animator edit path inside a stable composition and restores the outer selection', () => {
   const sessionId = randomUUID();
   editorProjectStore.open('D:/sandbox-composition-animator', buildProject());
   function run(command: Record<string, unknown>) {
@@ -442,7 +442,6 @@ it('keeps an exterior emitter at the original composition origin and redirects a
   const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
   const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
   const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
-  const { layerAdjustmentPasses } = await import('../../src/domain/adjustment-layer-effects');
   const sealed = sealComposition(buildProject(), IDS.shot, { name: '演员原点', layerIds: [IDS.layerChar] });
   const emitter = setParticleEmitter(sealed.project, IDS.shot, { emitter: {
     ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' }, anchor: { layerId: sealed.instance.id, target: { kind: 'object' }, offset: { x: 11, y: -7 } },
@@ -465,7 +464,7 @@ it('keeps an exterior emitter at the original composition origin and redirects a
   expect(sample(reopened)).toEqual(before);
   const shot = reopened.shots[0]!;
   expect(shot.layers.find(row => row.id === sealed.instance.id)?.source).toEqual({ kind: 'control' });
-  const pass = (id: string) => layerAdjustmentPasses(shot, shot.layers.find(row => row.id === id)!, 83);
+  const pass = (id: string) => evaluateShotAtTime(shot, 83, reopened).layers.find(row => row.id === id)!.adjustments ?? [];
   expect(pass(IDS.layerChar)).toHaveLength(1);
   expect(pass(IDS.layerAsset)).toEqual([]);
 });
@@ -475,7 +474,6 @@ it('preserves detached particle position and keeps a same-z grade off the unwrap
   const { setAdjustmentLayer } = await import('../../src/domain/services/AdjustmentLayerService');
   const { DEFAULT_PARTICLE_EMITTER } = await import('../../src/domain/models/particleEmitter');
   const { sampleAttachedParticles } = await import('../../src/domain/particle-attachment');
-  const { layerAdjustmentPasses } = await import('../../src/domain/adjustment-layer-effects');
   const sealed = sealComposition(buildProject(), IDS.shot, { name: '脱离父层的演员', layerIds: [IDS.layerChar] });
   const emitter = setParticleEmitter(sealed.project, IDS.shot, { emitter: {
     ...DEFAULT_PARTICLE_EMITTER, appearance: { kind: 'disc', color: '#ffffff' },
@@ -497,7 +495,7 @@ it('preserves detached particle position and keeps a same-z grade off the unwrap
   };
   const passes = (project: typeof detached, id: string) => {
     const shot = project.shots[0]!;
-    return layerAdjustmentPasses(shot, shot.layers.find(row => row.id === id)!, 83).map(pass => pass.id);
+    return (evaluateShotAtTime(shot, 83, project).layers.find(row => row.id === id)!.adjustments ?? []).map(pass => pass.id);
   };
   expect(passes(detached, sealed.instance.id)).toEqual([]);
   expect(passes(detached, IDS.layerBg)).toEqual([grade.layer.id]);

@@ -4,6 +4,7 @@ import type { Project } from '../../domain/models';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import { prepareRepeatFrame } from './export-repeat-frame';
+import type { RasterDecision } from '../../shared/export-production-check';
 import type { FrozenExportInput, FrozenExportMedia } from './ExportPreparationService';
 
 export function isFrozenStill(media: FrozenExportMedia | undefined): boolean {
@@ -33,9 +34,26 @@ const MAX_ENTRIES = 24;
 const rangePose = (key: string) => key.startsWith('local:range:');
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+type RasterProof = {
+  owner: string; renderer: string | undefined; source: string; framing: string;
+  dimensions: string; precision: string; color: string; pose: string;
+};
+
+function compareRasterProof(previous: RasterProof, next: RasterProof): RasterDecision {
+  if (previous.renderer !== next.renderer) return 'renderer-changed';
+  if (previous.source !== next.source) return 'source';
+  if (previous.dimensions !== next.dimensions) return 'dimensions';
+  if (previous.precision !== next.precision) return 'precision';
+  if (previous.color !== next.color) return 'color-or-alpha';
+  if (previous.framing !== next.framing) return 'framing';
+  if (previous.pose !== next.pose) return 'clock-pose';
+  return 'cache-miss';
+}
+
 /** Derived rasters only. The cache never owns source files or output paths. */
 export class ExportVisualCache {
   private readonly rasters = new Map<string, Uint8Array>();
+  private readonly proofs = new Map<string, RasterProof>();
   private bytes = 0;
   private edition?: Uint8Array;
 
@@ -47,6 +65,7 @@ export class ExportVisualCache {
     if (limit !== this.budget) { this.clear(); return false; }
     for (const [key, bytes] of this.rasters) if (!keys.has(key)) {
       this.rasters.delete(key);
+      this.proofs.delete(key);
       this.bytes -= bytes.byteLength;
     }
     return this.rasters.size > 0;
@@ -54,6 +73,7 @@ export class ExportVisualCache {
 
   clear() {
     this.rasters.clear();
+    this.proofs.clear();
     this.edition = undefined;
     this.bytes = 0;
   }
@@ -78,27 +98,35 @@ export class ExportVisualCache {
 
   get previousEdition() { return this.edition; }
 
-  retain(key: string, bytes: Uint8Array): void {
+  retain(key: string, bytes: Uint8Array, proof?: RasterProof): void {
     if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
     const previous = this.rasters.get(key);
     if (previous) this.bytes -= previous.byteLength;
     this.rasters.delete(key);
+    this.proofs.delete(key);
     while (this.bytes + bytes.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES) {
       // Speculative overlap can fill free slots but never evict another frame.
       if (rangePose(key)) return;
       const oldest = this.rasters.keys().next().value!;
       this.bytes -= this.rasters.get(oldest)!.byteLength;
       this.rasters.delete(oldest);
+      this.proofs.delete(oldest);
     }
     this.rasters.set(key, bytes);
+    if (proof) this.proofs.set(key, proof);
     this.bytes += bytes.byteLength;
     if (this.edition && (this.bytes + this.edition.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES)) {
       this.edition = undefined;
     }
   }
 
+  explainMiss(proof: RasterProof): RasterDecision {
+    const prior = [...this.proofs.values()].reverse().find(row => row.owner === proof.owner);
+    return prior ? compareRasterProof(prior, proof) : 'cache-miss';
+  }
+
   publishTo(target: ExportVisualCache): void {
-    for (const [key, bytes] of this.rasters) if (!key.startsWith('local:')) target.retain(key, bytes);
+    for (const [key, bytes] of this.rasters) if (!key.startsWith('local:')) target.retain(key, bytes, this.proofs.get(key));
   }
 }
 
@@ -117,16 +145,22 @@ export function prepareFrozenVisualReuse(
   const { project, renderSettings: settings } = candidate;
   let pending = new ExportVisualCache(plan?.memoryBytes);
   const durableKeys = new Map<string, string>();
+  const proofs = new Map<string, RasterProof>();
   const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
   const byId = new Map(media.map(item => [item.assetId, item] as const));
   const manifest = new Map(candidate.mediaManifest?.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
   const assets = new Map((project.assets ?? []).map(item => [item.id, item]));
   const checked = new Map<string, boolean>();
+  const ineligible = new Map<string, RasterDecision>();
   const shared = Boolean(candidate.mediaManifest && candidate.projectRoot &&
     project.id === candidate.projectId && Number.isSafeInteger(candidate.openInstanceId));
   if (candidate.cameraMode === 'static') for (const shot of shots) {
-    if (!shot.layers?.length || shot.camera || shot.sharedSceneLink || shot.retainedBeyondDuration ||
-        shot.dialogues?.length !== 0 || !shot.timelineEvents || shot.timelineEvents.length > MAX_DISCRETE_EVENTS ||
+    if (shot.camera) { ineligible.set(shot.id, 'camera'); continue; }
+    if (shot.sharedSceneLink || shot.retainedBeyondDuration || shot.layers?.some(layer => layer.visualEffects || layer.effectStack?.length || layer.pinWarp)) {
+      ineligible.set(shot.id, 'effects-or-composition'); continue;
+    }
+    if (shot.dialogues?.length !== 0) { ineligible.set(shot.id, 'subtitles-or-motion'); continue; }
+    if (!shot.layers?.length || !shot.timelineEvents || shot.timelineEvents.length > MAX_DISCRETE_EVENTS ||
         shot.timelineEvents.some(event => event.type !== 'visibility' && event.type !== 'flip')) continue;
     const sources = shot.layers.map(layer => {
       if (layer.source.kind !== 'asset' || layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
@@ -141,7 +175,7 @@ export function prepareFrozenVisualReuse(
         checked.set(assetId, still);
       }
       const asset = assets.get(assetId);
-      if (!still || asset?.kind !== 'image') return null;
+      if (!still || asset?.kind !== 'image') { ineligible.set(shot.id, 'media-unverified'); return null; }
       const item = manifest.get(assetId);
       return { asset, digest: item?.sha256, mimeType: item?.mimeType };
     });
@@ -163,12 +197,20 @@ export function prepareFrozenVisualReuse(
     const parentTimes = shot.layers.flatMap(layer => (layer.parentKeys ?? []).map(key => key.timeMs));
     const times = [...new Set([0, ...shot.timelineEvents.map(event => Math.ceil(event.startMs)), ...parentTimes.map(Math.ceil)])].sort((a, b) => a - b);
     if (times.length > MAX_DISCRETE_EVENTS + 1) continue;
+    const proof = canShare ? {
+      owner: digest([candidate.projectRoot, candidate.projectId, candidate.openInstanceId, shot.id]),
+      renderer: renderPath, source: digest(sources), dimensions: digest([settings.width, settings.height]), precision: payload,
+      framing: digest([project.width, project.height, 'fit' in settings ? [settings.fit, settings.cropPosition] : null,
+        shot.backgroundLayerId, shot.layers]),
+      color: digest(['background' in settings ? [settings.background, settings.transparent] : null, solidClear]),
+    } : undefined;
     const prepared = prepareShotCached(project, shot);
     scopes.set(shot.id, times.map(startMs => {
       const state = digest(evaluatePreparedShotAtTime(prepared, startMs).layers.map(layer => [
         layer.visible, layer.flipX, layer.effectiveDepth, layer.effectiveCameraSpace, layer.parentSpace,
       ]));
       const key = identity + ':' + state;
+      if (proof) proofs.set(key, { ...proof, pose: state });
       if (durableIdentity) durableKeys.set(key, digest([durableIdentity, state]));
       return { startMs, key };
     }));
@@ -252,13 +294,22 @@ export function prepareFrozenVisualReuse(
       }
       return ranges[lo - 1]?.key;
     },
+    redrawReason(shotId: string, key: string | undefined): RasterDecision {
+      if (readRenderPath() !== renderPath) return 'renderer-changed';
+      if (key) {
+        const proof = proofs.get(key);
+        return proof ? published.explainMiss(proof) : 'cache-miss';
+      }
+      if (candidate.cameraMode !== 'static') return 'camera';
+      return ineligible.get(shotId) ?? 'pose-unverified';
+    },
     read: (key: string) => pending.get(key) ?? (key.startsWith('local:') ? undefined : published.get(key)),
     readIntermediate: (key: string): Promise<Uint8Array | undefined> | undefined => {
       const durableKey = durableKeys.get(key);
       return durableKey ? intermediate?.get(durableKey) : undefined;
     },
     retain: (key: string, bytes: Uint8Array) => {
-      if (readRenderPath() === renderPath) pending.retain(key, bytes);
+      if (readRenderPath() === renderPath) pending.retain(key, bytes, proofs.get(key));
     },
     publish: async () => {
       pending.publishTo(published);

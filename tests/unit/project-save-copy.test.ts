@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { ShotService } from '../../src/domain';
+import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { commitEditorialTransitionChoice, planEditorialTransitionChoice, discardEditorialTransitionReceipt } from '../../src/domain/services/EditorialTransitionChoiceService';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -49,6 +53,31 @@ describe('ProjectService.saveAsCopy instance protection', () => {
     expect(copy.projectRoot).toBe(await realpath(join(parent, 'Episode Copy.pandastage')));
     expect(snapshot.revision).toBe(1);
     expect(snapshot.project.id).toBe(created.project.id);
+  });
+
+  it('copies ordinary transition edits without source-owned choice receipts', async () => {
+    const parent = workspace(), sourceRoot = join(parent, 'Episode.pandastage');
+    const service = new ProjectService(), created = await service.create(sourceRoot, { name: 'Episode' });
+    const source = new ShotService().create(created.project, { name: '镜头', durationMs: 1000 });
+    const id = randomUUID(), occurrences = [randomUUID(), randomUUID()].map(id => ({ id, shotId: source.shots[0]!.id,
+      sourceInMs: 0, sourceOutMs: 1000 }));
+    const sequence = saveEditorialSequence(source, { id, name: '正片', occurrences });
+    const planned = planEditorialTransitionChoice(sequence, { sequenceId: id, outgoingId: occurrences[0]!.id, incomingId: occurrences[1]!.id,
+      transition: { kind: 'dissolve', durationMs: 100 }, trigger: { kind: 'shape', note: '原选择' } });
+    const adopted = commitEditorialTransitionChoice(sequence, planned.choice, false).project;
+    await service.save(sourceRoot, adopted);
+    const copy = await service.saveAsCopy({ projectRoot: sourceRoot, parentDirectory: parent, projectName: 'Episode Copy',
+      project: adopted, revision: 1, openInstanceId: 5 }, () => undefined);
+    expect(copy.project.editorialSequences![0]!.transitionChoices).toBeUndefined();
+    expect(copy.project.editorialSequences![0]!.occurrences).toEqual(adopted.editorialSequences![0]!.occurrences);
+    expect(() => discardEditorialTransitionReceipt(copy.project, { choice: planned.choice, applied: true })).toThrow(/不属于当前工程/u);
+    const local = planEditorialTransitionChoice(copy.project, { sequenceId: id, outgoingId: occurrences[0]!.id, incomingId: occurrences[1]!.id,
+      transition: { kind: 'fade', durationMs: 100 }, trigger: { kind: 'shape', note: '副本独立选择' } });
+    const change = commitEditorialTransitionChoice(copy.project, local.choice, false).project;
+    const cleared = discardEditorialTransitionReceipt(change, { choice: local.choice, applied: true });
+    await service.save(copy.projectRoot, cleared);
+    expect((await service.open(sourceRoot)).project.editorialSequences).toEqual(adopted.editorialSequences);
+    expect((await service.open(copy.projectRoot)).project.editorialSequences![0]!.transitionChoices).toEqual([]);
   });
 
   it('rejects the same project reopened as a new instance before any copy is written', async () => {

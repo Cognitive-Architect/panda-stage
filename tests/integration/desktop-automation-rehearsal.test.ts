@@ -12,6 +12,7 @@ import { setShotCameraKey } from '../../src/domain/shot-camera';
 import { resolveProductPreviewAudios } from '../../src/renderer/shell/productPreviewAudio';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
+import * as batchRanking from '../../src/renderer/shell/rehearsalBatchRanking';
 
 it('compares five isolated variants, derives and combines edits, then commits exactly one undoable edit', () => {
   const project = buildProject();
@@ -782,6 +783,178 @@ it('shortlists prepared batch directions without rendering, repeating an exact e
   run({ kind: 'release', setId });
 });
 
+it('screens every prepared batch beyond twelve and does not rename near-identical measurements into missing directions', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-whole-batch.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw new Error('Geometry shortlist must never render.'); });
+  const variant = (direction: string, x: number, layerId: string = IDS.layerAsset) => ({ label: direction + x, direction, operations: [{
+    name: 'layer.keyframe', shotId: IDS.shot, layerId,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': x } },
+  }] });
+  const variants = [
+    ...Array.from({ length: 12 }, (_, index) => variant(index === 1 ? '仅改名近似' : '同方向', 10 + index)),
+    variant('方向二', 50), variant('方向三', 90), variant('方向四', 130), variant('方向五', 170),
+    variant('完全重复', 10), variant('生成失败', 200, randomUUID()), variant('尚待生成', 220),
+  ];
+  expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '跨批五方向', shotIds: [IDS.shot], variants }))
+    .toMatchObject({ ok: true, data: { pending: 19 } });
+  const page = run({ kind: 'batch-status', setId });
+  if (!page.ok) throw Error(page.message);
+  const ids = (page.data.rows as { id: string }[]).map(row => row.id);
+  for (let offset = 0; offset < 18; offset += 8)
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: ids.slice(offset, Math.min(18, offset + 8)) })).toMatchObject({ ok: true });
+  const ranking = { allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
+    target: { x: 500, y: 600 }, scalePx: 10, weight: 1 }, diversity: { minimumDistancePx: 25 } };
+  const action = { kind: 'batch-shortlist', setId, ranking };
+  const observed = vi.spyOn(batchRanking, 'measureRehearsalBatchCandidate');
+  try {
+    expect(run({ ...action, ranking: { ...ranking, maxNewMeasurements: 3 } })).toMatchObject({ ok: true, data: {
+      ranking: { candidatesMeasured: 3, measurement: { status: 'paused-budget', provisional: true, newMeasurements: 3,
+        reusedMeasurements: 0, remainingIds: ids.slice(3, 16) },
+        screening: expect.arrayContaining([expect.objectContaining({ id: ids[12], decision: 'not-measured-budget' })]) } } });
+    expect(observed).toHaveBeenCalledTimes(3);
+    expect(run({ ...action, ranking: { ...ranking, maxNewMeasurements: 4 } })).toMatchObject({ ok: true, data: {
+      ranking: { candidatesMeasured: 7, measurement: { status: 'paused-budget', newMeasurements: 4, reusedMeasurements: 3,
+        remainingIds: ids.slice(7, 16) } } } });
+    expect(observed).toHaveBeenCalledTimes(7);
+    expect(run({ ...action, ranking: { ...ranking, geometry: { ...ranking.geometry, target: { x: 600, y: 600 }, weight: 3 },
+      maxNewMeasurements: 0 } })).toMatchObject({ ok: true, data: { ranking: { candidatesMeasured: 7,
+        measurement: { newMeasurements: 0, reusedMeasurements: 7, status: 'paused-budget' } } } });
+    expect(observed).toHaveBeenCalledTimes(7);
+    expect(run({ ...action, ranking: { ...ranking, geometry: { ...ranking.geometry, frameIndex: 13 },
+      maxNewMeasurements: 0 } })).toMatchObject({ ok: true, data: { recommendations: [], ranking: { candidatesMeasured: 0,
+        measurement: { basisReset: true, newMeasurements: 0, reusedMeasurements: 0, remainingIds: ids.slice(0, 16) } } } });
+    expect(observed).toHaveBeenCalledTimes(7);
+  } finally { observed.mockRestore(); }
+  const slate = run(action);
+  expect(slate).toMatchObject({ ok: true, data: { ready: 17, failed: 1, pending: 1, duplicates: 1,
+    recommendations: [0, 12, 13, 14, 15].map(i => ({ id: ids[i], reason: 'measured-distinct-direction' })),
+    ranking: { scope: 'all-prepared-in-plan', pixelCapture: false, candidatesRequested: 19, candidatesReady: 17,
+      candidatesMeasured: 16, candidatesScored: 16, measurement: { newMeasurements: 16, reusedMeasurements: 0, basisReset: true, remainingIds: [] }, diversity: { selectedDirections: 5, missingDirections: 0 },
+      notReadyIds: ids.slice(17), screening: expect.arrayContaining([
+        { id: ids[1], status: 'ready', decision: 'near-measured-direction', separation: { status: 'near-measured-direction', against: ids[0], distancePx: 1 }, label: variants[1]!.label, direction: variants[1]!.direction, attempts: 1 },
+        expect.objectContaining({ id: ids[16], decision: 'duplicate' }),
+        expect.objectContaining({ id: ids[17], status: 'failed', decision: 'not-ready', error: expect.any(String) }),
+        expect.objectContaining({ id: ids[18], status: 'pending', decision: 'not-ready' }),
+      ]) } } });
+  // An omitted candidate remains in the same native batch and can be reviewed again.
+  expect(run({ kind: 'compare', setId, candidateIds: [ids[1]] })).toMatchObject({ ok: true });
+  for (const id of [ids[14], ids[15]]) expect(run({ kind: 'release', setId, candidateId: id })).toMatchObject({ ok: true });
+  const incomplete = run(action);
+  expect(incomplete).not.toHaveProperty('data.ranking.diversity.missingDirections');
+  expect(incomplete).toMatchObject({ ok: true, data: { recommendations: [0, 12, 13].map(i => ({ id: ids[i] })),
+    ranking: { diversity: { selectedDirections: 3, unfilledSlots: 2, status: 'incomplete-evidence' },
+      screening: expect.arrayContaining([expect.objectContaining({ id: ids[14], status: 'released', decision: 'not-ready' })]) } } });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  run({ kind: 'release', setId });
+});
+
+it('finds five compatible measured directions by replacing the locally best near-neighbor', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-diverse-combination.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw Error('Shortlisting must not render.'); });
+  // Target offset 20 blocks both 10 and 30 at threshold 15; those two
+  // otherwise coexist, and three more directions are far enough apart.
+  const variants = [20, 10, 30, 70, 110, 150].map((offset, index) => ({
+    label: '演法' + index, direction: '方向' + index, operations: [{
+      name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': offset } },
+    }],
+  }));
+  try {
+    expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '五种有效方向', shotIds: [IDS.shot], variants }))
+      .toMatchObject({ ok: true, data: { pending: 6 } });
+    const page = run({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const ids = (page.data.rows as { id: string }[]).map(row => row.id);
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: ids }))
+      .toMatchObject({ ok: true, data: { ready: 6 } });
+    const action = { kind: 'batch-shortlist', setId, limit: 5, ranking: {
+      allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
+        target: { x: 520, y: 600 }, scalePx: 10, weight: 1 }, diversity: { minimumDistancePx: 15 },
+    } };
+    const result = run(action);
+    expect(result).toMatchObject({ ok: true, data: {
+      recommendations: ids.slice(1).map(id => ({ id, reason: 'measured-distinct-direction' })),
+      ranking: { diversity: { selectedDirections: 5, missingDirections: 0, unfilledSlots: 0, status: 'full-slate' },
+        screening: expect.arrayContaining([expect.objectContaining({ id: ids[0], decision: 'near-measured-direction' })]),
+        rows: expect.arrayContaining([expect.objectContaining({ id: ids[0], geometry: { point: { x: 520, y: 600 }, distancePx: 0, status: 'checked' } })]),
+      },
+    } });
+    expect(run({ kind: 'compare', setId, candidateIds: [ids[0]] })).toMatchObject({ ok: true });
+    for (const id of ids.slice(4)) expect(run({ kind: 'release', setId, candidateId: id })).toMatchObject({ ok: true });
+    expect(run(action)).toMatchObject({ ok: true, data: { recommendations: ids.slice(1, 4).map(id => ({ id })),
+      ranking: { diversity: { selectedDirections: 3, missingDirections: 2, unfilledSlots: 2, status: 'measured-exhausted' } } } });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { run({ kind: 'release', setId }); editorProjectStore.clear(); }
+});
+
+it('keeps exact measured native duplicate evidence when a new label becomes preferred on zero budget', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-duplicate-measurement-rank.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw Error('Measurement reranking must not render.'); });
+  const variant = (direction: string, offset: number) => ({ label: direction, direction, operations: [{
+    name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': offset } },
+  }] });
+  const observed = vi.spyOn(batchRanking, 'measureRehearsalBatchCandidate');
+  try {
+    expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '重复演法重排', shotIds: [IDS.shot],
+      variants: [variant('新偏好', 25), variant('原偏好', 25), variant('另一种', 75)] }))
+      .toMatchObject({ ok: true, data: { pending: 3 } });
+    const page = run({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const [duplicate, representative, other] = (page.data.rows as { id: string }[]).map(row => row.id);
+    const ranking = { allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
+      target: { x: 500, y: 600 }, scalePx: 10, weight: 1 } };
+    const action = { kind: 'batch-shortlist', setId, ranking };
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [representative, other] })).toMatchObject({ ok: true });
+    expect(run({ ...action, preferredDirections: ['原偏好'], ranking: { ...ranking, maxNewMeasurements: 2 } }))
+      .toMatchObject({ ok: true, data: { recommendations: [{ id: representative }, { id: other }],
+        ranking: { measurement: { newMeasurements: 2, reusedMeasurements: 0 } } } });
+    expect(observed).toHaveBeenCalledTimes(2);
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [duplicate] })).toMatchObject({ ok: true });
+    const reversed = { ...action, preferredDirections: ['新偏好'], ranking: { ...ranking, maxNewMeasurements: 0 } };
+    for (const preferredDirections of [['新偏好'], ['原偏好'], ['新偏好']]) {
+      expect(run({ ...reversed, preferredDirections })).toMatchObject({ ok: true, data: {
+        recommendations: [{ id: representative }, { id: other }],
+        ranking: { candidatesMeasured: 2, candidatesScored: 2, measurement: { newMeasurements: 0, reusedMeasurements: 2, remainingIds: [] },
+          rows: expect.arrayContaining([expect.objectContaining({ id: duplicate, status: 'duplicate', duplicateOf: representative }),
+            expect.objectContaining({ id: representative, status: 'scored', geometry: { point: { x: 525, y: 600 }, distancePx: 25, status: 'checked' } })]) },
+      } });
+    }
+    expect(observed).toHaveBeenCalledTimes(2);
+    // Releasing the measured representative invalidates its receipt: an
+    // equivalent remaining candidate must get its own current-version proof.
+    expect(run({ kind: 'release', setId, candidateId: representative })).toMatchObject({ ok: true });
+    expect(run(reversed)).toMatchObject({ ok: true, data: {
+      recommendations: [{ id: other }], ranking: { measurement: { newMeasurements: 0, reusedMeasurements: 1, remainingIds: [duplicate] } },
+    } });
+    expect(run({ ...reversed, ranking: { ...ranking, maxNewMeasurements: 1 } })).toMatchObject({ ok: true, data: {
+      recommendations: [{ id: duplicate }, { id: other }], ranking: { measurement: { newMeasurements: 1, reusedMeasurements: 1, remainingIds: [] } },
+    } });
+    expect(observed).toHaveBeenCalledTimes(3);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { observed.mockRestore(); run({ kind: 'release', setId }); editorProjectStore.clear(); }
+});
+
 it('reranks only the requested prepared batch candidates by a real cue-to-clip offset without rendering or listening', () => {
   const base = buildProject();
   const assetId = randomUUID(), clipId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
@@ -862,6 +1035,21 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
     .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
   expect(run({ ...select, ranking: { ...ranking, candidateIds: [unselected, randomUUID()] } }))
     .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+  expect(run({ ...select, ranking: { allPrepared: true, geometry, sound, diversity: { minimumDistancePx: 100, minimumOffsetMs: 10 } } }))
+    .toMatchObject({ ok: true, data: { ranking: { candidatesRequested: 6, candidatesReady: 5, candidatesMeasured: 5, candidatesScored: 4,
+      rows: expect.arrayContaining([expect.objectContaining({ id: unselected, status: 'scored' }),
+        expect.objectContaining({ id: muted, status: 'insufficient-evidence' })]),
+      screening: expect.arrayContaining([expect.objectContaining({ id: muted, decision: 'insufficient-evidence' })]),
+      diversity: { algorithm: 'bounded-target-error-combinations', minimumOffsetMs: 10 } } } });
+  const scoreSpy = vi.spyOn(batchRanking, 'measureRehearsalBatchCandidate');
+  try {
+    expect(run({ ...select, ranking: { allPrepared: true, geometry: { ...geometry, weight: 1 },
+      sound: { ...sound, weight: 10, expectedOffsetMs: 55 }, maxNewMeasurements: 0 } })).toMatchObject({ ok: true, data: {
+      ranking: { candidatesMeasured: 5, measurement: { reusedMeasurements: 5, newMeasurements: 0, basisReset: false },
+        rows: expect.arrayContaining([expect.objectContaining({ id: onTime, status: 'scored', geometry: { point: { x: 540, y: 600 }, distancePx: 40, status: 'checked' }, sound: {
+          status: 'checked', actualOffsetMs: 50, errorMs: 5, frame: 12, cueTimeMs: 500 } })]) } } });
+    expect(scoreSpy).not.toHaveBeenCalled();
+  } finally { scoreSpy.mockRestore(); }
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   run({ kind: 'release', setId });
@@ -1078,5 +1266,90 @@ it('expands a compact parameter grid to 100 stable native rehearsal rows without
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     run({ kind: 'release', setId: planId });
+  }
+});
+
+it('reconstructs seeded native grid numbers after release without changing the original or reusing a stale candidate identity', () => {
+  const project = buildProject();
+  editorProjectStore.open('rehearsal-seeded-grid.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let preview: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+    appVersion: 'test', command: { name: 'rehearsal', session, action },
+  }), candidate => { preview = candidate; return true; });
+  const data = (action: unknown) => {
+    const response = run(action);
+    if (!response.ok) throw new Error(response.message);
+    return response.data;
+  };
+  const axes = ['transform.offsetX', 'transform.offsetY'].map((property, i) => ({
+    kind: 'layer-root-key', label: property, shotId: IDS.shot, layerId: IDS.layerAsset,
+    timeMs: 500, property, values: Array.from({ length: 10 }, (_, value) => (value + 1) * (i ? 2 : 10)),
+  }));
+  const lockedPaths = [[{ field: 'shots' }, { id: IDS.shot }, { field: 'audioClips' }],
+    [{ field: 'shots' }, { id: IDS.shot }, { field: 'layers' }, { id: IDS.layerChar }]];
+  const expectedRevision = initial.revision;
+  const create = (sampling?: unknown) => {
+    const setId = randomUUID();
+    const plan = { kind: 'start-batch', planId: setId, expectedRevision, shotIds: [IDS.shot], goal: '试验种子',
+      grid: { version: 1, labelPrefix: '位移', axes, sampling }, lockedPaths };
+    const status = data(plan);
+    const rows = (offset: number) => data({ kind: 'batch-status', setId, offset, limit: 1 }).rows as {
+      id: string; status: string; gridRow: { number: number; sourceNumber?: number; parameters: unknown[] } }[];
+    return { setId, plan, status, rows };
+  };
+  const a = create({ kind: 'random', count: 100, seed: 42 });
+  const b = create({ kind: 'random', count: 100, seed: 42 });
+  const c = create({ kind: 'random', count: 100, seed: 43 });
+  const uniform = create({ kind: 'uniform', count: 4 });
+  const focus = create({ kind: 'focus', count: 4, seed: 42, focusRow: 55 });
+  try {
+    expect(a.status).toMatchObject({ total: 100, pending: 100, baselineDigest: expect.stringMatching(/^[0-9a-f]{64}$/), mediaEvidence: 'catalog-only' });
+    const requested = [99, 0, 49];
+    const originalRows = requested.map(offset => a.rows(offset)[0]!);
+    expect(originalRows.map(row => row.gridRow)).toEqual(requested.map(offset => b.rows(offset)[0]!.gridRow));
+    expect(originalRows.map(row => row.gridRow)).not.toEqual(requested.map(offset => c.rows(offset)[0]!.gridRow));
+    expect([0, 1, 2, 3].map(offset => uniform.rows(offset)[0]!.gridRow.sourceNumber)).toEqual([13, 38, 63, 88]);
+    expect(focus.rows(0)[0]!.gridRow.sourceNumber).toBe(55);
+    expect(new Set([0, 1, 2, 3].map(offset => focus.rows(offset)[0]!.gridRow.sourceNumber)).size).toBe(4);
+    data({ kind: 'batch-advance', setId: a.setId, expectedRevision, candidateIds: originalRows.map(row => row.id) });
+    const rankGrid = { kind: 'batch-shortlist', setId: a.setId, ranking: { allPrepared: true,
+      geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 500, y: 600 }, scalePx: 10, weight: 1 } } };
+    const measured = data(rankGrid);
+    expect(measured).toMatchObject({ ranking: { measurement: { newMeasurements: originalRows.length, reusedMeasurements: 0 } } });
+    for (const row of originalRows) {
+      data({ kind: 'preview', setId: a.setId, candidateId: row.id, shotId: IDS.shot });
+      const before = preview!.shots[0]!;
+      expect(before.audioClips).toEqual(project.shots[0]!.audioClips);
+      expect(before.layers.find(layer => layer.id === IDS.layerChar)).toEqual(project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar));
+      const rebuild = { kind: 'batch-rebuild', setId: a.setId, expectedRevision, expectedBaseline: a.status.baselineDigest, number: row.gridRow.number };
+      expect(run(rebuild)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      data({ kind: 'release', setId: a.setId, candidateId: row.id });
+      expect(run({ ...rebuild, expectedBaseline: '0'.repeat(64) })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      const recovered = (data(rebuild).rows as { id: string; gridRow: unknown; status: string }[])[0]!;
+      expect(recovered).toMatchObject({ gridRow: row.gridRow, status: 'ready' });
+      expect(recovered.id).not.toBe(row.id);
+      expect(data({ ...rankGrid, ranking: { ...rankGrid.ranking, maxNewMeasurements: 0 } })).toMatchObject({ ranking: {
+        measurement: { newMeasurements: 0, reusedMeasurements: originalRows.length - 1, remainingIds: [recovered.id] } } });
+      expect(data({ ...rankGrid, ranking: { ...rankGrid.ranking, maxNewMeasurements: 1 } })).toMatchObject({ ranking: {
+        measurement: { newMeasurements: 1, reusedMeasurements: originalRows.length - 1, remainingIds: [] } } });
+
+      expect(run({ kind: 'preview', setId: a.setId, candidateId: row.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+      data({ kind: 'preview', setId: a.setId, candidateId: recovered.id, shotId: IDS.shot });
+      expect(preview!.shots[0]).toEqual(before);
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const row = a.rows(99)[0]!;
+    data({ kind: 'release', setId: a.setId, candidateId: row.id });
+    editorProjectStore.editProject(value => ({ ...value, name: '手工更改' }), 'human');
+    expect(run(rankGrid)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(run({ kind: 'batch-rebuild', setId: a.setId, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      expectedBaseline: a.status.baselineDigest, number: 100 })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(a.rows(99)[0]!.status).toBe('released');
+  } finally {
+    for (const batch of [a, b, c, uniform, focus]) run({ kind: 'release', setId: batch.setId });
   }
 });

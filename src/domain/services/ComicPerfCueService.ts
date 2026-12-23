@@ -1,3 +1,6 @@
+import { setManualMouthPose } from './mouthPoses';
+import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { projectShotMouth } from '../selectors/temporalRender';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { ComicPerfCue } from '../models/comicPerfCue';
 import { ProjectSchema, type Project } from '../models/project';
@@ -25,6 +28,21 @@ export function comicInnerVoiceClip(shot: Shot, dialogueId: string) {
   if (!clip || shot.dialogues.some(row => row.id !== line.id && (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id))) ||
       shot.effectCues?.some(effect => effect.driver.kind === 'audio' && effect.driver.id === clip.id || effect.lockedAudioClipIds?.includes(clip.id))) return undefined;
   return clip;
+}
+
+export function resolveComicCueTimes(shot: Shot, fps: number, cue: NonNullable<ComicPerfCue['cue']>) {
+  const line = shot.dialogues.find(row => row.id === cue.dialogueId);
+  const found = line?.text.indexOf(cue.token) ?? -1;
+  if (!line || found < 0 || line.text.indexOf(cue.token, found + 1) >= 0)
+    throw new Error('触发字必须只在选中的对白中出现一次；不猜测旁白或录音时刻。');
+  // Authored frame offset, not a phoneme/word alignment promise.
+  const first = firstExportFrameTimeAtOrAfter(line.startMs, fps);
+  const beginFrame = frameIndexForTimeMs(first, fps) + cue.offsetFrames;
+  const startMs = frameTimeMs(beginFrame, fps);
+  const endMs = frameTimeMs(beginFrame + cue.durationFrames, fps);
+  if (startMs < line.startMs || startMs >= line.endMs || endMs <= startMs || endMs >= shot.durationMs)
+    throw new Error('触发帧必须位于所选对白内，恢复帧必须仍在镜头内。');
+  return { line, startMs, endMs };
 }
 
 export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation }: ComicPerfCue,
@@ -64,17 +82,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
     }
   }
   if (target && cue) {
-    const line = shot.dialogues.find(row => row.id === cue.dialogueId);
-    const found = line?.text.indexOf(cue.token) ?? -1;
-    if (!line || found < 0 || line.text.indexOf(cue.token, found + 1) >= 0)
-      throw new Error('触发字必须只在选中的对白中出现一次；不猜测旁白或录音时刻。');
-    // A manually authored frame offset, not a phoneme/word alignment promise.
-    const first = firstExportFrameTimeAtOrAfter(line.startMs, project.fps);
-    const beginFrame = frameIndexForTimeMs(first, project.fps) + cue.offsetFrames;
-    const startMs = frameTimeMs(beginFrame, project.fps);
-    const endMs = frameTimeMs(beginFrame + cue.durationFrames, project.fps);
-    if (startMs < line.startMs || startMs >= line.endMs || endMs <= startMs || endMs >= shot.durationMs)
-      throw new Error('触发帧必须位于所选对白内，恢复帧必须仍在镜头内。');
+    const { startMs, endMs } = resolveComicCueTimes(shot, project.fps, cue);
     const layer = shot.layers.find(row => row.id === target.layerId);
     if (!layer || layer.locked || layer.id === shot.backgroundLayerId || layer.source.kind === 'composition')
       throw new Error('不能覆盖已锁定、背景或子合成层。');
@@ -90,6 +98,23 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
       // Reuse the formal Expression service, including expression ownership.
       next = upsertExpressionEventAtTime(next, shotId, layer.id, target.expressionId, startMs, createId, 'frame');
       next = upsertExpressionEventAtTime(next, shotId, layer.id, restore.currentExpressionId, endMs, createId, 'frame');
+      if (target.mouth === 'freeze-rest') {
+        // Only an independently registered mouth can be frozen without
+        // covering the selected expression with a full-face mouth image.
+        const character = resolveLayerCharacter(project, layer);
+        const rest = character?.mouthPoseSet?.poses.find(pose => pose.id === character.mouthPoseSet?.restPoseId);
+        if (rest?.target.kind !== 'mouth' || shot.timelineEvents.some(event => event.layerId === layer.id &&
+          (event.type === 'mouth-pose' && event.origin === 'manual' && event.startMs < endMs && event.endMs > startMs ||
+          event.type === 'mouth-cue' && event.startMs >= startMs && event.startMs < endMs)))
+          throw new Error('冻结口型需要独立嘴部姿势并且不覆盖该区间的人工口型。');
+        next = setManualMouthPose(next, shotId, layer.id, createId(), { startMs, endMs, poseId: rest.id });
+        const mouthAt = (source: Project, timeMs: number) => {
+          const value = source.shots.find(row => row.id === shotId)!;
+          return projectShotMouth(source, value, evaluateShotAtTime(value, timeMs, source)).layers.find(row => row.id === layer.id)?.mouthPose?.id;
+        };
+        if (mouthAt(next, startMs) !== rest.id || mouthAt(next, endMs) !== mouthAt(project, endMs))
+          throw new Error('正式口型采样没有按指定帧冻结及恢复。');
+      }
       if (stateAt(next, startMs)?.currentExpressionId !== target.expressionId ||
           stateAt(next, endMs)?.currentExpressionId !== restore.currentExpressionId)
         throw new Error('正式采样未能精确切入与恢复该表情。');

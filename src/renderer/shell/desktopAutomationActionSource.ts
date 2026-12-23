@@ -7,7 +7,7 @@ import {
   resetCharacterActionEventSourceMapping, revertCharacterActionForInstance,
   characterActionInstanceTargetKeyValues, resolveCharacterActionInstanceEditForInput, writeCharacterActionInstanceValues,
   deleteCharacterActionInstanceKeyAtSourceFrame, setCharacterActionInstanceKeyEasingAtSourceFrame,
-  retimeCharacterActionInstanceSourceKeys, pasteCharacterActionInstancePose,
+  retimeCharacterActionInstanceSourceKeys, retimeCharacterActionInstanceSourceGroup, pasteCharacterActionInstancePose,
 } from '../../domain/services/CharacterActionCopyService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -100,6 +100,19 @@ export function applyDesktopActionSource(project: Project, command: Write) {
     case 'instance.restore':
       updated = revertCharacterActionForInstance(project, address);
       break;
+    case 'keys.group-move': {
+      const { event, layer } = sourceAt(project, address);
+      const sourceTimeMs = edit.targets[0]!.sourceTimesMs[0]!;
+      const context = resolveCharacterActionInstanceEditForInput(project, {
+        shotId, layerId, timeMs: event.startMs,
+        actionEdit: { actionId: expectedActionId, eventId, sourceTimeMs, localTimeMs: sourceTimeMs },
+      });
+      if (!context || layer.locked) throw new Error('Choose an unlocked instance copy for grouped source key edits.');
+      updated = retimeCharacterActionInstanceSourceGroup(project, context, edit.targets.map(row => ({
+        target: row.boneId ? { boneId: row.boneId } : row.partId!, sourceTimesMs: row.sourceTimesMs,
+      })), edit.deltaFrames);
+      break;
+    }
     case 'key.upsert':
     case 'key.copy':
     case 'key.delete':

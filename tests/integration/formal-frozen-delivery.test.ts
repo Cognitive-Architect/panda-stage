@@ -2,7 +2,7 @@ import { saveEditorialSequence } from '../../src/domain/services/EditorialSequen
 import { saveSequencePresentation } from '../../src/domain/services/EditorialPresentationService';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -18,7 +18,7 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { QueueReceiptSchema } from '../../src/shared/export-queue';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
@@ -278,7 +278,7 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
     // real MP4s through the actual GUI queue handoff, never touching filmB.
     const sequenceId = randomUUID(), portraitId = randomUUID();
     const shared = saveSequencePresentation(saveEditorialSequence(a, {
-      id: sequenceId, name: '共同表演', occurrences: a.shots.map(shot => ({
+      id: sequenceId, name: '共同表演', occurrences: [...a.shots].reverse().map(shot => ({
         id: randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs,
       })), subtitleCues: [{ id: randomUUID(), text: 'Contact', startMs: 2100, endMs: 2500 }],
     }), sequenceId, { id: portraitId, name: '竖版', width: 18, height: 32, fit: 'cover', cropPosition: .8, subtitleFit: 'viewport' });
@@ -286,6 +286,7 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
     const snapshot = current as TrackedProjectSnapshot | null;
     if (!snapshot) throw new Error('Expected shared cut');
     const horizontal = path.join(root, 'both.mp4'), vertical = path.join(root, 'both-竖版.mp4');
+    const gif = path.join(root, 'both.gif'), png = path.join(root, 'both-PNG');
     const context = { projectRoot, projectId: snapshot.project.id, openInstanceId: snapshot.openInstanceId! };
     const selected = await preparation.selectOutput({ ...context, projectName: shared.name }, horizontal);
     expect(selected.status).toBe('selected');
@@ -294,18 +295,45 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
       project: snapshot.project, revision: snapshot.revision, dirty: false, cameraMode: 'static',
       scope: { kind: 'sequence', sequenceId }, output: { ...options, width: 32, height: 18 } });
     if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
-    await queue.accept(await preparation.acquireCandidateForExport(prepared.candidate.snapshotId), undefined, undefined, portraitId);
+    await queue.accept(await preparation.acquireCandidateForExport(prepared.candidate.snapshotId), undefined, undefined, portraitId, ['gif', 'png-sequence']);
     await preparation.finalizeCandidateExport(prepared.candidate.snapshotId);
     await vi.waitFor(async () => {
       const page = await queue!.command({ kind: 'list' });
       if (!('items' in page)) throw new Error('Expected queue');
-      const pair = page.items.filter(row => row.outputPath === horizontal || row.outputPath === vertical);
-      expect(pair).toHaveLength(2);
+      const pair = page.items.filter(row => [horizontal, vertical, gif, png].includes(row.outputPath));
+      expect(pair).toHaveLength(4);
+      expect(new Set(pair.map(row => row.jobId)).size).toBe(4);
+      expect(pair.every(row => row.revision === 9)).toBe(true);
       expect(pair.every(row => row.state === 'completed')).toBe(true);
       expect(pair.find(row => row.outputPath === horizontal)?.media).toMatchObject({ width: 32, height: 18, audio: 'aac', frames: 72 });
       expect(pair.find(row => row.outputPath === vertical)?.media).toMatchObject({ width: 18, height: 32, audio: 'aac', frames: 72 });
-    }, { timeout: 15_000 });
+      expect(pair.find(row => row.outputPath === gif)?.media).toMatchObject({ width: 32, height: 18, frames: 72 });
+      expect(pair.find(row => row.outputPath === png)).toMatchObject({ totalFrames: 72, completedFrames: 72, stats: { encoderInputFrames: 0 } });
+    }, { timeout: 25_000 });
+    expect(await adapter.probeVideo(gif)).toMatchObject({ codecName: 'gif', hasAudio: false, frameCount: 72 });
+    expect((await readdir(png)).sort()).toEqual(Array.from({ length: 72 }, (_, i) => 'frame_' + String(i).padStart(6, '0') + '.png'));
+    expect(decodeRgbaPng(await readFile(path.join(png, 'frame_000000.png')))).toMatchObject({ width: 32, height: 18 });
+    expect(decodeRgbaPng(await readFile(path.join(png, 'frame_000000.png'))).data[0]).toBe(90);
+    expect(decodeRgbaPng(await readFile(path.join(png, 'frame_000071.png'))).data[0]).toBe(25);
     expect(await frames(horizontal, '0:a:0')).toEqual(await frames(vertical, '0:a:0'));
+    // Explicit CLI-equivalent batch: the conflicting GIF never replaces
+    // the valid copy; the independent image sequence still publishes.
+    const oldGif = await readFile(gif), shortSequence = path.join(root, 'short-frames');
+    const scope = { kind: 'shot' as const, shotId: firstShot.id };
+    const jobs = [randomUUID(), randomUUID()];
+    await queue.submitMany(projectRoot, snapshot, [
+      { jobId: jobs[0]!, outputPath: gif, target: { format: 'gif', scope, output: { ...options, audio: false } } },
+      { jobId: jobs[1]!, outputPath: shortSequence, target: { format: 'png-sequence', scope,
+        options: { shotId: firstShot.id, transparent: false }, output: { ...options, audio: false } } },
+    ]);
+    await vi.waitFor(async () => {
+      const failed = QueueReceiptSchema.parse(await queue!.command({ kind: 'status', jobId: jobs[0]! }));
+      expect(['failed', 'attention']).toContain(failed.state);
+      expect(QueueReceiptSchema.parse(await queue!.command({ kind: 'status', jobId: jobs[1]! }))).toMatchObject({ state: 'completed', completedFrames: 48 });
+    }, { timeout: 10_000 });
+    expect(await readFile(gif)).toEqual(oldGif);
+    expect(await readdir(shortSequence)).toHaveLength(48);
+
     expect(await readFile(filmB)).toEqual(oldBytes);
     const reopened = await new ProjectService().open(projectRoot);
     expect(reopened.project.editorialSequences?.find(row => row.id === sequenceId)?.subtitleCues).toEqual(shared.editorialSequences?.[0]?.subtitleCues);
@@ -320,4 +348,4 @@ it('keeps frozen A isolated from live B and protects the playable old film throu
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
-}, 45_000);
+}, 70_000);

@@ -1,5 +1,6 @@
 import { shotTakeOverrides } from '../services/RehearsalChanges';
 import type { ScriptDirection } from '../models/directorStyle';
+import { resolveScopedDirectorPreferences } from './director-preferences';
 import { applyDirectorStylePass, resolveDirectorStyle } from './director-style-pass';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { PROJECT_WIDTH, PROJECT_HEIGHT } from '../constants';
@@ -120,6 +121,7 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
   readonly extendShotForPerformance?: boolean;
   readonly speechPace?: number;
   readonly direction?: ScriptDirection;
+  readonly inheritDirectorPreferences?: boolean;
   readonly directorBaseline?: boolean;
   readonly defaultDurationMs?: number;
   readonly createDraftRowId?: () => string;
@@ -488,11 +490,22 @@ export function isScriptPerformancePlanStale(
     }
   }
 
+  if (JSON.stringify(currentProject.directorPreferences) !== JSON.stringify(plan.baseProject.directorPreferences))
+    return { stale: true, reason: '已认可的范围偏好已变更，请重新排练。' };
+
   if (plan.direction) {
-    const snapshot = plan.candidateProject?.shots.find(row => plan.createdShotIds.includes(row.id))?.direction?.style;
     try {
-      if (snapshot && JSON.stringify(snapshot) !== JSON.stringify(resolveDirectorStyle(currentProject, plan.direction.styleId)))
-        return { stale: true, reason: '原导演规则已变更，请重新排练。' };
+      const baseline = resolveDirectorStyle(currentProject, plan.direction.styleId);
+      for (const shot of plan.candidateProject?.shots.filter(row => plan.createdShotIds.includes(row.id)) ?? []) {
+        const snapshot = shot.direction;
+        if (!snapshot) continue;
+        const block = snapshot.preferenceReceipt?.block;
+        const resolved = block === undefined ? undefined : resolveScopedDirectorPreferences(currentProject, plan.direction, block,
+          baseline, id => resolveDirectorStyle(currentProject, id));
+        if (JSON.stringify(snapshot.style) !== JSON.stringify(resolved?.style ?? baseline) ||
+            JSON.stringify(snapshot.preferenceReceipt) !== JSON.stringify(resolved?.receipt))
+          return { stale: true, reason: '原导演规则或范围偏好已变更，请重新排练。' };
+      }
     } catch { return { stale: true, reason: '原导演规则已移除，请重新排练。' }; }
   }
 
@@ -545,7 +558,10 @@ export function planScriptPerformance(
   rawInput: string,
   options: PlanScriptPerformanceOptions = {},
 ): ScriptPerformancePlan {
-  return planScriptPerformanceStyle(project, rawInput, options);
+  const slot = project.seriesTemplate?.spec.slots.find(row => row.kind === 'director');
+  const inheritedDirection: ScriptDirection | undefined = options.inheritDirectorPreferences !== false && project.directorPreferences ?
+    { styleId: (slot && project.seriesTemplate?.resolved?.[slot.id]) ?? slot?.defaultId ?? 'restrained', preferences: { baseStyle: 'inherit' } } : undefined;
+  return planScriptPerformanceStyle(project, rawInput, { ...options, direction: options.direction ?? inheritedDirection });
 }
 
 function planScriptPerformanceStyle(
@@ -865,7 +881,9 @@ function planScriptPerformanceStyle(
       // shift other lines. Full-Shot timing is only styled in targeted blocks.
       const exchangeClock = intent?.exchanges?.some(exchange => readyLinesForShot.some(({ line }) => line.ordinal === exchange.ordinal));
       const clockStyle = !preserveDialogueTiming && !exchangeClock && !intent?.ordinals &&
-        (!intent?.blocks || intent.blocks.includes(blockIndex)) ? directionStyle : undefined;
+        (!intent?.blocks || intent.blocks.includes(blockIndex)) ? directionStyle && options.direction ?
+          resolveScopedDirectorPreferences(project, options.direction, blockIndex, directionStyle,
+            id => resolveDirectorStyle(project, id))?.style ?? directionStyle : undefined : undefined;
       const effectiveSpeechPace = clockStyle ? Math.max(0.5, Math.min(2, speechPace * clockStyle.pace)) : speechPace;
       const gapMs = clockStyle ? Math.round(clockStyle.reactionMs / 3) : undefined;
       const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => {
@@ -1861,7 +1879,7 @@ function planScriptPerformanceStyle(
   let comparison: { project: Project; name: string; primaryName: string } | undefined;
   if (candidate && options.direction && directionStyle) {
     const plain = candidate;
-    const blocksByShotId = options.direction.cameraChoices ? new Map(scenePlan.blocks.flatMap(
+    const blocksByShotId = options.direction.cameraChoices || options.direction.preferences || project.directorPreferences ? new Map(scenePlan.blocks.flatMap(
       block => block.createdShotId ? [[block.createdShotId, block.blockIndex] as const] : [],
     )) : undefined;
     const staged = applyDirectorStylePass(plain, scenePlan.createdShotIds, rawInput, options.direction,
@@ -1875,7 +1893,8 @@ function planScriptPerformanceStyle(
       // bindings and user-locked source windows stay attached to the lines.
       const alternate = other ? planScriptPerformanceStyle(project, rawInput, {
         ...options, previousDialogueRows: reconciledDraftRows, previousDialogueRowsAreMapped: true,
-        direction: { ...options.direction, styleId: other.id, alternateStyleId: undefined, keepTake: false },
+        direction: { ...options.direction, styleId: other.id, alternateStyleId: undefined, keepTake: false,
+          ...(options.direction.preferences || project.directorPreferences ? { preferences: { ...options.direction.preferences, baseStyle: 'selected' as const } } : {}) },
       }, scenePlan).candidateProject : plain;
       if (alternate) comparison = { project: alternate, primaryName: directionStyle.name,
         name: other ? (other.name === directionStyle.name ? `${other.name} B` : other.name) : '无风格基准' };

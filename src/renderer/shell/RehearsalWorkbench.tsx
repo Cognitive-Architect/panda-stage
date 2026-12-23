@@ -1,8 +1,12 @@
+import { locateComicChoiceHistory } from '../../shared/rehearsal-comic-history';
+import { EnsembleRhythmRehearsalControls } from './EnsembleRhythmRehearsalControls';
+import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
 import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
-import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
@@ -11,6 +15,7 @@ import { ComicBeatControls } from './ComicBeatControls';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
 import { auditBoneLocation, matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
+import { BatchGridControls } from './BatchGridControls';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { EditorialReviewClue, RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -42,7 +47,7 @@ import { footContactObservation } from '../../domain/services/FootContactAlignme
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
-type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
+type Candidate = { id: string; label: string; version: number; changed: number; paths?: RehearsalSelector[][]; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
 export type ActorStanceDraft = {
   shotId: string; setId: string; candidate: Candidate;
   basis: EditorProjectSnapshot; instanceId: number; previewed: boolean;
@@ -86,7 +91,8 @@ function pickLabel(path: RehearsalSelector[]) {
     'field' in selector && scopeLabels[selector.field] ? [scopeLabels[selector.field]] : []);
   return fields.join(' · ') || '局部改动';
 }
-type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number };
+type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number; pinnedVideoCount?: number;
+  liveComicCue?: boolean; comicChoiceHistory?: RehearsalDraft['comicChoiceHistory']; comicChoiceConfirmed?: RehearsalDraft['comicChoiceConfirmed']; comicChoiceMissingImagesAtRetention?: string[] };
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
@@ -135,6 +141,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const running = useRef(false);
   const [selectedPicks, setSelectedPicks] = useState<string[]>([]);
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
+  const [reviewAppearance, setReviewAppearance] = useState<{ candidateId: string; version: number; revision: number; instanceId: number; sequenceId: string; occurrenceId: string; shotId: string }>();
   const currentScope = useRef({ revision, session, visible, visibilityEpoch: 0 });
   useLayoutEffect(() => {
     const previous = currentScope.current;
@@ -198,6 +205,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;
 
+  function selectedReviewOccurrence(candidate: Candidate) {
+    if (!reviewAppearance || reviewAppearance.candidateId !== candidate.id || reviewAppearance.version !== candidate.version ||
+        reviewAppearance.revision !== revision || reviewAppearance.instanceId !== instanceId || reviewAppearance.shotId !== shot.id ||
+        reviewAppearance.sequenceId !== editorialObservation?.id) return;
+    return { shotId: shot.id, sequenceId: reviewAppearance.sequenceId, occurrenceId: reviewAppearance.occurrenceId };
+  }
   const maximumContactFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
   const shotIndex = shots.findIndex(item => item.id === shot.id);
   const adjacentShot = (neighbor: Shot | undefined) => neighbor && ({
@@ -269,6 +282,31 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }
   }
 
+  function jumpToComicHistory(history: NonNullable<Draft['comicChoiceHistory']>) {
+    const current = editorProjectStore.getSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== revision ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== history.shotId || shot.id !== history.shotId) {
+      setError('工程或镜头已变化，请重新打开换梗记录。'); return;
+    }
+    const position = locateComicChoiceHistory(current.project, history);
+    if (position === undefined) { setError('触发对白、图层或画稿已变化；旧记录仅供查阅。'); return; }
+    timelineUiStore.seek(position, shot.durationMs);
+    onClose();
+  }
+
+  function declareAirborne(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId: string | null) {
+    const current = editorProjectStore.getEditingSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
+        current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) {
+      setError('工程或镜头已变更，请重新定位。'); return;
+    }
+    try {
+      const next = saveIntentionalAirborne(current.project, sequenceId, shot.id, clue, expectedTakeId);
+      editorProjectStore.editProject(() => next, '保存有意腾空声明');
+      setNotice('已保存有意腾空声明；其他疑点仍需核对。');
+    } catch (error) { setError(error instanceof Error ? error.message : '未保存声明。'); }
+  }
+
   function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null) {
     const current = editorProjectStore.getSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId ||
@@ -286,18 +324,20 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setError('');
   }
 
-  function jumpToDirectorKey(key: Parameters<typeof liveDirectorKeyOccurrences>[1], appearance: LiveDirectorKeyOccurrence, observedRevision: number) {
+  function jumpToDirectorKey(key: Parameters<typeof liveDirectorKeyOccurrences>[1], appearance: LiveDirectorKeyOccurrence, observedRevision: number, recorded?: DirectorReviewLocation) {
     const current = editorProjectStore.getSnapshot();
-    const exact = current?.revision === observedRevision && liveDirectorKeyOccurrences(current.project, key).find(row =>
+    const exact = current?.revision === observedRevision && directorReviewOccurrences(current.project, key, recorded).find(row =>
       row.sequenceId === appearance.sequenceId && row.takeId === appearance.takeId &&
-      row.clue.occurrenceId === appearance.clue.occurrenceId && row.clue.frame === appearance.clue.frame);
+      row.clue.occurrenceId === appearance.clue.occurrenceId && row.clue.frame === appearance.clue.frame &&
+      (!appearance.clue.source || row.entries?.some(entry => entry.source?.kind === appearance.clue.source?.kind &&
+        entry.source?.id === appearance.clue.source?.id)));
     if (!exact) {
       setError('当前出镜已改动或不再包含该关键帧，未跳到其他出镜。'); return;
     }
-    jumpToEditorialClue(exact.sequenceId, exact.clue, observedRevision, exact.takeId);
+    jumpToEditorialClue(exact.sequenceId, { ...exact.clue, ...(appearance.clue.source && { source: appearance.clue.source }) }, observedRevision, exact.takeId);
   }
 
-  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
+  function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string, observedCandidateVersion?: number) {
     const current = editorProjectStore.getEditingSnapshot();
     if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
         current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shotId) {
@@ -308,12 +348,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     }
     if (candidateId !== observationSetId) {
       const candidate = observationGroups.find(group => group.setId === observationSetId)?.candidates.find(row => row.id === candidateId);
-      if (!candidate || (observedStance && !checkedStance(observedStance))) {
+      if (!candidate || observedCandidateVersion !== undefined && candidate.version !== observedCandidateVersion || (observedStance && !checkedStance(observedStance))) {
         setError('已找不到该候选，请重新观察。'); return;
       }
       handle(async run => {
         await run({ kind: 'preview', setId: observationSetId, candidateId, shotId, auditLocation: { ...finding, revision: observedRevision },
-          ...(observedStance && { currentCandidate: { revision: observedRevision, version: candidate.version } }) });
+          ...((observedCandidateVersion !== undefined || observedStance) && { currentCandidate: { revision: observedRevision, version: observedCandidateVersion ?? candidate.version } }) });
       });
       return;
     }
@@ -448,9 +488,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     const missing = Array.isArray(data.missingImageIds) ? data.missingImageIds.length : 0;
     const missingAudio = Array.isArray(data.missingAudioIds) ? data.missingAudioIds.length : 0;
     const unpinned = Number(data.unfrozenMediaCount ?? 0);
+    const missingVideos = Array.isArray(data.missingVideoIds) ? data.missingVideoIds.length : 0;
     const warnings = [
       missing || data.mediaScopeIncomplete ? '部分历史图片未留存，预览不会换用现版。' : undefined,
       missingAudio ? `${missingAudio} 项历史音频不可用，预览不会换用现版。` : undefined,
+      missingVideos ? `${missingVideos} 项历史视频不可用，预览不会换用现版。` : undefined,
       unpinned ? `${unpinned} 项历史音视频未冻结。` : undefined,
       data.fullScopedBaseline === false ? '本次只留差异；后续有重叠修改时不能完整恢复旧景。' : undefined,
     ].filter(Boolean);
@@ -608,7 +650,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       workbench.close();
       const confirmed = await requestConfirm({
         title: `移除留存「${draft.label}」？`, danger: true, confirmLabel: '移除留存',
-        description: `影响 ${draft.shotIds.length} 个镜头的排练留存及 ${draft.pinnedImageCount} 张历史图片、${draft.pinnedAudioCount ?? 0} 项历史音频的引用；保留正式镜头。`,
+        description: `影响 ${draft.shotIds.length} 个镜头的排练留存及 ${draft.pinnedImageCount} 张历史图片、${draft.pinnedAudioCount ?? 0} 项历史音频、${draft.pinnedVideoCount ?? 0} 项历史视频的引用；保留正式镜头。`,
       });
       if (!confirmed || !workbench.isConnected || !currentScope.current.visible ||
         currentScope.current.visibilityEpoch !== visibilityEpoch) return;
@@ -623,9 +665,20 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   return <><dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
     onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
-    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets} revision={revision}
+    {session && currentProject?.id === projectId && <EnsembleRhythmRehearsalControls key={session.instanceId + ':' + shot.id + ':' + revision}
+      project={currentProject} shot={shot} revision={revision} blocked={pending || !visible} dispatch={task => handle(task)} release={async setId => {
+        const live = currentScope.current.session;
+        if (!live || live.sessionId !== session.sessionId || live.projectId !== session.projectId || live.instanceId !== session.instanceId ||
+            editorProjectStore.getProjectInstanceId() !== session.instanceId || editorProjectStore.getSnapshot()?.project.id !== session.projectId) return;
+        const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+        if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+      }} />}
+    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets}
+      directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined}
+      comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
+        ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
-    <ComicBeatControls key={shot.id} shot={shot} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
+    <ComicBeatControls key={shot.id} shot={shot} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
       if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
@@ -727,7 +780,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames },
           attempts: Number(opened.attempts ?? 0), stopped: stopped.success });
         if (stopped.success) setNotice('本处已有明确停止依据：' + {
-          'no-gain': '导演判定无改善', worse: '导演判定变差', oscillation: '原生脚部轨迹重复',
+          'no-gain': '导演判定无改善', worse: '导演判定变差', uncertain: '导演判定难以确认改善，保留原版并停止自主试修', oscillation: '原生脚部轨迹重复',
         }[stopped.data] + '。原版未改动，可继续人工对照。');
         else if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
       })} />
@@ -751,6 +804,16 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations) && proposal.limitations.length) setNotice(proposal.limitations.join(' '));
       })} />
+    <BatchGridControls key={projectId + ':' + shot.id + ':' + (session?.instanceId ?? '') + ':' + (session?.sessionId ?? '')}
+      shot={shot} fps={editorProjectStore.getSnapshot()?.project.fps ?? 24} revision={revision}
+      disabled={!session || pending || !visible} dispatch={handle} release={async setId => {
+        const live = currentScope.current.session;
+        if (!session || !live || live.sessionId !== session.sessionId || live.projectId !== session.projectId ||
+            live.instanceId !== session.instanceId || editorProjectStore.getProjectInstanceId() !== session.instanceId ||
+            editorProjectStore.getSnapshot()?.project.id !== session.projectId) return;
+        const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+        if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+      }} />
     <CastingAuditionControls key={shot.id} shot={shot} characters={characters} revision={revision} disabled={!session || pending || !visible}
       receipt={candidates[0]?.castingOnly ? audition : undefined}
       submit={(input, requestId) => handle(async run => {
@@ -813,11 +876,20 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             }}><option value="">未判定</option><option value="improved" disabled={repair.previewed?.get(candidate.id)?.version !== candidate.version ||
               repair.previewed?.get(candidate.id)?.revision !== revision}>有改善（须先预览）</option><option value="no-gain">无改善</option>
               <option value="worse">变差</option><option value="uncertain">难分</option></select></label>}
+        {candidate.paths?.some(path => directorMotionKeyLocator(path)?.shotId === shot.id) && !!editorialObservation?.reviewOccurrences.length && !candidate.historicalOnly &&
+          <label>采纳定位（可选）<select aria-label={candidate.label + ' 采纳出镜'} disabled={pending}
+            value={selectedReviewOccurrence(candidate)?.occurrenceId ?? ''} onChange={event =>
+              setReviewAppearance(event.target.value && instanceId !== null ? { candidateId: candidate.id, version: candidate.version, revision, instanceId,
+                shotId: shot.id, sequenceId: editorialObservation.id, occurrenceId: event.target.value } : undefined)}>
+            <option value="">只采纳源镜头，不指定出镜</option>
+            {editorialObservation.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+          </select></label>}
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
         <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent || repairReadOnly ||
           (!!repair && (repair.stopped || repair.reviewed !== candidate.id || !['local', 'continuous'].includes(repair.scope.tier)))} onClick={() => handle(async run => {
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
+            ...(selectedReviewOccurrence(candidate) && { reviewOccurrence: selectedReviewOccurrence(candidate) }),
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
             ...(repair && { repairApproval: true as const }),
             ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}) });
@@ -880,6 +952,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         ]}
         jumpToAudit={jumpToAudit}
         jumpToEditorialClue={onEditorialPreview ? jumpToEditorialClue : undefined}
+        declareAirborne={declareAirborne}
         jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {
@@ -898,7 +971,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       {!drafts.length && <p>暂无留存。</p>}
       {drafts.map(draft => <div className="rehearsal-workbench-row" key={draft.id}>
         <span>{draft.label}{draft.retainedForConfirmation ? ' · 采纳前留存' : ''}</span>
-        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => resumeDraft(draft.id)}>找回</Button>
+        {draft.comicChoiceHistory ? <>
+          <span>{draft.comicChoiceConfirmed ? '已采纳记录' : '采纳尚未确认'} · {draft.comicChoiceHistory.choice.purpose} ·
+            {' 触发「' + draft.comicChoiceHistory.choice.cue.token + '」 ' + draft.comicChoiceHistory.triggerMs + '–' + draft.comicChoiceHistory.restoreMs + ' ms'}</span>
+          <span>原对照：{draft.comicChoiceHistory.variants.map(row => row.label + (draft.comicChoiceConfirmed?.candidateId === row.candidateId ? '（当时采纳）' : '')).join('、')}。旧版仅查记录，当前工程重新试演。
+            {!!draft.comicChoiceMissingImagesAtRetention?.length && ' 留存时有对照图缺件。'}</span>
+          <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)}
+            onClick={() => jumpToComicHistory(draft.comicChoiceHistory!)}>定位原触发</Button>
+        </> : <Button variant="secondary" disabled={pending || draft.liveComicCue || !draft.shotIds.includes(shot.id)}
+          onClick={() => resumeDraft(draft.id)}>找回</Button>}
         <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)}
           onClick={() => void navigator.clipboard.writeText(draft.id).then(() => setNotice('已复制留档编号。'),
             () => setError('无法复制留档编号。'))}>复制编号</Button>
@@ -915,10 +996,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       </div>}
     </section>
     {impactEntry && <ImpactReworkControls entry={impactEntry} visible={visible} onPreview={onImpactPreview} />}
+    {session && currentProject?.id === projectId && <ComicArtworkChoiceControls key={shot.id} project={currentProject} shot={shot}
+      revision={revision} blocked={pending || !visible} dispatch={task => handle(task)} release={async setId => {
+        const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+        if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+      }} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
-      rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: key => liveDirectorKeyOccurrences(currentProject, key), jump: jumpToDirectorKey } : undefined} />}
+      rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: (key, recorded) => directorReviewOccurrences(currentProject, key, recorded), jump: jumpToDirectorKey } : undefined} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;
 }
@@ -940,6 +1026,6 @@ function GroupObservation({ boneGroups, ...controls }: Omit<ComponentProps<typeo
         </optgroup>)}
       </select>
     </details>}
-    <RehearsalObservationControls {...controls} followTargets={followTargets} />
+    <RehearsalObservationControls {...controls} followTargets={followTargets} reachBones={boneGroups.flatMap(group => group.bones.map(bone => ({ ...bone, label: group.label + ' · ' + bone.label })))} />
   </>;
 }

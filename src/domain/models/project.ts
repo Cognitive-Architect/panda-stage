@@ -1,8 +1,9 @@
+import { FollowMethodLibrarySchema } from './rehearsalFollowMethod';
 import { PartSourceEvidenceSchema } from './partSourceEvidence';
 import { SeriesTemplateStateSchema } from './seriesTemplate';
 import { ShotSplitReceiptSchema } from './shotStructure';
 import { EditorialSequenceSchema } from './editorialSequence';
-import { DirectorStyleSchema } from './directorStyle';
+import { DirectorSavedPreferencesSchema, DirectorStyleSchema } from './directorStyle';
 import { z } from 'zod';
 import { NativeResourceLibraryInstallationSchema } from './importProvenance';
 import { CompositionDefinitionSchema } from './composition';
@@ -75,6 +76,8 @@ const ProjectDataSchema = z
       uniqueIds,
       'Action recipe IDs must be unique.',
     ).optional(),
+    directorPreferences: DirectorSavedPreferencesSchema.optional(),
+    rehearsalFollowMethods: FollowMethodLibrarySchema.optional(),
     directorStyles: z.array(DirectorStyleSchema).max(24).refine(uniqueIds, 'Director style IDs must be unique.').optional(),
     genesisScriptSources: z.array(GenesisScriptSourceSchema).refine(uniqueIds, 'Script source IDs must be unique.').optional(),
     exportPreferences: ExportPreferencesSchema.optional(),

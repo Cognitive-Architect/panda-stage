@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement } from 'react';
+import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -9,6 +9,8 @@ import { collectExportPreparationMedia } from '../../src/domain/export-preparati
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialReviewOccurrences, editorialReviewPosition, editorialReviewTargets, inspectEditorialRangeSupport, rehearsalEditorialObservation } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject } from './domain/testProject';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { readFollowMethodLibrary } from '../../src/domain/services/FollowMethodLibrary';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
 
 const preload = vi.hoisted(() => ({
@@ -118,38 +120,73 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     shotId, requested: { startFrame: 20, endFrame: 38 }, outsideSelection: [{ startFrame: 39, endFrame: 70 }],
     retainedFrames: [{ startFrame: 20, endFrame: 38 }], missingFrames: [], geometryLayerIds: [layerId],
     geometryIncomplete: false, supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured',
+    supportEvidence: { layerId, boneId, basis: 'stage-world-bone-origin', tolerance: 2,
+      samples: [{ status: 'checked', frame: 32, timeMs: location.timeMs, x: 11, y: 90, distance: 12 },
+        { status: 'intentional', frame: 33, timeMs: 1375, x: 30, y: 90 },
+        { status: 'missing', frame: 34, intentional: true, reason: 'frame-missing' }],
+      peakChecked: { frame: 32, timeMs: location.timeMs, x: 11, y: 90, distance: 12 } },
     soundClock: 'not-requested', findings: [{
       code: 'contact-sound-clock', evidence: 'authored-clock', actualOffsetMs: 120, expectedOffsetMs: 0, frame: 32, ...location, message: 'not necessarily a visible fault', firstCertainInRange: true,
     }], omittedFindings: 0, authoredNotes: [],
   };
   const submit = vi.fn(async () => ({
     ok: true as const, data: { revision: 5, status: 'completed', playbackAvailable: true,
-      candidates: [{ id: setId, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
-        { id: candidateId, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit }] },
+      candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
+        { id: candidateId, version: 3, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit: { ...audit,
+          pictureEvidence: { referenceId: setId, candidateId, region: { x: 0, y: 0, width: 2, height: 2 }, compared: [], unexamined: [], changes: [], firstChangeCertainInRange: false },
+          authoredNotes: [{ candidateId, category: 'seam', frame: 32, text: '人工露缝', retainedFrame: true, timeMs: location.timeMs, layerId, evidence: { candidateVersion: 3, picture: 'retained-not-inspected', sound: 'unavailable', reference: { candidateId: setId, candidateVersion: 1, picture: 'retained-not-inspected', timeMs: location.timeMs } } }] } }] },
   }));
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {
       setId, shotId, revision: 5, session, candidates: [{ id: candidateId, label: '候选' }], currentFrame: 20,
-      frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId, boneId }], submit, jumpToAudit,
+      frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId, boneId }, { layerId, boneId: candidateId }], submit, jumpToAudit,
     })));
     const select = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('本段固定骨点'))!.querySelector('select')!;
     await act(async () => {
       select.value = layerId + ':' + boneId;
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
+    const slide = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('本段有意滑行'))!.querySelector('input')!;
+    await act(async () => slide.click());
+    expect(slide.checked).toBe(true);
+    await act(async () => {
+      select.value = layerId + ':' + candidateId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(slide.checked).toBe(false);
+    await act(async () => {
+      select.value = layerId + ':' + boneId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => slide.click());
     const button = [...host.querySelectorAll('button')].find(row => row.textContent === '取帧并查疑点')!;
     await act(async () => button.click());
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      continuous: expect.objectContaining({ audit: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 } } }),
+      continuous: expect.objectContaining({ audit: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 },
+        intentionalSlide: { layerId, boneId, startFrame: 20, endFrame: 38 } } }),
     }));
     expect(host.textContent).toContain('成像、遮挡和听感未自动检查');
     expect(host.textContent).toContain('窗口以外未查：F39–F70');
     const jumps = [...host.querySelectorAll('button')].filter(row => row.textContent === '回跳');
     expect(jumps).toHaveLength(2);
     await act(async () => jumps[0]!.click());
-    expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId, 1);
     await act(async () => jumps[1]!.click());
-    expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId, 3);
+    expect(host.textContent).toContain('留有成像，未自动检查');
+    expect(host.textContent).toContain('无可核验同期声');
+    const noteJump = [...host.querySelectorAll('button')].find(row => row.textContent === '回到记录')!;
+    const referenceJump = [...host.querySelectorAll('button')].find(row => row.textContent === '回到记录原版同帧')!;
+    await act(async () => noteJump.click());
+    await act(async () => referenceJump.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(3, shotId, expect.objectContaining({ timeMs: location.timeMs, layerIds: [layerId] }), 5, candidateId, 3);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(4, shotId, { timeMs: location.timeMs, layerIds: [] }, 5, setId, 1);
+    expect(host.textContent).toContain('舞台世界骨点（非脚底像素）');
+    expect(host.textContent).toContain('帧有意滑行仍留测量');
+    const peaks = [...host.querySelectorAll('button')].filter(row => row.textContent === '定位支撑峰值');
+    expect(peaks).toHaveLength(2);
+    await act(async () => peaks[1]!.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(5, shotId, { timeMs: location.timeMs, layerIds: [layerId], boneId }, 5, candidateId, 3);
     const [, locator, observedRevision, selected] = jumpToAudit.mock.calls[1]!;
     await expect(preload.api!.desktopAutomation.rehearsal({ name: 'rehearsal', session,
       action: { kind: 'preview', setId, candidateId: selected, shotId,
@@ -301,7 +338,17 @@ it('records one candidate and only borrows after refreshing proof for the same r
     }
     expect(host.textContent).toContain('已沿用 8 帧');
     expect(host.textContent).toContain('缺 F38 帧');
-    expect(button('补取缺帧')).toBeUndefined();
+    expect(button('补取缺帧')).toBeDefined();
+    submit.mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt,
+      flatMotionReuse: { status: 'fresh', reason: 'renderer-epoch-not-verified' },
+      candidates: [{ ...b, completedFrames: 19, totalFrames: 19, missing: [] }] } });
+    await act(async () => button('补取缺帧')!.click());
+    const retry = submit.mock.calls[3]![0];
+    expect(retry).toMatchObject({ candidateIds: [b.id], continuous: { retryOf: reuse.jobId,
+      flatMotionReuse: { candidateId: b.id, sourceCandidateId: a.id } } });
+    expect(retry.continuous?.reuseOf).toBeUndefined();
+    expect(host.textContent).toContain('渲染器环境已变化或不可核验');
+    expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action: retry }).success).toBe(true);
     expect(button('连续对照')).toBeDefined();
 
     // The trusted status loses proof (files/renderer changed) after the old
@@ -312,7 +359,7 @@ it('records one candidate and only borrows after refreshing proof for the same r
     preload.invoke.mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt, jobId: old.jobId,
       candidates: [{ ...a, completedFrames: 19, totalFrames: 19, missing: [] }] } });
     await act(async () => button('沿用相同画格')!.click());
-    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit).toHaveBeenCalledTimes(4);
     expect(button('沿用相同画格')).toBeUndefined();
     expect(button('留存此版画格依据')).toBeDefined();
     expect(host.textContent).toContain('旧版画格依据已失效，没有开始取帧');
@@ -1118,4 +1165,129 @@ it('does not pull a long-sequence tail occurrence back to frame 120 when watchin
     host.remove();
     vi.unstubAllGlobals();
   }
+});
+
+it('submits a bounded calibrated reach window and jumps to the measured candidate peak without requesting image evidence', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID(), layerId = crypto.randomUUID();
+  const tipId = crypto.randomUUID(), torsoId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const probe = { tip: { layerId, boneId: tipId, x: 1, y: 2 }, torsoBox: { layerId, boneId: torsoId, x: 0, y: 0, width: 20, height: 30 } };
+  const jumpToAudit = vi.fn();
+  const submit = vi.fn(async () => ({ ok: true as const, data: { status: 'completed', revision: 4, playbackAvailable: false,
+    candidates: [{ id: candidateId, label: '弯腕', version: 1, completedFrames: 14, totalFrames: 14, missing: [],
+      geometry: { reach: { basis: 'authored-torso-box', visibility: 'unknown-not-measured', probe,
+        coverageWindow: { startFrame: 114, endFrame: 128, expectedFrames: 15, measuredFrames: 14, missingFrames: [{ startFrame: 120, endFrame: 120 }] },
+        outsideIntervals: [{ startFrame: 114, endFrame: 119, startMs: 4750, endMs: 5000, durationMs: 250 }],
+        peakOutsideSample: { frameIndex: 121, shotTimeMs: 5042, protrusionPx: 12 } } },
+    }] } }));
+  const field = (label: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!;
+  async function edit(label: string, value: string) {
+    const input = field(label).querySelector('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  async function choose(label: string, value: string) {
+    const select = field(label).querySelector('select')!;
+    await act(async () => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); });
+  }
+  try {
+    const render = (version: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '弯腕', version }],
+      currentFrame: 114, frameCount: 160, output: { width: 640, height: 360 }, submit, jumpToAudit,
+      reachBones: [{ key: tipId, label: '指尖', layerId, boneId: tipId }, { key: torsoId, label: '躯干', layerId, boneId: torsoId }],
+    })));
+    await render(1);
+    await edit('结束帧', '128'); await choose('指尖骨点', tipId); await choose('躯干骨点', torsoId);
+    await edit('指尖局部坐标', '1,2'); await edit('躯干局部框', '0,0,20,30'); await edit('暂不测的帧', '120');
+    const button = [...host.querySelectorAll('button')].find(row => row.textContent === '只测几何外伸')!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ delivery: 'geometry', reachProbe: probe,
+      samples: { kind: 'reach-window', startFrame: 114, endFrame: 128, omitFrames: [120] } }));
+    expect(host.textContent).toContain('已测 14/15 帧');
+    expect(host.textContent).toContain('未覆盖：F120–F120');
+    expect(host.textContent).toContain('可见比例未知');
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '定位峰值')!.click());
+    expect(jumpToAudit).toHaveBeenCalledWith(shotId, { timeMs: 5042, layerIds: [layerId], boneId: tipId }, 4, candidateId, 1);
+    await render(2);
+    expect([...host.querySelectorAll('button')].find(row => row.textContent === '定位峰值')).toBeUndefined();
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('keeps a method guess, trial approval and explicit activation distinct in the actual workbench', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const project = buildProject(), setId = crypto.randomUUID();
+  editorProjectStore.open('method-test.pandastage', project);
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const candidates = ['A', 'B'].map(label => ({ id: crypto.randomUUID(), label }));
+  const walking = { layerId: crypto.randomUUID(), boneId: crypto.randomUUID() };
+  const seated = { layerId: crypto.randomUUID(), boneId: crypto.randomUUID() };
+  const selectActor = (id: string) => act(async () => {
+    const control = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith('落脚对齐'))!.querySelector('select')!;
+    control.value = id;
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 0, status: 'completed', playbackAvailable: false, candidates: [] } }));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(node => node.textContent === label)!;
+  const enter = (label: string, value: string) => act(async () => {
+    const node = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith(label))!.querySelector('input,textarea')!;
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  function Workspace() {
+    const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+    return createElement(RehearsalObservationControls, { setId, shotId: project.shots[0]!.id, revision: snapshot.revision, session, candidates,
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 },
+      followTargets: [walking, seated], contactLayers: [{ id: walking.layerId, label: '走路演员' }, { id: seated.layerId, label: '坐姿演员' }], submit });
+  }
+  try {
+    await act(async () => root.render(createElement(Workspace)));
+    const method = { version: 1, kind: 'three-view-foot-follow', widthRatio: 0.4, heightRatio: 0.5 };
+    await enter('方法文本', JSON.stringify(method));
+    await enter('适用条件', '走路且侧身遮挡');
+    await enter('遇到遮挡时的提醒', '先手标');
+    await act(async () => button('仅保留方法猜想').click());
+    expect(button('明确启用此方法')).toBeUndefined();
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active).toBeUndefined();
+    await act(async () => button('批准试用（不启用）').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active).toBeUndefined();
+    expect(host.textContent).toContain('已获准试用');
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    await act(async () => button('明确启用此方法').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active?.method).toEqual(method);
+    await act(async () => button('载入启用方法').click());
+    await enter('我已确认遮挡的帧', '21');
+    await selectActor(walking.layerId);
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    expect(host.textContent).toContain('走路且侧身遮挡');
+    const confirmation = () => [...host.querySelectorAll('label')].find(item =>
+      item.textContent?.startsWith('确认本轮符合条件'))!.querySelector<HTMLInputElement>('input')!;
+    const beforeConsent = editorProjectStore.getSnapshot();
+    await act(async () => confirmation().click());
+    expect(host.textContent).toContain('此轮已标遮挡：先手标');
+    expect(editorProjectStore.getSnapshot()).toBe(beforeConsent);
+    await selectActor(seated.layerId);
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    expect(confirmation().checked).toBe(false);
+    await selectActor(walking.layerId);
+    expect(confirmation().checked).toBe(false);
+    await act(async () => confirmation().click());
+    expect(host.textContent).toContain('此轮已标遮挡：先手标');
+    await enter('我已确认遮挡的帧', '22');
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    expect(confirmation().checked).toBe(false);
+    expect(submit).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+    await act(async () => button('停用并保留回退').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active).toBeUndefined();
+    await act(async () => button('恢复停用方法').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active?.method).toEqual(method);
+  } finally { act(() => root.unmount()); editorProjectStore.clear(); host.remove(); vi.unstubAllGlobals(); }
 });

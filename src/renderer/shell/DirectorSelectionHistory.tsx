@@ -7,7 +7,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { z } from 'zod';
 import { MOTION_PROPERTY_LABELS } from '../../domain/user-motion-presets';
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
-import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import type { DirectorReceipt, DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { directorSelectionKey, type DesktopDirectorCommandSchema, type DirectorReverseGroup, type DirectorSelection } from '../../shared/desktop-automation-director-api';
 import type { LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { Button } from '../ui';
@@ -18,14 +18,14 @@ const rootKeyLocation = z.object({ shotId: z.uuid(), layerId: z.uuid(), timeMs: 
 const rootValueComparison = z.object({ location: rootKeyLocation, path: z.array(z.unknown()),
   current: z.number().nullable(), previouslyAdopted: z.number(), proposed: z.number() });
 type RootKeyLocation = z.infer<typeof rootKeyLocation>;
-type Selection = DirectorSelection & { label?: string; rootKeys?: RootKeyLocation[] };
+type Selection = DirectorSelection & { label?: string; rootKeys?: RootKeyLocation[]; motionKeys?: RootKeyLocation[]; reviewLocations?: DirectorReviewLocation[] };
 type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; deferredShotIds?: string[];
   savedPerformance?: DirectorReceipt['savedPerformance']; revisionOf?: { kind: 'reverse' | 'restore' } };
 type Preview = { savedTake?: DirectorReceipt; groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[]; keyConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
 
-type RootNavigation = { options: (key: RootKeyLocation) => LiveDirectorKeyOccurrence[];
-  jump: (key: RootKeyLocation, appearance: LiveDirectorKeyOccurrence, revision: number) => void };
+type RootNavigation = { options: (key: RootKeyLocation, recorded?: DirectorReviewLocation) => LiveDirectorKeyOccurrence[];
+  jump: (key: RootKeyLocation, appearance: LiveDirectorKeyOccurrence, revision: number, recorded?: DirectorReviewLocation) => void };
 type Props = { session: Command['session']; revision: number; shotId: string; blocked: boolean;
   receiptChecks: DirectorReceiptChecks; rootNavigation?: RootNavigation;
   locateDeferredBeat?: (beat: RehearsalDeferredBeat, revision: number) => void };
@@ -65,13 +65,17 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     ? savedPreview : undefined;
 
   const selection = preview?.action.kind === 'reverse' ? preview.action.selection : undefined;
-  const selectedRoots = selection && preview?.result.selections.find(row =>
-    directorSelectionKey(row) === directorSelectionKey(selection))?.rootKeys;
+  const selected = selection && preview?.result.selections.find(row =>
+    directorSelectionKey(row) === directorSelectionKey(selection));
+  const selectedRoots = selected?.motionKeys ?? selected?.rootKeys;
   const target = selectedRoots?.length === 1 && rootKeyLocation.safeParse(selectedRoots[0]).data;
-  const availableOccurrences = target && target.shotId === shotId && rootNavigation ? rootNavigation.options(target) : [];
+  const recorded = target && selected?.reviewLocations?.find(location =>
+    location.shotId === target.shotId && location.layerId === target.layerId && location.timeMs === target.timeMs && location.track === target.track);
+  const availableOccurrences = target && target.shotId === shotId && rootNavigation
+    ? recorded ? rootNavigation.options(target, recorded) : rootNavigation.options(target) : [];
   const [pickedOccurrence, setPickedOccurrence] = useState<{ preview: ReviewedPreview; id: string }>();
   const occurrence = pickedOccurrence && pickedOccurrence.preview === preview
-    ? availableOccurrences.find(row => row.clue.occurrenceId === pickedOccurrence.id) : undefined;
+    ? availableOccurrences.find(row => row.clue.occurrenceId === pickedOccurrence.id) : recorded ? availableOccurrences[0] : undefined;
   const keyConflicts = preview?.result.keyConflicts;
   const comparisons = target && target.shotId === shotId && Array.isArray(keyConflicts) && keyConflicts.flatMap(raw => {
     const row = rootValueComparison.safeParse(raw).data;
@@ -281,10 +285,20 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
             {availableOccurrences.map(row => <option key={row.clue.occurrenceId} value={row.clue.occurrenceId}>{row.label}</option>)}
           </select></label>
           <Button variant="secondary" disabled={!occurrence || blocked || pending} onClick={() => {
-            if (occurrence) rootNavigation?.jump(target, occurrence, revision);
+            if (!occurrence) return;
+            if (recorded) rootNavigation?.jump(target, occurrence, revision, recorded);
+            else rootNavigation?.jump(target, occurrence, revision);
           }}>在选中出镜暂停</Button>
-          <p>只定位当前剪辑，不推断当时在哪次出镜采纳。</p>
+          {occurrence?.entries?.map(entry => <Button key={entry.kind + ':' + (entry.source?.id ?? '')}
+            variant="secondary" disabled={blocked || pending} onClick={() => {
+              const appearance = entry.source ? { ...occurrence, clue: { ...occurrence.clue, source: entry.source } } : occurrence;
+              if (recorded) rootNavigation?.jump(target, appearance, revision, recorded);
+              else rootNavigation?.jump(target, appearance, revision);
+            }}>{({ plot: '剧情', event: '事件（同期上下文）', character: '角色', frame: '单帧' })[entry.kind]} · {entry.label}</Button>)}
+          <p>{recorded ? `采纳时明确选择的出镜 · 原 F${recorded.frame}；定位当前同次出镜。事件仅为同层同期上下文，不代表动作来源。`
+            : '原采纳出镜未记录。只定位当前剪辑，不推断当时在哪次出镜采纳。事件仅为同层同期上下文，不代表动作来源。'}</p>
         </div>}
+        {target && recorded && !availableOccurrences.length && <p>原采纳出镜或关键帧已不存在；不跳到其他出镜。</p>}
         {preview.result.conflicts.length > 0 && <p>有 {preview.result.conflicts.length} 处后来编辑与记录冲突，默认不写入。</p>}
         {comparison && propertyLabel && <section aria-label="单帧冲突对照">
           <p>{propertyLabel} · {comparison.location.timeMs} ms</p>

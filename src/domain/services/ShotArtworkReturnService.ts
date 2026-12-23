@@ -1,4 +1,8 @@
-import { frameTimeMs } from '../timeline/frame-grid';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import type { ComicArtworkChoice } from '../models/comicArtworkChoice';
+import { readImageSourceEvidence } from './PartSourceEvidenceService';
+import { rehearseComicPerfCue } from './ComicPerfCueService';
+import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
 import { readHandoffTiming } from './PropHandoffService';
 import { ArtworkCalibrationSchema, ArtworkRegistrationSchema, type ArtworkCalibration, type ArtworkRegistration } from '../models/artworkRegistration';
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type CharacterPart } from '../models/character';
@@ -13,6 +17,7 @@ export interface ShotArtworkReturnInput {
   originalAssetId: string;
   replacementAssetId: string;
   calibration?: ArtworkCalibration;
+  comicChoice?: ComicArtworkChoice;
   targets?: readonly { layerId: string; partId?: string }[];
 }
 
@@ -79,6 +84,26 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
   const replacement = artwork(project, input.replacementAssetId);
   if (original.id === replacement.id || original.sha256 === replacement.sha256) {
     throw new Error('请选不同内容的新画稿。');
+  }
+  if (input.comicChoice) {
+    const target = input.targets?.[0];
+    const shot = project.shots.find(row => row.id === shotId);
+    const layer = shot?.layers.find(row => row.id === target?.layerId);
+    if (!shot || input.targets?.length !== 1 || target?.partId || layer?.source.kind !== 'asset' || layer.source.assetId !== original.id)
+      throw Error('换梗只可选择本镜头的一张明确原画图层。');
+    for (const asset of [original, replacement]) {
+      if (readImageSourceEvidence(project, asset.id, 'project-use').status !== 'allowed')
+        throw Error('原梗和替代图都需当前工程确切图片版本的使用许可。');
+    }
+    // Reuse the same native trigger/restore and independent layer guard as
+    // the no-gag version; this pure check never writes a visibility event.
+    rehearseComicPerfCue(project, shot.id, { cue: input.comicChoice.cue,
+      target: { kind: 'visibility', layerId: layer.id, visible: false } });
+    const line = shot.dialogues.find(row => row.id === input.comicChoice!.cue.dialogueId)!;
+    const first = firstExportFrameTimeAtOrAfter(line.startMs, project.fps);
+    const trigger = frameTimeMs(frameIndexForTimeMs(first, project.fps) + input.comicChoice.cue.offsetFrames, project.fps);
+    if (!evaluateShotAtTime(shot, trigger, project).layers.find(row => row.id === layer.id)?.visible)
+      throw Error('指定触发帧的原梗并未显示；请另选可见区间。');
   }
   const key = (layerId: string, partId?: string) => layerId + '/' + (partId ?? '');
   const selected = input.targets && new Set(input.targets.map(({ layerId, partId }) => key(layerId, partId)));

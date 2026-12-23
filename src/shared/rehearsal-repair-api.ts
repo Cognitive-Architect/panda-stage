@@ -17,7 +17,9 @@ export const RepairScopeSchema = z.strictObject({
   durableLocalBudget: z.literal(true).optional(),
 }).refine(scope => !scope.durableLocalBudget || scope.tier === 'continuous',
   'Durable attempt accounting applies only to explicitly authorized continuous repair.');
-export const DurableRepairStopSchema = z.enum(['no-gain', 'worse', 'oscillation']);
+export const RepairDirectorStopSchema = z.enum(['no-gain', 'worse', 'uncertain']);
+export type RepairDirectorStop = z.infer<typeof RepairDirectorStopSchema>;
+export const DurableRepairStopSchema = z.enum([...RepairDirectorStopSchema.options, 'oscillation']);
 export type DurableRepairStop = z.infer<typeof DurableRepairStopSchema>;
 export const RepairCurveFingerprintSchema = z.string().regex(/^v1:[0-9a-f]{64}$/u);
 const BudgetCounts = { stopped: DurableRepairStopSchema.optional(), consumed: z.int().min(0).max(3), known: z.int().min(0).max(3), limit: z.int().min(1).max(3) };

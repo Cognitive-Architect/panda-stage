@@ -1,7 +1,15 @@
 import { z } from 'zod';
 import { IdSchema } from './common';
 import { EditorialMixerClipSchema } from './editorialAudioMix';
-import { EditorialOccurrenceSchema, EditorialTransitionSchema } from './editorialSequence';
+export const EditorialTransitionSchema = z.strictObject({
+  kind: z.enum(['cut', 'fade', 'dissolve', 'flash', 'wipe']),
+  durationMs: z.number().int().nonnegative().safe().max(30_000),
+  direction: z.enum(['left', 'right']).optional(),
+  preserveTiming: z.literal(true).optional(),
+});
+export type EditorialTransition = z.infer<typeof EditorialTransitionSchema>;
+
+
 
 const cue = z.strictObject({ kind: z.enum(['shape', 'meaning', 'sound', 'object']), note: z.string().trim().min(1).max(160) });
 const occurrence = z.strictObject({
@@ -21,4 +29,8 @@ export const EditorialTransitionChoiceSchema = z.strictObject({ projectId: IdSch
   : choice.before.clip === null && choice.after.clip === null), 'The audio choice must refer to a single concrete mixer clip.');
 export type EditorialTransitionPlan = z.infer<typeof EditorialTransitionPlanSchema>;
 export type EditorialTransitionChoice = z.infer<typeof EditorialTransitionChoiceSchema>;
-export type EditorialTransitionPlacement = Pick<z.infer<typeof EditorialOccurrenceSchema>, keyof z.infer<typeof occurrence>>;
+export type EditorialTransitionPlacement = z.infer<typeof occurrence>;
+export const EditorialTransitionReceiptSchema = z.strictObject({
+  choice: EditorialTransitionChoiceSchema, applied: z.boolean(),
+});
+export type EditorialTransitionReceipt = z.infer<typeof EditorialTransitionReceiptSchema>;

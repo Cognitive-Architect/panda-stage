@@ -1,5 +1,10 @@
+import { EditorialTakeAuditionPanel } from './EditorialTakeAuditionPanel';
+import { EditorialTransitionChoicePanel } from './EditorialTransitionChoicePanel';
 import { separateArtworkOccurrence } from '../../../domain/services/EditorialArtworkOccurrenceService';
 import { VerticalCutPanel } from './VerticalCutPanel';
+import { EditorialCueRetimeBatchPanel } from './EditorialCueRetimeBatchPanel';
+import { EditorialCueRetimePanel } from './EditorialCueRetimePanel';
+import { EditorialPickupPanel } from './EditorialPickupPanel';
 import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialRevealPanel } from './EditorialRevealPanel';
 import { EditorialOtioPanel } from './EditorialOtioPanel';
@@ -151,6 +156,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               <option value="">镜头当前演法</option>
               {project.shotTakes?.find(set => set.shotId === row.shotId)?.takes.map(take => <option value={take.id} key={take.id}>{take.name}</option>)}
             </select></label>
+            <EditorialTakeAuditionPanel snapshot={snapshot} sequenceId={active.id} occurrenceId={row.id} />
             <details><summary>选版留档</summary>
             <label>{row.takeId ? '选版理由' : '出镜说明（不绑定当前演法）'}<input maxLength={240} key={row.selectionReason ?? ''} defaultValue={row.selectionReason ?? ''}
               onBlur={event => { const note = event.currentTarget.value.trim() || undefined; if (note !== row.selectionReason) change({ selectionReason: note, selectionReasonTakeId: note ? row.takeId : undefined }); }} /></label>
@@ -169,11 +175,15 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
         })}</ol>
         <EditorialVoiceTrimControl key={'voice-trim:' + active.id} snapshot={snapshot} sequence={active} clock={clock} disabled={disabled} />
         <VerticalCutPanel key={'vertical:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <EditorialCueRetimePanel key={'cue-retime:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <EditorialCueRetimeBatchPanel key={'cue-retime-batch:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <EditorialPickupPanel key={'pickup:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialCameraCutPanel key={'camera-cut:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialOtioPanel key={`otio:${active.id}`} snapshot={snapshot} sequenceId={active.id} />
         <EditorialPresentationPanel key={`delivery:${active.id}`} project={project} sequence={active} durationMs={clock.durationMs}
           saveCaptions={cues => catchEdit(model => saveSequenceSubtitles(model, active.id, cues), '保存作品字幕')}
           saveProfile={profile => catchEdit(model => saveSequencePresentation(model, active.id, profile), '保存交付包装')} />
+        <EditorialTransitionChoicePanel key={'transition:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialMixerPanel key={active.id} project={project} sequence={active} durationMs={clock.durationMs}
           save={audioMix => catchEdit(model => saveEditorialSequence(model, { ...active, audioMix }), '编辑作品混音')} />
         <EditorialRevealPanel key={`reveal:${active.id}`} snapshot={snapshot} sequenceId={active.id} />

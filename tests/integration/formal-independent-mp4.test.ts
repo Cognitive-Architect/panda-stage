@@ -6,8 +6,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { AudioClipService, LayerMotionService, ProjectSchema } from '../../src/domain';
-import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { IdleRenderService } from '../../src/main/services/IdleRenderService';
+import { ExportService, type FrameRenderer, type IdlePredictionEvent } from '../../src/main/services/ExportService';
 import * as encoder from '../../src/main/services/export-encoder-write';
+import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
@@ -16,13 +19,16 @@ import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { ExportJobUpdateSchema, type ExportJobUpdate, type ExportLoadFormalRequest } from '../../src/shared/export-types';
-import { buildProject } from '../unit/domain/testProject';
+import { ExportResourceResponseSchema } from '../../src/shared/export-resources';
+import { deliveryPicture } from '../../src/shared/export-delivery';
+import { buildProject, IDS } from '../unit/domain/testProject';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 
 const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
 
-it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and safely recovers (target kbps: %s)', async (videoBitrateKbps) => {
+it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses valid pictures and safely recovers (target kbps: %s)', async (target) => {
+  const videoBitrateKbps = target === 'tail' ? undefined : target;
   const root = await mkdtemp(path.join(tmpdir(), 'panda-closed-gop-'));
   vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
   try {
@@ -93,14 +99,15 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
         const shot = loaded.project.shots.find(shot => shot.id === request.shotId);
         const changedTexture = shot?.id === shots[1]!.id && loaded.media.some(item => item.assetId === exclusiveId &&
           !Buffer.from(item.bytes).equals(Buffer.from(keyImage)));
-        return { ...request, width, height, pngBytes: pixelFrame(request.frameIndex,
-          shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) };
+        return { ...request, width, height, pngBytes: pixelFrame(target === 'tail' ? shots.findIndex(row => row.id === shot?.id) * 48 : request.frameIndex,
+          Boolean((shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) ||
+          (shot?.id === shots[2]!.id && (shot.layers[1]!.x !== shots[2]!.layers[1]!.x || shot.dialogues.some(line => !line.subtitleHidden)))) !== Boolean(shot?.camera?.keys.length)) };
       },
       cancelJob: () => true,
     };
     const startSession = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
     const firstSession = startSession();
-    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target = videoBitrateKbps,
+    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target: number | undefined = videoBitrateKbps,
       service = startSession()) => {
       const outputPath = path.join(root, name + '.mp4');
       captures = [];
@@ -127,6 +134,36 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
       Array.from({ length: 3 }, () => videoBitrateKbps),
     );
     expect(probeVideo.mock.calls.at(-1)?.[2]).toBeUndefined();
+    if (target === 'tail') {
+      const baseline = await deliver('edited-baseline', edited);
+      const decoded = async (file: string) =>
+        (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'framemd5', '-'], { timeout: 6000 })).stdout;
+      const baselinePixels = await decoded(baseline.outputPath);
+      const captioned = ProjectSchema.parse({ ...edited, shots: edited.shots.map((shot, i) => i !== 2 ? shot : {
+        ...shot, dialogues: [{ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+          text: '片尾字幕', startMs: 0, endMs: 500, subtitleStyleId: IDS.subtitle }],
+      }) });
+      const captionedOutput = await deliver('captioned-tail', captioned);
+      const clean = await deliver('clean-tail', deliveryPicture(captioned, { hideSubtitles: true }));
+      expect(clean.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
+      expect(clean.captures.length).toBeGreaterThan(0);
+      expect(clean.captures.every(frame => frame >= 96 && frame < 108)).toBe(true);
+      expect(await decoded(clean.outputPath)).toEqual(baselinePixels);
+      expect(await decoded(captionedOutput.outputPath)).not.toEqual(baselinePixels);
+      const newTail = structuredClone(deliveryPicture(captioned, { hideSubtitles: true }));
+      newTail.shots[2]!.layers[1]!.x += 40;
+      const ending = await deliver('edited-tail', newTail);
+      expect(ending.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
+      expect(ending.captures.length).toBeGreaterThan(0);
+      expect(ending.captures.every(frame => frame >= 96 && frame < 108)).toBe(true);
+      const outputFrames = async (file: string) => (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0',
+        '-f', 'framemd5', '-'], { timeout: 6000 })).stdout.split(/\r?\n/u).filter(row => row && !row.startsWith('#'));
+      const old = await outputFrames(clean.outputPath), changed = await outputFrames(ending.outputPath);
+      expect(changed.slice(0, 96)).toEqual(old.slice(0, 96));
+      expect(changed.slice(96)).not.toEqual(old.slice(96));
+      expect(ending.result.probe).toMatchObject({ frameCount: 108, hasAudio: true });
+      return;
+    }
     probeVideo.mockClear();
     // The current copy still needs its actual byte digest. The previous
     // session result is never owned by the caller or by the disk marker.
@@ -216,19 +253,34 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
     rejectedJoin = false;
     if (videoBitrateKbps !== undefined) {
-      const otherRate = await deliver('different-bitrate', edited, false, 5000);
+      const otherRate = await deliver('different-bitrate', edited, false, 5000, firstSession);
       expect(otherRate.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
       expect(otherRate.captures).toHaveLength(108);
       expect(segmentEncoder.mock.calls.slice(-3).map(([request]) => request.videoBitrateKbps)).toEqual([5000, 5000, 5000]);
+      expect(otherRate.result.exportStats?.segmentEvidence?.segments).toHaveLength(3);
+      for (const row of otherRate.result.exportStats!.segmentEvidence!.segments) expect(row.history).toMatchObject({
+        previousTargetVideoBitrateKbps: 6500, differences: expect.arrayContaining(['output-specification']),
+      });
+      const camera = ProjectSchema.parse({ ...edited, shots: edited.shots.map((shot, i) => i === 1 ? {
+        ...shot, camera: { mode: 'manual', keys: [{ timeMs: 0, centerX: 500, centerY: 250, zoom: 1.3,
+          rotationDeg: 0, interpolationToNext: 'linear' }] },
+      } : shot) });
+      const changedCamera = await deliver('different-camera', camera, false, 5000, firstSession);
+      expect(changedCamera.captures).toEqual(Array.from({ length: 48 }, (_, i) => i + 48));
+      expect(changedCamera.result.exportStats?.segmentEvidence?.segments.filter(row => row.outcome === 'encoded')).toMatchObject([
+        { comparisonBasis: { shotId: shots[1]!.id }, history: { differences: expect.arrayContaining(['camera-declaration']) } },
+      ]);
+      expect(await decoded(changedCamera.outputPath)).not.toEqual(await decoded(otherRate.outputPath));
+
     }
 
   } finally {
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
-}, 45_000);
+}, 70_000);
 
-it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged'] as const)(
+it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged', 'idle-reopen-twice', 'idle-retain-route-flip', 'idle-prediction', 'idle-prediction-fallback'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
   const held = mode === 'held-pose';
   const retime = !held && mode !== 'value-only' && mode !== 'moved-cut';
@@ -294,17 +346,19 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       ...[...base.assets, firstImage].map(asset => ({ assetId: asset.id, kind: 'image' as const, mimeType: 'image/png' as const, bytes: png })),
       ...(audioBytes ? [{ assetId: audioAssetId, kind: 'audio' as const, mimeType: 'audio/wav' as const, bytes: audioBytes }] : []),
     ];
-    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; abortBefore?: string; relinkOpening?: true; instance?: number }) => {
+    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; interrupt?: () => void; route?: () => string; abortBefore?: string; relinkOpening?: true; instance?: number; prediction?: (event: IdlePredictionEvent) => void }) => {
       const alternate = options?.relinkOpening ? encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) }) : undefined;
       const frozen = alternate ? media.map(asset => asset.assetId === firstImage.id ? { ...asset, bytes: alternate } : asset) : media;
       const mediaManifest = frozen.map(({ bytes, ...entry }) =>
         ({ ...entry, sha256: createHash('sha256').update(bytes).digest('hex') }));
-      const source = make(value);
+      const ordinary = make(value);
+      const source = mode.startsWith('idle-prediction') ? [ordinary.shots[0]!.id, tailId].reduce((project, id) => editShotApproval(project, id, 'finalize'), ordinary) : ordinary;
       const project = alternate ? ProjectSchema.parse({ ...source, assets: source.assets.map(asset => asset.id === firstImage.id
         ? { ...asset, sha256: mediaManifest.find(row => row.assetId === firstImage.id)!.sha256 } : asset) }) : source;
       const captures: number[] = [];
       let openingColour = 0;
       const renderer: FrameRenderer = {
+        get visualCacheIdentity() { return options?.route?.(); },
         supportsRawRgba: true,
         supportsRgb24: mode === 'moved-cut' && name !== 'fresh',
         loadProbe: async () => { throw new Error('Expected formal renderer.'); },
@@ -315,9 +369,10 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
           return { jobId: request.jobId, acknowledged: true };
         },
         renderFrame: async request => {
-          if (options?.abort && request.shotId === (options.abortBefore ?? secondId)) {
-            options.abort.abort();
-            throw options.abort.signal.reason;
+          if ((options?.abort || options?.interrupt) && request.shotId === (options.abortBefore ?? secondId)) {
+            options.abort?.abort();
+            options.interrupt?.();
+            throw options.abort?.signal.reason ?? Error('Interrupted by foreground activity');
           }
           captures.push(request.frameIndex);
           const shot = project.shots.find(item => item.id === request.shotId)!;
@@ -334,10 +389,10 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       const secondary = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const third = { ...renderer, releaseJob: vi.fn(), renderFrame: vi.fn(renderer.renderFrame) };
       const service = new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(path.join(root, cache), 'gpu'),
-        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third : mode === 'value-only' ? () => secondary : undefined);
+        undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third : mode === 'value-only' ? () => secondary : undefined, options?.prediction);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
-        project, projectId: project.id, openInstanceId: options?.instance ?? 1, projectRoot: root, dirtyAtCapture: false,
+        project, projectId: project.id, openInstanceId: options?.instance ?? 1, projectRoot: root, revision: 0, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
@@ -426,6 +481,149 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       for (const helper of [secondary, third]) {
         expect(helper.renderFrame.mock.calls.some(([r]) => r.frameIndex > 60)).toBe(true);
       }
+      return;
+    }
+    if (mode === 'idle-retain-route-flip') {
+      let route = 'original-raster';
+      const prepared = fixture('route-flip-private', 0, 'route-flip-cache', { route: () => route });
+      const nativeRetain = EncodedExportCheckpoint.prototype.retain;
+      let flipped = false;
+      const hook = vi.spyOn(EncodedExportCheckpoint.prototype, 'retain').mockImplementationOnce(async function (this: EncodedExportCheckpoint, ...args) {
+        const retained = await nativeRetain.apply(this, args);
+        expect(retained).toBe(true);
+        route = 'changed-raster';
+        flipped = true;
+        return retained;
+      });
+      const reports = vi.fn<import('../../src/main/services/ExportService').IdleProgress>();
+      try {
+        // The first slot marker truly commits, but the renderer identity
+        // changes before its awaited retain can publish status.
+        await prepared.service.renderIdle({ ...prepared.input, candidate: { ...prepared.input.candidate, dirtyAtCapture: true } },
+          new AbortController().signal, reports);
+        expect(flipped).toBe(true);
+        expect((await readSegmentSlots(path.join(root, 'route-flip-cache'))).filter(Boolean)).toHaveLength(1);
+        expect(reports.mock.calls.some(call => Boolean(call[4]?.length))).toBe(false);
+        await expect(readFile(prepared.targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally { hook.mockRestore(); }
+      return;
+    }
+    if (mode.startsWith('idle-prediction')) {
+      const target = { root, projectId: base.id, instanceId: 1, revision: 0 };
+      const events: IdlePredictionEvent[] = [];
+      let drained = false;
+      const prepared = fixture('prediction-private', 0, 'prediction-cache', {
+        prediction: event => {
+          events.push(event);
+          idle.predictionSlot(event);
+          if (events.filter(row => row.kind === 'predicted-write').length === 2)
+            idle.setForeground(target, true);
+        },
+      });
+      const idle = new IdleRenderService(async (work, signal, progress) => {
+        try { return await prepared.service.renderIdle(prepared.input, signal, progress, work.plan.hints, work.predictionLimit); }
+        finally { drained = true; }
+      }, () => true);
+      const status = () => idle.command(target, { kind: 'status' });
+      try {
+        idle.command(target, { kind: 'schedule', scope: { kind: 'project' }, mode: 'full',
+          hints: { followEditor: true, focus: { shotId: secondId, timeMs: 0 } } });
+        await vi.waitFor(() => expect(drained).toBe(true), { timeout: 15000 });
+        expect(status()).toMatchObject({ phase: 'waiting', interruptions: 1,
+          prediction: { limit: 2, hitFrames: 0, unusedFrames: 0, pendingSlots: 2 } });
+        expect(events.filter(row => row.kind === 'predicted-write').map(row => row.shotId)).toEqual([tailId, first.id]);
+        await expect(readFile(prepared.targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+        // Focus moved to the next shot. Only that pending prediction remains
+        // eligible for feedback. Other native slots are still reusable.
+        idle.command(target, { kind: 'focus', focus: { shotId: tailId, timeMs: 0 } });
+        expect(status()).toMatchObject({ prediction: { unusedFrames: 25, pendingSlots: 1, limit: 1 } });
+        const foreground = fixture('prediction-foreground', 0, 'prediction-cache', { prediction: event => idle.predictionSlot(event) });
+        const fallback = mode === 'idle-prediction-fallback';
+        const join = fallback ? vi.spyOn(adapter, 'joinIndependentMp4Segments').mockRejectedValueOnce(new Error('Reject final segment join')) : undefined;
+        const result = await foreground.service.startFormalExport(foreground.input, async () => {}).completion.finally(() => join?.mockRestore());
+        if (fallback) {
+          expect(result.exportStats?.route).not.toBe('segments');
+          expect(status()).toMatchObject({ prediction: { hitSlots: 0, hitFrames: 0, unusedSlots: 1, pendingSlots: 1 } });
+          return;
+        }
+        expect(result.exportStats?.encodedReuseFrames).toBeGreaterThanOrEqual(37);
+        expect(status()).toMatchObject({ prediction: { hitSlots: 1, hitFrames: 12, unusedSlots: 1, unusedFrames: 25, pendingSlots: 0, limit: 2 } });
+        expect(ExportResourceResponseSchema.parse({ kind: 'idle', data: status() })).toMatchObject({ data: {
+          prediction: { hitFrames: 12, unusedFrames: 25 },
+        } });
+        const cold = await deliver('prediction-cold', 0, 'prediction-cold-cache');
+        const warm = (await run(ffmpegPath, ['-v', 'error', '-i', foreground.targetPath, '-map', '0:v:0', '-f', 'framemd5', '-'])).stdout;
+        expect(warm).toBe(cold.decoded);
+      } finally { idle.stop(); }
+      return;
+    }
+    if (mode === 'idle-reopen-twice') {
+      const target = { root, projectId: base.id, instanceId: 1, revision: 0 };
+      const attempts: ReturnType<typeof fixture>[] = [];
+      let drained = 0;
+      const cacheName = 'twice-resumed';
+      const cache = path.join(root, cacheName);
+      const idle = new IdleRenderService(async (work, signal, progress) => {
+        const attempt = attempts.length;
+        const prepared = fixture('private-' + attempt, work.revision === 1 ? 90 : 0, cacheName, {
+          ...(attempt < 2 && { abortBefore: attempt === 0 ? secondId : tailId,
+            interrupt: () => { idle.command(target, { kind: 'pause' }); } }),
+        });
+        attempts.push(prepared);
+        return prepared.service.renderIdle({ ...prepared.input, candidate: { ...prepared.input.candidate, dirtyAtCapture: true } },
+          signal, progress).finally(() => { drained++; });
+      }, () => true);
+      const status = () => idle.command(target, { kind: 'status' });
+      const waitForPause = (expected: number) => vi.waitFor(() => {
+        expect(drained).toBe(expected);
+        expect(status()).toMatchObject({ phase: 'paused', timing: { lastInterruptDrainMs: expect.any(Number) } });
+      }, { timeout: 15000 });
+      try {
+        idle.command(target, { kind: 'schedule', mode: 'full', scope: { kind: 'project' } });
+        await waitForPause(1);
+        expect(status()).toMatchObject({ interruptions: 1, completedFrames: firstFrames, totalFrames,
+          sealedSegmentProgress: { revision: 0, basis: 'last-native-cache-verification', verifiedFrames: firstFrames,
+            ranges: [{ shotId: first.id, fromFrame: 0, endFrameExclusive: firstFrames, source: 'retained' }] } });
+        expect(ExportResourceResponseSchema.parse({ kind: 'idle', data: status() })).toMatchObject({
+          kind: 'idle', data: { sealedSegmentProgress: { verifiedFrames: firstFrames } },
+        });
+        expect(attempts[0]!.captures).toEqual(Array.from({ length: firstFrames }, (_, i) => i));
+        const firstSlots = (await readSegmentSlots(cache)).flatMap((entry, slot) => entry ? [slot] : []);
+        expect(firstSlots).toHaveLength(1);
+        expect(await adapter.probeVideo(path.join(cache, 'segments', String(firstSlots[0]), 'silent.track')))
+          .toMatchObject({ frameCount: firstFrames, hasAudio: false });
+
+        // Revision changes invalidate reported credit; the native matcher
+        // must independently recheck the still-valid original opening.
+        target.revision = 1;
+        idle.changed(root, base.id, target.instanceId, target.revision);
+        expect(status()).toMatchObject({ phase: 'paused', completedFrames: 0 });
+        expect(status()).not.toHaveProperty('sealedSegmentProgress');
+        idle.command(target, { kind: 'resume' });
+        await waitForPause(2);
+        expect(status()).toMatchObject({ interruptions: 2, completedFrames: 127, totalFrames,
+          sealedSegmentProgress: { revision: 1, verifiedFrames: 127, ranges: [
+            { shotId: first.id, fromFrame: 0, endFrameExclusive: firstFrames, source: 'restored' },
+            expect.objectContaining({ shotId: secondId, source: 'retained' }),
+            expect.objectContaining({ shotId: secondId, source: 'retained' }),
+            expect.objectContaining({ shotId: secondId, source: 'retained' }),
+          ] } });
+        expect(attempts[1]!.captures).toEqual(Array.from({ length: 127 - firstFrames }, (_, i) => i + firstFrames));
+        const secondSlots = (await readSegmentSlots(cache)).filter(Boolean);
+        expect(secondSlots).toHaveLength(4);
+
+        idle.command(target, { kind: 'resume' });
+        await vi.waitFor(() => expect(status()).toMatchObject({ phase: 'ready', completedFrames: totalFrames,
+          result: { status: 'ready', encodedReuseFrames: 127, renderedFrames: totalFrames - 127 } }), { timeout: 15000 });
+        expect(attempts[2]!.captures).toEqual(Array.from({ length: totalFrames - 127 }, (_, i) => i + 127));
+        for (const attempt of attempts) await expect(readFile(attempt.targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+        const final = await deliver('after-two-interruptions', 90, cacheName);
+        const cold = await deliver('after-two-interruptions-cold', 90, 'cold-twice');
+        expect(final.result.exportStats).toMatchObject({ renderedFrames: 0, encodedReuseFrames: totalFrames });
+        expect(final.result.probe).toMatchObject({ frameCount: totalFrames, hasAudio: true });
+        expect(final.decoded).toEqual(cold.decoded);
+        expect(final.audio).toEqual(cold.audio);
+      } finally { idle.stop(); }
       return;
     }
     if (mode === 'idle-reopen-damaged') {
@@ -522,7 +720,29 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
     const cold = await deliver('cold', 0, 'reuse');
     expect(cold.estimate).toMatchObject({ status: 'estimated', totalFrames, encoderInputFrames: totalFrames, encodedReuseFrames: 0 });
     expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: totalFrames });
+    const initialEvidence = cold.result.exportStats?.segmentEvidence;
+    expect(initialEvidence).toMatchObject({ targetVideoBitrateKbps: 6500,
+      outputAverageVideoBitrateKbps: expect.any(Number), segmentByteLimit: 2097152 });
+    const beforeSlots = (await readSegmentSlots(path.join(root, 'reuse'))).filter(Boolean);
+    for (const row of initialEvidence!.segments) {
+      expect(row.history).toBeUndefined();
+      expect(row).toMatchObject({ outcome: 'encoded', estimated: 'no-indexed-match',
+        retention: 'retained-written', averageVideoBitrateKbps: expect.any(Number) });
+      expect(row.bytes).toBeGreaterThan(0);
+      expect(beforeSlots.find(slot => slot?.key === row.cacheIdentity)?.size).toBe(row.bytes);
+    }
     const changed = await deliver('changed', 90, 'reuse');
+    const changedEvidence = changed.result.exportStats?.segmentEvidence;
+    expect(changedEvidence).toMatchObject({ targetVideoBitrateKbps: 6500, outputAverageVideoBitrateKbps: expect.any(Number) });
+    expect(changedEvidence!.segments.filter(row => row.outcome === 'encoded')).toMatchObject([
+      { fromFrame: 121, endFrameExclusive: 127, estimated: 'no-indexed-match', redrawReason: 'no-indexed-match',
+        retention: 'retained-written', averageVideoBitrateKbps: expect.any(Number) },
+    ]);
+    for (const row of changedEvidence!.segments.filter(row => row.outcome === 'retained')) {
+      expect(row).toMatchObject({ estimated: 'retained', retention: 'retained-read' });
+      expect(initialEvidence!.segments.find(prior => prior.cacheIdentity === row.cacheIdentity)?.bytes).toBe(row.bytes);
+      expect(initialEvidence!.segments.find(prior => prior.cacheIdentity === row.cacheIdentity)?.averageVideoBitrateKbps).toBe(row.averageVideoBitrateKbps);
+    }
     expect(changed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 6, encodedReuseFrames: totalFrames - 6,
       ranges: [{ shotId: secondId, fromFrame: 121, endFrameExclusive: 127, reason: 'no-indexed-match' }] });
     expect(changed.captures).toEqual([121, 122, 123, 124, 125, 126]);

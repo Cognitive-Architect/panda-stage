@@ -9,9 +9,11 @@ import { handoffFixture } from '../../helpers/propHandoffFixture';
 import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
+import { DialogueService } from '../../../src/domain/services/DialogueService';
 import { LayerService } from '../../../src/domain/services/LayerService';
 import { ProjectSchema, type Project } from '../../../src/domain/models/project';
 import { planPropRebound } from '../../../src/domain/services/PropReboundService';
+import { editorialClock } from '../../../src/domain/selectors/editorialClock';
 import { mapProjectTime } from '../../../src/domain/selectors/projectTime';
 import { evaluateFormalExportFrame } from '../../../src/export-renderer/evaluateExportShotAtTime';
 import { exportFrameTimeMs, frameTimeMs } from '../../../src/domain/timeline/frame-grid';
@@ -148,11 +150,13 @@ describe('explicitly authored missed hand in the native rebound path', () => {
     const grip = prop.contactMarks!.find(row => row.id === input.first.markId)!;
     const plate = { layerId: randomUUID(), markId: randomUUID() };
     const anchor = { x: prop.x + 320, y: prop.y };
-    const source = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : { ...row,
+    const targetAsset = project.assets.find(row => prop.source.kind === 'asset' && prop.source.assetId === row.id)!;
+    const targetAssetId = randomUUID();
+    const source = ProjectSchema.parse({ ...project, assets: [...project.assets, { ...targetAsset, id: targetAssetId, name: '落地点图片' }], shots: project.shots.map(row => row.id !== shotId ? row : { ...row,
       layers: [...row.layers.map(layer => layer.id === receiver.id ? {
         ...layer, x: layer.x + prop.x + 160 + grip.start.x - handPoint.x,
         y: layer.y + prop.y + grip.start.y + 24 - handPoint.y,
-      } : layer), { ...prop, id: plate.layerId, name: '落地点', ...anchor, zIndex: 19,
+      } : layer), { ...prop, id: plate.layerId, name: '落地点', ...anchor, zIndex: 19, source: { kind: 'asset', assetId: targetAssetId },
         contactMarks: [{ id: plate.markId, kind: 'grip', name: '落点', start: { x: 0, y: 0 } }] }],
     }) });
     const initial = new LayerService().setParent(source, shotId, prop.id, donor.id, 0);
@@ -203,6 +207,56 @@ describe('explicitly authored missed hand in the native rebound path', () => {
     expect(adjusted).toMatchObject({ status: 'planned', missEvidence: { ownerAtLanding: null } });
     if (adjusted.status !== 'planned') throw new Error('reopened adjustment was refused');
     expect(native(adjusted.project, 10).matrix.ty).toBeLessThan(native(adopted, 10).matrix.ty);
+  });
+
+  it('keeps the missed prop unowned across a real editable source cut and landing', () => {
+    const { initial, command } = setup();
+    const sequenceId = randomUUID(), occurrenceId = randomUUID();
+    const shot = initial.shots.find(row => row.id === command.shotId)!;
+    const staged = ProjectSchema.parse({ ...initial, activeEditorialSequenceId: sequenceId, editorialSequences: [{
+      id: sequenceId, name: '漏接', occurrences: [{ id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: shot.durationMs }],
+    }] });
+    const plan = planPropRebound(staged, { ...command, intentionalMiss: { ...command.intentionalMiss,
+      editorialCut: { sequenceId, occurrenceId, frame: 12 } } });
+    expect(plan).toMatchObject({ status: 'planned', split: { sequenceId, leftOccurrenceId: occurrenceId }, missEvidence: { ownerAtLanding: null } });
+    if (plan.status !== 'planned') throw new Error('missing split flight');
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
+    const sourceProp = shot.layers.find(row => row.id === command.layerId)!;
+    const asset = sourceProp.source.kind === 'asset' && sourceProp.source.assetId;
+    const spans = editorialClock(reopened).spans;
+    expect(spans.map(span => [span.sourceInMs, span.sourceOutMs])).toEqual([[0, frameTimeMs(12)], [frameTimeMs(12), shot.durationMs]]);
+    for (const [index, span] of spans.entries()) {
+      const layers = span.shot.layers.filter(row => row.source.kind === 'asset' && row.source.assetId === asset);
+      expect(layers).toHaveLength(1);
+      const prop = layers[0]!;
+      for (const frame of index ? [12, 13, 20, 21] : [4, 11]) {
+        expect(resolveLayerParentBindingAtTime(prop, frameTimeMs(frame)).parentLayerId).toBeUndefined();
+        expect(evaluateShotAtTime(span.shot, frameTimeMs(frame), reopened).layers.find(row => row.id === prop.id)?.visible).toBe(true);
+      }
+    }
+  });
+
+  it('refuses to replace a dialogue-bound launch key in the missed flight', () => {
+    const { initial, command } = setup();
+    const lineId = randomUUID(), anchorId = randomUUID();
+    const timeMs = frameTimeMs(command.startFrame + command.releaseDelayFrames);
+    const dialogue = new DialogueService({ createId: () => lineId }).create(initial, {
+      shotId: command.shotId, text: '松手', pointTimeMs: 0, speakerType: 'narrator',
+    });
+    const project = ProjectSchema.parse({ ...dialogue, shots: dialogue.shots.map(shot => shot.id !== command.shotId ? shot : {
+      ...shot, dialogueAnchors: [{ id: anchorId, dialogueId: lineId, edge: 'start', offsetMs: timeMs,
+        target: { kind: 'motion', layerId: command.layerId, keyCount: 1 } }],
+      layers: shot.layers.map(row => row.id !== command.layerId ? row : { ...row, shotMotion: { tracks: [{
+        target: { kind: 'layer', layerId: command.layerId }, property: 'transform.offsetX', keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+          { timeMs, value: 0, interpolationToNext: 'linear', dialogueAnchorId: anchorId },
+        ],
+      }] } }),
+    }) });
+    expect(project.shots.find(row => row.id === command.shotId)?.dialogueAnchors?.[0]?.id).toBe(anchorId);
+    const frozen = JSON.stringify(project);
+    expect(() => planPropRebound(project, command)).toThrow('对白绑定的位移键');
+    expect(JSON.stringify(project)).toBe(frozen);
   });
 
   it('keeps original on a false miss, wrong giver, or an existing receiver ownership switch', () => {

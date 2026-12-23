@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
+import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
 import type { ComicPerfCue } from '../../domain/models/comicPerfCue';
 import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
@@ -11,8 +12,8 @@ type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Candidate = { id: string; version: number; label: string; changed: number };
 
 /** One explicit comic beat, three native rehearsal versions on the same shot clock. */
-export function ComicBeatControls({ shot, revision, blocked, dispatch, release }: {
-  shot: Shot; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
+export function ComicBeatControls({ shot, characters = [], revision, blocked, dispatch, release }: {
+  shot: Shot; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
 }) {
   const [reactionId, setReaction] = useState('');
   const [effects, setEffects] = useState<string[]>([]);
@@ -25,6 +26,11 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
   const [token, setToken] = useState('');
   const [offsetFrames, setOffset] = useState(0);
   const [durationFrames, setDuration] = useState(1);
+  const [performanceMode, setPerformanceMode] = useState(false);
+  const [actorLayer, setActorLayer] = useState('');
+  const [face, setFace] = useState('');
+  const [mouth, setMouth] = useState<'keep' | 'freeze-rest'>('keep');
+  const [overlayScope, setOverlayScope] = useState<'eyes' | 'style' | 'spirit'>('spirit');
   const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[] }>();
   const [seen, setSeen] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
@@ -53,10 +59,28 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
   const hiddenSubtitle = !!line && hideSubtitle && !line.subtitleHidden;
   const hasQuietSound = soundIds.length > 0 || mutedVoice;
   const hasQuietVariant = hasQuietSound || hiddenSubtitle;
-  const ready = !!pickedReaction && visualReady;
+  const actor = shot.layers.find(row => row.id === actorLayer && !row.locked && row.source.kind === 'character');
+  const actorId = actor?.source.kind === 'character' ? actor.source.characterId : undefined;
+  const character = characters.find(row => row.id === actorId);
+  const faceReady = !!character?.expressions?.some(row => row.id === face);
+  const freezeAvailable = character?.mouthPoseSet?.poses.some(row => row.id === character.mouthPoseSet?.restPoseId && row.target.kind === 'mouth');
+  const performanceReady = !!visualLine && !!visual && !!actor && faceReady && visualReady && (mouth === 'keep' || freezeAvailable);
+  const ready = performanceMode ? performanceReady : !!pickedReaction && visualReady;
   return <details><summary>包袱节拍 · 原版／少一拍／静默</summary>
     {!group ? <>
-      <label>略去一次反应<select value={reactionId} onChange={event => setReaction(event.target.value)}>
+      {characters.length > 0 && <label><input type="checkbox" checked={performanceMode} onChange={event => setPerformanceMode(event.target.checked)} />同场三种演法：原版／短暂换脸／独立叠层</label>}
+      {performanceMode && <>
+        <p>先在原镜头设置冷面原版；另两版只改指定触发区间，不改对白、停顿和收尾。</p>
+        <label>换脸角色<select value={actorLayer} onChange={event => { setActorLayer(event.target.value); setFace(''); setMouth('keep'); }}>
+          <option value="">选择可编辑角色</option>{shot.layers.filter(row => !row.locked && row.source.kind === 'character').map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+        <label>短暂整脸表情<select value={face} onChange={event => setFace(event.target.value)}>
+          <option value="">选择表情</option>{character?.expressions?.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+        <label>口型方式<select value={mouth} onChange={event => setMouth(event.target.value as typeof mouth)}>
+          <option value="keep">保留原口型事件</option><option value="freeze-rest" disabled={!freezeAvailable}>冻结独立嘴部为静止姿势</option></select></label>
+        <label>独立叠层用途<select value={overlayScope} onChange={event => setOverlayScope(event.target.value as typeof overlayScope)}>
+          <option value="spirit">灵魂出窍</option><option value="eyes">眼神独立图片</option><option value="style">画风独立图片</option></select></label>
+      </>}
+      {!performanceMode && <><label>略去一次反应<select value={reactionId} onChange={event => setReaction(event.target.value)}>
         <option value="">选择独立反应动作</option>{shot.timelineEvents.filter(row => row.type === 'character-action').map(row =>
           <option key={row.id} value={row.id}>{shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.name || '动作'} · {row.startMs}–{row.endMs} ms</option>)}
       </select></label>
@@ -72,11 +96,12 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
         {!line.subtitleHidden && <label><input type="checkbox" checked={hideSubtitle} onChange={event => setHideSubtitle(event.target.checked)} />静默版隐藏此句字幕</label>}
         {canMuteVoice && <label><input type="checkbox" checked={muteVoice} onChange={event => setMuteVoice(event.target.checked)} />静默版关闭此句独立心声／旁白</label>}
       </>}
-      <label>少一拍版画面参照<select value={visualDialogueId} onChange={event => {
+      </>}
+      <label>{performanceMode ? '两版共用触发对白' : '少一拍版画面参照'}<select value={visualDialogueId} onChange={event => {
         setVisualDialogue(event.target.value); setVisual(''); setToken('');
       }}><option value="">保留原画面节拍</option>{shot.dialogues.map(row => <option value={row.id} key={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
       {visualLine && <>
-        <label>少一拍版画面线索<select value={visual} onChange={event => setVisual(event.target.value)}>
+        <label>{performanceMode ? '独立叠层图片' : '少一拍版画面线索'}<select value={visual} onChange={event => setVisual(event.target.value)}>
           <option value="">保留画面线索</option>{shot.layers.filter(layer => !layer.locked && layer.id !== shot.backgroundLayerId && layer.source.kind === 'asset')
             .map(layer => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
         </select></label>
@@ -84,7 +109,8 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
           <option value="hide">暂时隐藏</option><option value="show">提前显示</option>
         </select></label><label>对白触发字<input value={token} maxLength={64} onChange={event => setToken(event.target.value)} /></label>
           <label>相对对白起点（帧）<input type="number" min={0} max={1440} value={offsetFrames} onChange={event => setOffset(Number(event.target.value))} /></label>
-          <label>隐藏持续（帧）<input type="number" min={1} max={1440} value={durationFrames} onChange={event => setDuration(Number(event.target.value))} /></label></>}
+          <label>{performanceMode ? '恢复偏移（相对对白首帧）' : '隐藏持续（帧）'}<input type="number" min={performanceMode ? offsetFrames + 1 : 1} max={performanceMode ? offsetFrames + 1440 : 1440}
+            value={performanceMode ? offsetFrames + durationFrames : durationFrames} onChange={event => setDuration(Number(event.target.value) - (performanceMode ? offsetFrames : 0))} /></label></>}
       </>}
       <Button disabled={blocked || !ready} onClick={() => dispatch(async run => {
         const omit: ComicPerfCue = { omitReactionEventId: reactionId, ...(visual && visualLine && {
@@ -96,8 +122,14 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
             linePresentation: { dialogueId: line.id, ...(hiddenSubtitle ? { subtitleHidden: true } : {}),
               ...(mutedVoice ? { muteInnerVoice: true as const } : {}) },
           }) };
+        const sharedCue = { dialogueId: visualDialogueId, token: token.trim(), offsetFrames, durationFrames };
         const data = await run({ kind: 'start', goal: '独立比较反应节拍', shotIds: [shot.id], expectedRevision: revision,
-          variants: [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: omit }] },
+          variants: performanceMode ? [
+            { label: 'B · 短暂整脸换表情', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+              input: { cue: sharedCue, target: { kind: 'expression', layerId: actorLayer, expressionId: face, mouth } } }] },
+            { label: overlayScope === 'spirit' ? 'C · 灵魂出窍独立叠层' : 'C · 独立图片变化', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+              input: { cue: sharedCue, target: { kind: 'visibility', layerId: visual, visible: visualVisible, scope: overlayScope } } }] },
+          ] : [{ label: 'B · 少一拍', operations: [{ name: 'shot.comic-cue', shotId: shot.id, input: omit }] },
             ...(hasQuietVariant ? [{ label: hasQuietSound ? 'C · 静默' : 'C · 仅字幕调整', operations: [{ name: 'shot.comic-cue' as const, shotId: shot.id, input: quiet }] }] : []),
             ...(omit.target ? [{ label: 'D · 仅采纳少一拍反应（其他内容不变）', operations: [{
               name: 'shot.comic-cue' as const, shotId: shot.id, input: { omitReactionEventId: reactionId },
@@ -107,7 +139,7 @@ export function ComicBeatControls({ shot, revision, blocked, dispatch, release }
         owned.current = { id, release };
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
-      })}>{(hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
+      })}>{performanceMode ? '同场试播三种演法' : (hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
       {group.candidates.map(candidate => <div key={candidate.id}>

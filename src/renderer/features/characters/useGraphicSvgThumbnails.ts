@@ -75,13 +75,14 @@ export function useGraphicSvgThumbnails(projectRoot: string | null, project: Pro
     owner.session.reconcile({ contextKey, projectRoot, assets: svgAssets }, owner.notify);
   }, [contextKey, projectRoot, svgAssets]);
 
-  const onThumbnailError = useCallback((assetId: string): void => {
+  const onThumbnailError = useCallback((assetId: string, attemptedDataUrl?: string): void => {
     const owner = active.current;
     const asset = latestAssets.current.find(item => item.id === assetId);
     if (!owner || !asset) return;
     const key = canvasImageResourceKey(asset.id, asset.sha256 ?? '');
     const snapshot = owner.session.getSnapshot();
-    if (!snapshot.readyResourceKeys.has(key)) return;
+    if (!snapshot.readyResourceKeys.has(key) || (attemptedDataUrl !== undefined &&
+      snapshot.images.get(assetId)?.src !== attemptedDataUrl)) return;
     owner.errors.set(key, thumbnailStateAfterDecodeError({ status: 'ready', dataUrl: '' }, asset.relativePath));
     owner.notify(snapshot);
   }, []);

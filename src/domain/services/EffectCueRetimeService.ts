@@ -4,9 +4,10 @@ import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { followEffectCues, setEffectCueAudioTiming, setEffectMarker } from './EffectCueService';
+import { retimeGeneratedPropCatch } from './PropHandoffService';
 import { TimelineEventBatchService } from './TimelineEventBatchService';
 
-type RetimeItem = { kind: 'layer' | 'event' | 'audio' | 'parent-key' | 'camera-key'; id?: string;
+type RetimeItem = { kind: 'layer' | 'event' | 'audio' | 'parent-key' | 'camera-key' | 'contact'; id?: string;
   label: string; beforeMs?: number; afterMs?: number };
 const events = new TimelineEventBatchService();
 const findLayer = (shot: Shot, id: string) => shot.layers.find(row => row.id === id);
@@ -54,8 +55,18 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
         [...linkedLayers].some(id => !findLayer(before, id) || findLayer(before, id)!.locked)) {
       throw new Error('关联中有锁定或已移除的动作／图层。');
     }
-    if ([...linkedLayers].some(id => findLayer(before, id)?.contactPasses?.length))
-      throw new Error('此图层已有单独生成的握点或接触过程，请沿用它的原编辑工具。');
+    const contactOwners = [...linkedLayers].flatMap(id => {
+      const layer = findLayer(before, id);
+      return layer?.contactPasses?.length ? [layer] : [];
+    });
+    const catchOwner = contactOwners.length === 1 && contactOwners[0]!.contactPasses?.length === 1 &&
+      contactOwners[0]!.contactPasses[0]!.kind === 'catch' ? contactOwners[0] : undefined;
+    if (contactOwners.length && (!catchOwner || !marker || !cue.layerIds.includes(catchOwner.id) ||
+      cue.parentKeys?.some(key => key.layerId === catchOwner.id) ||
+      [...linkedEvents].some(id => findEvent(before, id)?.layerId === catchOwner.id) ||
+      before.effectCues?.some(other => other.id !== cue.id && (other.parentKeys?.some(key => key.layerId === catchOwner.id) ||
+        other.layerIds.includes(catchOwner.id)))))
+      throw new Error('此图层已有独立接触过程或重叠关联；仅可重排明确绑定本地生成接住的标记。');
     const lockedAudio = new Set(cue.lockedAudioClipIds);
     for (const id of cue.audioClipIds) {
       const clip = findClip(before, id);
@@ -78,8 +89,10 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
     // references for other Shots/definitions so settlement cannot touch them.
     const movedShot = moved.shots.find(row => row.id === shotId)!;
     const settled = followEffectCues(project, { ...project, updatedAt: moved.updatedAt,
-      shots: project.shots.map(row => row.id === shotId ? movedShot : row) });
-    const candidate = ProjectSchema.parse(settled);
+      shots: project.shots.map(row => row.id === shotId ? movedShot : row) },
+      catchOwner && { shotId, cueId, propId: catchOwner.id });
+    const contact = catchOwner ? retimeGeneratedPropCatch(settled, shotId, catchOwner.id, fromMs, targetTimeMs) : undefined;
+    const candidate = ProjectSchema.parse(contact?.project ?? settled);
     const after = candidate.shots.find(row => row.id === shotId)!;
     const next = after.effectCues?.find(row => row.id === cueId);
     if (!next || next.lastDriverMs !== targetTimeMs || effectDriverTime(after, next.driver) !== targetTimeMs ||
@@ -96,6 +109,12 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
     const rows: RetimeItem[] = [];
     for (const id of cue.layerIds) {
       const prior = findLayer(before, id)!, updated = findLayer(after, id);
+      if (contact && id === catchOwner?.id) {
+        rows.push({ kind: 'contact', id, label: prior.name + '（重算飞行末段与接手）', beforeMs: fromMs, afterMs: targetTimeMs });
+        rows.push({ kind: 'contact', id, label: prior.name + '（保持握持时长）',
+          beforeMs: prior.contactPasses![0]!.endMs, afterMs: updated!.contactPasses![0]!.endMs });
+        continue;
+      }
       if (!updated || prior.shotMotion?.tracks.some((track, index) =>
         track.keys.length !== updated.shotMotion?.tracks[index]?.keys.length))
         throw new Error('关联的图层关键帧将重叠；请调整目标位置。');
@@ -134,6 +153,10 @@ function planNativeCueRetime(project: Project, shotId: string, cueId: string, ta
       if (updated === undefined || !after.camera?.keys.some(row => row.timeMs === updated))
         throw new Error('关联的运镜键无法在目标位置保留。');
       rows.push({ kind: 'camera-key', label: '运镜关键帧', beforeMs: timeMs, afterMs: updated });
+    }
+    if (contact && catchOwner) {
+      const launchMs = catchOwner.contactPasses![0]!.startMs;
+      fixed.push({ kind: 'contact', id: catchOwner.id, label: catchOwner.name + '（脱手起点）', beforeMs: launchMs, afterMs: launchMs });
     }
     following.push(...rows);
     return { project: candidate, receipt: { ...receipt, changed: true } };

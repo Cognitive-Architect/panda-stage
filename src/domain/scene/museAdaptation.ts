@@ -1,7 +1,8 @@
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
-import { MuseChannelSchema, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation } from '../models/museAdaptation';
-import type { Project } from '../models/project';
+import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
+import { ProjectSchema, type Project } from '../models/project';
+import type { GenesisScriptSource } from '../models/genesisScriptSource';
 import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
 
 export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: MuseAdaptation) {
@@ -29,8 +30,17 @@ export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: M
       blocksCommit: protectedOutcome && status !== 'kept', basis: 'authored-outcome-only' as const }];
   });
   // Read-only preview; only created and scheduled targets get saved bindings.
-  return { adaptation, bindings, outcomeChecks };
+  return { adaptation, bindings, outcomeChecks, unboundLinks: adaptation.links.flatMap((link, index) =>
+    bindings.some(binding => binding.index === index) ? [] : [{ index, ...link, reasonUnbound: '所选镜头或台词尚未生成' }]) };
 }
+
+/** The saved source-level mode remains the authored default, not a new authorization. */
+export function effectiveMuseAdaptationMode(source: GenesisScriptSource | undefined, shotId: string) {
+  return source?.shots.find(row => row.shotId === shotId)?.adaptationMode ?? source?.adaptation?.mode;
+}
+
+type MuseRuleUpgradeStatus = 'not-in-source' | 'missing-shot' | 'keep-final' | 'unknown-baseline' |
+  'keep-manual' | 'needs-evidence' | 'needs-choice' | 'review';
 
 const modeProtection = (mode: MuseAdaptation['mode']) => ({
   originalDialogue: mode === 'faithful', declaredResults: mode !== 'free', explicitlyRequired: true,
@@ -39,42 +49,66 @@ const modeProtection = (mode: MuseAdaptation['mode']) => ({
 /** A policy comparison is not a source amendment or candidate Project.
  * Never infer an old request's authorization or rewrite its evidence. */
 export function previewMuseRuleUpgrade(project: Project, sourceId: string,
-  request: NonNullable<MuseAdaptationReportQuery['ruleUpgrade']>) {
+  request: MuseRuleUpgrade) {
   const source = project.genesisScriptSources?.find(row => row.id === sourceId);
   if (!source) return null;
-  const currentMode = source.adaptation?.mode ?? null;
+  const sourceMode = source.adaptation?.mode ?? null;
   const rows = request.shotIds.map(shotId => {
     const baseline = source.shots.find(row => row.shotId === shotId);
     const shot = baseline ? project.shots.find(row => row.id === shotId) : undefined;
-    const bindings = shot ? (source.adaptationBindings ?? []).flatMap(binding => {
-      const link = binding.shotId === shot.id && source.adaptation?.links[binding.index];
+    const selectedMode = effectiveMuseAdaptationMode(source, shotId) ?? null;
+    const declaredBindings = (source.adaptationBindings ?? []).filter(binding => binding.shotId === shotId);
+    const bindings = shot ? declaredBindings.flatMap(binding => {
+      const link = source.adaptation?.links[binding.index];
       return link && (!binding.dialogueId || shot.dialogues.some(line => line.id === binding.dialogueId))
         ? [{ ...binding, link }] : [];
     }) : [];
     const outcomes = bindings.flatMap(({ link }) => {
       const outcome = link.actionOutcome;
       if (!outcome) return [];
-      const beforeProtected = currentMode === null ? null : currentMode !== 'free' || outcome.mustKeep === true;
+      const beforeProtected = selectedMode === null ? null : selectedMode !== 'free' || outcome.mustKeep === true;
       const afterProtected = request.mode !== 'free' || outcome.mustKeep === true;
       return [{ label: outcome.label, original: outcome.original, retainedCandidate: outcome.candidate ?? null,
         sourceKeys: link.sourceKeys, beforeProtected, afterProtected,
-        requiresChoice: afterProtected && (link.action === 'omit' || outcome.candidate !== outcome.original) }];
+        requiresChoice: outcome.candidate === undefined || afterProtected && (link.action === 'omit' || outcome.candidate !== outcome.original) }];
     });
-    const status = !baseline ? 'not-in-source' : !shot ? 'missing-shot' :
+    const status: MuseRuleUpgradeStatus = !baseline ? 'not-in-source' : !shot ? 'missing-shot' :
       project.shotFinals?.some(final => final.shotId === shotId) ? 'keep-final' :
       !baseline.snapshot ? 'unknown-baseline' :
       stableReceiptJson(shot) !== baseline.snapshot ? 'keep-manual' :
-      !bindings.length ? 'needs-evidence' : outcomes.some(outcome => outcome.requiresChoice) ? 'needs-choice' : 'review';
-    return { shotId, status, outcomes,
+      !bindings.length || bindings.length !== declaredBindings.length ? 'needs-evidence' :
+      outcomes.some(outcome => outcome.requiresChoice) || request.mode === 'faithful' &&
+        bindings.some(binding => binding.dialogueId && binding.link.action !== 'keep') ? 'needs-choice' : 'review';
+    return { shotId, status, outcomes, currentMode: selectedMode,
+      currentProtection: selectedMode === null ? null : modeProtection(selectedMode),
       sourceLinks: bindings.map(({ link, dialogueId }) => ({
         action: link.action, sourceKeys: link.sourceKeys, ...(dialogueId && { dialogueId }),
       })),
     };
   });
-  return { sourceId, sourceVersion: source.adaptation?.version ?? null,
-    currentMode, currentProtection: currentMode === null ? null : modeProtection(currentMode),
+  const selectedModes = new Set(rows.filter(row => row.status !== 'not-in-source').map(row => row.currentMode));
+  const currentMode = selectedModes.size === 1 ? [...selectedModes][0]! : null;
+  return { sourceId, sourceVersion: source.adaptation?.version ?? null, sourceMode,
+    mixedModes: selectedModes.size > 1, currentMode, currentProtection: currentMode === null ? null : modeProtection(currentMode),
     proposedMode: request.mode, proposedProtection: modeProtection(request.mode),
     applied: false, rows };
+}
+
+/** Apply only proven, selected rule choices. No picture, dialogue, evidence or
+ * baseline is recaptured. Unknown/conflicting/final/manual rows remain open. */
+export function applyMuseRuleUpgrade(project: Project, sourceId: string, input: MuseRuleUpgrade) {
+  const request = MuseRuleUpgradeSchema.parse(input);
+  const preview = previewMuseRuleUpgrade(project, sourceId, request);
+  if (!preview) throw Error('没有找到此剧本。');
+  const appliedShotIds = preview.rows.filter(row => row.status === 'review' && row.currentMode !== request.mode)
+    .map(row => row.shotId);
+  const selected = new Set(appliedShotIds);
+  const next = !selected.size ? project : ProjectSchema.parse({ ...project, updatedAt: new Date().toISOString(),
+    genesisScriptSources: project.genesisScriptSources!.map(source => source.id !== sourceId ? source : {
+      ...source, shots: source.shots.map(shot => selected.has(shot.shotId) ? { ...shot, adaptationMode: request.mode } : shot),
+    }),
+  });
+  return { project: next, appliedShotIds, rows: preview.rows };
 }
 
 type Revision = NonNullable<MuseAdaptationReportQuery['compare']>;
@@ -110,20 +144,51 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
     if (!link) return [];
     const revision = source.shots.find(row => row.shotId === binding.shotId)?.dialogues
       .find(line => line.dialogueId === binding.dialogueId)?.sourceRevision;
-    return [{ ...link, shotId: binding.shotId, dialogueId: binding.dialogueId,
+    return [{ ...link, bindingIndex: binding.index, shotId: binding.shotId, dialogueId: binding.dialogueId,
       sourceVersion: revision?.version ?? adaptation.version, sourceRevision: revision,
+      mode: effectiveMuseAdaptationMode(source, binding.shotId),
       status: !shot || binding.dialogueId && !shot.dialogues.some(row => row.id === binding.dialogueId)
         ? 'missing-target' as const : 'live' as const }];
   });
   const bindings = allBindings.filter(binding => (!query.shotId || query.shotId === binding.shotId) &&
-    (!query.dialogueId || query.dialogueId === binding.dialogueId));
+    (!query.dialogueId || query.dialogueId === binding.dialogueId) &&
+    (query.bindingIndex === undefined || query.bindingIndex === binding.bindingIndex));
   const matchedKeys = query.shotId ? new Set(bindings.flatMap(row => row.sourceKeys)) : undefined;
   const search = query.text?.normalize('NFKC').toLowerCase();
   const has = (s: string) => !search || s.normalize('NFKC').toLowerCase().includes(search);
-  const excerpts = adaptation.excerpts.filter(row => (!matchedKeys || matchedKeys.has(row.key)) &&
-    (has([row.text, row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' ')) ||
-      adaptation.claims.some(claim => claim.sourceKeys.includes(row.key) &&
-        has([claim.text, claim.speaker, claim.subject].filter(Boolean).join(' ')))));
+  const available = adaptation.excerpts.filter(row => !matchedKeys || matchedKeys.has(row.key));
+  // The immutable initial excerpts remain available for historical trace, not
+  // a claim that every saved dialogue still uses their version. Exact reverse
+  // lookups add the line's cumulative replacement/withdrawal evidence.
+  const exactBindingLookup = Boolean(query.shotId && (query.dialogueId || query.bindingIndex !== undefined));
+  const effectiveEvidence = exactBindingLookup ? bindings.flatMap(binding => binding.sourceKeys.map(sourceKey => {
+    const base = adaptation.excerpts.find(row => row.key === sourceKey);
+    const revision = binding.sourceRevision;
+    const identity = { bindingIndex: binding.bindingIndex, shotId: binding.shotId,
+      dialogueId: binding.dialogueId, sourceKey, sourceVersion: binding.sourceVersion };
+    if (revision && revision.workId !== adaptation.workId) return { ...identity, state: 'unavailable' as const };
+    if (revision?.removedKeys.includes(sourceKey)) return { ...identity, state: 'removed' as const };
+    const replacement = revision?.replacements.find(row => row.key === sourceKey);
+    return replacement ? { ...identity, state: 'replacement' as const, excerpt: replacement }
+      : base ? { ...identity, state: 'retained' as const, excerpt: base }
+        : { ...identity, state: 'unavailable' as const };
+  })) : undefined;
+  const matchesClaim = (claim: MuseRecordedAdaptation['claims'][number]) =>
+    has([claim.text, claim.speaker, claim.subject, claim.story?.subjectId, claim.story?.speakerId,
+      claim.story?.threadId, ...(claim.story?.relatedIds ?? [])].filter(Boolean).join(' '));
+  const direct = available.filter(row =>
+    has([row.text, row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' ')) ||
+      effectiveEvidence?.some(item => item.sourceKey === row.key && 'excerpt' in item &&
+        has([item.excerpt?.text, item.excerpt?.at.volume, item.excerpt?.at.chapter, item.excerpt?.at.scene].filter(Boolean).join(' '))) ||
+      adaptation.claims.some(claim => claim.sourceKeys.includes(row.key) && matchesClaim(claim)));
+  // An explicitly authored evidence thread preserves incompatible statements
+  // together, without inferring which is true or widening a Shot's source scope.
+  const directKeys = new Set(direct.map(row => row.key));
+  const threads = new Set(adaptation.claims.flatMap(claim =>
+    claim.story?.threadId && claim.sourceKeys.some(id => directKeys.has(id)) ? [claim.story.threadId] : []));
+  const relatedKeys = new Set(adaptation.claims.flatMap(claim =>
+    claim.story?.threadId && threads.has(claim.story.threadId) ? claim.sourceKeys : []));
+  const excerpts = available.filter(row => directKeys.has(row.key) || relatedKeys.has(row.key));
   const visibleKeys = new Set(excerpts.map(row => row.key));
   const claims = adaptation.claims.filter(row => row.sourceKeys.some(key => visibleKeys.has(key)));
   const visibleClaims = new Set(claims.map(row => row.key));
@@ -181,14 +246,33 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
     const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(id => changed.has(id))).map(row => row.key);
     const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(id => impactedClaims.includes(id))).map(row => row.key);
     if (!versions.size) for (const row of bindings) versions.add(row.sourceVersion);
+    // A linked Shot is evidence of impact, not an automatic source-to-prop
+    // mapping. Show only the current prop on surviving originally recorded native layer IDs.
+    // The historical asset identity is not guaranteed by a surviving layer ID;
+    // manual asset replacement remains review-only. Newly added and other chapter layers remain outside.
+    const advisoryShots = [...new Set(rows.map(row => row.shotId))].map(shotId => {
+      const baseline = source.shots.find(row => row.shotId === shotId);
+      const live = project.shots.find(row => row.id === shotId);
+      const props = live?.layers.flatMap(layer => {
+        if (!baseline?.layerIds.includes(layer.id) || layer.id === live.backgroundLayerId || layer.source.kind !== 'asset') return [];
+        const assetId = layer.source.assetId;
+        const asset = project.assets.find(row => row.id === assetId && row.kind === 'image' && row.usage === 'prop');
+        return asset ? [{ layerId: layer.id, assetId, name: layer.name, locked: !!layer.locked, basis: 'current-registered-layer-only' as const }] : [];
+      }) ?? [];
+      return { shotId, name: live?.name ?? baseline?.name ?? null,
+        disposition: 'review-only-no-source-prop-binding' as const,
+        propCount: props.length, props: props.slice(0, 32),
+        propCoverage: props.length > 32 ? 'truncated' as const : 'source-prop-identity-unknown' as const };
+    });
     impact = { fromVersion: versions.size > 1 ? null : [...versions][0] ?? adaptation.version, proposedVersion: compare.version, changedExcerptKeys: [...changed],
-      impactedClaims, impactedClues, rows, missingKeys: compare.removedKeys.filter(id => !original.has(id)),
+      impactedClaims, impactedClues, rows, advisoryShots, missingKeys: compare.removedKeys.filter(id => !original.has(id)),
       additionalKeys: compare.replacements.filter(item => !original.has(item.key)).map(item => item.key),
       suggestedShotIds: [...new Set(rows.filter(row => row.disposition === 'review-existing').map(row => row.shotId))],
       applied: false };
   }
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
-    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: adaptation.mode, excerpts, claims, clues, bindings, impact };
+    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings,
+    ...(effectiveEvidence && { effectiveEvidence: effectiveEvidence.filter(row => !search || visibleKeys.has(row.sourceKey)) }), impact };
 }
 
 /** Opt-in source updates may reach only previously linked native dialogue IDs.
@@ -205,4 +289,17 @@ export function museSourceDialogueScope(project: Project, sourceId: string,
   const targets = rows.map(row => ({ shotId: row.shotId, dialogueId: row.dialogueId,
     revision: advanceEvidence(evidenceKeys(adaptation!, row), row.sourceRevision, compare) }));
   return { scope, targets };
+}
+
+/** Selected source retains exact authored evidence and explicit new link decisions. */
+export function selectMuseSourceForNewScript(project: Project, query: MuseSourceSelectionQuery) {
+  const source = project.genesisScriptSources?.find(row => row.id === query.sourceId)?.adaptation;
+  if (!source) throw Error('找不到对应的已保存原著来源。');
+  const excerpts = query.excerptKeys.map(key => {
+    const row = source.excerpts.find(item => item.key === key);
+    if (!row) throw Error('所选摘录不属于这一版原著。');
+    return row;
+  });
+  return MuseAdaptationSchema.parse({ workId: source.workId, title: source.title, version: source.version, readThrough: source.readThrough,
+    mode: query.mode, excerpts, claims: [], clues: [], links: query.links });
 }

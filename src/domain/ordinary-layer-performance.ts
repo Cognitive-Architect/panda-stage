@@ -1,46 +1,30 @@
-import { z } from 'zod';
-import type { Project } from './models/project';
-import { AnimationKeySchema } from './models/animationKeys';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { ProjectSchema, type Project } from './models/project';
+import { assertShotEditable } from './models/shotFinal';
+import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
+  type OrdinaryPopShakeRecord, type SecondShakeReceipt } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
+import { canInsertLayerRootMotion } from './layer-animation';
 import { targetTracks } from './animation-track-ops';
-import { frameTimeMs } from './timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs } from './timeline/frame-grid';
+import { editAnimationPropertyKey } from './services/AnimationPropertyCurveService';
 
-interface OrdinaryLayerPopShake {
-  startFrame: number;
-  waitFrames: number;
-  entranceFrames: number;
-  settleFrames: number;
-  shakeFrames: number;
-  betweenShakesFrames: number;
-  holdFrames: number;
-  exitFrames: number;
-  entryOffsetX: number;
-  overshootOffsetX: number;
-  firstShake: number;
-  secondShake: number;
-  exitOffsetX: number;
-}
-
+export { SecondShakeReceiptSchema } from './models/ordinaryLayerPerformance';
 const property = 'transform.offsetX' as const;
-
-export const SecondShakeReceiptSchema = z.strictObject({
-  version: z.literal(1), repeat: z.literal(2),
-  projectId: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid(),
-  startFrame: z.int().nonnegative(), shakeFrames: z.int().min(3).max(1000),
-  keys: z.tuple([AnimationKeySchema, AnimationKeySchema, AnimationKeySchema, AnimationKeySchema]),
-});
-type SecondShakeReceipt = z.infer<typeof SecondShakeReceiptSchema>;
 
 function ordinaryImage(project: Project, shotId: string, layerId: string) {
   const shot = project.shots.find(row => row.id === shotId);
   const layer = shot?.layers.find(row => row.id === layerId);
   const source = layer?.source;
+  const asset = source?.kind === 'asset' ? project.assets.find(row => row.id === source.assetId && row.kind === 'image') : undefined;
   if (!shot || !layer || shot.backgroundLayerId === layerId || layer.locked || source?.kind !== 'asset' ||
-    !project.assets.some(asset => asset.id === source.assetId && asset.kind === 'image')) {
+    asset?.kind !== 'image' || !canInsertLayerRootMotion(shot, layer)) {
     throw new Error('Select an editable foreground image for this performance.');
   }
   const track = targetTracks(layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId }).find(row => row.property === property);
-  return { shot, track, assetId: source.assetId };
+  const sourceDigest = bytesToHex(sha256(stableReceiptJson([source, asset.relativePath, asset.sha256, asset.width, asset.height])));
+  return { shot, layer, track, assetId: source.assetId, sourceDigest };
 }
 
 function shakeFramesAt(startFrame: number, duration: number) {
@@ -49,6 +33,7 @@ function shakeFramesAt(startFrame: number, duration: number) {
 
 /** Generate editable native X keys in an unoccupied tail; never replace authored motion. */
 export function planOrdinaryLayerPopShake(project: Project, shotId: string, layerId: string, input: OrdinaryLayerPopShake) {
+  assertShotEditable(project, shotId);
   const { shot, track } = ordinaryImage(project, shotId, layerId);
   const start = input.startFrame;
   const entrance = start + input.waitFrames;
@@ -104,10 +89,15 @@ export function captureSecondShake(project: Project, shotId: string, layerId: st
 
 /** Refuse the entire revision if a key, curve, anchor or in-window insertion was hand-edited. */
 export function planSecondShakeRevision(project: Project, shotId: string, layerId: string, receipt: SecondShakeReceipt, amplitude: number) {
-  const { shot, assetId, track } = ordinaryImage(project, shotId, layerId);
+  assertShotEditable(project, shotId);
+  const { shot, assetId, track, sourceDigest } = ordinaryImage(project, shotId, layerId);
   if (receipt.projectId !== project.id || receipt.shotId !== shotId || receipt.layerId !== layerId || receipt.assetId !== assetId) {
-    throw new Error('The second-shake receipt is for a different image, layer or Shot.');
+    throw new Error('第二抖回执不属于当前图片、图层或镜头；未替换任何关键帧。');
   }
+  const saved = localOrdinaryPopShakes(project, shotId, layerId).find(row =>
+    row.receipt.startFrame <= receipt.startFrame + receipt.shakeFrames && receipt.startFrame <= row.receipt.startFrame + row.receipt.shakeFrames);
+  if (saved && (saved.sourceDigest !== sourceDigest || stableReceiptJson(saved.receipt) !== stableReceiptJson(receipt)))
+    throw new Error('原生第二抖回执或素材已变化；请重新选择已留存的演出，不覆盖手修。');
   const [start, positive, negative, end] = shakeFramesAt(receipt.startFrame, receipt.shakeFrames)
     .map(frame => frameTimeMs(frame)) as [number, number, number, number];
   const actual = track?.keys.filter(key => key.timeMs >= start && key.timeMs <= end);
@@ -115,13 +105,53 @@ export function planSecondShakeRevision(project: Project, shotId: string, layerI
   if (end >= shot.durationMs || receipt.keys.some((key, index) =>
     key.timeMs !== [start, positive, negative, end][index] || key.dialogueAnchorId || key.curveToNext ||
     key.interpolationToNext !== 'linear') || receipt.keys[3].value !== baseline ||
-    receipt.keys[1].value < baseline || receipt.keys[2].value > baseline ||
-    stableReceiptJson(actual) !== stableReceiptJson(receipt.keys)) {
-    throw new Error('The second shake was moved or edited; its authored keys were not replaced.');
+    receipt.keys[1].value < baseline || receipt.keys[2].value > baseline) {
+    throw new Error('第二抖的生成回执或区间已失效；未替换原关键帧。');
   }
+  const extra = actual?.find(key => !receipt.keys.some(row => row.timeMs === key.timeMs));
+  const changed = receipt.keys.find(key => stableReceiptJson(actual?.find(row => row.timeMs === key.timeMs)) !== stableReceiptJson(key));
+  if (extra || changed) throw new Error('第二抖 F' + frameIndexForTimeMs((extra ?? changed)!.timeMs) +
+    ' 的横向关键帧已新增、手修或不存在；未替换原关键帧。');
   const values = [baseline + amplitude, baseline - amplitude];
   if (!values.every(Number.isFinite)) throw new Error('The revised shake offsets are outside the supported numeric range.');
   return [receipt.keys[1], receipt.keys[2]].map(({ timeMs, value }, index) => ({
     timeMs, expectedValues: { [property]: value }, values: { [property]: values[index]! },
   }));
+}
+
+/** Keep source-owned records out of copied or rebound layers. */
+export function localOrdinaryPopShakes(project: Project, shotId: string, layerId: string): OrdinaryPopShakeRecord[] {
+  const layer = project.shots.find(row => row.id === shotId)?.layers.find(row => row.id === layerId);
+  return (layer?.ordinaryPopShakes ?? []).filter(row => row.receipt.projectId === project.id &&
+    row.receipt.shotId === shotId && row.receipt.layerId === layerId);
+}
+
+function saveRecord(project: Project, shotId: string, layerId: string, record: OrdinaryPopShakeRecord) {
+  const records = localOrdinaryPopShakes(project, shotId, layerId);
+  const next = records.some(row => row.id === record.id) ? records.map(row => row.id === record.id ? record : row) : [...records, record];
+  return ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id !== layerId ? layer : { ...layer, ordinaryPopShakes: next }),
+  }) });
+}
+
+export function recordOrdinaryPopShake(project: Project, shotId: string, layerId: string, input: OrdinaryLayerPopShake, startFrame: number) {
+  const receipt = captureSecondShake(project, shotId, layerId, startFrame, input.shakeFrames);
+  const { sourceDigest } = ordinaryImage(project, shotId, layerId);
+  const record = OrdinaryPopShakeRecordSchema.parse({ id: 'pop-shake:' + startFrame, input, receipt, sourceDigest });
+  return { receipt, project: saveRecord(project, shotId, layerId, record) };
+}
+
+/** Shared private candidate for GUI preview and formal Agent apply. All
+ * expected keys are checked before either peak can be edited. A legacy
+ * externally retained receipt never becomes a new original record. */
+export function applySecondShakeRevision(project: Project, shotId: string, layerId: string, receipt: SecondShakeReceipt, amplitude: number) {
+  if (!Number.isFinite(amplitude) || amplitude <= 0) throw Error('第二抖幅度须为正数。');
+  const keys = planSecondShakeRevision(project, shotId, layerId, receipt, amplitude);
+  const revised = keys.reduce((draft, row) => editAnimationPropertyKey(draft,
+    { shotId, target: { kind: 'layer', layerId }, property, keyTimeMs: row.timeMs }, { value: row.values[property] }), project);
+  const nextReceipt = captureSecondShake(revised, shotId, layerId, receipt.startFrame, receipt.shakeFrames);
+  const record = localOrdinaryPopShakes(project, shotId, layerId).find(row => row.receipt.startFrame === receipt.startFrame);
+  const next = revised === project || !record ? revised : saveRecord(revised, shotId, layerId,
+    { ...record, input: { ...record.input, secondShake: amplitude }, receipt: nextReceipt });
+  return { project: next, receipt: nextReceipt, keys };
 }

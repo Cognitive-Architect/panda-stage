@@ -183,6 +183,29 @@ it('discards a prepared action when its receiver changes and submits only the ne
     expect(apply).toHaveBeenCalledTimes(1);
     expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ sourceToken: b.id, resources: [prepared(b).data.selection] }));
     expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    // A negative result is opt-in and can prepare only the explicit new-use action.
+    await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    const negativeFound={...found,data:{...found.data,rows:found.data.rows.map(row=>({...row,
+      performanceUsage:'counterexample',reason:'走得像机器人',source:{...row.source,
+        borrowOccurrence:{...row.source.borrowOccurrence,performanceUsage:'counterexample'},
+        dialogueEvidence:[{text:'旧台词',startMs:100,endMs:200}]}}))}};
+    invoke.mockResolvedValueOnce(negativeFound);
+    await act(async () => container.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })));
+    expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({command:expect.objectContaining({performanceUsage:'counterexample'})}));
+    expect(container.textContent).toContain('原否决保留');
+    expect(container.textContent).toContain('旧台词');
+    expect(button('借这段旧造型和动作拍回忆')).toBeUndefined();
+    expect(button('仅借动作（保留现时衣服）')?.disabled).toBe(true);
+    const intent=[...container.querySelectorAll('label')].find(label=>label.textContent?.includes('本次借用的新用途'))!.querySelector('input')!;
+    await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(intent,'机器人戏');
+      intent.dispatchEvent(new Event('input',{bubbles:true}));});
+    expect(button('仅借动作（保留现时衣服）')?.disabled).toBe(false);
+    invoke.mockResolvedValueOnce(prepared(b));
+    await click('仅借动作（保留现时衣服）');
+    expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({command:expect.objectContaining({
+      currentCharacterId:b.id,counterexampleIntent:'机器人戏',occurrence:expect.objectContaining({performanceUsage:'counterexample'})})}));
+    expect(editorProjectStore.getSnapshot()).toBe(before);
   } finally {
     await act(async () => root.unmount());
     container.remove();

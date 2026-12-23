@@ -683,7 +683,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       }))).project;
       let submittedBake: QueueSubmission | undefined;
       const submitMany = vi.fn(async (_root: string, snapshot: TrackedProjectSnapshot, [submission]: readonly QueueSubmission[]) => {
-        if (!submission || !('scope' in submission.target)) throw new Error('Missing video bake submission');
+        if (!submission || !('scope' in submission.target) || !submission.target.scope) throw new Error('Missing video bake submission');
         submittedBake = submission;
         expect(resolveExportScope(snapshot.project, submission.target.scope).durationMs).toBe(800);
         return { deliveries: [{ ok: false as const, jobId: submission.jobId, reason: 'QUEUE_STORAGE_UNAVAILABLE' }] };
@@ -701,7 +701,8 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       await bakeWorker.command({ kind: 'retarget', request: { mode: 'reprepare', jobId: bakeId,
         expectedSavedAt: bakeSource.updatedAt, operationId: randomUUID(), outputPath: path.join(parent, 'bake-only-moved.mp4') } });
       const renewed = retarget.mock.calls[0]?.[1];
-      if (!renewed || !('scope' in renewed.submission.target) || !submittedBake || !('scope' in submittedBake.target))
+      if (!renewed || !('scope' in renewed.submission.target) || !renewed.submission.target.scope ||
+          !submittedBake || !('scope' in submittedBake.target) || !submittedBake.target.scope)
         throw new Error('Expected video scope for both bake submissions');
       expect(resolveExportScope(renewed.snapshot.project, renewed.submission.target.scope).durationMs).toBe(800);
       expect(renewed.submission.target.scope).toEqual(submittedBake.target.scope);
@@ -1282,5 +1283,99 @@ it.each(['current', 'legacy-missing', 'legacy-wrong'] as const)(
     expect(await readFile(path.join(project.projectRoot, asset.relativePath))).toEqual(badge);
     expect(projectEditorialPresentation(project.project, cutId, presentationId).project.shots.flatMap(shot => shot.layers))
       .toContainEqual(expect.objectContaining({ name: '交付水印', source: { kind: 'asset', assetId: asset.id } }));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('upgrades only explicitly selected unstarted episodes at a batch safe point, with durable per-episode version pins', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-upgrade-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '样例', { name: '样例' });
+    const assets = ['navy', 'red'].map((color, index) => {
+      const bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="' + color + '"/></svg>');
+      return { bytes, asset: { id: randomUUID(), kind: 'image' as const, name: '布景 ' + index, relativePath: 'assets/backdrop-' + index + '.svg',
+        mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'background' as const, keywords: [],
+        sha256: createHash('sha256').update(bytes).digest('hex') } };
+    });
+    for (const { asset, bytes } of assets) await writeFile(path.join(pilot.projectRoot, asset.relativePath), bytes);
+    const project = (await projects.save(pilot.projectRoot, { ...pilot.project, assets: assets.map(row => row.asset) })).project;
+    const slot = { id: randomUUID(), label: '制作布景', kind: 'background' as const, defaultId: assets[0]!.asset.id, required: true };
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [slot],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const latest = { ...series, versionId: randomUUID(), version: 2, slots: [{ ...slot, defaultId: assets[1]!.asset.id }] };
+    const save = (name: string, spec: typeof series) => projects.saveAsTemplate({ projectRoot: pilot.projectRoot,
+      project, revision: 0, parentDirectory: root, templateName: name, series: spec });
+    const original = await save('原版', series);
+    const target = await save('新版', latest);
+    // Version 3 deliberately keeps the exact original slot and asset IDs but
+    // changes the source bytes. ID-only comparison would miss the change.
+    const changedBytes = assets[1]!.bytes;
+    await writeFile(path.join(pilot.projectRoot, assets[0]!.asset.relativePath), changedBytes);
+    const changedProject = (await projects.save(pilot.projectRoot, { ...project, assets: project.assets.map(asset =>
+      asset.id === assets[0]!.asset.id ? { ...asset, sha256: createHash('sha256').update(changedBytes).digest('hex') } : asset) })).project;
+    const sameIdSpec = { ...series, version: 3, versionId: randomUUID() };
+    const sameIdTemplate = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: changedProject,
+      revision: 0, parentDirectory: root, templateName: '同 ID 新版', series: sameIdSpec });
+    const batchId = randomUUID(), journal = path.join(root, 'journal');
+    const episodes = Array.from({ length: 3 }, (_, index) => ({
+      name: '升级用 ' + (index + 1), episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: series.versionId,
+        productionOrder: index + 1, storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { script: '镜头：镜头 ' + (index + 1) + '\n时长：2s\n背景：制作布景', allowPartial: true },
+    }));
+    const service = new SeriesProductionService(journal, projects);
+    let release!: () => void, started!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const create = projects.createAt.bind(projects);
+    const spy = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      if (args[1] === episodes[0]!.name) { started(); await hold; }
+      return create(...args);
+    });
+    try {
+      await service.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: original.projectRoot, episodes } });
+      await entered;
+      const base = { kind: 'preview-template-upgrade' as const, batchId, templateRoot: target.projectRoot, expectedVersionId: latest.versionId };
+      const before = await readFile(path.join(journal, batchId + '.json'));
+      const all = await service.command({ ...base, scope: { kind: 'all-unstarted' } });
+      expect(all.templateUpgrade?.rows.map(row => [row.episodeId, row.disposition])).toEqual(episodes.slice(1).map(row => [row.episode.episodeId, 'eligible']));
+      const inProgress = await service.command({ ...base, scope: { kind: 'selected', episodeIds: [episodes[0]!.episode.episodeId] } });
+      expect(inProgress.templateUpgrade?.rows[0]).toMatchObject({ disposition: 'read-only', oldBindings: { [slot.id]: assets[0]!.asset.id },
+        proposedBindings: { [slot.id]: assets[1]!.asset.id } });
+      const sameId = await service.command({ ...base, templateRoot: sameIdTemplate.projectRoot, expectedVersionId: sameIdSpec.versionId,
+        scope: { kind: 'selected', episodeIds: [episodes[0]!.episode.episodeId] } });
+      const comparison = sameId.templateUpgrade?.rows[0]?.slotComparisons[0];
+      expect(comparison).toMatchObject({ slotId: slot.id, label: slot.label, status: 'changed',
+        original: { resourceId: assets[0]!.asset.id, media: 'verified' },
+        proposed: { resourceId: assets[0]!.asset.id, media: 'verified' } });
+      expect(comparison?.original?.mediaDigest).not.toBe(comparison?.proposed?.mediaDigest);
+      expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(before);
+      const chosen = { ...base, scope: { kind: 'selected' as const, episodeIds: [episodes[1]!.episode.episodeId] } };
+      const assetPath = path.join(target.projectRoot, assets[1]!.asset.relativePath);
+      await rename(assetPath, assetPath + '.missing');
+      try {
+        const blocked = await service.command(chosen);
+        expect(blocked.templateUpgrade?.rows[0]).toMatchObject({ disposition: 'blocked', notices: [expect.stringContaining(assets[1]!.asset.relativePath)] });
+      } finally { await rename(assetPath + '.missing', assetPath); }
+      expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(before);
+      const proposal = await service.command(chosen);
+      const apply = service.command({ ...chosen, kind: 'apply-template-upgrade', token: proposal.templateUpgrade!.token });
+      release();
+      const upgraded = await apply;
+      expect(upgraded.episodes.map(row => row.templateVersionId)).toEqual([series.versionId, latest.versionId, series.versionId]);
+      await service.settled(batchId);
+      const restarted = new SeriesProductionService(journal, projects);
+      const result = await restarted.command({ kind: 'status', batchId });
+      expect(result.episodes.map(row => [row.state, row.templateVersionId])).toEqual([
+        ['completed', series.versionId], ['completed', latest.versionId], ['completed', series.versionId],
+      ]);
+      for (const [index, row] of result.episodes.entries()) {
+        const saved = (await projects.openReadOnly(row.projectRoot!)).project;
+        expect(saved.seriesTemplate?.resolved?.[slot.id]).toBe(assets[index === 1 ? 1 : 0]!.asset.id);
+        expect(saved.seriesTemplate?.spec.versionId).toBe(row.templateVersionId);
+      }
+      const review = await restarted.command({ kind: 'review-cuts', batchId });
+      expect(review.review?.episodes.every(row => row.cut?.kind === 'editable-rough-cut')).toBe(true);
+      await expect(restarted.command({ ...chosen, kind: 'apply-template-upgrade', token: proposal.templateUpgrade!.token })).rejects.toThrow('重新预览');
+    } finally { release(); await service.settled(batchId); spy.mockRestore(); }
   } finally { await rm(root, { recursive: true, force: true }); }
 });

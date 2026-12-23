@@ -17,7 +17,7 @@ export const ScriptReworkScopeSchema = z.strictObject({
   '覆盖手工动作必须精确指定镜头、角色、对白、属性和时间范围。');
 export type ScriptReworkScope = z.infer<typeof ScriptReworkScopeSchema>;
 
-const ReworkPatchSchema = z.strictObject({
+export const ReworkPatchSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(3).max(32).refine(path =>
     !!path[0] && 'field' in path[0] && path[0].field === 'shots' && !!path[1] && 'id' in path[1]),
   before: z.json().optional(), after: z.json().optional(),

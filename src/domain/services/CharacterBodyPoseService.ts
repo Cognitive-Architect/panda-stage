@@ -145,12 +145,12 @@ function projectedBodyPose(character: ReturnType<typeof resolveBodyPoseTarget>['
   return { pose: { ...original, parts, bones }, missingPartIds, missingBoneIds };
 }
 
-function resolveBodyPoseTarget(project: Project, address: BodyPoseAddress) {
+function resolveBodyPoseTarget(project: Project, address: BodyPoseAddress, readOnly = false) {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.layerId);
   const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
   const character = project.characters.find(({ id }) => id === characterId);
-  if (!shot || !layer || layer.locked || character?.mode !== 'adaptive-parts') throw new Error('请选中可编辑的分件角色。');
+  if (!shot || !layer || (!readOnly && layer.locked) || character?.mode !== 'adaptive-parts') throw new Error('请选中可编辑的分件角色。');
   if (!isValidFrameTime(address.timeMs) || address.timeMs > shot.durationMs) throw new Error('请选择镜头内的有效帧。');
   const overlays = evaluateShotAtTime(shot, address.timeMs, project).layers.find(({ id }) => id === layer.id);
   const protectedIds = characterFaceAndMouthPartIds(character);
@@ -254,7 +254,29 @@ function capturePoseContents(project: Project, address: BodyPoseAddress, partIds
   return { parts, bones };
 }
 
-export function planCharacterBodyPose(project: Project, address: BodyPoseAddress, poseId: string, placement: CharacterBodyPosePlacement = {}): {
+/** Read only the source body pose; no character library entry or artwork is copied. */
+export function captureCharacterBodyPoseSnapshot(project: Project, address: BodyPoseAddress, id: string): CharacterBodyPose {
+  const context = resolveBodyPoseTarget(project, address, true);
+  const { parts, bones } = capturePoseContents(project, address, [...context.availableParts],
+    (context.character.bones ?? []).map(bone => bone.id), context);
+  if (parts.length !== context.availableParts.size) throw new Error('有身体部件姿势超出可表示范围。');
+  return CharacterBodyPoseSchema.parse({ id, name: '提取身体姿势', parts, ...(bones.length ? { bones } : {}) });
+}
+
+export function planCharacterBodyPose(project: Project, address: BodyPoseAddress, poseId: string, placement: CharacterBodyPosePlacement = {}) {
+  const context = resolveBodyPoseTarget(project, address);
+  const original = context.character.bodyPoses?.find(({ id }) => id === poseId);
+  if (!original) throw new Error('该身体姿势不属于当前角色。');
+  return applyBodyPoseSnapshot(project, address, original, placement, context);
+}
+
+/** Reuse the exact native keyed pose planner for independently stored recipe poses. */
+export function planCharacterBodyPoseSnapshot(project: Project, address: BodyPoseAddress, original: CharacterBodyPose, placement: CharacterBodyPosePlacement = {}) {
+  return applyBodyPoseSnapshot(project, address, original, placement, resolveBodyPoseTarget(project, address));
+}
+
+function applyBodyPoseSnapshot(project: Project, address: BodyPoseAddress, original: CharacterBodyPose,
+  placement: CharacterBodyPosePlacement, context: ReturnType<typeof resolveBodyPoseTarget>): {
   project: Project;
   missingPartIds: string[];
   missingBoneIds: string[];
@@ -263,9 +285,7 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
   targetPartIds: string[];
   targetBoneIds: string[];
 } {
-  const { character, layer, overlays, availableParts } = resolveBodyPoseTarget(project, address);
-  const original = character.bodyPoses?.find(({ id }) => id === poseId);
-  if (!original) throw new Error('该身体姿势不属于当前角色。');
+  const { character, layer, overlays, availableParts } = context;
   const { pose, missingPartIds, missingBoneIds } = projectedBodyPose(character, original, placement);
   if (overlays?.characterAction) throw new Error('请在整人动作段外应用身体姿势。');
   const actionPartIds: string[] = [];

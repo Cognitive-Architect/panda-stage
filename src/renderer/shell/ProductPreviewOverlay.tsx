@@ -1,3 +1,4 @@
+import { planEditorialTakeAudition, type EditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
 import { useExportForegroundPlayback } from './exportForegroundPlayback';
 import { loadSceneCutComparison, locateSceneCut, sceneCutPreviewAngles, SCENE_ANGLE_LABELS } from '../../domain/services/EditorialCameraCutService';
 import type { SceneAngle, SceneCutEdit } from '../../domain/models/editorialCameraCut';
@@ -135,6 +136,7 @@ export interface ProductPreviewOverlayProps {
   previewGeometry?: { width: number; height: number; fit: 'fit' | 'crop'; transparent: boolean; background?: string; cropPosition?: number; actorCrop?: import('../../shared/desktop-frame-observation').ExportObservationRegion };
   onPosition?(timeMs: number): void;
   onSceneCut?(edit: SceneCutEdit): string;
+  takeAudition?: EditorialTakeAudition;
 }
 
 type ProductPreviewInitialReadiness = 'preparing' | 'ready' | 'error';
@@ -163,6 +165,7 @@ export function ProductPreviewOverlay({
   suppressAudio = false,
   onPosition,
   onSceneCut,
+  takeAudition,
 }: ProductPreviewOverlayProps): React.JSX.Element {
   const original = draftProject ?? formalProject;
   const compared = useMemo(() => {
@@ -171,6 +174,10 @@ export function ProductPreviewOverlay({
     try { return { comparison: loadSceneCutComparison(original, id) }; }
     catch (error) { return { error: error instanceof Error ? error.message : '摄影试剪不能共享原钟。' }; }
   }, [original, draftProject, embedded, outputLayerId]);
+  const audition = useMemo(() => takeAudition && planEditorialTakeAudition(original, takeAudition), [original, takeAudition]);
+  const [auditionVersion, setAuditionVersion] = useState('original');
+  const [auditionEpoch, setAuditionEpoch] = useState(0);
+  const auditionEpochRef = useRef(0);
   const [cutVersion, setCutVersion] = useState<string>();
   const [cutAngle, setCutAngle] = useState<SceneAngle>('wide');
   const [cutNotice, setCutNotice] = useState('');
@@ -182,10 +189,13 @@ export function ProductPreviewOverlay({
     if (!comparison || !original.activeEditorialSequenceId) return [];
     try { return sceneCutPreviewAngles(original, original.activeEditorialSequenceId); } catch { return []; }
   }, [comparison, original]);
-  const project = useMemo(() => comparison && currentVersion ? editorialView(original, currentVersion) : original,
-    [comparison, original, currentVersion]);
+  const auditionProject = audition ? audition.variants.find(row => row.id === auditionVersion)?.project ?? original : undefined;
+  const project = useMemo(() => auditionProject ?? (comparison && currentVersion ? editorialView(original, currentVersion) : original),
+    [auditionProject, comparison, original, currentVersion]);
   // Visual version switches never replace or re-seek the original sound transport.
-  const listeningProject = useMemo(() => comparison ? editorialView(original, comparison.sourceSequenceId) : original, [comparison, original]);
+  // Only a different native audition take changes both picture and listening.
+  const listeningProject = useMemo(() => auditionProject ?? (comparison ? editorialView(original, comparison.sourceSequenceId) : original),
+    [auditionProject, comparison, original]);
   const [previewDirtyRectsEnabled] = useState(() => typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY) === '1');
   const incrementalPreview = previewDirtyRectsEnabled && !draftProject && !embedded && !outputLayerId && !previewClip;
@@ -854,6 +864,7 @@ export function ProductPreviewOverlay({
     (degradedAssetIds.length > 0 || failedExpressionAssetIds.length > 0) &&
     (assets.status === 'ready' || assets.status === 'degraded');
   const handleInitialStageReady = useCallback((): void => {
+    if (audition && auditionEpochRef.current !== auditionEpoch) return;
     if (
       initialStageReadyRef.current ||
       initialReadinessRef.current === 'error'
@@ -863,21 +874,23 @@ export function ProductPreviewOverlay({
     initialStageReadyRef.current = true;
     initialReadinessRef.current = 'ready';
     setInitialReadiness('ready');
-  }, []);
+  }, [audition, auditionEpoch]);
   const handleInitialStageError = useCallback((): void => {
+    if (audition && auditionEpochRef.current !== auditionEpoch) return;
     if (
-      handoffPhaseRef.current === 'active' ||
+      (!audition && handoffPhaseRef.current === 'active') ||
       initialReadinessRef.current === 'error'
     ) {
       return;
     }
     initialReadinessRef.current = 'error';
     setInitialReadiness('error');
-    setHandoffPhase('warming');
+    if (handoffPhaseRef.current !== 'active') setHandoffPhase('warming');
     pauseAtCurrentClock();
-  }, [pauseAtCurrentClock]);
+  }, [pauseAtCurrentClock, audition, auditionEpoch]);
   const handleImageResourceFailure = useCallback(
     (failure: StageImageResourceFailure): void => {
+      if (audition && auditionEpochRef.current !== auditionEpoch) return;
       if (assets.urls[failure.assetId] !== failure.sourceUrl) return;
       setStageImageFailures((current) =>
         current.some(
@@ -898,11 +911,11 @@ export function ProductPreviewOverlay({
         setHandoffPhase('warming');
       }
     },
-    [assets.urls, imagePlan, isExpressionFallbackFailure, pauseAtCurrentClock],
+    [assets.urls, imagePlan, isExpressionFallbackFailure, pauseAtCurrentClock, audition, auditionEpoch],
   );
   useEffect(() => {
     if (assets.status === 'error') {
-      if (handoffPhase !== 'active') handleInitialStageError();
+      if (audition || handoffPhase !== 'active') handleInitialStageError();
       return;
     }
     if (initialReadiness !== 'preparing') return;
@@ -919,6 +932,7 @@ export function ProductPreviewOverlay({
   }, [
     assetIds.length,
     assets.status,
+    audition,
     handleInitialStageError,
     handleInitialStageReady,
     handoffPhase,
@@ -1175,6 +1189,22 @@ export function ProductPreviewOverlay({
                 className="product-preview-transport-meta"
                 data-testid="product-preview-range"
               >
+                {audition && range === 'project' && <div className="product-preview-header-actions" aria-label="未决演法原速试映">
+                  <SegmentedTabs aria-label="同一时钟的原版和三个候选" options={audition.variants.map(row => ({ value: row.id, label: row.label }))}
+                    value={auditionVersion} onChange={value => {
+                      if (value === auditionVersion) return;
+                      pauseAtCurrentClock();
+                      // Old candidate callbacks cannot finish the next candidate's readiness,
+                      // even if the user switches A -> B -> A.
+                      setAuditionEpoch(++auditionEpochRef.current);
+                      initialStageReadyRef.current = false;
+                      initialReadinessRef.current = 'preparing';
+                      setInitialReadiness('preparing');
+                      setStageImageFailures([]);
+                      setAuditionVersion(value);
+                    }} />
+                  <span>未决试映 · {audition.reason}；切版停在同一播放位置，继续播放核对该版声音。关闭不采纳。</span>
+                </div>}
                 {compared?.error && <span role="status">{compared.error}</span>}
                 {comparison && range === 'project' && <div className="product-preview-header-actions" aria-label="同一表演的三版摄影">
                   <SegmentedTabs aria-label="共享播放头的三版" options={comparison.variants.map(row => ({ value: row.id, label: row.label }))}
@@ -1200,12 +1230,10 @@ export function ProductPreviewOverlay({
                 <SegmentedTabs
                   aria-label="预览范围"
                   className="product-preview-range-control"
-                  onChange={(value) =>
-                    switchPreviewRange(value as ProductPreviewRange)
-                  }
+                  onChange={(value) => switchPreviewRange(value as ProductPreviewRange)}
                   options={[
                     { value: 'project', label: '整个项目' },
-                    { value: 'shot', label: '当前镜头' },
+                    ...(audition ? [] : [{ value: 'shot', label: '当前镜头' }]),
                   ]}
                   value={range}
                 />
@@ -1280,7 +1308,7 @@ export function ProductPreviewOverlay({
                     {outgoing && transitionWeights && <div style={{ position: 'absolute', inset: 0,
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
-                        <CanvasStage assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
+                        <CanvasStage key={audition ? 'outgoing:' + auditionEpoch : undefined} assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
                           captions={outgoingEditorialCaptions ?? outgoing.captions} project={project} onError={handleInitialStageError} />
                       </div>
                     </div>}
@@ -1290,6 +1318,7 @@ export function ProductPreviewOverlay({
                         ? `inset(0 0 0 ${100 - transitionWeights.wipe * 100}%)`
                         : `inset(0 ${100 - transitionWeights.wipe * 100}% 0 0)` } as CSSProperties : { display: 'contents' }}>
                     <CanvasStage
+                      key={audition ? auditionEpoch : undefined}
                       layerEffectPreview={layerEffectPreview}
                       assetUrls={assets.urls}
                       camera={camera}
@@ -1327,6 +1356,7 @@ export function ProductPreviewOverlay({
                 ) : previewDegraded && displayedShot ? (
                   <>
                     <CanvasStage
+                      key={audition ? auditionEpoch : undefined}
                       layerEffectPreview={layerEffectPreview}
                       assetUrls={displayAssetUrls}
                       camera={camera}

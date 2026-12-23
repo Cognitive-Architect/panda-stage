@@ -66,6 +66,13 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
     setDrafts(current => current[draftId]?.editing === draft.editing
       ? { ...current, [draftId]: { ...current[draftId]!, ...patch } } : current);
   }
+  const [upgradeRoot, setUpgradeRoot] = useState('');
+  const [upgradeVersion, setUpgradeVersion] = useState('');
+  const [upgradeSelection, setUpgradeSelection] = useState('');
+  const [upgradePreview, setUpgradePreview] = useState<{
+    action: Extract<SeriesBatchAction, { kind: 'preview-template-upgrade' }>;
+    value: NonNullable<SeriesBatchReceipt['templateUpgrade']>;
+  }>();
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [statusIssue, setStatusIssue] = useState('');
@@ -105,6 +112,9 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       if (response.ok) {
         if (action.kind === 'plan') {
           if (response.value.planning) setPreviewPlan({ input: draftPlanInput, plan: response.value.planning });
+        } else if (action.kind === 'preview-template-upgrade') {
+          if (response.value.batchId === receiptRef.current?.batchId && response.value.templateUpgrade)
+            setUpgradePreview({ action, value: response.value.templateUpgrade });
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
         else if (action.kind === 'takeover') {
           const sameHandoffTarget = () => receiptRef.current?.batchId === action.batchId &&
@@ -156,6 +166,8 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           const previousBatchId = receiptRef.current?.batchId;
           if (!applyReceipt(response.value, order)) return;
           if (action.kind === 'status') setStatusIssue('');
+          if (action.kind === 'urgent-episode' || action.kind === 'apply-template-upgrade') setSavedPlan(undefined);
+          if (action.kind === 'apply-template-upgrade' || previousBatchId !== response.value.batchId) setUpgradePreview(undefined);
           if (action.kind === 'submit' || previousBatchId !== response.value.batchId) {
             setPreviewPlan(undefined); setSavedPlan(undefined);
           }
@@ -191,7 +203,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
   const currentPlan = visibleSeriesPlan({ draftPlanInput, savedPlan, receipt });
   const draftPreview = visibleSeriesPlan({ draftPlanInput, previewPlan });
-  const visibleResults = currentPlan ? [...receipt?.episodes ?? []].sort((a, b) =>
+  const visibleResults = currentPlan && !receipt?.urgentEpisodeId ? [...receipt?.episodes ?? []].sort((a, b) =>
     currentPlan.episodes.findIndex(row => row.episodeId === a.episodeId) -
     currentPlan.episodes.findIndex(row => row.episodeId === b.episodeId)) : receipt?.episodes;
   const draftKey = JSON.stringify([receipt?.batchId, editing?.savedAt, editing?.episodeId, shotId, dialogueId, recording, script]);
@@ -284,7 +296,48 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         <label>批次 ID<input value={batchId} onChange={event => setBatchId(event.target.value)} /></label>
         <button type="button" onClick={() => void invoke({ kind: 'status', batchId })}>查询批次</button>
         <button type="button" onClick={() => void invoke({ kind: 'recover', batchId })}>恢复待运行分集</button>
+        {receipt?.urgentEpisodeId && <button type="button" onClick={() => void invoke({
+          kind: 'urgent-episode', batchId: receipt.batchId, episodeId: null,
+        })}>恢复原制作顺序</button>}
       </fieldset>
+      {receipt && <fieldset disabled={busy}>
+        <legend>选择新版已保存系列模板（不重新选角）</legend>
+        <p>不改变已开始分集；升级只绑定新版模板，直接批准库版本升级不在此操作内。</p>
+        <label>新版模板目录<input value={upgradeRoot} onChange={event => { setUpgradeRoot(event.target.value); setUpgradePreview(undefined); }} /></label>
+        <label>新版模板版本 ID<input value={upgradeVersion} onChange={event => { setUpgradeVersion(event.target.value); setUpgradePreview(undefined); }} /></label>
+        <label>分集范围<select value={upgradeSelection} onChange={event => { setUpgradeSelection(event.target.value); setUpgradePreview(undefined); }}>
+          <option value="">全部未开始分集</option>
+          {receipt.episodes.map(row => <option key={row.episodeId} value={row.episodeId}>{row.name}</option>)}
+        </select></label>
+        <button type="button" disabled={!upgradeRoot.trim() || !upgradeVersion.trim()} onClick={() => {
+          setUpgradePreview(undefined);
+          void invoke({ kind: 'preview-template-upgrade', batchId: receipt.batchId, templateRoot: upgradeRoot.trim(),
+            expectedVersionId: upgradeVersion.trim(), scope: upgradeSelection ? { kind: 'selected', episodeIds: [upgradeSelection] } : { kind: 'all-unstarted' } });
+        }}>预览模板差异</button>
+        {upgradePreview?.action.batchId === receipt.batchId && <section aria-label="模板升级预览">
+          <p>新版：{upgradePreview.value.targetVersionId}</p>
+          <ul>{upgradePreview.value.rows.map(row => <li key={row.episodeId}>
+            {receipt.episodes.find(item => item.episodeId === row.episodeId)?.name} · {row.fromVersionId} · {row.disposition === 'eligible' ? '可升级' : row.disposition === 'read-only' ? '只比较' : '缺项或版本相同'}
+            <ul>{row.slotComparisons.map(slot => <li key={slot.slotId}>
+              {slot.label} · {slot.status === 'changed' ? '资源或定义变化' : slot.status === 'unchanged' ? '已核对一致' : '证据不足'}
+              <p>原版：{slot.original?.name ?? '未核对'}；新版：{slot.proposed?.name ?? '未核对'}</p>
+              <details><summary>查看版本与哈希证据</summary>
+                {([slot.original, slot.proposed] as const).map((evidence, index) => <p key={index}>
+                  {index === 0 ? '原版' : '新版'}：{evidence ? <>
+                    资源 ID {evidence.resourceId}；库版本 {evidence.libraryVersionId ?? '未登记'}；
+                    定义摘要 {evidence.definitionDigest}；素材 {evidence.media === 'verified' ? evidence.mediaDigest : evidence.media === 'not-required' ? '不需媒体' : '未核对'}
+                  </> : '未核对'}
+                </p>)}
+              </details>
+            </li>)}</ul>
+            {row.notices.join('；')}
+          </li>)}</ul>
+          <p>只升级标为可升级的未开始分集，缺项和已开始分集保持原版。</p>
+          <button type="button" disabled={!upgradePreview.value.rows.some(row => row.disposition === 'eligible')}
+            onClick={() => void invoke({ ...upgradePreview.action, kind: 'apply-template-upgrade', token: upgradePreview.value.token })}>确认仅升级未开始分集</button>
+          <button type="button" onClick={() => setUpgradePreview(undefined)}>取消预览（保留原版）</button>
+        </section>}
+      </fieldset>}
       {receipt?.episodes.some(row => row.projectId) && <details onToggle={event => setReviewSaved(event.currentTarget.open)}>
         <summary>基于已保存分集重排计划</summary>
         {reviewSaved && <SeriesProductionBrief key={receipt.batchId} value={savedBrief} episodes={receipt.episodes} saved
@@ -295,11 +348,18 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       </details>}
       {draftPreview && <SeriesProductionPlanSummary plan={draftPreview} />}
       {currentPlan && !draftPreview && <SeriesProductionPlanSummary plan={currentPlan} />}
+      {receipt?.urgentEpisodeId && <p>临时优先只影响待运行分集，不打断当前集，不改变制作策略。</p>}
       {visibleResults && <ul>{visibleResults.map(row => {
         const focus = seriesPlanFocus(currentPlan, row);
         return <li key={row.episodeId}>{row.name} · {({
         pending: '待开始', running: '正在生产', uncertain: '保存待核对', partial: '部分完成', completed: '完成', failed: '有缺项',
-      })[row.state]}
+      })[row.state]} · {seriesPolicyLabels[row.productionPolicy ?? 'balanced']}
+        {row.episodeId === receipt?.urgentEpisodeId ? <span> · 临时优先</span> : receipt &&
+          (row.state === 'pending' || row.state === 'partial' || row.state === 'failed') &&
+          <button type="button" disabled={busy} onClick={() => void invoke({
+            kind: 'urgent-episode', batchId: receipt.batchId, episodeId: row.episodeId,
+          })}>临时优先本集</button>}
+        {row.templateVersionId && <span> · 模板版本 {row.templateVersionId}</span>}
         {row.notices?.length ? <span> · {row.notices.join('；')}</span> : null}
         {focus && <button type="button" disabled={busy || !!running} onClick={() => onOpen(focus.projectRoot, focus)}>先看优先镜头</button>}
         {row.projectRoot && <button type="button" onClick={() => onOpen(row.projectRoot!)}>打开此集</button>}
@@ -331,8 +391,21 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           <ul>{handoffValue.historicalGaps.map((gap, index) => <li key={index}>{gap.label}：{gap.detail ?? gap.status}</li>)}</ul>
         </details>}
         {handoffValue.candidates && <details><summary>保留排练（采纳状态未核对）· {handoffValue.candidates.total}</summary>
-          <ul>{handoffValue.candidates.entries.map(item => <li key={item.id}>{item.label} · {item.id}</li>)}</ul>
+          <ul>{handoffValue.candidates.entries.map(item => <li key={item.id}>{item.label} · {item.id}
+            {item.source && ` · 原候选 ${item.source.candidateId}／v${item.source.candidateVersion}`}</li>)}</ul>
           {handoffValue.candidates.unreadableCount > 0 && <p>有 {handoffValue.candidates.unreadableCount} 条未能读取。</p>}
+        </details>}
+        {handoffValue.directorChoices && <details><summary>原导演采纳记录（只读核对）</summary>
+          {handoffValue.directorChoices.status === 'unavailable' ? <p>原采纳记录不可读，不能据此认领或重发。</p> :
+            <>
+              <ul>{handoffValue.directorChoices.entries.map(item => <li key={item.reviewId}>{item.title} ·
+                {item.savedTargets === 'match' ? '查询时保存版的改动目标匹配' : '保存目标未核实（可能未保存或后来修改）'} ·
+                候选 {item.selection.candidateId}／v{item.selection.candidateVersion} · 回执 {item.reviewId}
+                {item.deferredCount > 0 && ` · 原待补项 ${item.deferredCount}`}
+                {item.deferredBeats?.map((beat, i) => <p key={i}>原待补：{beat.label}（{beat.startMs}–{beat.endMs}ms） · {beat.reason}</p>)}</li>)}</ul>
+              {handoffValue.directorChoices.unreadableCount > 0 && <p>有 {handoffValue.directorChoices.unreadableCount} 条未能读取。</p>}
+              {handoffValue.directorChoices.nextReviewId && <p>还有其他记录，可打开本集的采纳历史继续核对。</p>}
+            </>}
         </details>}
       </section>}
       {receipt?.quota && <details>
@@ -408,7 +481,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           }}>保存本次回填</button>
         </>}
       </fieldset>}
-      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel key={'delivery-' + receipt.batchId}
+      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel key={'delivery-' + receipt.batchId} onOpenScene={onOpenScene}
         roots={receipt.episodes.flatMap(row => row.state === 'completed' && row.projectRoot ? [row.projectRoot] : [])} />}
       {(statusIssue || issue) && <p role="alert">{statusIssue || issue}</p>}
     </>}

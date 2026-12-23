@@ -458,6 +458,29 @@ describe('formal desktop frame observation', () => {
     expect(render).not.toHaveBeenCalled();
   });
 
+  it('rejects a common reach window when its intentionally omitted endpoint is beyond a shortened candidate', async () => {
+    await fixture(async ({ observation, request, root, result, readProject, loads }) => {
+      const project = readProject();
+      const candidateId = randomUUID(), setId = randomUUID();
+      const shortened = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === request.shotId
+        ? { ...shot, durationMs: frameTimeMs(12, project.fps) } : shot) });
+      const probe = { tip: { layerId: IDS.layerChar, x: 120, y: 10 },
+        torsoBox: { layerId: IDS.layerChar, x: 0, y: 0, width: 100, height: 100 } };
+      expect(observation.requestRehearsal({ kind: 'observe', setId, jobId, shotId: request.shotId,
+        expectedRevision: request.expectedRevision, candidateIds: [setId, candidateId], delivery: 'geometry',
+        samples: { kind: 'reach-window', startFrame: 10, endFrame: 12, omitFrames: [12] }, reachProbe: probe },
+        request.session, root, [
+          { id: setId, version: 1, label: '原版', changes: [] },
+          { id: candidateId, version: 1, label: '缩短版', changes: RehearsalChangeSchema.array().parse(rehearsalChanges(project, shortened, [request.shotId])) },
+        ]).ok).toBe(true);
+      expect(await result()).toMatchObject({ status: 'partial', candidates: [
+        { status: 'completed', geometry: { reach: { coverageWindow: { expectedFrames: 3, measuredFrames: 0 } } } },
+        { status: 'failed', error: expect.stringContaining('Reach window') },
+      ] });
+      expect(loads).toHaveLength(0);
+    });
+  });
+
   it.each([false, true])('keeps a queued comparison source under receipt pressure and releases it when done (%s)', async cancel => {
     await fixture(async ({ observation, request, root, renderer, result }) => {
       expect(observation.request(request, root).ok).toBe(true);

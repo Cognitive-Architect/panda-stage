@@ -3,6 +3,8 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, withPresent
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { projectEditorialPresentation, saveSequencePresentation, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
+import { setAdjustmentLayer } from '../../src/domain/services/AdjustmentLayerService';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
 import { captureExportStageCanvas, resizeExportOutputCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
@@ -568,6 +570,55 @@ async function verify() {
   const noEffect = await probePath(1000,false,true), revisit = await probePath(300,false);
   const pathGlow = { dark, growth, full, rotated, fade, gone, disabled: noEffect,
     sameSeek: revisit.png === growth.png, sameFormal: (await probePath(750,true)).png === rotated.png };
+  // The bitmap's own pose stays held while an external adjustment changes
+  // with the clock and native edits. Compare the same real visible Stage
+  // against a newly parsed Project, not against another shared pose cache.
+  const held = LayerSchema.parse({ ...door, x: 30, y: 30, scaleX: 1, scaleY: 1 });
+  const untouched = LayerSchema.parse({ ...blocker, x: 70, y: 30, scaleX: 1, scaleY: 1 });
+  const heldBase = ProjectSchema.parse({ ...base, shots: [{ ...base.shots[0]!, layers: [held, untouched],
+    timelineEvents: [], backgroundLayerId: null }] });
+  const gradeId = crypto.randomUUID();
+  const adjustment = setAdjustmentLayer(heldBase, shotId, { adjustment: { enabled: true,
+    scope: { kind: 'objects', layerIds: [held.id] } }, effectStack: [{
+    id: gradeId, enabled: true, settings: { kind: 'grade', hue: 0, saturation: 1, brightness: 1, contrast: 1 },
+    keys: [{ property: 'brightness', timeMs: 0, value: 1, interpolation: 'linear' },
+      { property: 'brightness', timeMs: 1000, value: 2, interpolation: 'linear' }],
+  }] });
+  const editor = new EditorProjectStore();
+  editor.open('/tmp/held-adjustment.pandastage', adjustment.project);
+  const readAdjustment = async (project: typeof heldBase, time: number) => {
+    const evaluatedShot = evaluateFormalExportFrame(project, project.shots[0]!, time, []).evaluatedShot;
+    const canvas = await new Promise<HTMLCanvasElement>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
+      project={project} stageSize={{ width: 100, height: 100 }} evaluatedShot={evaluatedShot} caption={null}
+      assetUrls={doorUrls} drawMode="explicit-sync" showStageLabel={false} onError={reject}
+      renderToken={'held-adjustment-' + ++captureIndex} onReady={ready => resolve(captureExportStageCanvas(ready).canvas)} />)));
+    const context = canvas.getContext('2d')!;
+    return { target: [...context.getImageData(30, 30, 1, 1).data],
+      unrelated: [...context.getImageData(70, 30, 1, 1).data], png: canvas.toDataURL('image/png') };
+  };
+  const firstRevision = editor.getSnapshot()!.project;
+  const originalGrade = await readAdjustment(firstRevision, 0);
+  const middleGrade = await readAdjustment(firstRevision, 500);
+  const coldMiddle = await readAdjustment(ProjectSchema.parse(JSON.parse(JSON.stringify(firstRevision))), 500);
+  editor.updateProject(editLayerEffectStack(firstRevision, shotId, [adjustment.layer.id], {
+    kind: 'key.set', effectId: gradeId, key: { property: 'brightness', timeMs: 1000, value: 3, interpolation: 'linear' },
+  }), 'Edit adjustment grade');
+  const changedRevision = editor.getSnapshot()!.project;
+  const changedGrade = await readAdjustment(changedRevision, 500);
+  const coldChanged = await readAdjustment(ProjectSchema.parse(JSON.parse(JSON.stringify(changedRevision))), 500);
+  if (!editor.undo()) throw Error('Expected native adjustment undo.');
+  const undoneGrade = await readAdjustment(editor.getSnapshot()!.project, 500);
+  if (!editor.redo()) throw Error('Expected native adjustment redo.');
+  const redoneGrade = await readAdjustment(editor.getSnapshot()!.project, 500);
+  editor.open('/tmp/reopened-held-adjustment.pandastage', ProjectSchema.parse(JSON.parse(JSON.stringify(editor.getSnapshot()!.project))));
+  const reopenedGrade = await readAdjustment(editor.getSnapshot()!.project, 500);
+  const adjustmentRevision = { original: originalGrade.target, middle: middleGrade.target, changed: changedGrade.target,
+    sameCold: middleGrade.png === coldMiddle.png && changedGrade.png === coldChanged.png,
+    undo: undoneGrade.png === middleGrade.png, redo: redoneGrade.png === changedGrade.png,
+    reopen: reopenedGrade.png === changedGrade.png,
+    unrelated: [middleGrade, changedGrade, undoneGrade, redoneGrade, reopenedGrade].every(row =>
+      JSON.stringify(row.unrelated) === JSON.stringify(originalGrade.unrelated)) };
+  editor.clear();
   // Render the actual isolated actor through the normal StageRenderer,
   // crop only transparent author-space pixels, then paste at the recorded
   // stage coordinate and compare actual alpha and color bytes.
@@ -603,7 +654,7 @@ async function verify() {
           resolve({ count, same, blocked, width: box.width, height: box.height });
         } catch (error) { reject(error); }
       }} />)));
-  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, adjustmentRevision, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

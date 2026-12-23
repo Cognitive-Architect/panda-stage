@@ -78,3 +78,44 @@ export function readWaveMetadata(bytes: Uint8Array, fileLength = bytes.byteLengt
   return { channels, sampleRate, blockAlign, durationSeconds: dataBytes / blockAlign / sampleRate,
     formatCode, bitsPerSample, dataBytes, dataOffset, formatChunkEnd, canonicalPcmChunks };
 }
+
+/** A cumulative observation WAV must be a bit-exact prefix on the same
+ * 48 kHz sample clock, never another mix with different edge processing. */
+export function clipObservationPcmPrefix(bytes: Uint8Array, frameCount: number, fps: number, fullFrameCount?: number): Uint8Array {
+  const samples = frameCount * 48000 / fps;
+  const wave = readWaveMetadata(bytes);
+  if (!Number.isSafeInteger(samples) || samples <= 0 || !wave || wave.sampleRate !== 48000 ||
+      wave.formatCode !== 1 || wave.bitsPerSample !== 16 || wave.channels > 2 ||
+      wave.blockAlign !== wave.channels * 2 || wave.dataOffset === null) throw new Error('No exact PCM observation clock.');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // FFmpeg may include an INFO chunk. Require one complete format/data pair
+  // and an exact RIFF length; reject ambiguous or clipped data chunks.
+  let formats = 0, data = 0, offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const id = String.fromCharCode(...bytes.subarray(offset, offset + 4));
+    const size = view.getUint32(offset + 4, true);
+    if (id === 'fmt ') formats++;
+    if (id === 'data') data++;
+    offset += 8 + size + size % 2;
+  }
+  const count = samples * wave.blockAlign;
+  if (view.getUint32(4, true) + 8 !== bytes.length || offset !== bytes.length || formats !== 1 || data !== 1 ||
+      wave.dataOffset + wave.dataBytes > bytes.length || wave.dataBytes % wave.blockAlign !== 0 ||
+      count > wave.dataBytes || (fullFrameCount !== undefined && wave.dataBytes !== fullFrameCount * 48000 / fps * wave.blockAlign)) throw new Error('Incomplete observation PCM.');
+  const result = new Uint8Array(44 + count);
+  const header = new DataView(result.buffer);
+  for (const [index, name] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']] as const) {
+    for (let i = 0; i < name.length; i++) result[index + i] = name.charCodeAt(i);
+  }
+  header.setUint32(4, 36 + count, true);
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true);
+  header.setUint16(22, wave.channels, true);
+  header.setUint32(24, 48000, true);
+  header.setUint32(28, 48000 * wave.blockAlign, true);
+  header.setUint16(32, wave.blockAlign, true);
+  header.setUint16(34, 16, true);
+  header.setUint32(40, count, true);
+  result.set(bytes.subarray(wave.dataOffset, wave.dataOffset + count), 44);
+  return result;
+}

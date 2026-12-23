@@ -15,14 +15,16 @@ import type { Project } from '../models/project';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../layer-parent-space';
 import { applyCameraMotionPreset } from '../camera-motion-presets';
-import { setShotCameraMode } from '../shot-camera';
+import { planCharacterBodyPoseSnapshot } from '../services/CharacterBodyPoseService';
+import { TimelineEventBatchService } from '../services/TimelineEventBatchService';
+import { setShotCameraKey, setShotCameraMode } from '../shot-camera';
 import { AudioClipService } from '../services/AudioClipService';
 import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
 import { DialogueService } from '../services/DialogueService';
 import { bindEffectCue, generateLinkedBurst, setEffectMarker } from '../services/EffectCueService';
 import { LayerService } from '../services/LayerService';
 import { upsertMouthCueEventAtTime } from '../services/MouthCueEventService';
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { validatePresetApplication } from '../validators';
 
 type Receipt = { stepId: string; slot: string; kind: EnsembleRecipeStep['kind']; timeMs: number; status: 'applied' | 'skipped';
@@ -140,18 +142,64 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
     const timeMs = timeFor(step), slot = assigned.get(step.slot);
     const base = { stepId: step.id, slot: step.slot, kind: step.kind, timeMs };
     const skip = (reason: string) => receipts.set(step.id, { ...base, status: 'skipped', reason });
-    if (!slot?.layerId) { skip(`${slot?.label ?? step.slot} 缺少兼容图层。`); continue; }
+    if (!slot?.layerId && step.kind !== 'camera-key') { skip(`${slot?.label ?? step.slot} 缺少兼容图层。`); continue; }
     if (step.requires?.some(id => receipts.get(id)?.status !== 'applied')) { skip('显式前置步骤未完成。'); continue; }
     if (options.stepBindings?.[step.id] === null) { skip('本次明确跳过。'); continue; }
     const endMs = endFor(step);
     if (endMs > shot.durationMs || startMs + offsetFor(step) / tempo < 0)
       { skip('此步会超出镜头时间窗。'); continue; }
+    // Independent camera keys are shot-owned; no actor is needed.
+    if (step.kind === 'camera-key') {
+      const before = shots(draft, shotId);
+      try {
+        if (before.camera && before.camera.mode !== 'manual' && before.camera.mode !== 'static')
+          throw new Error('目标机位正在自动跟拍，请先选用独立手动机位。');
+        if (resolveTimelineFrameTime(timeMs, before.durationMs) !== timeMs)
+          throw new Error('目标时刻无法保持原生机位键帧格。');
+        if (before.camera?.mode === 'static' && before.camera.keys.length) throw new Error('目标含未启用的手动机位，请先确认其用途。');
+        if (before.camera?.keys.some(key => key.timeMs === timeMs))
+          throw new Error('目标帧已有独立机位键，未覆盖。');
+        draft = setShotCameraKey(draft, shotId, timeMs, { ...step.key,
+          centerX: step.key.centerX * project.width / step.sourceWidth,
+          centerY: step.key.centerY * project.height / step.sourceHeight });
+        receipts.set(step.id, { ...base, status: 'applied' });
+      } catch (error) { skip(error instanceof Error ? error.message : '无法写入独立机位键。'); }
+      continue;
+    }
+    if (!slot?.layerId) continue;
     const target = { shotId, layerId: slot.layerId, startMs: timeMs };
     const before = shots(draft, shotId);
     let next = draft;
     let alreadyLinked = false;
     try {
       switch (step.kind) {
+        case 'pause': {
+          const spacer = new TimelineEventBatchService();
+          const request = { shotId, atMs: timeMs, durationMs: endMs - timeMs,
+            layerIds: [slot.layerId], includeDialogueLane: false };
+          const checked = spacer.planInsertGap(draft, request);
+          if (checked.unsupported.length || checked.skipped.length || checked.needsShotExtension || !checked.changedCount)
+            throw new Error([...checked.unsupported.map(row => row.reason), ...checked.skipped.map(row => row.reason)].join('；') || '该演员此处没有可安全延后的独立内容，请选择实际动作前的停顿点。');
+          const movingIds = new Set(checked.eventIds);
+          if (before.effectCues?.some(cue => cue.eventIds.some(id => movingIds.has(id)) ||
+              cue.driver.kind === 'event' && movingIds.has(cue.driver.id)))
+            throw new Error('目标动作属于声画同步组，请先独立其时间再取停顿。');
+          next = spacer.applyInsertGap(draft, request, { extensionToMs: checked.extensionToMs });
+          break;
+        }
+        case 'pose': {
+          const actor = before.layers.find(layer => layer.id === slot.layerId)!;
+          if (actor.shotMotion?.tracks.some(({target, keys}) => keys.some(key => key.timeMs === timeMs) &&
+            (target.kind === 'character-part' && step.pose.parts.some(part => part.partId === target.partId) ||
+             target.kind === 'character-bone' && step.pose.bones?.some(bone => bone.boneId === target.boneId))))
+            throw new Error('目标帧已有身体姿势键，请选空闲帧。');
+          const planned = planCharacterBodyPoseSnapshot(draft, { ...target, timeMs, autoKey: true }, step.pose);
+          if (planned.missingPartIds.length || planned.missingBoneIds.length || planned.actionPartIds.length ||
+              planned.unrepresentablePartIds.length || planned.project === draft)
+            throw new Error('目标演员的姿势部件或骨骼不完全匹配，未修改已有表演。');
+          next = planned.project;
+          break;
+        }
         case 'preset': {
           const parameters = { ...step.parameters };
           if (step.relativeTarget && step.presetId === 'move-to') {
@@ -330,7 +378,9 @@ function applyNativeEnsembleRecipe(project: Project, raw: EnsembleRecipeRun) {
     catch (error) { warnings.push(`${marker.label}：${error instanceof Error ? error.message : '未绑定联动。'}`); }
   }
   const reference = ensemble.reference;
-  const partner = applied.length && reference?.primarySlot && applyEnsemblePartnerTargets(draft, shots(draft, shotId), reference, startMs, project.fps,
+  const partnerAllowed = ensemble.referenceTargets !== 'evidence-only' && (ensemble.referenceTargets !== 'motion-only' ||
+    applied.some(step => step.kind === 'action' || step.kind === 'preset'));
+  const partner = applied.length && reference?.primarySlot && partnerAllowed && applyEnsemblePartnerTargets(draft, shots(draft, shotId), reference, startMs, project.fps,
     tempo, spacing, assigned.get(reference.primarySlot)?.layerId, new Map(ensemble.roles.filter(role => role.kind === 'actor').map(role => [role.id, role.label])));
   return { project: applied.length ? (partner ? partner.project : draft) : project, slots,
     steps: ensemble.steps.flatMap(row => receipts.get(row.id) ?? []),

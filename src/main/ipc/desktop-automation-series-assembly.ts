@@ -28,7 +28,7 @@ export function savedAssemblyEvidence(project: Project, shot: Shot) {
     sharedScenes: project.sharedScenes?.filter(row => closure.sharedSceneIds?.includes(row.id)) });
 }
 
-async function matchesManagedBytes(root: string, asset: Asset) {
+export async function matchesManagedBytes(root: string, asset: Asset) {
   const abs = asset.sha256 && await resolveProjectAssetPath(root, asset.relativePath);
   if (!abs) return false;
   try {

@@ -1,3 +1,6 @@
+import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
+import { MuseReadingArchiveControl } from './MuseReadingArchiveControl';
+import { RecordingReviewControl } from './RecordingReviewControl';
 import { readMuseAdaptation } from '../../../domain/scene/museAdaptation';
 import { propertyOfType } from '../../../domain/actions/createPresetEvents';
 import { ScriptReworkScopeSchema } from '../../../domain/models/scriptRework';
@@ -11,6 +14,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { shotStore } from '../../stores/shotStore';
 import type { GenesisScriptActions } from './GenesisScriptContext';
+import { MuseRuleUpgradeControl } from './MuseRuleUpgradeControl';
 import { ScriptLineRevisionControl } from './ScriptLineRevisionControl';
 
 type Mapping = 'blocks' | 'dialogues' | 'performances';
@@ -26,9 +30,13 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   initialScript: string; back: () => void; done: () => void;
 }) {
   const [sourceText, setSourceText] = useState('');
+  const [sourceShotId, setSourceShotId] = useState('');
+  const [sourceDialogueId, setSourceDialogueId] = useState('');
+  const [sourceBindingIndex, setSourceBindingIndex] = useState('');
   const [script, setScript] = useState(initialScript);
   const [request, setRequest] = useState<GenesisScriptUpdateSelection>({ sourceId: '' });
   const [preview, setPreview] = useState<{ result: Preview; snapshot: EditorProjectSnapshot; script: string; author: string }>();
+  const [sourceRevisionMode, setSourceRevisionMode] = useState(false);
   const [scoped, setScoped] = useState(false);
   const [windowStart, setWindowStart] = useState('');
   const [windowEnd, setWindowEnd] = useState('');
@@ -43,7 +51,9 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
   const sources = snapshot.project.genesisScriptSources ?? [];
   const source = sources.find(row => row.id === request.sourceId);
   const evidence = source?.adaptation && readMuseAdaptation(snapshot.project,
-    { kind: 'script-source', sourceId: source.id, text: sourceText });
+    { kind: 'script-source', sourceId: source.id, text: sourceText.trim() || undefined,
+      shotId: sourceShotId || undefined, dialogueId: sourceDialogueId || undefined,
+      bindingIndex: sourceBindingIndex === '' ? undefined : Number(sourceBindingIndex) });
   const signature = JSON.stringify(request);
   const scope = request.scope;
   const scopedShot = snapshot.project.shots.find(shot => shot.id === scope?.shotIds?.[0]);
@@ -52,7 +62,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     source?.shots.find(row => row.shotId === scopedShot.id)?.performances) : [];
   const properties = [...new Set(['dialogue', 'camera', ...(scopedShot?.timelineEvents
     .filter(event => !activeLayerId || event.layerId === activeLayerId).map(event => propertyOfType(event.type)) ?? [])])];
-  const validScope = !scoped || ScriptReworkScopeSchema.safeParse(scope).success &&
+  const validScope = sourceRevisionMode ? !!request.sourceRevision : !scoped || ScriptReworkScopeSchema.safeParse(scope).success &&
     (!windowStart && !windowEnd || Boolean(scope?.window));
   const setScope = (next: GenesisScriptUpdateSelection['scope']) => {
     setRequest({ ...request, scope: next, selected: undefined }); scenePreviewStore.clear();
@@ -159,17 +169,56 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     <div className="auto-scene-toolbar">
       <button className="auto-scene-secondary-btn" type="button" onClick={back} disabled={busy}>返回生成新内容</button>
       <label>作品<select aria-label="选择已有剧本来源" value={request.sourceId} disabled={busy}
-        onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: event.target.value }); setWindowStart(''); setWindowEnd(''); setWithdrawal(undefined); setNotice(''); setSourceText(''); }}>
+        onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: event.target.value }); setSourceRevisionMode(false); setScoped(false); setWindowStart(''); setWindowEnd(''); setWithdrawal(undefined); setNotice(''); setSourceText(''); setSourceShotId(''); setSourceDialogueId(''); setSourceBindingIndex(''); }}>
         <option value="">选择此前生成的作品</option>
         {sources.map(item => <option value={item.id} key={item.id}>{item.name} · {item.shots.length} 镜头</option>)}
       </select></label>
     </div>
+    {source && <MuseRuleUpgradeControl key={`rules:${source.id}:${instanceId}`} snapshot={snapshot} source={source} disabled={disabled || busy} />}
     {source && <ScriptLineRevisionControl key={`${source.id}:${instanceId}`} snapshot={snapshot} sourceId={source.id} disabled={disabled || busy} onPreview={actions.preview} />}
+    {source?.adaptation && <label><input type="checkbox" checked={sourceRevisionMode} disabled={disabled || busy}
+      onChange={event => { setSourceRevisionMode(event.target.checked); setScoped(false); setRequest({ sourceId: source.id }); setPreview(undefined); scenePreviewStore.clear(); }} />按原著新版本返工</label>}
+    {source?.adaptation && sourceRevisionMode && <MuseSourceRevisionControl key={source.id + ':' + instanceId} snapshot={snapshot} source={source} disabled={disabled || busy}
+      value={request.sourceRevision} onChange={sourceRevision => { setRequest({ sourceId: source.id, sourceRevision }); setPreview(undefined); scenePreviewStore.clear(); }} />}
+    {source?.adaptation && <MuseReadingArchiveControl key={source.id + ':' + instanceId} snapshot={snapshot} source={source.adaptation} disabled={disabled || busy} />}
+    {source && <RecordingReviewControl key={`recording:${source.id}:${instanceId}`} snapshot={snapshot} source={source} disabled={disabled || busy} />}
     {evidence && <details>
       <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>
-      <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}，后文未知。</p>
+      <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}{evidence.readThrough.scene && ' / ' + evidence.readThrough.scene}（位置 {evidence.readThrough.end}），后文未知。</p>
+      <label>回查具体镜头<select value={sourceShotId} disabled={disabled || busy} onChange={event => {
+        setSourceShotId(event.target.value); setSourceDialogueId(''); setSourceBindingIndex(''); setSourceText('');
+      }}><option value="">所有已绑定镜头</option>
+        {source?.shots.map(row => <option key={row.shotId} value={row.shotId}>{row.name}</option>)}
+      </select></label>
+      {sourceShotId && <><label>回查具体台词<select value={sourceDialogueId} disabled={disabled || busy} onChange={event => {
+        setSourceDialogueId(event.target.value); setSourceBindingIndex(''); setSourceText('');
+      }}><option value="">镜头级及全部台词</option>
+        {source?.shots.find(row => row.shotId === sourceShotId)?.dialogues.map((row, index) => <option key={row.dialogueId} value={row.dialogueId}>
+          {index + 1} · {snapshot.project.shots.find(shot => shot.id === sourceShotId)?.dialogues.find(line => line.id === row.dialogueId)?.text ?? row.text}
+        </option>)}
+      </select></label>
+      <label>回查删去的动作或内容<select value={sourceBindingIndex} disabled={disabled || busy} onChange={event => {
+        setSourceBindingIndex(event.target.value); setSourceDialogueId(''); setSourceText('');
+      }}><option value="">全部删改原因</option>
+        {source?.adaptationBindings?.flatMap(binding => {
+          const link = source.adaptation?.links[binding.index];
+          return binding.shotId === sourceShotId && link?.action === 'omit' ? [<option key={binding.index} value={binding.index}>
+            {link.actionOutcome?.label ?? link.reason}
+          </option>] : [];
+        })}
+      </select></label></>}
+      {sourceShotId && !evidence.excerpts.length && <p>当前精确对象没有匹配的原著依据，未扩大查询范围。</p>}
       <label>查原句或证词<input value={sourceText} maxLength={120}
         onChange={event => setSourceText(event.target.value)} /></label>
+      {!!evidence.effectiveEvidence?.length && <section aria-label="当前绑定有效原著依据">
+        <p>当前绑定用的原著版本及依据（与下方初始留存分别查看）：</p>
+        <ul>{evidence.effectiveEvidence.map(row => <li key={row.bindingIndex + ':' + row.sourceKey}>
+          <strong>版本 {row.sourceVersion} · {row.sourceKey}</strong> · {row.state === 'replacement' ? '已采纳替换摘录' :
+            row.state === 'retained' ? '沿用初始摘录' : row.state === 'removed' ? '本版本已移除，不能当作现行原文' : '现行依据不可核对'}
+          {'excerpt' in row && row.excerpt && <p>{row.excerpt.at.chapter} · {row.excerpt.at.start}–{row.excerpt.at.end}：{row.excerpt.text}</p>}
+        </li>)}</ul>
+        <p>以下是初始留存版本 {evidence.version} 的原文和当时记录的判断，不等于当前有效版本。</p>
+      </section>}
       <ul className="auto-scene-issues">
         {evidence.excerpts.map(row => <li key={row.key}>
           <strong>{[row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' / ')}</strong>
@@ -177,6 +226,11 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
           <ul>{evidence.claims.filter(claim => claim.sourceKeys.includes(row.key)).map(claim => <li key={claim.key}>
             {({ fact: '原著事实', testimony: '人物说法', inference: '推断', adaptation: '改编新增', alias: '别名' })[claim.kind]}
             {claim.speaker && ' · ' + claim.speaker}：{claim.text}
+            {claim.story ? <span> · 剧情时点 {claim.story.at} · 对象 {claim.subject && claim.subject !== claim.story.subjectId ? claim.subject + '（' + claim.story.subjectId + '）' : claim.story.subjectId}
+              {claim.story.speakerId && ' · 发言者身份 ' + claim.story.speakerId}
+              {claim.story.relatedIds?.length ? ' · 关联身份 ' + claim.story.relatedIds.join('、') : ''}
+              {claim.story.threadId && ' · 证据组 ' + claim.story.threadId + '（并列说法，未判定真伪）'}
+            </span> : <span> · 剧情时点未知</span>}
           </li>)}</ul>
           {evidence.bindings.filter(binding => binding.sourceKeys.includes(row.key)).map((binding, index) => {
             const shot = snapshot.project.shots.find(item => item.id === binding.shotId);
@@ -192,9 +246,9 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
         clue.channels.filter(channel => channel.coverage === 'unknown').length} 个。</p>)}
     </details>}
     <textarea aria-label="更新后的剧本" className="auto-scene-input" rows={8} value={script}
-      onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId, scope: request.scope }); setScript(event.target.value); } }}
+      onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId, scope: request.scope, sourceRevision: request.sourceRevision }); setScript(event.target.value); } }}
       readOnly={busy || disabled} />
-    {source && <label><input type="checkbox" checked={scoped} disabled={disabled || busy}
+    {source && !sourceRevisionMode && <label><input type="checkbox" checked={scoped} disabled={disabled || busy}
       onChange={event => { setScoped(event.target.checked); setScope(undefined); setWindowStart(''); setWindowEnd(''); }}
     />仅返工指定范围</label>}
     {source && scoped && <fieldset disabled={disabled || busy}>
@@ -246,7 +300,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
       <button type="button" className="auto-scene-primary-btn" onClick={() => void commit()}
         disabled={disabled || busy || stale || !result?.update?.changed}>确认选中的更新</button>
     </div>
-    {source && <label><input type="checkbox" disabled={busy || disabled}
+    {source && !sourceRevisionMode && <label><input type="checkbox" disabled={busy || disabled}
       checked={request.reestimateDialogueTiming ?? false}
       onChange={event => { setRequest({ ...request, reestimateDialogueTiming: event.target.checked }); scenePreviewStore.clear(); }}
     />重估未配音的自动对白时长</label>}
@@ -274,10 +328,10 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
               else entries[key.key] = value === 'new' ? null : value;
               setRequest({ ...request, [key.type]: entries, selected: undefined }); scenePreviewStore.clear();
             }}>
-            <option value="">保留，待指定</option>{!scoped && <option value="new">新增</option>}
+            <option value="">保留，待指定</option>{!scoped && !sourceRevisionMode && <option value="new">新增</option>}
             {options.map(item => <option value={item.id} key={item.id}>{item.label}</option>)}
           </select>}
-          {!scoped && removalId && (row.status === 'remove-candidate' || row.status === 'remove') && <label><input type="checkbox"
+          {!scoped && !sourceRevisionMode && removalId && (row.status === 'remove-candidate' || row.status === 'remove') && <label><input type="checkbox"
             checked={request.removals?.includes(removalId) ?? false} disabled={busy}
             onChange={event => {
               setRequest({ ...request, selected: undefined, removals: event.target.checked

@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { defaultLayerVisualEffects } from '../../src/domain/models/layerVisualEffects';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -7,8 +8,7 @@ import { buildProject, IDS } from './domain/testProject';
 
 const sessionId = '72300000-0000-4000-8000-000000000001';
 afterEach(() => editorProjectStore.clear());
-function setup() {
-  const project = buildProject();
+function setup(project = buildProject()) {
   editorProjectStore.open('C:/temp/visual-contract.pandastage', project);
   const session = { sessionId, instanceId: editorProjectStore.getProjectInstanceId()!, projectId: project.id };
   const execute = (command: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
@@ -18,7 +18,7 @@ function setup() {
     execute({ name: 'layer.visual.edit', session, expectedRevision, shotId: IDS.shot, layerId, edit });
   const query = (layerId: string, timeMs?: number) =>
     execute({ name: 'query', target: { kind: 'layer-visual', shotId: IDS.shot, layerId, timeMs } });
-  return { run, query };
+  return { run, query, execute, session };
 }
 
 it('uses the real coverage graph and formal effect/depth projection for an explicit layer', () => {
@@ -97,4 +97,68 @@ it('configures or disables one live contact controller without baking the layer 
   expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: { activeIds: [id], contactId: id } } } });
   expect(run(IDS.layerChar, { kind: 'motion.controllers', controllers: [{ ...controller, enabled: false }] })).toMatchObject({ ok: true });
   expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { proceduralMotion: null } } });
+});
+
+it('reports actual object restrictions separately without blocking other legal appearance operations', () => {
+  const { run, query } = setup();
+  const before = editorProjectStore.getSnapshot()!;
+  expect(query(IDS.layerBg, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: false, reason: expect.stringContaining('背景') },
+    coverageMask: { create: { available: false }, clear: { available: false } },
+  } } });
+  expect(query(IDS.layerChar, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: false, reason: expect.stringContaining('仅普通位图') },
+    coverageMask: { create: { available: true }, clear: { available: true } },
+  } } });
+  expect(query(IDS.layerAsset, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: true }, coverageMask: { create: { available: true }, clear: { available: true } },
+  } } });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] })).toMatchObject({ ok: true });
+  expect(query(IDS.layerChar, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    coverageMask: { create: { available: false, reason: expect.stringContaining('其他遮罩覆盖') }, clear: { available: true } },
+  } } });
+});
+
+it('reports final-shot authoring restrictions without suggesting a preview is a writable edit', () => {
+  const { run, query } = setup(editShotApproval(buildProject(), IDS.shot, 'finalize'));
+  const before = editorProjectStore.getSnapshot()!;
+  expect(query(IDS.layerAsset, 0)).toMatchObject({ ok: true, data: { capabilities: {
+    warp: { available: false, reason: expect.stringContaining('定稿') },
+    coverageMask: { create: { available: false, reason: expect.stringContaining('定稿') }, clear: { available: false } },
+  } } });
+  expect(run(IDS.layerAsset, { kind: 'warp.bind', timeMs: 0 })).toMatchObject({ ok: false });
+  expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] })).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('reads the native ordered adjustment values immediately after keyed edit, undo and reopened project', () => {
+  const { execute, query, session } = setup();
+  const effectId = '72300000-0000-4000-8000-000000000006';
+  const create = execute({ name: 'effects.adjustment.set', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    shotId: IDS.shot, title: 'Prop grade', adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [IDS.layerAsset] } },
+    effectStack: [{ id: effectId, enabled: true, settings: { kind: 'grade', hue: 0, brightness: 1, saturation: 1, contrast: 1 },
+      keys: [{ property: 'brightness', timeMs: 0, value: 1, interpolation: 'linear' },
+        { property: 'brightness', timeMs: 1000, value: 2, interpolation: 'linear' }] }],
+  });
+  if (!create.ok) throw Error(create.message);
+  const sourceLayerId = create.data.layerId;
+  const read = (timeMs: number, brightness: number) => expect(query(IDS.layerAsset, timeMs)).toMatchObject({
+    ok: true, data: { timeMs, evaluated: { adjustmentCount: 1, adjustmentsTruncated: false,
+      adjustments: [{ sourceLayerId, effectCount: 1, effects: [{ id: effectId, settings: { kind: 'grade', brightness } }] }] } },
+  });
+  read(0, 1); read(500, 1.5);
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { adjustmentCount: 0, adjustments: [] } } });
+  expect(execute({ name: 'effects.stack.edit', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    shotId: IDS.shot, layerIds: [sourceLayerId], edit: { kind: 'key.set', effectId,
+      key: { property: 'brightness', timeMs: 1000, value: 3, interpolation: 'linear' } },
+  })).toMatchObject({ ok: true });
+  read(500, 2);
+  expect(editorProjectStore.undo()).toBe(true);
+  read(500, 1.5);
+  expect(editorProjectStore.redo()).toBe(true);
+  read(500, 2);
+  const reopened = JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project));
+  editorProjectStore.open('C:/temp/reopened-adjustment.pandastage', reopened);
+  read(500, 2); read(0, 1);
 });

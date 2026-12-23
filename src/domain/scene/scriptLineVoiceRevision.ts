@@ -7,13 +7,14 @@ import { stableReceiptJson } from './stable-receipt-json';
 
 export interface ScriptLineVoiceRevisionInput extends ScriptLineRevisionInput {
   assetId: string;
+  recordingStartMs?: number;
   sourceStartMs?: number;
   sourceEndMs?: number;
 }
 export type ScriptLineVoiceMode = 'keep' | 'adjust';
 type Timing = { startMs: number; endMs: number };
 const timeSpan = (row: Timing): Timing => ({ startMs: row.startMs, endMs: row.endMs });
-function overlapsNew(before: Timing, after: Timing, other: Timing) {
+export function overlapsNew(before: Timing, after: Timing, other: Timing) {
   const startMs = Math.max(after.startMs, other.startMs), endMs = Math.min(after.endMs, other.endMs);
   return endMs > startMs && (startMs < before.startMs || endMs > before.endMs);
 }
@@ -56,7 +57,8 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   if (![sourceStartMs, sourceEndMs].every(Number.isSafeInteger) || sourceStartMs < 0 || sourceEndMs <= sourceStartMs || sourceEndMs > asset.durationMs)
     throw new Error('录音裁切范围无效。');
   const oldTiming = timeSpan(line), oldRecording = oldClip ? timeSpan(oldClip) : { startMs: line.startMs, endMs: line.startMs };
-  const recordingTiming = { startMs: oldClip?.startMs ?? line.startMs, endMs: (oldClip?.startMs ?? line.startMs) + sourceEndMs - sourceStartMs };
+  const recordingStartMs = input.recordingStartMs ?? oldClip?.startMs ?? line.startMs;
+  const recordingTiming = { startMs: recordingStartMs, endMs: recordingStartMs + sourceEndMs - sourceStartMs };
   const fixedEnd = Math.max(line.endMs, oldRecording.endMs);
   const layer = resolveDialogueSpeakerLayer(shot, line);
   const mouth = isNarratorDialogue(line) || line.autoSpeechDisabled || line.speakerLayerId === null ? 'none' as const : !layer ? 'unresolved' as const :
@@ -64,11 +66,11 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   const common: string[] = [];
   if (revision.impact.blockedReason) common.push(revision.impact.blockedReason);
   if (mouth === 'unresolved') common.push('请先确认本句说话实例。');
-  if (line.endMs <= line.startMs || line.preparedAudio) common.push('请先完成本句排轴，保留待用录音。');
+  if (line.endMs <= line.startMs && input.recordingStartMs === undefined || line.preparedAudio) common.push('请先完成本句排轴，保留待用录音。');
   if (line.voiceSplice || (line.audioClipId && (!oldClip || oldClip.role !== 'dialogue')) || (oldClip && (oldClip.muted || oldClip.volume === 0 ||
     shot.dialogues.some(row => row.id !== dialogueId && row.audioClipId === oldClip.id)))) common.push('本句已有局部换录、共享或非可核对的原音，先在原对白工具处理。');
   if (oldClip?.assetId === asset.id) common.push('请选择另一份录音。');
-  if (recordingTiming.endMs > shot.durationMs) common.push('新录音超出镜头，不会延长镜头或移动其他镜头。');
+  if (!Number.isSafeInteger(recordingStartMs) || recordingStartMs < 0 || recordingTiming.endMs > shot.durationMs) common.push('新录音超出镜头，不会延长镜头或移动其他镜头。');
   const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shotId));
   const target = describeScriptLineVoiceTarget(project, shotId);
   if (target.occurrences.some(row => !row.matchesEditing)) {
@@ -89,15 +91,17 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     const conflictingAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id &&
       overlapsNew(oldRecording, recordingTiming, row)).map(row => ({ clipId: row.id, name: row.name, ...timeSpan(row) }));
     if (conflictingAudio.length) blockers.push('新录音会碰到其他对白音轨，不移动其他录音。');
-    const caption = { startMs: (line.subtitleWindow ?? oldTiming).startMs,
+    const caption = { startMs: input.recordingStartMs !== undefined && !line.subtitleWindow && mode === 'adjust' ? recordingStartMs : (line.subtitleWindow ?? oldTiming).startMs,
       endMs: line.subtitleWindow?.endMs ?? dialogueTiming.endMs };
     if (caption.startMs >= caption.endMs || caption.endMs > shot.durationMs) blockers.push('保留的字幕时段不再有效，请先调整字幕。');
     let candidate: Project | null = null;
     if (!blockers.length) {
       try {
         const dialogue = new DialogueService();
-        let next = dialogue.bindAudio(revision.project, { shotId, dialogueId, assetId: asset.id, sourceStartMs, sourceEndMs,
-          durationPolicy: mode, preserveClipSettings: true });
+        const arranged = line.endMs <= line.startMs && input.recordingStartMs !== undefined
+          ? dialogue.setTiming(revision.project, { shotId, dialogueId, ...recordingTiming }) : revision.project;
+        let next = dialogue.bindAudio(arranged, { shotId, dialogueId, assetId: asset.id, sourceStartMs, sourceEndMs,
+          recordingStartMs: input.recordingStartMs, durationPolicy: mode, preserveClipSettings: true });
         let after = getShot(next, shotId), changed = getLine(after, dialogueId);
         // Keep the authored subtitle opening (or its explicitly independent
         // range). The optional verified actual-onset step follows later.

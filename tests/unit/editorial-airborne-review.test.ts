@@ -1,5 +1,10 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ProjectService } from '../../src/main/services/ProjectService';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { animationTargetIdentity } from '../../src/domain/models/animationCore';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
@@ -8,10 +13,11 @@ import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeSe
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { EditorialReviewClueSchema } from '../../src/shared/rehearsal-observation-audit';
-import { editorialReviewPosition, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview } from '../../src/shared/rehearsal-editorial-observation';
+import { captureDirectorReviewLocations, directorReviewOccurrences, editorialReviewPosition, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview, saveIntentionalAirborne } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject, IDS } from './domain/testProject';
+import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
 
-it('reports an authored airborne window only on the exact actor, event and occurrence, following native retime', () => {
+it('reports an authored airborne window only on the exact actor, event and occurrence, following native retime', async () => {
   const base = buildProject(), sequenceId = randomUUID(), opening = randomUUID(), repeated = randomUUID();
   const eventId = randomUUID(), otherActor = randomUUID(), wave = randomUUID(), call = randomUUID(), locked = randomUUID();
   const from = frameTimeMs(12), to = frameTimeMs(22);
@@ -30,7 +36,10 @@ it('reports an authored airborne window only on the exact actor, event and occur
   const bound = bindEffectCue(project, IDS.shot, { name: '惊跳', driver: { kind: 'event', id: eventId, edge: 'start' },
     audioClipIds: [call, locked], lockedAudioClipIds: [locked], eventIds: [], layerIds: [] });
   const editor = new EditorProjectStore();
-  editor.open('airborne-test.pandastage', bound.project);
+  const folder = await mkdtemp(path.join(tmpdir(), 'airborne-declaration-'));
+  const projects = new ProjectService();
+  const opened = await projects.createAt(folder, '惊跳原生工程', { name: '惊跳原生工程' });
+  editor.open(opened.projectRoot, { ...bound.project, id: opened.project.id });
   try {
     const frameStatus = (frame: number, layerId: string = IDS.layerChar, occurrenceId = opening) => {
       const clue = EditorialReviewClueSchema.parse({ occurrenceId, frame, category: 'timing', expectation: '角色故意腾空',
@@ -44,20 +53,59 @@ it('reports an authored airborne window only on the exact actor, event and occur
     expect(frameStatus(12, otherActor)?.technique?.status).toBe('unavailable');
     expect(frameStatus(60)).toBeUndefined(); // repeated source Shot is not the original occurrence
     expect(frameStatus(60, IDS.layerChar, repeated)?.technique?.status).toBe('declared-in-window');
+    const declaration = EditorialReviewClueSchema.parse({ occurrenceId: opening, frame: 12, category: 'timing',
+      expectation: '故意腾空', note: '只指定当前出镜与事件', layerId: IDS.layerChar, source: { kind: 'timeline-event', id: eventId },
+      technique: { kind: 'intentional-airborne', startOffsetMs: 0, endOffsetMs: 125 } });
+    const recorded = saveIntentionalAirborne(editor.getSnapshot()!.project, sequenceId, IDS.shot, declaration, null);
+    editor.editProject(() => recorded, '保存明确腾空意图');
+    const savedStatus = (frame: number, occurrenceId = opening, layerId: string = IDS.layerChar) =>
+      editorialReviewPosition(editorialView(editor.getSnapshot()!.project, sequenceId), IDS.shot,
+        { ...declaration, occurrenceId, layerId, frame, technique: undefined });
+    expect(savedStatus(12)?.technique).toMatchObject({ recorded: true, status: 'declared-in-window' });
+    expect(savedStatus(60, repeated)?.technique).toBeUndefined();
+    expect(savedStatus(12, opening, otherActor)?.technique).toBeUndefined();
     const plan = planEffectCueRetime(editor.getSnapshot()!.project, IDS.shot, bound.cue.id, to);
     expect(plan.receipt.changed).toBe(true);
     editor.editProject(() => plan.project, '移动十帧');
     expect(frameStatus(12)?.technique?.status).toBe('outside-window');
     expect(frameStatus(23)?.technique?.status).toBe('declared-in-window');
     expect(editor.getSnapshot()?.project.shots[0]?.audioClips).toMatchObject([{ id: call, startMs: to }, { id: locked, startMs: from }]);
-    const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editor.getSnapshot()!.project)));
+    expect(savedStatus(12)?.technique?.status).toBe('outside-window');
+    expect(savedStatus(23)?.technique).toMatchObject({ recorded: true, status: 'declared-in-window' });
+    const saved = (await projects.save(opened.projectRoot, editor.getSnapshot()!.project)).project;
     expect(editor.undo()).toBe(true);
     expect(frameStatus(12)?.technique?.status).toBe('declared-in-window');
-    editor.open('airborne-test.pandastage', saved);
+    expect(savedStatus(12)?.technique?.status).toBe('declared-in-window');
+    expect(editor.undo()).toBe(true);
+    expect(savedStatus(12)?.technique).toBeUndefined();
+    editor.open(opened.projectRoot, (await projects.openReadOnly(opened.projectRoot)).project);
+    expect(editor.getSnapshot()!.project).toEqual(saved);
+    expect(savedStatus(23)?.technique).toMatchObject({ recorded: true, status: 'declared-in-window' });
+    expect(savedStatus(26)?.technique?.status).toBe('outside-window');
+    const missing = { ...saved, shots: saved.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.filter(row => row.id !== eventId) })) };
+    const check = { ...declaration, frame: 23, technique: undefined };
+    expect(editorialReviewPosition(editorialView(missing, sequenceId), IDS.shot, check)?.technique)
+      .toMatchObject({ recorded: true, status: 'unavailable' });
+    const replacementCharacter = randomUUID();
+    const changedActor = { ...saved, characters: [...saved.characters, { ...saved.characters[0]!, id: replacementCharacter }],
+      shots: saved.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerChar && layer.source.kind === 'character'
+        ? { ...layer, source: { ...layer.source, characterId: replacementCharacter } } : layer) })) };
+    expect(editorialReviewPosition(editorialView(changedActor, sequenceId), IDS.shot, check)?.technique)
+      .toMatchObject({ recorded: true, status: 'unavailable' });
+    const changedEvent = { ...saved, shots: saved.shots.map(shot => ({ ...shot, timelineEvents: shot.timelineEvents.map(event =>
+      event.id === eventId && event.type === 'move' ? { ...event, to: { x: 900, y: 100 } } : event) })) };
+    expect(editorialReviewPosition(editorialView(changedEvent, sequenceId), IDS.shot, check)?.technique)
+      .toMatchObject({ recorded: true, status: 'unavailable' });
+    const alternate = randomUUID();
+    const changedTake = { ...saved, shotTakes: [{ shotId: IDS.shot, activeId: alternate,
+      takes: [{ id: alternate, name: '新的演法', overrides: [] }] }] };
+    expect(editorialReviewPosition(editorialView(changedTake, sequenceId), IDS.shot, check)?.technique)
+      .toMatchObject({ recorded: true, status: 'unavailable' });
     expect(frameStatus(12)?.technique?.status).toBe('outside-window');
     expect(frameStatus(23)?.technique?.status).toBe('declared-in-window');
   } finally {
     editor.clear();
+    await rm(folder, { recursive: true, force: true });
   }
 });
 
@@ -151,4 +199,101 @@ it('offers only a real current frame for the same authored key and explicitly di
   expect(liveDirectorKeyOccurrences({ ...authored, shotTakes: [] }, exact)).toMatchObject([
     { clue: { occurrenceId: first }, takeId: null },
   ]);
+});
+
+it('captures one expressly chosen appearance and joins plot/event/actor/frame without names or repeat inference', () => {
+  const base = buildProject();
+  const [sequenceId, first, repeated, eventId, sameNameEvent, sameActorId, overlappingEvent] = Array.from({ length: 7 }, () => randomUUID());
+  const key = { shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 500,
+    track: animationTargetIdentity({ kind: 'layer', layerId: IDS.layerChar }) + '/transform.offsetX' };
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '两次同镜头', occurrences: [first, repeated].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 })) }],
+    shots: base.shots.map(shot => ({ ...shot, layers: [...shot.layers.map(layer => layer.id !== IDS.layerChar ? layer : {
+      ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: IDS.layerChar }, property: 'transform.offsetX',
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 40, interpolationToNext: 'linear' }] }] },
+    }), { ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: sameActorId, zIndex: 9 }],
+      timelineEvents: [eventId, sameNameEvent, overlappingEvent].map((id, i) => ({ id, type: 'move', layerId: i === 1 ? sameActorId : IDS.layerChar,
+        startMs: 500, endMs: 750, from: { x: 400, y: 300 }, to: { x: 600, y: 400 }, easing: 'linear' })) })),
+  });
+  const recorded = captureDirectorReviewLocations(project, [key], { shotId: IDS.shot, sequenceId: sequenceId!, occurrenceId: repeated! });
+  expect(recorded).toMatchObject([{ occurrenceId: repeated, frame: 60, contextEventIds: [eventId, overlappingEvent] }]);
+  const actual = directorReviewOccurrences(project, key, recorded[0]!);
+  expect(actual).toMatchObject([{ clue: { occurrenceId: repeated, frame: 60 }, entries: [
+    { kind: 'plot' }, { kind: 'character' }, { kind: 'event', source: { id: eventId } }, { kind: 'event', source: { id: overlappingEvent } }, { kind: 'frame' },
+  ] }]);
+  expect(actual[0]!.entries!.filter(entry => entry.kind === 'event').map(entry => entry.label)).toEqual([expect.stringContaining(eventId!), expect.stringContaining(overlappingEvent!)]);
+  expect(directorReviewOccurrences(project, key)).toHaveLength(2); // legacy current-only choice
+  const removed = ProjectSchema.parse({ ...project, editorialSequences: [{ ...project.editorialSequences![0],
+    occurrences: project.editorialSequences![0]!.occurrences.filter(row => row.id !== repeated) }] });
+  expect(directorReviewOccurrences(removed, key, recorded[0]!)).toEqual([]);
+});
+
+it('qualifies an instance-private rig key and refuses the same parked key under a rigless effective appearance', () => {
+  const fixture = buildBoneFixture();
+  const actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
+  const [sequenceId, occurrenceId, privatePart, privateBone] = Array.from({ length: 4 }, () => randomUUID());
+  const part = { ...actor.parts[0]!, partId: privatePart! };
+  const rig = { parts: [...actor.parts, part], bones: [{ id: privateBone!, partId: privatePart!,
+    name: '私有小腿', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } }],
+    sourceRootTransform: actor.sourceRootTransform };
+  const targets = [
+    { kind: 'character-bone' as const, layerId: fixture.layerId, boneId: privateBone! },
+    { kind: 'character-part' as const, layerId: fixture.layerId, partId: privatePart! },
+  ];
+  const property = 'transform.rotationDeg' as const;
+  const borrowed = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '私有补件', occurrences: [
+      { id: occurrenceId, shotId: fixture.shotId, sourceInMs: 0, sourceOutMs: 2000 },
+    ] }], shots: fixture.project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id !== fixture.layerId ? layer : {
+      ...layer, characterAppearance: { rig },
+    }) })) });
+  const clip = createCharacterPartAnimationClip(borrowed, fixture.shotId, fixture.layerId);
+  const project = ProjectSchema.parse({ ...borrowed, shots: borrowed.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+    layer.id !== fixture.layerId ? layer : { ...layer, shotMotion: { ...clip, tracks: targets.map(target => ({ target, property, keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 40, interpolationToNext: 'linear' },
+    ] })) } }) })) });
+  const keys = targets.map(target => ({ shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 500,
+    track: animationTargetIdentity(target) + '/' + property }));
+  expect(actor.parts.some(row => row.partId === privatePart)).toBe(false);
+  expect(actor.bones?.some(row => row.id === privateBone)).not.toBe(true);
+  for (const key of keys) expect(liveDirectorKeyOccurrences(project, key)).toMatchObject([{ clue: { occurrenceId, frame: 12 } }]);
+  const rigless = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+    layer.id !== fixture.layerId ? layer : { ...layer, characterAppearance: { ...layer.characterAppearance,
+      rigless: { assetId: IDS.assetChar, framing: { width: 640, height: 640, scale: 1, offsetX: 0, offsetY: 0 } } } }) })) });
+  expect(rigless.shots[0]!.layers.find(row => row.id === fixture.layerId)?.shotMotion?.tracks).toHaveLength(2);
+  for (const key of keys) expect(liveDirectorKeyOccurrences(rigless, key)).toEqual([]);
+});
+
+it('never inherits saved airborne intent across same-ID action substitution or an edited action definition', () => {
+  const fixture = buildBoneFixture();
+  const { shotId, layerId, characterId } = fixture;
+  const sequenceId = randomUUID(), occurrenceId = randomUUID(), eventId = randomUUID();
+  const first = randomUUID(), second = randomUUID();
+  const action = (id: string, name: string, value: number) => ({
+    id, name, kind: 'layered', tracks: [{ partId: fixture.partIds[0], property: 'transform.rotationDeg',
+      keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value, interpolationToNext: 'linear' }] }],
+  });
+  const project = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '有意动作', occurrences: [{ id: occurrenceId, shotId, sourceInMs: 0, sourceOutMs: 2000 }] }],
+    characters: fixture.project.characters.map(row => row.id !== characterId ? row : {
+      ...row, actions: [action(first, '故意惊跳', 5), action(second, '无意腾空', 20)],
+    }),
+    shots: fixture.project.shots.map(row => row.id !== shotId ? row : { ...row,
+      timelineEvents: [...row.timelineEvents, { id: eventId, type: 'character-action', layerId, actionId: first, startMs: 500, endMs: 1000 }] }),
+  });
+  const clue = EditorialReviewClueSchema.parse({ occurrenceId, frame: 12, category: 'timing', expectation: '故意惊跳',
+    note: '固定指定动作', layerId, source: { kind: 'timeline-event', id: eventId }, technique: { kind: 'intentional-airborne' } });
+  const declared = saveIntentionalAirborne(project, sequenceId, shotId, clue, null);
+  const check = (candidate: typeof declared, frame = 12) => editorialReviewPosition(candidate, shotId, { ...clue, frame, technique: undefined })?.technique;
+  expect(check(declared)).toMatchObject({ recorded: true, status: 'declared-in-window' });
+  const retimed = ProjectSchema.parse({ ...declared, shots: declared.shots.map(row => ({ ...row,
+    timelineEvents: row.timelineEvents.map(event => event.id === eventId ? { ...event, startMs: 1000, endMs: 1500 } : event) })) });
+  expect(check(retimed, 24)).toMatchObject({ recorded: true, status: 'declared-in-window' });
+  const substituted = ProjectSchema.parse({ ...declared, shots: declared.shots.map(row => ({ ...row,
+    timelineEvents: row.timelineEvents.map(event => event.id === eventId ? { ...event, actionId: second } : event) })) });
+  expect(check(substituted)).toMatchObject({ recorded: true, status: 'unavailable' });
+  const actionEdited = ProjectSchema.parse({ ...declared, characters: declared.characters.map(row =>
+    row.id !== characterId ? row : { ...row, actions: [action(first, '故意惊跳', 30), action(second, '无意腾空', 20)] }) });
+  expect(check(actionEdited)).toMatchObject({ recorded: true, status: 'unavailable' });
 });

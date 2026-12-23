@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
-import { applyActionRecipe, ProjectSchema, saveActionRecipe } from '../../src/domain';
+import { expect, it, vi } from 'vitest';
+import { applyActionRecipe, ProjectSchema, saveActionRecipe, ShotService } from '../../src/domain';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesEpisodeSchema, SeriesResourceSchema, SeriesPerformanceHandoffPacketSchema, WorkbenchPerformanceRequestSchema, type DesktopSeriesCommand, type SeriesPerformanceSearchRow, type SeriesStyleSuggestion } from '../../src/shared/desktop-automation-series-api';
@@ -757,4 +757,525 @@ it('publishes only the reviewed range and permitted text to another episode, pre
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
+});
+
+it('selects exact scoped habits in story time, preserving other shots and reopening the same saved source', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-habits-'));
+  try {
+    const projects = new ProjectService();
+    const root = path.join(folder, 'source.pandastage');
+    const { actor, actionId, event, staged } = await stagePerformance(projects, root);
+    const otherRoot = path.join(folder, 'other.pandastage');
+    const other = await stagePerformance(projects, otherRoot);
+    const unplaced = Array.from({length: 25}, (_, index) => ({ ...other.actor, id: randomUUID(), name: '未出镜角色' + index, defaultVoiceProfileId: randomUUID(), actions: [] }));
+    const secondLayer = { ...other.staged.shots[0]!.layers.find(row => row.id === IDS.layerChar)!, id: randomUUID(), name: '同角色的第二次出场' };
+    other.staged = ProjectSchema.parse({ ...other.staged, characters: [...other.staged.characters, ...unplaced],
+      voiceProfiles: [...other.staged.voiceProfiles, ...unplaced.map(actor => ({
+        ...other.staged.voiceProfiles[0]!, id: actor.defaultVoiceProfileId, characterId: actor.id,
+      }))],
+      shots: other.staged.shots.map(shot => shot.id === IDS.shot ? { ...shot, layers: [...shot.layers, secondLayer] } : shot) });
+    await projects.save(otherRoot, other.staged);
+    const userData = path.join(folder, 'app');
+    let series = createDesktopAutomationSeries({ userData });
+    const send = (command: Spec) => series({ name: 'series.continuity', seriesId: 'habits', ...command });
+    const data = async (command: Spec) => {
+      const result = await send(command);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'first', projectId: staged.id, projectRoot: root,
+      label: '第一集', productionOrder: 1, story: { start: 0, end: 100 } } });
+    await data({ action: 'link-episode', episode: { episodeId: 'second', projectId: other.staged.id, projectRoot: otherRoot,
+      label: '第二集', productionOrder: 2, story: { start: 100, end: 200 } } });
+    // More than 24 known actors before the actual cast; only one bound
+    // identity is actually present, even though it has two appearances.
+    for (const [index, decoy] of unplaced.entries())
+      await data({ action: 'bind', binding: { episodeId: 'second', identityId: 'decoy-' + index,
+        kind: 'character', label: decoy.name, objectId: decoy.id } });
+    for (const [ep, id] of [['first', actor.id], ['second', other.actor.id]] as const)
+      await data({ action: 'bind', binding: { episodeId: ep, identityId: 'hero', kind: 'character', label: '主角', objectId: id } });
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+    await data({ action: 'save-resource', resource: { id: 'habit-source', episodeId: 'first', resourceId: actionId,
+      kind: 'character-action', status: 'unused-candidate', recordedBy: 'Director', suitability: '抱臂', selection } });
+    const proof = await data({ action: 'review-performance', resourceRecordId: 'habit-source' });
+    type Scope = import('../../src/shared/desktop-automation-series-api').SeriesHabitScope;
+    const make = (target: Scope['target'], start: number, end: number): Scope => ({ kind: 'habit', key: 'rest-hands', target, story: { start, end } });
+    const approve = (scope: Scope, note: string, usage: 'example'|'counterexample' = 'example') => data({
+      action: 'approve-resource', resourceRecordId: 'habit-source', expectedDefinitionHash: proof.definitionHash as string,
+      expectedPerformanceHash: proof.performanceHash as string, approval: { director: 'Director', scope, note,
+        performance: { ...selection, reasonAuthor: 'Director', conditions: '具体故事条件', usage } },
+    });
+    await approve(make({ kind: 'series' }, 0, 200), '通用');
+    await approve(make({ kind: 'character', identityId: 'hero' }, 0, 120), '旧习惯：抱臂');
+    await approve(make({ kind: 'character', identityId: 'hero' }, 120, 200), '新习惯：垂手');
+    await approve(make({ kind: 'work', episodeId: 'first' }, 0, 100), '本集');
+    const exception = make({ kind: 'shot', episodeId: 'first', shotId: IDS.shot }, 0, 100);
+    await approve(exception, '拿蛋糕', 'counterexample');
+    const query = (episodeId: string, storyTime: number) => data({ action: 'query', episodeId, openingShotId: IDS.shot,
+      storyTime, habitKey: 'rest-hands', recommendResources: true });
+    expect(await query('first', 50)).toMatchObject({ recommendations: [], habit: { status: 'exception',
+      candidates: [{ approval: { note: '拿蛋糕' } }], yielded: expect.arrayContaining([
+        expect.objectContaining({ recommendation: expect.objectContaining({ approval: expect.objectContaining({ note: '旧习惯：抱臂' }) }) }),
+      ]) } });
+    expect(await query('second', 120)).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '新习惯：垂手' } }] } });
+    const firstBytes = await readFile(path.join(root, 'project.json'));
+    const otherBytes = await readFile(path.join(otherRoot, 'project.json'));
+    const editorScope = { projectRoot: otherRoot, projectId: other.staged.id, revision: 3, openInstanceId: 9, episodeId: 'second' };
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => ({
+      project: other.staged, revision: 3, openInstanceId: 9, dirty: false,
+    }) });
+    expect(await query('second', 119)).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '旧习惯：抱臂' } }] } });
+    const workbench = WorkbenchPerformanceRequestSchema.parse({ editor: editorScope, command: {
+      name: 'series.continuity', seriesId: 'habits', action: 'query', episodeId: 'second',
+      openingShotId: IDS.shot, storyTime: 119, habitKey: 'rest-hands', recommendResources: true,
+    } });
+    expect(await series(workbench.command, workbench.editor)).toMatchObject({ ok: true, data: {
+      habit: { status: 'recommended', candidates: [{ approval: { note: '旧习惯：抱臂' } }] },
+    } });
+    let liveRevision = 3;
+    let changed = false;
+    const queryLive = () => data({ action: 'query', episodeId: 'second', openingShotId: IDS.shot,
+      storyTime: 119, habitKey: 'rest-hands',
+      openingSession: { sessionId: randomUUID(), projectId: other.staged.id, instanceId: 9, expectedRevision: 3 } });
+    // Source reads can yield while the user's editor or saved opening changes.
+    // A same-byte rewrite still changes the exact pinned opening file version.
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => ({
+      project: other.staged, revision: liveRevision, openInstanceId: 9, dirty: false,
+    }), projectService: { openReadOnly: async rootPath => {
+      if (!changed && rootPath === await realpath(root)) {
+        changed = true;
+        await writeFile(path.join(otherRoot, 'project.json'), otherBytes);
+      }
+      return projects.openReadOnly(rootPath);
+    } } });
+    expect(await queryLive()).toMatchObject({ habit: { status: 'opening-unverified', candidates: [] } });
+    expect(changed).toBe(true);
+    changed = false;
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => ({
+      project: other.staged, revision: liveRevision, openInstanceId: 9, dirty: false,
+    }), projectService: { openReadOnly: async rootPath => {
+      if (!changed && rootPath === await realpath(root)) { changed = true; liveRevision++; }
+      return projects.openReadOnly(rootPath);
+    } } });
+    expect(await queryLive()).toMatchObject({ habit: { status: 'opening-unverified', candidates: [] } });
+    expect(changed).toBe(true);
+    series = createDesktopAutomationSeries({ userData });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'habit-source', approvalScope: exception, performanceUsage: 'counterexample' });
+    expect(await query('first', 50)).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '本集' } }] } });
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(firstBytes);
+    expect(await readFile(path.join(otherRoot, 'project.json'))).toEqual(otherBytes);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('keeps suggestion conjectures inert, approves only reviewed local scope, explicitly activates and withdraws the same native habit', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-style-decisions-'));
+  try {
+    const projects = new ProjectService();
+    const userData = path.join(folder, 'app');
+    const stages = await Promise.all(['one','two','rush','counter','target','another'].map(async (id, index) => {
+      const root = path.join(folder, id + '.pandastage');
+      const stage = await stagePerformance(projects, root);
+      return { ...stage, id, root, productionOrder: index + 1, bytes: await readFile(path.join(root, 'project.json')) };
+    }));
+    const target = stages[4]!, editor = { project: target.staged, revision: 2, openInstanceId: 8, dirty: false };
+    const editorScope = { projectRoot: target.root, projectId: target.staged.id, revision: 2, openInstanceId: 8, episodeId: target.id };
+    const session = () => createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => editor });
+    let series = session();
+    const send = (command: Spec) => series({ name: 'series.continuity', seriesId: 'choices', ...command });
+    const data = async (command: Spec) => {
+      const result = await send(command);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const stage of stages) {
+      await data({ action: 'link-episode', episode: { episodeId: stage.id, projectId: stage.staged.id, projectRoot: stage.root,
+        label: stage.id, productionOrder: stage.productionOrder, story: { start: 0, end: 500 } } });
+    }
+    for (const stage of stages.slice(0, 4)) {
+      const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
+      await data({ action: 'save-resource', resource: { id: stage.id, episodeId: stage.id, resourceId: stage.actionId,
+        kind: 'character-action', status: 'unused-candidate', recordedBy: '导演', suitability: '停顿', selection } });
+      const proof = await data({ action: 'review-performance', resourceRecordId: stage.id });
+      await data({ action: 'approve-resource', resourceRecordId: stage.id, expectedDefinitionHash: proof.definitionHash as string,
+        expectedPerformanceHash: proof.performanceHash as string, approval: { director: '导演', scope: { kind: 'style', label: '慢揭晓' },
+          note: '原始理由 ' + stage.id, performance: { ...selection, reasonAuthor: stage.id === 'rush' ? '代拟者' : '导演',
+            conditions: '普通戏', usage: stage.id === 'counter' ? 'counterexample' : 'example',
+            styleChoice: { purpose: '揭晓', motive: stage.id === 'rush' ? 'constraint' : 'intentional' } } } });
+    }
+    const lookup = async () => {
+      const result = await data({ action: 'query', episodeId: 'target', recommendResources: true, recommendationStyle: '慢揭晓' });
+      return (result.styleSuggestions as SeriesStyleSuggestion[])[0]!;
+    };
+    const opening = (episodeId: string) => data({ action: 'query', episodeId, openingShotId: IDS.shot,
+      storyTime: 100, habitKey: '揭晓停顿', recommendResources: true });
+    const first = await lookup();
+    expect(first.examples.map(row => row.resourceRecordId)).toEqual(['one','two']);
+    expect(first.constraints.map(row => row.resourceRecordId)).toEqual(['rush']);
+    expect(first.counterexamples.map(row => row.resourceRecordId)).toEqual(['counter']);
+    expect(await opening('target')).toMatchObject({ habit: { status: 'no-applicable', candidates: [] } });
+    const draft = { action: 'decide-style-suggestion' as const, episodeId: 'target', recommendationStyle: '慢揭晓',
+      reviewToken: first.reviewToken, director: '导演本人', method: '等半拍再揭晓' };
+    const workbench = WorkbenchPerformanceRequestSchema.parse({ editor: editorScope, command: {
+      name: 'series.continuity', seriesId: 'choices', ...draft, decision: 'hold',
+    } });
+    const continuityFile = path.join(userData, 'creative-studio-continuity.json');
+    const continuityBefore = await readFile(continuityFile);
+    const handle = await open(continuityFile, 'r');
+    const prototype = Object.getPrototypeOf(handle) as { sync: (this: typeof handle) => Promise<void> };
+    const sync = prototype.sync;
+    await handle.close();
+    const atSync = async (change: () => void | Promise<void>) => {
+      let gated = 0;
+      const gate = vi.spyOn(prototype, 'sync').mockImplementation(async function (this: typeof handle) {
+        await sync.call(this);
+        const pending = (await readdir(userData)).filter(name => name.startsWith('.continuity-') && name.endsWith('.tmp'));
+        if (pending.length !== 1) return;
+        const [temporary, current] = await Promise.all([
+          stat(path.join(userData, pending[0]!), { bigint: true }), this.stat({ bigint: true }),
+        ]);
+        if (temporary.dev !== current.dev || temporary.ino !== current.ino) return;
+        gated++;
+        await change();
+      });
+      try {
+        expect(await series(workbench.command, workbench.editor)).toMatchObject({ ok: false });
+        expect(gated).toBe(1);
+        expect(await readFile(continuityFile)).toEqual(continuityBefore);
+      } finally { gate.mockRestore(); }
+    };
+    const source = stages[0]!;
+    await atSync(() => writeFile(path.join(source.root, 'project.json'), source.bytes));
+    await atSync(() => writeFile(path.join(target.root, 'project.json'), target.bytes));
+    await atSync(() => { editor.openInstanceId++; });
+    editor.openInstanceId = editorScope.openInstanceId;
+    expect(await series(workbench.command, workbench.editor)).toMatchObject({ ok: true, data: { status: 'held' } });
+    series = session();
+    const held = await lookup();
+    expect(held.disposition).toMatchObject({ state: 'held', method: '等半拍再揭晓' });
+    expect(await opening('target')).toMatchObject({ habit: { status: 'no-applicable', candidates: [] } });
+    expect(await send({ ...draft, decision: 'hold' })).toMatchObject({ ok: false });
+    const scope = { kind: 'habit' as const, key: '揭晓停顿', story: { start: 0, end: 500 },
+      target: { kind: 'work' as const, episodeId: 'target' } };
+    const local = { ...draft, expectedDispositionHash: held.dispositionHash, decision: 'local-approve' as const,
+      representativeResourceId: 'one', habitScope: scope };
+    expect(await send({ ...local, representativeResourceId: 'rush' })).toMatchObject({ ok: false });
+    expect(await send({ ...local, habitScope: { ...scope, target: {kind:'work', episodeId:'another'} } })).toMatchObject({ ok: false });
+    expect(await send(local)).toMatchObject({ ok: true, data: { status: 'local-approved' } });
+    expect(await opening('target')).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '等半拍再揭晓' } }] } });
+    expect(await opening('another')).toMatchObject({ habit: { status: 'no-applicable' } });
+    const approved = await lookup();
+    expect(approved.disposition).toMatchObject({ state: 'local-approved', examples: [{reason:'原始理由 one'}, {reason:'原始理由 two'}] });
+    expect(await send({ ...draft, expectedDispositionHash: approved.dispositionHash, decision: 'activate',
+      representativeResourceId: 'one', habitScope: { ...scope, target: {kind:'series'} } })).toMatchObject({ ok: true, data: { status:'activated' } });
+    expect(await opening('another')).toMatchObject({ habit: { status:'recommended', candidates: [{approval:{note:'等半拍再揭晓'}}] } });
+    const another = stages[5]!;
+    const priorShots = (await projects.openReadOnly(another.root)).project.shots;
+    const nextWork = new ShotService().create((await projects.openReadOnly(another.root)).project,
+      { name: '明确认可后新开镜头', durationMs: 900 });
+    await projects.save(another.root, nextWork);
+    const newShot = nextWork.shots.at(-1)!;
+    series = session();
+    expect(await data({ action: 'query', episodeId: another.id, openingShotId: newShot.id, storyTime: 100, habitKey: '揭晓停顿' }))
+      .toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note:'等半拍再揭晓' } }] } });
+    expect(await opening('target')).toMatchObject({ habit: { status:'recommended', candidates: [{approval:{scope:{target:{kind:'series'}}}}] } });
+    const activated = await lookup();
+    expect(activated.disposition?.state).toBe('activated');
+    expect(await send({ action:'withdraw-style-decision', episodeId:'target', decisionKey: activated.disposition!.key,
+      expectedReviewToken: activated.reviewToken, expectedDispositionHash: activated.dispositionHash! })).toMatchObject({ ok: true });
+    expect(await opening('another')).toMatchObject({ habit: { status:'no-applicable' } });
+    expect(await data({ action: 'query', episodeId: another.id, openingShotId: newShot.id, storyTime: 100, habitKey: '揭晓停顿' }))
+      .toMatchObject({ habit: { status: 'no-applicable' } });
+    expect(await lookup()).toBeUndefined();
+    expect((await projects.openReadOnly(another.root)).project.shots.slice(0, priorShots.length)).toEqual(priorShots);
+    expect((await projects.openReadOnly(another.root)).project.shots).toEqual(nextWork.shots);
+    for (const stage of stages.filter(stage => stage !== another)) expect(await readFile(path.join(stage.root, 'project.json'))).toEqual(stage.bytes);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('relinks retained approved prose to exact new positive and counter evidence without reviving borrowing or modifying saved projects', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-relink-method-'));
+  try {
+    const projects = new ProjectService(), userData = path.join(folder,'app');
+    const stages = await Promise.all(['old','positive','counter','alternate','target'].map(async (id, index) => {
+      const root=path.join(folder,id+'.pandastage'), stage=await stagePerformance(projects,root);
+      for(const asset of stage.staged.assets) await writeFile(path.join(root,asset.relativePath),stage.image);
+      return {...stage,id,root,order:index+1,bytes:await readFile(path.join(root,'project.json'))};
+    }));
+    const target=stages[4]!, live={project:target.staged,revision:3,openInstanceId:4,dirty:false};
+    const session=()=>createDesktopAutomationSeries({userData,readLiveOpeningSnapshot:()=>live});
+    let series=session();
+    const send=(command:Spec)=>series({name:'series.continuity',seriesId:'method',...command});
+    const data=async(command:Spec)=>{const result=await send(command);if(!result.ok)throw Error(result.message);return result.data;};
+    const scope={kind:'series' as const};
+    for(const stage of stages){await data({action:'link-episode',episode:{episodeId:stage.id,projectId:stage.staged.id,projectRoot:stage.root,label:stage.id,productionOrder:stage.order,story:{start:0,end:500}}});}
+    for(const stage of stages.slice(0,4)){
+      const selection={shotId:IDS.shot,layerId:IDS.layerChar,eventId:stage.event.id,startMs:100,endMs:300};
+      await data({action:'save-resource',resource:{id:stage.id,episodeId:stage.id,resourceId:stage.actionId,kind:'character-action',status:'unused-candidate',recordedBy:'导演',suitability:'停顿',selection}});
+      const proof=await data({action:'review-performance',resourceRecordId:stage.id});
+      await data({action:'approve-resource',resourceRecordId:stage.id,expectedDefinitionHash:proof.definitionHash as string,expectedPerformanceHash:proof.performanceHash as string,
+        approval:{director:'导演',scope,note:stage.id==='old'?'保留揭晓停顿':stage.id+'的独立原理由',performance:{...selection,reasonAuthor:'导演',conditions:stage.id==='counter'?'急事不适用':'普通戏',usage:stage.id==='counter'?'counterexample':'example'},
+          ...(stage.id==='old'&&{retainMethodText:true as const})}});
+    }
+    await rename(stages[0]!.root,path.join(folder,'missing-old.pandastage'));
+    const query=await data({action:'query',episodeId:'target',recommendResources:true,includeMethodReferences:true});
+    const method=(query.retainedMethods as {methodRef:string}[])[0]!;
+    expect(query.retainedMethods).toMatchObject([{text:'保留揭晓停顿',sourceEvidence:'unavailable',methodRef:expect.any(String)}]);
+    const base={episodeId:'target',resourceRecordId:'old',methodRef:method.methodRef};
+    const pick={...base,positiveId:'positive',counterexampleId:'counter'};
+    const inspect=()=>data({...base,action:'inspect-method-evidence'});
+    expect(await inspect()).toMatchObject({status:'unlinked'});
+    expect(await data({...pick,action:'preview-method-evidence',counterexampleId:'alternate'})).toMatchObject({status:'blocked'});
+    const preview=await data({...pick,action:'preview-method-evidence'});
+    expect(preview).toMatchObject({status:'review-ready',text:'保留揭晓停顿',evidence:[{status:'verified',conditions:'普通戏'},{status:'verified',conditions:'急事不适用'}]});
+    expect(await inspect()).toMatchObject({status:'unlinked'});
+    const confirm={...pick,action:'confirm-method-evidence' as const,expectedToken:preview.token as string,director:'作者亲自确认'};
+    const editorScope={projectRoot:target.root,projectId:target.staged.id,revision:live.revision,openInstanceId:live.openInstanceId,episodeId:'target'};
+    const workbench=WorkbenchPerformanceRequestSchema.parse({editor:editorScope,command:{name:'series.continuity',seriesId:'method',...confirm}});
+    const commitWorkbench=()=>series(workbench.command,workbench.editor);
+    expect(await series({name:'series.continuity',seriesId:'method',...confirm,episodeId:'old'},workbench.editor)).toMatchObject({ok:false});
+    const positive=stages[1]!, mediaFile=path.join(positive.root,positive.staged.assets.find(asset=>asset.id===IDS.assetChar)!.relativePath);
+    const originalMedia=await readFile(mediaFile);
+    await rm(mediaFile);
+    expect(await data(confirm)).toMatchObject({status:'blocked'});
+    expect(await inspect()).toMatchObject({status:'unlinked'});
+    await writeFile(mediaFile,originalMedia);
+    const continuity=path.join(userData,'creative-studio-continuity.json'), priorBytes=await readFile(continuity);
+    const handle=await open(continuity,'r'), prototype=Object.getPrototypeOf(handle) as {sync:(this:typeof handle)=>Promise<void>}, sync=prototype.sync;
+    await handle.close();
+    let gated=0;
+    const gate=vi.spyOn(prototype,'sync').mockImplementation(async function(this:typeof handle){
+      await sync.call(this);
+      const files=(await readdir(userData)).filter(name=>name.startsWith('.continuity-')&&name.endsWith('.tmp'));
+      if(files.length!==1)return;
+      const [pending,current]=await Promise.all([stat(path.join(userData,files[0]!),{bigint:true}),this.stat({bigint:true})]);
+      if(pending.dev===current.dev&&pending.ino===current.ino){gated++;await rm(mediaFile);}
+    });
+    try{expect(await commitWorkbench()).toMatchObject({ok:false});expect(gated).toBe(1);expect(await readFile(continuity)).toEqual(priorBytes);}finally{gate.mockRestore();await writeFile(mediaFile,originalMedia);}
+    expect(await commitWorkbench()).toMatchObject({ok:true,data:{status:'linked',affectsSavedProjects:false}});
+    series=session();
+    expect(await inspect()).toMatchObject({status:'linked',confirmedBy:'作者亲自确认',text:'保留揭晓停顿',evidence:[{status:'verified'},{status:'verified'}]});
+    const searched=await data({action:'search-performances',episodeId:'target',terms:['counter'],performanceUsage:'counterexample'});
+    expect(searched.rows).toHaveLength(1);
+    expect((searched.rows as SeriesPerformanceSearchRow[]).every(row=>!row.source?.borrowOccurrence)).toBe(true);
+    await data({action:'withdraw-approval',resourceRecordId:'positive',approvalScope:scope,performanceUsage:'example'});
+    const withdrawn=await inspect();
+    expect(withdrawn).toMatchObject({status:'linked',evidence:[{status:'withdrawn'}, {status:'verified'}]});
+    expect(JSON.stringify(withdrawn)).not.toContain('positive的独立原理由');
+    const alternate=await data({...pick,positiveId:'alternate',action:'preview-method-evidence'});
+    expect(alternate).toMatchObject({status:'review-ready',previous:['positive','counter']});
+    expect(await data({...confirm,positiveId:'alternate',expectedToken:alternate.token as string})).toMatchObject({status:'linked'});
+    await data({action:'withdraw-approval',resourceRecordId:'old',approvalScope:scope,performanceUsage:'example'});
+    expect(await inspect()).toMatchObject({status:'linked',text:'保留揭晓停顿'});
+    const removal=await data({action:'preview-performance-removal',resourceRecordId:'old'});
+    await data({action:'clear-performance-history',resourceRecordId:'old',expectedHistoryHash:removal.historyHash as string});
+    expect(await send({...base,action:'inspect-method-evidence'})).toMatchObject({ok:false});
+    expect(await data({action:'query',episodeId:'target',recommendResources:true})).toMatchObject({retainedMethods:[]});
+    expect((await readFile(continuity,'utf8')).includes(method.methodRef)).toBe(false);
+    for(const stage of stages.slice(1))expect(await readFile(path.join(stage.root,'project.json'))).toEqual(stage.bytes);
+    expect(await readFile(path.join(folder,'missing-old.pandastage','project.json'))).toEqual(stages[0]!.bytes);
+  }finally{await rm(folder,{recursive:true,force:true});}
+});
+
+it('does not treat a legacy dependency without an approved content digest as an exact handoff, even after same-path byte replacement', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-handoff-historical-digest-'));
+  try {
+    const projects = new ProjectService();
+    const hashedRoot = path.join(folder, 'hashed.pandastage'), legacyRoot = path.join(folder, 'legacy.pandastage'), targetRoot = path.join(folder, 'target.pandastage');
+    const hashed = await stagePerformance(projects, hashedRoot), legacy = await stagePerformance(projects, legacyRoot);
+    const legacyProject = ProjectSchema.parse({ ...legacy.staged, assets: legacy.staged.assets.map(asset => asset.id === IDS.assetChar
+      ? { ...asset, sha256: undefined } : asset) });
+    await projects.save(legacyRoot, legacyProject);
+    const target = await projects.create(targetRoot, { name: '接收分集' });
+    const receiver = ProjectSchema.parse({ ...hashed.staged, id: target.project.id });
+    await projects.save(targetRoot, receiver);
+    for (const [root, fixture] of [[hashedRoot, hashed], [legacyRoot, legacy]] as const) {
+      await mkdir(path.join(root, 'assets'), { recursive: true });
+      for (const asset of fixture.staged.assets) await writeFile(path.join(root, asset.relativePath), fixture.image);
+    }
+    const selectFlashback = vi.fn(async () => { throw Error('Unverified handoff must not open an import source'); });
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'),
+      readLiveOpeningSnapshot: () => ({ project: receiver, revision: 1, openInstanceId: 7, dirty: false }), selectFlashback });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const [index, episodeId, projectRoot, projectId, actorId] of [
+      [1, 'hashed', hashedRoot, hashed.staged.id, hashed.actor.id], [2, 'legacy', legacyRoot, legacy.staged.id, legacy.actor.id],
+      [3, 'target', targetRoot, receiver.id, hashed.actor.id],
+    ] as const) {
+      await data({ action: 'link-episode', episode: { episodeId, projectRoot, projectId, productionOrder: index, label: episodeId, story: { start: index * 1000, end: (index + 1) * 1000 } } });
+      await data({ action: 'bind', binding: { episodeId, identityId: 'same-actor', objectId: actorId, label: '同一角色', kind: 'character' } });
+    }
+    const packets = [];
+    for (const [episodeId, fixture] of [['hashed', hashed], ['legacy', legacy]] as const) {
+      const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: fixture.event.id, startMs: 100, endMs: 300 };
+      await data({ action: 'save-resource', resource: { id: episodeId, episodeId, kind: 'character-action', resourceId: fixture.actionId,
+        status: 'unused-candidate', recordedBy: 'Editor', suitability: '开门', selection } });
+      const proof = await data({ action: 'review-performance', resourceRecordId: episodeId });
+      await data({ action: 'approve-resource', resourceRecordId: episodeId, expectedDefinitionHash: String(proof.definitionHash), expectedPerformanceHash: String(proof.performanceHash),
+        approval: { scope: { kind: 'series' }, director: 'Director', note: '只用于交接', performance: { ...selection,
+          reasonAuthor: 'Director', purpose: '开门', conditions: '正常', comparisonId: 'same', usage: 'example' } } });
+      const prepared = await data({ action: 'prepare-performance-handoff', episodeId, resourceRecordIds: [episodeId], shareMetadata: true });
+      packets.push(SeriesPerformanceHandoffPacketSchema.parse(prepared.packet));
+    }
+    const packet = { ...packets[0]!, performances: packets.flatMap(item => item.performances) };
+    const legacyFile = path.join(legacyRoot, legacyProject.assets.find(asset => asset.id === IDS.assetChar)!.relativePath);
+    const projectFile = path.join(legacyRoot, 'project.json'), originalJson = await readFile(projectFile);
+    expect((await projects.openReadOnly(legacyRoot)).project.assets.find(asset => asset.id === IDS.assetChar)?.sha256).toBeUndefined();
+    const verify = async () => expect(await data({ action: 'preview-performance-handoff', episodeId: 'target', packet })).toMatchObject({
+      rows: [{ status: 'mapping-ready', resourceRecordId: 'hashed' }, { status: 'unverified-media', mediaIssues: [{ assetId: IDS.assetChar, health: 'unavailable', reasonCode: 'missing-historical-digest' }] }],
+      wroteProject: false,
+    });
+    await verify();
+    await writeFile(legacyFile, legacy.image.replace('rect', 'circle'));
+    await verify();
+    const ref = packet.performances[1]!;
+    const search = await data({ action: 'search-performances', episodeId: 'target', terms: ['开门'] });
+    const occurrence = (search.rows as SeriesPerformanceSearchRow[]).find(row => row.resourceRecordId === 'legacy')?.source?.borrowOccurrence;
+    expect(occurrence).toBeDefined();
+    expect(await series({ name: 'series.continuity', seriesId: 'series', action: 'prepare-flashback', episodeId: 'target',
+      occurrence: occurrence!, currentCharacterId: hashed.actor.id, handoffReference: ref })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(selectFlashback).not.toHaveBeenCalled();
+    expect(await readFile(projectFile)).toEqual(originalJson);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('searches every fully authorized dialogue in a saved range and retains late joint matches within the bounded evidence page', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-late-dialogue-'));
+  try {
+    const projects = new ProjectService(), root = path.join(folder, 'source.pandastage'), targetRoot = path.join(folder, 'target.pandastage');
+    const { actionId, event, staged } = await stagePerformance(projects, root);
+    const target = await projects.create(targetRoot, { name: '接收分集' });
+    const shot = staged.shots[0]!;
+    const line = (text: string, startMs: number, endMs: number) => ({ id: randomUUID(), text, startMs, endMs,
+      speakerType: 'narrator' as const, subtitleStyleId: shot.defaultSubtitleStyleId });
+    const dialogues = [line('不可泄露的半句之前', 95, 105),
+      ...Array.from({ length: 24 }, (_, index) => line('共有证据甲' + index, 110 + index * 7, 115 + index * 7)),
+      line('唯一深处台词乙', 300, 308), line('另一个晚到的台词乙', 310, 318),
+      line('不可泄露的半句之后', 390, 410)];
+    await projects.save(root, ProjectSchema.parse({ ...staged, shots: [{ ...shot, dialogues }] }));
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app') });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'source', projectRoot: root, projectId: staged.id, productionOrder: 1,
+      label: '原分集', story: { start: 0, end: 1000 } } });
+    await data({ action: 'link-episode', episode: { episodeId: 'target', projectRoot: targetRoot, projectId: target.project.id, productionOrder: 2,
+      label: '新分集', story: { start: 1000, end: 2000 } } });
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 400 };
+    await data({ action: 'save-resource', resource: { id: 'dialogue-range', episodeId: 'source', kind: 'character-action', resourceId: actionId,
+      status: 'unused-candidate', recordedBy: 'Editor', suitability: '开门', selection } });
+    const review = await data({ action: 'review-performance', resourceRecordId: 'dialogue-range' });
+    await data({ action: 'approve-resource', resourceRecordId: 'dialogue-range', expectedDefinitionHash: String(review.definitionHash),
+      expectedPerformanceHash: String(review.performanceHash), expectedSceneContextHash: String(review.sceneContextHash),
+      approval: { scope: { kind: 'series' }, director: 'Director', note: '导演理由丙', performance: { ...selection,
+        reasonAuthor: 'Director', purpose: '开门', conditions: '正常', comparisonId: 'scope', usage: 'example' } } });
+    const sourceJson = await readFile(path.join(root, 'project.json'));
+    const result = await data({ action: 'search-performances', episodeId: 'target', terms: ['共有证据甲', '唯一深处台词乙', '导演理由丙'] });
+    const rows = result.rows as SeriesPerformanceSearchRow[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ reason: '导演理由丙', source: { dialogueEvidenceOmitted: 2,
+      dialogueEvidence: expect.arrayContaining([{ text: '唯一深处台词乙', startMs: 300, endMs: 308 }]) } });
+    expect(rows[0]!.source?.dialogueEvidence).toHaveLength(24);
+    expect(JSON.stringify(rows)).not.toContain('不可泄露的半句');
+    expect(await data({ action: 'search-performances', episodeId: 'target', terms: ['不可泄露的半句'] })).toMatchObject({ rows: [] });
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(sourceJson);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('keeps historical style decisions retractable while revoked and excluded example details obey current authorization', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-style-history-scope-'));
+  try {
+    const projects = new ProjectService();
+    const stages = await Promise.all(['a', 'b', 'c', 'd', 'target'].map(async (episodeId, index) => {
+      const root = path.join(folder, episodeId + '.pandastage'), stage = await stagePerformance(projects, root);
+      return { ...stage, episodeId, root, index };
+    }));
+    const userData = path.join(folder, 'app');
+    let series = createDesktopAutomationSeries({ userData });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const stage of stages) await data({ action: 'link-episode', episode: { episodeId: stage.episodeId, projectRoot: stage.root,
+      projectId: stage.staged.id, productionOrder: stage.index + 1, label: stage.episodeId, story: { start: 0, end: 500 } } });
+    const scope = { kind: 'style' as const, label: '同一风格' };
+    for (const stage of stages.slice(0, 4)) {
+      const id = stage.episodeId, selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
+      await data({ action: 'save-resource', resource: { id, episodeId: id, resourceId: stage.actionId, kind: 'character-action',
+        recordedBy: '记录者', status: 'unused-candidate', suitability: '慢下来', selection } });
+      const review = await data({ action: 'review-performance', resourceRecordId: id });
+      await data({ action: 'approve-resource', resourceRecordId: id, expectedDefinitionHash: String(review.definitionHash), expectedPerformanceHash: String(review.performanceHash),
+        approval: { scope, director: '导演', note: '例片私有理由-' + id, ...(id === 'b' ? { retainMethodText: true as const } : {}),
+          performance: { ...selection, reasonAuthor: '私人署名-' + id, conditions: '普通戏', usage: 'example', styleChoice: { purpose: '揭晓', motive: 'intentional' } } } });
+    }
+    const query = () => data({ action: 'query', episodeId: 'target', recommendResources: true, recommendationStyle: scope.label });
+    const first = (await query()).styleSuggestions as SeriesStyleSuggestion[];
+    expect(first[0]?.examples).toHaveLength(4);
+    const habitScope = { kind: 'habit' as const, key: '本人习惯', story: { start: 0, end: 500 }, target: { kind: 'series' as const } };
+    await data({ action: 'decide-style-suggestion', episodeId: 'target', recommendationStyle: scope.label, reviewToken: first[0]!.reviewToken,
+      director: '接收导演', method: '本人确认的手法', decision: 'activate', representativeResourceId: 'a', habitScope });
+    const initial = await query();
+    expect(initial.styleDecisions).toMatchObject([{ state: 'activated', hadHabit: true, habit: { resourceRecordId: 'a' }, examples: [{ reason: '例片私有理由-a' }, { reason: '例片私有理由-b' }, { reason: '例片私有理由-c' }, { reason: '例片私有理由-d' }] }]);
+    await data({ action: 'withdraw-approval', resourceRecordId: 'a', approvalScope: scope, performanceUsage: 'example' });
+    const lostSource = await query();
+    expect(lostSource.styleDecisions).toMatchObject([{ state: 'activated', hadHabit: true, habitRecordStatus: 'recorded' }]);
+    expect((lostSource.styleDecisions as Record<string, unknown>[])[0]).not.toHaveProperty('habit');
+    expect((lostSource.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition).not.toHaveProperty('habit');
+    await data({ action: 'withdraw-approval', resourceRecordId: 'a', approvalScope: habitScope, performanceUsage: 'example' });
+    await data({ action: 'exclude-resource', resourceRecordId: 'b', scope: { kind: 'work', episodeId: 'target' }, excluded: true });
+    series = createDesktopAutomationSeries({ userData });
+    const result = await query();
+    const history = (result.styleDecisions as { key: string; reviewToken: string; dispositionHash: string; examples: unknown[] }[])[0]!;
+    const historical = { examples: [
+      { evidenceStatus: 'withdrawn' }, { evidenceStatus: 'excluded', reason: '例片私有理由-b' },
+      { evidenceStatus: 'verified', reason: '例片私有理由-c' }, { evidenceStatus: 'verified', reason: '例片私有理由-d' },
+    ] };
+    expect(history).toMatchObject({ ...historical, method: '本人确认的手法', hadHabit: true, habitRecordStatus: 'withdrawn' });
+    expect(history).not.toHaveProperty('habit');
+    expect(JSON.stringify(history)).not.toContain('"resourceRecordId":"a"');
+    expect(history.examples[0]).toEqual({ evidenceStatus: 'withdrawn' });
+    expect(history.examples[1]).toEqual({ evidenceStatus: 'excluded', reason: '例片私有理由-b' });
+    const nested = (result.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition;
+    expect(nested).toMatchObject({ ...historical, hadHabit: true });
+    expect(nested).not.toHaveProperty('habit');
+    expect(JSON.stringify(nested)).not.toContain('"resourceRecordId":"a"');
+    expect(JSON.stringify(nested)).not.toContain('例片私有理由-a');
+    expect(JSON.stringify(nested)).not.toContain('私人署名-b');
+    // The new approval supersedes the previously retained text permission.
+    // Withdrawing this newer, unretained approval cannot revive the older permission.
+    const newBReview = await data({ action: 'review-performance', resourceRecordId: 'b' });
+    await data({ action: 'approve-resource', resourceRecordId: 'b', expectedDefinitionHash: String(newBReview.definitionHash),
+      expectedPerformanceHash: String(newBReview.performanceHash), approval: { scope, director: '导演', note: '例片私有理由-b',
+        performance: { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stages[1]!.event.id, startMs: 100, endMs: 300,
+          reasonAuthor: '私人署名-b', conditions: '普通戏', usage: 'example', styleChoice: { purpose: '揭晓', motive: 'intentional' } } } });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'b', approvalScope: scope, performanceUsage: 'example' });
+    series = createDesktopAutomationSeries({ userData });
+    const revokedRetention = await query();
+    expect((revokedRetention.styleDecisions as { examples: unknown[] }[])[0]?.examples[1]).toEqual({ evidenceStatus: 'excluded' });
+    expect((revokedRetention.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition?.examples[1]).toEqual({ evidenceStatus: 'excluded' });
+    expect(JSON.stringify(revokedRetention.styleDecisions)).not.toContain('例片私有理由-b');
+    const changedSource = stages[2]!;
+    const changed = (await projects.openReadOnly(changedSource.root)).project;
+    await projects.save(changedSource.root, { ...changed, shots: changed.shots.map(shot => ({ ...shot,
+      timelineEvents: shot.timelineEvents.filter(row => row.id !== changedSource.event.id) })) });
+    const afterChange = await query();
+    expect(afterChange.styleSuggestions).toEqual([]);
+    expect(afterChange.styleDecisions).toMatchObject([{ examples: [
+      { evidenceStatus: 'withdrawn' }, { evidenceStatus: 'excluded' },
+      { evidenceStatus: 'stale' }, { evidenceStatus: 'verified', reason: '例片私有理由-d' },
+    ] }]);
+    expect(JSON.stringify(afterChange.styleDecisions)).not.toContain('例片私有理由-c');
+    expect(await data({ action: 'withdraw-style-decision', episodeId: 'target', decisionKey: history.key,
+      expectedReviewToken: history.reviewToken, expectedDispositionHash: history.dispositionHash })).toMatchObject({ status: 'discarded' });
+    const discarded = await query();
+    expect(discarded.styleDecisions).toMatchObject([{state:'discarded', hadHabit:true, habitRecordStatus:'withdrawn'}]);
+    expect((discarded.styleDecisions as Record<string, unknown>[])[0]).not.toHaveProperty('habit');
+    const saved = JSON.parse(await readFile(path.join(userData, 'creative-studio-continuity.json'), 'utf8'));
+    expect(saved.series[0].styleDecisions[0]).toMatchObject({ state: 'discarded', hadHabit: true, examples: [{ reason: '例片私有理由-a' }, { reason: '例片私有理由-b' }, { reason: '例片私有理由-c' }, { reason: '例片私有理由-d' }] });
+  } finally { await rm(folder, { recursive: true, force: true }); }
 });

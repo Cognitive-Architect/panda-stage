@@ -3,7 +3,10 @@ import { buildProject, IDS } from './domain/testProject';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
 import { sealComposition, setCompositionCrop } from '../../src/domain/services/CompositionService';
 import { setAdjustmentLayer } from '../../src/domain/services/AdjustmentLayerService';
-import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { prepareShotCached } from '../../src/domain/prepared-shot';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { evaluatePreparedShotObjectAtTime, evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
 import { orderedEffectDefaults } from '../../src/domain/models/layerEffectStack';
@@ -56,4 +59,67 @@ it('projects mask coverage into only the chosen target and keeps outer effect bo
   expect(model(glow).layers.find(row => row.id === sealed.instance.id)?.visual).toMatchObject({ explicitCompositionCrop: false });
   const clipped = setCompositionCrop(glow, sealed.definition.id, { x: 0, y: 0, width: 800, height: 640 });
   expect(model(clipped).layers.find(row => row.id === sealed.instance.id)?.visual).toMatchObject({ explicitCompositionCrop: true });
+});
+
+it('keeps a held bitmap and parent component exact across keyed adjustment seeks, edits, undo and reopen', () => {
+  const source = buildProject();
+  const shot = source.shots[0]!;
+  const parentId = '32219000-0000-4000-8000-000000000072';
+  const normalized = ProjectSchema.parse({ ...source, shots: [{ ...shot, layers: [
+    ...shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, parentLayerId: parentId } : layer),
+    { id: parentId, name: 'Static parent', source: { kind: 'control' }, x: 20, y: 0,
+      anchor: 'center', zIndex: Math.max(...shot.layers.map(row => row.zIndex)) + 1, flipX: false, locked: false },
+  ], timelineEvents: [] }] });
+  const result = setAdjustmentLayer(normalized, IDS.shot, {
+    title: 'Held prop grade', adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [IDS.layerAsset] } },
+    effectStack: [{ id: gradeId, enabled: true, settings: { kind: 'grade', hue: 0, brightness: 1, contrast: 1, saturation: 1 },
+      keys: [
+        { property: 'brightness', timeMs: 0, value: 1, interpolation: 'linear' },
+        { property: 'brightness', timeMs: 1000, value: 2, interpolation: 'linear' },
+      ] }],
+  });
+  const store = new EditorProjectStore();
+  store.open('/tmp/held-grade.pandastage', result.project);
+  const current = () => store.getSnapshot()!.project;
+  const brightness = (project: Project, timeMs: number, value: number) => {
+    const currentShot = project.shots[0]!;
+    const prepared = prepareShotCached(project, currentShot);
+    expect(prepared.localActivityByLayerId.has(IDS.layerAsset)).toBe(true);
+    const formal = evaluateExportShotAtTime(project, currentShot, timeMs);
+    const target = formal.layers.find(row => row.id === IDS.layerAsset)!;
+    expect(target.adjustments?.[0]?.effects[0]?.settings).toMatchObject({ kind: 'grade', brightness: value });
+    expect(formal.layers.find(row => row.id === IDS.layerBg)?.adjustments).toBeUndefined();
+    const cold = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
+    expect(formal).toEqual(evaluateExportShotAtTime(cold, cold.shots[0]!, timeMs));
+    expect(evaluatePreparedShotObjectAtTime(prepared, IDS.layerAsset, timeMs)?.layer.adjustments).toEqual(target.adjustments);
+    return target;
+  };
+  const first = current();
+  const original = brightness(first, 0, 1);
+  const mid = brightness(first, 500, 1.5);
+  expect(mid.parentSpace).toEqual(original.parentSpace);
+  brightness(first, 0, 1);
+  // Reconcile the official layer effect edit through the formal editor
+  // transaction while keeping the unchanged validated target reference.
+  const change = editLayerEffectStack(first, IDS.shot, [result.layer.id], { kind: 'key.set', effectId: gradeId,
+    key: { property: 'brightness', timeMs: 1000, value: 3, interpolation: 'linear' } });
+  const updatedAdjustment = change.shots[0]!.layers.find(row => row.id === result.layer.id)!;
+  store.updateProject({ ...first, shots: first.shots.map(row => row.id === IDS.shot ? {
+    ...row, layers: row.layers.map(layer => layer.id === updatedAdjustment.id ? updatedAdjustment : layer),
+  } : row), updatedAt: new Date().toISOString() }, 'grade key');
+  const edited = current();
+  expect(edited.shots[0]!.layers.find(row => row.id === IDS.layerAsset))
+    .toBe(first.shots[0]!.layers.find(row => row.id === IDS.layerAsset));
+  expect(prepareShotCached(edited, edited.shots[0]!).localActivityByLayerId.get(IDS.layerAsset))
+    .toBe(prepareShotCached(first, first.shots[0]!).localActivityByLayerId.get(IDS.layerAsset));
+  brightness(edited, 500, 2);
+  expect(store.undo()).toBe(true);
+  brightness(current(), 500, 1.5);
+  expect(store.redo()).toBe(true);
+  brightness(current(), 500, 2);
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(current())));
+  store.open('/tmp/reopened-held-grade.pandastage', saved);
+  brightness(current(), 500, 2);
+  brightness(current(), 1000, 3);
+  brightness(current(), 0, 1);
 });

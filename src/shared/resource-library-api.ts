@@ -3,8 +3,27 @@ import { z } from 'zod';
 import { ProjectResourceImportChooseRequestSchema, ProjectResourceImportChooseResponseSchema } from './project-resource-import-api';
 import { ResourceLibraryResourceKindSchema, ResourceLibraryModeSchema, NativeResourceLibraryKindSchema } from '../domain/models/importProvenance';
 export type { ResourceLibraryResourceKind } from '../domain/models/importProvenance';
+export const TrialPartSelectionSchema = z.strictObject({
+  shotId: z.uuid(), layerId: z.uuid(), partIds: z.array(z.uuid()).min(1).max(200).refine(ids => new Set(ids).size === ids.length),
+  hidePartIds: z.array(z.uuid()).max(200).refine(ids => new Set(ids).size === ids.length).default([]),
+  frameMs: z.number().int().nonnegative(),
+});
+export type TrialPartSelection = z.infer<typeof TrialPartSelectionSchema>;
+export const TrialPublicationPreviewSchema = z.strictObject({
+  digest: z.string().regex(/^[a-f0-9]{64}$/u), characterId: z.uuid(), characterName: z.string(), selection: TrialPartSelectionSchema,
+  previousVersionId: z.uuid().nullable(),
+  addedParts: z.array(z.strictObject({ partId: z.uuid(), name: z.string(), sourceId: z.string(), assetId: z.uuid(), assetName: z.string(), semanticSlot: z.string().nullable().optional(), boneIds: z.array(z.uuid()) })),
+  hiddenParts: z.array(z.strictObject({ partId: z.uuid(), name: z.string() })),
+  dependencyCount: z.number().int().nonnegative(),
+  versionChanges: z.array(z.strictObject({ partId: z.uuid(), name: z.string(), status: z.enum(['added', 'changed', 'removed']) })).max(400),
+});
+export type TrialPublicationPreview = z.infer<typeof TrialPublicationPreviewSchema>;
+const TrialPublication = z.strictObject({ selection: TrialPartSelectionSchema, expectedDigest: TrialPublicationPreviewSchema.shape.digest });
 export const ResourceLibraryVersionSchema = z.strictObject({ id: z.uuid(), publishedAt: z.iso.datetime(), requestId: z.uuid().optional(),
-  review: z.enum(['pending', 'approved', 'rejected']).optional(), previousVersionId: z.uuid().optional(), reviewedDigest: z.string().regex(/^[a-f0-9]{64}$/u).optional() });
+  review: z.enum(['pending', 'approved', 'rejected']).optional(), previousVersionId: z.uuid().optional(), trial: TrialPublicationPreviewSchema.optional(), reviewedDigest: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  /** Known source denials are portable constraints, never transferable permission grants. */
+  restrictedArtworkUses: z.array(z.strictObject({ assetId: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    use: z.enum(['project-use', 'adaptation']) })).max(4096).optional() });
 export const ResourceLibraryEntrySchema = z.strictObject({
   id: z.uuid(), kind: ResourceLibraryResourceKindSchema, name: z.string().trim().min(1).max(200),
   category: z.string().trim().max(80), tags: z.array(z.string().trim().min(1).max(60)).max(24),
@@ -36,8 +55,9 @@ const MuseSearch = z.strictObject({ kind: z.literal('muse-search'), search: Muse
 const Browse = z.strictObject({ kind: z.literal('browse'), filters: ResourceLibraryFiltersSchema.optional() });
 const Publish = z.strictObject({ kind: z.literal('publish'),
   characterId: z.uuid(), entryId: z.uuid().optional(), pendingReview: z.literal(true).optional(), category: ResourceLibraryEntrySchema.shape.category.optional(),
-  tags: ResourceLibraryEntrySchema.shape.tags.optional(), requestId: z.uuid().optional() });
-const PublishResource = Publish.omit({ kind: true, characterId: true, pendingReview: true }).extend({
+  tags: ResourceLibraryEntrySchema.shape.tags.optional(), requestId: z.uuid().optional(), trial: TrialPublication.optional() });
+const TrialPreview = z.strictObject({ kind: z.literal('trial-preview'), characterId: z.uuid(), selection: TrialPartSelectionSchema });
+const PublishResource = Publish.omit({ kind: true, characterId: true, pendingReview: true, trial: true }).extend({
   kind: z.literal('publish-resource'), resource: z.strictObject({ kind: ResourceLibraryResourceKindSchema, id: z.uuid() }),
 });
 const DecideVersion = z.strictObject({ kind: z.literal('decide-version'), entryId: z.uuid(), versionId: z.uuid(),
@@ -46,14 +66,16 @@ const Edit = z.strictObject({ kind: z.literal('edit'), entryId: z.uuid(), patch:
 const Select = z.strictObject({ kind: z.literal('select'), entryId: z.uuid(), versionId: z.uuid().optional(), mode: ResourceLibraryModeSchema.optional() });
 export const LibraryCharacterShotScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('episode') }),
+  z.strictObject({ kind: z.literal('series') }),
   z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
   z.strictObject({ kind: z.literal('instance'), shotId: z.uuid(), layerId: z.uuid() }),
   z.strictObject({ kind: z.literal('selected-shots'), shotIds: z.array(z.uuid()).min(1).max(32) }),
 ]);
 const LibraryCharacterShotImpactSchema = z.strictObject({
   scope: LibraryCharacterShotScopeSchema,
+  registryAvailable: z.boolean().optional(), knownProjectCount: z.number().int().nonnegative().optional(), unavailableProjectCount: z.number().int().nonnegative().optional(),
   rows: z.array(z.strictObject({
-    shotId: z.uuid(), shotName: z.string(), layerId: z.uuid(), layerName: z.string(), block: z.string().optional(),
+    shotId: z.uuid(), shotName: z.string(), layerId: z.uuid(), layerName: z.string(), projectId: z.uuid().optional(), projectName: z.string().optional(), currentProject: z.boolean().optional(), block: z.string().optional(),
     motionEventCount: z.int().nonnegative(), parts: z.array(z.strictObject({
       sourcePartId: z.uuid(), localPartId: z.uuid().nullable(), name: z.string(), skinId: z.uuid().optional(),
       status: z.enum(['available', 'missing-local-image', 'blocked']), reason: z.string().optional(),
@@ -94,7 +116,7 @@ export const ResourceLibraryPurgePlanSchema = z.strictObject({
   registryAvailable: z.boolean(), activeSelection: z.boolean(), unavailableProjectCount: z.number().int().nonnegative(), canPurge: z.boolean(),
   references: z.array(z.strictObject({ projectName: z.string(), characterName: z.string(), mode: z.enum(['follow', 'frozen']) })),
 });
-export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, PublishResource, DecideVersion, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
+export const ResourceLibraryOperationSchema = z.discriminatedUnion('kind', [Browse, Publish, TrialPreview, PublishResource, DecideVersion, Edit, Select, Sync, Inspect, Upgrade, PurgePlan, Purge, MuseSearch, MuseOpenHistory, MuseOpenLibraryUse]);
 const NativeScope = { libraryToken: z.uuid() };
 export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('choose') }),
@@ -104,6 +126,7 @@ export const ResourceLibraryNativeRequestSchema = z.discriminatedUnion('kind', [
   MuseOpenHistory.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   MuseOpenLibraryUse.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Publish.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
+  TrialPreview.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   PublishResource.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
   Edit.extend(NativeScope),
   DecideVersion.extend({ ...NativeScope, scope: ProjectResourceImportChooseRequestSchema }),
@@ -127,6 +150,7 @@ export const ResourceLibraryNativeResponseSchema = z.discriminatedUnion('status'
     .regex(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/u) }),
   z.strictObject({ status: z.literal('muse-search'), museSearch: MuseSearchResultSchema }),
   z.strictObject({ status: z.literal('entry'), entry: ResourceLibraryEntrySchema }),
+  z.strictObject({ status: z.literal('trial-preview'), trialPreview: TrialPublicationPreviewSchema }),
   z.strictObject({ status: z.literal('source'), selection: ProjectResourceImportChooseResponseSchema, sync: ResourceLibrarySyncPreviewSchema.optional() }),
   z.strictObject({ status: z.literal('installation'), installation: ResourceLibraryInstallationPreviewSchema }),
   z.strictObject({ status: z.literal('sync-plan'), sync: ResourceLibrarySyncPreviewSchema, retired: z.boolean().optional() }),

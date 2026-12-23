@@ -1,3 +1,4 @@
+import { resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
 import { pointThroughContactMatrix } from '../../../domain/services/LayerContactMarkService';
 import { readCanvasControlColor } from './canvasControlColors';
@@ -2244,7 +2245,8 @@ export function CanvasStage({
       : undefined;
   const editableBoneCharacter =
     selectedBoneCharacter?.mode === 'adaptive-parts'
-      ? selectedBoneCharacter
+      ? selectedStageLayer?.layer.characterAppearance?.rig && selectedStageLayer.layer.characterAppearance.rig.supplementVisibility
+        ? resolveEffectiveRig(selectedBoneCharacter, selectedStageLayer.layer) : selectedBoneCharacter
       : undefined;
   let availableArmChains: readonly CharacterArmChainEntry[] = [];
   if (snapshot && selectedArmLayerSource?.kind === 'character') {

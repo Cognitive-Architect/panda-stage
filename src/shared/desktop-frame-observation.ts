@@ -24,6 +24,12 @@ export const ObservationSamplesSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('milestones'), limit: z.number().int().min(2).max(MAX_OBSERVATION_SAMPLES).optional() }),
   z.strictObject({ kind: z.literal('times'), timesMs: z.array(ObservationTime).min(1).max(MAX_OBSERVATION_SAMPLES) }),
   z.strictObject({ kind: z.literal('frames'), frameIndexes: z.array(ObservationTime).min(1).max(MAX_OBSERVATION_SAMPLES) }),
+  // Bounded native geometry only; intentionally omitted frames stay unknown.
+  z.strictObject({ kind: z.literal('reach-window'), startFrame: ObservationTime, endFrame: ObservationTime,
+    omitFrames: z.array(ObservationTime).max(23).optional() }).refine(({ startFrame, endFrame, omitFrames = [] }) =>
+      endFrame >= startFrame && endFrame - startFrame < 24 && new Set(omitFrames).size === omitFrames.length &&
+      omitFrames.length < endFrame - startFrame + 1 && omitFrames.every(frame => frame >= startFrame && frame <= endFrame),
+    'Select up to 24 native frames and at least one measured frame.'),
   z.strictObject({ kind: z.literal('sequence'), startFrame: ObservationTime, count: z.number().int().min(1).max(MAX_OBSERVATION_SAMPLES),
     step: z.number().int().min(1).optional() }),
 ]);
@@ -43,3 +49,5 @@ export type ObservationSilhouetteProbe = z.infer<typeof ObservationSilhouettePro
 export const ObservationOutputSchema = z.strictObject({
   width: ObservationPixels, height: ObservationPixels, fit: z.enum(['fit', 'crop']).optional(), transparent: z.boolean().optional(),
 }).refine(({ width, height }) => width * height <= 32 * 1024 * 1024, 'Observation output exceeds the pixel budget.');
+
+export type ReachFrameWindow = Extract<z.infer<typeof ObservationSamplesSchema>, { kind: 'reach-window' }>;

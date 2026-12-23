@@ -3,6 +3,7 @@ import type { Project } from '../../domain/models';
 import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { AssemblyActionTrial, AssemblyComparison, AssemblyProjection, AssemblyRecord, AssemblySelection } from '../../shared/series-assembly-api';
 import { Button } from '../ui';
+import { AssemblyHandRepairPanel } from './AssemblyHandRepairPanel';
 
 const labels = { actor: '演员', scene: '布景', prop: '道具', action: '动作', voice: '声音' };
 const statuses = { retain: '可沿用', retest: '只重试此项', replace: '仅更换此项', 'check-rights': '先核对使用条件', 'confirm-conditions': '待人工确认适用条件' };
@@ -208,6 +209,8 @@ export function SeriesAssemblyPanel({ project, shotId, editor, seriesId, episode
       {record.trial && <p>保存的技术观察：{record.trial.reason}</p>}
       <p>{record.selection.standIn && `替代演法：${standIns[record.selection.standIn]}。 `}实演区间 {record.selection.startMs}–{record.selection.endMs} ms。</p>
       <Button disabled={busy} onClick={() => void act('locate')}>查看补拍位置</Button>
+      <AssemblyHandRepairPanel key={record.id} project={project} editor={editor} seriesId={seriesId} episodeId={episodeId}
+        record={record} disabled={busy || dirty} />
       <Button disabled={busy} onClick={() => void act('observe', record.selection.contactMs)}>回看保存的接触帧</Button>
       {record.alternatives.map((row, index) => <div key={index}><p>落选：{row.reason}（{row.projection.parts.find(part => part.kind === 'actor')?.label}）</p>
         {row.trial && <p>保存的技术观察：{row.trial.reason}</p>}

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { deliveryProcessor } from '../../src/main/services/delivery-processor';
-import { mergeIntervals, parseSignals, processDelivery } from '../../src/main/services/delivery-review';
+import { inspectDeliveryAudioWindow, mergeIntervals, parseSignals, processDelivery } from '../../src/main/services/delivery-review';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import type { ReviewResult, ReviewWork } from '../../src/shared/export-review';
 import { deliveryMedia } from '../../src/main/services/delivery-media';
@@ -106,4 +106,37 @@ it('detects a replaced master even when the path still exists', async () => {
     await writeFile(file, 'replacement');
     expect(sameTargetIdentity(identity, await readDeliveryIdentity(file))).toBe(false);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('accepts the bundled FFmpeg 2018 overall audio statistics without mistaking per-channel metrics for coverage', async () => {
+  // The packaged Windows FFmpeg revision f22fcd4 emits all channel and
+  // overall metrics; it has no measure_perchannel/measure_overall flags.
+  const frames = [
+    '[Parsed_ashowinfo_1 @ 0000010f] n:0 pts:0 pts_time:0 pos:2048 fmt:fltp channels:2 chlayout:stereo rate:48000 nb_samples:1024 checksum:12345678',
+    '[Parsed_ashowinfo_1 @ 0000010f] n:1 pts:1024 pts_time:0.0213333 pos:4096 fmt:fltp channels:2 chlayout:stereo rate:48000 nb_samples:896 checksum:12345678',
+  ];
+  const filter = '[Parsed_astats_2 @ 0000020f] ';
+  const metrics = (rows: string[]) => rows.map(row => filter + row);
+  const channelRows = metrics(['Channel: 1', 'Peak level dB: -90.000000', 'RMS level dB: -93.000000',
+    'Channel: 2', 'Peak level dB: -12.000000', 'RMS level dB: -15.000000']);
+  const overallRows = metrics(['Overall', 'DC offset: 0.000000', 'Min level: -0.250000',
+    'Peak level dB: -12.000000', 'RMS level dB: -15.000000', 'Bit depth: 24/32', 'Number of samples: 1920']);
+  const run = vi.fn(async () => ({ code: 0, signal: null, stdout: '', stderr: [...frames, ...channelRows, ...overallRows].join('\r\n') }));
+  const window = { startMs: 0, endMs: 40 };
+  expect(await inspectDeliveryAudioWindow(run, 'movie.mp4', window)).toMatchObject({
+    status: 'signal', sampleRate: 48000, sampleCount: 1920, peakDbfs: -12,
+  });
+  expect(run).toHaveBeenCalledWith(expect.arrayContaining(['atrim=start=0.000:end=0.040,ashowinfo,astats=metadata=0:reset=0']));
+  for (const bad of [
+    [...frames, ...channelRows, ...metrics(['Number of samples: 1920'])],
+    [...frames, ...channelRows, ...overallRows.slice(0, -1), '[Parsed_astats_3 @ 0000020f] Number of samples: 1920'],
+    [...frames, ...overallRows, ...overallRows],
+    [...frames.slice(0, 1), ...overallRows],
+    [...frames, ...overallRows.slice(0, -1), ...metrics(['Number of samples: 1919'])],
+  ]) {
+    run.mockResolvedValueOnce({ code: 0, signal: null, stdout: '', stderr: bad.join('\r\n') });
+    expect(await inspectDeliveryAudioWindow(run, 'movie.mp4', window)).toMatchObject({
+      status: 'unknown', reason: 'incomplete-coverage',
+    });
+  }
 });

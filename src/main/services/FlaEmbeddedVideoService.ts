@@ -846,6 +846,8 @@ export class FlaEmbeddedVideoService {
     readonly projectRoot: string;
     readonly asset: VideoAsset;
     readonly sampleIndex: number;
+    /** Main-owned, hash-verified archive source; never addresses a live Project path. */
+    readonly retainedBytes?: Uint8Array;
     readonly requestToken?: number;
     readonly signal?: AbortSignal;
   }): Promise<ReadVideoSampleFrameResult | ReadVideoSampleFrameFailure> {
@@ -865,7 +867,8 @@ export class FlaEmbeddedVideoService {
       input.requestToken !== undefined &&
       (this.latestTokenByAsset.get(tokenKey) ?? -1) > input.requestToken;
 
-    const cacheKey = `${input.projectRoot}\u0000${input.asset.id}\u0000${input.asset.sha256 ?? ''}`;
+    const cacheKey = `${input.projectRoot}\u0000${input.asset.id}\u0000${input.asset.sha256 ?? ''}` +
+      (input.retainedBytes ? '\u0000retained:' + createHash('sha256').update(JSON.stringify(input.asset.videoTiming)).digest('hex') : '');
     const pngKey = `${cacheKey}\u0000${input.sampleIndex}`;
     const cachedPng = this.framePngCache.get(pngKey);
     if (cachedPng) {
@@ -881,7 +884,7 @@ export class FlaEmbeddedVideoService {
     }
 
     try {
-      const sequence = await this.ensureDecodedSequence(input.projectRoot, input.asset, cacheKey, signal);
+      const sequence = await this.ensureDecodedSequence(input.projectRoot, input.asset, cacheKey, signal, input.retainedBytes);
       if (signal.aborted) return cancelled();
       if (isStale()) {
         return { ok: false, code: 'STALE_REQUEST', message: 'Superseded by a newer video seek.' };
@@ -926,6 +929,7 @@ export class FlaEmbeddedVideoService {
     asset: VideoAsset,
     cacheKey: string,
     signal: AbortSignal,
+    retainedBytes?: Uint8Array,
   ): Promise<DecodedSequenceEntry> {
     const existing = this.decodedSequences.get(cacheKey);
     if (existing) {
@@ -936,14 +940,16 @@ export class FlaEmbeddedVideoService {
     if (inFlight) return inFlight;
 
     const promise = (async (): Promise<DecodedSequenceEntry> => {
-      const videoPath = await resolveProjectAssetPath(projectRoot, asset.relativePath);
-      if (!videoPath) {
+      const livePath = retainedBytes ? undefined : await resolveProjectAssetPath(projectRoot, asset.relativePath);
+      if (!livePath && !retainedBytes) {
         throw new Error(`Video asset "${asset.relativePath}" is outside the project or missing.`);
       }
       signal.throwIfAborted();
       const directory = await mkdtemp(path.join(tmpdir(), 'panda-stage-video-cache-'));
       try {
         signal.throwIfAborted();
+        const videoPath = livePath ?? path.join(directory, asset.videoTiming.codec === 'gif' ? 'retained-source.gif' : 'retained-source.video');
+        if (retainedBytes) await writeFile(videoPath, retainedBytes, { flag: 'wx', mode: 0o600, signal });
         const decoded = await this.deps.ffmpegAdapter.decodeFlaVideoFramesSequential(
           {
             videoPath,
@@ -958,6 +964,7 @@ export class FlaEmbeddedVideoService {
           },
           signal,
         );
+        if (retainedBytes) await rm(videoPath, { force: true });
         signal.throwIfAborted();
         const entry: DecodedSequenceEntry = {
           key: cacheKey,

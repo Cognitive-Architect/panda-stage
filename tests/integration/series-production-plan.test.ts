@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { CharacterService } from '../../src/domain/services/CharacterService';
 import { type SeriesProductionBrief } from '../../src/shared/series-production-api';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -244,4 +244,106 @@ it('reuses immutable local production choices across reopen without carrying ove
     expect(await restarted.command({ kind: 'status', batchId: one.batchId })).toEqual(completed);
     expect(await readFile(path.join(completed.episodes[0]!.projectRoot!, 'project.json'))).toEqual(before);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+
+it('temporarily promotes episode 12 at the next production boundary and restores the original three-episode policy order after reopen', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-production-priority-'));
+  const projects = new ProjectService();
+  let release!: () => void;
+  const boundary = new Promise<void>(resolve => { release = resolve; });
+  let reached!: () => void;
+  const reachedBoundary = new Promise<void>(resolve => { reached = resolve; });
+  let main: SeriesProductionService | undefined;
+  const batchId = randomUUID();
+  try {
+    const pilot = await projects.createAt(root, '试播', { name: '试播' });
+    const art = { id: randomUUID(), name: '小冉表情', kind: 'image' as const, relativePath: 'assets/actor.svg',
+      mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'character' as const, keywords: [] };
+    await writeFile(path.join(pilot.projectRoot, art.relativePath), '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
+    const characterProject = new CharacterService().create({ ...pilot.project, assets: [...pilot.project.assets, art] },
+      { name: '小冉', expressions: [{ name: '默认', assetId: art.id }] });
+    const saved = await projects.save(pilot.projectRoot, characterProject);
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+      slots: [{ id: randomUUID(), label: '小冉', kind: 'actor' as const, required: true,
+        defaultId: saved.project.characters.at(-1)!.id },
+        { id: randomUUID(), label: '必留原配音', kind: 'voice' as const, required: true, dialogueOrdinal: 1 }],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: saved.project,
+      revision: 0, parentDirectory: root, templateName: '三集模板', series });
+    const episodes = (['quality', 'balanced', 'deadline'] as const).map((productionPolicy, index) => ({
+      name: '第' + (index + 10) + '集', productionPolicy, episode: { episodeId: randomUUID(), operationId: randomUUID(),
+        templateVersionId: series.versionId, productionOrder: index + 1, storyStart: index, storyEnd: index + 1,
+        resourceMode: 'frozen' as const },
+      input: { script: '镜头：独立场面' + index + '\n时长：2s\n出场：小冉\n对白：\n小冉：这一句不能删。', allowPartial: true },
+    }));
+    const brief: SeriesProductionBrief = { source: 'authorized-text', goal: '保留原对白和画质', freedom: 'faithful',
+      mustKeep: ['这一句不能删。'], deliverables: ['editable-cut', 'preview'], priority: { kind: 'rough-cuts' },
+      budget: { timeMs: { limit: 130000, spent: 0, estimated: 20000 } } };
+    const actualCreate = projects.createAt.bind(projects);
+    const order: string[] = [];
+    const create = vi.spyOn(projects, 'createAt').mockImplementation(async (...args) => {
+      order.push(args[1]);
+      if (order.length === 1) { reached(); await boundary; }
+      return actualCreate(...args);
+    });
+    const journal = path.join(root, 'journal');
+    main = new SeriesProductionService(journal, projects);
+    const request = { name: 'series.production', sessionId: randomUUID(),
+      action: { kind: 'urgent-episode', batchId, episodeId: episodes[2]!.episode.episodeId } };
+    const command = DesktopAutomationSocketCommandSchema.parse(request);
+    if (command.name !== 'series.production') throw new Error('wrong route');
+    const submitted = await main.command({ kind: 'submit', value: { batchId, parentDirectory: root,
+      templateRoot: template.projectRoot, episodes, brief } });
+    await reachedBoundary;
+    const promotion = main.command(command.action);
+    // The current episode is protected; promotion applies at the next safe boundary.
+    expect(order).toEqual(['第10集']);
+    release();
+    expect(SeriesBatchReceiptSchema.parse(await promotion)).toMatchObject({
+      urgentEpisodeId: episodes[2]!.episode.episodeId, episodes: [
+        { name: '第12集', productionOrder: 3, productionPolicy: 'deadline', state: 'pending' },
+        { name: '第10集', productionOrder: 1, productionPolicy: 'quality' },
+        { name: '第11集', productionOrder: 2, productionPolicy: 'balanced', state: 'pending' },
+      ],
+    });
+    await main.settled(batchId);
+    expect(order).toEqual(['第10集', '第12集', '第11集']);
+    const reopened = new SeriesProductionService(journal, projects);
+    const prioritized = SeriesBatchReceiptSchema.parse(await reopened.command({ kind: 'status', batchId }));
+    expect(prioritized.urgentEpisodeId).toBe(episodes[2]!.episode.episodeId);
+    expect(prioritized.episodes.map(row => row.state)).toEqual(['partial', 'partial', 'partial']);
+    const reviewed = await reopened.command({ kind: 'review-cuts', batchId });
+    expect(reviewed.review?.episodes).toEqual(expect.arrayContaining(episodes.map(row => expect.objectContaining({
+      episodeId: row.episode.episodeId, state: 'partial',
+      cut: expect.objectContaining({ kind: 'editable-rough-cut' }),
+      gaps: expect.arrayContaining([expect.objectContaining({ kind: 'voice', status: 'silent-draft' })]),
+    }))));
+    expect(prioritized.planning?.brief).toEqual(brief);
+    expect(prioritized.planning?.episodes.map(row => [row.productionPolicy, row.policyNextStep])).toEqual(
+      submitted.planning!.episodes.map(row => [row.productionPolicy, row.policyNextStep]));
+    const original = await Promise.all(prioritized.episodes.map(async row => {
+      const saved = (await projects.openReadOnly(row.projectRoot!)).project;
+      expect(saved.seriesTemplate?.episode?.productionOrder).toBe(row.productionOrder);
+      expect(saved.shots.flatMap(shot => shot.dialogues.map(line => line.text))).toContain('这一句不能删。');
+      return [row.episodeId, await readFile(path.join(row.projectRoot!, 'project.json'))] as const;
+    }));
+    const byEpisode = new Map(original);
+    await expect(reopened.command({ kind: 'urgent-episode', batchId, episodeId: randomUUID() })).rejects.toThrow('分集');
+    const restored = await reopened.command({ kind: 'urgent-episode', batchId, episodeId: null });
+    expect(restored.urgentEpisodeId).toBeUndefined();
+    expect(restored.episodes.map(row => [row.name, row.productionOrder, row.productionPolicy])).toEqual([
+      ['第10集', 1, 'quality'], ['第11集', 2, 'balanced'], ['第12集', 3, 'deadline'],
+    ]);
+    expect(restored.planning).toEqual(prioritized.planning);
+    expect((await (new SeriesProductionService(journal, projects)).command({ kind: 'status', batchId }))).toEqual(restored);
+    for (const row of restored.episodes) {
+      expect(await readFile(path.join(row.projectRoot!, 'project.json'))).toEqual(byEpisode.get(row.episodeId));
+    }
+    expect(create).toHaveBeenCalledTimes(3);
+  } finally {
+    release();
+    await main?.settled(batchId);
+    await rm(root, { recursive: true, force: true });
+  }
 });

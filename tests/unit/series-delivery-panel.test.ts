@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { SeriesDeliveryPanel } from '../../src/renderer/shell/SeriesDeliveryPanel';
+import { ExportQueueDialog } from '../../src/renderer/shell/ExportQueueDialog';
 import type { SeriesDeliveryAction } from '../../src/shared/series-delivery-api';
 import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-response';
 
@@ -198,6 +199,7 @@ it('retains per-delivery handback receipts and only offers trace for the verifie
     jobId: crypto.randomUUID(), projectName, projectId: crypto.randomUUID(), revision: 0,
     capturedAt: '2026-12-20T00:00:00.000Z', dirty: false, outputPath: 'D:/' + projectName + '.mp4',
     state: 'completed', format: 'mp4', attempts: 1,
+    media: { width: 64, height: 36, fps: 24, durationMs: 250, video: 'h264', audio: 'aac', frames: 6, warnings: [] },
     series: { batchId, requestFingerprint: 'a'.repeat(64), projectRoot: 'D:/' + projectName + '.pandastage',
       sourceUpdatedAt: '2026-12-20T00:00:00.000Z', sourceSignature: 'b'.repeat(64), sequenceName: '正片',
       presetId: crypto.randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
@@ -216,6 +218,8 @@ it('retains per-delivery handback receipts and only offers trace for the verifie
     return SeriesDeliveryResponseSchema.parse({ ok: true, value: { jobId: row.jobId, state: row.state,
       outputPath: row.outputPath, series: row.series, verification: good ? 'verified' : 'changed-or-unavailable',
       ...(good && { media: { width: 64, height: 36, fps: 24, durationMs: 250, video: 'h264', audio: 'aac', frames: 6, warnings: [] } }),
+      ...(action.audioWindow && { attempts: row.attempts, audioWindow: { ...action.audioWindow, thresholdDbfs: -50,
+        status: 'below-threshold', sampleRate: 48000, sampleCount: 12000, peakDbfs: null } }),
       handback: { savedProject: { status: good ? 'missing' : 'frozen-version' },
         file: good ? 'original-verified' : 'missing', disposition: good ? 'local-master' : 'rough-cut',
         audioTrack: good ? 'recorded-present' : 'unknown', listening: 'unverified', unresolvedAnchors: 'not-certified' },
@@ -248,6 +252,12 @@ it('retains per-delivery handback receipts and only offers trace for the verifie
     expect(host.querySelector('[data-frozen-trace]')).toBeNull();
     expect(host.textContent).not.toContain('缺少原生工程');
     expect(host.textContent).toContain('影片文件缺失');
+    await act(async () => btn('核对最后一秒声音')[1]!.click());
+    expect(request).toHaveBeenLastCalledWith({ kind: 'inspect-artifact', jobId: rows[1]!.jobId,
+      audioWindow: { startMs: 0, endMs: 250 } });
+    expect(host.textContent).toContain('完整实测样本低于静音阈值');
+    expect(host.textContent).toContain('其他范围、内容及实际听感未核对');
+
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -362,4 +372,65 @@ it('selects one offered saved audition without touching the sibling cut or submi
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
+});
+
+it.each(['series', 'queue'] as const)('opens only the verified pending sample’s original saved occurrence from %s and clears invalid locators', async (entry) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const [{ DEFAULT_EXPORT_OUTPUT_CONFIGURATION }, { QueueReceiptSchema }] = await Promise.all([
+    import('../../src/shared/export-output-profile'), import('../../src/shared/export-queue'),
+  ]);
+  const batchId = crypto.randomUUID(), projectId = crypto.randomUUID(), sequenceId = crypto.randomUUID(),
+    occurrenceId = crypto.randomUUID(), shotId = crypto.randomUUID(), sampleTakeId = crypto.randomUUID();
+  const rootPath = 'D:/第一集.pandastage';
+  const savedAt = '2026-12-20T00:00:00.000Z';
+  const sample = { occurrenceId, takeId: sampleTakeId, shotId, takeName: '候选三', reason: '落点待定', status: 'unresolved' as const };
+  const row = QueueReceiptSchema.parse({
+    jobId: crypto.randomUUID(), projectName: '第一集', projectId, revision: 0, capturedAt: savedAt, dirty: false,
+    outputPath: 'D:/第一集-未决试映.mp4', state: 'completed', format: 'mp4', attempts: 1,
+    media: { width: 64, height: 36, fps: 24, durationMs: 1000, video: 'h264', audio: 'aac', frames: 24, warnings: [] },
+    series: { batchId, projectRoot: rootPath, sourceUpdatedAt: savedAt, sourceSignature: 'a'.repeat(64), requestFingerprint: 'b'.repeat(64),
+      sequenceId, sequenceName: '正片', temporaryTake: sample, presetId: crypto.randomUUID(), presetName: '横版',
+      output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, libraryVersions: [], productionOrder: 1, priority: 0, approval: { kind: 'rough-cut' } },
+  });
+  const originalAppearance = { projectRoot: rootPath, projectId, savedAt, savedModel: 'c'.repeat(64), episodeId: crypto.randomUUID(),
+    sequenceId, occurrenceId, shotId, takeId: crypto.randomUUID(), startMs: 500, endMs: 1000, sourceInMs: 0, sourceOutMs: 500 };
+  const temporaryDecision = { originalAppearance, sampleTakeId, sampleTakeName: sample.takeName, reason: sample.reason };
+  let state: 'verified' | 'dirty' | 'missing' | 'wrong' = 'verified';
+  const request = vi.fn(async (action: SeriesDeliveryAction) => {
+    if (action.kind === 'status') return { ok: true, value: { items: [row] } };
+    if (action.kind !== 'inspect-artifact') throw Error('Unexpected write');
+    return SeriesDeliveryResponseSchema.parse({ ok: true, value: { jobId: row.jobId, state: row.state, outputPath: row.outputPath,
+      series: row.series, verification: state === 'missing' ? 'changed-or-unavailable' : 'verified', media: row.media,
+      handback: { savedProject: { status: 'frozen-version', editorHasUnsavedChanges: state === 'dirty' }, disposition: 'rough-cut',
+        file: state === 'missing' ? 'missing' : 'original-verified', audioTrack: 'recorded-present', listening: 'unverified',
+        unresolvedAnchors: 'not-certified',
+        // Even an inconsistent stale caller receipt cannot offer a locator.
+        temporaryDecision: state === 'wrong' ? { ...temporaryDecision, originalAppearance: { ...originalAppearance, projectId: crypto.randomUUID() } } : temporaryDecision },
+    } });
+  });
+  const queue = vi.fn(async () => ({ ok: true, data: { offset: 0, total: 1, items: [row] } }));
+  vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request, queue } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host), onOpenScene = vi.fn(), onClose = vi.fn();
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  const click = (label: string) => act(async () => { button(label)!.click(); });
+  try {
+    await act(async () => root.render(entry === 'queue'
+      ? createElement(ExportQueueDialog, { onOpenScene, onClose, currentProjectId: crypto.randomUUID(), currentProjectRoot: 'D:/另一个工程.pandastage' })
+      : createElement(SeriesDeliveryPanel, { onOpenScene })));
+    await click('查看批次'); await click('核对本集交回');
+    expect(host.textContent).toContain('候选三 · 落点待定');
+    expect(host.textContent).toContain('保存剪辑 500–1000 ms');
+    await click('回到原出镜并暂停（不选版）');
+    expect(onOpenScene).toHaveBeenCalledExactlyOnceWith(originalAppearance);
+    if (entry === 'queue') expect(onClose).toHaveBeenCalledTimes(1);
+    expect(originalAppearance.takeId).not.toBe(sampleTakeId);
+    for (const next of ['dirty', 'missing', 'wrong'] as const) {
+      state = next;
+      await click('核对本集交回');
+      expect(button('回到原出镜并暂停（不选版）')).toBeUndefined();
+    }
+    expect(onOpenScene).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls.every(([command]) => command.kind === 'status' || command.kind === 'inspect-artifact')).toBe(true);
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

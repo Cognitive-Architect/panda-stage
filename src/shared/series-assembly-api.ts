@@ -24,6 +24,20 @@ export const SeriesAssemblyWithdraw = z.strictObject({ ...base, action: z.litera
 export const SeriesAssemblyObserve = z.strictObject({
   ...base, action: z.literal('observe-assembly'), recordId: Id, alternativeIndex: Clock.max(5).optional(), timeMs: Clock, jobId: z.uuid(),
 });
+export const AssemblyHandRepairGuardSchema = z.strictObject({
+  selection: SeriesAssemblySelection, attachmentEventId: z.uuid(), originalAssetId: z.uuid(), originalSha256: Hash,
+  replacementAssetId: z.uuid(), replacementSha256: Hash,
+});
+export const AssemblyHandRepairProofSchema = z.strictObject({
+  seriesId: Id, episodeId: Id, recordId: Id, digest: Hash, expectedRevision: Clock,
+  attachmentEventId: z.uuid(), replacementAssetId: z.uuid(),
+});
+export const AssemblyHandRepairOperationGuardSchema = AssemblyHandRepairGuardSchema.extend({ proof: AssemblyHandRepairProofSchema });
+export type AssemblyHandRepairGuard = z.infer<typeof AssemblyHandRepairGuardSchema>;
+export const SeriesAssemblyHandRepair = z.strictObject({ ...base, action: z.literal('prepare-assembly-hand-repair'),
+  recordId: Id, attachmentEventId: z.uuid(), replacementAssetId: z.uuid(), expectedRevision: Clock,
+  expectedDigest: Hash.optional(),
+});
 export const SeriesAssemblyLocate = z.strictObject({
   ...base, action: z.literal('locate-assembly'), recordId: Id, alternativeIndex: Clock.max(5).optional(), timeMs: Clock.optional(),
 });
@@ -43,7 +57,9 @@ const Trial = z.strictObject({ status: z.enum(['supported', 'needs-alternative',
 });
 const Captured = z.strictObject({ selection: SeriesAssemblySelection, projection: AssemblyProjection, trial: Trial.optional() });
 export const SeriesAssemblyRecordSchema = Captured.extend({
-  id: Id, episodeId: Id, director: Label, reason: Label, conditions: Label, status: z.enum(['recorded', 'approved', 'withdrawn']),
+  id: Id, episodeId: Id, director: Label, reason: Label, conditions: Label,
+  originalHand: z.strictObject({ attachmentEventId: z.uuid(), assetId: z.uuid(), sha256: Hash, keyDigest: Hash }).optional(),
+  status: z.enum(['recorded', 'approved', 'withdrawn']),
   alternatives: z.array(Captured.extend({ reason: Label })).max(6),
 });
 export type AssemblySelection = z.infer<typeof SeriesAssemblySelection>;

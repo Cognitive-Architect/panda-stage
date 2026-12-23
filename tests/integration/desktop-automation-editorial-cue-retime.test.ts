@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
+import { planSourceCueRetime } from '../../src/domain/services/EffectCueSourceImpact';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
@@ -64,6 +65,66 @@ it('moves only the second of three replay occurrences on the output frame clock 
     expect(editor.redo()).toBe(true);
     await projects.save(root, current());
     verify((await projects.openReadOnly(root)).project);
+
+    editor.clear(); editor.open(root, (await projects.openReadOnly(root)).project);
+    const adopted = editor.getSnapshot()!;
+    const adoptedTake = adopted.project.editorialSequences![0]!.occurrences[2]!.takeId!;
+    const dispatch = (name: string, details: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion:'test', requestId:randomUUID(), deadlineMs:Date.now()+5000, sessionId,
+      command:{ name, expectedRevision:editor.getSnapshot()!.revision,
+        session:{sessionId,projectId:created.id,instanceId:editor.getProjectInstanceId()}, ...details },
+    }),()=>false);
+    const sourceArgs={shotId:IDS.shot,cueId:bound.cue.id,targetTimeMs:542};
+    const clippedId=randomUUID(), reversedId=randomUUID();
+    const clippedProject=ProjectSchema.parse({...adopted.project,editorialSequences:[...adopted.project.editorialSequences!,
+      {id:randomUUID(),name:'裁切',occurrences:[{id:clippedId,shotId:IDS.shot,sourceInMs:470,sourceOutMs:650,rate:.5}]},
+      {id:randomUUID(),name:'反放裁切',occurrences:[{id:reversedId,shotId:IDS.shot,sourceInMs:470,sourceOutMs:650,rate:.5,reverse:true}]},
+    ]});
+    const scopedRows=planSourceCueRetime(clippedProject,IDS.shot,bound.cue.id,542).receipt.sourceImpact.occurrences;
+    const clippedAudio=(id:string)=>scopedRows.find(row=>row.occurrenceId===id)!.audio;
+    expect(clippedAudio(clippedId)).toMatchObject([
+      {id:follow,before:{sourceMs:450,outputIntervals:[{startMs:0,endMs:60}]},after:{sourceMs:492,outputIntervals:[{startMs:44,endMs:144}]}},
+      {id:fixed,before:{outputIntervals:[{startMs:260,endMs:360}]},after:{outputIntervals:[{startMs:260,endMs:360}]}},
+    ]);
+    expect(clippedAudio(reversedId)).toMatchObject([
+      {id:follow,before:{sourceMs:450,outputIntervals:[{startMs:300,endMs:360}]},after:{sourceMs:492,outputIntervals:[{startMs:216,endMs:316}]}},
+      {id:fixed,before:{outputIntervals:[{startMs:0,endMs:100}]},after:{outputIntervals:[{startMs:0,endMs:100}]}},
+    ]);
+
+    const impact=dispatch('effects.retime.plan',sourceArgs);
+    expect(impact).toMatchObject({ok:true,data:{sourceImpact:{requiresConfirmation:true,occurrences:[
+      {occurrenceId:occurrences[0]!.id,status:'native-changed',audio:expect.arrayContaining([expect.objectContaining({id:follow,before:expect.objectContaining({sourceMs:450}),after:expect.objectContaining({sourceMs:492})})])},
+      {occurrenceId:occurrences[1]!.id,status:'native-changed'},
+      {occurrenceId,status:'masked-by-take',takeId:adoptedTake},
+      {occurrenceId:occurrences[3]!.id,status:'native-changed'},
+    ]}}});
+    if(!impact.ok)throw Error(impact.message);
+    const digest=(impact.data.sourceImpact as {digest:string}).digest;
+    editor.editProject(project=>ProjectSchema.parse({...project,editorialSequences:project.editorialSequences!.map(sequence=>({
+      ...sequence,occurrences:sequence.occurrences.map(row=>row.id!==occurrences[3]!.id?row:{...row,
+        transitionIn:{kind:'dissolve',durationMs:250}}),
+    }))}),'后来加入出镜后转场');
+    const outgoingChanged=editor.getSnapshot()!;
+    expect(dispatch('editorial.cue-retime.withdraw',{sequenceId,occurrenceId,takeId:adoptedTake,confirm:true})).toMatchObject({ok:false});
+    expect(editor.getSnapshot()).toBe(outgoingChanged);
+    expect(editor.undo()).toBe(true);
+    const originalAfterUndo=editor.getSnapshot()!;
+
+    expect(dispatch('effects.retime.apply',sourceArgs)).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(dispatch('effects.retime.apply',{...sourceArgs,expectedImpactDigest:'0'.repeat(64)})).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(editor.getSnapshot()).toBe(originalAfterUndo);
+    expect(dispatch('effects.retime.apply',{...sourceArgs,expectedImpactDigest:digest})).toMatchObject({ok:true,data:{changed:true}});
+    const sourceEdited=editor.getSnapshot()!;
+    expect(dispatch('editorial.cue-retime.withdraw',{sequenceId,occurrenceId,takeId:adoptedTake,confirm:true})).toMatchObject({ok:false});
+    expect(editor.getSnapshot()).toBe(sourceEdited);
+    expect(editor.undo()).toBe(true);
+    expect(dispatch('editorial.cue-retime.withdraw',{sequenceId,occurrenceId,takeId:adoptedTake,confirm:true})).toMatchObject({ok:true,data:{changed:true}});
+    const withdrawn=current();
+    expect(withdrawn.shots).toEqual(bound.project.shots);
+    expect(editorialClock(withdrawn).spans.map(span=>[span.shot.effectCues![0]!.lastDriverMs,span.shot.audioClips[0]!.startMs,span.shot.audioClips[1]!.startMs]))
+      .toEqual(Array.from({length:4},()=>[500,450,600]));
+    expect(withdrawn.shotTakes).toEqual(adopted.project.shotTakes);
+    expect(withdrawn.editorialSequences![0]!.occurrences.filter(row=>row.takeId)).toEqual([]);
 
     const mixed = ProjectSchema.parse({ ...bound.project, editorialSequences: bound.project.editorialSequences!.map(sequence => ({
       ...sequence, occurrences: sequence.occurrences.map(row => row.id === occurrenceId ? { ...row,

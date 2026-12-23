@@ -21,7 +21,7 @@ const EditorialTechnique = z.strictObject({
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
 const EditorialTechniqueEvidence = z.strictObject({
   kind: z.literal('intentional-airborne'), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
-  sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(),
+  sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(), recorded: z.literal(true).optional(),
 });
 export const EditorialReviewClueSchema = z.strictObject({
   occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),
@@ -58,7 +58,9 @@ export const RehearsalObservationAuditSchema = z.strictObject({
     layerId: z.uuid(), boneId: z.uuid(), ...Range.shape,
     tolerance: z.number().finite().positive().max(100).optional(),
   }).optional(),
-  intentionalSlide: z.strictObject({ layerId: z.uuid(), ...Range.shape }).optional(),
+  // Historical layer-only declarations can still be read, but do not
+  // authorize suppressing a different (or unidentified) support bone.
+  intentionalSlide: z.strictObject({ layerId: z.uuid(), boneId: z.uuid().optional(), ...Range.shape }).optional(),
   stagedOverlap: StagedOverlap.refine(row => row.layerIds[0] !== row.layerIds[1] && row.startFrame <= row.endFrame).optional(),
   contactSound: RehearsalContactSoundSchema.optional(),
   notes: z.array(Note).max(16).optional(),
@@ -89,10 +91,31 @@ export const RehearsalPictureEvidenceSchema = z.strictObject({
 });
 export type RehearsalPictureEvidence = z.infer<typeof RehearsalPictureEvidenceSchema>;
 
+const RetainedNoteEvidence = z.strictObject({
+  candidateVersion: z.int().positive(),
+  picture: z.enum(['retained-not-inspected', 'missing']),
+  sound: z.enum(['lane-retained-not-listened', 'unavailable']),
+  sourceSound: z.literal('unverified').optional(),
+  reference: z.strictObject({ candidateId: z.uuid(), candidateVersion: z.int().positive(),
+    picture: z.enum(['retained-not-inspected', 'missing']), timeMs: Frame.optional() }).optional(),
+});
+const MeasuredSupportPoint = z.strictObject({ frame: Frame, timeMs: Frame, x: z.number().finite(), y: z.number().finite() });
+export const RehearsalSupportEvidenceSchema = z.strictObject({
+  layerId: z.uuid(), boneId: z.uuid(), basis: z.literal('stage-world-bone-origin'), tolerance: z.number().positive(),
+  samples: z.array(z.discriminatedUnion('status', [
+    MeasuredSupportPoint.extend({ status: z.literal('checked'), distance: z.number().nonnegative() }),
+    MeasuredSupportPoint.extend({ status: z.literal('intentional') }),
+    z.strictObject({ frame: Frame, status: z.literal('missing'), intentional: z.boolean(),
+      reason: z.enum(['frame-missing', 'point-unavailable']) }),
+  ])).max(24),
+  peakChecked: MeasuredSupportPoint.extend({ distance: z.number().nonnegative() }).optional(),
+});
+export type RehearsalSupportEvidence = z.infer<typeof RehearsalSupportEvidenceSchema>;
 export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
-  supportUnchecked: z.array(Range).max(24), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
+  supportUnchecked: z.array(Range).max(24), supportEvidence: RehearsalSupportEvidenceSchema.optional(), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
+  intentionalSlideStatus: z.enum(['applied', 'not-applied']).optional(),
   stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
   pictureReview: z.literal('not-inspected'),
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),
@@ -100,7 +123,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   soundClock: z.enum(['not-requested', 'checked', 'unavailable', 'out-of-range']),
   findings: z.array(RehearsalAuditFindingSchema).max(32), omittedFindings: z.int().nonnegative(),
   authoredNotes: z.array(Note.extend({ retainedFrame: z.boolean(), sourceStatus: z.enum(['not-specified', 'resolved', 'unavailable']).optional(),
-    timeMs: z.int().nonnegative().optional() })).max(16),
+    timeMs: z.int().nonnegative().optional(), evidence: RetainedNoteEvidence.optional() })).max(16),
 });
 export type RehearsalAuditReport = z.infer<typeof RehearsalAuditReportSchema>;
 

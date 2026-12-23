@@ -286,7 +286,8 @@ export function effectCueFollowingAudioIds(shot: Shot, cue: EffectCue): Readonly
 }
 
 /** Move the same ordinary editable tracks in the originating editor transaction. */
-export function followEffectCues(previous: Project, edited: Project): Project {
+export function followEffectCues(previous: Project, edited: Project,
+  nativeCatch?: { shotId: string; cueId: string; propId: string }): Project {
   let changed = false;
   const oldShots = new Map([...previous.shots, ...(previous.compositions ?? []).map(row => row.content)].map(shot => [shot.id, shot]));
   const apply = (raw: Shot): Shot => {
@@ -310,7 +311,14 @@ export function followEffectCues(previous: Project, edited: Project): Project {
       };
       const keep = (value: number, oldValue?: number) =>
         shift(value, oldValue, frameTimeMs(frameIndexForTimeMs(value)) === value);
-      const layerIds = new Set(cue.layerIds), eventIds = new Set(cue.eventIds);
+      const catchLayers = old.layers.filter(layer => (cue.layerIds.includes(layer.id) ||
+        cue.parentKeys?.some(key => key.layerId === layer.id)) && layer.source.kind === 'asset' &&
+        (layer.contactPasses?.some(pass => pass.kind === 'catch') || (cue.driver.kind === 'marker' &&
+          layer.parentKeys?.some(key => key.timeMs === prior.lastDriverMs && key.parentAttachment?.target.kind === 'character-part'))));
+      if (catchLayers.length && (catchLayers.length !== 1 || nativeCatch?.shotId !== raw.id ||
+          nativeCatch.cueId !== cue.id || nativeCatch.propId !== catchLayers[0]!.id))
+        throw new Error('此接点有真实握持依赖；请预览接住重排，不直接移动归属和关键帧。');
+      const layerIds = new Set(cue.layerIds.filter(id => id !== catchLayers[0]?.id)), eventIds = new Set(cue.eventIds);
       const dialogueIds = new Set(cue.dialogueIds ?? []), audioIds = effectCueFollowingAudioIds(shot, cue);
       shot = { ...shot, layers: shot.layers.map(layer => {
         if (!layerIds.has(layer.id)) return layer;

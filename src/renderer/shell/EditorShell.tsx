@@ -1,3 +1,4 @@
+import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
@@ -11,7 +12,8 @@ import { createDirectorReceiptChecks } from './directorReceiptChecks';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
-import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
+import { SingleSeriesEpisodeFields, defaultSingleEpisodeDraft, type SingleEpisodeDraft } from './SingleSeriesEpisodeFields';
+import type { SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
 import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
 import { AdjustmentLayerControls } from './AdjustmentLayerControls';
@@ -158,7 +160,7 @@ import { GenesisActorCreationFeedback } from '../features/characters/GenesisActo
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
-import { GenesisScriptContext, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
+import { GenesisScriptContext, type EditorialPreviewGeometry, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
@@ -1114,9 +1116,7 @@ export function EditorShell(): React.JSX.Element {
     | null
   >(null);
   const [seriesTemplateInput, setSeriesTemplateInput] = useState<SeriesTemplateOptions>();
-  const [episodeInput, setEpisodeInput] = useState<Pick<SeriesEpisodeOptions, 'productionOrder' | 'storyStart' | 'storyEnd' | 'resourceMode' | 'storyNote' | 'bindings'>>({
-    productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen',
-  });
+  const [episodeInput, setEpisodeInput] = useState<SingleEpisodeDraft>(defaultSingleEpisodeDraft);
   const [seriesPlanMessage, setSeriesPlanMessage] = useState('');
   const [newProjectParentDirectory, setNewProjectParentDirectory] =
     useState('');
@@ -1138,7 +1138,7 @@ export function EditorShell(): React.JSX.Element {
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
-    const { draftId, revision, session, imageIds, unlistedImagesUnavailable,
+    const { draftId, revision, session, imageIds, videoIds, unlistedImagesUnavailable,
       historicalAudioIds, liveAudioIds, historicalAudioUnavailable, historicalVideoUnavailable } = retainedRehearsalPreview;
     return {
       audio: createRetainedProductPreviewAudioSource({
@@ -1152,7 +1152,7 @@ export function EditorShell(): React.JSX.Element {
       }),
       image: async request => {
         const { assetId, sha256 } = request;
-        if (imageIds.has(assetId)) {
+        if (imageIds.has(assetId) || videoIds.has(parseFlaVideoFrameAssetKey(assetId)?.assetId ?? '')) {
           return window.pandaStage.desktopAutomation.readRehearsalImage({ draftId, revision, session, assetId, sha256 });
         }
         if (unlistedImagesUnavailable) return {
@@ -1170,7 +1170,7 @@ export function EditorShell(): React.JSX.Element {
   const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
   const draftPreviewPaused = useRef(false);
   const draftPreviewRange = useRef<'project' | 'shot'>('shot');
-  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number } | undefined>(undefined);
+  const draftPreviewGeometry = useRef<Pick<EditorialPreviewGeometry, 'width' | 'height' | 'fit' | 'cropPosition' | 'startTimeMs' | 'takeAudition'> | undefined>(undefined);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
@@ -2498,6 +2498,11 @@ export function EditorShell(): React.JSX.Element {
         return;
       }
       requestNewProject();
+      if (inspected.value.series?.kind === 'template') {
+        const nonActorSlots = new Set(inspected.value.series.spec.slots.filter(slot => slot.kind !== 'actor').map(slot => slot.id));
+        setEpisodeInput(previous => ({ ...previous, resourceMode: undefined,
+          bindings: Object.fromEntries(Object.entries(previous.bindings ?? {}).filter(([id]) => nonActorSlots.has(id))) }));
+      }
       setProjectTemplateMode({
         kind: 'from-template',
         templateRoot: response.projectRoot,
@@ -2754,14 +2759,14 @@ export function EditorShell(): React.JSX.Element {
     return true;
   };
   const openVerifiedLiveEditorialPreview = (sourceProject: Project, shotId: string, startTimeMs: number, draft = sourceProject,
-    range: 'project' | 'shot' = 'project'): boolean => {
+    range: 'project' | 'shot' = 'project', takeAudition?: import('../features/shots/GenesisScriptContext').EditorialPreviewGeometry['takeAudition']): boolean => {
     const source = editorProjectStore.getSnapshot();
     const instanceId = editorProjectStore.getProjectInstanceId();
     if (!source || source.project !== sourceProject || draft.id !== sourceProject.id || instanceId === null || productPreviewOpenRef.current) return false;
     liveEditorialPreviewSource.current = {
       projectRoot: source.projectRoot, projectId: draft.id, revision: source.revision, instanceId,
     };
-    if (!openGenesisPreview.current(draft, shotId, range, { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) {
+    if (!openGenesisPreview.current(draft, shotId, range, { width: draft.width, height: draft.height, fit: 'contain', startTimeMs, takeAudition })) {
       liveEditorialPreviewSource.current = undefined;
       return false;
     }
@@ -2895,7 +2900,9 @@ export function EditorShell(): React.JSX.Element {
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.assets.commitGenesisVisual(payload));
       },
-      preview: (draft, shotId, range, geometry) => openGenesisPreview.current(draft, shotId, range, geometry),
+      preview: (draft, shotId, range, geometry) => geometry?.takeAudition && geometry.readOnlySource
+        ? openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, draft, 'project', geometry.takeAudition)
+        : openGenesisPreview.current(draft, shotId, range, geometry),
     } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
@@ -4139,7 +4146,7 @@ export function EditorShell(): React.JSX.Element {
     },
     previewDraft: (project, shotId, range, geometry, retained) => {
       if (range && geometry?.readOnlySource) {
-        const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range);
+        const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range, geometry.takeAudition);
         if (opened && range === 'shot') {
           draftPreviewPaused.current = geometry.startPaused === true;
           setRetainedRehearsalPreview(retained);
@@ -4489,6 +4496,7 @@ export function EditorShell(): React.JSX.Element {
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
+              takeAudition={productPreviewDraft ? draftPreviewGeometry.current?.takeAudition : undefined}
               onSceneCut={productPreviewDraft && draftPreviewRange.current === 'project' && projectSnapshot.project.editorialSequences?.some(sequence => sequence.id ===
                 productPreviewDraft.activeEditorialSequenceId && sequence.cameraCut) ? draftSceneCutEditor.current : undefined}
               dialogueSilence={dialogueSilence}
@@ -4620,28 +4628,8 @@ export function EditorShell(): React.JSX.Element {
               {seriesPlanMessage && <p role="status">{seriesPlanMessage}</p>}
             </>}
           </fieldset> : projectTemplateMode?.kind === 'from-template' && projectTemplateMode.summary.series?.kind === 'template'
-          ? <><fieldset disabled={busy}>
-            <legend>从系列模板 v{projectTemplateMode.summary.series.spec.version} 创建新集</legend>
-            {([['productionOrder', '制作顺序'], ['storyStart', '剧情起点'], ['storyEnd', '剧情终点']] as const).map(([key, label]) =>
-              <label key={key}>{label}<input type="number" min={0} value={episodeInput[key]} onChange={event =>
-                setEpisodeInput({ ...episodeInput, [key]: Number(event.target.value) })} /></label>)}
-            <label>资源方式<select value={episodeInput.resourceMode} onChange={event =>
-              setEpisodeInput({ ...episodeInput, resourceMode: event.target.value as SeriesEpisodeOptions['resourceMode'] })}>
-              <option value="frozen">冻结当前版本</option><option value="follow">跟随资源库</option><option value="independent">独立使用</option></select></label>
-            <label>剧情依据<textarea value={episodeInput.storyNote ?? ''} maxLength={4000} onChange={event =>
-              setEpisodeInput({ ...episodeInput, storyNote: event.target.value })} /></label>
-            {projectTemplateMode.summary.series.spec.slots.map(slot => <label key={slot.id}>{slot.label}
-              <select value={episodeInput.bindings?.[slot.id] ?? slot.defaultId ?? ''} onChange={event => {
-                const bindings = { ...episodeInput.bindings };
-                if (event.target.value) bindings[slot.id] = event.target.value; else delete bindings[slot.id];
-                setEpisodeInput({ ...episodeInput, bindings });
-              }}>
-                <option value="">使用模板默认或留空</option>
-                {projectTemplateMode.summary.seriesChoices?.find(row => row.slotId === slot.id)?.values.map(row =>
-                  <option key={row.id} value={row.id}>{row.name}</option>)}
-              </select></label>)}
-          </fieldset>
-          <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
+          ? <><SingleSeriesEpisodeFields template={projectTemplateMode.summary} draft={episodeInput} busy={busy} onChange={setEpisodeInput} />
+          <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={{ ...episodeInput, resourceMode: episodeInput.resourceMode ?? 'frozen' }}
             onOpenScene={target => void openSavedRoughCutAppearance(target)}
             onOpen={(root, focus) => {
               cancelNewProject();
@@ -4663,6 +4651,7 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
+        onOpenScene={target => void openSavedRoughCutAppearance(target)}
         currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot}
         prepareActorRetry={async segment => {
           const captured = editorProjectStore.getSnapshot(), instance = editorProjectStore.getProjectInstanceId();

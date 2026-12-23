@@ -5,6 +5,9 @@ export const CharacterAppearanceShape = {
   characterId: z.uuid(),
   rigAppearance: z.enum(['whole', 'restore']).optional(),
   rigDonorId: z.uuid().optional(),
+  rigSupplement: z.strictObject({ partIds: z.array(z.uuid()).max(128),
+    hidePartIds: z.array(z.uuid()).max(128).optional(), jointIds: z.array(z.uuid()).min(1).max(128).optional() })
+    .refine(input => input.jointIds ? !input.partIds.length && !input.hidePartIds?.length : input.partIds.length > 0).optional(),
   recoveryMapping: z.strictObject({ parts: z.record(z.uuid(), z.uuid()).optional(),
     bones: z.record(z.uuid(), z.uuid()).optional() }).optional(),
   scope: z.discriminatedUnion('kind', [

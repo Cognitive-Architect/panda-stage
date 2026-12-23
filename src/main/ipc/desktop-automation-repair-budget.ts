@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { RepairCurveFingerprintSchema, type DurableRepairStop } from '../../shared/rehearsal-repair-api';
+import { RepairCurveFingerprintSchema, RepairDirectorStopSchema, type RepairDirectorStop, type DurableRepairStop } from '../../shared/rehearsal-repair-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
 const Slot = z.strictObject({ attemptId: z.uuid() });
@@ -12,7 +12,7 @@ const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopp
   terminalStop: z.strictObject({ reason: z.literal('oscillation'), source: z.literal('native-repeated-motion') }).optional(),
 }).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
   (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)));
-const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: z.enum(['no-gain', 'worse']),
+const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: RepairDirectorStopSchema,
   source: z.literal('director-judgment') });
 export type LocalRepairReservation = { index: number; claim: z.infer<typeof Slot> };
 type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string };
@@ -79,7 +79,7 @@ export function createRepairBudgetStore(userData: string) {
         return readCurrent(directory);
       });
     },
-    recordStop(directory: string, reservation: LocalRepairReservation, candidateId: string, reason: 'no-gain' | 'worse') {
+    recordStop(directory: string, reservation: LocalRepairReservation, candidateId: string, reason: RepairDirectorStop) {
       return serialized(directory, async () => {
         const status = await readCurrent(directory);
         if (status.stopped) return status;

@@ -11,6 +11,9 @@ export const RevealPointSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('driver'), ...ShotRef, driver: VisualDriver }),
   z.strictObject({ kind: z.literal('audio'), ...ShotRef, clipId: IdSchema }),
   z.strictObject({ kind: z.literal('mix-audio'), clipId: IdSchema }),
+  z.strictObject({ kind: z.literal('dialogue'), ...ShotRef, dialogueId: IdSchema, channel: z.enum(['dialogue', 'narration']) }),
+  z.strictObject({ kind: z.literal('subtitle'), ...ShotRef, dialogueId: IdSchema }),
+  z.strictObject({ kind: z.literal('sequence-subtitle'), cueId: IdSchema }),
 ]);
 const Knowledge = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character'), characterId: IdSchema,
@@ -20,13 +23,26 @@ const Knowledge = z.discriminatedUnion('kind', [
 ]);
 export const EditorialRevealSchema = z.strictObject({
   id: IdSchema, name: NameSchema, happens: RevealPointSchema,
+  sourceClue: z.strictObject({ sourceId: IdSchema, clueKey: z.string().trim().min(1).max(120) }).optional(),
   audienceTargetMs: Time,
   knowledge: z.array(Knowledge).max(48),
-  evidence: z.array(z.strictObject({ id: IdSchema, at: RevealPointSchema, note: Note,
+  evidence: z.array(z.strictObject({ id: IdSchema, at: RevealPointSchema, note: Note, channel: z.enum(['picture', 'sound']).optional(),
     disposition: z.enum(['review', 'intentional-early']) })).max(48)
-    .refine(rows => new Set(rows.map(row => row.id)).size === rows.length),
+    .refine(rows => new Set(rows.map(row => row.id)).size === rows.length && rows.every(row => !row.channel ||
+      (row.channel === 'picture' ? row.at.kind === 'frame' || row.at.kind === 'driver' : row.at.kind === 'audio' || row.at.kind === 'mix-audio'))),
   reactions: z.array(z.strictObject({ id: IdSchema, at: RevealPointSchema, note: Note, characterId: IdSchema.optional() })).max(48)
     .refine(rows => new Set(rows.map(row => row.id)).size === rows.length),
 });
 export type EditorialReveal = z.infer<typeof EditorialRevealSchema>;
 export type RevealPoint = z.infer<typeof RevealPointSchema>;
+
+/** Explicit correspondence: only the order of these two dedicated effect cues. */
+export const EditorialRevealOrderSelectionSchema = z.strictObject({
+  sourceSequenceId: IdSchema,
+  mappings: z.tuple([
+    z.strictObject({ sourceClueId: IdSchema, targetClueId: IdSchema }),
+    z.strictObject({ sourceClueId: IdSchema, targetClueId: IdSchema }),
+  ]),
+}).refine(({ mappings: [a, b] }) => a.sourceClueId !== b.sourceClueId && a.targetClueId !== b.targetClueId,
+  '请选择两条不同的来源线索及两条不同的目标线索。');
+export type EditorialRevealOrderSelection = z.infer<typeof EditorialRevealOrderSelectionSchema>;

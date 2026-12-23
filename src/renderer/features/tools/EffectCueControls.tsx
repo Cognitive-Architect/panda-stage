@@ -2,7 +2,7 @@ import { useState, useSyncExternalStore } from 'react';
 import type { EffectRetimeAudioPolicy } from '../../../domain/models/effectCue';
 import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
-import { planEffectCueRetime } from '../../../domain/services/EffectCueRetimeService';
+import { planSourceCueRetime } from '../../../domain/services/EffectCueSourceImpact';
 import { AudioClipService } from '../../../domain/services/AudioClipService';
 import { bindEffectCue, effectDrivers, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -44,7 +44,9 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
   const [error, setError] = useState('');
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, EffectRetimeAudioPolicy>>({});
   const [retime, setRetime] = useState<{ shotId: string; snapshot: EditorProjectSnapshot;
-    result: ReturnType<typeof planEffectCueRetime>; audioPolicy: EffectRetimeAudioPolicy }>();
+    result: ReturnType<typeof planSourceCueRetime>; audioPolicy: EffectRetimeAudioPolicy }>();
+  const audioSchedule = (item: { sourceMs: number; sourceEndMs: number; outputIntervals: { startMs: number; endMs: number }[] } | null) =>
+    item ? '源 '+item.sourceMs+'–'+item.sourceEndMs+' ms / 成片 '+(item.outputIntervals.length ? item.outputIntervals.map(row=>row.startMs+'–'+row.endMs).join('、')+' ms' : '无排程') : '未知';
   const shownRetime = retime?.shotId === shot.id && retime.snapshot === snapshot ? retime.result : undefined;
   const drivers = effectDrivers(shot);
   const driver = drivers.find(row => JSON.stringify(row.driver) === driverKey)?.driver;
@@ -97,10 +99,20 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         const actual = new Set(currentShot?.audioClips.map(clip => clip.id));
         const audioPolicy = (policyDrafts[cue.id] ?? []).filter(({ clipId }) => bound.has(clipId) && actual.has(clipId));
         setRetime({ snapshot, shotId: shot.id, audioPolicy,
-          result: planEffectCueRetime(live.project, shot.id, cue.id, currentTimeMs, audioPolicy) });
+          result: planSourceCueRetime(live.project, shot.id, cue.id, currentTimeMs, audioPolicy) });
       })}>查看移到播放头的影响</Button>}
       {shownRetime?.receipt.cueId === cue.id && <div aria-label="接点移动预览">
-        <p>接点 {shownRetime.receipt.fromMs} → {shownRetime.receipt.toMs} ms</p>
+        <p>源镜接点 {shownRetime.receipt.fromMs} → {shownRetime.receipt.toMs} ms</p>
+        {shownRetime.receipt.sourceImpact.occurrences.length > 0 && <details open>
+          <summary>修改源镜的全部出镜影响（原生数据，未逐帧验收）</summary>
+          <ul>{shownRetime.receipt.sourceImpact.occurrences.map(row => <li key={row.sequenceId+row.occurrenceId}>
+            {row.sequenceName} · 第 {row.index} 段 · {row.rate}× · {row.status === 'native-changed' ? '原生内容有变化' : row.status === 'masked-by-take' ? '独立演法已覆盖本次修改' : '不变'}
+            {row.takeId && ' · 独立演法'} · {row.cue.before?.outputMs ?? '裁切外'} → {row.cue.after?.outputMs ?? '裁切外'} ms
+            {row.maskedFieldCount > 0 && ' · '+row.maskedFieldCount+' 个源字段未传入此演法'}
+            {row.audio.length > 0 && <ul>{row.audio.map(item=><li key={item.id}>{item.label} · 源镜{({follow:'随动',lock:'固定',detach:'解绑'})[item.sourceMode]} · {audioSchedule(item.before)} → {audioSchedule(item.after)}</li>)}</ul>}
+          </li>)}</ul>
+          <p>仅改一次回放，请使用作品序列的指定出镜改时。</p>
+        </details>}
         {shownRetime.receipt.conflicts.map(message => <p key={message} role="alert">{message}</p>)}
         {(shownRetime.receipt.following.length > 0 || shownRetime.receipt.fixed.length > 0) && <ul>
           {([...shownRetime.receipt.following.map(row => ({ ...row, status: '随接点移动' })),
@@ -117,6 +129,7 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
             {' · '}{row.beforeMs} → {row.afterMs} ms</li>)}
         </ul> : null}
         {!shownRetime.receipt.changed && shownRetime.receipt.conflicts.length === 0 && <p>已在目标位置。</p>}
+        <Button type="button" variant="secondary" onClick={() => setRetime(undefined)}>取消源镜改时预览</Button>
         {shownRetime.receipt.changed && <>
           {onPreview && <Button type="button" variant="secondary" onClick={() => run(() => {
             if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新预览。');
@@ -125,8 +138,9 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
           <Button type="button" variant="secondary" onClick={() => run(() => {
             if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新预览。');
             editorProjectStore.editProject(project => {
-              const plan = planEffectCueRetime(project, shot.id, cue.id, shownRetime.receipt.toMs, retime?.audioPolicy);
+              const plan = planSourceCueRetime(project, shot.id, cue.id, shownRetime.receipt.toMs, retime?.audioPolicy);
               if (plan.receipt.conflicts.length) throw new Error(plan.receipt.conflicts[0]);
+              if (plan.receipt.sourceImpact.digest !== shownRetime.receipt.sourceImpact.digest) throw Error('源镜影响已变化，请重新预览。');
               return plan.project;
             }, '移动接点与关联内容');
             setRetime(undefined);

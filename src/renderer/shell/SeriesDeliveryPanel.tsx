@@ -5,6 +5,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
+import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { SeriesArtifactInspection, SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
 
 type TemporaryTake = NonNullable<Extract<SeriesDeliveryAction, { kind: 'preview' }>['batch']['sources'][number]['temporaryTake']>;
@@ -34,8 +35,8 @@ function checkedAuditions(batch: Extract<SeriesDeliveryAction, { kind: 'preview'
   })));
 }
 
-export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
-  roots?: string[]; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
+export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
+  roots?: string[]; onOpenScene?: (scene: SavedSeriesScene) => void; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
 }) {
   const [paths, setPaths] = useState(starter(roots));
   const [targets, setTargets] = useState<Target[]>([]);
@@ -253,10 +254,20 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
       const receipt = 'state' in row ? row : queue && 'state' in queue ? queue : undefined;
       const inspected = receipt && inspections[receipt.jobId];
       const inspection = receipt && inspected && inspected.outputPath === receipt.outputPath && inspected.state === receipt.state &&
-        inspected.series.sourceSignature === receipt.series?.sourceSignature ? inspected : undefined;
+        inspected.series.sourceSignature === receipt.series?.sourceSignature &&
+        (!inspected.audioWindow || inspected.attempts === receipt.attempts) ? inspected : undefined;
       const handback = inspection?.handback;
       const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
       const series = 'series' in row ? row.series : receipt?.series;
+      const pending = handback?.temporaryDecision;
+      const actual = pending?.originalAppearance;
+      const sample = series?.temporaryTake;
+      const located = inspection?.verification === 'verified' && handback?.savedProject.status === 'frozen-version' &&
+        handback.savedProject.editorHasUnsavedChanges === false && pending && actual && sample && receipt &&
+        inspection.series.batchId === series?.batchId && inspection.series.requestFingerprint === series?.requestFingerprint &&
+        actual.projectId === receipt.projectId && actual.projectRoot === series?.projectRoot &&
+        actual.sequenceId === series?.sequenceId && actual.occurrenceId === sample.occurrenceId && actual.shotId === sample.shotId &&
+        pending.sampleTakeId === sample.takeId && pending.sampleTakeName === sample.takeName && pending.reason === sample.reason ? pending : undefined;
       const failedSource = 'projectRoot' in row ? targets.find(target => target.root.root === row.projectRoot &&
         ('sequenceId' in row ? row.sequenceId ?? '' : '') === target.sequenceId) : undefined;
       const sequenceName = series?.sequenceName ?? ('sequenceName' in row ? row.sequenceName : undefined) ??
@@ -264,14 +275,9 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
         ('sequenceId' in row && row.sequenceId ? '所选剪法（未能读取名称）' : undefined);
       const presetName = series?.presetName ?? ('presetName' in row ? row.presetName : undefined);
       const status = error && (/^[A-Z][A-Z_]+$/u.test(error) ? queueProblem(error) : error);
-      return <li key={row.jobId}>
-        {[failedSource?.root.name ?? ('projectName' in row ? row.projectName : undefined), sequenceName, presetName,
-          'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
-          receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
-        {series?.temporaryTake && <span> · 未决试映：{series.temporaryTake.takeName} · {series.temporaryTake.reason}</span>}
-        {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
-        {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
-        {receipt?.series && <button type="button" disabled={busy} onClick={() => void operate(async () => {
+      const inspect = (audioWindow?: { startMs: number; endMs: number }) => {
+        if (!receipt?.series) return;
+        void operate(async () => {
           // Until a new check completes, a previously verified artifact need
           // not still be there. Clear this row and its locator before I/O.
           setInspections(previous => {
@@ -280,10 +286,22 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
             delete remaining[receipt.jobId];
             return remaining;
           });
-          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId });
+          const value = await run({ kind: 'inspect-artifact', jobId: receipt.jobId, ...(audioWindow && { audioWindow }) });
           if (!('verification' in value) || value.jobId !== receipt.jobId) throw new Error('未收到这一份的文件核对结果。');
           setInspections(previous => ({ ...previous, [receipt.jobId]: value }));
-        })}>核对本集交回</button>}
+        });
+      };
+      const tailEnd = Math.floor(receipt?.media?.durationMs ?? 0);
+      return <li key={row.jobId}>
+        {[failedSource?.root.name ?? ('projectName' in row ? row.projectName : undefined), sequenceName, presetName,
+          'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
+          receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
+        {series?.temporaryTake && <span> · 未决试映：{series.temporaryTake.takeName} · {series.temporaryTake.reason}</span>}
+        {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
+        {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
+        {receipt?.series && <button type="button" disabled={busy} onClick={() => inspect()}>核对本集交回</button>}
+        {receipt?.series && receipt.state === 'completed' && tailEnd > 0 &&
+          <button type="button" disabled={busy} onClick={() => inspect({ startMs: Math.max(0, tailEnd - 1000), endMs: tailEnd })}>核对最后一秒声音</button>}
         {receipt?.seriesUrgentNext && <span> · 下一个同批安全机会优先</span>}
         {receipt?.series && receipt.state === 'queued' && receipt.snapshotId &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {
@@ -322,8 +340,19 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
           {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
           <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
             : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}
-            {' '}待决候选请回原工程核对；这份文件回执不证明候选已解决。</p>
+            {' '}待决候选仍未解决；回执不代表已经采纳。</p>
+          {located ? <div>
+            <p>已定位未决试映：{located.sampleTakeName} · {located.reason} ·
+              {' 保存剪辑 ' + located.originalAppearance.startMs + '–' + located.originalAppearance.endMs + ' ms'}</p>
+            {onOpenScene && <button type="button" disabled={busy} onClick={() => onOpenScene(located.originalAppearance)}>
+              回到原出镜并暂停（不选版）
+            </button>}
+          </div> : <p>待决项未获得可定位的确切保存版凭证；请回原工程核对。</p>}
         </div>}
+        {inspection?.audioWindow && <p>影片 {inspection.audioWindow.startMs}–{inspection.audioWindow.endMs} ms：
+          {{ signal: '解码检测到达到或超过阈值的声音', 'below-threshold': '完整实测样本低于静音阈值',
+            'no-track': '已核对文件，交付未记录音轨', unknown: '声音证据未知或未覆盖完整范围' }[inspection.audioWindow.status]}
+          （-50 dBFS，其他范围、内容及实际听感未核对）</p>}
         {inspection?.verification === 'verified' && inspection.media && renderTrace?.(inspection)}
         {'conflict' in row && row.conflict ? ' · 目标已存在，不覆盖。请换一个文件名。' : ''}
         {status ? ` · ${status}` : ''}

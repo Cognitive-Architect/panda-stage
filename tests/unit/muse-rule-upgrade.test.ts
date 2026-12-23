@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it } from 'vitest';
-import { ProjectSchema, type Project } from '../../src/domain';
+import { ProjectSchema, ShotService, type Project } from '../../src/domain';
 import { MuseAdaptationReportQuerySchema, MuseAdaptationSchema } from '../../src/domain/models/museAdaptation';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { queryDesktopProject } from '../../src/renderer/shell/desktopAutomationQuery';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
@@ -98,4 +100,50 @@ it('compares only retained declared source results and protects final and indepe
     ruleUpgrade: { rows: [{ status: 'keep-manual' }] },
   } });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('后来手修');
+});
+
+it('explicitly applies the compared mode to only the selected evidenced shot, retaining legacy and protected shots on reopen', () => {
+  const original = sourceFixture();
+  const withSecond = new ShotService().create(original.project, { name: '旧镜二', durationMs: 1000 });
+  const withThird = new ShotService().create(withSecond, { name: '定稿镜', durationMs: 1000 });
+  const [shot, second, third] = withThird.shots;
+  const at = { chapter: '一场', start: 1, end: 1 };
+  const source = {
+    ...original.source,
+    shots: [shot!, second!, third!].map(row => ({ ...original.source.shots[0]!, shotId: row.id, name: row.name,
+      durationMs: row.durationMs, layerIds: row.layers.map(layer => layer.id), snapshot: stableReceiptJson(row) })),
+    adaptation: { workId: randomUUID(), version: '旧稿', title: '作品', readThrough: at,
+      excerpts: [{ key: 'kick', at, text: '踢空。' }],
+      links: [1, 2, 3].map(block => ({ block, sourceKeys: ['kick'], action: 'keep' as const,
+        reason: '已记录的剧情结果', actionOutcome: { label: '踢击', original: 'miss' as const, candidate: 'miss' as const } })) },
+    adaptationBindings: [shot!, second!, third!].map((row, index) => ({ index, shotId: row.id })),
+  };
+  const project = editShotApproval(ProjectSchema.parse({ ...withThird, genesisScriptSources: [source] }), third!.id, 'finalize');
+  editorProjectStore.open('C:/test/legacy-rule.pandastage', project);
+  const run = (shotIds: string[], expectedRevision = editorProjectStore.getSnapshot()!.revision) => {
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    return executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId,
+      appVersion: 'test', deadlineMs: Date.now() + 5000, command: {
+        name: 'script.rule-upgrade.apply', session, expectedRevision, sourceId: source.id,
+        ruleUpgrade: { mode: 'faithful', shotIds },
+      } }), () => false);
+  };
+  const before = editorProjectStore.getSnapshot()!;
+  expect(run([shot!.id], before.revision + 1)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(run([shot!.id, third!.id])).toMatchObject({ ok: true, data: {
+    appliedShotIds: [shot!.id], rows: [{ status: 'review' }, { status: 'keep-final' }],
+  } });
+  const adopted = editorProjectStore.getSnapshot()!;
+  expect(adopted.project.shots).toEqual(project.shots);
+  expect(adopted.project.genesisScriptSources![0]!.adaptation).not.toHaveProperty('mode');
+  expect(adopted.project.genesisScriptSources![0]!.shots.map(row => row.adaptationMode)).toEqual(['faithful', undefined, undefined]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(run([shot!.id])).toMatchObject({ ok: true, data: { appliedShotIds: [] } });
+  expect(editorProjectStore.getSnapshot()).toBe(adopted);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted.project)));
+  expect(preview(reopened, source.id, [shot!.id, second!.id, third!.id])).toMatchObject({ ok: true, data: {
+    ruleUpgrade: { currentMode: null, sourceMode: null, mixedModes: true, rows: [{ currentMode: 'faithful' }, { currentMode: null }, { status: 'keep-final' }] },
+  } });
 });

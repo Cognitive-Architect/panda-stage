@@ -194,7 +194,7 @@ export class ExportQueueStore {
       signal.throwIfAborted();
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
         project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), ...(request.actorDelivery ? { actorDelivery: request.actorDelivery } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
-            ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) },
+            ...(images ? ('scope' in target ? { scope: target.scope } : {}) : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) },
       { audioBus: request.series?.audioStem?.bus, mutedRoles: request.edition?.mutedRoles });
       if (prepared.status !== 'PREPARATION_READY') {
         throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED', prepared.status === 'BLOCK' ? prepared.issues[0] : undefined);

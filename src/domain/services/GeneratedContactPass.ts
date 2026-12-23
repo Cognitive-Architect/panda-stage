@@ -76,7 +76,7 @@ export function clearGeneratedContactPass(project: Project, address: Address): P
 }
 
 export function recordGeneratedContactPass(before: Project, after: Project, address: Address &
-  Pick<Partial<ContactPass>, 'handoffLink' | 'handoffSource' | 'handoffTiming'>): Project {
+  Pick<Partial<ContactPass>, 'handoffLink' | 'handoffSource' | 'handoffTiming' | 'catchTiming' | 'seatTiming'>): Project {
   const first = sourceShot(before, address.shotId), last = sourceShot(after, address.shotId);
   const old = first.layers.find(layer => layer.id === address.layerId)!;
   const owner = last.layers.find(layer => layer.id === address.layerId)!;

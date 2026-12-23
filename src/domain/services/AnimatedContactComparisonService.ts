@@ -37,7 +37,7 @@ export function animatedContactPoints(project: Project, shot: Shot, layerId: str
   return visual.parts.flatMap(part => {
     if (!part.assetId || part.flaGraphic || part.bitmapSkin || part.vectorSkin || part.nestedGroup ||
       part.visible === false || (part.opacity ?? 1) <= 0 || part.localRect.width <= 0 || part.localRect.height <= 0) return [];
-    return [{ partId: visual.parts.length === 1 && part.source.kind !== 'adaptive-part' ? layerId + ':whole-image' : part.partId, label: part.source.kind === 'adaptive-part'
+    return [{ assetId: part.assetId, partId: visual.parts.length === 1 && part.source.kind !== 'adaptive-part' ? layerId + ':whole-image' : part.partId, label: part.source.kind === 'adaptive-part'
       ? part.source.characterPartId : part.slot, point: (x: number, y: number) => {
         let point = transformPointByVisualPart({ x: part.localRect.x + x * part.localRect.width,
           y: part.localRect.y + y * part.localRect.height }, part);

@@ -56,6 +56,35 @@ const cameraChoices = z.strictObject({
     'Each block may have one camera choice.').optional(),
   current: cameraChoice.optional(),
 });
+export const DirectorPreferenceFamilySchema = z.enum(['performance', 'rhythm', 'role', 'camera', 'soundFx', 'editing']);
+export type DirectorPreferenceFamily = z.infer<typeof DirectorPreferenceFamilySchema>;
+export const DirectorPreferencePatchSchema = z.strictObject({
+  performance: z.strictObject({ intensity: DirectorStyleSchema.shape.intensity }).optional(),
+  rhythm: z.strictObject({ pace: DirectorStyleSchema.shape.pace, reactionMs: DirectorStyleSchema.shape.reactionMs }).optional(),
+  role: z.strictObject({ spacing: DirectorStyleSchema.shape.spacing }).optional(),
+  camera: z.strictObject({ mode: DirectorCameraModeSchema, cameraZoom: DirectorStyleSchema.shape.cameraZoom.optional(),
+    composition: DirectorStyleSchema.shape.composition.optional() }).optional(),
+  soundFx: z.strictObject({ mode: z.literal('keep-native') }).optional(),
+  editing: z.strictObject({ tailMs: DirectorStyleSchema.shape.tailMs }).optional(),
+});
+export type DirectorPreferencePatch = z.infer<typeof DirectorPreferencePatchSchema>;
+export const DirectorSavedPreferencesSchema = z.strictObject({
+  personal: DirectorPreferencePatchSchema.optional(), series: DirectorPreferencePatchSchema.optional(), episode: DirectorPreferencePatchSchema.optional(),
+});
+export const ScopedDirectorPreferencesSchema = z.strictObject({
+  baseStyle: z.enum(['selected', 'inherit']).optional(),
+  current: DirectorPreferencePatchSchema.optional(),
+  shots: z.array(z.strictObject({ block: z.int().positive(), values: DirectorPreferencePatchSchema })).max(96)
+    .refine(rows => new Set(rows.map(row => row.block)).size === rows.length, 'Each block may have one preference patch.').optional(),
+  episode: DirectorPreferencePatchSchema.optional(),
+  ignore: z.array(z.strictObject({ block: z.int().positive(), families: z.array(DirectorPreferenceFamilySchema).max(6) })).max(96)
+    .refine(rows => new Set(rows.map(row => row.block)).size === rows.length, 'Each block may have one temporary ignore list.').optional(),
+});
+export const DirectorPreferenceReceiptSchema = z.strictObject({
+  block: z.int().positive(), mode: DirectorCameraModeSchema,
+  source: z.record(DirectorPreferenceFamilySchema, z.enum(['current', 'shot', 'episode', 'series', 'personal', 'system'])),
+  ignored: z.array(DirectorPreferenceFamilySchema).max(6),
+});
 export const ScriptDirectionSchema = z.strictObject({
   styleId: DirectorStyleId,
   alternateStyleId: DirectorStyleId.optional(),
@@ -63,6 +92,7 @@ export const ScriptDirectionSchema = z.strictObject({
   intent: DirectorIntentSchema.optional(),
   beats: z.array(DirectorBeatSchema).max(96).optional(),
   cameraChoices: cameraChoices.optional(),
+  preferences: ScopedDirectorPreferencesSchema.optional(),
 });
 export type ScriptDirection = z.infer<typeof ScriptDirectionSchema>;
 export const ShotDirectionSchema = z.strictObject({
@@ -70,6 +100,7 @@ export const ShotDirectionSchema = z.strictObject({
   beats: z.array(DirectorBeatSchema).max(96).optional(),
   intent: DirectorIntentSchema.optional(),
   cameraDecision: z.strictObject({ mode: DirectorCameraModeSchema,
-    source: z.enum(['current', 'shot', 'episode', 'style']), generated: z.boolean() }).optional(),
+    source: z.enum(['current', 'shot', 'episode', 'style', 'series', 'personal', 'system']), generated: z.boolean() }).optional(),
+  preferenceReceipt: DirectorPreferenceReceiptSchema.optional(),
   continuityWarnings: z.array(z.string().max(240)).max(16).optional(),
 });

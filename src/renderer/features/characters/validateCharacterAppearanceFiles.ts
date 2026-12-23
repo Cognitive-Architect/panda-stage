@@ -14,6 +14,7 @@ export async function validateCharacterAppearanceFiles(
   assertLive();
   const donor = input.rigDonorId ? snapshot.project.characters.find(character => character.id === input.rigDonorId) : undefined;
   const borrowed = donor?.mode === 'adaptive-parts' ? resolveEffectiveRig(donor, {}).parts.flatMap(part => {
+    if (input.rigSupplement && !input.rigSupplement.partIds.includes(part.partId)) return [];
     const visual = resolveCharacterPartVisualSource(part);
     return visual.kind === 'image' ? [visual.assetId] : [];
   }) : [];
