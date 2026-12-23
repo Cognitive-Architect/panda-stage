@@ -3,6 +3,7 @@ import { ExportVideoOptionsSchema } from '../../shared/export-output-profile';
 import { IdSchema } from './common';
 
 const Frame = z.int().min(0).max(86_400);
+export const PropFlightEditorialCutSchema = z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, frame: Frame });
 const Grip = z.strictObject({ actorId: IdSchema, handId: IdSchema, markId: IdSchema, graspFrame: Frame, releaseFrame: Frame });
 export const PropHandoffSchema = z.strictObject({
   propId: IdSchema,
@@ -13,7 +14,7 @@ export const PropHandoffSchema = z.strictObject({
   releaseMode: z.literal('place').optional(),
   releasePush: z.strictObject({ x: z.number().min(-100).max(100), y: z.number().min(-100).max(100) }).optional(),
   depthMode: z.enum(['preserve', 'inherit']).default('preserve'),
-  editorialCut: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, frame: Frame }).optional(),
+  editorialCut: PropFlightEditorialCutSchema.optional(),
   cut: z.strictObject({ shotId: IdSchema, propId: IdSchema, afterFrame: Frame, ownerId: IdSchema.nullable(), carry: z.literal(true).optional() }).optional(),
 });
 export type PropHandoff = z.input<typeof PropHandoffSchema>;
@@ -24,5 +25,12 @@ export const PropHandoffTimingSchema = PropHandoffSchema.omit({ propId: true, ou
 export const AuthoredPropCatchSchema = z.strictObject({
   propId: IdSchema, receiverId: IdSchema, handId: IdSchema, markId: IdSchema,
   frame: Frame.min(1), releaseFrame: Frame,
+  flight: z.strictObject({
+    startFrame: Frame, liftPx: z.number().min(0).max(8192),
+    speedMode: z.enum(['constant', 'ease-in-out']).optional(),
+    releaseFromActorId: IdSchema.optional(),
+    editorialCut: PropFlightEditorialCutSchema.optional(),
+    outputFps: ExportVideoOptionsSchema.shape.fps.optional(),
+  }).optional(),
 });
 export type AuthoredPropCatch = z.infer<typeof AuthoredPropCatchSchema>;

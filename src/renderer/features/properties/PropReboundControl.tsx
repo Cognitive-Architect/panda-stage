@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import type { Layer, Project, Shot } from '../../../domain';
 import type { PropReboundInput } from '../../../domain/models/propRebound';
+import { editorialView } from '../../../domain/selectors/editorialClock';
 import { planPropRebound } from '../../../domain/services/PropReboundService';
 import { contactHandBones } from '../../../domain/character-semantic-slots';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
@@ -22,7 +24,7 @@ function NumberControl({ label, value, max, step = 1, change }: {
     onCommit={value => change(step === 1 ? Math.round(value) : value)} />;
 }
 
-type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number) => void };
+type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean; onPreview?: (project: Project, startMs: number, fullProject?: boolean) => void };
 type Preview = ReturnType<typeof planPropRebound>;
 
 export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview }: Props) {
@@ -37,7 +39,7 @@ export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview
   const [tableKey, setTable] = useState('');
   const [plateKey, setPlate] = useState('');
   const [miss, setMiss] = useState({
-    enabled: false, hand: '', mark: '', giver: '', frame: Math.min(maxFrame, playhead + 12), distance: 8, approach: 64, lift: undefined as number | undefined,
+    enabled: false, hand: '', mark: '', giver: '', frame: Math.min(maxFrame, playhead + 12), distance: 8, approach: 64, lift: undefined as number | undefined, ease: false, cut: false,
   });
   const [prepared, setPrepared] = useState<{ snapshot: EditorProjectSnapshot; plan: Preview }>();
   const [error, setError] = useState('');
@@ -61,15 +63,21 @@ export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview
   const mark = marks.find(row => row.id === miss.mark);
   const table = choices.find(item => item.key === tableKey && item.line);
   const plate = choices.find(item => item.key === plateKey);
-  const current = editorProjectStore.getEditingSnapshot() === snapshot && shotStore.getCurrentShotId() === shot.id;
-  const disabled = suspended || layer.locked || !current;
+  const current = () => editorProjectStore.getEditingSnapshot() === snapshot && shotStore.getCurrentShotId() === shot.id &&
+    selectionStore.getSelectedLayerId() === layer.id;
+  const disabled = suspended || layer.locked || !current();
   const plan = prepared?.snapshot === snapshot ? prepared.plan : undefined;
   const reset = () => { setPrepared(undefined); setError(''); };
   const change = (patch: Partial<typeof options>) => { setOptions(old => ({ ...old, ...patch })); reset(); };
   const changeMiss = (patch: Partial<typeof miss>) => { setMiss(value => ({ ...value, ...patch })); reset(); };
   const losslessRef = (row: typeof choices[number]) => ({ layerId: row.layerId, markId: row.markId });
   const inspect = () => {
-    if (disabled || !plate || miss.enabled && (!hand || !mark)) return;
+    if (disabled || !current() || !plate || miss.enabled && (!hand || !mark)) return;
+    const sequence = snapshot.project.editorialSequences?.find(row => row.id === snapshot.project.activeEditorialSequenceId);
+    const occurrences = sequence?.occurrences.filter(row => row.shotId === shot.id);
+    if (miss.enabled && miss.cut && (!sequence || occurrences?.length !== 1)) {
+      setError('请在作品序列中选择本镜头的唯一出镜。'); return;
+    }
     try {
       setError('');
       setPrepared({ snapshot, plan: planPropRebound(snapshot.project, { shotId: shot.id, layerId: layer.id, ...options,
@@ -77,14 +85,15 @@ export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview
         ...(table && { table: losslessRef(table) }), plate: losslessRef(plate),
         ...(miss.enabled && hand && mark && { intentionalMiss: { receiverLayerId: hand.actorId, handId: hand.boneId,
           gripMarkId: mark.id, passFrame: miss.frame, clearancePx: miss.distance, maxApproachPx: miss.approach,
-          releaseFromActorId: miss.giver || undefined, liftPx: miss.lift } }) }) });
+          releaseFromActorId: miss.giver || undefined, liftPx: miss.lift, speedMode: miss.ease ? 'ease-in-out' : 'constant',
+          ...(miss.cut && sequence && occurrences?.[0] && { editorialCut: { sequenceId: sequence.id, occurrenceId: occurrences[0].id, frame: miss.frame } }) } }) }) });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '不能排出所选区段。');
     }
   };
   const apply = () => {
     if (suspended || layer.locked || plan?.status !== 'planned' ||
-      editorProjectStore.getEditingSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) return;
+      !current()) return;
     try {
       editorProjectStore.updateProject(plan.project, '编排道具单次接触');
       reset();
@@ -113,6 +122,8 @@ export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview
         <label><input type="checkbox" checked={miss.lift !== undefined}
           onChange={event => changeMiss({ lift: event.target.checked ? 60 : undefined })} />手动设置飞行抬高量</label>
         {miss.lift !== undefined && <NumberControl label="飞行抬高量" value={miss.lift} max={8192} change={lift => changeMiss({ lift })} />}
+        <label><input type="checkbox" checked={miss.ease} onChange={event => changeMiss({ ease: event.target.checked })} />飞行缓入缓出</label>
+        <label><input type="checkbox" checked={miss.cut} onChange={event => changeMiss({ cut: event.target.checked })} />在擦过手的拍建独立切镜</label>
       </>}
       <label>桌面接触线<select value={tableKey} onChange={event => { setTable(event.target.value); reset(); }}>
         <option value="">无，不参与碰撞</option>
@@ -153,8 +164,9 @@ export function PropReboundControl({ snapshot, shot, layer, suspended, onPreview
         {plan.missEvidence && <p>第 {plan.missEvidence.passFrame} 帧擦过所选手，落地无人持有。
           握点与手骨的三帧最近距离：{plan.missEvidence.nearestPx.toFixed(1)} px。</p>}
         {onPreview && plan.missEvidence && <Button variant="secondary" onClick={() => {
-          if (editorProjectStore.getEditingSnapshot() === snapshot && shotStore.getCurrentShotId() === shot.id)
-            onPreview(plan.project, frameTimeMs(options.startFrame));
+          if (current())
+            onPreview(plan.split ? editorialView(plan.project, plan.split.sequenceId) : plan.project,
+              plan.split?.startSequenceTime ?? frameTimeMs(options.startFrame), !!plan.split);
         }}>预览漏接草稿</Button>}
         <Button onClick={apply}>写入可编辑位移键</Button>
       </>}

@@ -15,6 +15,7 @@ import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveExportFram
 import { pointThroughContactMatrix, projectPointOnContactLine } from './LayerContactMarkService';
 import { LayerMotionService } from './LayerMotionService';
 import { hasVisibleMappedPalm } from './prop-contact-visuals';
+import { assertPropFlightVisible, splitPropFlightAtCut } from './PropHandoffService';
 
 export type { PropReboundInput } from '../models/propRebound';
 type Reference = PropReboundInput['plate'];
@@ -141,7 +142,7 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
   const arc = (from: number, to: number, a: Point, b: Point, lift: number) => {
     const points = sampleCubicBezierBySteps({
       p0: a, p1: { x: mix(a.x, b.x, 0.3), y: a.y - lift }, p2: { x: mix(a.x, b.x, 0.7), y: b.y - lift * 0.45 }, p3: b,
-    }, to - from, 'constant').points;
+    }, to - from, miss?.speedMode ?? 'constant').points;
     for (const [index, point] of points.entries()) samples.set(from + index, point);
   };
   let apexFrame: number | null = null;
@@ -260,7 +261,16 @@ export function planPropRebound(project: Project, raw: PropReboundInput) {
     missEvidence = { outcome: 'intentional-miss' as const, ownerAtLanding: null, receiverLayerId: receiver.id,
       handId: miss.handId, gripMarkId: grip.id, passFrame: miss.passFrame, nearestPx, clearance };
   }
-  return { status: 'planned' as const, project: next, releaseFrame, landingFrame: input.landingFrame,
+  let staged: ReturnType<typeof splitPropFlightAtCut> | undefined;
+  if (miss && prop.source.kind === 'asset') {
+    assertPropFlightVisible(next, shot.id, prop.id, frameTimeMs(releaseFrame), frameTimeMs(input.landingFrame), input.outputFps);
+    if (miss.editorialCut) staged = splitPropFlightAtCut(next, shot.id, prop.id,
+      [miss.receiverLayerId, ...(miss.releaseFromActorId ? [miss.releaseFromActorId] : [])],
+      miss.editorialCut, releaseFrame, input.landingFrame, input.outputFps);
+  } else if (miss?.editorialCut) {
+    throw new Error('跨镜接续请使用已核对来源的图片道具；本镜漏接仍可编辑。');
+  }
+  return { status: 'planned' as const, project: staged?.project ?? next, ...(staged && { split: staged.split }), releaseFrame, landingFrame: input.landingFrame,
     contactFrame, apexFrame, landingPoint: target, keyFrames: [...samples.keys()],
     ignored: table && !useTable ? 'different-depth' as const : null, ...(missEvidence && { missEvidence }) };
 }

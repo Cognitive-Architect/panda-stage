@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ExportVideoOptionsSchema } from '../../shared/export-output-profile';
 import { IdSchema } from './common';
+import { PropFlightEditorialCutSchema } from './propHandoff';
 
 const frame = z.int().nonnegative().max(100_000);
 const contact = z.strictObject({ layerId: IdSchema, markId: IdSchema });
@@ -27,6 +28,8 @@ export const PropReboundInputSchema = z.strictObject({
     clearancePx: z.number().min(1).max(256), maxApproachPx: z.number().min(1).max(256),
     releaseFromActorId: IdSchema.optional(),
     liftPx: z.number().min(0).max(8192).optional(),
+    speedMode: z.enum(['constant', 'ease-in-out']).optional(),
+    editorialCut: PropFlightEditorialCutSchema.optional(),
   }).refine(row => row.clearancePx < row.maxApproachPx, '漏接最小间距必须小于接近上限。').optional(),
 });
 

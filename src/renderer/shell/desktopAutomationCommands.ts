@@ -800,12 +800,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
       const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);
       if (command.name === 'prop.handoff.catch.plan') {
-        const previewed = command.previewInEditor === true && previewDraft(project, command.shotId, 'shot', {
-          width: project.width, height: project.height, fit: 'contain', startTimeMs: Math.max(0, frameTimeMs(command.input.frame) - 400),
-        });
+        const previewed = command.previewInEditor === true && previewDraft(receipt.split ? editorialView(project, receipt.split.sequenceId) : project,
+          command.shotId, receipt.split ? 'project' : 'shot', {
+            width: project.width, height: project.height, fit: 'contain',
+            startTimeMs: receipt.split?.startSequenceTime ?? (receipt.generatedFlight ? frameTimeMs(receipt.generatedFlight.startFrame) : Math.max(0, frameTimeMs(command.input.frame) - 400)),
+          });
         return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
       }
-      editorProjectStore.updateProject(project, '采纳已对齐的道具接住');
+      editorProjectStore.updateProject(project, receipt.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住');
       return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.plan' || command.name === 'prop.handoff.apply') {
@@ -843,8 +845,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (plan.status === 'constraint') return { ok: true, data: { ...plan, revision: current.revision } };
       const { project, ...receipt } = plan;
       if (command.name === 'prop.rebound.plan') {
-        const previewed = command.previewInEditor && previewDraft(project, command.shotId, 'shot',
-          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.startFrame) });
+        const previewed = command.previewInEditor && previewDraft(receipt.split ? editorialView(project, receipt.split.sequenceId) : project,
+          command.shotId, receipt.split ? 'project' : 'shot',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: receipt.split?.startSequenceTime ?? frameTimeMs(command.input.startFrame) });
         return { ok: true, data: { ...receipt, ...(command.previewInEditor && { previewed }), revision: current.revision } };
       }
       editorProjectStore.updateProject(project, '编排道具单次接触');

@@ -68,6 +68,10 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [catchHold, setCatchHold] = useState(4);
   const [catchHand, setCatchHand] = useState('');
   const [catchMark, setCatchMark] = useState('');
+  const [flight, setFlight] = useState({ enabled: false, frames: 6, liftPx: 60, ease: false, giver: '', cut: false });
+  const changeFlight = (patch: Partial<typeof flight>) => {
+    setFlight(value => ({ ...value, ...patch })); setCatchPlan(undefined); setError('');
+  };
   const [catchPlan, setCatchPlan] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number;
     value: ReturnType<typeof planAuthoredPropCatch> }>();
   const [error, setError] = useState('');
@@ -143,10 +147,20 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     if (!live() || old || !canPrepare || !receiver) return;
     const frame = frameIndexForTimeMs(currentTimeMs);
     setPlan(undefined); setCatchPlan(undefined); setError('');
+    const startFrame = frame - flight.frames;
+    const sequence = snapshot.project.editorialSequences?.find(row => row.id === snapshot.project.activeEditorialSequenceId);
+    const occurrences = sequence?.occurrences.filter(row => row.shotId === shot.id);
+    if (flight.enabled && flight.cut && (!sequence || occurrences?.length !== 1)) {
+      setError('请在作品序列中选择本镜头的唯一出镜。'); return;
+    }
     try {
       setCatchPlan({ snapshot, timeMs: atFrame(currentTimeMs), value: planAuthoredPropCatch(snapshot.project, shot.id, {
         propId: layer.id, receiverId: receiver.actorId, handId: receiver.handId,
         markId: catchMark || marks[0]!.id, frame, releaseFrame: frame + catchHold,
+        ...(flight.enabled && { flight: { startFrame, liftPx: flight.liftPx,
+          speedMode: flight.ease ? 'ease-in-out' as const : 'constant' as const, releaseFromActorId: flight.giver || undefined,
+          ...(flight.cut && sequence && occurrences?.[0] && { editorialCut: { sequenceId: sequence.id, occurrenceId: occurrences[0].id,
+            frame: startFrame + Math.ceil(flight.frames / 2) } }) } }),
       }) });
     } catch (cause) { setError(cause instanceof Error ? cause.message : '无法准备接住。'); }
   };
@@ -203,8 +217,19 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
         }}>采纳交接</Button>
       </>}
       </>}
-      {!old && canPrepare && <details><summary>用已编好的飞行接住</summary>
-        <p>在播放头选择已对齐的接手和握点。只生成挂手与放手，不调整既有手势或飞行。</p>
+      {!old && canPrepare && <details><summary>用已编好的飞行接住／生成弧线</summary>
+        <label><input type="checkbox" checked={flight.enabled} onChange={event => changeFlight({ enabled: event.target.checked })} />从起点生成接住弧线</label>
+        {flight.enabled && <>
+          <label>脱手人物<select value={flight.giver} onChange={event => changeFlight({ giver: event.target.value })}>
+            <option value="">原本无人持有</option>{shot.layers.filter(row => row.source.kind === 'character').map(row =>
+              <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+          <NumericField label="飞行帧数（接住前）" scrubLabel="拖动调节飞行帧数" scope={controlScope + ':catch-flight'}
+            value={String(flight.frames)} min={1} max={288} step={1} onCommit={value => changeFlight({ frames: Math.round(value) })} />
+          <NumericField label="弧线抬高量" scrubLabel="拖动调节弧线抬高量" scope={controlScope + ':catch-lift'}
+            value={String(flight.liftPx)} min={0} max={8192} step={1} onCommit={liftPx => changeFlight({ liftPx })} />
+          <label><input type="checkbox" checked={flight.ease} onChange={event => changeFlight({ ease: event.target.checked })} />飞行缓入缓出</label>
+          <label><input type="checkbox" checked={flight.cut} onChange={event => changeFlight({ cut: event.target.checked })} />在飞行中点建独立切镜</label>
+        </>}
         <label>接住手骨<select value={catchHand} onChange={event => { setCatchHand(event.target.value); setCatchPlan(undefined); }}>
           <option value="">选择手</option>{choices.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}
         </select></label>
@@ -215,15 +240,17 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
           value={String(catchHold)} min={1} max={24} step={1} onCommit={value => {
             setCatchHold(Math.round(value)); setCatchPlan(undefined);
           }} />
-        <Button variant="secondary" disabled={!catchHand} onClick={prepareCatch}>检查播放头的接住点</Button>
+        <Button variant="secondary" disabled={!catchHand} onClick={prepareCatch}>{flight.enabled ? '生成并检查接住弧线' : '检查播放头的接住点'}</Button>
         {caught && <>
           <output>F{caught.frame} 接住 · F{caught.releaseFrame} 放手 · 握持最大偏差 {caught.maxHoldGapPx.toFixed(2)} px</output>
           {onPreview && <Button variant="secondary" onClick={() => {
-            if (live()) onPreview(caught.project, Math.max(0, atFrame(currentTimeMs) - 400));
+            if (live()) onPreview(caught.split ? editorialView(caught.project, caught.split.sequenceId) : caught.project,
+              caught.split?.startSequenceTime ?? (caught.generatedFlight ? frameTimeMs(caught.generatedFlight.startFrame) : Math.max(0, atFrame(currentTimeMs) - 400)),
+              !!caught.split);
           }}>预览接住</Button>}
           <Button onClick={() => {
             if (!live()) return;
-            try { editorProjectStore.updateProject(caught.project, '采纳已对齐的道具接住'); setCatchPlan(undefined); }
+            try { editorProjectStore.updateProject(caught.project, caught.generatedFlight ? '采纳飞行接住' : '采纳已对齐的道具接住'); setCatchPlan(undefined); }
             catch (cause) { setError(cause instanceof Error ? cause.message : '未采纳。'); }
           }}>采纳接住</Button>
         </>}
