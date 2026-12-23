@@ -72,7 +72,8 @@ function pnpm(args, capture = false) {
   // than a shell interpolation (also works with Windows .cmd launchers).
   const manager = process.env.npm_execpath;
   if (!manager) throw Error('Run via pnpm ci:matrix-job');
-  const result = spawnSync(process.execPath, [manager, ...args], {
+  const jsEntry = /\.(?:c|m)?js$/i.test(manager);
+  const result = spawnSync(jsEntry ? process.execPath : manager, jsEntry ? [manager, ...args] : args, {
     cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit', maxBuffer: 16 * 1024 * 1024,
   });
   if (result.error) throw result.error;
