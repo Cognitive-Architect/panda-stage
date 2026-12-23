@@ -82,16 +82,16 @@ it('discovers a live session and describes real commands without a project or re
     });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
-      total: 7, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+      total: 8, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
     } });
     expect(filtered.data).not.toHaveProperty('cliFlaBatch');
-    const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 6, offset: filtered.data.nextOffset }));
-    expect(remaining).toMatchObject({ ok: true, data: { total: 7, nextOffset: null } });
-    expect(remaining.data.commands).toHaveLength(6);
+    const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: filtered.data.nextOffset }));
+    expect(remaining).toMatchObject({ ok: true, data: { total: 8, nextOffset: null } });
+    expect(remaining.data.commands).toHaveLength(7);
     const scriptCommands = [...filtered.data.commands, ...remaining.data.commands];
     expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
       'script.apply', 'script.plan', 'script.rework.list', 'script.rework.withdraw',
-      'script.rework.withdraw.preview', 'script.style.list', 'script.style.save',
+      'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.save',
     ]);
     expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
     const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));

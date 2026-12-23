@@ -1,3 +1,4 @@
+import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
 import { planCrowdReaction } from '../../domain/actions/crowd-reaction';
@@ -1237,6 +1238,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const batch = planStoryboardDurations(current.project, action.updates);
       if (action.commit && batch.project !== current.project) editorProjectStore.editProject(() => batch.project, '批量调整分镜时长');
       return outcome(current.revision, { rows: batch.rows, committed: action.commit && batch.project !== current.project });
+    }
+    if (command.name === 'script.rule-upgrade.apply') {
+      const result = applyMuseRuleUpgrade(current.project, command.sourceId, command.ruleUpgrade);
+      if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '转换所选镜头剧本规则');
+      return outcome(current.revision, { appliedShotIds: result.appliedShotIds, rows: result.rows });
     }
     if (command.name === 'script.rework.list') {
       const source = current.project.genesisScriptSources?.find(row => row.id === command.sourceId);

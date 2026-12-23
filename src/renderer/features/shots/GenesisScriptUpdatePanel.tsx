@@ -11,6 +11,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { shotStore } from '../../stores/shotStore';
 import type { GenesisScriptActions } from './GenesisScriptContext';
+import { MuseRuleUpgradeControl } from './MuseRuleUpgradeControl';
 import { ScriptLineRevisionControl } from './ScriptLineRevisionControl';
 
 type Mapping = 'blocks' | 'dialogues' | 'performances';
@@ -164,6 +165,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
         {sources.map(item => <option value={item.id} key={item.id}>{item.name} · {item.shots.length} 镜头</option>)}
       </select></label>
     </div>
+    {source && <MuseRuleUpgradeControl key={`rules:${source.id}:${instanceId}`} snapshot={snapshot} source={source} disabled={disabled || busy} />}
     {source && <ScriptLineRevisionControl key={`${source.id}:${instanceId}`} snapshot={snapshot} sourceId={source.id} disabled={disabled || busy} onPreview={actions.preview} />}
     {evidence && <details>
       <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>

@@ -1,4 +1,5 @@
 import { DIALOGUE_SPEAKER_NARRATOR, type Project } from '../../domain';
+import { effectiveMuseAdaptationMode } from '../../domain/scene/museAdaptation';
 import { matchesGenesisDialogueBaseline } from '../../domain/scene/genesisScriptUpdate';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -16,7 +17,7 @@ export function reviewDialogueRecording(project: Project, command: Review) {
       new Set(rows.flatMap(item => item.dialogueId ? [item.dialogueId] : [])).size !== rows.filter(item => item.dialogueId).length)
     throw new Error('复核条目或剧本对白身份重复。');
 
-  const adaptationMode = source.adaptation?.mode ?? 'unknown';
+  const adaptationMode = effectiveMuseAdaptationMode(source, span.shot.id) ?? 'unknown';
   return { scriptSourceId, shotId: span.shot.id, recordingAssetId: asset.id, shotStartMs: span.startMs, adaptationMode,
     evidence: 'human-supplied-transcript', scriptBasis: 'saved-authored-baseline', recognized: false, changesProject: false,
     rows: rows.map(({ rowId, dialogueId, heard }) => {

@@ -1,3 +1,4 @@
+import { effectiveMuseAdaptationMode } from '../scene/museAdaptation';
 import { characterEndEffectorLayerStageMatrix, CHARACTER_END_EFFECTOR_LOCK_TOLERANCE } from '../character-end-effector-lock';
 import { contactHandBones } from '../character-semantic-slots';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
@@ -89,7 +90,7 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   });
   if (!authored || authored.length !== 1 || authored[0]!.action === 'omit' || authored[0]!.actionOutcome?.original !== 'miss' ||
     authored[0]!.actionOutcome.candidate !== 'miss' ||
-    (source?.adaptation?.mode === 'free' && !authored[0]!.actionOutcome.mustKeep)) {
+    (effectiveMuseAdaptationMode(source, left.shot.id) === 'free' && !authored[0]!.actionOutcome.mustKeep)) {
     return candidate('此镜头缺少同一动作必须保住漏接的原文结果，或改编试演改变了结果。');
   }
   const outcome = { sourceId: input.sourceId, label: input.outcomeLabel, version: source?.adaptation?.version,

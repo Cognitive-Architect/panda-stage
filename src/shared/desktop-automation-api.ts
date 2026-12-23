@@ -7,7 +7,7 @@ import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domai
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
-import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema } from '../domain/models/museAdaptation';
+import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseRuleUpgradeSchema } from '../domain/models/museAdaptation';
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -1648,6 +1648,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
   z.strictObject({ name: z.literal('script.style.save'), ...Scene, expectedRevision: TimeMsSchema, style: DirectorStyleSchema }),
   z.strictObject({ name: z.literal('script.style.list'), ...Scene }),
+  z.strictObject({ name: z.literal('script.rule-upgrade.apply'), ...Scene, expectedRevision: TimeMsSchema,
+    sourceId: z.uuid(), ruleUpgrade: MuseRuleUpgradeSchema }),
   z.strictObject({ name: z.literal('script.rework.list'), ...Scene, sourceId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw.preview'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid(), expectedRevision: TimeMsSchema }),

@@ -1,4 +1,4 @@
-import { MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
+import { MuseAdaptationModeSchema, MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
 import { ScriptReworkReceiptSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
@@ -35,6 +35,8 @@ const ScriptPerformanceBaselineSchema = z.object({
 
 const ScriptShotBaselineSchema = z.object({
   shotId: IdSchema,
+  // Explicitly adopted mode for this shot only. Historical source evidence stays immutable.
+  adaptationMode: MuseAdaptationModeSchema.optional(),
   scriptName: z.string(),
   name: z.string(),
   durationMs: TimeSchema,

@@ -24,7 +24,8 @@ const clue = z.strictObject({
   cues: z.array(z.strictObject({ channel: MuseChannelSchema, atMs: beat, reference: note,
     disposition: z.enum(['check', 'intentional-early']) })).max(24),
 }).refine(row => row.occurred <= row.sourceReveal, 'Source reveal precedes the event.');
-const intent = z.enum(['faithful', 'compressed', 'free']);
+export const MuseAdaptationModeSchema = z.enum(['faithful', 'compressed', 'free']);
+const intent = MuseAdaptationModeSchema;
 const outcome = z.strictObject({
   label: key, original: z.enum(['hit', 'miss']), candidate: z.enum(['hit', 'miss']).optional(),
   mustKeep: z.literal(true).optional(),
@@ -72,12 +73,14 @@ export const MuseSourceRevisionSchema = z.strictObject({
     removedKeys: z.array(key).max(24).default([]),
 }).refine(row => unique([...row.replacements.map(item => item.key), ...row.removedKeys]),
   'Each changed excerpt must have exactly one operation.');
+export const MuseRuleUpgradeSchema = z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
+  .refine(unique, 'Specify each Shot once.') });
+export type MuseRuleUpgrade = z.infer<typeof MuseRuleUpgradeSchema>;
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
   compare: MuseSourceRevisionSchema.optional(),
-  ruleUpgrade: z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
-    .refine(unique, 'Specify each Shot once.') }).optional(),
+  ruleUpgrade: MuseRuleUpgradeSchema.optional(),
 }).refine(row => !row.dialogueId || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue.')
   .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && !row.text),
     'Compare proposed rules separately from excerpt revisions and text queries.');

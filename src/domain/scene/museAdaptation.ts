@@ -1,7 +1,8 @@
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
-import { MuseChannelSchema, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation } from '../models/museAdaptation';
-import type { Project } from '../models/project';
+import { MuseChannelSchema, MuseRuleUpgradeSchema, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
+import { ProjectSchema, type Project } from '../models/project';
+import type { GenesisScriptSource } from '../models/genesisScriptSource';
 import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
 
 export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: MuseAdaptation) {
@@ -32,6 +33,14 @@ export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: M
   return { adaptation, bindings, outcomeChecks };
 }
 
+/** The saved source-level mode remains the authored default, not a new authorization. */
+export function effectiveMuseAdaptationMode(source: GenesisScriptSource | undefined, shotId: string) {
+  return source?.shots.find(row => row.shotId === shotId)?.adaptationMode ?? source?.adaptation?.mode;
+}
+
+type MuseRuleUpgradeStatus = 'not-in-source' | 'missing-shot' | 'keep-final' | 'unknown-baseline' |
+  'keep-manual' | 'needs-evidence' | 'needs-choice' | 'review';
+
 const modeProtection = (mode: MuseAdaptation['mode']) => ({
   originalDialogue: mode === 'faithful', declaredResults: mode !== 'free', explicitlyRequired: true,
 });
@@ -39,42 +48,66 @@ const modeProtection = (mode: MuseAdaptation['mode']) => ({
 /** A policy comparison is not a source amendment or candidate Project.
  * Never infer an old request's authorization or rewrite its evidence. */
 export function previewMuseRuleUpgrade(project: Project, sourceId: string,
-  request: NonNullable<MuseAdaptationReportQuery['ruleUpgrade']>) {
+  request: MuseRuleUpgrade) {
   const source = project.genesisScriptSources?.find(row => row.id === sourceId);
   if (!source) return null;
-  const currentMode = source.adaptation?.mode ?? null;
+  const sourceMode = source.adaptation?.mode ?? null;
   const rows = request.shotIds.map(shotId => {
     const baseline = source.shots.find(row => row.shotId === shotId);
     const shot = baseline ? project.shots.find(row => row.id === shotId) : undefined;
-    const bindings = shot ? (source.adaptationBindings ?? []).flatMap(binding => {
-      const link = binding.shotId === shot.id && source.adaptation?.links[binding.index];
+    const selectedMode = effectiveMuseAdaptationMode(source, shotId) ?? null;
+    const declaredBindings = (source.adaptationBindings ?? []).filter(binding => binding.shotId === shotId);
+    const bindings = shot ? declaredBindings.flatMap(binding => {
+      const link = source.adaptation?.links[binding.index];
       return link && (!binding.dialogueId || shot.dialogues.some(line => line.id === binding.dialogueId))
         ? [{ ...binding, link }] : [];
     }) : [];
     const outcomes = bindings.flatMap(({ link }) => {
       const outcome = link.actionOutcome;
       if (!outcome) return [];
-      const beforeProtected = currentMode === null ? null : currentMode !== 'free' || outcome.mustKeep === true;
+      const beforeProtected = selectedMode === null ? null : selectedMode !== 'free' || outcome.mustKeep === true;
       const afterProtected = request.mode !== 'free' || outcome.mustKeep === true;
       return [{ label: outcome.label, original: outcome.original, retainedCandidate: outcome.candidate ?? null,
         sourceKeys: link.sourceKeys, beforeProtected, afterProtected,
-        requiresChoice: afterProtected && (link.action === 'omit' || outcome.candidate !== outcome.original) }];
+        requiresChoice: outcome.candidate === undefined || afterProtected && (link.action === 'omit' || outcome.candidate !== outcome.original) }];
     });
-    const status = !baseline ? 'not-in-source' : !shot ? 'missing-shot' :
+    const status: MuseRuleUpgradeStatus = !baseline ? 'not-in-source' : !shot ? 'missing-shot' :
       project.shotFinals?.some(final => final.shotId === shotId) ? 'keep-final' :
       !baseline.snapshot ? 'unknown-baseline' :
       stableReceiptJson(shot) !== baseline.snapshot ? 'keep-manual' :
-      !bindings.length ? 'needs-evidence' : outcomes.some(outcome => outcome.requiresChoice) ? 'needs-choice' : 'review';
-    return { shotId, status, outcomes,
+      !bindings.length || bindings.length !== declaredBindings.length ? 'needs-evidence' :
+      outcomes.some(outcome => outcome.requiresChoice) || request.mode === 'faithful' &&
+        bindings.some(binding => binding.dialogueId && binding.link.action !== 'keep') ? 'needs-choice' : 'review';
+    return { shotId, status, outcomes, currentMode: selectedMode,
+      currentProtection: selectedMode === null ? null : modeProtection(selectedMode),
       sourceLinks: bindings.map(({ link, dialogueId }) => ({
         action: link.action, sourceKeys: link.sourceKeys, ...(dialogueId && { dialogueId }),
       })),
     };
   });
-  return { sourceId, sourceVersion: source.adaptation?.version ?? null,
-    currentMode, currentProtection: currentMode === null ? null : modeProtection(currentMode),
+  const selectedModes = new Set(rows.filter(row => row.status !== 'not-in-source').map(row => row.currentMode));
+  const currentMode = selectedModes.size === 1 ? [...selectedModes][0]! : null;
+  return { sourceId, sourceVersion: source.adaptation?.version ?? null, sourceMode,
+    mixedModes: selectedModes.size > 1, currentMode, currentProtection: currentMode === null ? null : modeProtection(currentMode),
     proposedMode: request.mode, proposedProtection: modeProtection(request.mode),
     applied: false, rows };
+}
+
+/** Apply only proven, selected rule choices. No picture, dialogue, evidence or
+ * baseline is recaptured. Unknown/conflicting/final/manual rows remain open. */
+export function applyMuseRuleUpgrade(project: Project, sourceId: string, input: MuseRuleUpgrade) {
+  const request = MuseRuleUpgradeSchema.parse(input);
+  const preview = previewMuseRuleUpgrade(project, sourceId, request);
+  if (!preview) throw Error('没有找到此剧本。');
+  const appliedShotIds = preview.rows.filter(row => row.status === 'review' && row.currentMode !== request.mode)
+    .map(row => row.shotId);
+  const selected = new Set(appliedShotIds);
+  const next = !selected.size ? project : ProjectSchema.parse({ ...project, updatedAt: new Date().toISOString(),
+    genesisScriptSources: project.genesisScriptSources!.map(source => source.id !== sourceId ? source : {
+      ...source, shots: source.shots.map(shot => selected.has(shot.shotId) ? { ...shot, adaptationMode: request.mode } : shot),
+    }),
+  });
+  return { project: next, appliedShotIds, rows: preview.rows };
 }
 
 type Revision = NonNullable<MuseAdaptationReportQuery['compare']>;
@@ -112,6 +145,7 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
       .find(line => line.dialogueId === binding.dialogueId)?.sourceRevision;
     return [{ ...link, shotId: binding.shotId, dialogueId: binding.dialogueId,
       sourceVersion: revision?.version ?? adaptation.version, sourceRevision: revision,
+      mode: effectiveMuseAdaptationMode(source, binding.shotId),
       status: !shot || binding.dialogueId && !shot.dialogues.some(row => row.id === binding.dialogueId)
         ? 'missing-target' as const : 'live' as const }];
   });
@@ -188,7 +222,7 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
       applied: false };
   }
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
-    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: adaptation.mode, excerpts, claims, clues, bindings, impact };
+    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings, impact };
 }
 
 /** Opt-in source updates may reach only previously linked native dialogue IDs.
