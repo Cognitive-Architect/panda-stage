@@ -250,6 +250,49 @@ describe('FFmpegAdapter', () => {
     }, new AbortController().signal)).rejects.toThrow('packet clock');
   });
 
+  it.each(['alpha-tag', 'clock', 'key-boundary', 'alpha-frames'] as const)('rejects independent alpha WebM with invalid %s evidence', async invalid => {
+    const stream = { codec_type: 'video', codec_name: 'vp9', profile: 'Profile 0', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/1000', start_pts: 0, tags: { ALPHA_MODE: invalid === 'alpha-tag' ? '0' : '1' } };
+    const packets = '0,0,41,' + (invalid === 'key-boundary' ? '___' : 'K__') + ',\n' +
+      (invalid === 'clock' ? '43,43' : '42,42') + ',41,___,\n';
+    const decoded = [
+      '0,0,0,1,640,' + 'a'.repeat(32),
+      '1,0,0,1,256,' + 'b'.repeat(32),
+      '0,1,1,1,640,' + 'c'.repeat(32),
+      ...(invalid === 'alpha-frames' ? [] : ['1,1,1,1,256,' + 'd'.repeat(32)]),
+    ].join('\n');
+    const response = (stdout: string): ProcessResult => ({ code: 0, signal: null, stdout, stderr: '' });
+    const runner = new FakeRunner([response(JSON.stringify({ streams: [stream] })), response(packets), response(decoded)]);
+    await expect(new FFmpegAdapter({ runner }).inspectIndependentWebm('review.webm', {
+      fps: 24, width: 16, height: 16, frameCount: 2, keyFrames: [0],
+    }, new AbortController().signal)).rejects.toThrow(/WebM|alpha/i);
+  });
+
+  it.each([
+    { videoStart: 0, audioStart: -7, preSkip: '3801', allowed: true },
+    { videoStart: 7, audioStart: 0, preSkip: '3801', allowed: true },
+    { videoStart: 20, audioStart: 13, preSkip: '3801', allowed: false },
+    { videoStart: 7, audioStart: 0, preSkip: '5001', allowed: false },
+  ])('requires native Opus preroll, not arbitrary common timestamp shift ($videoStart/$audioStart/$preSkip)', async ({ videoStart, audioStart, preSkip, allowed }) => {
+    const video = { codec_type: 'video', codec_name: 'vp9', profile: 'Profile 0', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/1000', start_pts: videoStart, tags: { ALPHA_MODE: '1' } };
+    const audio = { codec_type: 'audio', codec_name: 'opus', sample_rate: '48000', time_base: '1/1000', start_pts: audioStart,
+      extradata: '\n00000000: 4f70 7573 4865 6164 0102 ' + preSkip + ' 80bb 0000  OpusHead\n' };
+    const packets = `${videoStart},${videoStart},41,K__,\n${videoStart + 42},${videoStart + 42},41,___,\n`;
+    const decoded = [
+      '0,0,0,1,640,' + 'a'.repeat(32), '1,0,0,1,256,' + 'b'.repeat(32),
+      '0,1,1,1,640,' + 'c'.repeat(32), '1,1,1,1,256,' + 'd'.repeat(32),
+    ].join('\n');
+    const response = (stdout: string): ProcessResult => ({ code: 0, signal: null, stdout, stderr: '' });
+    const runner = new FakeRunner([response(JSON.stringify({ streams: [video, audio] })), response(packets), response(decoded)]);
+    const result = new FFmpegAdapter({ runner }).inspectIndependentWebm('mixed.webm', {
+      fps: 24, width: 16, height: 16, frameCount: 2, keyFrames: [0], mixed: true,
+    }, new AbortController().signal);
+    if (allowed) await expect(result).resolves.toMatchObject({ frames: ['a'.repeat(32) + ':' + 'b'.repeat(32),
+      'c'.repeat(32) + ':' + 'd'.repeat(32)] });
+    else await expect(result).rejects.toThrow('absolute clock or Opus pre-skip');
+  });
+
   it('reads the version banner and actual MP4 encoders together, ignoring build flags', async () => {
     const stderr = VERSION_RESULT.stdout + 'configuration: --enable-libx264';
     const runner = new FakeRunner([{ ...ENCODERS_RESULT, stderr }, { ...ENCODERS_RESULT, stdout: ' A..... aac AAC', stderr }]);

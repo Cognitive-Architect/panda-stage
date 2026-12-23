@@ -16,9 +16,10 @@ import type { ExportCacheAction } from '../../shared/export-cache';
 import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
-  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planMixedMp4Segments, planShotSegments,
+  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
   runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof,
 } from './export-independent-mp4';
+import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
 import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
@@ -134,6 +135,8 @@ export interface FullProbeMediaAdapter {
   encodeIndependentMp4Segment?: FFmpegAdapter['encodeIndependentMp4Segment'];
   joinIndependentMp4Segments?: FFmpegAdapter['joinIndependentMp4Segments'];
   inspectIndependentMp4?: FFmpegAdapter['inspectIndependentMp4'];
+  inspectIndependentWebm?: FFmpegAdapter['inspectIndependentWebm'];
+  joinIndependentWebmSegments?: FFmpegAdapter['joinIndependentWebmSegments'];
   checkMp4Revision?: FFmpegAdapter['checkMp4Revision'];
   probeRawH264Encoder?: FFmpegAdapter['probeRawH264Encoder'];
   ensureWebmAlpha?(workDirectory: string, signal?: AbortSignal): Promise<void>;
@@ -2079,29 +2082,36 @@ export class ExportService {
         videoSupply,
       );
       let segmented: FrameExportMetrics | undefined;
+      let verifiedWebmPicture: { frames: string[]; keyFrames: number[] } | undefined;
+      let attemptedWebmSegments = false;
+      const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
+        adapter.encodePngStream && adapter.inspectIndependentWebm && adapter.joinIndependentWebmSegments && cachePlan?.slotLimit !== 0);
       let firstSegment: IdleRenderResult['firstSegment'];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
-      const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
+      const shotPayload = webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
       if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
           this.visualIntermediate?.active && (shotPayload || mixedSegments || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-          adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&
-          adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments) {
+          adapter.getResumeEncoderIdentity && (webmSegments || (adapter.encodeIndependentMp4Segment &&
+          adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments))) {
         const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
         const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
-        const plan = encoder ? mixedSegments
+        const plan = encoder ? webmSegments
+          ? await planIndependentWebmSegments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
+            this.visualIntermediate.subtitleEnvironment) : mixedSegments
           ? await planMixedMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment)
           : await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shotPayload, shots, signal,
             this.visualIntermediate.subtitleEnvironment, shortRange && shotPayload === 'rgba' ? reuse?.planPose : undefined)
           : undefined;
         if (plan) {
+          attemptedWebmSegments = webmSegments;
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
           rgb24 = packed;
@@ -2109,23 +2119,32 @@ export class ExportService {
           try {
             if (rangeOwner && shotPayload === 'rgba') visualReuse?.applyPlan(rangeOwner, rangeFrames);
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
+            const webm = webmSegments ? independentWebmAdapter({
+              encodePngStream: adapter.encodePngStream!.bind(adapter),
+              inspectIndependentWebm: adapter.inspectIndependentWebm!.bind(adapter),
+              joinIndependentWebmSegments: adapter.joinIndependentWebmSegments!.bind(adapter),
+            }, schedule.layout, silentVideoPath) : undefined;
             const result = await runIndependentMp4({
               drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
-              verifiedSegments: this.verifiedSegments,
+              ...(webm ? { container: 'webm' as const } : { verifiedSegments: this.verifiedSegments }),
               ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba', rgb24 },
-              adapter: {
-                encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment.bind(adapter),
-                inspectIndependentMp4: adapter.inspectIndependentMp4.bind(adapter),
-                joinIndependentMp4Segments: adapter.joinIndependentMp4Segments.bind(adapter),
+              adapter: webm?.adapter ?? {
+                encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment!.bind(adapter),
+                inspectIndependentMp4: adapter.inspectIndependentMp4!.bind(adapter),
+                joinIndependentMp4Segments: adapter.joinIndependentMp4Segments!.bind(adapter),
               },
               fs: this.fileSystem, signal, render: io => renderAttempt(io, schedule.frames),
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity,
             });
             const first = schedule.layout[0];
-            closedStarts = schedule.layout.map(chunk => chunk.from).sort((a, b) => a - b);
+            if (webm) {
+              const frames = webm.joinedFrames();
+              if (!frames) throw new Error('Independent WebM assembled picture proof missing.');
+              verifiedWebmPicture = { frames, keyFrames: schedule.layout.map(chunk => chunk.from).sort((a, b) => a - b) };
+            } else closedStarts = schedule.layout.map(chunk => chunk.from).sort((a, b) => a - b);
             if (idle && first?.shotId) firstSegment = { shotId: first.shotId, timeMs: first.localStartMs ?? 0 };
             const names = new Map(shots.map(shot => [shot.id, shot.name]));
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
@@ -2151,12 +2170,17 @@ export class ExportService {
             visualReuse = createVisualReuse();
             checkpoint = await openCheckpoint();
             renderPathStable = true;
-            if (error instanceof IndependentMp4Error) {
+            if (!webmSegments && error instanceof IndependentMp4Error) {
               record.diagnostics = [...(record.diagnostics ?? []), error.message];
             }
-            record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '独立片段输出不可用，已用同一冻结工程按原方式导出。'];
+            verifiedWebmPicture = undefined;
+            record.deliveryWarnings = [...(record.deliveryWarnings ?? []), webmSegments && error instanceof IndependentMp4Error
+              ? error.message + '已用同一冻结工程按原方式导出。' : '独立片段输出不可用，已用同一冻结工程按原方式导出。'];
           }
         }
+      }
+      if (webmAlpha && record.totalFrames > settings.fps * 2 && !attemptedWebmSegments) {
+        record.deliveryWarnings = [...(record.deliveryWarnings ?? []), '透明 WebM 独立片段未通过适用范围核验，按正式整段编码。'];
       }
       startingHelpers?.close();
       startingHelpers = undefined;
@@ -2348,6 +2372,13 @@ export class ExportService {
       record.phase = 'probing';
       this.emit(record);
       const probe = restoredProbe ?? (!audioMixPlan ? silentHardwareProbe : undefined) ?? await probeDelivery(deliveryPath);
+      if (verifiedWebmPicture && audioMixPlan) {
+        const afterMux = await adapter.inspectIndependentWebm!(deliveryPath, {
+          width: settings.width, height: settings.height, frameCount: record.totalFrames, fps: settings.fps,
+          keyFrames: verifiedWebmPicture.keyFrames, mixed: true,
+        }, signal);
+        if (!sameWebmFrames(verifiedWebmPicture.frames, afterMux.frames)) throw Error('透明 WebM 混音封装后画面或透明序列不一致，未发布。');
+      }
       this.throwIfCancelled(active);
       let verified: { tool: string; probe: VideoProbeResult } | undefined;
       if (!restoredEdition && currentEdition()) {

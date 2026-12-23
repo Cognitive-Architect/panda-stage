@@ -11,7 +11,7 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
 import type { IdleShotHints } from '../../shared/export-idle';
-import type { ExportSegmentEvidence, SegmentEvidenceRow, SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
+import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES, type ExportSegmentEvidence, type SegmentEvidenceRow, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import type { ProjectFrameScheduleEntry } from '../../shared/export-types';
 import type { ExportOutputFps } from '../../shared/export-output-profile';
 import type { FrameFileSystem } from './FileSystemService';
@@ -32,8 +32,8 @@ type Layout = { from: number; count: number; cacheKey: string; legacyKey?: strin
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
-  constructor(readonly stage: FailureStage, cause: unknown) {
-    super('独立 MP4：' + stage + '失败。', { cause });
+  constructor(readonly stage: FailureStage, cause: unknown, format: 'MP4' | 'WebM' = 'MP4') {
+    super('独立 ' + format + '：' + stage + '失败。', { cause });
   }
 }
 
@@ -295,6 +295,26 @@ export async function planIndependentMp4Segments(input: FrozenExportInput, frame
   return index === frameCount && pending.length === 0 ? chunks : undefined;
 }
 
+/** Only saved, ordinary no-video transparent WebM with proven frozen
+ * pixels and exact millisecond segment boundaries enters the VP9 route. */
+export async function planIndependentWebmSegments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
+  frameCount: number, route: string, encoder: string, scopedShots: Shot[], signal?: AbortSignal, fontEnvironment?: string) {
+  const { candidate } = input;
+  const settings = candidate.renderSettings;
+  if (candidate.dirtyAtCapture !== false || !candidate.projectRoot || candidate.project.id !== candidate.projectId ||
+      candidate.project.activeEditorialSequenceId || candidate.scope?.kind === 'sequence' ||
+      (candidate.scope?.kind === 'range' && candidate.scope.sampleDurationMs !== undefined) || candidate.actorDelivery || candidate.composition ||
+      candidate.stageSize || candidate.cameraMode !== 'static' || !('format' in settings && settings.format === 'webm') ||
+      !('transparent' in settings && settings.transparent) || settings.width % 2 || settings.height % 2 ||
+      frameCount <= settings.fps * 2 || frameCount > MAX_VERIFIED_WEBM_SEGMENT_FRAMES) return undefined;
+  const visual = frozenVisualInputs(input, scopedShots, fontEnvironment);
+  const plan = await planShotSegments(candidate, visual, frames, frameCount, route, encoder, false, signal);
+  if (!plan || plan.some((chunk, index) => index !== plan.length - 1 && ((chunk.from + chunk.count) * 1000) % settings.fps !== 0))
+    return undefined;
+  return plan.map(chunk => ({ ...chunk, cacheKey: hash(['alpha-webm-segments-1', chunk.cacheKey]),
+    name: chunk.name.replace(/\.mp4$/u, '.webm') }));
+}
+
 async function ownedFolder(directory: string): Promise<boolean> {
   await mkdir(directory, { recursive: false, mode: 0o700 }).catch(() => {});
   return existingCacheFolder(directory);
@@ -404,6 +424,7 @@ function compareSegmentHistory(current: ExportSegmentEvidence, previous: ExportS
 
 export async function runIndependentMp4<T>(options: {
   idle?: boolean;
+  container?: 'mp4' | 'webm';
   verifiedSegments?: Map<string, SegmentDecoderProof>;
   previousEvidence?: ExportSegmentEvidence;
   cacheOwner?: string; cachePlan?: { slotLimit: number; writes: number };
@@ -688,7 +709,7 @@ export async function runIndependentMp4<T>(options: {
       segmentRedrawReasons, segmentRecoveryRanges, segmentEvidence };
   } catch (error) {
     await fs.cleanupFinalOutputStaging(outputPath);
-    throw new IndependentMp4Error(stage, error);
+    throw new IndependentMp4Error(stage, error, options.container === 'webm' ? 'WebM' : 'MP4');
   } finally {
     stream?.destroy();
     await Promise.allSettled([running, finishing]);

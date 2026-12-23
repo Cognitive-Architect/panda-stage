@@ -76,6 +76,8 @@ export type SegmentRedrawReasons = z.infer<typeof SegmentRedrawReasonsSchema>;
 
 // The independent segment planner and receipt have the same actual bound.
 export const MAX_EXPORT_SEGMENT_COUNT = 384;
+// Bounded two decoded checksum streams (picture and alpha) and packet table.
+export const MAX_VERIFIED_WEBM_SEGMENT_FRAMES = 9600;
 const SegmentRangeBase = z.strictObject({
   shotId: z.string().optional(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
 });
