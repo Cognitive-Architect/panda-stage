@@ -158,3 +158,51 @@ it('workbench opens only explicitly selected three saved takes and does not crea
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally { await act(async () => root.unmount()); mount.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
+
+it('can select saved take 25 and 26 across pages while retaining the exact three-take native audition', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const f = fixture();
+  const originals = f.project.shotTakes![0]!.takes;
+  const candidates = Array.from({ length: 26 }, (_, i) => ({
+    ...originals[(i % 3) + 1]!, id: crypto.randomUUID(), name: '备选 ' + (i + 1),
+  }));
+  const project = ProjectSchema.parse({ ...f.project, shotTakes: [{
+    ...f.project.shotTakes![0]!, takes: [originals[0]!, ...candidates],
+  }] });
+  editorProjectStore.open('/preview/paged-selection.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const mount = document.createElement('div'); document.body.append(mount); const root = createRoot(mount);
+  const preview = vi.fn(() => true);
+  const actions: GenesisScriptActions = { preview, plan: vi.fn(), commit: vi.fn() };
+  const button = (name: string) => [...mount.querySelectorAll('button')].find(row => row.textContent === name)!;
+  const option = (name: string) => [...mount.querySelectorAll('label')].find(row => row.textContent === name)?.querySelector<HTMLInputElement>('input');
+  try {
+    await act(async () => root.render(createElement(GenesisScriptContext.Provider, { value: actions },
+      createElement(EditorialTakeAuditionPanel, { snapshot, sequenceId: f.request.sequenceId, occurrenceId: f.request.occurrenceId }))));
+    expect(option('备选 25')).toBeUndefined();
+    await act(async () => option('备选 1')!.click());
+    expect(button('下一页')).toBeDefined();
+    await act(async () => button('下一页').click());
+    expect(option('备选 1')).toBeUndefined();
+    await act(async () => option('备选 25')!.click());
+    await act(async () => option('备选 26')!.click());
+    expect(option('备选 25')!.checked).toBe(true);
+    expect(option('备选 26')!.checked).toBe(true);
+    await act(async () => button('上一页').click());
+    expect(option('备选 1')!.checked).toBe(true);
+    expect(option('备选 2')!.disabled).toBe(true);
+    await act(async () => option('备选 1')!.click());
+    await act(async () => option('备选 2')!.click());
+    await act(async () => button('下一页').click());
+    expect(option('备选 25')!.checked).toBe(true);
+    expect(option('备选 26')!.checked).toBe(true);
+    const reason = [...mount.querySelectorAll('label')].find(row => row.textContent?.startsWith('未决原因'))!.querySelector('input')!;
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(reason, f.request.reason);
+      reason.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => button('打开原版及三个候选').click());
+    expect(preview).toHaveBeenCalledWith(expect.anything(), IDS.shot, 'project', expect.objectContaining({ readOnlySource: snapshot.project,
+      takeAudition: { ...f.request, atMs: 0, takeIds: [candidates[24]!.id, candidates[25]!.id, candidates[1]!.id] } }));
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { await act(async () => root.unmount()); mount.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});
