@@ -19,7 +19,7 @@ it('drafts a per-sound decision without editing, then previews and commits the s
   const assetId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
   const follow = randomUUID(), fixed = randomUUID(), detached = randomUUID();
   const base = buildProject(), original = base.shots[0]!;
-  const parsed = ProjectSchema.parse({ ...base, assets: [...base.assets, { id: assetId, name: '音效', kind: 'audio',
+  const parsed = ProjectSchema.parse({ ...base, editorialSequences:[{id:randomUUID(),name:'重复片段',occurrences:[1,.5].map(rate=>({id:randomUUID(),shotId:original.id,sourceInMs:0,sourceOutMs:1000,rate}))}], assets: [...base.assets, { id: assetId, name: '音效', kind: 'audio',
     durationMs: 300, relativePath: 'fixture.wav', mimeType: 'audio/wav' }], shots: [{ ...original,
     timelineMarkers: [{ id: markerId, name: '接戏', timeMs: 500 }],
     effectCues: [{ id: cueId, name: '五湖缩脖子', driver: { kind: 'marker', id: markerId }, lastDriverMs: 500,
@@ -44,6 +44,15 @@ it('drafts a per-sound decision without editing, then previews and commits the s
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
     const click = async (title: string) => act(async () =>
       [...container.querySelectorAll('button')].find(node => node.textContent?.trim() === title)!.click());
+    await click('查看移到播放头的影响');
+    expect(container.textContent).toContain('保留固定关系');
+    expect(container.textContent).toContain('只断开此声音');
+    expect(container.textContent).toContain('重复片段');
+    expect(container.textContent).toContain('源镜解绑');
+    await click('取消源镜改时预览');
+    expect(container.querySelector('[aria-label="接点移动预览"]')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     await click('查看移到播放头的影响');
     expect(container.textContent).toContain('保留固定关系');
     expect(container.textContent).toContain('只断开此声音');

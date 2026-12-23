@@ -7,7 +7,7 @@ import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/sc
 import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
-import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
+import { planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { adoptPropPickup, inspectPropPickupContinuity, planPropPickupComparison, planShorterPropPickup, shortenPropPickup, withdrawPropPickup } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
@@ -64,6 +64,7 @@ import { evaluateShotAtTime } from '../../domain/evaluate-shot-at-time';
 import { sampleAttachedParticles } from '../../domain/particle-attachment';
 import { setParticleEmitter } from '../../domain/services/ParticleEmitterService';
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
+import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
@@ -1797,12 +1798,20 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ? { ...plan.receipt, takes: undefined } : plan.receipt;
       return outcome(current.revision, { ...receipt, wouldChange: ready, ...(mode ? { previewed: previewed ? mode : false } : {}) });
     }
+    if (command.name === 'editorial.cue-retime.withdraw') {
+      editorProjectStore.editProject(project => withdrawEditorialCueRetime(project, command.sequenceId, command.occurrenceId, command.takeId), '撤回本次出镜改时');
+      return outcome(current.revision, { sequenceId: command.sequenceId, occurrenceId: command.occurrenceId, withdrawnTakeId: command.takeId });
+    }
     if (command.name === 'editorial.cue-retime.plan' || command.name === 'editorial.cue-retime.apply') {
       const plan = planEditorialCueRetime(current.project, command);
       if (command.name === 'editorial.cue-retime.apply') editorProjectStore.editProject(() => plan.project, '仅对所选出镜改时');
       const { changed: wouldChange, ...receipt } = plan.receipt;
+      const view = command.name === 'editorial.cue-retime.plan' && command.preview
+        ? editorialView(command.preview === 'candidate' ? plan.project : current.project, command.sequenceId) : undefined;
+      const previewed = view && previewDraft(view, receipt.shotId, 'project', { width: view.width, height: view.height, fit:'contain',
+        startTimeMs: Math.max(0, Math.min(receipt.fromFrame, receipt.toFrame) * 1000 / receipt.fps - 600) });
       return outcome(current.revision, { command: command.name, ...receipt, wouldChange,
-        ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
+        ...(view && { previewed }), ...(command.name === 'editorial.cue-retime.apply' && { takeId: plan.takeId }) });
     }
     if (command.name === 'review.mark.create') {
       const { shotId, session, expectedPick, text } = command;
@@ -1844,8 +1853,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         ...(previewed !== undefined ? { previewed } : {}) });
     }
     if (command.name === 'effects.retime.plan' || command.name === 'effects.retime.apply') {
-      const plan = planEffectCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs, command.audioPolicy);
+      const plan = planSourceCueRetime(current.project, command.shotId, command.cueId, command.targetTimeMs, command.audioPolicy);
       if (command.name === 'effects.retime.apply') {
+        if (plan.receipt.sourceImpact.requiresConfirmation && command.expectedImpactDigest !== plan.receipt.sourceImpact.digest)
+          return fail('REVISION_CONFLICT', '改源镜会影响作品出镜；先核对完整影响并确认摘要。');
         if (plan.receipt.conflicts.length) return fail('COMMAND_FAILED', plan.receipt.conflicts[0]!);
         if (plan.receipt.changed) editorProjectStore.editProject(() => plan.project, '移动接点与关联内容');
       }

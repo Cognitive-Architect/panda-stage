@@ -241,7 +241,9 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 
 `series.production / review-cuts` 可在已有 `operations`（核对原工程采纳）旁传 `deliveries:[{episodeId,deliveryBatchId,jobId,expectedSourceSignature?}]`。工作台「粗剪交接与待补项 → 核对已有的 Agent 续作」同样可填原交付批次与任务。先核对原分集、工程 ID 和规范路径、交付批次及任务，才读取原文件的队列证据。未开始、仅有进度、已核对成片及未知分别显示。通过媒体证据且仍匹配当前保存版本才标记无需重发；丢件、版本变动、重设目标、未保存手修或证据不足不覆盖原结果。未决额度不会因导出状态变化而自动释放或结算；本入口不重跑、重试、改文件或调用外部服务。
 
-作品里同一源镜多次出镜时，用 `editorial.cue-retime.plan/apply` 的 `sequenceId,occurrenceId,cueId,deltaFrames,expectedRevision,session` 仅改选中的一次；`deltaFrames` 按作品时钟上的工程编辑帧格计算，不是 30/60 fps 等另选导出规格的帧数。计划回执 `fps`、编辑帧、实际源时刻和原生声音联动；采纳返回新 `takeId` 及 `previousTakeId`，同会话一次撤销。重开后可用作品序列编辑只恢复该出镜的原演法，不改源镜。适用于正常正放与正向变速下的原生接点、事件及有明确策略的跟随声；跨切点、改时后的关联声音或事件进入转场重叠、越出裁切、已有观众信息接点或不兼容关联时保留原演法。锁定项的源时间不动，此入口不重放原片。
+作品里同一源镜多次出镜时，用 `editorial.cue-retime.plan/apply` 的 `sequenceId,occurrenceId,cueId,deltaFrames,expectedRevision,session` 仅改选中的一次；`deltaFrames` 按作品时钟上的工程编辑帧格计算，不是 30/60 fps 等另选导出规格的帧数。计划回执 `fps`、编辑帧、实际源时刻和原生声音联动；采纳返回新 `takeId` 及 `previousTakeId`，同会话一次撤销。工作台「作品序列 → 指定出镜接点改时」和命令复用同一原生计划，可用 `preview:"original"|"candidate"` 从所选段附近试播。单次采纳保留精确原演法及源镜/裁切摘要；重开后用 `editorial.cue-retime.withdraw {sequenceId,occurrenceId,takeId,confirm:true,expectedRevision,session}` 仅撤回这次引用，保留独立演法；原镜、原演法、选中演法或后续认可变化时停止，不覆盖手修。批量改时仍沿用原本的批次撤回。适用于正常正放与正向变速下的原生接点、事件及有明确策略的跟随声；跨切点、改时后的关联声音或事件进入转场重叠、越出裁切、已有观众信息接点或不兼容关联时保留原演法。锁定项的源时间不动，原声实际试听与原片仍需创作者核验。
+
+明确编辑源镜时，`effects.retime.plan` 同时返回 `sourceImpact:{digest,requiresConfirmation,occurrences}`，逐一列出各作品序列内实际有效原生数据变化、独立演法覆盖的源字段数、源时间和成片时刻（裁切外为 null），包括随动/固定声音的源锚点与正式混音投影后的成片区间（裁切、反放和静音不猜原始波形或实际可闻性）。若有引用且发生修改，`effects.retime.apply` 须传本次核对的 `expectedImpactDigest`。工作台原接点影响预览同样列出全部出镜，并保留取消入口。此处是确切原生影响，不冒充逐帧像素/声音验收。
 
 剪切时要保护一份原声，可在正式 `editorial.sequence / occurrences` 的本次提交显式附 `preserveVoice:{occurrenceId,dialogueId,clipId,subtitleCueId?}`。只接受能核对登记源区间的单段原生录音及正放原速出镜。核对作品绝对入出点、音源区间、音量和原说话人；使用镜头原生字幕时只接受它完整落在独占画面，不把转场中的退隐当成未变；有独立字幕轨时须点名对应字幕；其作品时段也不得与任意转场重叠。角色必须有正式可核对的唯一画内说话实例，旁白独立处理。音画剪切会截断、移位或改变所选字幕时均拒绝，不写工程或历史。只改其他画面时原声不动；如需偏移，编辑者可明确给现有 `dialogueOffsetMs`，仍须核对声音和字幕均保持。
 

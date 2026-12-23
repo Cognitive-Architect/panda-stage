@@ -1,5 +1,6 @@
 import { separateArtworkOccurrence } from '../../../domain/services/EditorialArtworkOccurrenceService';
 import { VerticalCutPanel } from './VerticalCutPanel';
+import { EditorialCueRetimePanel } from './EditorialCueRetimePanel';
 import { EditorialPickupPanel } from './EditorialPickupPanel';
 import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialRevealPanel } from './EditorialRevealPanel';
@@ -170,6 +171,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
         })}</ol>
         <EditorialVoiceTrimControl key={'voice-trim:' + active.id} snapshot={snapshot} sequence={active} clock={clock} disabled={disabled} />
         <VerticalCutPanel key={'vertical:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
+        <EditorialCueRetimePanel key={'cue-retime:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialPickupPanel key={'pickup:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialCameraCutPanel key={'camera-cut:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialOtioPanel key={`otio:${active.id}`} snapshot={snapshot} sequenceId={active.id} />

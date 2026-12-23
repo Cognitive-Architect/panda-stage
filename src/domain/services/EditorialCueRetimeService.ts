@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import { characterBoneProtectedPartIds, IDENTITY_CHARACTER_BONE_MATRIX } from '../character-bone-pose';
 import { resolveCharacterPartAttachmentAtTime, resolveCharacterPartInstanceBaseSource } from '../character-part-instance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
@@ -16,9 +18,10 @@ import { editorialSourceTime, editorialTimeForSource } from '../selectors/editor
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { planEffectCueRetime } from './EffectCueRetimeService';
 import { saveEditorialSequence } from './EditorialSequenceService';
-import { shotTakeOverrides } from './RehearsalChanges';
+import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { isBatchShiftablePointEvent, type BatchShiftablePointEvent } from './TimelineEventBatchService';
 
+const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
 type Input = { sequenceId: string; occurrenceId: string; cueId: string; deltaFrames: number; audioPolicy?: EffectRetimeAudioPolicy };
 
 export function resolveOccurrenceExclusiveBounds(project: Project, sequenceId: string, occurrenceId: string) {
@@ -37,7 +40,7 @@ export function resolveOccurrenceExclusiveBounds(project: Project, sequenceId: s
     ...reveal.reactions.map(row => row.at), ...reveal.evidence.map(row => row.at)].some(point =>
       point.kind === 'driver' && point.occurrenceId === picked.id)))
     throw new Error('所选出镜已有观众信息接点，请用原接点编辑入口。');
-  if (span.reverse || picked.rehearsalDraft || picked.selectionReasonTakeId || sequence.cameraCut || span.shot.sharedSceneLink)
+  if (span.reverse || picked.rehearsalDraft || picked.selectionReason || picked.selectionReasonTakeId || picked.pickupSelection || sequence.cameraCut || span.shot.sharedSceneLink)
     throw new Error('反放、关联演法、机位对照或共享场景需用其原编辑入口。');
   const soleStart = span.startMs + span.transitionMs;
   const soleEnd = Math.min(span.endMs, clock.spans[span.index + 1]?.startMs ?? span.endMs);
@@ -57,7 +60,7 @@ export function editingFrameForSource(span: EditorialSpan, sourceMs: number, fps
   return frame;
 }
 
-export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID()) {
+export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID(), retainSelection = true) {
   const { sequence, clock, span, picked, original, existing, soleStart, soleEnd, sourceMin, sourceMax } =
     resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
   if (!Number.isSafeInteger(input.deltaFrames) || Math.abs(input.deltaFrames) > 240 || !input.deltaFrames)
@@ -149,8 +152,12 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   for (let i = 2; takes.some(row => row.name === name); i++) name = label + ' ' + i;
   const withTake = { ...project, shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== original.id),
     { ...set, takes: [...takes, { id: takeId, name, overrides: shotTakeOverrides(original, alternate) }] }] };
+  const take = withTake.shotTakes.at(-1)!.takes.find(row => row.id === takeId)!;
+  const selection = { sequenceId: sequence.id, occurrenceId: picked.id, takeId, previousTakeId: picked.takeId,
+    activeTakeId: set.activeId, takeDigest: digest(take.overrides),
+    priorDigest: digest([original, span.shot, project.fps, span.startMs, span.endMs, soleStart, soleEnd, sourceMin, sourceMax, picked.sourceInMs, picked.sourceOutMs, picked.rate, picked.reverse, picked.transitionIn, picked.dialogueOffsetMs]) };
   const result = saveEditorialSequence(withTake, { ...sequence,
-    occurrences: sequence.occurrences.map(row => row.id === picked.id ? { ...row, takeId } : row) });
+    occurrences: sequence.occurrences.map(row => row.id === picked.id ? { ...row, takeId, cueRetimeSelection: retainSelection ? selection : undefined } : row) });
   return { project: result, takeId, receipt: { ...native.receipt, sequenceId: sequence.id, occurrenceId: picked.id, shotId: original.id,
     fromFrame, toFrame, frameClock: 'project-editing' as const, fps: project.fps, rate: span.rate, previousTakeId: picked.takeId ?? null } };
 }
@@ -162,6 +169,30 @@ type BatchConflict = { step: number; occurrenceId: string; cueId: string;
   kind: 'native' | 'protected-frame' | 'shared-change'; message: string;
   sweep?: Sweep; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
 const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-edit'];
+
+/** Withdraw only the reviewed occurrence pin, retaining both native takes. */
+export function withdrawEditorialCueRetime(project: Project, sequenceId: string, occurrenceId: string, expectedTakeId: string) {
+  const sequence = editorialSequence(project, sequenceId);
+  const row = sequence?.occurrences.find(item => item.id === occurrenceId);
+  const selection = row?.cueRetimeSelection;
+  const original = project.shots.find(shot => shot.id === row?.shotId);
+  const set = project.shotTakes?.find(item => item.shotId === original?.id);
+  const take = set?.takes.find(item => item.id === expectedTakeId);
+  if (!sequence || !row || !selection || !original || !set || !take ||
+      row.takeId !== expectedTakeId || selection.takeId !== expectedTakeId || selection.sequenceId !== sequenceId ||
+      selection.occurrenceId !== occurrenceId || row.selectionReason || row.selectionReasonTakeId || row.rehearsalDraft || row.pickupSelection ||
+      set.activeId !== selection.activeTakeId || digest(take.overrides) !== selection.takeDigest)
+    throw Error('改时记录、已选演法或后续独立编辑已变化；保留当前演法。');
+  const { span, soleStart, soleEnd, sourceMin, sourceMax } = resolveOccurrenceExclusiveBounds(project, sequenceId, occurrenceId);
+  const prior = selection.previousTakeId && set.takes.find(item => item.id === selection.previousTakeId);
+  if (selection.previousTakeId && !prior) throw Error('原演法已不可用；保留当前演法。');
+  const effective = prior && prior.id !== set.activeId ? readShotTake(original, prior.overrides) : original;
+  if (digest([original, effective, project.fps, span.startMs, span.endMs, soleStart, soleEnd, sourceMin, sourceMax, row.sourceInMs, row.sourceOutMs, row.rate, row.reverse, row.transitionIn, row.dialogueOffsetMs]) !== selection.priorDigest)
+    throw Error('源镜、原演法或出镜裁切已改变；保留当前演法，重新比较。');
+  return saveEditorialSequence(project, { ...sequence,
+    occurrences: sequence.occurrences.map(item => item.id !== occurrenceId ? item :
+      { ...item, takeId: selection.previousTakeId, cueRetimeSelection: undefined }) });
+}
 
 function partVisualAt(project: Project, layer: Layer, partId: string, events: readonly TimelineEvent[], timeMs: number) {
   const source = layer.source;
@@ -313,7 +344,7 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
     try {
       const current = editorialClock(editorialView(draft, input.sequenceId)).spans
         .find(row => row.occurrence?.id === step.occurrenceId);
-      const plan = planEditorialCueRetime(draft, { ...step, sequenceId: input.sequenceId });
+      const plan = planEditorialCueRetime(draft, { ...step, sequenceId: input.sequenceId }, undefined, false);
       const after = editorialClock(editorialView(plan.project, input.sequenceId)).spans
         .find(row => row.occurrence?.id === step.occurrenceId);
       if (!current || !after) throw new Error('该出镜已不可核对。');

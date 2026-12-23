@@ -15,7 +15,9 @@ export function saveEditorialSequence(project: Project, value: EditorialSequence
   // Ordinary take switches/copies cannot retain another occurrence's pickup receipt.
   value = { ...value, occurrences: value.occurrences.map(row => row.pickupSelection &&
     (row.takeId !== row.pickupSelection.takeId || row.id !== row.pickupSelection.input.outgoingOccurrenceId || value.id !== row.pickupSelection.input.sequenceId)
-    ? { ...row, pickupSelection: undefined } : row) };
+    ? { ...row, pickupSelection: undefined } : row).map(row => row.cueRetimeSelection &&
+      (row.takeId !== row.cueRetimeSelection.takeId || row.id !== row.cueRetimeSelection.occurrenceId ||
+        value.id !== row.cueRetimeSelection.sequenceId) ? { ...row, cueRetimeSelection: undefined } : row) };
   const old = editorialSequence(project, value.id);
   for (const row of value.occurrences) {
     const before = old?.occurrences.find(item => item.id === row.id);
@@ -61,5 +63,5 @@ export function rebindEditorialOccurrence(project: Project, sequenceId: string, 
   if (!sequence || !occurrence || !shot) throw new Error('找不到此引用或新的源镜头。');
   const start = Math.min(occurrence.sourceInMs, shot.durationMs - 1);
   return replaceEditorialOccurrences(project, sequenceId, sequence.occurrences.map(row => row !== occurrence ? row :
-    { ...row, shotId, takeId: undefined, selectionReason: undefined, selectionReasonTakeId: undefined, pickupSelection: undefined, rehearsalDraft: undefined, sourceInMs: start, sourceOutMs: Math.max(start + 1, Math.min(shot.durationMs, row.sourceOutMs)) }));
+    { ...row, shotId, takeId: undefined, selectionReason: undefined, selectionReasonTakeId: undefined, pickupSelection: undefined, cueRetimeSelection: undefined, rehearsalDraft: undefined, sourceInMs: start, sourceOutMs: Math.max(start + 1, Math.min(shot.durationMs, row.sourceOutMs)) }));
 }

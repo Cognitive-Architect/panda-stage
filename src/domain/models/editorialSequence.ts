@@ -29,6 +29,10 @@ export const EditorialOccurrenceSchema = z.strictObject({
   selectionReason: z.string().trim().min(1).max(240).optional(),
   selectionReasonTakeId: IdSchema.optional(),
   pickupSelection: PropPickupSelectionSchema.optional(),
+  cueRetimeSelection: z.strictObject({
+    sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema, previousTakeId: IdSchema.optional(),
+    activeTakeId: IdSchema, takeDigest: z.hash('sha256'), priorDigest: z.hash('sha256'),
+  }).optional(),
   rehearsalDraft: z.strictObject({ draftId: IdSchema, takeId: IdSchema }).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,
