@@ -22,6 +22,8 @@ export interface CharacterResourceSwapDialogProps {
   imageAssets: readonly ImageAsset[];
   thumbnails: Readonly<Record<string, ThumbnailState>>;
   onThumbnailError?: (assetId: string) => void;
+  /** Optional exact image result for callers whose edit eligibility requires browser decode. */
+  onThumbnailResult?: (asset: ImageAsset, thumbnail: Extract<ThumbnailState, { status: 'ready' }>, result: 'ready' | 'failed') => void;
   emptyOption?: {
     label: string;
     description?: string;
@@ -109,10 +111,12 @@ function DialogImageThumbnail({
   asset,
   thumbnail,
   onThumbnailError,
+  onThumbnailResult,
 }: {
   asset: ImageAsset;
   thumbnail?: ThumbnailState;
   onThumbnailError?: (assetId: string) => void;
+  onThumbnailResult?: CharacterResourceSwapDialogProps['onThumbnailResult'];
 }): React.JSX.Element {
   const status = thumbnail?.status ?? 'loading';
   const iconKind = getThumbnailFallbackIconKind(thumbnail, { assetResolved: true });
@@ -124,9 +128,11 @@ function DialogImageThumbnail({
     >
       {thumbnail?.status === 'ready' ? (
         <img
+          key={JSON.stringify([asset.id, asset.sha256, asset.relativePath, thumbnail.dataUrl])}
           alt={`${asset.name} 缩略图`}
           decoding="async"
-          onError={() => onThumbnailError?.(asset.id)}
+          onLoad={() => onThumbnailResult?.(asset, thumbnail, 'ready')}
+          onError={() => onThumbnailResult ? onThumbnailResult(asset, thumbnail, 'failed') : onThumbnailError?.(asset.id)}
           src={thumbnail.dataUrl}
         />
       ) : (
@@ -149,6 +155,7 @@ export function CharacterResourceSwapDialog({
   imageAssets,
   thumbnails,
   onThumbnailError,
+  onThumbnailResult,
   emptyOption,
   getDisabledReason,
   graphicDefinitions = [],
@@ -501,6 +508,7 @@ export function CharacterResourceSwapDialog({
                         <DialogImageThumbnail
                           asset={asset}
                           onThumbnailError={onThumbnailError}
+                          onThumbnailResult={onThumbnailResult}
                           thumbnail={thumbnails[asset.id]}
                         />
                         <span className="character-swap-card-copy">

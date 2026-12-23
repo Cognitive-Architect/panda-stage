@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   isFlaGraphicDefinition,
   type Character,
@@ -19,6 +19,10 @@ type ExpressionDraft = {
   preview?: { snapshot: EditorProjectSnapshot; result: GraphicFacePreviewResult };
   attempt?: number;
 };
+type ImageResource = { key: string; dataUrl: string };
+type ImageDecodeProof = ImageResource & { result: 'ready' | 'failed' };
+const sameImageResource = (left?: ImageResource, right?: ImageResource): boolean =>
+  !!left && !!right && left.key === right.key && left.dataUrl === right.dataUrl;
 type ClaimDraft = {
   instance: number | null;
   expressions: ExpressionDraft[];
@@ -32,7 +36,7 @@ export function CharacterAssetClaimPanel({
   snapshot: EditorProjectSnapshot;
   imageAssets: readonly ImageAsset[];
   thumbnails: Readonly<Record<string, ThumbnailState>>;
-  onThumbnailError: (assetId: string) => void;
+  onThumbnailError: (assetId: string, attemptedDataUrl?: string) => void;
   disabled?: boolean;
   active?: boolean;
 }): React.JSX.Element {
@@ -40,12 +44,54 @@ export function CharacterAssetClaimPanel({
   const [picker, setPicker] = useState<{ index: number; trigger: HTMLElement } | null>(null);
   const [error, setError] = useState('');
   const graphics = snapshot.project.animations.filter(isFlaGraphicDefinition);
+  const instance = editorProjectStore.getProjectInstanceId();
+  const resource = (asset: ImageAsset, thumbnail: Extract<ThumbnailState, { status: 'ready' }>): ImageResource => ({
+    key: JSON.stringify([instance, snapshot.project.id, snapshot.projectRoot, asset.id, asset.sha256, asset.relativePath]),
+    dataUrl: thumbnail.dataUrl,
+  });
+  const currentKeys = useMemo(() => new Map(imageAssets.flatMap(asset => {
+    const thumbnail = thumbnails[asset.id];
+    return thumbnail?.status === 'ready' ? [[asset.id, resource(asset, thumbnail)] as const] : [];
+  })), [imageAssets, instance, snapshot.project.id, snapshot.projectRoot, thumbnails]);
+  const latestKeys = useRef(currentKeys);
+  const [decodedImages, setDecodedImages] = useState<ReadonlyMap<string, ImageDecodeProof>>(() => new Map());
+  const liveDecodedImages = useRef(decodedImages);
+  useLayoutEffect(() => {
+    latestKeys.current = currentKeys;
+    const previous = liveDecodedImages.current;
+    const next = new Map([...previous].filter(([id, proof]) => sameImageResource(currentKeys.get(id), proof)));
+    if (next.size !== previous.size) {
+      liveDecodedImages.current = next;
+      setDecodedImages(next);
+    }
+  }, [currentKeys]);
+  const recordImageResult = (asset: ImageAsset, thumbnail: Extract<ThumbnailState, { status: 'ready' }>, result: ImageDecodeProof['result']) => {
+    const identity = resource(asset, thumbnail);
+    if (editorProjectStore.getProjectInstanceId() !== instance || !sameImageResource(latestKeys.current.get(asset.id), identity)) return;
+    const previous = liveDecodedImages.current;
+    if (!sameImageResource(previous.get(asset.id), identity) || previous.get(asset.id)?.result !== result) {
+      const next = new Map(previous);
+      next.set(asset.id, { ...identity, result });
+      liveDecodedImages.current = next;
+      setDecodedImages(next);
+    }
+    if (result === 'failed') onThumbnailError(asset.id, thumbnail.dataUrl);
+  };
   const imageDisabledReason = (assetId: string): string | undefined => {
     const status = thumbnails[assetId]?.status;
     if (!imageAssets.some(asset => asset.id === assetId) || status === 'missing') {
       return '图片不可用，请重新选择或重试加载。';
     }
-    return status === 'ready' ? undefined : '图片正在加载，请稍后确认。';
+    const proof = decodedImages.get(assetId);
+    if (status === 'ready' && sameImageResource(proof, currentKeys.get(assetId))) {
+      return proof?.result === 'ready' ? undefined : '图片不可用，请重新选择或重试加载。';
+    }
+    return '图片正在加载，请稍后确认。';
+  };
+  // Image events may settle before React paints the next disabled state.
+  const liveImageReady = (assetId: string) => {
+    const proof = liveDecodedImages.current.get(assetId);
+    return proof?.result === 'ready' && sameImageResource(proof, latestKeys.current.get(assetId));
   };
   const imageProblems = draft?.expressions.map(({ source }) =>
     source?.kind === 'image' ? imageDisabledReason(source.assetId) : undefined);
@@ -67,7 +113,8 @@ export function CharacterAssetClaimPanel({
   };
 
   const confirm = (): void => {
-    if (!draft?.talking || disabled || hasImageProblem) return;
+    if (!draft?.talking || disabled || hasImageProblem ||
+        draft.expressions.some(({ source }) => source?.kind === 'image' && !liveImageReady(source.assetId))) return;
     const expressions = draft.expressions.flatMap(({ name, source }) => source ? [{ name, source }] : []);
     if (expressions.length !== 3) return;
     try {
@@ -130,7 +177,9 @@ export function CharacterAssetClaimPanel({
                   }} />
                 ) : null}
                 {image && thumbnail?.status === 'ready' ? (
-                  <img alt={name} src={thumbnail.dataUrl} onError={() => onThumbnailError(image.id)} />
+                  <img key={JSON.stringify(resource(image, thumbnail))} alt={name} src={thumbnail.dataUrl}
+                    onLoad={() => recordImageResult(image, thumbnail, 'ready')}
+                    onError={() => recordImageResult(image, thumbnail, 'failed')} />
                 ) : null}
               </div>
               <input aria-label={`表情 ${index + 1} 名称`} disabled={disabled}
@@ -168,10 +217,10 @@ export function CharacterAssetClaimPanel({
         <CharacterResourceSwapDialog open confirmLabel="选用素材" title={`选择「${draft.expressions[picker.index]?.name || '表情'}」素材`}
           currentValue={currentValue} imageAssets={imageAssets} thumbnails={thumbnails} graphicDefinitions={graphics}
           getDisabledReason={asset => imageDisabledReason(asset.id)}
-          onThumbnailError={onThumbnailError} returnFocusTo={picker.trigger} onCancel={() => setPicker(null)}
+          onThumbnailResult={recordImageResult} returnFocusTo={picker.trigger} onCancel={() => setPicker(null)}
           onConfirm={value => {
             if (value.kind === 'image') {
-              if (!value.assetId || imageDisabledReason(value.assetId)) return;
+              if (!value.assetId || imageDisabledReason(value.assetId) || !liveImageReady(value.assetId)) return;
               updateExpression(picker.index, { preview: undefined, source: { kind: 'image', assetId: value.assetId } });
             } else {
               updateExpression(picker.index, { preview: undefined, source: { ...value, firstFrame: value.firstFrame ?? 0 } });

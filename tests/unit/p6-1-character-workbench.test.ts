@@ -370,7 +370,9 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     const snapshot = editorProjectStore.getSnapshot()!;
     const character = snapshot.project.characters.find((c) => c.id === IDS.singleChar)!;
     const imageAssets = snapshot.project.assets.filter((a) => a.kind === 'image');
-    const ready: ThumbnailState = { status: 'ready', dataUrl: 'data:image/png;base64,AA==' };
+    // Happy DOM fires data-URL load synchronously (even for invalid image bytes).
+    // Use opaque blob identities and control browser load/error at the DOM seam.
+    const ready: ThumbnailState = { status: 'ready', dataUrl: 'blob:claim-fixture-v1' };
     const states: Record<string, ThumbnailState> = {
       [IDS.assetBody]: { status: 'loading' },
       [IDS.assetHead]: ready,
@@ -393,6 +395,7 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
       `[data-testid="character-swap-candidate-image-${id}"]`,
     )!;
     const choose = () => document.querySelector<HTMLButtonElement>('[data-testid="character-swap-confirm"]')!;
+    const load = (id: string) => act(() => card(id).querySelector('img')!.dispatchEvent(new Event('load')));
     const select = (id: string) => {
       act(() => card(id).click());
       expect(choose().disabled).toBe(false);
@@ -408,11 +411,16 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     expect(card(IDS.assetBody).disabled).toBe(true);
     expect(card(IDS.assetBody).textContent).toContain('加载');
     expect(card(IDS.assetMouth).disabled).toBe(true);
-    expect(card(IDS.assetHead).disabled).toBe(false);
+    expect(card(IDS.assetHead).disabled).toBe(true); // Main bytes are not successful browser decode.
     expect(choose().disabled).toBe(true);
+    load(IDS.assetHead);
+    load(IDS.assetFaceA);
+    expect(card(IDS.assetHead).disabled).toBe(false);
     // Loading completes while the picker remains open.
     states[IDS.assetBody] = ready;
     render();
+    expect(card(IDS.assetBody).disabled).toBe(true);
+    load(IDS.assetBody);
     select(IDS.assetBody);
     pick(2);
     select(IDS.assetHead);
@@ -420,6 +428,8 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     expect(card(IDS.assetMouth).disabled).toBe(true);
     states[IDS.assetMouth] = ready;
     render();
+    expect(card(IDS.assetMouth).disabled).toBe(true);
+    load(IDS.assetMouth);
     select(IDS.assetMouth);
     act(() => button('选择说话片段').click());
     act(() => setInputValue(container.querySelector('select')!, IDS.animGeneral));
@@ -438,6 +448,8 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     expect(card(IDS.assetHead).disabled).toBe(false);
     states[IDS.assetBody] = ready;
     render();
+    expect(button('应用').disabled).toBe(true);
+    load(IDS.assetBody);
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="character-swap-cancel"]')!.click());
     expect(button('应用').disabled).toBe(false);
 
@@ -447,6 +459,18 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     expect(button('应用').disabled).toBe(true);
     states[IDS.assetBody] = ready;
     render();
+    expect(button('应用').disabled).toBe(true);
+    const obsoleteImage = container.querySelector('img[alt="开心"]')!;
+    states[IDS.assetBody] = { status: 'ready', dataUrl: 'blob:claim-fixture-v2' };
+    render();
+    act(() => obsoleteImage.dispatchEvent(new Event('load')));
+    expect(button('应用').disabled).toBe(true);
+    act(() => obsoleteImage.dispatchEvent(new Event('error')));
+    expect(states[IDS.assetBody]?.status).toBe('ready');
+    act(() => container.querySelector('img[alt="开心"]')!.dispatchEvent(new Event('load')));
+    expect(button('应用').disabled).toBe(false);
+    act(() => obsoleteImage.dispatchEvent(new Event('error')));
+    expect(button('应用').disabled).toBe(false);
     act(() => container.querySelector('img[alt="开心"]')!.dispatchEvent(new Event('error')));
     expect(button('应用').disabled).toBe(true);
     expect(container.textContent).toContain('请重新选择');
