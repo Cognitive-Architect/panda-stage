@@ -46,7 +46,7 @@ import { planShotMerge, planShotSplit } from '../../domain/services/ShotStructur
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
-  sequencesReferencingShot, switchEditorialSequence } from '../../domain/services/EditorialSequenceService';
+  sequencesReferencingShot, switchEditorialSequence, planEditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { saveDirectorPreferences } from '../../domain/scene/director-preferences';
@@ -1171,6 +1171,15 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const next = saveIntentionalAirborne(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意腾空声明');
         return outcome(current.revision, { status: 'airborne-declared' });
+      }
+      if (action.kind === 'take-audition') {
+        const request = { sequenceId: action.sequenceId, occurrenceId: action.occurrenceId, takeIds: action.takeIds,
+          atMs: action.atMs, reason: action.reason };
+        const plan = planEditorialTakeAudition(project, request);
+        const previewed = previewDraft(plan.variants[0]!.project, plan.shotId, 'project', { width: project.width, height: project.height,
+          fit: 'contain', startTimeMs: plan.atMs, startPaused: true, readOnlySource: project, takeAudition: request });
+        return outcome(current.revision, { previewed, status: 'unresolved', atMs: plan.atMs,
+          variants: plan.variants.map(({ id, label }) => ({ id, label })), reason: plan.reason, audition: 'unverified' });
       }
       if (action.kind === 'pickup.inspect') return outcome(current.revision, inspectPropPickupContinuity(project, action.input));
       if (action.kind === 'pickup.apply' || action.kind === 'pickup.shorten') {

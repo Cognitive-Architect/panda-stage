@@ -2759,14 +2759,14 @@ export function EditorShell(): React.JSX.Element {
     return true;
   };
   const openVerifiedLiveEditorialPreview = (sourceProject: Project, shotId: string, startTimeMs: number, draft = sourceProject,
-    range: 'project' | 'shot' = 'project'): boolean => {
+    range: 'project' | 'shot' = 'project', takeAudition?: import('../features/shots/GenesisScriptContext').EditorialPreviewGeometry['takeAudition']): boolean => {
     const source = editorProjectStore.getSnapshot();
     const instanceId = editorProjectStore.getProjectInstanceId();
     if (!source || source.project !== sourceProject || draft.id !== sourceProject.id || instanceId === null || productPreviewOpenRef.current) return false;
     liveEditorialPreviewSource.current = {
       projectRoot: source.projectRoot, projectId: draft.id, revision: source.revision, instanceId,
     };
-    if (!openGenesisPreview.current(draft, shotId, range, { width: draft.width, height: draft.height, fit: 'contain', startTimeMs })) {
+    if (!openGenesisPreview.current(draft, shotId, range, { width: draft.width, height: draft.height, fit: 'contain', startTimeMs, takeAudition })) {
       liveEditorialPreviewSource.current = undefined;
       return false;
     }
@@ -2900,7 +2900,9 @@ export function EditorShell(): React.JSX.Element {
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.assets.commitGenesisVisual(payload));
       },
-      preview: (draft, shotId, range, geometry) => openGenesisPreview.current(draft, shotId, range, geometry),
+      preview: (draft, shotId, range, geometry) => geometry?.takeAudition && geometry.readOnlySource
+        ? openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, draft, 'project', geometry.takeAudition)
+        : openGenesisPreview.current(draft, shotId, range, geometry),
     } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
@@ -4144,7 +4146,7 @@ export function EditorShell(): React.JSX.Element {
     },
     previewDraft: (project, shotId, range, geometry, retained) => {
       if (range && geometry?.readOnlySource) {
-        const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range);
+        const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range, geometry.takeAudition);
         if (opened && range === 'shot') {
           draftPreviewPaused.current = geometry.startPaused === true;
           setRetainedRehearsalPreview(retained);
@@ -4494,6 +4496,7 @@ export function EditorShell(): React.JSX.Element {
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
+              takeAudition={productPreviewDraft ? draftPreviewGeometry.current?.takeAudition : undefined}
               onSceneCut={productPreviewDraft && draftPreviewRange.current === 'project' && projectSnapshot.project.editorialSequences?.some(sequence => sequence.id ===
                 productPreviewDraft.activeEditorialSequenceId && sequence.cameraCut) ? draftSceneCutEditor.current : undefined}
               dialogueSilence={dialogueSilence}

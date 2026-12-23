@@ -1,7 +1,7 @@
-import type { z } from 'zod';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
-import { ProjectSchema, type Project } from '../../domain/models/project';
+import type { Project } from '../../domain/models/project';
+import { availableTemporaryTakes, prepareTemporaryTake, preventsTemporaryTake } from '../../domain/services/EditorialSequenceService';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { savedSeriesCutView, savedSeriesSceneModel, resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -13,7 +13,7 @@ import { resolveExportScope } from '../../shared/export-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
-  type DeliveryAudioWindow, type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction, type SeriesDeliverySourceSchema } from '../../shared/series-delivery-api';
+  type DeliveryAudioWindow, type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
 import { SERIES_TEMPORARY_TAKE_OPTION_LIMIT, type SeriesArtifactHandback, type SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -70,19 +70,6 @@ function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceI
   return { project: view, sequenceName: original.name, scope: { kind: 'sequence' as const, sequenceId: id } };
 }
 
-type DeliveryOccurrence = NonNullable<Project['editorialSequences']>[number]['occurrences'][number];
-
-function preventsTemporaryTake(project: Project, occurrence: DeliveryOccurrence) {
-  return Boolean(occurrence.takeId || occurrence.selectionReasonTakeId || occurrence.rehearsalDraft ||
-    project.shotFinals?.some(row => row.shotId === occurrence.shotId));
-}
-
-function availableTemporaryTakes(project: Project, occurrence: DeliveryOccurrence) {
-  if (occurrence.exchange?.gap || preventsTemporaryTake(project, occurrence)) return [];
-  const set = project.shotTakes?.find(row => row.shotId === occurrence.shotId);
-  return set?.takes.filter(take => take.id !== set.activeId) ?? [];
-}
-
 function listTemporaryTakes(project: Project, sequence: NonNullable<Project['editorialSequences']>[number]) {
   const temporaryTakes = [];
   let omittedTemporaryTakes = 0;
@@ -96,24 +83,6 @@ function listTemporaryTakes(project: Project, sequence: NonNullable<Project['edi
     }
   }
   return { ...(temporaryTakes.length ? { temporaryTakes } : {}), ...(omittedTemporaryTakes ? { omittedTemporaryTakes } : {}) };
-}
-
-function prepareTemporaryTake(project: Project, sequenceId: string | undefined,
-  selection: NonNullable<z.infer<typeof SeriesDeliverySourceSchema>['temporaryTake']>) {
-  const sequence = sequenceId && editorialSequence(project, sequenceId);
-  const occurrence = sequence && sequence.occurrences.find(row => row.id === selection.occurrenceId);
-  if (!sequence || !occurrence || occurrence.exchange?.gap)
-    throw new Error('试映需要此保存剪法中的确切有效出镜。');
-  if (preventsTemporaryTake(project, occurrence))
-    throw new Error('该出镜已有选版或定稿，不用未决试映替换。');
-  const take = availableTemporaryTakes(project, occurrence).find(row => row.id === selection.takeId);
-  if (!take) throw new Error('找不到该镜头已保存的非现用候选。');
-  const copy = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(row => row !== sequence ? row : {
-    ...row, occurrences: row.occurrences.map(item => item !== occurrence ? item : {
-      ...item, takeId: take.id, selectionReason: undefined, selectionReasonTakeId: undefined, rehearsalDraft: undefined,
-    }),
-  }) });
-  return { project: copy, tag: { ...selection, shotId: occurrence.shotId, takeName: take.name, status: 'unresolved' as const } };
 }
 
 type DeliveryReceipt = ReturnType<typeof QueueReceiptSchema.parse>;
