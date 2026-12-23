@@ -164,26 +164,29 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         });
         const driverMarker = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
         const contact = shot.timelineMarkers?.find(marker => marker.id === driverMarker)?.footContact;
+        const draftKey = `${snapshot?.revision ?? 0}:${id}`;
+        const currentSyncOffset = cue.audioSyncOffsets?.find(row => row.clipId === id)?.offsetMs ?? 0;
+        const resolvedSync = resolveClipSyncPoint(clip);
         return [<li key={id}>{clip.name} · {locked ? '时间已锁定' : `偏移 ${offset > 0 ? '+' : ''}${offset} ms`}
           {clip.syncPointSourceMs !== undefined ? ` · 响点 ${clip.syncPointSourceMs}ms` : ''}{' '}
+          {resolvedSync?.outOfTrimRange && <span role="alert">（原响点已裁出当前范围，请重新选点）</span>}
           <Button type="button" variant="secondary" onClick={() => timing(locked ? 'follow' : 'lock')}>
             {locked ? '恢复声音跟随' : '锁定声音时间'}
           </Button>{' '}<Button type="button" variant="secondary" onClick={() => timing('detach')}>仅断开此声音</Button>
           {clip.role !== 'dialogue' && <details>
             <summary>片内响点对位</summary>
-            {resolveClipSyncPoint(clip)?.outOfTrimRange && <p role="alert">原响点 {clip.syncPointSourceMs}ms 已被裁出当前范围，请重新选点或取消。</p>}
             <label>片内响点（ms）<input type="number" min={clip.offsetMs} max={clip.offsetMs + (clip.endMs - clip.startMs)} step={1}
               disabled={locked}
-              value={syncDrafts[id] ?? String(clip.syncPointSourceMs ?? clip.offsetMs)}
-              onChange={event => setSyncDrafts(previous => ({ ...previous, [id]: event.target.value }))} /></label>
-            <label>相对偏移（ms，负提前/正延后）<input type="number" min={-60000} max={60000} step={1}
+              value={syncDrafts[draftKey] ?? String(clip.syncPointSourceMs ?? clip.offsetMs)}
+              onChange={event => setSyncDrafts(previous => ({ ...previous, [draftKey]: event.target.value }))} /></label>
+            <label>相对偏移（ms）<input type="number" min={-60000} max={60000} step={1}
               disabled={locked}
-              value={syncOffsetDrafts[id] ?? String(cue.audioSyncOffsets?.find(row => row.clipId === id)?.offsetMs ?? 0)}
-              onChange={event => setSyncOffsetDrafts(previous => ({ ...previous, [id]: event.target.value }))} /></label>
+              value={syncOffsetDrafts[draftKey] ?? String(currentSyncOffset)}
+              onChange={event => setSyncOffsetDrafts(previous => ({ ...previous, [draftKey]: event.target.value }))} /></label>
             <Button type="button" variant="secondary" disabled={locked} onClick={() => run(() => {
               if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
-              const rawText = (syncDrafts[id] ?? String(clip.syncPointSourceMs ?? clip.offsetMs)).trim();
-              const rawOffset = (syncOffsetDrafts[id] ?? String(cue.audioSyncOffsets?.find(row => row.clipId === id)?.offsetMs ?? 0)).trim();
+              const rawText = (syncDrafts[draftKey] ?? String(clip.syncPointSourceMs ?? clip.offsetMs)).trim();
+              const rawOffset = (syncOffsetDrafts[draftKey] ?? String(currentSyncOffset)).trim();
               if (!rawText || !rawOffset) throw new Error('请输入有效的片内响点与偏移毫秒数。');
               const syncMs = Math.round(Number(rawText));
               const cueOffsetMs = Math.round(Number(rawOffset));
@@ -193,8 +196,6 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
                 if (!res.ok) throw new Error(res.reason ?? '无法对准动作标记。');
                 return res.project;
               }, '对准撞击响点');
-              setSyncDrafts(previous => { const next = { ...previous }; delete next[id]; return next; });
-              setSyncOffsetDrafts(previous => { const next = { ...previous }; delete next[id]; return next; });
             })}>对准动作标记</Button>
           </details>}
           {!contact && (cue.driver.kind === 'event' || cue.driver.kind === 'marker') && <label>本次移动时怎样处理 {clip.name}

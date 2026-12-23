@@ -428,17 +428,25 @@ export function planAudioClipTrimWithCueSync(
   const shot = findShot(project, shotId);
   const clip = shot.audioClips.find(row => row.id === clipId);
   if (!clip) throw new Error('找不到要裁切的音频片段。');
+  if (clip.role === 'dialogue' || shot.dialogues.some(line => line.audioClipId === clipId)) {
+    throw new Error('仅支持非对白音效的片内响点裁切对位。');
+  }
   const nextOffsetMs = Math.round(nextTrim.offsetMs);
   const nextDurationMs = Math.round(nextTrim.durationMs);
   if (!Number.isSafeInteger(nextOffsetMs) || nextOffsetMs < 0 || !Number.isSafeInteger(nextDurationMs) || nextDurationMs <= 0) {
     throw new Error('音频裁切范围无效。');
+  }
+  const asset = project.assets.find(row => row.id === clip.assetId);
+  if (asset?.kind === 'audio' && asset.durationMs !== undefined && nextOffsetMs + nextDurationMs > asset.durationMs) {
+    throw new Error('音频裁切范围超出源录音时长。');
   }
   const trimRange = { sourceStartMs: nextOffsetMs, sourceEndMs: nextOffsetMs + nextDurationMs };
   if (clip.syncPointSourceMs === undefined) {
     return { status: 'untracked', project, affectedClipId: clipId, trimRange, fallbackToOnset: false };
   }
   const cue = shot.effectCues?.find(row => row.audioClipIds.includes(clipId) && !row.lockedAudioClipIds?.includes(clipId));
-  const cueOffsetMs = cue?.audioSyncOffsets?.find(row => row.clipId === clipId)?.offsetMs ?? 0;
+  const syncOffsetEntry = cue?.audioSyncOffsets?.find(row => row.clipId === clipId);
+  const cueOffsetMs = syncOffsetEntry?.offsetMs;
   if (clip.syncPointSourceMs < trimRange.sourceStartMs || clip.syncPointSourceMs > trimRange.sourceEndMs) {
     return {
       status: 'impact-trimmed-out',
@@ -453,7 +461,9 @@ export function planAudioClipTrimWithCueSync(
   }
   const newPreRollMs = clip.syncPointSourceMs - nextOffsetMs;
   const driverTime = cue ? effectDriverTime(shot, cue.driver) : undefined;
-  const targetImpactMs = driverTime !== undefined ? driverTime + cueOffsetMs : clip.startMs + (clip.syncPointSourceMs - clip.offsetMs);
+  const targetImpactMs = driverTime !== undefined && syncOffsetEntry !== undefined
+    ? driverTime + syncOffsetEntry.offsetMs
+    : clip.startMs + (clip.syncPointSourceMs - clip.offsetMs);
   const nextStartMs = targetImpactMs - newPreRollMs;
   const nextEndMs = nextStartMs + nextDurationMs;
   if (nextStartMs < 0 || nextEndMs > shot.durationMs) {
@@ -496,9 +506,15 @@ export function setEffectCueAudioTiming(project: Project, shotId: string, cueId:
   if (mode === 'lock' && locked.has(clipId) || mode === 'follow' && !locked.has(clipId)) return project;
   if (mode === 'lock') locked.add(clipId);
   else locked.delete(clipId);
+  const clip = shot.audioClips.find(row => row.id === clipId)!;
   const nextAudioSyncOffsets = mode === 'detach'
     ? cue.audioSyncOffsets?.filter(row => row.clipId !== clipId)
-    : cue.audioSyncOffsets;
+    : mode === 'follow' && clip.syncPointSourceMs !== undefined && cue.audioSyncOffsets?.some(row => row.clipId === clipId)
+      ? cue.audioSyncOffsets.map(row => row.clipId !== clipId ? row : {
+          clipId,
+          offsetMs: clip.startMs + (clip.syncPointSourceMs! - clip.offsetMs) - cue.lastDriverMs,
+        })
+      : cue.audioSyncOffsets;
   const next = { ...cue, lockedAudioClipIds: locked.size ? [...locked] : undefined,
     audioSyncOffsets: nextAudioSyncOffsets?.length ? nextAudioSyncOffsets : undefined,
     audioClipIds: mode === 'detach' ? cue.audioClipIds.filter(id => id !== clipId) : cue.audioClipIds };

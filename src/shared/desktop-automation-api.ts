@@ -946,7 +946,7 @@ const effectBindStep = z.strictObject({ name: z.literal('effects.bind'), shotId:
 const effectAudioTimingStep = z.strictObject({ name: z.literal('effects.audio.timing'), shotId: z.uuid(),
   cueId: z.uuid(), clipId: z.uuid(), mode: z.enum(['lock', 'follow', 'detach']) });
 const effectAudioSyncPointStep = z.strictObject({ name: z.literal('effects.audio.sync-point'), shotId: z.uuid(),
-  cueId: z.uuid(), clipId: z.uuid(), syncPointSourceMs: TimeMsSchema, cueOffsetMs: z.number().int().min(-10_000).max(10_000).optional() });
+  cueId: z.uuid(), clipId: z.uuid(), syncPointSourceMs: TimeMsSchema, cueOffsetMs: z.number().int().min(-60_000).max(60_000).optional() });
 const effectRetimeStep = z.strictObject({ name: z.literal('effects.retime'), shotId: z.uuid(),
   cueId: z.uuid(), targetTimeMs: TimeMsSchema, audioPolicy: EffectRetimeAudioPolicySchema.optional() });
 const c02BatchStep = z.strictObject({ name: z.literal('c02.batch'), operation: DesktopC02BatchOperationSchema });

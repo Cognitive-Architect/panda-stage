@@ -206,6 +206,14 @@ describe('audio clip sync point selection and cue alignment (#2135)', () => {
     expect(trimmedOut.reason).toContain('120');
     expect(trimmedOut.project).toBe(cur);
 
+    // Lock -> move marker -> unlock back to follow preserves new relative offset without breaking retime
+    const locked = setEffectCueAudioTiming(cur, f.shotId, f.cueId, f.bagClipId, 'lock');
+    const movedWhileLocked = planEffectCueRetime(locked, f.shotId, f.cueId, 1083);
+    expect(movedWhileLocked.receipt.conflicts).toEqual([]);
+    const restoredFollow = setEffectCueAudioTiming(movedWhileLocked.project, f.shotId, f.cueId, f.bagClipId, 'follow');
+    const movedAfterRestore = planEffectCueRetime(restoredFollow, f.shotId, f.cueId, 1125);
+    expect(movedAfterRestore.receipt.conflicts).toEqual([]);
+
     // Detach follow: sound stays at current timestamp; moving marker afterwards does NOT move it
     const detached = setEffectCueAudioTiming(cur, f.shotId, f.cueId, f.bagClipId, 'detach');
     const bagBeforeDetachMove = detached.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
