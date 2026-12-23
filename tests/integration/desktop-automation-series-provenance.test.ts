@@ -758,3 +758,111 @@ it('publishes only the reviewed range and permitted text to another episode, pre
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+it('selects exact scoped habits in story time, preserving other shots and reopening the same saved source', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-habits-'));
+  try {
+    const projects = new ProjectService();
+    const root = path.join(folder, 'source.pandastage');
+    const { actor, actionId, event, staged } = await stagePerformance(projects, root);
+    const otherRoot = path.join(folder, 'other.pandastage');
+    const other = await stagePerformance(projects, otherRoot);
+    const unplaced = Array.from({length: 25}, (_, index) => ({ ...other.actor, id: randomUUID(), name: '未出镜角色' + index, defaultVoiceProfileId: randomUUID(), actions: [] }));
+    const secondLayer = { ...other.staged.shots[0]!.layers.find(row => row.id === IDS.layerChar)!, id: randomUUID(), name: '同角色的第二次出场' };
+    other.staged = ProjectSchema.parse({ ...other.staged, characters: [...other.staged.characters, ...unplaced],
+      voiceProfiles: [...other.staged.voiceProfiles, ...unplaced.map(actor => ({
+        ...other.staged.voiceProfiles[0]!, id: actor.defaultVoiceProfileId, characterId: actor.id,
+      }))],
+      shots: other.staged.shots.map(shot => shot.id === IDS.shot ? { ...shot, layers: [...shot.layers, secondLayer] } : shot) });
+    await projects.save(otherRoot, other.staged);
+    const userData = path.join(folder, 'app');
+    let series = createDesktopAutomationSeries({ userData });
+    const send = (command: Spec) => series({ name: 'series.continuity', seriesId: 'habits', ...command });
+    const data = async (command: Spec) => {
+      const result = await send(command);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'first', projectId: staged.id, projectRoot: root,
+      label: '第一集', productionOrder: 1, story: { start: 0, end: 100 } } });
+    await data({ action: 'link-episode', episode: { episodeId: 'second', projectId: other.staged.id, projectRoot: otherRoot,
+      label: '第二集', productionOrder: 2, story: { start: 100, end: 200 } } });
+    // More than 24 known actors before the actual cast; only one bound
+    // identity is actually present, even though it has two appearances.
+    for (const [index, decoy] of unplaced.entries())
+      await data({ action: 'bind', binding: { episodeId: 'second', identityId: 'decoy-' + index,
+        kind: 'character', label: decoy.name, objectId: decoy.id } });
+    for (const [ep, id] of [['first', actor.id], ['second', other.actor.id]] as const)
+      await data({ action: 'bind', binding: { episodeId: ep, identityId: 'hero', kind: 'character', label: '主角', objectId: id } });
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+    await data({ action: 'save-resource', resource: { id: 'habit-source', episodeId: 'first', resourceId: actionId,
+      kind: 'character-action', status: 'unused-candidate', recordedBy: 'Director', suitability: '抱臂', selection } });
+    const proof = await data({ action: 'review-performance', resourceRecordId: 'habit-source' });
+    type Scope = import('../../src/shared/desktop-automation-series-api').SeriesHabitScope;
+    const make = (target: Scope['target'], start: number, end: number): Scope => ({ kind: 'habit', key: 'rest-hands', target, story: { start, end } });
+    const approve = (scope: Scope, note: string, usage: 'example'|'counterexample' = 'example') => data({
+      action: 'approve-resource', resourceRecordId: 'habit-source', expectedDefinitionHash: proof.definitionHash as string,
+      expectedPerformanceHash: proof.performanceHash as string, approval: { director: 'Director', scope, note,
+        performance: { ...selection, reasonAuthor: 'Director', conditions: '具体故事条件', usage } },
+    });
+    await approve(make({ kind: 'series' }, 0, 200), '通用');
+    await approve(make({ kind: 'character', identityId: 'hero' }, 0, 120), '旧习惯：抱臂');
+    await approve(make({ kind: 'character', identityId: 'hero' }, 120, 200), '新习惯：垂手');
+    await approve(make({ kind: 'work', episodeId: 'first' }, 0, 100), '本集');
+    const exception = make({ kind: 'shot', episodeId: 'first', shotId: IDS.shot }, 0, 100);
+    await approve(exception, '拿蛋糕', 'counterexample');
+    const query = (episodeId: string, storyTime: number) => data({ action: 'query', episodeId, openingShotId: IDS.shot,
+      storyTime, habitKey: 'rest-hands', recommendResources: true });
+    expect(await query('first', 50)).toMatchObject({ recommendations: [], habit: { status: 'exception',
+      candidates: [{ approval: { note: '拿蛋糕' } }], yielded: expect.arrayContaining([
+        expect.objectContaining({ recommendation: expect.objectContaining({ approval: expect.objectContaining({ note: '旧习惯：抱臂' }) }) }),
+      ]) } });
+    expect(await query('second', 120)).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '新习惯：垂手' } }] } });
+    const firstBytes = await readFile(path.join(root, 'project.json'));
+    const otherBytes = await readFile(path.join(otherRoot, 'project.json'));
+    const editorScope = { projectRoot: otherRoot, projectId: other.staged.id, revision: 3, openInstanceId: 9, episodeId: 'second' };
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => ({
+      project: other.staged, revision: 3, openInstanceId: 9, dirty: false,
+    }) });
+    expect(await query('second', 119)).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '旧习惯：抱臂' } }] } });
+    const workbench = WorkbenchPerformanceRequestSchema.parse({ editor: editorScope, command: {
+      name: 'series.continuity', seriesId: 'habits', action: 'query', episodeId: 'second',
+      openingShotId: IDS.shot, storyTime: 119, habitKey: 'rest-hands', recommendResources: true,
+    } });
+    expect(await series(workbench.command, workbench.editor)).toMatchObject({ ok: true, data: {
+      habit: { status: 'recommended', candidates: [{ approval: { note: '旧习惯：抱臂' } }] },
+    } });
+    let liveRevision = 3;
+    let changed = false;
+    const queryLive = () => data({ action: 'query', episodeId: 'second', openingShotId: IDS.shot,
+      storyTime: 119, habitKey: 'rest-hands',
+      openingSession: { sessionId: randomUUID(), projectId: other.staged.id, instanceId: 9, expectedRevision: 3 } });
+    // Source reads can yield while the user's editor or saved opening changes.
+    // A same-byte rewrite still changes the exact pinned opening file version.
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => ({
+      project: other.staged, revision: liveRevision, openInstanceId: 9, dirty: false,
+    }), projectService: { openReadOnly: async rootPath => {
+      if (!changed && rootPath === await realpath(root)) {
+        changed = true;
+        await writeFile(path.join(otherRoot, 'project.json'), otherBytes);
+      }
+      return projects.openReadOnly(rootPath);
+    } } });
+    expect(await queryLive()).toMatchObject({ habit: { status: 'opening-unverified', candidates: [] } });
+    expect(changed).toBe(true);
+    changed = false;
+    series = createDesktopAutomationSeries({ userData, readLiveOpeningSnapshot: () => ({
+      project: other.staged, revision: liveRevision, openInstanceId: 9, dirty: false,
+    }), projectService: { openReadOnly: async rootPath => {
+      if (!changed && rootPath === await realpath(root)) { changed = true; liveRevision++; }
+      return projects.openReadOnly(rootPath);
+    } } });
+    expect(await queryLive()).toMatchObject({ habit: { status: 'opening-unverified', candidates: [] } });
+    expect(changed).toBe(true);
+    series = createDesktopAutomationSeries({ userData });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'habit-source', approvalScope: exception, performanceUsage: 'counterexample' });
+    expect(await query('first', 50)).toMatchObject({ habit: { status: 'recommended', candidates: [{ approval: { note: '本集' } }] } });
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(firstBytes);
+    expect(await readFile(path.join(otherRoot, 'project.json'))).toEqual(otherBytes);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

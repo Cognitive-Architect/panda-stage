@@ -298,3 +298,43 @@ it('refreshes recommendations after an expired frame lookup and keeps the query 
     vi.unstubAllGlobals();
   }
 });
+
+it('passes explicit opening habit and story time through the formal workbench query, showing a local exception', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const bridge = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e2', label: '第二集' }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+      ...(command.habitKey && { habit: { key: command.habitKey, status: 'exception',
+        candidates: [{ resourceRecordId: 'local', episodeId: 'e2', approval: { note: '拿蛋糕' } }],
+        yielded: [{ reason: 'higher-scope', recommendation: { resourceRecordId: 'habit', episodeId: 'e1', approval: { note: '抱臂' } } }],
+      } }) } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    const area = host.querySelector('[aria-label="开镜习惯"]')!;
+    const [key, time] = Array.from(area.querySelectorAll('input'));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(key, '休息手势');
+      key!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(time, '25');
+      time!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(bridge.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', episodeId: 'e2', openingShotId: IDS.shot, habitKey: '休息手势', storyTime: 25,
+    }));
+    expect(area.textContent).toContain('局部例外，保留原习惯');
+    expect(area.textContent).toContain('拿蛋糕');
+    expect(area.textContent).toContain('较低范围让位：抱臂');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
