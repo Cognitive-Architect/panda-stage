@@ -71,7 +71,6 @@ import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
-import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -81,6 +80,7 @@ import { enterCompositionEditor, exitCompositionEditor } from './compositionEdit
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
+import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
 import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
