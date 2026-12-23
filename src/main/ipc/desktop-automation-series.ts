@@ -1499,6 +1499,13 @@ export function createDesktopAutomationSeries(options: {
         row.range.shotId===range.shotId && row.range.layerId===range.layerId && row.range.eventId===range.eventId &&
         row.range.startMs===range.startMs && row.range.endMs===range.endMs &&
         savedPerformanceToken(current!,target,source,record,row,checked.presentation.saved!.version)===selected.token);
+      if (command.handoffReference) {
+        const ref = command.handoffReference;
+        if (!current || !record || !approved || approved.approval.scope.kind !== 'series' ||
+            JSON.stringify(handoffRefFor(current, checked.project, source, record, target.episodeId)) !== JSON.stringify(ref)) return undefined;
+        const receivers = handoffTargetCharacters(current, editor.project, target.episodeId, ref.identityRef);
+        if (receivers.size !== 1 || !command.currentCharacterId || !receivers.has(command.currentCharacterId)) return undefined;
+      }
       return approved ? checked : undefined;
     };
     const checked=await check();
@@ -1580,15 +1587,8 @@ export function createDesktopAutomationSeries(options: {
     return ok({ png });
   }
 
-  async function performanceHandoff(series: Series, command: Extract<DesktopSeriesCommand,
-    { action: 'prepare-performance-handoff' | 'preview-performance-handoff' }>) {
-    const episode = series.episodes.find(row => row.episodeId === command.episodeId);
-    if (!episode) return reject('请选择已关联分集。');
-    const active = await verify(episode);
-    if (active.status !== 'verified') return reject('无法核对当前分集的已保存版本。');
-    const seriesRef = fingerprint(series.id);
-    const refFor = (source: Project, owner: Episode, row: Resource, targetEpisodeId?: string,
-      dependencies?: Set<string>): SeriesPerformanceHandoffRef | undefined => {
+  function handoffRefFor(series: Series, source: Project, owner: Episode, row: Resource, targetEpisodeId?: string,
+      dependencies?: Set<string>): SeriesPerformanceHandoffRef | undefined {
       if (row.kind !== 'character-action' || !row.sourcePin || resourceEvidence(source, row).status !== 'verified' ||
           row.recommendationExclusions?.some(scope => scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetEpisodeId)) return;
       const permission = approvalsOf(row).find(approval => approval.scope.kind === 'series' && approval.performance?.usage === 'example' &&
@@ -1604,11 +1604,28 @@ export function createDesktopAutomationSeries(options: {
       return { projectId: source.id, actionId: row.resourceId, shotId, layerId, eventId, startMs, endMs,
         definitionHash: row.sourcePin.definitionHash, performanceHash: permission.performanceHash,
         identityRef: fingerprint(bindings[0]!.identityId), recordRef: fingerprint(row.id) };
-    };
+  }
+
+  function handoffTargetCharacters(series: Series, project: Project, episodeId: string, identityRef: string) {
+    return new Set(series.bindings.filter(row => row.episodeId === episodeId &&
+      row.kind === 'character' && fingerprint(row.identityId) === identityRef).flatMap(binding => [
+      ...project.characters.filter(row => row.id === binding.objectId).map(row => row.id),
+      ...project.shots.flatMap(shot => shot.layers.flatMap(layer =>
+        layer.id === binding.objectId && layer.source.kind === 'character' ? [layer.source.characterId] : [])),
+    ]));
+  }
+
+  async function performanceHandoff(series: Series, command: Extract<DesktopSeriesCommand,
+    { action: 'prepare-performance-handoff' | 'preview-performance-handoff' }>) {
+    const episode = series.episodes.find(row => row.episodeId === command.episodeId);
+    if (!episode) return reject('请选择已关联分集。');
+    const active = await pinnedPerformanceEpisode(episode);
+    if (active.status !== 'verified') return reject('无法核对当前分集的已保存版本。');
+    const seriesRef = fingerprint(series.id);
     if (command.action === 'prepare-performance-handoff') {
       const rows = command.resourceRecordIds.map(id => {
         const row = series.resources.find(resource => resource.id === id && resource.episodeId === episode.episodeId);
-        const prepared = row && refFor(active.project, episode, row);
+        const prepared = row && handoffRefFor(series, active.project, episode, row);
         return { resourceRecordId: id, reference: prepared };
       });
       const references = new Map(rows.flatMap(({ reference }) => reference ? [[JSON.stringify(reference), reference] as const] : []));
@@ -1616,28 +1633,30 @@ export function createDesktopAutomationSeries(options: {
         blocked: rows.filter(row => !row.reference).map(row => row.resourceRecordId), includesMedia: false, wroteProject: false });
     }
     if (seriesRef !== command.packet.seriesRef) return reject('交接清单不是本系列。');
-    const verified = new Map<string, ReturnType<typeof verify>>([[episode.episodeId, Promise.resolve(active)]]);
+    const verified = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
     const rows = [];
+    const proofs: { index: number; source: Episode; record: Resource; root: string; version: string; ref: SeriesPerformanceHandoffRef; characterId: string }[] = [];
     const checkedMedia = new Map<string, GenesisAssetHealth>();
     for (const ref of command.packet.performances) {
       const owners = series.episodes.filter(row => row.projectId === ref.projectId);
       const source = owners[0];
       if (!source || owners.length !== 1) { rows.push({ reference: ref, status: source ? 'ambiguous-source' : 'missing-source' }); continue; }
       let check = verified.get(source.episodeId);
-      if (!check) verified.set(source.episodeId, check = verify(source));
+      if (!check) verified.set(source.episodeId, check = pinnedPerformanceEpisode(source));
       const sourceProject = await check;
       if (sourceProject.status !== 'verified') { rows.push({ reference: ref, status: 'missing-source' }); continue; }
       const dependencies = new Set<string>();
-      const records = series.resources.filter(row => row.episodeId === source.episodeId && row.resourceId === ref.actionId &&
-        fingerprint(row.id) === ref.recordRef &&
-        JSON.stringify(refFor(sourceProject.project, source, row, episode.episodeId, dependencies)) === JSON.stringify(ref));
-      if (records.length !== 1) { rows.push({ reference: ref, status: records.length ? 'ambiguous-source' : 'stale-or-not-approved' }); continue; }
-      const targetCharacters = new Set(series.bindings.filter(row => row.episodeId === episode.episodeId &&
-        row.kind === 'character' && fingerprint(row.identityId) === ref.identityRef).flatMap(binding => [
-        ...active.project.characters.filter(row => row.id === binding.objectId).map(row => row.id),
-        ...active.project.shots.flatMap(shot => shot.layers.flatMap(layer =>
-          layer.id === binding.objectId && layer.source.kind === 'character' ? [layer.source.characterId] : [])),
-      ]));
+      const registered = series.resources.filter(row => row.episodeId === source.episodeId && row.resourceId === ref.actionId &&
+        fingerprint(row.id) === ref.recordRef);
+      const records = registered.filter(row =>
+        JSON.stringify(handoffRefFor(series, sourceProject.project, source, row, episode.episodeId, dependencies)) === JSON.stringify(ref));
+      if (records.length !== 1) {
+        const permitted = registered.some(row => searchableApprovals(row, episode.episodeId).some(entry =>
+          entry.approval.scope.kind === 'series' && entry.range.styleChoice?.motive !== 'constraint'));
+        rows.push({ reference: ref, status: records.length ? 'ambiguous-source' : 'stale-or-not-approved',
+          reasonCode: !registered.length ? 'unregistered' : permitted ? 'version-or-identity-mismatch' : 'not-approved' }); continue;
+      }
+      const targetCharacters = handoffTargetCharacters(series, active.project, episode.episodeId, ref.identityRef);
       if (targetCharacters.size !== 1) {
         rows.push({ reference: ref, status: targetCharacters.size ? 'ambiguous-target' : 'missing-target' });
         continue;
@@ -1659,7 +1678,36 @@ export function createDesktopAutomationSeries(options: {
         rows.push({ reference: ref, status, mediaIssues });
         continue;
       }
-      rows.push({ reference: ref, status: 'mapping-ready', resourceRecordId: records[0]!.id, characterId: [...targetCharacters][0] });
+      const record = records[0]!, characterId = [...targetCharacters][0]!;
+      const approved = searchableApprovals(record, episode.episodeId).find(row => row.approval.scope.kind === 'series' &&
+        row.approval.performance?.styleChoice?.motive !== 'constraint' && row.hash === ref.performanceHash && samePerformance(row.range, ref));
+      const editable = active.project.characters.some(row => row.id === characterId && row.mode === 'adaptive-parts');
+      proofs.push({ index: rows.length, source, record, root: sourceProject.root, version: sourceProject.version, ref, characterId });
+      rows.push({ reference: ref, status: 'mapping-ready', resourceRecordId: record.id, characterId,
+        editableAction: editable && !!approved && source.episodeId !== episode.episodeId,
+        ...(approved && { reason: approved.approval.note, reasonAuthor: approved.range.reasonAuthor, conditions: approved.range.conditions,
+          borrowOccurrence: { sourceEpisodeId: source.episodeId, resourceRecordId: record.id, shotId: ref.shotId, layerId: ref.layerId,
+            eventId: ref.eventId, startMs: ref.startMs, endMs: ref.endMs,
+            token: savedPerformanceToken(series, episode, source, record, approved, sourceProject.version) } }) });
+    }
+    // A reason or import locator must not outlive a concurrent withdrawal or
+    // rebinding while the other media dependencies are being checked.
+    const checkedVersions = new Map<string, string | undefined>();
+    const final = await latestPerformanceSeries(series.id, async () => {
+      await Promise.all([...new Set([active.root, ...proofs.map(proof => proof.root)])].map(async root =>
+        checkedVersions.set(root, await projectFileVersion(root).catch(() => undefined))));
+      return checkedVersions.get(active.root) === active.version;
+    });
+    const current = final?.episodes.find(row => row.episodeId === episode.episodeId);
+    const safeTarget = current && current.projectId === episode.projectId && samePath(current.projectRoot, active.root);
+    for (const proof of proofs) {
+      const linked = final?.episodes.find(row => row.episodeId === proof.source.episodeId);
+      const record = final?.resources.find(row => row.id === proof.record.id && row.episodeId === proof.source.episodeId);
+      const identities = final && handoffTargetCharacters(final, active.project, episode.episodeId, proof.ref.identityRef);
+      if (!safeTarget || !linked || linked.projectId !== proof.source.projectId || !samePath(linked.projectRoot, proof.root) ||
+          !record || fingerprint(record) !== fingerprint(proof.record) || fingerprint(final?.bindings) !== fingerprint(series.bindings) ||
+          identities?.size !== 1 || !identities.has(proof.characterId) || checkedVersions.get(proof.root) !== proof.version)
+        rows[proof.index] = { reference: proof.ref, status: 'stale-or-not-approved', reasonCode: 'version-or-identity-mismatch' };
     }
     return ok({ rows, includesMedia: false, wroteProject: false });
   }

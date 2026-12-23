@@ -1,3 +1,7 @@
+import { commitCrossProjectResourceImport } from '../features/assets/projectResourceImportFlow';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { ProjectResourceImportSelectionSchema, type ProjectResourceImportSelection } from '../../shared/project-resource-import-api';
+import type { SeriesPerformanceHandoffRef } from '../../shared/desktop-automation-series-api';
 import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
 import { SeriesVoicePanel } from './SeriesVoicePanel';
 import { SeriesAssemblyPanel } from './SeriesAssemblyPanel';
@@ -33,6 +37,10 @@ async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof W
   return result.data;
 }
 
+type HandoffOccurrence = Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence'];
+type HandoffRow = { reference: SeriesPerformanceHandoffRef; status: string; reasonCode?: string; reason?: string; reasonAuthor?: string; conditions?: string;
+  characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string }[] };
+
 function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled }: {
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; disabled: boolean;
 }) {
@@ -40,8 +48,44 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
   const [incoming, setIncoming] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [rows, setRows] = useState<HandoffRow[]>([]);
+  const [prepared, setPrepared] = useState<{ row: HandoffRow; sourceToken: string; selection: ProjectResourceImportSelection }>();
+  const epoch = useRef(0);
+  useEffect(() => () => { epoch.current++; }, []);
+  const stillCurrent = () => {
+    const live = editorProjectStore.getSnapshot();
+    return !!live && live.projectRoot === editor.projectRoot && live.project.id === editor.projectId && live.revision === editor.revision &&
+      editorProjectStore.getProjectInstanceId() === editor.openInstanceId && !live.dirty;
+  };
+  async function prepare(row: HandoffRow) {
+    if (!row.borrowOccurrence || !row.characterId || !row.editableAction || busy || !stillCurrent()) return;
+    const serial = ++epoch.current; setBusy(true); setPrepared(undefined); setNotice('');
+    try {
+      const result = await send(editor, { name: 'series.continuity', seriesId, episodeId, action: 'prepare-flashback',
+        occurrence: row.borrowOccurrence, currentCharacterId: row.characterId, handoffReference: row.reference });
+      if (serial !== epoch.current || !stillCurrent()) return;
+      const selection = ProjectResourceImportSelectionSchema.parse(result.selection);
+      if (selection.kind !== 'character-action' || selection.actionTarget?.characterId !== row.characterId ||
+          !(result.items as { supported: boolean }[])?.every(item => item.supported)) throw Error('接收角色或动作部件仍有缺项。');
+      setPrepared({ row, selection, sourceToken: String(result.sourceToken) });
+    } catch (error) { if (serial === epoch.current) setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { if (serial === epoch.current) setBusy(false); }
+  }
+  async function apply() {
+    if (!prepared || busy || !stillCurrent()) return;
+    const serial = ++epoch.current; setBusy(true);
+    try {
+      const result = await commitCrossProjectResourceImport({ sourceToken: prepared.sourceToken,
+        resources: [prepared.selection], reuseIdenticalAssets: false, historyLabel: '仅借获准交接动作' });
+      if (serial !== epoch.current) return;
+      if (!result.ok) throw Error(result.message);
+      setPrepared(undefined); setRows([]); setNotice('已独立导入可编辑动作，其他未选项及习惯不改变。重新核对后可继续导入下一项。');
+    } catch (error) { if (serial === epoch.current) setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { if (serial === epoch.current) setBusy(false); }
+  }
+
   async function request(preview: boolean) {
-    setBusy(true); setNotice('');
+    setBusy(true); setNotice(''); setRows([]); setPrepared(undefined);
     try {
       const base = { name: 'series.continuity' as const, seriesId, episodeId };
       if (preview) {
@@ -51,7 +95,8 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
           'missing-media': '缺少素材', 'damaged-media': '素材损坏或版本不符', 'unverified-media': '素材未能核对',
           'missing-source': '本机缺原工程', 'missing-target': '目标角色未绑定', 'ambiguous-source': '原工程或场记不唯一',
           'ambiguous-target': '目标身份不唯一', 'stale-or-not-approved': '版本不符或不再获准' };
-        const rows = result.rows as { status: string; mediaIssues?: { assetId: string; health: string }[] }[];
+        const rows = result.rows as HandoffRow[];
+        setRows(rows);
         const mediaLabels: Record<string, string> = { missing: '缺失', damaged: '损坏或版本不符', unavailable: '未核对' };
         setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (row.mediaIssues?.map(item =>
           (mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
@@ -68,8 +113,16 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
     <p>只传可核对的版本和身份，不包含素材、路径、理由文字或凭据。预览不会导入或改项目。</p>
     <Button variant="secondary" disabled={disabled || busy || !selectedId} onClick={() => void request(false)}>整理选中片段的交接清单</Button>
     {output && <label>可复制的交接清单<textarea readOnly value={output}/></label>}
-    <label>粘贴交接清单<textarea maxLength={12000} value={incoming} onChange={e => setIncoming(e.target.value)}/></label>
+    <label>粘贴交接清单<textarea maxLength={12000} value={incoming} disabled={busy} onChange={e => { epoch.current++; setIncoming(e.target.value); setRows([]); setPrepared(undefined); }}/></label>
     <Button variant="secondary" disabled={disabled || busy || !incoming.trim()} onClick={() => void request(true)}>检查接收方的身份与缺件</Button>
+    {rows.map((row, i) => <div key={i}><p>第 {i + 1} 项 {row.status === 'mapping-ready' ? '本地许可已核对' :
+      ({ 'unregistered': '接收端未登记场记', 'not-approved': '未获准', 'version-or-identity-mismatch': '旧版或身份不符' } as Record<string, string>)[row.reasonCode ?? ''] ?? row.status}</p>
+      {row.reason && <p>本地获准理由：{row.reason}（{row.reasonAuthor}）{row.conditions && ' · ' + row.conditions}</p>}
+      {row.editableAction && <Button variant="secondary" disabled={disabled || busy} onClick={() => void prepare(row)}>准备仅导入第 {i + 1} 项动作</Button>}
+    </div>)}
+    {prepared && <><p>已准备第 {rows.indexOf(prepared.row) + 1} 项。只借动作，不替换当前角色造型、现有镜头或其他项。</p>
+      <Button disabled={disabled || busy} onClick={() => void apply()}>确认仅导入此项</Button>
+      <Button variant="secondary" disabled={busy} onClick={() => setPrepared(undefined)}>取消准备</Button></>}
     {notice && <p role="status">{notice}</p>}
   </details>;
 }

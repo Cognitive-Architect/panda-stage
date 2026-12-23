@@ -230,7 +230,9 @@ const performanceLocator = z.strictObject({ sourceEpisodeId: id, resourceRecordI
   shotId: id, layerId: id, eventId: id, startMs: clock, endMs: clock, token: reviewHash, performanceUsage: usage.optional() })
   .refine(item => item.startMs < item.endMs, 'Expected a nonempty saved occurrence.');
 const prepareFlashback = z.strictObject({ ...performanceLookup, action: z.literal('prepare-flashback'),
-  occurrence: performanceLocator, currentCharacterId: z.uuid().optional(), counterexampleIntent: label.optional() })
+  occurrence: performanceLocator, currentCharacterId: z.uuid().optional(), counterexampleIntent: label.optional(), handoffReference: handoffRef.optional() })
+  .refine(item => !item.handoffReference || !!item.currentCharacterId && item.occurrence.performanceUsage !== 'counterexample',
+    'Handoff imports only an explicitly mapped editable action.')
   .refine(item => item.occurrence.performanceUsage !== 'counterexample' || Boolean(item.currentCharacterId && item.counterexampleIntent),
     'Explicitly name the new intended use and receiving character for a counterexample.');
 const observePerformance = z.strictObject({ ...performanceLookup, action: z.literal('observe-performance'),

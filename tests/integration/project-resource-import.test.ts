@@ -4453,3 +4453,99 @@ it('publishes only explicitly selected saved trial parts as pending version with
   const explicitOld = await openEpisode('explicit-old', first.version.id);
   expect((await projects.openReadOnly(explicitOld)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }] });
 });
+
+it('imports only a verified handoff item through two isolated continuity stores, then reopens and edits a native action without changing its source', async () => {
+  const { SeriesPerformanceHandoffPacketSchema } = await import('../../src/shared/desktop-automation-series-api');
+  const { ProjectResourceImportSelectionSchema } = await import('../../src/shared/project-resource-import-api');
+  const original = await createSourceFixture(await makeTempDir('panda-handoff-original-'));
+  const receiving = await createSourceFixture(await makeTempDir('panda-handoff-receiver-'));
+  const projects = new ProjectService(), actor = original.sourceProject.characters[0]!, receiver = receiving.sourceProject.characters[0]!;
+  if (actor.mode !== 'adaptive-parts' || receiver.mode !== 'adaptive-parts') throw Error('fixture actors');
+  const actionId = randomUUID(), part = actor.parts[0]!;
+  actor.actions = [{ id: actionId, name: '独立试步', kind: 'layered', tracks: [{ partId: part.partId, property: 'transform.rotationDeg',
+    keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 50, interpolationToNext: 'linear' },
+      { timeMs: 1000, value: 100, interpolationToNext: 'linear' }] }] }];
+  const staged = (fixture: typeof original) => {
+    const project = new ShotService().create(fixture.sourceProject, { name: '试步', durationMs: 2000 });
+    const shot = project.shots[0]!;
+    return new LayerService().createFromAdaptiveCharacter(project, shot.id, fixture.characterId, { x: 400, y: 300 });
+  };
+  const source = staged(original), destination = staged(receiving);
+  const sourceShotId = source.project.shots[0]!.id, targetShotId = destination.project.shots[0]!.id;
+  const sourceProject = upsertCharacterActionEvent(source.project, sourceShotId, source.layer.id, { actionId, startMs: 500, endMs: 1500 });
+  await projects.save(original.sourceRoot, sourceProject);
+  const sourceBytes = await readFile(path.join(original.sourceRoot, 'project.json'));
+  let live = { project: (await projects.save(receiving.sourceRoot, destination.project)).project, revision: 0, openInstanceId: 10, dirty: false };
+  const targetRoot = await realpath(receiving.sourceRoot), readLive = (root: string) => root === targetRoot ? live : null;
+  const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readLive });
+  const senderData = await makeTempDir('panda-handoff-sender-data-'), receiverData = await makeTempDir('panda-handoff-receiver-data-');
+  const sender = createDesktopAutomationSeries({ userData: senderData, projectService: projects });
+  const receiverApp = () => createDesktopAutomationSeries({ userData: receiverData, projectService: projects,
+    readLiveOpeningSnapshot: readLive, selectFlashback: (...args) => importer.selectSourceProject(...args) });
+  const receiverSeries = receiverApp();
+  const call = async (service: typeof sender, command: DistributedOmitFlashback) => {
+    const result = await service({ name: 'series.continuity', seriesId: 'handoff', ...command } as DesktopSeriesCommand);
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+  const event = sourceProject.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!;
+  const range = { shotId: sourceShotId, layerId: source.layer.id, eventId: event.id, startMs: 750, endMs: 1250 };
+  const register = async (app: typeof sender, permitted: boolean) => {
+    for (const [id, root, projectId, order] of [
+      ['old', original.sourceRoot, sourceProject.id, 1], ['new', targetRoot, live.project.id, 2],
+    ] as const) await call(app, { action: 'link-episode', episode: { episodeId: id, projectRoot: root, projectId, label: id,
+      productionOrder: order, story: { start: order * 1000, end: order * 1000 + 500 } } });
+    await call(app, { action: 'bind', binding: { episodeId: 'old', identityId: 'actor', objectId: actor.id, label: '角色', kind: 'character' } });
+    await call(app, { action: 'bind', binding: { episodeId: 'new', identityId: 'actor', objectId: receiver.id, label: '接收角色', kind: 'character' } });
+    await call(app, { action: 'save-resource', resource: { id: 'stride', episodeId: 'old', resourceId: actionId, kind: 'character-action',
+      status: 'unused-candidate', recordedBy: '作者', suitability: '步态', selection: range } });
+    if (!permitted) return;
+    const proof = await call(app, { action: 'review-performance', resourceRecordId: 'stride' });
+    await call(app, { action: 'approve-resource', resourceRecordId: 'stride', expectedDefinitionHash: proof.definitionHash as string,
+      expectedPerformanceHash: proof.performanceHash as string, approval: { director: '作者', scope: { kind: 'series' }, note: '脚跟先着地',
+        performance: { ...range, usage: 'example', conditions: '稳走', reasonAuthor: '作者' } } });
+  };
+  await register(sender, true); await register(receiverSeries, false);
+  const manifest = await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['stride'], shareMetadata: true });
+  const packet = SeriesPerformanceHandoffPacketSchema.parse(manifest.packet);
+  expect(JSON.stringify(packet)).not.toContain('脚跟先着地'); expect(JSON.stringify(packet)).not.toContain(original.sourceRoot);
+  const check = { action: 'preview-performance-handoff' as const, episodeId: 'new', packet };
+  expect(await call(receiverSeries, check)).toMatchObject({ rows: [{ status: 'stale-or-not-approved', reasonCode: 'not-approved' }] });
+  const proof = await call(receiverSeries, { action: 'review-performance', resourceRecordId: 'stride' });
+  await call(receiverSeries, { action: 'approve-resource', resourceRecordId: 'stride', expectedDefinitionHash: proof.definitionHash as string,
+    expectedPerformanceHash: proof.performanceHash as string, approval: { director: '作者', scope: { kind: 'series' }, note: '脚跟先着地',
+      performance: { ...range, usage: 'example', conditions: '稳走', reasonAuthor: '作者' } } });
+  const invalid = { ...packet, performances: [...packet.performances, { ...packet.performances[0]!, performanceHash: 'f'.repeat(64) }] };
+  const preview = await call(receiverSeries, { ...check, packet: invalid });
+  expect(preview).toMatchObject({ rows: [{ status: 'mapping-ready', editableAction: true, reason: '脚跟先着地', reasonAuthor: '作者' },
+    { status: 'stale-or-not-approved', reasonCode: 'version-or-identity-mismatch' }] });
+  const row = (preview.rows as { borrowOccurrence: Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence']; characterId: string }[])[0]!;
+  const before = await readFile(path.join(targetRoot, 'project.json'));
+  const prepare = { action: 'prepare-flashback' as const, episodeId: 'new', occurrence: row.borrowOccurrence, currentCharacterId: row.characterId,
+    handoffReference: packet.performances[0] };
+  const ready = await call(receiverSeries, prepare);
+  expect(await readFile(path.join(targetRoot, 'project.json'))).toEqual(before);
+  const selected = ProjectResourceImportSelectionSchema.parse(ready.selection);
+  expect(selected.actionTarget?.characterId).toBe(receiver.id);
+  const scope = () => ({ projectRoot: targetRoot, project: live.project, baseRevision: live.revision, openInstanceId: live.openInstanceId });
+  const result = await importer.importResources({ ...scope(), sourceToken: ready.sourceToken as string, resources: [selected], reuseIdenticalAssets: false });
+  expect(result.importedActions).toMatchObject([{ characterId: receiver.id }]);
+  expect(result.project.shots).toEqual(live.project.shots);
+  live = { ...live, project: result.project, revision: result.savedRevision };
+  const imported = result.importedActions![0]!.actionId;
+  const reopened = (await projects.openReadOnly(targetRoot)).project;
+  const placed = upsertCharacterActionEvent(reopened, targetShotId, destination.layer.id, { actionId: imported, startMs: 0, endMs: 500 });
+  const placedEvent = placed.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!;
+  const copied = duplicateCharacterActionForInstance(placed, { shotId: targetShotId, layerId: destination.layer.id, eventId: placedEvent.id });
+  const edit = resolveCharacterActionInstanceEdit(copied.project, targetShotId, destination.layer.id, 250);
+  if (!edit) throw Error('Expected independent editable source key');
+  const changed = writeCharacterActionInstanceValues(copied.project, edit, receiver.parts[0]!.partId, { 'transform.rotationDeg': 61 });
+  await projects.save(targetRoot, changed);
+  const final = (await projects.openReadOnly(targetRoot)).project;
+  const action = final.characters.find(row => row.id === receiver.id)?.actions?.find(row => row.id === copied.actionId);
+  expect(action).toMatchObject({ tracks: [{ keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 61 })]) }] });
+  expect(await readFile(path.join(original.sourceRoot, 'project.json'))).toEqual(sourceBytes);
+  live = { ...live, project: final, revision: live.revision + 1 };
+  const recheck = await call(receiverApp(), check);
+  expect(recheck).toMatchObject({ rows: [{ status: 'mapping-ready', reason: '脚跟先着地' }] });
+});
