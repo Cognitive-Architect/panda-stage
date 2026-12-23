@@ -638,7 +638,7 @@ export function ExportRendererApp(): React.JSX.Element {
           }
           // Let preload read the same surface synchronously, avoiding a full
           // RGBA clone through contextBridge before the IPC send.
-          return { payload: { rgbaAttemptId, rgbaCanvas: outputCanvas }, timing: null, readbackMs: null };
+          return { payload: { rgbaAttemptId, rgbaCanvas: outputCanvas, ...(activeFrame.readCanvas === 'rgb24' && { rgb24: true as const }) }, timing: null, readbackMs: null };
         })
       : pngEncoder
         ? pngEncoder.encode(outputCanvas, activeFrame)
@@ -655,7 +655,7 @@ export function ExportRendererApp(): React.JSX.Element {
           })
         : legacyPng();
     void encoding
-      .then(({ payload, timing, readbackMs }) => {
+      .then(async ({ payload, timing, readbackMs }) => {
         if (
           cancelledJobIdsRef.current.has(activeFrame.jobId) ||
           activeFrameRef.current !== activeFrame
@@ -663,7 +663,7 @@ export function ExportRendererApp(): React.JSX.Element {
           return;
         }
         const readyAt = exportFrameTimingEnabled ? performance.now() : 0;
-        const canvasReadMs = window.pandaStageHidden.frameReady({
+        const canvasReadMs = await window.pandaStageHidden.frameReady({
           jobId: activeFrame.jobId,
           frameIndex: activeFrame.frameIndex,
           timeMs: activeFrame.timeMs,
@@ -677,6 +677,7 @@ export function ExportRendererApp(): React.JSX.Element {
           height: outputCanvas.height,
           ...payload,
         });
+        if (activeFrameRef.current !== activeFrame || cancelledJobIdsRef.current.has(activeFrame.jobId)) return;
         if (exportFrameTimingEnabled) {
           const stageDuration = (key: string): number | null => {
             const value = Number(stage.dataset[key]);
@@ -704,7 +705,8 @@ export function ExportRendererApp(): React.JSX.Element {
                 pngMode: activePngMode,
                 framePayload: 'rgbaPatch' in payload ? 'rgba8-patch' : rgbaAttemptId ? 'rgba8' : 'png',
                 transportBytes: 'rgbaPatch' in payload ? payload.rgbaPatch?.bytes.byteLength ?? 0 :
-                  'pngBytes' in payload ? payload.pngBytes.byteLength : outputCanvas.width * outputCanvas.height * 4,
+                  'pngBytes' in payload ? payload.pngBytes.byteLength :
+                  outputCanvas.width * outputCanvas.height * (activeFrame.readCanvas === 'rgb24' ? 3 : 4),
                 pixelReadbackMs: canvasReadMs ?? readbackMs,
                 requestToPayloadMs: activeFrameStartedAtRef.current === null ? null
                   : readyAt + (canvasReadMs ?? 0) - activeFrameStartedAtRef.current,

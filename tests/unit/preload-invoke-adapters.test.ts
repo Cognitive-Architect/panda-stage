@@ -67,11 +67,11 @@ const preparationRequest = {
 };
 
 describe('preload adapters validate a request once per trust boundary', () => {
-  it('sends one exact RGBA frame from a canvas and rejects conflicting bytes or invalid dimensions before readback', async () => {
+  it('sends exact RGBA or packed RGB pixels from a canvas and rejects conflicting bytes or invalid dimensions before readback', async () => {
     await import('../../src/preload/hidden');
     const hidden = preloadMocks.exposed.pandaStageHidden as { frameReady: (payload: unknown) => void };
     const data = new Uint8ClampedArray([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
-    const getImageData = vi.fn(() => ({ data }));
+    const getImageData = vi.fn(() => ({ data: data.slice() }));
     class Canvas {
       constructor(readonly width = 2, readonly height = 2) {}
       getContext() { return { getImageData }; }
@@ -84,6 +84,7 @@ describe('preload adapters validate a request once per trust boundary', () => {
         shotId: validProject.shots[0]!.id, shotLocalTimeMs: 0, frameIndex: 0, timeMs: 0, width: 2, height: 2,
       };
       const rgbaCanvas = new Canvas();
+      expect(() => hidden.frameReady({ ...frame, rgbaCanvas, rgbBytes: new Uint8Array(12) })).toThrow();
       expect(() => hidden.frameReady({ ...frame, rgbaCanvas, rgbaBytes: new Uint8Array(16) })).toThrow();
       expect(() => hidden.frameReady({ ...frame, rgbaCanvas: new Canvas(4, 2) })).toThrow();
       expect(() => hidden.frameReady({ ...frame, width: 4096, height: 4096, rgbaCanvas: new Canvas(4096, 4096) })).toThrow();
@@ -93,6 +94,37 @@ describe('preload adapters validate a request once per trust boundary', () => {
       hidden.frameReady({ ...frame, rgbaCanvas });
       expect(getImageData).toHaveBeenCalledWith(0, 0, 2, 2);
       expect(preloadMocks.send).toHaveBeenCalledExactlyOnceWith('export:frame-ready', { ...frame, rgbaBytes: new Uint8Array(data) });
+
+      data[3] = 0;
+      data[11] = 128;
+      hidden.frameReady({ ...frame, rgbaCanvas, rgb24: true });
+      expect(preloadMocks.send).toHaveBeenLastCalledWith('export:frame-ready', {
+        ...frame, rgbBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+      });
+      expect(getImageData).toHaveBeenCalledTimes(2);
+
+      const close = vi.fn();
+      const copyTo = vi.fn(async (output: Uint8Array) => {
+        output.set([3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255]);
+      });
+      vi.stubGlobal('VideoFrame', class { format = 'BGRA'; copyTo = copyTo; close = close; });
+      await hidden.frameReady({ ...frame, rgbaCanvas, rgb24: true });
+      expect(getImageData).toHaveBeenCalledTimes(2);
+      expect(close).toHaveBeenCalledOnce();
+      expect(preloadMocks.send).toHaveBeenLastCalledWith('export:frame-ready', {
+        ...frame, rgbBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+      });
+      copyTo.mockRejectedValueOnce(new Error('readback unavailable'));
+      await hidden.frameReady({ ...frame, rgbaCanvas, rgb24: true });
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(getImageData).toHaveBeenCalledTimes(3);
+      copyTo.mockImplementationOnce(async output => { output.fill(0); });
+      await hidden.frameReady({ ...frame, rgbaCanvas, rgb24: true });
+      expect(close).toHaveBeenCalledTimes(3);
+      expect(getImageData).toHaveBeenCalledTimes(4);
+      expect(preloadMocks.send).toHaveBeenLastCalledWith('export:frame-ready', {
+        ...frame, rgbBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+      });
     } finally {
       vi.unstubAllGlobals();
     }

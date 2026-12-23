@@ -228,10 +228,10 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
   }
 }, 45_000);
 
-it.each(['value-only', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
+it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
   const held = mode === 'held-pose';
-  const retime = !held && mode !== 'value-only';
+  const retime = !held && mode !== 'value-only' && mode !== 'moved-cut';
   const root = await mkdtemp(path.join(tmpdir(), 'panda-shot-segments-'));
   try {
     const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
@@ -306,6 +306,7 @@ it.each(['value-only', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio
       let openingColour = 0;
       const renderer: FrameRenderer = {
         supportsRawRgba: true,
+        supportsRgb24: mode === 'moved-cut' && name !== 'fresh',
         loadProbe: async () => { throw new Error('Expected formal renderer.'); },
         loadFormal: async request => {
           const opening = request.media.find(asset => asset.assetId === firstImage.id);
@@ -322,9 +323,11 @@ it.each(['value-only', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio
           const shot = project.shots.find(item => item.id === request.shotId)!;
           const pose = evaluateExportShotAtTime(project, shot, request.shotLocalTimeMs!);
           const x = pose.layers.find(layer => layer.id === character.id)!.x;
-          return { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height,
-            rgbaBytes: Uint8Array.from({ length: width * height * 4 }, (_, i) =>
-              [Math.round(x) % 256, held && request.frameIndex === 24 ? 23 : request.frameIndex, shot.id === first.id ? openingColour : 127, 255][i % 4]!) };
+          const color = [Math.round(x) % 256, mode === 'moved-cut' ? request.shotLocalTimeMs! % 256 :
+            held && request.frameIndex === 24 ? 23 : request.frameIndex, shot.id === first.id ? openingColour : 127, 255];
+          const pixels = (channels: number) => Uint8Array.from({ length: width * height * channels }, (_, i) => color[i % channels]!);
+          const frame = { ...request, rgbaAttemptId: request.rgbaAttemptId!, width, height };
+          return request.readCanvas === 'rgb24' ? { ...frame, rgbBytes: pixels(3) } : { ...frame, rgbaBytes: pixels(4) };
         },
         cancelJob: () => true,
       };
@@ -392,6 +395,26 @@ it.each(['value-only', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio
       return { captures, result, decoded, estimate, audio, project };
     };
     vi.stubEnv('PANDA_STAGE_EXPORT_H264_ENCODER', '');
+    if (mode === 'moved-cut') {
+      const initial = fixture('original', 0, 'cuts');
+      const cut = async (name: string, startMs: number, service = initial.service) => {
+        const { input, targetPath } = fixture(name, 0, name);
+        const result = await service.startFormalExport({ ...input, candidate: { ...input.candidate,
+          scope: { kind: 'range', startMs, endMs: startMs + 5000 },
+        } }, async () => {}).completion;
+        return { stats: result.exportStats!, bytes: await readFile(targetPath) };
+      };
+      await cut('first-cut', 0);
+      const shifted = await cut('moved', 42);
+      const fresh = await cut('reference', 42, fixture('fresh', 0, 'empty').service);
+      expect(shifted.bytes.equals(fresh.bytes)).toBe(true);
+      expect(shifted.stats.visualReuseFrames).toBeGreaterThan(0);
+      expect(shifted.stats.renderedFrames).toBeLessThan(fresh.stats.renderedFrames);
+      expect(shifted.stats.encoderInputFrames).toBe(120);
+      expect(shifted.stats.encoderInputBytes).toBe(120 * width * height * 3);
+      expect(fresh.stats.encoderInputBytes).toBe(120 * width * height * 4);
+      return;
+    }
     if (held) {
       // The last two opening frames share a pose. No window should draw it
       // twice or retire just because the ordered writer reused the first.

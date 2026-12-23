@@ -5,6 +5,7 @@ import {
   EXPORT_FPS,
   MAX_FORMAL_EXPORT_FRAMES,
   ExportRenderFrameRequestSchema,
+  ExportFrameReadySchema,
   FullProbeExportRequestSchema,
   createFrameSchedule,
   formatFrameFileName,
@@ -127,6 +128,18 @@ describe('export frame schedule', () => {
     };
     expect(ExportRenderFrameRequestSchema.safeParse(frame).success).toBe(false);
     expect(ExportRenderFrameRequestSchema.safeParse({ ...frame, rgbaAttemptId: frame.jobId }).success).toBe(true);
+  });
+
+  it('accepts only tightly packed RGB triplets for negotiated canvas frames', () => {
+    const jobId = '57100000-0000-4000-8000-000000000901';
+    const transport = { jobId, frameIndex: 1, timeMs: 42, shotId: jobId, shotLocalTimeMs: 42, rgbaAttemptId: jobId };
+    const request = { ...transport, readCanvas: 'rgb24' };
+    expect(ExportRenderFrameRequestSchema.safeParse(request).success).toBe(true);
+    expect(ExportRenderFrameRequestSchema.safeParse({ ...request, rgbaBaseFrameIndex: 0 }).success).toBe(false);
+    const result = { ...transport, width: 2, height: 2, rgbBytes: new Uint8Array(12) };
+    expect(ExportFrameReadySchema.safeParse(result).success).toBe(true);
+    expect(ExportFrameReadySchema.safeParse({ ...result, rgbBytes: new Uint8Array(16) }).success).toBe(false);
+    expect(ExportFrameReadySchema.safeParse({ ...result, rgbaBytes: new Uint8Array(16) }).success).toBe(false);
   });
 
   it('requires formal Shot identity and local time to travel together', () => {

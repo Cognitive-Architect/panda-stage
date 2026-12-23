@@ -26,7 +26,7 @@ import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
 type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean };
-type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean };
+type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
   constructor(readonly stage: FailureStage, cause: unknown) {
@@ -67,7 +67,7 @@ function shotSegmentInputs(shot: Shot) {
 
 export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
   frames: Iterable<ProjectFrameScheduleEntry>, frameCount: number, route: string, encoder: string,
-  raw: boolean, signal?: AbortSignal): Promise<Layout[] | undefined> {
+  raw: boolean, signal?: AbortSignal, onPose?: (shotId: string, time: number, key: string) => void): Promise<Layout[] | undefined> {
   const { project } = candidate;
   const renderSettings = pictureSettings(candidate.renderSettings);
   if (visual.reason) return undefined;
@@ -112,6 +112,14 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
       const cacheKey = drawings?.every(Boolean)
         ? hash([projection, drawings])
         : hash([currentCommon, keyFor(group)]);
+      // The writer can reuse these exact, media-qualified draw keys
+      // instead of evaluating every pose again in the ordered writer.
+      if (onPose && drawings) {
+        const shotId = current.id;
+        drawings.forEach((key, i) => {
+          if (key) onPose(shotId, group[i]!, 'local:pose:' + hash([currentCommon, shotId, key]));
+        });
+      }
       layout.push({ from: emitted, count: group.length, cacheKey, shotId: current.id, localStartMs: group[0]!,
         ...(approved.has(current.id) && { priority: true }),
         name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
@@ -162,14 +170,15 @@ export function supportsIndependentMp4(candidate: FrozenExportInput['candidate']
 
 export async function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
   frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png',
-  scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string): Promise<Layout[] | undefined> {
+  scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string,
+  onPose?: (shotId: string, time: number, key: string) => void): Promise<Layout[] | undefined> {
   const { candidate } = input;
   const { project } = candidate;
   const settings = pictureSettings(candidate.renderSettings);
   const size = settings.fps * 2;
   if (!supportsIndependentMp4(candidate, frameCount, input.allowFrozenDraftReuse)) return undefined;
   if (shotPayload) return planShotSegments(candidate, frozenVisualInputs(input, scopedShots, fontEnvironment), frames,
-    frameCount, route, encoder, shotPayload === 'rgba', signal);
+    frameCount, route, encoder, shotPayload === 'rgba', signal, onPose);
   if (frameCount <= size) return undefined;
   const manifest = new Map(candidate.mediaManifest.filter(item => item.kind === 'image').map(item => [item.assetId, item]));
   const sources: Array<[string, string, string]> = [];
@@ -473,7 +482,7 @@ export async function runIndependentMp4<T>(options: {
           stream = input;
           running = adapter.encodeIndependentMp4Segment({
             outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, videoBitrateKbps: profile.videoBitrateKbps, reordered,
-            ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height } }),
+            ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height, ...(profile.rgb24 && { rgb24: true }) } }),
           }, input, signal);
           void running.catch(error => input.destroy(error instanceof Error ? error : new Error(String(error))));
         }

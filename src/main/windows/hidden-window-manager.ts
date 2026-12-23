@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
+import { endianness } from 'node:os';
 import path from 'node:path';
 import {
   ExportFrameFailedSchema,
@@ -54,6 +55,7 @@ type PendingFormalLoad = PendingRequest<HiddenExportLoadFormalRequest, ExportFor
 
 export class HiddenWindowManager {
   readonly supportsRawRgba = true;
+  get supportsRgb24() { return !this.dirtyRects && endianness() === 'LE'; }
   private readonly targetPreference = process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET;
   readonly directTargetOutput = this.targetPreference === '1';
   private rawFrameBase: Extract<ExportFrameReady, { rgbaBytes: Uint8Array }> | undefined;
@@ -546,7 +548,8 @@ export class HiddenWindowManager {
     clearTimeout(pending.timeout);
     this.pendingFrame = null;
     const responseAttempt = 'rgbaAttemptId' in payload ? payload.rgbaAttemptId : undefined;
-    if (pending.request.rgbaAttemptId !== responseAttempt) {
+    if (pending.request.rgbaAttemptId !== responseAttempt ||
+        (pending.request.readCanvas === 'rgb24') !== ('rgbBytes' in payload)) {
       this.canRetainLoadedWindow = false;
       pending.reject(new Error('Frame payload did not match the active export transport.'));
       return;
