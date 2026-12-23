@@ -1,3 +1,6 @@
+import { projectAffinePoint } from '../../shared/affine-matrix';
+import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
+import { konvaTransformToMatrix } from './StagePickService';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { CharacterActionEvent, Project, Shot } from '../models';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
@@ -29,12 +32,32 @@ function sample(project: Project, shot: Shot, actor: CharacterActionEvent, partn
   const actorPoint = a.point(contact.actorX, contact.actorY), partnerPoint = b.point(contact.partnerX, contact.partnerY);
   const gapPx = Math.hypot(actorPoint.x - partnerPoint.x, actorPoint.y - partnerPoint.y);
   if (!Number.isFinite(gapPx)) throw Error('同伴接点几何无效。');
+  // Keep the existing stage-coordinate distance explicit. It is not a
+  // camera-pixel distance, and coincidence on distinct planes is not contact.
+  const pose = evaluateShotAtTime(shot, timeMs, project);
+  const aLayer = pose.layers.find(row => row.id === actor.layerId)!;
+  const bLayer = pose.layers.find(row => row.id === partner.layerId)!;
+  const sameDepth = Math.abs((aLayer.effectiveDepth ?? 0) - (bLayer.effectiveDepth ?? 0)) <= 1e-6;
+  // A legacy shot may use the live playback camera preference; do not guess it.
+  const camera = shot.camera && prepareShotCamera(project, shot, 'static')(timeMs);
+  const projected = shot.camera ? [
+    resolveLayerCameraTransform(aLayer, camera, project.width, project.height),
+    resolveLayerCameraTransform(bLayer, camera, project.width, project.height),
+  ] : undefined;
+  let screenGapPx: number | null = null;
+  if (projected?.[0] && projected[1]) {
+    const screenA = projectAffinePoint(konvaTransformToMatrix(projected[0]), actorPoint);
+    const screenB = projectAffinePoint(konvaTransformToMatrix(projected[1]), partnerPoint);
+    const distance = Math.hypot(screenA.x - screenB.x, screenA.y - screenB.y);
+    if (Number.isFinite(distance)) screenGapPx = distance;
+  }
   const identity = (id: string) => {
     const asset = project.assets.find(row => row.kind === 'image' && row.id === id);
     if (!asset) throw Error('接点画稿已不存在。');
     return { id, sha256: asset.sha256 ?? null };
   };
-  return { frame, timeMs, actorPoint, partnerPoint, gapPx, actorImage: identity(a.assetId), partnerImage: identity(b.assetId) };
+  return { frame, timeMs, actorPoint, partnerPoint, gapPx, gapSpace: 'stage' as const, sameDepth, screenGapPx,
+    screenStatus: !shot.camera ? 'camera-unspecified' as const : screenGapPx === null ? 'unprojectable' as const : 'projected' as const, actorImage: identity(a.assetId), partnerImage: identity(b.assetId) };
 }
 
 export function planEnsemblePartnerReaction(base: Project, candidate: Project, shotId: string, actorId: string,
@@ -47,7 +70,7 @@ export function planEnsemblePartnerReaction(base: Project, candidate: Project, s
   const partnerLayer = original.layers.find(row => row.id === partner?.layerId);
   const a = actorLayer && resolveLayerCharacter(base, actorLayer), b = partnerLayer && resolveLayerCharacter(base, partnerLayer);
   if (!actor || !partner || !nextActor || !nextPartner || !actorLayer || !partnerLayer ||
-    actor.layerId === partner.layerId || !a || !b || a.id === b.id || a.mode !== 'adaptive-parts' || b.mode !== 'adaptive-parts' ||
+    actor.layerId === partner.layerId || !a || !b || a.mode !== 'adaptive-parts' || b.mode !== 'adaptive-parts' ||
     partner.referencePhase || partnerLayer.locked || partnerLayer.endEffectorLocks?.some(lock =>
       !allowStageLocks || lock.space !== 'stage' || (lock.weight ?? 1) !== 1) ||
     !b.actions?.some(action => action.id === partner.actionId && 'kind' in action && action.kind === 'layered') ||
@@ -93,4 +116,13 @@ export function planEnsemblePartnerReaction(base: Project, candidate: Project, s
   const partnerPose = evaluatedPose(finalPartner, after ? after.timeMs : finalPartner.startMs);
   return { project, evidence: { reactionStartMs: finalPartner.startMs, actorPose, partnerPose, offsetMs: finalPartner.startMs-nextActor.startMs,
     ...(before && after && { contact: after }) } };
+}
+
+/** Re-sample the exact selected marks after an explicitly selected camera edit. */
+export function readEnsemblePartnerContact(project: Project, shotId: string, actorId: string, input: EnsemblePartnerReaction) {
+  if (!input.contact) return undefined;
+  const shot = project.shots.find(row => row.id === shotId);
+  const actor = shot && characterEvent(shot, actorId), partner = shot && characterEvent(shot, input.eventId);
+  if (!shot || !actor || !partner) throw Error('同伴接点的动作已失效。');
+  return sample(project, shot, actor, partner, input.contact);
 }

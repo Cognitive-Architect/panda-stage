@@ -157,6 +157,53 @@ it('retimes an explicit second actor event with each new rhythm and measures nat
     expect(editor.undo()).toBe(true);
     const now=editor.getSnapshot()!;
     expect(run({...requested,expectedRevision:now.revision,partner:{eventId:event.id}})).toMatchObject({ok:false});
+    // R008-H: stage-coordinate coincidence does not establish contact on different depth planes.
+    const originalA = animatedContactPoints(now.project, now.project.shots[0]!, layerId, 1125)[0]!.point(.5,.5);
+    const originalB = animatedContactPoints(now.project, now.project.shots[0]!, partnerId, 1125)[0]!.point(.5,.5);
+    const desired = { x: now.project.width / 2 + 240, y: now.project.height / 2 };
+    editor.editProject(project => ProjectSchema.parse({...project,shots:project.shots.map(row=>row.id===shotId?{
+      ...row,camera:{mode:'manual',keys:[{timeMs:0,centerX:project.width/2,centerY:project.height/2,zoom:2,rotationDeg:0,interpolationToNext:'linear'},
+        {timeMs:1625,centerX:project.width/2,centerY:project.height/2,zoom:2,rotationDeg:0,interpolationToNext:'linear'}]},
+      layers:row.layers.map(layer=>layer.id===layerId?{...layer,depth:0,x:layer.x+desired.x-originalA.x,y:layer.y+desired.y-originalA.y}:
+        layer.id===partnerId?{...layer,depth:500,x:layer.x+desired.x-originalB.x,y:layer.y+desired.y-originalB.y}:layer)}:row)}),'不同层深');
+    const depthSnapshot=editor.getSnapshot()!;
+    const depthRun=run({...requested,expectedRevision:depthSnapshot.revision});
+    if(!depthRun.ok)throw Error(depthRun.message);
+    const depthRows=depthRun.data.candidates as {id:string;partnerEvidence:{contact:{gapPx:number;gapSpace:string;screenGapPx:number|null;sameDepth:boolean}}}[];
+    expect(depthRows).toHaveLength(3);
+    expect(depthRows[0]!.partnerEvidence.contact.gapPx).toBeCloseTo(0,5);
+    expect(depthRows[0]!.partnerEvidence.contact).toMatchObject({gapSpace:'stage',sameDepth:false});
+    // At zoom 2, the same stage x=centre+240 projects to centre+480 and centre+360.
+    expect(depthRows[0]!.partnerEvidence.contact.screenGapPx).toBeCloseTo(120,5);
+    const framed=run({...requested,expectedRevision:depthSnapshot.revision,cameraFraming:{layerId:partnerId,keyTimeMs:1625}});
+    if(!framed.ok)throw Error(framed.message);
+    const framedRows=framed.data.candidates as typeof depthRows;
+    expect(framedRows).toHaveLength(2);
+    expect(framedRows[1]!.partnerEvidence.contact.screenGapPx).not.toBeCloseTo(depthRows[2]!.partnerEvidence.contact.screenGapPx!,5);
+    expect(framedRows[1]!.partnerEvidence.contact.sameDepth).toBe(false);
+    expect(editor.getSnapshot()).toBe(depthSnapshot);
+    expect(run({kind:'release',setId:depthRun.data.setId})).toMatchObject({ok:true});
+    expect(run({kind:'release',setId:framed.data.setId})).toMatchObject({ok:true});
+    expect(editor.undo()).toBe(true);
+
+    // R008-I: distinct placed actors may legally share one adaptive character definition.
+    editor.editProject(project=>ProjectSchema.parse({...project,shots:project.shots.map(row=>row.id===shotId?{...row,
+      layers:row.layers.map(layer=>layer.id===partnerId?{...layer,source:{kind:'character',characterId}}:layer),
+      timelineEvents:row.timelineEvents.map(row=>row.id===partnerEventId?{...row,actionId}:row)}:row)}),'同定义独立演员');
+    const shared=editor.getSnapshot()!;
+    const sharedRun=run({...start,expectedRevision:shared.revision,partner:{eventId:partnerEventId}});
+    if(!sharedRun.ok)throw Error(sharedRun.message);
+    const sharedRows=sharedRun.data.candidates as {id:string;version:number}[];
+    expect(sharedRows).toHaveLength(3);
+    expect(run({kind:'preview',setId:sharedRun.data.setId,candidateId:sharedRows[2]!.id,shotId,currentCandidate:{version:sharedRows[2]!.version,revision:shared.revision}})).toMatchObject({ok:true});
+    expect(preview!.characters).toEqual(shared.project.characters);
+    expect(preview!.shots[0]!.timelineEvents.find(row=>row.id===partnerEventId)).toMatchObject({startMs:1625,actionId});
+    expect(run({kind:'confirm',setId:sharedRun.data.setId,candidateId:sharedRows[2]!.id,expectedRevision:shared.revision,directorNote:'同定义独立演员'})).toMatchObject({ok:true,data:{changed:true}});
+    expect(editor.getSnapshot()!.project.characters).toEqual(shared.project.characters);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(shared.project);
+    expect(editor.undo()).toBe(true);
+    const restored=editor.getSnapshot()!;
     // Formal GUI selection uses the same action; no contact inferred for an ordinary reaction.
     const host=document.createElement('div');document.body.append(host);const ui=createRoot(host);
     let pending:Promise<void>|undefined;let selectedGroup:string|undefined;
@@ -165,8 +212,8 @@ it('retimes an explicit second actor event with each new rhythm and measures nat
       const execute=async(action:unknown)=>{const reply=run(action);if(!reply.ok)throw Error(reply.message);
         if((action as {kind:string}).kind==='ensemble-rhythm-start')selectedGroup=String(reply.data.setId);
         return reply.data;};
-      await act(()=>ui.render(createElement(EnsembleRhythmRehearsalControls,{project:now.project,shot:now.project.shots[0]!,
-        revision:now.revision,blocked:false,dispatch:task=>{pending=task(execute);},release:async id=>{await execute({kind:'release',setId:id});}})));
+      await act(()=>ui.render(createElement(EnsembleRhythmRehearsalControls,{project:restored.project,shot:restored.project.shots[0]!,
+        revision:restored.revision,blocked:false,dispatch:task=>{pending=task(execute);},release:async id=>{await execute({kind:'release',setId:id});}})));
       const select=(label:string,value:string)=>act(()=>{const node=[...host.querySelectorAll('label')].find(row=>row.textContent?.startsWith(label))!.querySelector('select')!;
         node.value=value;node.dispatchEvent(new Event('change',{bubbles:true}));});
       select('已保存节奏配方',recipeId);select('新对白',dialogueId);select('原第一节拍','setup');select('原第二节拍','reaction');
@@ -180,7 +227,7 @@ it('retimes an explicit second actor event with each new rhythm and measures nat
       expect(preview!.shots[0]!.timelineEvents.find(row=>row.id===partnerEventId)).toMatchObject({startMs:1625});
       await click('全部不要，保留原戏');
       expect(run({kind:'batch-status',setId:selectedGroup})).toMatchObject({ok:false,code:'NOT_FOUND'});
-      expect(editor.getSnapshot()).toBe(now);
+      expect(editor.getSnapshot()).toBe(restored);
     } finally {act(()=>ui.unmount());host.remove();vi.unstubAllGlobals();}
   } finally {editor.clear();await rm(folder,{recursive:true,force:true});}
 });

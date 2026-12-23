@@ -1,5 +1,5 @@
 import { EnsemblePartnerReactionFields } from './EnsemblePartnerReactionFields';
-import type { EnsemblePartnerReaction } from '../../domain/services/EnsemblePartnerReactionService';
+import type { EnsemblePartnerReaction, planEnsemblePartnerReaction } from '../../domain/services/EnsemblePartnerReactionService';
 import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { Project, Shot } from '../../domain';
@@ -11,7 +11,7 @@ import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
-type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown; cameraFraming?: { keyTimeMs: number; coverage: string }; handoffEvidence?: { firstFrame:number;secondFrame:number;flightEndFrame:number;maxResidual:number }; partnerEvidence?: { reactionStartMs: number; offsetMs: number; contact?: {frame:number; gapPx:number} } };
+type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown; cameraFraming?: { keyTimeMs: number; coverage: string }; handoffEvidence?: { firstFrame:number;secondFrame:number;flightEndFrame:number;maxResidual:number }; partnerEvidence?: ReturnType<typeof planEnsemblePartnerReaction>['evidence'] };
 
 /** Two selected source beats, two explicit local cues; no old actor or sound copied. */
 export function EnsembleRhythmRehearsalControls({ project, shot, revision, blocked, dispatch, release }: {
@@ -195,7 +195,10 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
         {row.cameraFraming && <small>{row.cameraFraming.keyTimeMs} ms · 已核对演员几何中心，仍需看片</small>}
         {row.handoffEvidence && <small>交接 F{row.handoffEvidence.firstFrame}／F{row.handoffEvidence.secondFrame} · 末帧 F{row.handoffEvidence.flightEndFrame} · 最大握点偏差 {row.handoffEvidence.maxResidual.toFixed(1)} px</small>}
         {row.partnerEvidence && <p>同伴反应 {row.partnerEvidence.reactionStartMs} ms · {row.partnerEvidence.offsetMs} ms 相对新演员
-          {row.partnerEvidence.contact && <> · F{row.partnerEvidence.contact.frame} 标点距离 {row.partnerEvidence.contact.gapPx.toFixed(1)} px</>}</p>}
+          {row.partnerEvidence.contact && <> · F{row.partnerEvidence.contact.frame} {row.partnerEvidence.contact.screenGapPx === null
+            ? <>舞台标点距离 {row.partnerEvidence.contact.gapPx.toFixed(1)} px（未核对画面距离）</>
+            : <>画面标点距离 {row.partnerEvidence.contact.screenGapPx.toFixed(1)} px</>}
+            {!row.partnerEvidence.contact.sameDepth && ' · 不同层深，不代表接触'}</>}</p>}
         <Button disabled={blocked} variant="secondary" onClick={() => dispatch(async run => {
           const result = await run({ kind: 'preview', setId: group.id, candidateId: row.id, shotId: shot.id,
             currentCandidate: { revision, version: row.version } });

@@ -4,7 +4,7 @@ import { assertEnsembleRhythmFootSelection, assertEnsembleRhythmFootUnchanged, r
 import type { ContactPass } from '../../domain/models/layer';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { clearGeneratedContactPass } from '../../domain/services/GeneratedContactPass';
-import { planEnsemblePartnerReaction } from '../../domain/services/EnsemblePartnerReactionService';
+import { planEnsemblePartnerReaction, readEnsemblePartnerContact } from '../../domain/services/EnsemblePartnerReactionService';
 import { planCharacterReach } from '../../domain/services/CharacterReachService';
 import { characterEndEffectorLockActiveAt } from '../../domain/character-end-effector-lock';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -1139,8 +1139,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             candidate = makeCandidate(set, label, framedProject, [], prior.changes, false, pathKeys(prior.followingPaths),
               [], undefined, [], prior.retimeBaseline?.[0]);
           }
+          const partnerEvidence = partner && cameraFraming && action.partner?.contact
+            ? { ...partner.evidence, contact: readEnsemblePartnerContact(candidate.project, shot.id, event.id, action.partner) }
+            : partner?.evidence;
           clocks.add(to.timeMs);
-          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }), ...(partner && { partnerEvidence: partner.evidence }), ...(handoffPlan && { handoffEvidence: handoffPlan.evidence }) });
+          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }), ...(partnerEvidence && { partnerEvidence }), ...(handoffPlan && { handoffEvidence: handoffPlan.evidence }) });
         } catch (error) {
           if (candidate) set.candidates.delete(candidate.id);
           limitations.push(label + '：' + (error instanceof Error ? error.message : '无法试演。'));
