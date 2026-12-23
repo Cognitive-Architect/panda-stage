@@ -1184,7 +1184,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       heightScale: z.number().positive().finite().optional(),
       delayFrames: z.number().int().nonnegative().optional(),
     })).min(1).max(64),
-    sourceRangeMs: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional() }),
+    sourceRangeMs: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema })
+      .refine(r => r.endMs >= r.startMs, '源区间终点不能早于起点。').optional(),
+    previewInEditor: z.boolean().optional() }),
   z.strictObject({ name: z.literal('motion.borrow.apply'), ...GuardedScene,
     sourceLayerId: z.uuid(),
     targets: z.array(z.strictObject({
@@ -1193,7 +1195,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       heightScale: z.number().positive().finite().optional(),
       delayFrames: z.number().int().nonnegative().optional(),
     })).min(1).max(64),
-    sourceRangeMs: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional() }),
+    sourceRangeMs: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema })
+      .refine(r => r.endMs >= r.startMs, '源区间终点不能早于起点。').optional() }),
   z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape, preview: z.enum(['original','candidate']).optional() }),
   z.strictObject({ name: z.literal('editorial.cue-retime.apply'), ...EditorialCueRetimeShape }),
   z.strictObject({ name: z.literal('editorial.cue-retime.withdraw'), ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), confirm: z.literal(true) }),

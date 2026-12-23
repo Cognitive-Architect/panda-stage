@@ -1966,10 +1966,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'motion.borrow.plan') {
       const plan = planMotionBorrow(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: 0,
+        })
+        : undefined;
       return outcome(current.revision, {
         command: command.name, shotId: plan.shotId, sourceLayerId: plan.sourceLayerId,
         sourceKeyframeCount: plan.sourceKeyframeCount, canApply: plan.canApply,
         appliedTargets: plan.appliedTargets, skippedTargets: plan.skippedTargets,
+        ...(previewed !== undefined ? { previewed } : {}),
       });
     }
     if (command.name === 'motion.borrow.apply') {
@@ -1977,7 +1983,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const res = applyMotionBorrow(project, command);
         return { project: res.project, value: { appliedTargets: res.plan.appliedTargets, skippedTargets: res.plan.skippedTargets } };
       }, '借用位置关键帧动作');
-      return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied });
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied.value });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>

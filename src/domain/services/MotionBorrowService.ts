@@ -1,8 +1,8 @@
 import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
 import type { AnimationTrack, NumericKeyframe } from '../models/animationCore';
-import type { Layer, Shot } from '../models';
-import { frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import type { Layer } from '../models';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 
 export interface MotionBorrowTargetSpec {
   layerId: string;
@@ -101,7 +101,7 @@ function upsertPositionTrack(
   return [...existingTracks, nextTrack];
 }
 
-function extractSourceMotionSamples(shot: Shot, sourceLayer: Layer, range?: { startMs: number; endMs: number }) {
+function extractSourceMotionSamples(sourceLayer: Layer, range?: { startMs: number; endMs: number }) {
   const xTrack = findLayerTrack(sourceLayer, 'transform.offsetX');
   const yTrack = findLayerTrack(sourceLayer, 'transform.offsetY');
   const rawTimes = new Set<number>();
@@ -117,14 +117,21 @@ function extractSourceMotionSamples(shot: Shot, sourceLayer: Layer, range?: { st
   const originTimeMs = times[0]!;
   const originX = sampleNumericTrack(xTrack, originTimeMs);
   const originY = sampleNumericTrack(yTrack, originTimeMs);
-  return times.map(timeMs => ({
-    timeMs,
-    dtMs: timeMs - originTimeMs,
-    relX: sampleNumericTrack(xTrack, timeMs) - originX,
-    relY: sampleNumericTrack(yTrack, timeMs) - originY,
-    interpX: ((xTrack?.keys as readonly NumericKeyframe[] | undefined)?.find(k => k.timeMs === timeMs)?.interpolationToNext) ?? 'linear',
-    interpY: ((yTrack?.keys as readonly NumericKeyframe[] | undefined)?.find(k => k.timeMs === timeMs)?.interpolationToNext) ?? 'linear',
-  }));
+  const xKeys = (xTrack?.keys as readonly NumericKeyframe[] | undefined) ?? [];
+  const yKeys = (yTrack?.keys as readonly NumericKeyframe[] | undefined) ?? [];
+  return times.map(timeMs => {
+    const xk = xKeys.find(k => k.timeMs === timeMs);
+    const yk = yKeys.find(k => k.timeMs === timeMs);
+    return {
+      timeMs,
+      relX: sampleNumericTrack(xTrack, timeMs) - originX,
+      relY: sampleNumericTrack(yTrack, timeMs) - originY,
+      interpX: xk?.interpolationToNext ?? 'linear',
+      interpY: yk?.interpolationToNext ?? 'linear',
+      curveX: xk?.curveToNext,
+      curveY: yk?.curveToNext,
+    };
+  });
 }
 
 /** Plan a one-time relative position & rhythm borrow from an explicitly selected source layer
@@ -136,10 +143,11 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
   if (!shot) throw new Error('找不到目标镜头。');
   const sourceLayer = shot.layers.find(row => row.id === input.sourceLayerId);
   if (!sourceLayer) throw new Error('找不到指定的源物件图层。');
-  const samples = extractSourceMotionSamples(shot, sourceLayer, input.sourceRangeMs);
+  const samples = extractSourceMotionSamples(sourceLayer, input.sourceRangeMs);
   if (samples.length < 2) {
     throw new Error('源物件缺少可借用的位置关键帧（至少需要 2 个位置点）。');
   }
+  const maxValidTimeMs = lastValidFrameTime(shot.durationMs, project.fps);
 
   const appliedTargets: MotionBorrowAppliedTarget[] = [];
   const skippedTargets: MotionBorrowSkippedTarget[] = [];
@@ -175,16 +183,16 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
     const firstTargetTimeMs = targetTimes[0]!;
     const lastTargetTimeMs = targetTimes[targetTimes.length - 1]!;
 
-    if (target.startTimeMs !== undefined && firstTargetTimeMs < target.startTimeMs) {
+    if (!target.visible || (target.startTimeMs !== undefined && firstTargetTimeMs < target.startTimeMs)) {
       skippedTargets.push({
         layerId: target.id,
         layerName: target.name,
         code: 'missing-start',
-        reason: `目标物件“${target.name}”在起始时点 ${firstTargetTimeMs}ms 尚未出场（出场时间 ${target.startTimeMs}ms），已跳过。`,
+        reason: `目标物件“${target.name}”在起始时点 ${firstTargetTimeMs}ms 不可见或尚未出场，已跳过。`,
       });
       continue;
     }
-    if (lastTargetTimeMs >= shot.durationMs) {
+    if (lastTargetTimeMs > maxValidTimeMs) {
       skippedTargets.push({
         layerId: target.id,
         layerName: target.name,
@@ -199,10 +207,17 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
     const conflictingTimes = new Set<number>();
     for (const track of [existingX, existingY]) {
       if (!track || track.property === 'appearance.visible') continue;
-      for (const key of track.keys) {
+      for (const key of track.keys as readonly NumericKeyframe[]) {
+        if (key.timeMs === 0 && key.value === 0) continue;
         if (key.timeMs >= firstTargetTimeMs && key.timeMs <= lastTargetTimeMs) {
           conflictingTimes.add(key.timeMs);
         }
+      }
+    }
+    for (const event of shot.timelineEvents) {
+      if (event.layerId === target.id && (event.type === 'move' || event.type === 'shake') &&
+          event.endMs >= firstTargetTimeMs && event.startMs <= lastTargetTimeMs) {
+        conflictingTimes.add(event.startMs);
       }
     }
     if (conflictingTimes.size > 0) {
@@ -211,7 +226,7 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
         layerId: target.id,
         layerName: target.name,
         code: 'existing-manual-keys',
-        reason: `目标物件“${target.name}”在 [${firstTargetTimeMs}ms, ${lastTargetTimeMs}ms] 内已有手调关键帧，已跳过。`,
+        reason: `目标物件“${target.name}”在 [${firstTargetTimeMs}ms, ${lastTargetTimeMs}ms] 内已有手调关键帧或位移动作，已跳过。`,
         conflictingTimesMs: sorted,
       });
       continue;
@@ -223,11 +238,13 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
       timeMs: targetTimes[idx]!,
       value: baseOffsetX + sample.relX * directionX,
       interpolationToNext: sample.interpX,
+      ...(sample.curveX ? { curveToNext: sample.curveX } : {}),
     }));
     const nextYKeys: NumericKeyframe[] = samples.map((sample, idx) => ({
       timeMs: targetTimes[idx]!,
       value: baseOffsetY + sample.relY * heightScale,
       interpolationToNext: sample.interpY,
+      ...(sample.curveY ? { curveToNext: sample.curveY } : {}),
     }));
 
     let nextLayer: Layer = { ...target, shotMotion: { tracks: upsertPositionTrack(target, 'transform.offsetX', nextXKeys, baseOffsetX) } };
