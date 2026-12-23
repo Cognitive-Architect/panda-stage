@@ -327,3 +327,18 @@ describe('one-time motion borrow for props (#2141)', () => {
     }
   });
 });
+
+it('retains the exact step endpoint and samples asynchronous eased axes (#2153 R6)', () => {
+  const f = buildThreeSporesFixture();
+  const [x, y] = f.project.shots[0]!.layers.find(l => l.id === f.spore1Id)!.shotMotion!.tracks;
+  x!.keys[0]!.interpolationToNext = 'step';
+  y!.keys.splice(1, 1);
+  y!.keys[0]!.interpolationToNext = 'ease-in';
+  y!.keys[1]!.value = -100;
+  const plan = planMotionBorrow(f.project, { shotId: f.shotId, sourceLayerId: f.spore1Id, targets: [{ layerId: f.spore3Id }] });
+  const tracks = plan.candidateProject!.shots[0]!.layers.find(l => l.id === f.spore3Id)!.shotMotion!.tracks;
+  expect(tracks.find(a => a.property === 'transform.offsetX')!.keys.map(k => k.value)).toEqual([0, 40, 80, 120, 160]);
+  const middle = tracks.find(a => a.property === 'transform.offsetY')!.keys[1]!;
+  expect(middle.value).toBeGreaterThan(-50);
+  expect(middle.curveToNext?.window).toBeDefined();
+});
