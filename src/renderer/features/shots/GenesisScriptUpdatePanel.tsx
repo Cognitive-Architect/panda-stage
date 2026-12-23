@@ -1,3 +1,4 @@
+import { MuseReadingArchiveControl } from './MuseReadingArchiveControl';
 import { readMuseAdaptation } from '../../../domain/scene/museAdaptation';
 import { propertyOfType } from '../../../domain/actions/createPresetEvents';
 import { ScriptReworkScopeSchema } from '../../../domain/models/scriptRework';
@@ -167,6 +168,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     </div>
     {source && <MuseRuleUpgradeControl key={`rules:${source.id}:${instanceId}`} snapshot={snapshot} source={source} disabled={disabled || busy} />}
     {source && <ScriptLineRevisionControl key={`${source.id}:${instanceId}`} snapshot={snapshot} sourceId={source.id} disabled={disabled || busy} onPreview={actions.preview} />}
+    {source?.adaptation && <MuseReadingArchiveControl key={source.id + ':' + instanceId} snapshot={snapshot} source={source.adaptation} disabled={disabled || busy} />}
     {evidence && <details>
       <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>
       <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}{evidence.readThrough.scene && ' / ' + evidence.readThrough.scene}（位置 {evidence.readThrough.end}），后文未知。</p>

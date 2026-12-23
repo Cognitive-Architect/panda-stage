@@ -1,3 +1,4 @@
+import { createMuseReadingArchive } from './desktop-muse-reading-archive';
 import { createFeedbackPublication, type ControlledFeedbackBoard } from './desktop-production-feedback-publication';
 import { isDeepStrictEqual } from 'node:util';
 import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
@@ -421,6 +422,7 @@ export async function startDesktopAutomation(options: {
   }
   const repairBusy = () => failure('UNAVAILABLE', '同一疑点的正式试修或复核仍在结算；等待原回执后再决定。');
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
+  const museReading = createMuseReadingArchive(options.userData);
   const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
@@ -2075,6 +2077,26 @@ export async function startDesktopAutomation(options: {
         reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.'));
         return;
       }
+      if (command.name === 'source.archive') {
+        const { session: requested, expectedRevision, workId, version, action } = command;
+        const readScope = () => new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+          readObservationScope(readyWindow, requested, expectedRevision, resolve));
+        const scope = await readScope();
+        if (!scope.ok) { reply(scope); return; }
+        if (socket.destroyed) return;
+        try {
+          const root = canonicalFeedbackRoot(scope.root);
+          const stillCurrent = async () => {
+            const confirmed = await readScope();
+            return !socket.destroyed && confirmed.ok && canonicalFeedbackRoot(confirmed.root) === root;
+          };
+          const result = await museReading({ root, projectId: requested.projectId, workId, version }, action, stillCurrent);
+          reply({ ok: true, data: result });
+        } catch (error) {
+          reply(failure('COMMAND_FAILED', error instanceof Error && !('code' in error) ? error.message : '无法安全核对原著阅读记录。'));
+        }
+        return;
+      }
       if (command.name === 'production.feedback-draft') {
         const { action, operationId, generation, session: requested } = command;
         const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
@@ -3416,7 +3438,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
-    if (command.data.name === 'production.status' || command.data.name === 'production.feedback-draft') {
+    if (command.data.name === 'production.status' || command.data.name === 'production.feedback-draft' || command.data.name === 'source.archive') {
       const window = options.getWindow();
       if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
       const { session: requested } = command.data;
