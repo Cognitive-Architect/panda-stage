@@ -207,6 +207,14 @@ export function applyRippleRangeEdit(
           ...dialogue,
           startMs: dialogue.startMs + deltaMs,
           endMs: dialogue.endMs + deltaMs,
+          ...(dialogue.subtitleWindow
+            ? {
+                subtitleWindow: {
+                  startMs: dialogue.subtitleWindow.startMs + deltaMs,
+                  endMs: dialogue.subtitleWindow.endMs + deltaMs,
+                },
+              }
+            : {}),
         };
         if (dialogue.audioClipId) {
           shiftedDialogueClipDelta.set(dialogue.audioClipId, {
@@ -226,6 +234,14 @@ export function applyRippleRangeEdit(
         ...dialogue,
         startMs: dialogue.startMs + deltaMs,
         endMs: dialogue.endMs + deltaMs,
+        ...(dialogue.subtitleWindow
+          ? {
+              subtitleWindow: {
+                startMs: dialogue.subtitleWindow.startMs + deltaMs,
+                endMs: dialogue.subtitleWindow.endMs + deltaMs,
+              },
+            }
+          : {}),
       };
       if (dialogue.audioClipId) {
         shiftedDialogueClipDelta.set(dialogue.audioClipId, {
