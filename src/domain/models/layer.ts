@@ -1,3 +1,4 @@
+import { SeatSupportInputSchema } from './seatSupport';
 import { ArtworkRegistrationSchema } from './artworkRegistration';
 import { DoorGripReceiptSchema } from './doorGrip';
 import { LocalPropProvenanceSchema } from './localProp';
@@ -370,7 +371,7 @@ const ContactPassSchema = z.strictObject({
     keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
       after: AnimationKeySchema.optional() })).max(320) })).max(2),
   locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
-  createdMotion: z.boolean(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(), catchTiming: GeneratedPropCatchTimingSchema.optional(),
+  createdMotion: z.boolean(), seatTiming: SeatSupportInputSchema.omit({ shotId: true, layerId: true }).optional(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(), catchTiming: GeneratedPropCatchTimingSchema.optional(),
   handoffSource: z.strictObject({ shotId: IdSchema, propId: IdSchema }).optional(),
 });
 export type ContactPass = z.infer<typeof ContactPassSchema>;

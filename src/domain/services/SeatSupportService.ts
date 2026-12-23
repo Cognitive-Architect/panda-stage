@@ -240,6 +240,8 @@ export function planSeatSupport(saved: Project, raw: SeatSupportInput, createId 
       }
     }
   }
-  return { project: recordGeneratedContactPass(project, result, pass), approachFrame, sitFrame, releaseFrame, recoveryFrame, reaction: input.reaction,
+  const { shotId: seatShotId, layerId: seatOwnerId, ...seatTiming } = input;
+  void seatShotId; void seatOwnerId;
+  return { project: recordGeneratedContactPass(project, result, { ...pass, seatTiming }), approachFrame, sitFrame, releaseFrame, recoveryFrame, reaction: input.reaction,
     seatLayerId, limbCount: limbTargets.length, sampledFrames: newKeys.length };
 }

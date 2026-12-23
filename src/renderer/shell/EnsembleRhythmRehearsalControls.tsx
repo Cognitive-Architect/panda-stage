@@ -25,6 +25,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const [moving, setMoving] = useState('');
   const [cameraTime, setCameraTime] = useState('');
   const [cameraActor, setCameraActor] = useState('');
+  const [seatStart, setSeatStart] = useState('');
   const [hand, setHand] = useState('');
   const [grip, setGrip] = useState('');
   const [approach, setApproach] = useState(0);
@@ -57,6 +58,9 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const selected = movingCues.find(row => row.cue.id === moving);
   const selectedLayer = shot.layers.find(row => row.id === selected?.event.layerId);
   const actor = selectedLayer && resolveLayerCharacter(project, selectedLayer);
+  const seatPasses = selectedLayer?.contactPasses?.filter(row => row.kind === 'seat' && row.seatTiming &&
+    row.startMs >= selected!.event.startMs && row.endMs <= selected!.event.endMs) ?? [];
+  const seat = seatPasses.find(row => String(row.startMs) === seatStart);
   const hands = actor?.mode === 'adaptive-parts' ? contactHandBones(actor) : [];
   const gripMarks = shot.layers.filter(row => row.id !== selectedLayer?.id).flatMap(layer =>
     (layer.contactMarks ?? []).filter(mark => mark.kind === 'grip').map(mark => ({ layer, mark, key: layer.id + ':' + mark.id })));
@@ -70,7 +74,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const validFraming = !cameraTime && !cameraActor || cameraKeys.some(row => String(row.timeMs) === cameraTime) &&
     cameraActors.some(row => row.id === cameraActor);
   const ready = !!from && !!to && from.offsetMs < to.offsetMs && Number.isInteger(duration) && duration > to.offsetMs &&
-    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip && validFraming;
+    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip && validFraming && (!seatStart || !!seat);
   if (!recipes.length || !movingCues.length) return null;
   return <details><summary>新演员只借相邻节奏 · 带声试演</summary>
     {!group ? <fieldset disabled={blocked}>
@@ -86,8 +90,14 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
         {marks.map(row => <option key={row.id} value={row.id}>{row.label} · {row.offsetMs} ms</option>)}</select></label>
       <label>本镜固定第一接点<select value={anchor} onChange={e => setAnchor(e.target.value)}><option value="">选择已绑定接点</option>
         {cues.map(row => <option key={row.id} value={row.id}>{row.name} · {effectDriverTime(shot, row.driver)} ms</option>)}</select></label>
-      <label>新演员第二接点<select value={moving} onChange={e => { setMoving(e.target.value); setHand(''); setGrip(''); }}><option value="">选择已有动作关联</option>
+      <label>新演员第二接点<select value={moving} onChange={e => { setMoving(e.target.value); setHand(''); setGrip(''); setSeatStart(''); }}><option value="">选择已有动作关联</option>
         {movingCues.map(({ cue, event }) => <option key={cue.id} value={cue.id}>{cue.name} · {shot.layers.find(row => row.id === event.layerId)?.name}</option>)}</select></label>
+      {seatPasses.length > 0 && <label>随节奏重算入座<select value={seatStart} onChange={e => setSeatStart(e.target.value)}>
+        <option value="">不选入座段</option>{seatPasses.map(row => <option key={row.startMs} value={row.startMs}>
+          {shot.layers.find(layer => layer.id === row.seatTiming!.seatLayerId)?.name} · {row.startMs}–{row.endMs} ms
+        </option>)}</select></label>}
+      {!!selectedLayer?.contactPasses?.some(row => row.kind === 'seat' && !row.seatTiming) &&
+        <p>旧入座段没有明确的支撑依据；请先在落座与抽椅反应工作台重新检查并写入。</p>}
       {hands.length > 0 && gripMarks.length > 0 && <>
         <label>重算新演员手骨<select value={hand} onChange={e => { setHand(e.target.value); if (!e.target.value) setGrip(''); }}>
           <option value="">不重算握点</option>{hands.map(row => <option key={row.id} value={row.id}>{row.name ?? row.semanticSlot}</option>)}</select></label>
@@ -113,6 +123,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
             selection: { recipeId, targetDialogueId: dialogueId, sourceDurationMs: duration, markerIds: [first, second],
               lockedIntervals: [{ fromMarkerId: first, toMarkerId: second }] }, anchorCueId: anchor, movingCueId: moving, actorEventId: selected!.event.id,
             ...(cameraTime && cameraActor && { cameraFraming: { layerId: cameraActor, keyTimeMs: Number(cameraTime) } }),
+            ...(seat && { seatStartMs: seat.startMs }),
             ...(hand && selectedGrip && { grip: { handBoneId: hand, targetLayerId: selectedGrip.layer.id, gripMarkId: selectedGrip.mark.id,
               approachOffsetFrames: approach, contactOffsetFrames: contact, recoveryOffsetFrames: recovery } }) });
           const id = String(result.setId);

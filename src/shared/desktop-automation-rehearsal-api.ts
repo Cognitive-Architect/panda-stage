@@ -531,6 +531,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('ensemble-rhythm-start'), expectedRevision: TimeMsSchema, shotId: z.uuid(),
       selection: EnsembleRhythmSelectionSchema, anchorCueId: z.uuid(), movingCueId: z.uuid(), actorEventId: z.uuid(),
       cameraFraming: z.strictObject({ layerId: z.uuid(), keyTimeMs: TimeMsSchema }).optional(),
+      seatStartMs: TimeMsSchema.optional(),
       grip: z.strictObject({ handBoneId: z.uuid(), targetLayerId: z.uuid(), gripMarkId: z.uuid(),
         approachOffsetFrames: z.int().min(0).max(120), contactOffsetFrames: z.int().min(1).max(120),
         recoveryOffsetFrames: z.int().min(2).max(120),

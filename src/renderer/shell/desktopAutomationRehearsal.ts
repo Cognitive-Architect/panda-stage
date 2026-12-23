@@ -1,4 +1,7 @@
 import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
+import type { ContactPass } from '../../domain/models/layer';
+import { planSeatSupport } from '../../domain/services/SeatSupportService';
+import { clearGeneratedContactPass } from '../../domain/services/GeneratedContactPass';
 import { planCharacterReach } from '../../domain/services/CharacterReachService';
 import { characterEndEffectorLockActiveAt } from '../../domain/character-end-effector-lock';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -911,12 +914,29 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (action.kind === 'ensemble-rhythm-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择节拍。' };
       const base = editor.current.project;
-      const shot = base.shots.find(row => row.id === action.shotId);
+      let rhythmBase = base;
+      let seatTiming: ContactPass['seatTiming'];
+      if (action.seatStartMs !== undefined) {
+        const original = base.shots.find(row => row.id === action.shotId);
+        const selected = original?.timelineEvents.find(row => row.id === action.actorEventId && row.type === 'character-action');
+        const owner = original?.layers.find(row => row.id === selected?.layerId);
+        const pass = owner?.contactPasses?.find(row => row.kind === 'seat' && row.startMs === action.seatStartMs);
+        if (!original || !selected || !owner || !pass?.seatTiming || pass.layerId !== owner.id || pass.shotId !== original.id ||
+            frameTimeMs(pass.seatTiming.approachFrame, base.fps) !== pass.startMs ||
+            frameTimeMs(pass.seatTiming.recoveryFrame, base.fps) !== pass.endMs ||
+            selected.startMs > pass.startMs || selected.endMs < pass.endMs ||
+            frameTimeMs(frameIndexForTimeMs(selected.startMs, base.fps), base.fps) !== selected.startMs) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '请选择完整位于本动作内、已保留明确椅面和手脚标记的入座段；旧版无依据的入座请在原工作台重新检查。' };
+        }
+        try { rhythmBase = clearGeneratedContactPass(base, pass); seatTiming = pass.seatTiming; }
+        catch (error) { return { ok: false, code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : '入座生成键已变化，请重新核对。' }; }
+      }
+      const shot = rhythmBase.shots.find(row => row.id === action.shotId);
       const anchor = shot?.effectCues?.find(row => row.id === action.anchorCueId);
       const moving = shot?.effectCues?.find(row => row.id === action.movingCueId);
       const event = shot?.timelineEvents.find(row => row.id === action.actorEventId && row.type === 'character-action');
       const layer = shot?.layers.find(row => row.id === event?.layerId);
-      const actor = layer && resolveLayerCharacter(base, layer);
+      const actor = layer && resolveLayerCharacter(rhythmBase, layer);
       const source = event?.type === 'character-action' && actor?.mode === 'adaptive-parts' && actor.actions?.find(row => row.id === event.actionId);
       const movedEvents = new Set([event?.id, ...moving?.eventIds ?? []].filter((id): id is string => !!id));
       const touched = new Set([event?.layerId, ...moving?.layerIds ?? [], ...shot?.timelineEvents.filter(row => movedEvents.has(row.id)).map(row => row.layerId) ?? [],
@@ -925,7 +945,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // Existing actor locks are preserved and re-evaluated against the
       // shifted native pose only in the explicitly selected grip workflow.
       const supportedOwner = shot?.layers.some(owner => touched.has(owner.id) && ((owner.endEffectorLocks?.length &&
-        !(action.grip && owner.id === layer?.id && owner.endEffectorLocks.every(lock => lock.space === 'stage' && (lock.weight ?? 1) === 1))) ||
+        !((action.grip || seatTiming) && owner.id === layer?.id && owner.endEffectorLocks.every(lock => lock.space === 'stage' && (lock.weight ?? 1) === 1))) ||
         owner.contactPasses?.length || owner.doorGrip ||
         owner.parentLayerId || owner.parentKeys?.length || shot.timelineMarkers?.some(row => row.footContact?.layerId === owner.id)));
       // Contact receipts live on the prop/door, not necessarily on the actor.
@@ -936,6 +956,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         owner.animationTimeLink && (referencesLayer(owner.animationTimeLink.sourceLayerId) || movedEvents.has(owner.animationTimeLink.eventId)) ||
         owner.doorGrip && (referencesLayer(owner.doorGrip.actorLayerId) || movedEvents.has(owner.doorGrip.sourceEventId) || movedEvents.has(owner.doorGrip.eventId)) ||
         owner.contactPasses?.some(pass => pass.locks.some(lock => referencesLayer(lock.layerId)) ||
+          referencesLayer(pass.seatTiming?.seatLayerId) || pass.seatTiming?.limbs?.some(limb => referencesLayer(limb.layerId)) ||
           pass.parents.some(key => referencesLayer(key.before?.parentLayerId) || referencesLayer(key.after?.parentLayerId)) ||
           referencesLayer(pass.handoffTiming?.first.actorId) || referencesLayer(pass.handoffTiming?.second.actorId) ||
           referencesLayer(pass.catchTiming?.receiverId) || referencesLayer(pass.catchTiming?.flight.releaseFromActorId) ||
@@ -952,10 +973,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           source.boneTracks?.some(track => !actor.bones?.some(bone => bone.id === track.boneId))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '新演员的动作部件或关节未匹配，保留原节奏并先校准动作。' };
       }
-      if (action.grip && layer.endEffectorLocks?.length &&
+      if ((action.grip || seatTiming) && layer.endEffectorLocks?.length &&
           (moving.layerIds.includes(layer.id) || shot.timelineEvents.some(row => row.id !== event.id &&
             row.layerId === layer.id && movedEvents.has(row.id)))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '关联会移动本演员选中动作以外的动作或图层键，无法保证固定手脚支撑；请先拆开关联。' };
+      }
+      if (seatTiming && (moving.driver.edge !== 'start' || [seatTiming.seatLayerId, ...seatTiming.limbs?.map(row => row.layerId) ?? []].some(id => touched.has(id)) ||
+          moving.layerIds.includes(layer.id) || shot.timelineEvents.some(row => row.id !== event.id && row.layerId === layer.id && movedEvents.has(row.id)))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '入座必须从选中动作起点移拍，椅面、其他支撑和本演员其他动作不得同时移动。' };
       }
       if (action.grip && (moving.driver.edge !== 'start' || touched.has(action.grip.targetLayerId) ||
           !shot.layers.some(owner => owner.id === action.grip!.targetLayerId &&
@@ -967,7 +992,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (!lock) throw Error('请选择相邻原节拍。');
       const set: Set = { id: crypto.randomUUID(), goal: '只借原节奏 · 新演员已有动作', base, revision: editor.current.revision,
         shotIds: [shot.id], scopeOptions: action.grip ? { allowSharedDefinitions: true } : {}, candidates: new Map(),
-        ...(action.grip && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }) };
+        ...((action.grip || seatTiming) && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }) };
       const candidates: (ReturnType<typeof summary> & { cameraFraming?: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'> })[] =
         [summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base)];
       const limitations: string[] = [];
@@ -983,8 +1008,26 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (!from || !to || from.targetFrame >= to.targetFrame || from.timeMs !== effectDriverTime(shot, anchor.driver))
             throw Error('原节奏第一点须精确对应本镜已固定接点；此版不移动它。');
           if (to.timeMs === effectDriverTime(shot, moving.driver) || clocks.has(to.timeMs)) throw Error('本版与已有演法时点相同。');
-          candidate = build(set, { label, operations: [{ name: 'effects.retime', shotId: shot.id,
-            cueId: moving.id, targetTimeMs: to.timeMs }] });
+          if (seatTiming) {
+            const shifted = followEffectCues(rhythmBase, editor.edit(rhythmBase, { name: 'effects.retime', shotId: shot.id,
+              cueId: moving.id, targetTimeMs: to.timeMs }));
+            const moved = shifted.shots.find(row => row.id === shot.id)!.timelineEvents.find(row => row.id === event.id);
+            if (!moved || frameTimeMs(frameIndexForTimeMs(moved.startMs, base.fps), base.fps) !== moved.startMs)
+              throw Error('新入座接点不在正式帧网格。');
+            const delta = frameIndexForTimeMs(moved.startMs, base.fps) - frameIndexForTimeMs(event.startMs, base.fps);
+            const approachFrame = seatTiming.approachFrame + delta, sitFrame = seatTiming.sitFrame + delta;
+            const releaseFrame = seatTiming.releaseFrame + delta, recoveryFrame = seatTiming.recoveryFrame + delta;
+            const replanned = planSeatSupport(shifted, { ...seatTiming, shotId: shot.id, layerId: layer.id,
+              approachFrame, sitFrame, releaseFrame, recoveryFrame }).project;
+            const retimeBundle = crypto.randomUUID();
+            const changes = rehearsalChanges(base, replanned, [shot.id], set.scopeOptions);
+            const following = changeKeys(changes.filter(change => change.path[2] && 'field' in change.path[2] && change.path[2].field === 'audioClips'));
+            candidate = makeCandidate(set, label, replanned, [], changes.map(change => ({ ...change, retimeBundle })), false, following,
+              [], undefined, [], { shotId: shot.id, digest: retimeShotDigest(base, shot.id)! });
+          } else {
+            candidate = build(set, { label, operations: [{ name: 'effects.retime', shotId: shot.id,
+              cueId: moving.id, targetTimeMs: to.timeMs }] });
+          }
           const updated = candidate.project.shots.find(row => row.id === shot.id)!;
           if (effectDriverTime(updated, anchor.driver) !== from.timeMs || effectDriverTime(updated, moving.driver) !== to.timeMs ||
               JSON.stringify(updated.camera) !== JSON.stringify(shot.camera) || JSON.stringify(updated.dialogues) !== JSON.stringify(shot.dialogues)) {
@@ -1000,16 +1043,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             const reach = planCharacterReach(candidate.project, { shotId: shot.id, layerId: layer.id,
               sourceEventId: event.id, handBoneId: grip.handBoneId, targetLayerId: grip.targetLayerId, gripMarkId: grip.gripMarkId,
               approachFrame: startFrame + grip.approachOffsetFrames, contactFrame: startFrame + grip.contactOffsetFrames,
-              recoveryFrame: startFrame + grip.recoveryOffsetFrames, posture: 'standing', maxBodyShift: 0 });
+              recoveryFrame: startFrame + grip.recoveryOffsetFrames, posture: seatTiming ? 'seated' : 'standing', maxBodyShift: 0 });
             if (reach.status !== 'planned') throw Error(reach.message);
-            // The native reach planner verifies the grip, arm-chain scope and
-            // previously satisfied support during its own interval. Also
-            // verify every affected frame of the actor's OLD and NEW event
-            // intervals, so shifting alone cannot break a fixed foot lock.
+            if (reach.project !== candidate.project) {
+              const retimed = candidate;
+              set.candidates.delete(retimed.id);
+              candidate = makeCandidate(set, label, reach.project, [], retimed.changes, false, pathKeys(retimed.followingPaths),
+                [], undefined, [], retimed.retimeBaseline?.[0]);
+            }
+          }
+          if (action.grip || seatTiming) {
+            // Check every affected native frame for unrelated pre-existing fixed
+            // support, in addition to the formal reach/seat solver's own proof.
             const locks = layer.endEffectorLocks ?? [];
             if (locks.length) {
-              const finalShot = reach.project.shots.find(row => row.id === shot.id)!;
-              const prepared = prepareShot(reach.project, finalShot);
+              const finalShot = candidate.project.shots.find(row => row.id === shot.id)!;
+              const prepared = prepareShot(candidate.project, finalShot);
+              const placed = finalShot.timelineEvents.find(row => row.id === event.id)!;
               for (const interval of [event, placed]) {
                 const first = frameIndexForTimeMs(interval.startMs, base.fps);
                 const last = frameIndexForTimeMs(interval.endMs, base.fps);
@@ -1026,12 +1076,6 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                     throw Error('新节奏下固定手脚支撑无法到达；保留原版。');
                 }
               }
-            }
-            if (reach.project !== candidate.project) {
-              const retimed = candidate;
-              set.candidates.delete(retimed.id);
-              candidate = makeCandidate(set, label, reach.project, [], retimed.changes, false, pathKeys(retimed.followingPaths),
-                [], undefined, [], retimed.retimeBaseline?.[0]);
             }
           }
           if (action.cameraFraming) {
@@ -2330,9 +2374,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return { ok: false, code: set.revision !== editor.current.revision ? 'REVISION_CONFLICT' : 'INVALID_REQUEST',
         message: '构图试演仅对当前版本的明确演员和机位帧有效；请整版核对，不拆分或跨版本留存。' };
     if (set.ensembleGrip && !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
-      return { ok: false, code: 'INVALID_REQUEST', message: '握点试演请在当前工程整版核对采纳；不拆分或跨版本留存旧求解结果。' };
+      return { ok: false, code: 'INVALID_REQUEST', message: '接触与支撑试演请在当前工程整版核对采纳；不拆分或跨版本留存旧求解结果。' };
     if (set.ensembleGrip && set.revision !== editor.current.revision && action.kind !== 'release')
-      return { ok: false, code: 'REVISION_CONFLICT', message: '握点试演的角色或道具可能已变，请重新试演。' };
+      return { ok: false, code: 'REVISION_CONFLICT', message: '接触与支撑试演的角色或道具可能已变，请重新试演。' };
     if (set.liveComicCue && (action.kind === 'combine' || action.kind === 'derive' || action.kind === 'retain' ||
         action.kind === 'confirm' && action.directorNote))
       return { ok: false, code: 'INVALID_REQUEST', message: '喜剧节拍须整段在当前工程采纳；不拆开切入／恢复，也不生成跨版本草稿或分项导演回执。' };

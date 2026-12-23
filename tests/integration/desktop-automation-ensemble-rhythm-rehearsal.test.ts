@@ -265,3 +265,143 @@ it('replans an explicitly selected new actor grip at each remapped clock while p
     expect(editor.getSnapshot()).toBe(far);
   } finally {editor.clear();await rm(folder,{recursive:true,force:true});}
 });
+
+it('replans a selected native seat and foot-support pass at each new actor rhythm without moving the chair', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-rhythm-seat-'));
+  const root = path.join(folder, 'seat.pandastage');
+  try {
+    const { characterReachFixture, REACH_HAND, GRIP_LAYER, GRIP_MARK } = await import('../helpers/characterReachFixture');
+    const { FOOT, FLOOR, FOOT_REST, SEAT } = await import('../helpers/seatSupportFixture');
+    const { planSeatSupport } = await import('../../src/domain/services/SeatSupportService');
+    const { frameTimeMs, frameIndexForTimeMs } = await import('../../src/domain/timeline/frame-grid');
+    const { resolveLayerParentBindingAtTime } = await import('../../src/domain/layer-parent-space');
+    const fixture = characterReachFixture({ x: -30, y: 50 });
+    const { shotId, layerId, sourceEventId } = fixture.input;
+    const files = new ProjectService(), created = await files.create(root, { name: '座椅支撑' });
+    const dialogueId=randomUUID(), recipeId=randomUUID(), marker=randomUUID(), wave=randomUUID(), follow=randomUUID(), fixed=randomUUID();
+    const wav=Buffer.alloc(44+48000*5*2);
+    wav.write('RIFF');wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);
+    wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(48000,24);wav.writeUInt32LE(96000,28);
+    wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(wav.length-44,40);
+    await writeFile(path.join(root,'assets','seat.wav'),wav);
+    const project=ProjectSchema.parse({...fixture.project,id:created.project.id,
+      assets:[...fixture.project.assets,{id:wave,kind:'audio',name:'节拍',relativePath:'assets/seat.wav',mimeType:'audio/wav',durationMs:5000,sha256:createHash('sha256').update(wav).digest('hex')}],
+      actionRecipes:[{id:recipeId,name:'旧节拍',steps:[],ensemble:{roles:[{id:'lead',label:'主角',kind:'actor'},{id:'partner',label:'同伴',kind:'actor'}],
+        markers:[{id:'setup',label:'固定',offsetMs:0},{id:'reaction',label:'入座',offsetMs:1000}],
+        steps:[{id:randomUUID(),slot:'lead',kind:'expression',preferredName:'原反应',offsetMs:1000,durationMs:200}]}}],
+      shots:fixture.project.shots.map(shot=>({...shot,durationMs:5000,
+        camera:{mode:'manual',keys:[{timeMs:0,centerX:500,centerY:300,zoom:1.2,rotationDeg:0,interpolationToNext:'linear'},
+          {timeMs:frameTimeMs(57),centerX:500,centerY:300,zoom:1.2,rotationDeg:0,interpolationToNext:'linear'}]},
+        timelineMarkers:[{id:marker,name:'固定点',timeMs:500}],
+        layers:shot.layers.map(layer=>layer.id===SEAT?{...layer,shotMotion:undefined}:layer.id===layerId?{...layer,endEffectorLocks:undefined}:layer),
+        dialogues:[{id:dialogueId,text:'新对白',speakerType:'narrator',subtitleStyleId:shot.defaultSubtitleStyleId,startMs:500,endMs:4000}],
+        audioClips:[{id:fixed,assetId:wave,name:'固定',role:'sfx',startMs:500,endMs:600,volume:1,offsetMs:0},
+          {id:follow,assetId:wave,name:'跟随',role:'sfx',startMs:0,endMs:100,volume:1,offsetMs:0}]}))});
+    const seated=planSeatSupport(project,{...fixture.seat,limbs:[{boneId:FOOT,layerId:FLOOR,markId:FOOT_REST,phase:'seated'}]}).project;
+    const anchor=bindEffectCue(seated,shotId,{name:'固定',driver:{kind:'marker',id:marker},layerIds:[],eventIds:[],audioClipIds:[fixed],lockedAudioClipIds:[fixed]});
+    const moving=bindEffectCue(anchor.project,shotId,{name:'入座',driver:{kind:'event',id:sourceEventId,edge:'start'},layerIds:[],eventIds:[],audioClipIds:[follow]});
+    await files.save(root,moving.project);editor.open(root,(await files.openReadOnly(root)).project);
+    const original=editor.getSnapshot()!, originalShot=original.project.shots[0]!, originalActor=originalShot.layers.find(row=>row.id===layerId)!;
+    const session={sessionId:randomUUID(),projectId:original.project.id,instanceId:editor.getProjectInstanceId()!};
+    let preview:Project|undefined;
+    const run=(action:unknown)=>executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({sessionId:session.sessionId,requestId:randomUUID(),deadlineMs:Date.now()+10000,appVersion:'test',command:{name:'rehearsal',session,action}}), candidate=>{preview=candidate;return true;});
+    const start={kind:'ensemble-rhythm-start',expectedRevision:original.revision,shotId,selection:{recipeId,targetDialogueId:dialogueId,sourceDurationMs:2000,
+      markerIds:['setup','reaction'],lockedIntervals:[{fromMarkerId:'setup',toMarkerId:'reaction'}]},anchorCueId:anchor.cue.id,movingCueId:moving.cue.id,actorEventId:sourceEventId,
+      seatStartMs:originalActor.contactPasses![0]!.startMs};
+    const answer=run(start);if(!answer.ok)throw Error(answer.message);
+    expect(answer.data.limitations).toEqual([]);
+    const candidates=answer.data.candidates as {id:string;version:number;label:string}[];
+    expect(candidates).toHaveLength(3);
+    for(const [index,candidate] of candidates.slice(1).entries()){
+      expect(run({kind:'preview',setId:answer.data.setId,candidateId:candidate.id,shotId,currentCandidate:{version:candidate.version,revision:original.revision}})).toMatchObject({ok:true});
+      const after=preview!.shots[0]!, actor=after.layers.find(row=>row.id===layerId)!;
+      const delta=frameIndexForTimeMs([2250,1500][index]!,preview!.fps);
+      expect(actor.contactPasses).toHaveLength(1);
+      expect(actor.contactPasses![0]).toMatchObject({startMs:frameTimeMs(fixture.seat.approachFrame+delta),endMs:frameTimeMs(fixture.seat.recoveryFrame+delta)});
+      expect(resolveLayerParentBindingAtTime(actor,frameTimeMs(fixture.seat.sitFrame+delta)).parentLayerId).toBe(SEAT);
+      expect(resolveLayerParentBindingAtTime(actor,frameTimeMs(fixture.seat.sitFrame)).parentLayerId).toBeUndefined();
+      expect(actor.endEffectorLocks).toHaveLength(1);
+      for(let frame=fixture.seat.sitFrame+delta;frame<fixture.seat.releaseFrame+delta;frame++){
+        const actual=fixture.sample(preview!,frame,FOOT);
+        expect(Math.hypot(actual.x-fixture.foot.x,actual.y-fixture.foot.y)).toBeLessThanOrEqual(.75);
+      }
+      expect(after.layers.filter(row=>row.id!==layerId)).toEqual(originalShot.layers.filter(row=>row.id!==layerId));
+      expect(after.camera).toEqual(originalShot.camera);expect(after.dialogues).toEqual(originalShot.dialogues);
+    }
+    // The same candidate can also explicitly solve a hand grip during the
+    // seated interval, rather than making both native replan options exclusive.
+    const both=run({...start,cameraFraming:{layerId,keyTimeMs:frameTimeMs(57)},grip:{handBoneId:REACH_HAND,targetLayerId:GRIP_LAYER,gripMarkId:GRIP_MARK,
+      approachOffsetFrames:2,contactOffsetFrames:6,recoveryOffsetFrames:10}});
+    if(!both.ok)throw Error(both.message);
+    expect(both.data.limitations).toEqual([]);
+    const combined=(both.data.candidates as {id:string;version:number;cameraFraming?:{projectedCenter:{x:number;y:number}}}[])[2]!;
+    expect(combined.cameraFraming?.projectedCenter.x).toBeCloseTo(original.project.width/2,4);
+    expect(combined.cameraFraming?.projectedCenter.y).toBeCloseTo(original.project.height/2,4);
+    expect(run({kind:'preview',setId:both.data.setId,candidateId:combined.id,shotId,currentCandidate:{version:combined.version,revision:original.revision}})).toMatchObject({ok:true});
+    const frameDelta=frameIndexForTimeMs(1500), actualHand=fixture.sample(preview!,frameDelta+6);
+    expect(Math.hypot(actualHand.x-(fixture.hand.x-30),actualHand.y-(fixture.hand.y+50))).toBeLessThanOrEqual(.75);
+    for(let frame=fixture.seat.sitFrame+frameDelta;frame<fixture.seat.releaseFrame+frameDelta;frame++){
+      const actual=fixture.sample(preview!,frame,FOOT);
+      expect(Math.hypot(actual.x-fixture.foot.x,actual.y-fixture.foot.y)).toBeLessThanOrEqual(.75);
+    }
+    expect(run({kind:'release',setId:both.data.setId})).toMatchObject({ok:true});
+    expect(editor.getSnapshot()).toBe(original);
+    expect(run({kind:'confirm',setId:answer.data.setId,candidateId:candidates[2]!.id,expectedRevision:original.revision,directorNote:'保留原入座时距'})).toMatchObject({ok:true,data:{changed:true}});
+    await files.save(root,editor.getSnapshot()!.project);
+    const opened=(await files.openReadOnly(root)).project;
+    expect(opened.shots[0]!.layers.find(row=>row.id===layerId)?.contactPasses).toEqual(editor.getSnapshot()!.project.shots[0]!.layers.find(row=>row.id===layerId)?.contactPasses);
+    expect(editor.undo()).toBe(true);expect(editor.getSnapshot()!.project).toEqual(original.project);
+    const uiScope=editor.getSnapshot()!, host=document.createElement('div');document.body.append(host);const ui=createRoot(host);
+    let pending:Promise<void>|undefined;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+    try{
+      const execute=async(action:unknown)=>{const reply=run(action);if(!reply.ok)throw Error(reply.message);return reply.data;};
+      await act(()=>ui.render(createElement(EnsembleRhythmRehearsalControls,{project:uiScope.project,shot:uiScope.project.shots[0]!,
+        revision:uiScope.revision,blocked:false,dispatch:task=>{pending=task(execute);},release:async id=>{await execute({kind:'release',setId:id});}})));
+      const input=(label:string)=>[...host.querySelectorAll('label')].find(row=>row.textContent?.startsWith(label))!;
+      const select=(label:string,value:string)=>act(()=>{const node=input(label).querySelector('select')!;node.value=value;
+        node.dispatchEvent(new Event('change',{bubbles:true}));});
+      select('已保存节奏配方',recipeId);select('新对白',dialogueId);select('原第一节拍','setup');select('原第二节拍','reaction');
+      select('本镜固定第一接点',anchor.cue.id);select('新演员第二接点',moving.cue.id);
+      select('随节奏重算入座',String(start.seatStartMs));
+      const click=async(label:string,scope:ParentNode=host)=>act(async()=>{const button=[...scope.querySelectorAll('button')].find(row=>row.textContent===label)!;
+        expect(button.disabled).toBe(false);button.click();await pending;});
+      await click('建立原版／适配版／保帧距版');
+      const choice=[...host.querySelectorAll('span')].find(row=>row.textContent==='C · 保留原相邻帧距')!.parentElement!;
+      await click('原速带声回看',choice);
+      act(()=>{const node=input('采纳理由').querySelector('input')!;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(node,'保留原入座时距');
+        node.dispatchEvent(new Event('input',{bubbles:true}));});
+      await click('采纳此版',choice);
+      expect(editor.getSnapshot()!.project.shots[0]!.layers.find(row=>row.id===layerId)?.contactPasses?.[0]?.startMs)
+        .toBe(frameTimeMs(fixture.seat.approachFrame+frameIndexForTimeMs(1500)));
+      expect(editor.undo()).toBe(true);expect(editor.getSnapshot()!.project).toEqual(original.project);
+    }finally{act(()=>ui.unmount());host.remove();vi.unstubAllGlobals();}
+    // A distinct seated actor's limb is supported by a mark on the moving
+    // performer. Its generated lock belongs to the other actor, not this
+    // layer; looking at lock ownership alone misses the inbound dependency.
+    const inboundMark=randomUUID();
+    editor.editProject(current=>{
+      const performer=current.shots[0]!.layers.find(row=>row.id===layerId)!;
+      if(performer.source.kind!=='character')throw Error('fixture');
+      const createdActor=new LayerService().createFromAdaptiveCharacter(current,shotId,performer.source.characterId,{x:performer.x,y:performer.y});
+      const staged=ProjectSchema.parse({...createdActor.project,shots:createdActor.project.shots.map(shot=>({...shot,
+        layers:shot.layers.map(row=>row.id===layerId?{...row,contactMarks:[...(row.contactMarks??[]),{id:inboundMark,kind:'grip',name:'另一演员脚支撑',start:{x:-60,y:160}}]}:
+          row.id===createdActor.layer.id?{...row,depth:0,scaleX:1,scaleY:1,contactMarks:performer.contactMarks}:row)}))});
+      return planSeatSupport(staged,{...fixture.seat,layerId:createdActor.layer.id,approachFrame:28,sitFrame:32,releaseFrame:39,recoveryFrame:46,
+        limbs:[{boneId:FOOT,layerId,markId:inboundMark,phase:'seated'}]}).project;
+    },'另一个演员脚支撑使用本演员标记');
+    const inbound=editor.getSnapshot()!;
+    expect(inbound.project.shots[0]!.layers.some(row=>row.id!==layerId&&row.contactPasses?.some(pass=>pass.seatTiming?.limbs?.some(limb=>limb.layerId===layerId)))).toBe(true);
+    expect(run({...start,expectedRevision:inbound.revision})).toMatchObject({ok:false,code:'INVALID_REQUEST'});
+    expect(editor.getSnapshot()).toBe(inbound);expect(editor.undo()).toBe(true);
+    editor.editProject(current=>new LayerService().setParentKey(current,shotId,layerId,frameTimeMs(fixture.seat.sitFrame),null),'手修入座键');
+    const edited=editor.getSnapshot()!;
+    expect(run({...start,expectedRevision:edited.revision})).toMatchObject({ok:false,code:'INVALID_REQUEST',message:expect.stringContaining('已手修')});
+    expect(editor.getSnapshot()).toBe(edited);expect(editor.undo()).toBe(true);
+    editor.editProject(current=>({...current,shots:current.shots.map(shot=>({...shot,layers:shot.layers.map(row=>row.id===layerId?{
+      ...row,contactPasses:row.contactPasses?.map(pass=>({...pass,seatTiming:undefined}))}:row)}))}),'旧版无入座依据');
+    const legacy=editor.getSnapshot()!;
+    expect(run({...start,expectedRevision:legacy.revision})).toMatchObject({ok:false,code:'INVALID_REQUEST',message:expect.stringContaining('旧版无依据')});
+    expect(editor.getSnapshot()).toBe(legacy);
+  }finally{editor.clear();await rm(folder,{recursive:true,force:true});}
+});
