@@ -104,6 +104,7 @@ describe('cross-take partial composition (#2137)', () => {
     expect(plan.conflicts).toEqual([]);
     expect(plan.sources).toEqual({
       pauses: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
+      voice: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
       expressions: { takeId: f.takeCId, takeName: '变脸拳声晚三帧版', fellBackToBase: false },
       audio: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
       motion: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },

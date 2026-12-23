@@ -6,10 +6,11 @@ import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 
-export type ShotTakeComposeChannel = 'pauses' | 'expressions' | 'audio' | 'motion';
+export type ShotTakeComposeChannel = 'pauses' | 'voice' | 'expressions' | 'audio' | 'motion';
 
 export interface ShotTakeComposeSelection {
   pauses?: string;
+  voice?: string;
   expressions?: string;
   audio?: string;
   motion?: string;
@@ -102,6 +103,7 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
 
   const requested: Record<ShotTakeComposeChannel, string> = {
     pauses: input.selections.pauses ?? baseTakeId,
+    voice: input.selections.voice ?? baseTakeId,
     expressions: input.selections.expressions ?? baseTakeId,
     audio: input.selections.audio ?? baseTakeId,
     motion: input.selections.motion ?? baseTakeId,
@@ -109,12 +111,13 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
 
   const resolvedMap = {
     pauses: resolveTakeShot(shot, set, requested.pauses),
+    voice: resolveTakeShot(shot, set, requested.voice),
     expressions: resolveTakeShot(shot, set, requested.expressions),
     audio: resolveTakeShot(shot, set, requested.audio),
     motion: resolveTakeShot(shot, set, requested.motion),
   };
 
-  for (const channel of ['pauses', 'expressions', 'audio', 'motion'] as const) {
+  for (const channel of ['pauses', 'voice', 'expressions', 'audio', 'motion'] as const) {
     if (resolvedMap[channel].shot.durationMs !== baseShot.durationMs) {
       throw new Error(`方案“${resolvedMap[channel].take.name}”镜长与基准不一致，仅支持等长镜头跨版合成。`);
     }
@@ -131,22 +134,57 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
   });
   const sources: Record<ShotTakeComposeChannel, ShotTakeChannelSource> = {
     pauses: effectiveSource('pauses'),
+    voice: effectiveSource('voice'),
     expressions: effectiveSource('expressions'),
     audio: effectiveSource('audio'),
     motion: effectiveSource('motion'),
   };
 
-  // 1. Pauses channel (dialogue timing & bound dialogue clip timing only — keeps dialogue text/speaker/style from base)
+  // 1. Pauses / Voice channel (voice transfers replaced recordings + timings; pauses transfers timing only)
   const baseAudio = splitShotAudioClips(baseShot);
   let nextDialogues = baseShot.dialogues;
   let nextDialogueClips = baseAudio.dialogueClips;
 
-  if (requested.pauses !== baseTakeId) {
+  if (requested.voice !== baseTakeId) {
+    const voiceShot = resolvedMap.voice.shot;
+    const voiceConflicts: ShotTakeComposeConflict[] = [];
+    for (const baseLine of baseShot.dialogues) {
+      const candidateLine = voiceShot.dialogues.find(row => row.id === baseLine.id);
+      if (!candidateLine) continue;
+      const baseClip = baseShot.audioClips.find(c => c.id === baseLine.audioClipId);
+      const candClip = voiceShot.audioClips.find(c => c.id === candidateLine.audioClipId);
+      const changed = candidateLine.startMs !== baseLine.startMs ||
+        candidateLine.endMs !== baseLine.endMs ||
+        candidateLine.audioClipId !== baseLine.audioClipId ||
+        stableReceiptJson(candidateLine.subtitleWindow) !== stableReceiptJson(baseLine.subtitleWindow) ||
+        stableReceiptJson(candClip) !== stableReceiptJson(baseClip);
+      if (!changed) continue;
+      const speakerLayer = resolveDialogueSpeakerLayer(baseShot, baseLine);
+      if (lockedDialogues.has(baseLine.id) || speakerLayer?.locked) {
+        voiceConflicts.push({
+          channel: 'voice',
+          dialogueId: baseLine.id,
+          dialogueText: baseLine.text,
+          startMs: baseLine.startMs,
+          endMs: baseLine.endMs,
+          reason: `对白“${baseLine.text}”已锁定，不能采用方案“${resolvedMap.voice.take.name}”的换录。`,
+        });
+      }
+    }
+    conflicts.push(...voiceConflicts);
+    if (voiceConflicts.length === 0) {
+      nextDialogues = voiceShot.dialogues;
+      nextDialogueClips = splitShotAudioClips(voiceShot).dialogueClips;
+    } else if (fallback) {
+      sources.voice = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
+    }
+  } else if (requested.pauses !== baseTakeId) {
     const pausesShot = resolvedMap.pauses.shot;
     const pauseConflicts: ShotTakeComposeConflict[] = [];
     for (const baseLine of baseShot.dialogues) {
       const candidateLine = pausesShot.dialogues.find(row => row.id === baseLine.id);
-      const timingChanged = !candidateLine ||
+      if (!candidateLine) continue;
+      const timingChanged =
         candidateLine.startMs !== baseLine.startMs ||
         candidateLine.endMs !== baseLine.endMs ||
         stableReceiptJson(candidateLine.subtitleWindow) !== stableReceiptJson(baseLine.subtitleWindow);
@@ -218,8 +256,31 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     }
   }
 
-  // 3. Non-dialogue audio channel (sfx / bgm)
-  const nextNonDialogueClips = splitShotAudioClips(resolvedMap.audio.shot).nonDialogueClips;
+  // 3. Non-dialogue audio channel (sfx / bgm), respecting effectCues.lockedAudioClipIds
+  let nextNonDialogueClips = baseAudio.nonDialogueClips;
+  if (requested.audio !== baseTakeId) {
+    const audioShotNonDialogue = splitShotAudioClips(resolvedMap.audio.shot).nonDialogueClips;
+    const lockedCueClipIds = new Set((baseShot.effectCues ?? []).flatMap(cue => cue.lockedAudioClipIds ?? []));
+    const audioConflicts: ShotTakeComposeConflict[] = [];
+    for (const clipId of lockedCueClipIds) {
+      const baseClip = baseAudio.nonDialogueClips.find(c => c.id === clipId);
+      const candClip = audioShotNonDialogue.find(c => c.id === clipId);
+      if (baseClip && stableReceiptJson(baseClip) !== stableReceiptJson(candClip)) {
+        audioConflicts.push({
+          channel: 'audio',
+          startMs: baseClip.startMs,
+          endMs: baseClip.endMs,
+          reason: `音效“${baseClip.name}”已锁定，不能替换其时点。`,
+        });
+      }
+    }
+    conflicts.push(...audioConflicts);
+    if (audioConflicts.length === 0) {
+      nextNonDialogueClips = audioShotNonDialogue;
+    } else if (fallback) {
+      sources.audio = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
+    }
+  }
 
   // 4. Motion channel (layer shotMotion tracks on unlocked layers)
   let nextLayers = baseShot.layers;
@@ -333,21 +394,13 @@ export function planOccurrenceTakeComposition(
   const liveShot = project.shots.find(row => row.id === occurrence.shotId)!;
   const composedShot = plan.candidateProject.shots.find(row => row.id === occurrence.shotId)!;
   const takeName = (input.saveAsTakeName?.trim() || `${occurrence.id.slice(0, 6)}合版`);
-  if (set.takes.some(row => row.name === takeName)) {
-    throw new Error(`已有同名方案“${takeName}”，请换一个名称。`);
-  }
   const newTakeId = createId();
-  // Keep liveShot and set.activeId untouched; store composedShot as an override take bound ONLY to occurrenceId!
+  // Keep liveShot, set.activeId, and all sibling occurrences untouched; bind newTakeId ONLY to occurrenceId.
   const newTake = { id: newTakeId, name: takeName, overrides: shotTakeOverrides(liveShot, composedShot) };
   const nextSet = ShotTakeSetSchema.parse({ ...set, takes: [...set.takes, newTake] });
   const nextSequences = project.editorialSequences!.map(seq => seq.id !== sequence.id ? seq : {
     ...seq,
-    occurrences: seq.occurrences.map(occ => {
-      if (occ.id === occurrence.id) return { ...occ, takeId: newTakeId };
-      // Explicitly pin any sibling occurrence of the same shot that had takeId=undefined so it stays on its original take
-      if (occ.shotId === occurrence.shotId && occ.takeId === undefined) return { ...occ, takeId: set.activeId };
-      return occ;
-    }),
+    occurrences: seq.occurrences.map(occ => occ.id === occurrence.id ? { ...occ, takeId: newTakeId } : occ),
   });
   const candidateProject = ProjectSchema.parse({
     ...project,
@@ -362,6 +415,13 @@ export function applyOccurrenceTakeComposition(
   input: OccurrenceTakeComposeInput,
   createId: () => string = () => crypto.randomUUID(),
 ): { project: Project; takeId: string; plan: ShotTakeComposePlan } {
+  const sequence = project.editorialSequences?.find(row => row.id === input.sequenceId);
+  const occurrence = sequence?.occurrences.find(row => row.id === input.occurrenceId);
+  const set = occurrence ? project.shotTakes?.find(row => row.shotId === occurrence.shotId) : undefined;
+  const takeName = (input.saveAsTakeName?.trim() || (occurrence ? `${occurrence.id.slice(0, 6)}合版` : '合版'));
+  if (set?.takes.some(row => row.name === takeName)) {
+    throw new Error(`已有同名方案“${takeName}”，请换一个名称。`);
+  }
   const planned = planOccurrenceTakeComposition(project, input, createId);
   if (!planned.plan.canApply || !planned.candidateProject || !planned.takeId) {
     throw new Error(planned.plan.conflicts[0]?.reason ?? '当前出场合版存在冲突，未写入。');
