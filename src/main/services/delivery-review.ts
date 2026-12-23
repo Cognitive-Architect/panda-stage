@@ -184,7 +184,7 @@ export async function inspectDeliveryAudioWindow(run: Runner, inputPath: string,
   const log = await check(run, [...capture, '-nostdin', '-protocol_whitelist', 'file', '-copyts', '-start_at_zero',
     '-ss', sec(range.startMs), '-i', inputPath, '-map', '0:a:0', '-vn',
     '-af', 'atrim=start=' + sec(range.startMs) + ':end=' + sec(range.endMs) +
-      ',ashowinfo,astats=metadata=0:reset=0:measure_perchannel=none:measure_overall=Peak_level+Number_of_samples',
+      ',ashowinfo,astats=metadata=0:reset=0',
     '-f', 'null', '-']);
   if (log.length >= 256000) return unknown;
   const rows = Array.from(log.matchAll(/ashowinfo[^\n]*?n:(\d+)\s+pts:(-?\d+)\s+pts_time:([-\d.e+]+)[^\n]*?rate:(\d+)\s+nb_samples:(\d+)/gu),
@@ -201,9 +201,22 @@ export async function inspectDeliveryAudioWindow(run: Runner, inputPath: string,
       !Number.isFinite(row.time) || Math.abs(row.time - row.pts / rate) > Math.max(0.000001, Math.abs(row.time) * 0.000005)) return unknown;
     cursor += row.samples;
   }
-  const stats = /Overall\s*\n[^\n]*Peak level dB:\s*(-inf|[-\d.]+)\s*\n[^\n]*Number of samples:\s*(\d+)/u.exec(log);
-  if (!stats || cursor !== end || Number(stats[2]) !== end - begin) return unknown;
-  const peak = stats[1] === '-inf' ? null : Number(stats[1]);
+  // Windows ships FFmpeg f22fcd4 (2018), which reports all statistics
+  // and has no measure_perchannel/measure_overall options. Both builds
+  // print one Overall block after channel metrics. Accept peak/count
+  // only within that exact filter instance, never from individual channels.
+  const statsRows = Array.from(log.matchAll(/^\[(Parsed_astats_\d+ @ (?:0x)?[\da-f]+)\]\s+([^\r\n]+)$/gimu));
+  const overall = statsRows.filter(row => row[2] === 'Overall');
+  if (overall.length !== 1 || cursor !== end) return unknown;
+  const marker = overall[0]!;
+  const metrics = statsRows.filter(row => row[1] === marker[1] && row.index > marker.index);
+  if (metrics.some(row => row[2]?.startsWith('Channel:'))) return unknown;
+  const peaks = metrics.filter(row => row[2]?.startsWith('Peak level dB:'));
+  const counts = metrics.filter(row => row[2]?.startsWith('Number of samples:'));
+  const peakValue = peaks.length === 1 && /^Peak level dB:\s*(-inf|-?\d+(?:\.\d+)?)$/u.exec(peaks[0]![2]!);
+  const countValue = counts.length === 1 && /^Number of samples:\s*(\d+)$/u.exec(counts[0]![2]!);
+  if (!peakValue || !countValue || Number(countValue[1]) !== end - begin) return unknown;
+  const peak = peakValue[1] === '-inf' ? null : Number(peakValue[1]);
   if (peak !== null && !Number.isFinite(peak)) return unknown;
   return { ...common, status: peak !== null && peak >= -50 ? 'signal' : 'below-threshold',
     sampleRate: rate, sampleCount: end - begin, peakDbfs: peak };
