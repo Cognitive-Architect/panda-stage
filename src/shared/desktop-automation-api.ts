@@ -974,6 +974,13 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterCreateStep, characterCompositeCreateStep, characterPartsCreateStep, characterDefinitionEditStep, c02BatchStep, c02TimelineStep, c02ControllerStep, c02SkinStep, c02SharedSceneStep,
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
+export const SequenceMediaIdentitySchema = z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') });
+const MixedSequenceStepSchema = z.strictObject({
+  seal: z.hash('sha256'),
+  beforeKeys: z.array(z.json()).max(32), afterKeys: z.array(z.json()).max(32),
+  changes: z.array(RehearsalChangeSchema).max(192),
+  assets: z.array(SequenceMediaIdentitySchema).max(16),
+});
 export const RetainedRehearsalSequenceSchema = z.strictObject({
   version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
   plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(),
@@ -983,9 +990,18 @@ export const RetainedRehearsalSequenceSchema = z.strictObject({
     assets: z.array(z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') })).min(1).max(16),
     changes: z.array(RehearsalChangeSchema).max(192),
   }).optional(),
+  mixedCheckpoint: z.strictObject({ contentDigest: z.hash('sha256'), steps: z.array(MixedSequenceStepSchema).min(1).max(192),
+    admittedKeys: z.array(z.array(z.json()).max(32).nullable()).min(1).max(192).optional() }).optional(),
+  mixedRetryRequiresNewPlan: z.literal(true).optional(),
+  mixedConflict: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64),
+    before: z.array(z.json()).max(32), current: z.array(z.json()).max(32), proposed: z.array(z.json()).max(32) }).optional(),
 }).refine(value => value.completed <= value.plan.variant.operations.length &&
   value.failure.step <= value.plan.variant.operations.length &&
-  (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1),
+  (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1) &&
+  (!value.mixedCheckpoint || !value.checkpoint && value.completed === value.mixedCheckpoint.steps.length &&
+    value.failure.step === value.completed + 1 && (!value.mixedCheckpoint.admittedKeys ||
+      value.mixedCheckpoint.admittedKeys.length === value.plan.variant.operations.length)) &&
+  (!value.mixedConflict || value.mixedConflict.step === value.failure.step && value.mixedConflict.operation === value.failure.operation),
   'Retained progress must belong to the original plan.');
 export type RetainedRehearsalSequence = z.infer<typeof RetainedRehearsalSequenceSchema>;
 export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('editorial.camera-borrow'), ...Scene,

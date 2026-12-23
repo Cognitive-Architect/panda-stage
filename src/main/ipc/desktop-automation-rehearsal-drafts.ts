@@ -209,7 +209,8 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         const sequence = await store.readSequence(projectId, root, id).catch(() => undefined);
         if (sequence) rows.push({ setId: id, receiptId: sequence.receiptId, baseline: sequence.baseline, goal: sequence.plan.goal,
           label: sequence.plan.variant.label, shotIds: sequence.plan.shotIds, completed: sequence.completed,
-          total: sequence.plan.variant.operations.length, failure: sequence.failure });
+          total: sequence.plan.variant.operations.length, failure: sequence.failure, reusablePrefix: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? (sequence.checkpoint ? sequence.completed : 0),
+          ...(sequence.mixedRetryRequiresNewPlan && { requiresNewPlan: true }), ...(sequence.mixedConflict && { conflictStep: sequence.mixedConflict.step }) });
       }
       return { rows, unreadable: names.length - rows.length };
     },
@@ -268,6 +269,16 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         if (relativePath !== undefined && (remaining -= bytes.byteLength) < 0)
           throw new Error('The exact artwork check exceeds its byte budget.');
       }
+    },
+    async assertCurrentSequenceImages(projectId: string, root: string, ids: readonly string[]) {
+      const { project } = await projects.openReadOnly(root);
+      if (project.id !== projectId) throw new Error('Sequence Project changed.');
+      // An old source may have been replaced as a registered edit. Verify
+      // any remaining IDs against their CURRENT saved bytes. The renderer's
+      // per-step dependency seal detects the changed version and recomputes.
+      const wanted = new Set(ids);
+      const current = project.assets.filter(asset => wanted.has(asset.id) && asset.kind === 'image');
+      await store.assertLiveArtwork(projectId, root, current.map(asset => ({ id: asset.id, sha256: asset.sha256!, relativePath: asset.relativePath })));
     },
     async unavailableLiveAudio(projectId: string, root: string, requested: readonly { id: string; sha256: string }[]) {
       if (!requested.length) return [];

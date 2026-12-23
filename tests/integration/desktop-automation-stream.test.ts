@@ -12,6 +12,9 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerMotionService, ShotService } from '../../src/domain';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { ProjectSchema, CharacterNodeMotionService, CharacterBoneService } from '../../src/domain';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
@@ -1342,3 +1345,148 @@ it('resumes a watched projection from its verified base after starting a fresh C
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+
+it('reuses mixed native key steps after saved takeover, recomputes affected scope and adopts once', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-mixed-sequence-'));
+  const root = path.join(dir, 'original.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '混合续排' });
+  const fixture = buildBoneFixture();
+  const boneId = randomUUID();
+  const rigged = withBones(fixture.project, fixture.characterId, [{ id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } }]);
+  const assets = await Promise.all(rigged.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    if (asset.kind !== 'image') throw Error('fixture media');
+    const plate = encodeRgbaPng({ width: asset.width, height: asset.height, data: new Uint8Array(asset.width * asset.height * 4).fill(255) });
+    await writeFile(path.join(root, relativePath), plate);
+    return { ...asset, relativePath, sha256: createHash('sha256').update(plate).digest('hex') };
+  }));
+  const project = ProjectSchema.parse({ ...rigged, id: created.project.id, assets,
+    characters: rigged.characters.map(actor => actor.id === IDS.character ? {
+      ...actor, mode: 'composite', bodyAssetId: IDS.assetChar2, bodyPlacement: { offsetX: 0, offsetY: 50, scale: 1 },
+      facePlacement: { offsetX: 10, offsetY: -10, scale: 1, rotationDeg: 0, flipX: false },
+    } : actor) });
+  await projects.save(root, project);
+  const reopen = async () => { editorProjectStore.clear(); editorProjectStore.open(root, (await projects.openReadOnly(root)).project); };
+  await reopen();
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
+  const client = startClient(wire.file);
+  vi.stubGlobal('window', { pandaStage: { desktopAutomation: { rehearsal: wire.rehearsal } } });
+  const send = async (action: object) => (await client.send({ name: 'rehearsal', action }, true)).result;
+  const bind = async () => expect((await client.send({ name: 'bind', projectId: project.id,
+    instanceId: editorProjectStore.getProjectInstanceId()! })).result.ok).toBe(true);
+  const readStatus = (setId: string, status: string) => vi.waitFor(async () => {
+    const reply = await send({ kind: 'sequence-status', setId });
+    expect(reply).toMatchObject({ ok: true, data: { status } });
+    if (!reply.ok) throw Error(reply.message);
+    return reply.data;
+  }, { timeout: 6000 });
+  try {
+    await bind();
+    const planId = randomUUID();
+    const rootKey = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 1 } } };
+    const bone = { name: 'character.bone.keyframe', shotId: IDS.shot, layerId: fixture.layerId, boneId,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': 20 } } };
+    const face = { name: 'character.face.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 15 } } };
+    const operations = [...Array.from({length: 11}, (_, i) => ({ ...rootKey, edit: { ...rootKey.edit,
+      values: { 'transform.offsetX': i + 1 } } })), bone, face, { ...bone, layerId: randomUUID() },
+      { ...face, edit: { ...face.edit, timeMs: 1000 } }];
+    expect(await send({ kind: 'start-sequence', planId, goal: '跨批混合', shotIds: [IDS.shot], variant: { label: '腿和脸', operations } }))
+      .toMatchObject({ ok: true });
+    expect(await readStatus(planId, 'failed')).toMatchObject({ completed: 13, failureRetention: 'retained', failure: { step: 14 } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const manualFace = new CharacterNodeMotionService().apply(project, { shotId: IDS.shot, layerId: IDS.layerChar,
+      nodeId: 'face', timeMs: 125, autoKey: true, keySpace: 'relative' }, { 'transform.offsetX': 80 });
+    // This other actor's expression event is a real same-shot dependency
+    // for the face step only, not the independent prop or bone actor.
+    const expressionId = randomUUID();
+    const manual = ProjectSchema.parse({ ...manualFace, shots: manualFace.shots.map(shot => shot.id !== IDS.shot ? shot : {
+      ...shot, timelineEvents: [...shot.timelineEvents, { id: expressionId, type: 'expression', layerId: IDS.layerChar,
+        expressionId: IDS.expressionAngry, startMs: 250, endMs: 750 }],
+    }) });
+    await projects.save(root, manual); await reopen(); await bind();
+    const recalled = await send({ kind: 'sequence-recall', setId: planId });
+    expect(recalled).toMatchObject({ ok: true, data: { reusablePrefix: 13, sequence: { completed: 13 } } });
+    if (!recalled.ok) throw Error(recalled.message);
+    const receipt = recalled.data.sequence as { receiptId: string };
+    const replacement = { ...bone, edit: { ...bone.edit, timeMs: 750 } };
+    // No failed preview ever wrote the formal Project. An independently
+    // authored intermediate value equal to step one's proposal is still
+    // a hand edit and must not be overwritten by steps two through eleven.
+    const intermediate = new LayerMotionService().pastePoseSnapshot(manual,
+      { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500 }, { 'transform.offsetX': 1 });
+    await projects.save(root, intermediate); await reopen(); await bind();
+    const intermediateId = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: planId, expectedReceiptId: receipt.receiptId, planId: intermediateId, replacement })).toMatchObject({ ok: true });
+    const intermediateFailure = await readStatus(intermediateId, 'failed');
+    expect(intermediateFailure).toMatchObject({ conflict: { step: 1, current: expect.any(Array), proposed: expect.any(Array) } });
+    const collision = intermediateFailure.conflict as { current: unknown; proposed: unknown };
+    expect(collision.current).toEqual(collision.proposed);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(intermediate.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    // The fifteenth key was never executed. Its verified admission state
+    // was empty; a later manual key at that native target cannot be lost.
+    const suffixEdit = new CharacterNodeMotionService().apply(manual, { shotId: IDS.shot, layerId: IDS.layerChar,
+      nodeId: 'face', timeMs: 1000, autoKey: true, keySpace: 'relative' }, { 'transform.offsetX': 66 });
+    await projects.save(root, suffixEdit); await reopen(); await bind();
+    expect(await send({ kind: 'sequence-continue', setId: planId, expectedReceiptId: receipt.receiptId,
+      planId: randomUUID(), replacement })).toMatchObject({ ok: true, data: { status: 'sequence-suffix-conflict',
+        step: 15, before: [], current: expect.any(Array) } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(suffixEdit.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const conflictProject = new CharacterBoneService().applyBonePose(manual, { shotId: IDS.shot, layerId: fixture.layerId, boneId,
+      timeMs: 500, autoKey: true }, { 'transform.rotationDeg': 44 });
+    await projects.save(root, conflictProject); await reopen(); await bind();
+    const conflictId = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: planId, expectedReceiptId: receipt.receiptId, planId: conflictId, replacement })).toMatchObject({ ok: true });
+    expect(await readStatus(conflictId, 'failed')).toMatchObject({ conflict: { step: 12, before: expect.any(Array), current: expect.any(Array), proposed: expect.any(Array) } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await reopen(); await bind();
+    const recalledConflict = await send({ kind: 'sequence-recall', setId: conflictId });
+    expect(recalledConflict).toMatchObject({ ok: true, data: { reusablePrefix: 0, sequence: {
+      mixedRetryRequiresNewPlan: true, mixedConflict: { step: 12, before: expect.any(Array), current: expect.any(Array), proposed: expect.any(Array) },
+    } } });
+    if (!recalledConflict.ok) throw Error(recalledConflict.message);
+    const conflictReceiptId = (recalledConflict.data.sequence as { receiptId: string }).receiptId;
+    for (const correction of [{}, { replacement: bone }]) {
+      expect(await send({ kind: 'sequence-continue', setId: conflictId, expectedReceiptId: conflictReceiptId,
+        planId: randomUUID(), ...correction })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      await bind();
+    }
+    expect(await send({ kind: 'sequence-prepare-new', setId: conflictId, expectedReceiptId: conflictReceiptId,
+      planId: randomUUID(), replacement: bone })).toMatchObject({ ok: true, data: { status: 'sequence-prepared-new', started: false } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(conflictProject.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await projects.save(root, manual); await reopen(); await bind();
+    const continuationId = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: planId, expectedReceiptId: receipt.receiptId, planId: continuationId, replacement })).toMatchObject({ ok: true });
+    const ready = await readStatus(continuationId, 'ready');
+    expect(ready).toMatchObject({ reusedSteps: 12, recalculatedSteps: 1, completed: 15, candidate: { id: expect.any(String) } });
+    const candidate = ready.candidate as { id: string };
+    const before = editorProjectStore.getSnapshot()!;
+    expect(await send({ kind: 'confirm', setId: continuationId, candidateId: candidate.id })).toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const after = editorProjectStore.getSnapshot()!.project;
+    const faceAt125 = (value: typeof after) => value.shots[0]!.layers.find(row => row.id === IDS.layerChar)?.shotMotion?.tracks
+      .filter(track => track.target.kind === 'character-node').flatMap(track =>
+        track.keys.filter(key => key.timeMs === 125).map(key => ({ property: track.property, key })));
+    expect(faceAt125(before.project)).not.toHaveLength(0);
+    expect(faceAt125(after)).toEqual(faceAt125(before.project));
+    expect(after.shots[0]!.timelineEvents.find(event => event.id === expressionId)).toEqual(before.project.shots[0]!.timelineEvents.find(event => event.id === expressionId));
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
+  } finally {
+    client.stop(); wire.stop(); editorProjectStore.clear(); vi.unstubAllGlobals();
+    await rm(dir, { force: true, recursive: true });
+  }
+}, 25_000);

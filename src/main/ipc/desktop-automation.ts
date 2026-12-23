@@ -29,7 +29,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
-  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
+  DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceMediaIdentitySchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
@@ -2773,8 +2773,13 @@ export async function startDesktopAutomation(options: {
             if (prior.receiptId !== action.expectedReceiptId || action.planId === action.setId)
               return reply(failure('REVISION_CONFLICT', '原回执已变或未指定新的续排编号。'));
             if (action.kind === 'sequence-continue') {
-              if (!prior.checkpoint) return reply(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
-              try { await rehearsalDrafts.assertLiveArtwork(projectId, scope.root, prior.checkpoint.assets); }
+              if (prior.mixedRetryRequiresNewPlan || prior.mixedConflict) return reply(failure('REVISION_CONFLICT', '原续排存在同键手修冲突；请明确准备新计划，不直接继续旧步骤。'));
+              if (!prior.checkpoint && !prior.mixedCheckpoint) return reply(failure('UNAVAILABLE', '旧计划可查看，但没有可信的成功前缀。'));
+              try {
+                if (prior.mixedCheckpoint) await rehearsalDrafts.assertCurrentSequenceImages(projectId, scope.root,
+                  [...new Set(prior.mixedCheckpoint.steps.flatMap(step => step.assets.map(asset => asset.id)))]);
+                else await rehearsalDrafts.assertLiveArtwork(projectId, scope.root, prior.checkpoint!.assets);
+              }
               catch { return reply(failure('REVISION_CONFLICT', '原前缀引用的图片无法按原注册和内容核验；请核对后显式重排。')); }
             }
             const current = await rehearsalDrafts.readSequence(projectId, scope.root, action.setId);
@@ -2808,8 +2813,8 @@ export async function startDesktopAutomation(options: {
           }
           if (action.kind === 'sequence-recall' || action.kind === 'sequence-list') {
             const read = action.kind === 'sequence-recall'
-              ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(({ checkpoint, ...sequence }) =>
-                ({ status: 'sequence-recalled', sequence, reusablePrefix: checkpoint ? sequence.completed : 0 }))
+              ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(({ checkpoint, mixedCheckpoint, ...sequence }) =>
+                ({ status: 'sequence-recalled', sequence, reusablePrefix: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : mixedCheckpoint?.steps.length ?? (checkpoint ? sequence.completed : 0) }))
               : rehearsalDrafts.listSequences(projectId, scope.root).then(list => ({ status: 'sequence-list', ...list }));
             void read.then(data => {
               if (socket.destroyed) return;
@@ -3010,7 +3015,10 @@ export async function startDesktopAutomation(options: {
                 adoption && !isDeepStrictEqual(draft.data.adoptionGate?.deferred, adoption.deferred)) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
+            const sequenceMedia = z.array(SequenceMediaIdentitySchema).min(1).max(16).optional().safeParse(prepared.data.sequenceMedia);
+            if (!sequenceMedia.success) return failure('COMMAND_FAILED', '无法验证混合续排素材。');
             try {
+              if (sequenceMedia.data) await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sequenceMedia.data);
               await timeRehearsal('liveArtworkCheck', () => rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
                 draft.data.artworkVersions?.flatMap(version => [version.before, version.after])));
             } catch {
@@ -3075,6 +3083,8 @@ export async function startDesktopAutomation(options: {
                 return failure('REVISION_CONFLICT', '原场记、许可、换件或实际文件已变化，未采纳正式手势。');
               }
             }
+            if (sequenceMedia.data) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sequenceMedia.data); }
+            catch { release?.(); return failure('REVISION_CONFLICT', '混合续排素材已变化，未采纳。'); }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;
