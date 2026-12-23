@@ -212,6 +212,14 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
       canUpgrade, ...(reason ? { reason } : {}), sourceAvailable, name: target?.name ?? entry?.name ?? '已移除资源',
     } };
   }
+  if (operation.kind === 'trial-preview') {
+    const trialPreview = await access.library.previewTrial({ libraryDirectory: directory, sourceProjectRoot: snapshot.projectRoot,
+      characterId: operation.characterId, selection: operation.selection, expectedProject: snapshot.project });
+    const latest = access.readSnapshot(scope.projectRoot);
+    if (!latest || latest.openInstanceId !== snapshot.openInstanceId || latest.revision !== snapshot.revision)
+      throw Error('工程已变化，请重新选取试装部件。');
+    return { trialPreview };
+  }
   if (operation.kind === 'publish') {
     const published = await access.library.publishCharacter({ ...operation, libraryDirectory: directory,
       sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });

@@ -3,7 +3,7 @@ import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from '
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
+import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind, type TrialPublicationPreview, type TrialPartSelection } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
@@ -61,6 +61,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const [resourceChoice, setResourceChoice] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [pendingReview, setPendingReview] = useState(false);
+  const [trialOccurrence, setTrialOccurrence] = useState('');
+  const [trialParts, setTrialParts] = useState<string[]>([]);
+  const [trialHidden, setTrialHidden] = useState<string[]>([]);
+  const [trialFrame, setTrialFrame] = useState('0');
+  const [trialProof, setTrialProof] = useState<{ preview: TrialPublicationPreview; revision: number; libraryToken: string }>();
   const [publishTags, setPublishTags] = useState('');
   const [publishCategory, setPublishCategory] = useState('角色');
   const [editName, setEditName] = useState('');
@@ -100,6 +105,18 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const installed = snapshot.project.characters.flatMap(character => character.importProvenance?.library
     ? [{ character, link: character.importProvenance.library }] : []);
   const { project } = snapshot;
+  const trialActor = project.characters.find(row => row.id === characterId && row.mode === 'adaptive-parts');
+  const trials = trialActor?.mode === 'adaptive-parts' && !trialActor.borrowedRig ? project.shots.flatMap(shot => shot.sharedSceneLink ? [] :
+    shot.layers.flatMap(layer => layer.source.kind === 'character' && layer.source.characterId === characterId &&
+      layer.characterAppearance?.rig && layer.characterAppearance.rig.supplementVisibility && !layer.characterAppearance.rigless
+      ? [{ shot, layer, rig: layer.characterAppearance.rig }] : [])) : [];
+  const trial = trials.find(row => row.layer.id === trialOccurrence);
+  const originalPartIds = new Set(trialActor?.mode === 'adaptive-parts' ? trialActor.parts.map(row => row.partId) : []);
+  const trialSelection = (): TrialPartSelection | undefined => trial ? { shotId: trial.shot.id, layerId: trial.layer.id, partIds: trialParts,
+    hidePartIds: trialHidden, frameMs: Number(trialFrame) } : undefined;
+  const proofReady = !!trial && trialProof?.revision === snapshot.revision && trialProof.libraryToken === catalog?.libraryToken &&
+    trialProof.preview.characterId === characterId && JSON.stringify(trialProof.preview.selection) === JSON.stringify(trialSelection());
+  const clearTrial = () => { setTrialOccurrence(''); setTrialParts([]); setTrialHidden([]); setTrialFrame('0'); setTrialProof(undefined); };
   const typedSources: NamedResource[] = [
     ...nativeActorResources(project).map(({ kind, actor, definition }) => ({ kind, id: definition.id, name: `${actor.name} · ${definition.name}` })),
     ...project.characters.flatMap(actor => (actor.actions ?? []).flatMap(action =>
@@ -177,7 +194,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         setCategory('');
         setTag('');
       }
+      if (response.status === 'trial-preview' && request.kind === 'trial-preview') {
+        const latest = editorProjectStore.getSnapshot();
+        if (latest?.revision === request.scope.baseRevision && liveCatalog.current?.libraryToken === request.libraryToken)
+          setTrialProof({ preview: response.trialPreview, revision: request.scope.baseRevision, libraryToken: request.libraryToken });
+      }
       if (response.status === 'entry') {
+        if (request.kind === 'publish' && request.trial) clearTrial();
         if (request.kind === 'publish-resource' || request.kind === 'publish') pendingPublication.current = null;
         const updated = response.entry;
         setCatalog(previous => previous ? {
@@ -256,11 +279,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const choose = () => void operate(() => ({ kind: 'choose' }));
   const publish = (event: FormEvent) => {
     event.preventDefault();
-    if (!catalog || !characterId) return;
+    if (!catalog || !characterId || trialOccurrence && !proofReady) return;
     void operate(() => {
       const context = scope();
-      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags, Number(pendingReview)]);
-      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId, ...(pendingReview && { pendingReview: true as const }),
+      const selectedTrial = trialOccurrence && proofReady && trialProof ? { selection: trialProof.preview.selection, expectedDigest: trialProof.preview.digest } : undefined;
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags, Number(pendingReview || !!selectedTrial), selectedTrial?.expectedDigest ?? '']);
+      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId, ...((pendingReview || selectedTrial) && { pendingReview: true as const }),
+        ...(selectedTrial && { trial: selectedTrial }),
         category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] };
     });
   };
@@ -464,14 +489,45 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
           <details className="animation-key-selection">
             <summary>发布当前工程的角色</summary>
             <form className="animation-curve-fields" onSubmit={publish}>
-              <label>角色<select value={characterId} disabled={busy} onChange={event => setCharacterId(event.target.value)}>
+              <label>角色<select value={characterId} disabled={busy} onChange={event => { clearTrial(); setCharacterId(event.target.value); }}>
                 {snapshot.project.characters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select></label>
               <label>分类<input maxLength={80} value={publishCategory} onChange={event => setPublishCategory(event.target.value)} /></label>
               <label>标签（用逗号分隔）<input value={publishTags} onChange={event => setPublishTags(event.target.value)} /></label>
-              <label><input type="checkbox" checked={pendingReview} onChange={event => setPendingReview(event.target.checked)} />
+              {trials.length > 0 && <label>来源<select value={trialOccurrence} disabled={busy} onChange={event => {
+                clearTrial(); setTrialOccurrence(event.target.value);
+              }}>
+                <option value="">已保存原角色</option>
+                {trials.map(row => <option key={row.layer.id} value={row.layer.id}>{row.shot.name} · {row.layer.name}（试装）</option>)}
+              </select></label>}
+              {trial && <>
+                <fieldset disabled={busy}><legend>选择要发布的试装部件</legend>
+                  {trial.rig.parts.filter(part => !originalPartIds.has(part.partId)).map(part =>
+                    <label key={part.partId}><input type="checkbox" checked={trialParts.includes(part.partId)} onChange={event => {
+                      setTrialProof(undefined); setTrialParts(ids => event.target.checked ? [...ids, part.partId] : ids.filter(id => id !== part.partId));
+                    }} />{part.displayName ?? '补件'}</label>)}
+                  {trial.rig.parts.filter(part => Object.hasOwn(trial.rig.supplementVisibility!, part.partId)).map(part =>
+                    <label key={part.partId}><input type="checkbox" checked={trialHidden.includes(part.partId)} onChange={event => {
+                      setTrialProof(undefined); setTrialHidden(ids => event.target.checked ? [...ids, part.partId] : ids.filter(id => id !== part.partId));
+                    }} />隐藏原部件 {part.displayName ?? '原部件'}</label>)}
+                  <label>取手势时间（毫秒）<input type="number" min={0} max={trial.shot.durationMs - 1} step={1} value={trialFrame} onChange={event => {
+                    setTrialProof(undefined); setTrialFrame(event.target.value);
+                  }} /></label>
+                </fieldset>
+                <Button disabled={busy || snapshot.dirty || !trialParts.length || !trialFrame.trim() || !Number.isInteger(Number(trialFrame))}
+                  onClick={() => void operate(() => ({ kind: 'trial-preview', libraryToken: catalog!.libraryToken, scope: scope(), characterId,
+                    selection: trialSelection()! }))}>预览选件差异</Button>
+                {proofReady && trialProof && <section aria-label="试装发布差异">
+                  <p>角色：{trialProof.preview.characterName} · {trialProof.preview.previousVersionId ? '与上一认可版衔接' : '首次发布'} · {trialProof.preview.dependencyCount} 项素材依赖</p>
+                  <ul>{trialProof.preview.addedParts.map(part => <li key={part.partId}>新增 {part.name} · {part.assetName} · {part.boneIds.length} 级关节</li>)}
+                    {trialProof.preview.hiddenParts.map(part => <li key={part.partId}>隐藏 {part.name}</li>)}</ul>
+                  <ul>{trialProof.preview.versionChanges.map(row => <li key={row.partId}>{({ added: '新增', changed: '变化', removed: '本版不再包含' })[row.status]} · {row.name}</li>)}</ul>
+                  <p>仅发布选件的注册画稿，不带出镜头私有动作；此版需单独认可。</p>
+                </section>}
+              </>}
+              <label><input type="checkbox" disabled={!!trialOccurrence} checked={pendingReview || !!trialOccurrence} onChange={event => setPendingReview(event.target.checked)} />
                 发布为待认可角色版本</label>
-              <Button type="submit" disabled={busy || !characterId || snapshot.dirty}>发布新版本</Button>
+              <Button type="submit" disabled={busy || !characterId || snapshot.dirty || (!!trialOccurrence && !proofReady)}>发布新版本</Button>
               {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
             </form>
           </details>

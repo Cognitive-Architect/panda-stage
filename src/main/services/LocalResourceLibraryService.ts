@@ -1,12 +1,15 @@
 import { checkPackagedImageTransfer, reviewedLibraryProjectDigest, sealReviewedLibraryMedia } from './resource-library-review-seal';
 import { nativeLibraryDefinitions } from '../../domain/services/NativeResourceLibraryInstallation';
+import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter } from '../../domain/models/character';
 import { ProjectSchema, type Project } from '../../domain/models/project';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { defaultLibraryVersion, ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind } from '../../shared/resource-library-api';
+import { defaultLibraryVersion, ResourceLibraryEntrySchema as EntrySchema, ResourceLibraryVersionSchema as VersionSchema, type ResourceLibraryPurgePlanSchema, type ResourceLibraryResourceKind, type TrialPartSelection, type TrialPublicationPreview } from '../../shared/resource-library-api';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { buildProjectResourceImportCatalog } from '../../domain/services/ProjectResourceImportPlanner';
+import { selectLibraryTrialParts } from '../../domain/services/ResourceLibraryTrialSelection';
 import { packLibraryResource } from '../../domain/services/ResourceLibraryCharacterPackage';
 import { assertLibraryImageTransfer } from '../../domain/services/PartSourceEvidenceService';
 import { ProjectFileNotFoundError, ProjectFileSystemService } from './ProjectFileSystemService';
@@ -132,13 +135,67 @@ export class LocalResourceLibraryService {
     })));
   }
 
+  private async describeTrial(sourceRoot: string, project: Project, characterId: string, selection: TrialPartSelection, previous: Project | undefined) {
+    const previousVersionId = previous?.id ?? null;
+    const { staged, ...description } = selectLibraryTrialParts(project, characterId, selection);
+    const packaged = await sealReviewedLibraryMedia(sourceRoot, packLibraryResource(staged, { kind: 'character', id: characterId }, project.id, project.updatedAt));
+    assertLibraryImageTransfer(project, packaged.assets);
+    const base = previous ?? project;
+    const actor = base.characters.find(row => row.id === characterId);
+    const candidate = packaged.characters.find(row => row.id === characterId);
+    if (actor?.mode !== 'adaptive-parts' || candidate?.mode !== 'adaptive-parts') throw Error('前版角色不是兼容的分件装配。');
+    const before = new Map(actor.parts.map(part => [part.partId, part]));
+    const after = new Map(candidate.parts.map(part => [part.partId, part]));
+    const partIdentity = (from: Project, owner: AdaptivePartsCharacter, part: typeof actor.parts[number]) => {
+      const source = resolveCharacterPartVisualSource(part);
+      const chain: NonNullable<AdaptivePartsCharacter['bones']> = [];
+      let bone = owner.bones?.find(row => row.partId === part.partId);
+      while (bone && !chain.some(row => row.id === bone!.id)) {
+        chain.push(bone);
+        bone = owner.bones?.find(row => row.id === bone!.parentBoneId);
+      }
+      return stableReceiptJson([part, source.kind === 'image' ? from.assets.find(asset => asset.id === source.assetId)?.sha256 : null, chain]);
+    };
+    const versionChanges: TrialPublicationPreview['versionChanges'] = [];
+    for (const [partId, part] of after) {
+      const old = before.get(partId);
+      if (!old || partIdentity(base, actor, old) !== partIdentity(packaged, candidate, part))
+        versionChanges.push({ partId, name: part.displayName ?? '部件', status: old ? 'changed' : 'added' });
+    }
+    for (const [partId, part] of before) if (!after.has(partId))
+      versionChanges.push({ partId, name: part.displayName ?? '部件', status: 'removed' });
+    const digest = createHash('sha256').update(stableReceiptJson({ selection, previous, packaged })).digest('hex');
+    const trialPreview: TrialPublicationPreview = { ...description, characterId, selection, previousVersionId, digest,
+      dependencyCount: packaged.assets.length, versionChanges };
+    return { staged, trialPreview, pins: new Map(packaged.assets.map(asset => [asset.id, asset.sha256!])) };
+  }
+
+  private async readPreviousTrial(directory: string, entry: Entry | undefined) {
+    const version = defaultLibraryVersion(entry);
+    if (!entry || !version) return undefined;
+    const source = await this.resolveVersion(directory, entry.id, version.id);
+    return source.reviewedProject ?? (await this.projectService.openReadOnly(source.projectRoot)).project;
+  }
+
+  async previewTrial(input: { libraryDirectory: string; sourceProjectRoot: string; characterId: string; selection: TrialPartSelection; expectedProject: Project }) {
+    const sourceRoot = await realpath(input.sourceProjectRoot);
+    const catalog = await this.list(input.libraryDirectory, { includeRetired: true });
+    return this.projectService.withSavedSnapshot(sourceRoot, async ({ project }) => {
+      if (JSON.stringify(project) !== JSON.stringify({ ...input.expectedProject, updatedAt: project.updatedAt }))
+        throw Error('请先保存当前工程，再核对试装选件。');
+      const entry = catalog.find(row => row.sourceProjectId === project.id && row.definitionId === input.characterId && row.kind === 'character');
+      if (entry?.retired) throw Error('请先恢复已退役的条目。');
+      return (await this.describeTrial(sourceRoot, project, input.characterId, input.selection, await this.readPreviousTrial(input.libraryDirectory, entry))).trialPreview;
+    });
+  }
+
   async publishCharacter(input: { libraryDirectory: string; sourceProjectRoot: string; characterId: string;
-    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true }) {
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true; trial?: { selection: TrialPartSelection; expectedDigest: string } }) {
     return this.publishResource({ ...input, resource: { kind: 'character', id: input.characterId } });
   }
 
   async publishResource(input: { libraryDirectory: string; sourceProjectRoot: string; resource: { kind: ResourceLibraryResourceKind; id: string };
-    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true }) {
+    entryId?: string; category?: string; tags?: readonly string[]; requestId?: string; expectedProject?: Project; pendingReview?: true; trial?: { selection: TrialPartSelection; expectedDigest: string } }) {
     const sourceRoot = await realpath(input.sourceProjectRoot);
     const parent = await realpath(input.libraryDirectory);
     if (isWithin(sourceRoot, parent)) throw new Error('资源库不能放在正在发布的项目目录内。');
@@ -152,13 +209,15 @@ export class LocalResourceLibraryService {
         (requested.sourceProjectId !== project.id || requested.definitionId !== input.resource.id || requested.kind !== input.resource.kind))) {
         throw new Error('所选版本条目不属于当前项目中的资源。');
       }
+      if (input.trial && (!input.pendingReview || input.resource.kind !== 'character')) throw Error('试装选件只能发布为待认可角色版本。');
       if (input.pendingReview && input.resource.kind !== 'character') throw new Error('仅支持已保存的角色版本待认可。');
       if (input.requestId) {
         const issued = catalog.entries.find(entry => entry.versions.some(version => version.requestId === input.requestId));
         if (issued) {
           if (issued.id !== requested?.id) throw new Error('发布请求编号已被其他资源使用。');
           const prior = issued.versions.find(version => version.requestId === input.requestId)!;
-          if (!!prior.review !== !!input.pendingReview) throw new Error('发布请求编号已用于另一种版本流程。');
+          if (!!prior.review !== !!input.pendingReview || prior.trial?.digest !== input.trial?.expectedDigest ||
+              (prior.trial && stableReceiptJson(prior.trial.selection) !== stableReceiptJson(input.trial?.selection))) throw new Error('发布请求编号已用于另一种版本流程。');
           return { entry: issued, version: prior };
         }
       }
@@ -167,11 +226,14 @@ export class LocalResourceLibraryService {
       }
       if (requested?.retired) throw new Error('请先恢复已退役的条目，再发布新版本。');
       const previous = defaultLibraryVersion(requested);
+      const trial = input.trial && await this.describeTrial(sourceRoot, project, input.resource.id, input.trial.selection, await this.readPreviousTrial(input.libraryDirectory, requested));
+      if (trial && trial.trialPreview.digest !== input.trial!.expectedDigest) throw Error('试装选件或前版已变化，请重新预览。');
       let version = VersionSchema.parse({ id: this.createId(), publishedAt: this.now().toISOString(),
         ...(input.requestId && { requestId: input.requestId }), ...(input.pendingReview && {
-          review: 'pending', ...(previous && { previousVersionId: previous.id }),
+          review: 'pending', ...(previous && { previousVersionId: previous.id }), ...(trial && { trial: trial.trialPreview }),
         }) });
-      const snapshot = packLibraryResource(project, input.resource, version.id, version.publishedAt);
+      const packed = packLibraryResource(trial?.staged ?? project, input.resource, version.id, version.publishedAt);
+      const snapshot = trial ? { ...packed, assets: packed.assets.map(asset => ({ ...asset, sha256: trial.pins.get(asset.id)! })) } : packed;
       // Check the actual portable dependencies, including nested Graphic art, before any bytes are copied.
       assertLibraryImageTransfer(project, snapshot.assets);
       let entry = EntrySchema.parse({ id: requested?.id ?? this.createId(), kind: input.resource.kind,

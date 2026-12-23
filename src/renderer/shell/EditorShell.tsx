@@ -12,7 +12,8 @@ import { createDirectorReceiptChecks } from './directorReceiptChecks';
 import { SeriesBatchPanel } from './SeriesBatchPanel';
 import { SeriesTemplateSlots } from './SeriesTemplateSlots';
 import { autoFollowLibrary, watchAutoFollowLibrary } from '../features/assets/autoFollowLibrary';
-import type { SeriesEpisodeOptions, SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
+import { SingleSeriesEpisodeFields, defaultSingleEpisodeDraft, type SingleEpisodeDraft } from './SingleSeriesEpisodeFields';
+import type { SeriesTemplateOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesTemplate } from '../../domain/services/SeriesTemplateService';
 import { NativeGraphicDrawingControls } from './NativeGraphicDrawingControls';
 import { AdjustmentLayerControls } from './AdjustmentLayerControls';
@@ -1115,9 +1116,7 @@ export function EditorShell(): React.JSX.Element {
     | null
   >(null);
   const [seriesTemplateInput, setSeriesTemplateInput] = useState<SeriesTemplateOptions>();
-  const [episodeInput, setEpisodeInput] = useState<Pick<SeriesEpisodeOptions, 'productionOrder' | 'storyStart' | 'storyEnd' | 'resourceMode' | 'storyNote' | 'bindings'>>({
-    productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen',
-  });
+  const [episodeInput, setEpisodeInput] = useState<SingleEpisodeDraft>(defaultSingleEpisodeDraft);
   const [seriesPlanMessage, setSeriesPlanMessage] = useState('');
   const [newProjectParentDirectory, setNewProjectParentDirectory] =
     useState('');
@@ -2499,6 +2498,11 @@ export function EditorShell(): React.JSX.Element {
         return;
       }
       requestNewProject();
+      if (inspected.value.series?.kind === 'template') {
+        const nonActorSlots = new Set(inspected.value.series.spec.slots.filter(slot => slot.kind !== 'actor').map(slot => slot.id));
+        setEpisodeInput(previous => ({ ...previous, resourceMode: undefined,
+          bindings: Object.fromEntries(Object.entries(previous.bindings ?? {}).filter(([id]) => nonActorSlots.has(id))) }));
+      }
       setProjectTemplateMode({
         kind: 'from-template',
         templateRoot: response.projectRoot,
@@ -4621,28 +4625,8 @@ export function EditorShell(): React.JSX.Element {
               {seriesPlanMessage && <p role="status">{seriesPlanMessage}</p>}
             </>}
           </fieldset> : projectTemplateMode?.kind === 'from-template' && projectTemplateMode.summary.series?.kind === 'template'
-          ? <><fieldset disabled={busy}>
-            <legend>从系列模板 v{projectTemplateMode.summary.series.spec.version} 创建新集</legend>
-            {([['productionOrder', '制作顺序'], ['storyStart', '剧情起点'], ['storyEnd', '剧情终点']] as const).map(([key, label]) =>
-              <label key={key}>{label}<input type="number" min={0} value={episodeInput[key]} onChange={event =>
-                setEpisodeInput({ ...episodeInput, [key]: Number(event.target.value) })} /></label>)}
-            <label>资源方式<select value={episodeInput.resourceMode} onChange={event =>
-              setEpisodeInput({ ...episodeInput, resourceMode: event.target.value as SeriesEpisodeOptions['resourceMode'] })}>
-              <option value="frozen">冻结当前版本</option><option value="follow">跟随资源库</option><option value="independent">独立使用</option></select></label>
-            <label>剧情依据<textarea value={episodeInput.storyNote ?? ''} maxLength={4000} onChange={event =>
-              setEpisodeInput({ ...episodeInput, storyNote: event.target.value })} /></label>
-            {projectTemplateMode.summary.series.spec.slots.map(slot => <label key={slot.id}>{slot.label}
-              <select value={episodeInput.bindings?.[slot.id] ?? slot.defaultId ?? ''} onChange={event => {
-                const bindings = { ...episodeInput.bindings };
-                if (event.target.value) bindings[slot.id] = event.target.value; else delete bindings[slot.id];
-                setEpisodeInput({ ...episodeInput, bindings });
-              }}>
-                <option value="">使用模板默认或留空</option>
-                {projectTemplateMode.summary.seriesChoices?.find(row => row.slotId === slot.id)?.values.map(row =>
-                  <option key={row.id} value={row.id}>{row.name}</option>)}
-              </select></label>)}
-          </fieldset>
-          <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={episodeInput}
+          ? <><SingleSeriesEpisodeFields template={projectTemplateMode.summary} draft={episodeInput} busy={busy} onChange={setEpisodeInput} />
+          <SeriesBatchPanel template={projectTemplateMode.summary} directory={newProjectParentDirectory} defaults={{ ...episodeInput, resourceMode: episodeInput.resourceMode ?? 'frozen' }}
             onOpenScene={target => void openSavedRoughCutAppearance(target)}
             onOpen={(root, focus) => {
               cancelNewProject();

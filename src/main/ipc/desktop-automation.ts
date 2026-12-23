@@ -10,6 +10,7 @@ import { compareProductionFeedback } from '../../shared/production-feedback-comp
 import type { analyzeReferenceFootContacts } from '../services/ReferenceFootContactService';
 import { AssetCanvasImageReadResponseSchema } from '../../shared/asset-canvas-image-api';
 import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
+import { normalizeSingleSeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
@@ -2181,8 +2182,9 @@ export async function startDesktopAutomation(options: {
             if (action.kind === 'inspect') return { ok: true, data: { templateRoot: action.templateRoot, template: template.seriesTemplate,
               choices: template.seriesTemplate?.spec.slots.map(slot => ({ slotId: slot.id, choices: seriesSlotValues(template, slot.kind) })) } };
             if (action.kind === 'episode.preview') {
-              const { project: candidate, ...summary } = planSeriesEpisode(template, action.episode);
-              return { ok: true, data: { ...summary, ready: candidate !== null } };
+              const { project: candidate, ...summary } = planSeriesEpisode(template, normalizeSingleSeriesEpisodeOptions(action.episode));
+              return { ok: true, data: { ...summary, ready: candidate !== null, castingPolicy: action.episode.resourceMode === undefined ? 'recognized-default' : action.episode.resourceMode,
+                actorVersionsResolvedAtCreate: action.episode.resourceMode === undefined || action.episode.resourceMode === 'follow' } };
             }
             const document = await service.projects.createAt(action.parentDirectory, action.name, { name: action.name },
               action.templateRoot, action.episode);

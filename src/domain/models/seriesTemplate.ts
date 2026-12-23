@@ -26,7 +26,7 @@ export const SeriesTemplateOptionsSchema = z.strictObject({
   slots: z.array(SeriesTemplateSlotSchema).max(64),
 });
 
-export const SeriesEpisodeOptionsSchema = z.strictObject({
+const SeriesEpisodeOptionsShape = {
   episodeId: IdSchema, operationId: IdSchema,
   templateVersionId: IdSchema.optional(),
   productionOrder: clock, storyStart: clock, storyEnd: clock,
@@ -34,7 +34,18 @@ export const SeriesEpisodeOptionsSchema = z.strictObject({
   bindings: z.record(IdSchema, z.string().trim().min(1).max(160)).optional(),
   storyNote: z.string().max(4000).optional(),
   previousEpisodeIds: z.array(IdSchema).max(32).optional(),
-}).refine(data => data.storyEnd > data.storyStart, '剧情时间要有明确起止。');
+};
+const validStoryRange = (data: { storyEnd: number; storyStart: number }) => data.storyEnd > data.storyStart;
+export const SeriesEpisodeOptionsSchema = z.strictObject(SeriesEpisodeOptionsShape)
+  .refine(validStoryRange, '剧情时间要有明确起止。');
+/** Single episode only: omitted mode uses the approved actor default while
+ * otherwise retaining frozen resources. Saved episodes and batches remain explicit. */
+export const SeriesSingleEpisodeOptionsSchema = z.strictObject({ ...SeriesEpisodeOptionsShape, resourceMode: ResourceLibraryModeSchema.optional() })
+  .refine(validStoryRange, '剧情时间要有明确起止。');
+export type SeriesSingleEpisodeOptions = z.infer<typeof SeriesSingleEpisodeOptionsSchema>;
+export function normalizeSingleSeriesEpisodeOptions(input: SeriesSingleEpisodeOptions): SeriesEpisodeOptions {
+  return SeriesEpisodeOptionsSchema.parse({ ...input, resourceMode: input.resourceMode ?? 'frozen' });
+}
 
 export const SeriesTemplateStateSchema = z.strictObject({
   kind: z.enum(['template', 'episode']),

@@ -1,4 +1,4 @@
-import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema, SeriesTemplateStateSchema } from '../domain/models/seriesTemplate';
+import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema, SeriesTemplateStateSchema } from '../domain/models/seriesTemplate';
 import { z } from 'zod';
 import { READABLE_PROJECT_SCHEMA_VERSIONS, ProjectSchema } from '../domain';
 
@@ -178,7 +178,7 @@ export const ProjectCreateAtRequestSchema = z
     projectName: ProjectNameSchema,
     metadata: ProjectCreateMetadataSchema,
     templateRoot: FileSystemPathSchema.optional(),
-    seriesEpisode: SeriesEpisodeOptionsSchema.optional(),
+    seriesEpisode: SeriesSingleEpisodeOptionsSchema.optional(),
   })
   .strict();
 

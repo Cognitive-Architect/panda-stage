@@ -20,7 +20,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { bindEffectCue, followEffectCues, setFootContactMarker } from '../../src/domain/services/EffectCueService';
 import { frameIndexForTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateAnimationTrackAtTime } from '../../src/domain/evaluate-animation-core';
-import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
+import { runDesktopLibraryOperation, runLibraryOperation } from '../../src/main/ipc/resource-library-access';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -4140,3 +4140,139 @@ it('finds approved story-time flashback, imports an independent old look and exa
     resources:[ProjectResourceImportSelectionSchema.parse(pending.selection)],reuseIdenticalAssets:false})).rejects.toThrow('不再获准');
 });
 type DistributedOmitFlashback=DesktopSeriesCommand extends infer C?C extends DesktopSeriesCommand?Omit<C,'name'|'seriesId'>:never:never;
+
+it('publishes only explicitly selected saved trial parts as pending version without rewriting the source or old episode', async () => {
+  const directory = await makeTempDir('panda-selected-trial-');
+  const source = await createSourceFixture(directory);
+  const folder = path.join(directory, 'library'); await mkdir(folder);
+  const projects = new ProjectService(), library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, directory);
+  await library.rememberDirectory(folder);
+  const original = source.sourceProject.characters[0]!;
+  if (original.mode !== 'adaptive-parts') throw Error('fixture');
+  const imageAsset = source.sourceProject.assets.find(a => a.id === source.propAssetId)!;
+  const body = { ...original.parts[0]!, visualSource: undefined, assetId: imageAsset.id,
+    imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } };
+  const rootBone = { id: randomUUID(), parentBoneId: null, partId: body.partId, restLocal: { x: 0, y: 0, rotationDeg: 0 } };
+  const arm = { ...body, partId: randomUUID(), source: { kind: 'manual' as const, sourceId: 'trial-arm' }, displayName: '试装右臂', drawOrder: 1 };
+  const spare = { ...arm, partId: randomUUID(), source: { kind: 'manual' as const, sourceId: 'trial-unselected' }, displayName: '未选饰物', drawOrder: 2, assetId: source.bgAssetId };
+  const armBone = { id: randomUUID(), parentBoneId: rootBone.id, partId: arm.partId, semanticSlot: 'hand.R' as const, restLocal: { x: 25, y: 0, rotationDeg: 0 } };
+  const spareBone = { id: randomUUID(), parentBoneId: rootBone.id, partId: spare.partId, restLocal: { x: 9, y: 0, rotationDeg: 0 } };
+  const donorBody = { ...body, partId: randomUUID() }, donorRoot = { ...rootBone, id: randomUUID(), partId: donorBody.partId };
+  let base = ProjectSchema.parse({ ...source.sourceProject, characters: [{ ...original, parts: [body], bones: [rootBone] }], shots: [] });
+  base = new CharacterService().createAdaptiveParts(base, { name: '补件来源', parts: [donorBody, arm, spare] });
+  const donor = base.characters.at(-1)!;
+  base = ProjectSchema.parse({ ...base, characters: base.characters.map(row => row.id !== donor.id ? row :
+    { ...row, bones: [donorRoot, { ...armBone, parentBoneId: donorRoot.id }, { ...spareBone, parentBoneId: donorRoot.id }] }) });
+  base = new ShotService().create(base, { name: '试装镜', durationMs: 1000 });
+  const shotId = base.shots[0]!.id;
+  const created = new LayerService().createFromAdaptiveCharacter(base, shotId, original.id, { x: 100, y: 100 });
+  const layerId = created.layer.id;
+  const input = { libraryDirectory: folder, sourceProjectRoot: source.sourceRoot, characterId: original.id };
+  await projects.save(source.sourceRoot, created.project);
+  const first = await library.publishCharacter(input);
+  const { planCharacterAppearance } = await import('../../src/domain/services/CharacterAppearanceService');
+  const { applyDesktopCharacterEdit } = await import('../../src/renderer/shell/desktopAutomationCharacter');
+  let trial = planCharacterAppearance(created.project, { characterId: original.id, rigDonorId: donor.id, choices: [],
+    scope: { kind: 'instance', shotId, layerId }, rigSupplement: { partIds: [arm.partId, spare.partId] } }).project;
+  const gesture = source.sourceProject.assets.find(asset => asset.name === 'BodyBitmap')!;
+  trial = applyDesktopCharacterEdit(trial, { name: 'character.part.instance.edit', shotId, layerId, partId: arm.partId,
+    edit: { kind: 'attachment-key', mode: 'source', timeMs: 250,
+      source: { kind: 'image', assetId: gesture.id, imageMapping: body.imageMapping } } }, () => {}).project;
+  await projects.save(source.sourceRoot, trial);
+  const scope = { projectRoot: source.sourceRoot, project: (await projects.openReadOnly(source.sourceRoot)).project, baseRevision: 1, openInstanceId: 9 };
+  const readSnapshot = () => ({ ...scope, revision: 1 });
+  const access = { library, resources: new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot }), readSnapshot };
+  const selection = { shotId, layerId, partIds: [arm.partId], hidePartIds: [], frameMs: 250 };
+  const result = await runLibraryOperation(access, folder, { kind: 'trial-preview', characterId: original.id, selection }, scope);
+  expect(result.trialPreview).toMatchObject({ previousVersionId: first.version.id, addedParts: [{ partId: arm.partId, name: arm.displayName, assetId: gesture.id }] });
+  await expect(runLibraryOperation(access, folder, { kind: 'publish', characterId: original.id, pendingReview: true,
+    trial: { selection: { ...selection, frameMs: 0 }, expectedDigest: result.trialPreview!.digest } }, scope)).rejects.toThrow('重新预览');
+  const gestureFile = path.join(source.sourceRoot, gesture.relativePath);
+  const gestureBytes = await readFile(gestureFile);
+  await writeFile(gestureFile, Buffer.from('changed after preview'));
+  await expect(runLibraryOperation(access, folder, { kind: 'publish', characterId: original.id, pendingReview: true,
+    trial: { selection, expectedDigest: result.trialPreview!.digest } }, scope)).rejects.toThrow('依赖已变化');
+  await expect(runLibraryOperation(access, folder, { kind: 'trial-preview', characterId: original.id, selection }, scope)).rejects.toThrow('依赖已变化');
+  await writeFile(gestureFile, gestureBytes);
+  const command = DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+    sessionId: randomUUID(), command: { name: 'resource.library', session: { sessionId: randomUUID(), projectId: scope.project.id, instanceId: 9 },
+      expectedRevision: 1, libraryDirectory: folder, operation: { kind: 'publish', characterId: original.id, pendingReview: true,
+        trial: { selection, expectedDigest: result.trialPreview!.digest } } } }).command;
+  if (command.name !== 'resource.library') throw Error('command');
+  const pending = await runDesktopLibraryOperation(access, source.sourceRoot, command);
+  expect(pending.ok).toBe(true);
+  const trialVersion = (await library.list(folder))[0]!.versions.at(-1)!;
+  expect(trialVersion.review).toBe('pending');
+  expect((await library.resolveVersion(folder, first.entry.id)).version.id).toBe(first.version.id);
+  const openEpisode = async (name: string, versionId?: string) => {
+    const episode = await projects.create(path.join(directory, name + '.pandastage'), { name });
+    const target = { projectRoot: episode.projectRoot, project: episode.project, baseRevision: 0, openInstanceId: 12 };
+    const read = () => ({ ...target, revision: 0 });
+    const resources = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+    const chosen = await runLibraryOperation({ library, resources, readSnapshot: read }, folder,
+      { kind: 'select', entryId: first.entry.id, versionId, mode: 'follow' }, target);
+    if (!chosen.selection?.ok || chosen.selection.status !== 'selected') throw Error('selection');
+    await resources.importResources({ ...target, sourceToken: chosen.selection.sourceToken, resources: [{ kind: 'character', id: original.id }] });
+    return episode.projectRoot;
+  };
+  const oldEpisode = await openEpisode('old');
+  const oldActor = (await projects.openReadOnly(oldEpisode)).project.characters[0];
+  expect(oldActor).toMatchObject({ parts: [{ displayName: body.displayName }], bones: [{ restLocal: { x: 0 } }] });
+  const { castApprovedTrials } = await import('../../src/main/services/SeriesApprovedTrialCasting');
+  const seriesProjects = new ProjectService({ castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projects, library, recognizedDefault) });
+  const installed = (await projects.openReadOnly(oldEpisode)).project;
+  const slotId = randomUUID();
+  const spec = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+    retain: { actors: true, sets: false, recipes: false, director: false, subtitles: true, delivery: false },
+    slots: [{ id: slotId, label: '新集演员', kind: 'actor' as const, defaultId: oldActor!.id, required: true }] };
+  const template = await seriesProjects.saveAsTemplate({ projectRoot: oldEpisode, project: installed, revision: 0,
+    parentDirectory: directory, templateName: 'series', series: spec });
+  const { DesktopAutomationSocketCommandSchema } = await import('../../src/shared/desktop-automation-api');
+  const create = (name: string, bindings?: Record<string, string>, resourceMode?: 'follow' | 'frozen' | 'independent') => {
+    const parsed = DesktopAutomationSocketCommandSchema.parse({ name: 'series.template', sessionId: randomUUID(),
+      action: { kind: 'episode.create', name, parentDirectory: directory, templateRoot: template.projectRoot,
+        episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: spec.versionId,
+          productionOrder: 1, storyStart: 0, storyEnd: 1, ...(resourceMode && { resourceMode }), bindings } } });
+    if (parsed.name !== 'series.template' || parsed.action.kind !== 'episode.create') throw Error('command');
+    expect(parsed.action.episode.resourceMode).toBe(resourceMode);
+    return seriesProjects.createAt(parsed.action.parentDirectory, parsed.action.name, { name }, parsed.action.templateRoot, parsed.action.episode);
+  };
+  const cast = (project: Project) => project.characters.find(row => row.id === project.seriesTemplate?.resolved?.[slotId]);
+  const beforePromotion = await create('before-promotion');
+  expect(cast(beforePromotion.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  await library.decideVersion(folder, first.entry.id, trialVersion.id, 'approved');
+  const afterPromotion = await create('after-promotion');
+  expect(cast(afterPromotion.project)).toMatchObject({ name: '新集演员', parts: [{ displayName: body.displayName }, { displayName: arm.displayName }],
+    bones: [{ restLocal: { x: 0 } }, { semanticSlot: 'hand.R', restLocal: { x: 25 } }],
+    importProvenance: { library: { versionId: trialVersion.id, mode: 'frozen' } } });
+  expect(afterPromotion.project.seriesTemplate?.episode?.resourceMode).toBe('frozen');
+  const followingEpisode = await create('follow-template-actor', undefined, 'follow');
+  expect(cast(followingEpisode.project)?.importProvenance?.library).toMatchObject({ versionId: trialVersion.id, mode: 'follow' });
+  const independentEpisode = await create('independent-template-actor', undefined, 'independent');
+  expect(cast(independentEpisode.project)).toMatchObject({ parts: [{ displayName: body.displayName }] });
+  expect(cast(independentEpisode.project)?.importProvenance?.library).toBeUndefined();
+  const explicitlyOld = await create('explicit-template-actor', { [slotId]: oldActor!.id });
+  expect(cast(explicitlyOld.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  const frozenEpisode = await create('frozen-template-actor', undefined, 'frozen');
+  expect(cast(frozenEpisode.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  expect(await seriesProjects.readSeriesTemplate(template.projectRoot)).toEqual(template.project);
+  expect((await projects.openReadOnly(beforePromotion.projectRoot)).project).toEqual(beforePromotion.project);
+  const approved = await library.resolveVersion(folder, first.entry.id);
+  expect(approved.version.id).toBe(trialVersion.id);
+  const packageProject = (await projects.openReadOnly(approved.projectRoot)).project;
+  const actor = packageProject.characters[0]!;
+  expect(actor).toMatchObject({ parts: [{ partId: body.partId }, { partId: arm.partId, assetId: gesture.id }], bones: [rootBone, armBone] });
+  expect(packageProject.assets.some(asset => asset.id === source.bgAssetId)).toBe(false);
+  const publishedFile = path.join(approved.projectRoot, packageProject.assets.find(asset => asset.id === gesture.id)!.relativePath);
+  const publishedBytes = await readFile(publishedFile);
+  await writeFile(publishedFile, Buffer.from('invalid approved dependency'));
+  await expect(create('blocked-cast')).rejects.toThrow('依赖已变化');
+  expect(await readdir(directory)).not.toContain('blocked-cast.pandastage');
+  await writeFile(publishedFile, publishedBytes);
+  expect((await projects.openReadOnly(source.sourceRoot)).project).toEqual(scope.project);
+  const newEpisode = await openEpisode('new');
+  expect((await projects.openReadOnly(newEpisode)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }, { displayName: arm.displayName }], bones: [{ restLocal: { x: 0 } }, { restLocal: { x: 25 } }] });
+  expect((await projects.openReadOnly(oldEpisode)).project.characters[0]).toEqual(oldActor);
+  const explicitOld = await openEpisode('explicit-old', first.version.id);
+  expect((await projects.openReadOnly(explicitOld)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }] });
+});

@@ -32,7 +32,7 @@ import { ActionReferenceSelectionSchema } from '../domain/models/actionReference
 import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
-import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
+import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
@@ -1751,8 +1751,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     z.strictObject({ kind: z.literal('save'), ...Scene, expectedRevision: TimeMsSchema, series: SeriesTemplateOptionsSchema,
       parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
     z.strictObject({ kind: z.literal('inspect'), templateRoot: ProjectPathSchema }),
-    z.strictObject({ kind: z.literal('episode.preview'), templateRoot: ProjectPathSchema, episode: SeriesEpisodeOptionsSchema }),
-    z.strictObject({ kind: z.literal('episode.create'), templateRoot: ProjectPathSchema, episode: SeriesEpisodeOptionsSchema,
+    z.strictObject({ kind: z.literal('episode.preview'), templateRoot: ProjectPathSchema, episode: SeriesSingleEpisodeOptionsSchema }),
+    z.strictObject({ kind: z.literal('episode.create'), templateRoot: ProjectPathSchema, episode: SeriesSingleEpisodeOptionsSchema,
       parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
   ]) }),
   DesktopSeriesCommandSchema,
