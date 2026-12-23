@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { characterPartVisibleBoundsInSource } from '../../src/domain/character-part-instance';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -347,6 +348,13 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       await act(async () => root.unmount());
       host.remove();
     }
+  });
+
+  it('keeps measured Graphic ink in unscaled source coordinates for fitting and grip defaults', () => {
+    const ink = { x: -18, y: 7, width: 42, height: 38 };
+    expect(characterPartVisibleBoundsInSource(
+      { kind: 'fla-graphic', animationId: randomUUID() }, ink, { x: -50, y: -20, width: 100, height: 80 },
+    )).toEqual(ink);
   });
 
   it('respects non-zero Graphic origin bounds in HandGripAnchorEditor (S3 #2119)', async () => {

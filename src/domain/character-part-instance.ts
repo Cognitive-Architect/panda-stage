@@ -82,8 +82,9 @@ export function characterPartInstanceSourceBounds(
 export function characterPartVisibleBoundsInSource(
   source: CharacterPartVisualSource, measured: CharacterPartSourceBounds | undefined, fallback: CharacterPartSourceBounds,
 ): CharacterPartSourceBounds {
-  if (source.kind !== 'image' || measured === undefined) return fallback;
+  if (measured === undefined) return fallback;
   const bounds = CharacterPartSourceBoundsSchema.parse(measured);
+  if (source.kind === 'fla-graphic') return bounds;
   const { crop, exportScale } = source.imageMapping;
   const x = crop.x + bounds.x / exportScale;
   const y = crop.y + bounds.y / exportScale;

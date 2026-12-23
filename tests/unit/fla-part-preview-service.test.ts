@@ -120,6 +120,7 @@ async function buildTwoPartFla(
 ): Promise<Uint8Array> {
   const symbolElements = sceneMatrices.map((matrix) => `<DOMSymbolInstance libraryItemName="${graphicName}" symbolType="graphic" loop="loop" firstFrame="0">
             <matrix><Matrix a="${matrix.a}" b="${matrix.b}" c="${matrix.c}" d="${matrix.d}" tx="${matrix.tx}" ty="${matrix.ty}"/></matrix>
+            <transformationPoint><Point x="3" y="5"/></transformationPoint>
           </DOMSymbolInstance>`).join('\n          ');
   const sceneLayers = sceneKind === 'parts'
     ? `<DOMLayer name="Parts"><frames>
@@ -495,6 +496,7 @@ describe('F1-02 Main part preview service', () => {
       throw new Error('Expected independently addressable parts');
     }
     expect(response.partPreviews).toHaveLength(2);
+    expect(response.partPreviews.map(part => part.pivot)).toEqual([{ x: 3, y: 5 }, { x: 13, y: 7 }]);
     expect(response.metrics.sourcePreparationCountForRequest).toBe(1);
     expect(response.metrics.rasterCount).toBe(4);
     expect(calls).toHaveLength(4); // native, two parts, reassembly

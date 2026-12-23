@@ -9,6 +9,7 @@ import { FlaCharacterImportFlow } from '../../src/renderer/features/fla-import/F
 import { FlaInspectionLifecycle } from '../../src/renderer/fla-import/fla-inspection-lifecycle';
 import { CharacterService } from '../../src/domain';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import { buildProject } from './domain/testProject';
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -495,6 +496,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
     const query = vi.fn<() => Promise<unknown>>();
     const baseAsset = base.assets.find(a => a.kind === 'image')!;
     editorProjectStore.open('batch-import-2120', base);
+    shotStore.select(base.shots[0]!.id);
     const sessionId = randomUUID();
     const createdNames: string[] = [];
     let lastCreateError = '';
@@ -649,7 +651,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         await act(async () => button.click());
         expect(query).toHaveBeenCalledOnce();
         expect(createdNames).toEqual(['站立']);
-        expect(storage.size).toBe(0);
+        expect(storage.has('panda-stage:fla-character-create:pending:v1')).toBe(false);
         await reopen(editorProjectStore.getSnapshot()!.project);
         expect(createdNames).toEqual(['站立', '转身']);
         return;
@@ -664,15 +666,30 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       await vi.waitFor(() => expect(document.body.textContent).toContain('跳过 ' + expected.length + ' 套已创建角色'));
       expect(createdNames).toEqual(expected);
       const saved = editorProjectStore.getSnapshot()!.project;
+      if (scenario === 'normal') {
+        const before = editorProjectStore.history.getSnapshot().undoCount;
+        const place = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-place-pose"]')!;
+        expect(place.textContent).toBe('装到新出场');
+        await act(async () => place.click());
+        const placed = editorProjectStore.getSnapshot()!.project;
+        expect(placed.characters).toEqual(saved.characters);
+        expect(placed.shots[0]!.layers).toHaveLength(saved.shots[0]!.layers.length + 1);
+        expect(placed.shots[0]!.layers.some(layer => layer.source?.kind === 'character' && layer.source.characterId === saved.characters.at(-2)!.id)).toBe(true);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(before + 1);
+        await act(async () => { editorProjectStore.undo(); });
+        expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(saved.shots);
+      }
       if (scenario === 'same-name') {
+        const previews = vi.mocked(window.pandaStage.fla.partPreview).mock.calls.length;
         const renamed = saved.characters.map((c, i) => ({ ...c, name: '改名' + i }));
         await reopen({ ...saved, characters: renamed });
         expect(createdNames).toEqual(expected);
         expect(document.body.textContent).toContain('跳过 2 套');
+        expect(window.pandaStage.fla.partPreview).toHaveBeenCalledTimes(previews);
         await reopen(new CharacterService().deleteCharacter({ ...saved, characters: renamed }, renamed.at(-1)!.id));
         expect(createdNames).toEqual([...expected, '站立']);
       } else if (scenario === 'invalid') {
-        const row = document.body.querySelectorAll<HTMLButtonElement>('.fla-character-import-target-row button')[1]!;
+        const row = document.body.querySelectorAll<HTMLButtonElement>('.fla-character-import-target-row [data-testid="fla-character-import-target"]')[1]!;
         expect(row.textContent).toContain('待补取');
         await act(async () => row.click());
         await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-parts-toggle"]')?.click());

@@ -106,6 +106,7 @@ export type FlaDisplayListElement =
     }
   | {
       readonly kind: 'bitmap';
+      readonly transformationPoint?: { readonly x: number; readonly y: number };
       readonly libraryItemName: string;
       readonly sourceAddress?: string;
       readonly sourceParentFrameIndex?: number;
@@ -141,6 +142,7 @@ export type FlaDisplayListElement =
     }
   | {
       readonly kind: 'symbol';
+      readonly transformationPoint?: { readonly x: number; readonly y: number };
       readonly libraryItemName: string;
       readonly symbolType: 'graphic' | 'movieclip' | 'button' | 'ik container';
       readonly movieClipRun?: { readonly start: number; readonly end: number };
