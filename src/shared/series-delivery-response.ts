@@ -52,11 +52,19 @@ export const SeriesArtifactHandbackSchema = z.strictObject({
 });
 export type SeriesArtifactHandback = z.infer<typeof SeriesArtifactHandbackSchema>;
 
+export const DeliveryAudioWindowEvidenceSchema = z.strictObject({
+  startMs: z.int().nonnegative(), endMs: z.int().positive(), thresholdDbfs: z.literal(-50),
+  status: z.enum(['signal', 'below-threshold', 'no-track', 'unknown']),
+  reason: z.enum(['not-verified', 'outside-output', 'unavailable', 'incomplete-coverage']).optional(),
+  sampleRate: z.int().positive().optional(), sampleCount: z.int().positive().optional(),
+  peakDbfs: z.number().nullable().optional(),
+});
+export type DeliveryAudioWindowEvidence = z.infer<typeof DeliveryAudioWindowEvidenceSchema>;
 export const SeriesArtifactInspectionSchema = z.strictObject({
   jobId: Id, state: QueueReceiptSchema.shape.state, outputPath: z.string(),
   verification: z.enum(['verified', 'not-completed', 'changed-or-unavailable', 'no-media-evidence']),
   series: SeriesDeliveryTagSchema, media: DeliveryMediaSchema.optional(), stemMedia: SeriesAudioFileSchema.optional(),
-  handback: SeriesArtifactHandbackSchema.optional(),
+  handback: SeriesArtifactHandbackSchema.optional(), attempts: z.int().nonnegative().optional(), audioWindow: DeliveryAudioWindowEvidenceSchema.optional(),
 });
 export type SeriesArtifactInspection = z.infer<typeof SeriesArtifactInspectionSchema>;
 export const SeriesDeliveryResponseSchema = z.discriminatedUnion('ok', [

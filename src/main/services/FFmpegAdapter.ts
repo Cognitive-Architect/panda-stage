@@ -2,7 +2,8 @@ import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
 import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ReviewWork } from '../../shared/export-review';
-import { processDelivery } from './delivery-review';
+import { inspectDeliveryAudioWindow, processDelivery } from './delivery-review';
+import type { DeliveryAudioWindow } from '../../shared/series-delivery-api';
 import { availableParallelism, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
@@ -1522,6 +1523,11 @@ export class FFmpegAdapter {
       ),
       raw,
     };
+  }
+
+  async inspectDeliveryAudioWindow(input: string, window: DeliveryAudioWindow) {
+    const signal = AbortSignal.timeout(20_000);
+    return inspectDeliveryAudioWindow(args => this.runProcess(this.ffmpegPath, args, { signal }), input, window);
   }
 
   async decodeMouthPosePcm(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal): Promise<void> {

@@ -11,7 +11,7 @@ import { resolveExportScope } from '../../shared/export-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
-  type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction, type SeriesDeliverySourceSchema } from '../../shared/series-delivery-api';
+  type DeliveryAudioWindow, type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction, type SeriesDeliverySourceSchema } from '../../shared/series-delivery-api';
 import { SERIES_TEMPORARY_TAKE_OPTION_LIMIT, type SeriesArtifactHandback, type SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -267,13 +267,13 @@ export class SeriesDeliveryService {
     }
   }
 
-  private async inspectHandback(jobId: string): Promise<SeriesArtifactInspection> {
+  private async inspectHandback(jobId: string, window?: DeliveryAudioWindow): Promise<SeriesArtifactInspection> {
     if (!this.queue.inspectSeriesArtifact) throw new Error('当前队列不能核对实际文件。');
     const receipt = () => this.queue.command({ kind: 'status', jobId }).then(QueueReceiptSchema.parse);
     const row = await receipt();
     const series = row.series;
     if (!series || row.jobId !== jobId) throw new Error('找不到指定任务的本机交付回执。');
-    const artifact = await this.queue.inspectSeriesArtifact(jobId);
+    const artifact = await this.queue.inspectSeriesArtifact(jobId, window);
     if (artifact.jobId !== jobId || artifact.outputPath !== row.outputPath) {
       throw new Error('交付任务已变化，请重新核对这一份。');
     }
@@ -288,7 +288,14 @@ export class SeriesDeliveryService {
       tag.sequenceId === series.sequenceId && tag.presetId === series.presetId;
     if (after.jobId !== jobId || after.projectId !== row.projectId || after.outputPath !== row.outputPath ||
       artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
+      (window && artifact.attempts !== row.attempts) ||
       !same(artifact.series) || !same(after.series)) throw new Error('交付任务已变化，请重新核对这一份。');
+    if (window && artifact.verification === 'verified') {
+      const rechecked = await this.queue.inspectSeriesArtifact(jobId);
+      if (rechecked.verification !== 'verified' || rechecked.outputPath !== artifact.outputPath ||
+          rechecked.state !== artifact.state || !same(rechecked.series))
+        throw new Error('核对声音期间影片或交付任务已变化，请重新核对这一份。');
+    }
     const retargeted = after.retargets?.some(change => change.state === 'applied');
     const handback: SeriesArtifactHandback = {
       savedProject,
@@ -303,7 +310,7 @@ export class SeriesDeliveryService {
   }
 
   async command(action: SeriesDeliveryAction) {
-    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId);
+    if (action.kind === 'inspect-artifact') return this.inspectHandback(action.jobId, action.audioWindow);
     if (action.kind === 'urgent-item') return QueueReceiptSchema.parse(await this.queue.command({
       kind: 'series-urgency', jobId: action.jobId, batchId: action.batchId, urgent: action.urgent,
     }));

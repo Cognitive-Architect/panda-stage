@@ -1,7 +1,7 @@
-import type { SeriesArtifactInspection } from '../../shared/series-delivery-response';
+import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import type { DeliveryProvenanceAction, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeliveryProvenance } from './delivery-provenance';
-import type { SeriesRetarget } from '../../shared/series-delivery-api';
+import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { claimLocalProfileLease } from './local-profile-lease';
@@ -98,12 +98,14 @@ export class ExportQueue {
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private storageError = false;
+  private audioInspectionBusy = false;
 
   constructor(private readonly store: Store, private readonly exporter: Exporter,
     private readonly foregroundBusy: () => boolean = () => false,
     private readonly onCompleted?: (output: string) => void,
     private readonly onPriority?: () => void,
-    private readonly processDelivery?: DeliveryProcessor) {}
+    private readonly processDelivery?: DeliveryProcessor,
+    private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>) {}
 
   async open() {
     const index = await this.store.load();
@@ -163,17 +165,40 @@ export class ExportQueue {
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
   }
 
-  async inspectSeriesArtifact(jobId: string): Promise<SeriesArtifactInspection> {
+  async inspectSeriesArtifact(jobId: string, window?: DeliveryAudioWindow): Promise<SeriesArtifactInspection> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item?.series) throw new QueueCommandError('UNKNOWN_JOB');
-    const common = { jobId, state: item.state, outputPath: item.outputPath, series: item.series };
-    if (item.state !== 'completed') return { ...common, verification: 'not-completed' };
-    if (!item.sourceIdentity || (item.series.audioStem ? !item.stemMedia : !item.media)) return { ...common, verification: 'no-media-evidence' };
+    const common = { jobId, state: item.state, outputPath: item.outputPath, series: item.series, ...(window && { attempts: item.attempts }) };
+    const unknown = (reason: NonNullable<DeliveryAudioWindowEvidence['reason']>) => window
+      ? { audioWindow: { ...window, thresholdDbfs: -50 as const, status: 'unknown' as const, reason } } : {};
+    if (item.state !== 'completed') return { ...common, verification: 'not-completed', ...unknown('not-verified') };
+    if (!item.sourceIdentity || (item.series.audioStem ? !item.stemMedia : !item.media))
+      return { ...common, verification: 'no-media-evidence', ...unknown('not-verified') };
     const observed = await readDeliveryIdentity(item.outputPath).catch(() => null);
-    return sameTargetIdentity(item.sourceIdentity, observed)
-      ? { ...common, verification: 'verified', ...(item.series.audioStem ? { stemMedia: item.stemMedia } : { media: item.media }) }
-      : { ...common, verification: 'changed-or-unavailable' };
+    if (!sameTargetIdentity(item.sourceIdentity, observed))
+      return { ...common, verification: 'changed-or-unavailable', ...unknown('not-verified') };
+    const verified = { ...common, verification: 'verified' as const, ...(item.series.audioStem ? { stemMedia: item.stemMedia } : { media: item.media }) };
+    if (!window) return verified;
+    // Only ordinary native film artifacts with a recorded duration. Stems
+    // have a distinct clock/origin, so don't pretend a film window covers them.
+    if (!item.media || item.series.audioStem) return { ...verified, ...unknown('unavailable') };
+    if (window.endMs > item.media.durationMs) return { ...verified, ...unknown('outside-output') };
+    if (!item.media.audio) return { ...verified, audioWindow: { ...window, thresholdDbfs: -50, status: 'no-track' } };
+    if (!this.inspectAudioWindow || this.audioInspectionBusy) return { ...verified, ...unknown('unavailable') };
+    this.audioInspectionBusy = true;
+    let result: DeliveryAudioWindowEvidence | undefined;
+    try { result = await this.inspectAudioWindow(item.sourceIdentity.canonicalPath, window); }
+    catch { /* unavailable is not evidence of silence */ }
+    finally { this.audioInspectionBusy = false; }
+    await this.pending;
+    const current = find(this.index, jobId);
+    const after = await readDeliveryIdentity(item.outputPath).catch(() => null);
+    if (!current || current.state !== item.state || current.outputPath !== item.outputPath ||
+        current.attempts !== item.attempts || !sameTargetIdentity(item.sourceIdentity, current.sourceIdentity ?? null) ||
+        !sameTargetIdentity(item.sourceIdentity, after))
+      return { ...common, verification: 'changed-or-unavailable', ...unknown('not-verified') };
+    return { ...verified, ...(result ? { audioWindow: result } : unknown('unavailable')) };
   }
 
   async derive(request: Derivative) {

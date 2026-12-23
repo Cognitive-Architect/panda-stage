@@ -198,6 +198,7 @@ it('retains per-delivery handback receipts and only offers trace for the verifie
     jobId: crypto.randomUUID(), projectName, projectId: crypto.randomUUID(), revision: 0,
     capturedAt: '2026-12-20T00:00:00.000Z', dirty: false, outputPath: 'D:/' + projectName + '.mp4',
     state: 'completed', format: 'mp4', attempts: 1,
+    media: { width: 64, height: 36, fps: 24, durationMs: 250, video: 'h264', audio: 'aac', frames: 6, warnings: [] },
     series: { batchId, requestFingerprint: 'a'.repeat(64), projectRoot: 'D:/' + projectName + '.pandastage',
       sourceUpdatedAt: '2026-12-20T00:00:00.000Z', sourceSignature: 'b'.repeat(64), sequenceName: '正片',
       presetId: crypto.randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
@@ -216,6 +217,8 @@ it('retains per-delivery handback receipts and only offers trace for the verifie
     return SeriesDeliveryResponseSchema.parse({ ok: true, value: { jobId: row.jobId, state: row.state,
       outputPath: row.outputPath, series: row.series, verification: good ? 'verified' : 'changed-or-unavailable',
       ...(good && { media: { width: 64, height: 36, fps: 24, durationMs: 250, video: 'h264', audio: 'aac', frames: 6, warnings: [] } }),
+      ...(action.audioWindow && { attempts: row.attempts, audioWindow: { ...action.audioWindow, thresholdDbfs: -50,
+        status: 'below-threshold', sampleRate: 48000, sampleCount: 12000, peakDbfs: null } }),
       handback: { savedProject: { status: good ? 'missing' : 'frozen-version' },
         file: good ? 'original-verified' : 'missing', disposition: good ? 'local-master' : 'rough-cut',
         audioTrack: good ? 'recorded-present' : 'unknown', listening: 'unverified', unresolvedAnchors: 'not-certified' },
@@ -248,6 +251,12 @@ it('retains per-delivery handback receipts and only offers trace for the verifie
     expect(host.querySelector('[data-frozen-trace]')).toBeNull();
     expect(host.textContent).not.toContain('缺少原生工程');
     expect(host.textContent).toContain('影片文件缺失');
+    await act(async () => btn('核对最后一秒声音')[1]!.click());
+    expect(request).toHaveBeenLastCalledWith({ kind: 'inspect-artifact', jobId: rows[1]!.jobId,
+      audioWindow: { startMs: 0, endMs: 250 } });
+    expect(host.textContent).toContain('完整实测样本低于静音阈值');
+    expect(host.textContent).toContain('其他范围、内容及实际听感未核对');
+
   } finally {
     await act(async () => root.unmount());
     host.remove();

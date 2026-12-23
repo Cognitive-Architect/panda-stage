@@ -674,7 +674,7 @@ async function initialize(): Promise<void> {
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
       output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
-      deliveryProcessor(exportFileSystem, ffmpegAdapter));
+      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter));
     await queue.open();
     productionQueue = queue;
     seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>

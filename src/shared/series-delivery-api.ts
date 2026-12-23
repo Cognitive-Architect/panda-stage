@@ -77,6 +77,12 @@ export function missingOriginalSeriesDelivery(query: OriginalSeriesDeliveryQuery
     state: 'unknown', next: 'verify-first', reason, originalFileVerified: false };
 }
 
+export const MAX_DELIVERY_AUDIO_WINDOW_MS = 5000;
+export const DeliveryAudioWindowSchema = z.strictObject({
+  startMs: z.int().nonnegative().max(86400000), endMs: z.int().positive().max(86400000),
+}).refine(row => row.endMs > row.startMs && row.endMs - row.startMs <= MAX_DELIVERY_AUDIO_WINDOW_MS);
+export type DeliveryAudioWindow = z.infer<typeof DeliveryAudioWindowSchema>;
+
 export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   SeriesAudioDeliveryActionSchema,
   z.strictObject({ kind: z.literal('list-source'), root: Path }),
@@ -84,7 +90,7 @@ export const SeriesDeliveryActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('submit'), batch: SeriesDeliveryBatchSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: Id, offset: z.number().int().nonnegative().optional(),
     limit: z.number().int().min(1).max(100).optional() }),
-  z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id }),
+  z.strictObject({ kind: z.literal('inspect-artifact'), jobId: Id, audioWindow: DeliveryAudioWindowSchema.optional() }),
   z.strictObject({ kind: z.literal('retry-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('cancel-item'), jobId: Id, batchId: Id }),
   z.strictObject({ kind: z.literal('urgent-item'), jobId: Id, batchId: Id, urgent: z.boolean() }),

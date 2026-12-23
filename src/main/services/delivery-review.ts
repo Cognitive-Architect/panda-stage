@@ -1,5 +1,7 @@
 import type { Master, ReviewInterval, ReviewResult, ReviewWork } from '../../shared/export-review';
 import type { ProcessResult } from './FFmpegAdapter';
+import { DeliveryAudioWindowSchema, type DeliveryAudioWindow } from '../../shared/series-delivery-api';
+import type { DeliveryAudioWindowEvidence } from '../../shared/series-delivery-response';
 
 export class DeliveryError extends Error {}
 type Runner = (args: string[]) => Promise<ProcessResult>;
@@ -171,4 +173,38 @@ export async function processDelivery(run: Runner, work: ReviewWork, output: str
   }
   await check(run, previewArguments(previous, master, excerpts, output));
   return { ...changes, excerpts };
+}
+
+/** Bounded ordinary output-clock inspection of actually decoded samples. No
+ * downmix (opposite channels can cancel), synthetic padding or inferred tail. */
+export async function inspectDeliveryAudioWindow(run: Runner, inputPath: string, window: DeliveryAudioWindow): Promise<DeliveryAudioWindowEvidence> {
+  const range = DeliveryAudioWindowSchema.parse(window);
+  const common = { ...range, thresholdDbfs: -50 as const };
+  const unknown = { ...common, status: 'unknown' as const, reason: 'incomplete-coverage' as const };
+  const log = await check(run, [...capture, '-nostdin', '-protocol_whitelist', 'file', '-copyts', '-start_at_zero',
+    '-ss', sec(range.startMs), '-i', inputPath, '-map', '0:a:0', '-vn',
+    '-af', 'atrim=start=' + sec(range.startMs) + ':end=' + sec(range.endMs) +
+      ',ashowinfo,astats=metadata=0:reset=0:measure_perchannel=none:measure_overall=Peak_level+Number_of_samples',
+    '-f', 'null', '-']);
+  if (log.length >= 256000) return unknown;
+  const rows = Array.from(log.matchAll(/ashowinfo[^\n]*?n:(\d+)\s+pts:(-?\d+)\s+pts_time:([-\d.e+]+)[^\n]*?rate:(\d+)\s+nb_samples:(\d+)/gu),
+    row => ({ index: Number(row[1]), pts: Number(row[2]), time: Number(row[3]), rate: Number(row[4]), samples: Number(row[5]) }));
+  const rate = rows[0]?.rate;
+  if (!rate || !Number.isSafeInteger(rate) || rate > 384000) return unknown;
+  const begin = Math.ceil(range.startMs * rate / 1000);
+  const end = Math.ceil(range.endMs * rate / 1000);
+  let cursor = begin;
+  for (const [index, row] of rows.entries()) {
+    // Audio filters use sample clock. Validate that, continuous coverage,
+    // ordered complete rows, and integer sample counts before using astats.
+    if (row.index !== index || row.pts !== cursor || row.rate !== rate || row.samples <= 0 ||
+      !Number.isFinite(row.time) || Math.abs(row.time - row.pts / rate) > Math.max(0.000001, Math.abs(row.time) * 0.000005)) return unknown;
+    cursor += row.samples;
+  }
+  const stats = /Overall\s*\n[^\n]*Peak level dB:\s*(-inf|[-\d.]+)\s*\n[^\n]*Number of samples:\s*(\d+)/u.exec(log);
+  if (!stats || cursor !== end || Number(stats[2]) !== end - begin) return unknown;
+  const peak = stats[1] === '-inf' ? null : Number(stats[1]);
+  if (peak !== null && !Number.isFinite(peak)) return unknown;
+  return { ...common, status: peak !== null && peak >= -50 ? 'signal' : 'below-threshold',
+    sampleRate: rate, sampleCount: end - begin, peakDbfs: peak };
 }
