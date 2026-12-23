@@ -43,6 +43,7 @@ import {
 import {
   invertAffineMatrix,
   multiplyAffineMatrices,
+  projectAffinePoint,
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
 import type { FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instance-api';
@@ -142,6 +143,7 @@ interface SourcePathEntry {
 }
 
 interface PartCandidate {
+  readonly pivot: { readonly x: number; readonly y: number };
   readonly unit: FlaPartPreviewUnit;
   readonly isolatePath: readonly SourcePathEntry[];
 }
@@ -437,7 +439,10 @@ function makeCandidateCollection(
       fallbackReason = 'Part source provenance exceeds a bounded Main plan field.';
       return;
     }
-    if (!graphicInstances || canImportGraphicInstance(unit)) candidates.push({ unit, isolatePath: path });
+    if (!graphicInstances || canImportGraphicInstance(unit)) candidates.push({
+      unit, isolatePath: path,
+      pivot: projectAffinePoint(worldTransform, ('transformationPoint' in element ? element.transformationPoint : undefined) ?? { x: 0, y: 0 }),
+    });
   };
 
   const walk = (
@@ -3373,7 +3378,7 @@ export class FlaPartPreviewService {
           drawOrder: candidate.unit.drawOrder,
           graphicInstanceImportable: canImportGraphicInstance(candidate.unit),
           occurrencePath: candidate.unit.occurrencePath.map(step => step.sourceSymbolId ?? step.contextPath),
-          pivot: { x: candidate.unit.localTransform.tx, y: candidate.unit.localTransform.ty },
+          pivot: candidate.pivot,
           clipping: {
             masked: candidate.unit.maskDependencies.length > 0 || candidate.unit.layer.maskedBy !== null,
             maskCount: candidate.unit.maskDependencies.length,

@@ -1,7 +1,7 @@
 import { isGeometricParticleAppearance } from '../../../domain/models/particleEmitter';
 import { createStructuredWarpTexture } from '../../stage/pinWarpCanvas';
 import { StageHistoryImages, StageTemporalVisual } from '../../stage/StageRenderer';
-import { buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
+import { splitCharacterHistory, buildStageHistoryGroups, buildStageNestedGroup, type RenderModelAsset } from '../../../shared/stage/render-model';
 import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
 import { ParticleSprites } from '../../stage/ParticleSprites';
 import { wrapCompositionPartClips } from '../../stage/coverageMaskClip';
@@ -713,7 +713,7 @@ export function SelectableLayer({
   ) : null;
   const effectBounds = pinWarp ? visualBounds : structuredCanvas?.rect ?? visualBounds;
   const historyGroups = visual?.history?.length && historyAssets && images
-    ? buildStageHistoryGroups({ assets: historyAssets }, visual) : [];
+    ? splitCharacterHistory(buildStageHistoryGroups({ assets: historyAssets }, visual), onlyCharacterPartIds, hiddenCharacterPartIds) : [];
   const orderedHistory = Boolean(images && historyGroups.some(({ sample }) => sample.effectId &&
     effectStack?.some(entry => entry.id === sample.effectId)) && (visual?.compositionCrop || structuredVisual || completeVisualReady));
   const compositionContents = visual?.compositionCrop ? <Group clipX={visual.compositionCrop.x} clipY={visual.compositionCrop.y}

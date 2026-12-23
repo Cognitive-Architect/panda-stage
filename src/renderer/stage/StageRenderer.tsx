@@ -31,6 +31,7 @@ import {
 } from '../../domain';
 import {
   buildStageRenderModel,
+  splitCharacterHistory,
   type StageAssetUrlMap,
   type StageRenderPart,
   type StageRenderResource,
@@ -1266,7 +1267,7 @@ export function StageRenderer({
                       layerEffectPreview.layerId === charLayer.id ? layerEffectPreview.effects : charLayer.visualEffects}
                     effectStack={charLayer.visual.adjustedEffects ?? charLayer.effectStack}
                     sourceClip={charLayer.visual.compositionCrop}
-                    historyGroups={charLayer.historyGroups}
+                    historyGroups={splitCharacterHistory(charLayer.historyGroups, overlay.characterPartIds)}
                     evaluatedPinWarp={charLayer.pinWarp ?? null}
                     headGroup={charLayer.visual.headGroup}
                     images={imageState.images}
@@ -1344,7 +1345,7 @@ export function StageRenderer({
                     layerEffectPreview.layerId === layer.id ? layerEffectPreview.effects : layer.visualEffects}
                   effectStack={layer.visual.adjustedEffects ?? layer.effectStack}
                   sourceClip={layer.visual.compositionCrop}
-                  historyGroups={layer.historyGroups}
+                  historyGroups={hiddenPartIds ? splitCharacterHistory(layer.historyGroups, undefined, hiddenPartIds) : layer.historyGroups}
                   evaluatedPinWarp={layer.pinWarp ?? null}
                   headGroup={layer.visual.headGroup}
                   images={imageState.images}

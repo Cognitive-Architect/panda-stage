@@ -359,6 +359,11 @@
   gap: var(--ui-space-1);
 }
 
+.fla-character-import-place {
+  grid-column: 2;
+  justify-self: start;
+}
+
 .fla-character-import-pose-check {
   width: 14px;
   height: 14px;

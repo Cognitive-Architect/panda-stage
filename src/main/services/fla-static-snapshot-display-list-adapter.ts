@@ -1059,8 +1059,10 @@ function parseDisplayElements(
     if (!libraryItemName) {
       return fail('RENDER_FAILED', `${child.name} is missing libraryItemName`);
     }
+    const transformationPoint = readDirectTransformationPoint(child);
     if (child.name === 'DOMBitmapInstance') {
       children.push({
+        ...(transformationPoint ? { transformationPoint } : {}),
         kind: 'bitmap',
         libraryItemName,
         sourceAddress: `${context.scope}/${path}`,
@@ -1099,6 +1101,7 @@ function parseDisplayElements(
     const projection3D = readInstanceProjection(child, context, localTransform ?? FLA_DISPLAY_LIST_IDENTITY_MATRIX);
     children.push({
       kind: 'symbol',
+      ...(transformationPoint ? { transformationPoint } : {}),
       libraryItemName: resolvedName,
       symbolType,
       ...(projection3D !== undefined ? { projection3D } : {}),
