@@ -35,3 +35,14 @@ export const EditorialRevealSchema = z.strictObject({
 });
 export type EditorialReveal = z.infer<typeof EditorialRevealSchema>;
 export type RevealPoint = z.infer<typeof RevealPointSchema>;
+
+/** Explicit correspondence: only the order of these two dedicated effect cues. */
+export const EditorialRevealOrderSelectionSchema = z.strictObject({
+  sourceSequenceId: IdSchema,
+  mappings: z.tuple([
+    z.strictObject({ sourceClueId: IdSchema, targetClueId: IdSchema }),
+    z.strictObject({ sourceClueId: IdSchema, targetClueId: IdSchema }),
+  ]),
+}).refine(({ mappings: [a, b] }) => a.sourceClueId !== b.sourceClueId && a.targetClueId !== b.targetClueId,
+  '请选择两条不同的来源线索及两条不同的目标线索。');
+export type EditorialRevealOrderSelection = z.infer<typeof EditorialRevealOrderSelectionSchema>;

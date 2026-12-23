@@ -16,7 +16,7 @@ import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
-import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
+import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
 import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../domain/services/DialogueVoiceSplice';
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
@@ -722,6 +722,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (action.kind === 'save') {
         editorProjectStore.updateProject(saveEditorialReveal(current.project, sequenceId, action.clue), '记录线索知情与揭晓');
         return outcome(current.revision, { clueId: action.clue.id });
+      }
+      if (action.kind === 'order-plan' || action.kind === 'order-apply') {
+        const plan = action.kind === 'order-plan' ? planEditorialRevealOrder(current.project, sequenceId, action.selection) :
+          applyEditorialRevealOrder(current.project, sequenceId, action.selection, action.expectedPlanDigest);
+        const { project, ...receipt } = plan;
+        if (action.kind === 'order-plan') {
+          const point = inspectEditorialReveal(project, sequenceId, receipt.rows[0]!.targetClueId).target;
+          const previewed = !!action.previewInEditor && !!point && previewDraft({ ...project, activeEditorialSequenceId: sequenceId }, point.shotId, 'project',
+            { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: Math.max(0, point.atMs - 600) });
+          return { ok: true, data: { ...receipt, previewed, revision: current.revision } };
+        }
+        if (plan.changed) editorProjectStore.updateProject(project, '只借两处独立音效揭晓顺序');
+        return outcome(current.revision, receipt);
       }
       if (action.kind === 'move-visual') {
         const visual = moveEditorialRevealVisual(current.project, sequenceId, action.clueId, action.evidenceId, action.audienceTargetMs);

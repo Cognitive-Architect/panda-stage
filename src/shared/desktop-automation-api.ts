@@ -13,7 +13,7 @@ import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema, EditorialTransitionReceiptSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
 import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema } from '../domain/models/museAdaptation';
-import { EditorialRevealSchema } from '../domain/models/editorialReveal';
+import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
@@ -1025,6 +1025,8 @@ const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial
     z.strictObject({ kind: z.literal('list') }),
     z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional(), evidenceId: z.uuid().optional() }).refine(row => !row.audition || !row.evidenceId),
     z.strictObject({ kind: z.literal('save'), clue: EditorialRevealSchema }),
+    z.strictObject({ kind: z.literal('order-plan'), selection: EditorialRevealOrderSelectionSchema, previewInEditor: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('order-apply'), selection: EditorialRevealOrderSelectionSchema, expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
     z.strictObject({ kind: z.literal('move'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema, standaloneSoundClipId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('move-visual'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema,
       evidenceId: z.uuid(), previewOnly: z.literal(true).optional() }),

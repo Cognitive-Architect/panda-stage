@@ -272,3 +272,72 @@ it('links a saved original clue and resolves five explicitly marked channels on 
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
   } finally { editorProjectStore.clear(); }
 });
+
+it('borrows only the order of two explicitly selected scheduled reveal effects, preserving source and all other target content', async () => {
+  const { planEditorialRevealOrder } = await import('../../../src/domain/services/EditorialRevealService');
+  const base = buildProject();
+  const sourceId = randomUUID(), targetId = randomUUID(), a = randomUUID(), b = randomUUID(), c = randomUUID(), d = randomUUID();
+  const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const assetId = randomUUID();
+  let project = ProjectSchema.parse({ ...base, assets: [...base.assets, { id: assetId, name:'效果', kind:'audio',
+    relativePath:'assets/effect.wav', mimeType:'audio/wav', durationMs:4000 }], shots: base.shots.map(shot => ({...shot, durationMs:4000,
+      camera:{mode:'manual',keys:[{timeMs:0,centerX:500,centerY:300,zoom:1.6,rotationDeg:0,interpolationToNext:'linear'}]},
+      audioClips:[{id:randomUUID(),assetId,name:'原戏独立录音',role:'sfx',startMs:3200,endMs:3400,offsetMs:0,volume:0.8}]})) });
+  const makeSequence = (id:string, name:string, clues:string[], clips:string[], times:number[]) => {
+    const occurrence = randomUUID();
+    project = saveEditorialSequence(project,{id,name,occurrences:[{id:occurrence,shotId:IDS.shot,sourceInMs:0,sourceOutMs:4000}],
+      audioMix:{clips:clips.map((clipId,i)=>({id:clipId,assetId,name:'效果 '+i,bus:'effects' as const,
+        startMs:times[i]!,endMs:times[i]!+200,offsetMs:i*50,gain:1}))}});
+    for (const [i,clueId] of clues.entries()) project = saveEditorialReveal(project,id,{id:clueId,name:'线索 '+i,
+      happens:{kind:'frame',shotId:IDS.shot,occurrenceId:occurrence,sourceTimeMs:100},audienceTargetMs:times[i]!,
+      evidence:[{id:randomUUID(),at:{kind:'mix-audio',clipId:clips[i]!},channel:'sound',disposition:'review',note:'独立音效'}],
+      knowledge:[],reactions:[]});
+  };
+  makeSequence(sourceId,'旧版',[a,b],ids.slice(0,2),[500,1000]);
+  makeSequence(targetId,'新戏',[c,d],ids.slice(2),[2500,1500]);
+  const input={sourceSequenceId:sourceId,mappings:[{sourceClueId:a,targetClueId:c},{sourceClueId:b,targetClueId:d}] as const};
+  const original=project;
+  const trial=planEditorialRevealOrder(project,targetId,input);
+  expect(trial.changed).toBe(true);
+  expect(trial.rows.map(row=>[row.sourceTimeMs,row.beforeMs,row.afterMs])).toEqual([[500,2500,1500],[1000,1500,2500]]);
+  expect(trial.project.shots).toEqual(project.shots);
+  const untouched = (value: typeof project) => resolveEditorialAudioMix(editorialView(value,targetId))!.clips.filter(row=>!ids.slice(2).includes(row.id));
+  expect(untouched(trial.project)).toEqual(untouched(project));
+  expect(untouched(project)).toHaveLength(1);
+
+  expect(trial.project.editorialSequences!.find(row=>row.id===sourceId)).toEqual(project.editorialSequences!.find(row=>row.id===sourceId));
+  expect(project).toBe(original);
+  const reopened=await saveAndReopenProject(trial.project);
+  const target=reopened.editorialSequences!.find(row=>row.id===targetId)!;
+  expect(target.audioMix?.clips?.map(row=>[row.id,row.startMs,row.endMs,row.offsetMs])).toEqual([
+    [ids[2],1500,1700,0],[ids[3],2500,2700,50]]);
+  expect(inspectEditorialReveal(reopened,targetId,c).target?.atMs).toBe(1500);
+  expect(inspectEditorialReveal(reopened,targetId,d).target?.atMs).toBe(2500);
+  expect(planEditorialRevealOrder(reopened,targetId,input).changed).toBe(false);
+  const targetBefore = project.editorialSequences!.find(row=>row.id===targetId)!;
+  const collision = saveEditorialSequence(project,{...targetBefore,audioMix:{...targetBefore.audioMix,clips:[
+    ...targetBefore.audioMix!.clips!,{id:randomUUID(),assetId,name:'其他效果',bus:'effects',startMs:1550,endMs:1600,offsetMs:0,gain:1}]}});
+  expect(()=>planEditorialRevealOrder(collision,targetId,input)).toThrow('重叠');
+  const shared = saveEditorialReveal(project,targetId,{...targetBefore.reveals![0]!,knowledge:[{kind:'narrator',
+    at:{kind:'mix-audio',clipId:ids[2]!}}]});
+  expect(()=>planEditorialRevealOrder(shared,targetId,input)).toThrow('同时是其他事实');
+  editorProjectStore.open('reveal-order.pandastage',project);
+  try {
+    const snapshot=editorProjectStore.getSnapshot()!;
+    const sessionId=randomUUID(),session={sessionId,projectId:project.id,instanceId:editorProjectStore.getProjectInstanceId()!};
+    const run=(action:object,expectedRevision=editorProjectStore.getSnapshot()!.revision)=>executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId,requestId:randomUUID(),appVersion:'test',deadlineMs:Date.now()+5000,
+      command:{name:'editorial.reveal',session,expectedRevision,sequenceId:targetId,action}
+    }), (draft,_shot,mode,geometry)=>mode==='project' && draft.activeEditorialSequenceId===targetId && geometry?.startTimeMs===900);
+    expect(run({kind:'order-plan',selection:input,previewInEditor:true})).toMatchObject({ok:true,data:{previewed:true,planDigest:trial.planDigest,rows:trial.rows}});
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(run({kind:'order-apply',selection:input,expectedPlanDigest:'f'.repeat(64)})).toMatchObject({ok:false});
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(run({kind:'order-apply',selection:input,expectedPlanDigest:trial.planDigest},snapshot.revision+1)).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(run({kind:'order-apply',selection:input,expectedPlanDigest:trial.planDigest})).toMatchObject({ok:true});
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences!.find(row=>row.id===targetId)).toEqual(target);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
+  } finally {editorProjectStore.clear();}
+
+});

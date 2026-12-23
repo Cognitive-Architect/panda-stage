@@ -6,7 +6,10 @@ import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-
 import { shotTakeOverrides } from './RehearsalChanges';
 import { occurrenceId } from '../composition-audio-occurrences';
 import { effectDriverTime } from '../models/effectCue';
-import { EditorialRevealSchema, type EditorialReveal, type RevealPoint } from '../models/editorialReveal';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema, type EditorialReveal, type RevealPoint } from '../models/editorialReveal';
 import type { Project } from '../models/project';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { gainEnvelopeAt, resolveEditorialAudioMix, type EditorialMixClip } from '../selectors/editorialMix';
@@ -212,6 +215,66 @@ export function moveEditorialRevealSound(project: Project, sequenceId: string, c
   if (newLocation.status !== 'located' || newLocation.location.atMs !== audienceTargetMs)
     throw new Error('目标音效不能在所选点进入正式混音；旧方案保留。');
   return { project: next, affected: inspectEditorialReveal(next, sequenceId, clueId).reactions };
+}
+
+/**
+ * Reuse only the scheduled order of two explicitly picked dedicated audio
+ * reveal cues from another sequence in this project, never its timing/media.
+ */
+export function planEditorialRevealOrder(project: Project, sequenceId: string, raw: unknown) {
+  const input = EditorialRevealOrderSelectionSchema.parse(raw);
+  if (input.sourceSequenceId === sequenceId) throw new Error('请选择当前工程的另一条来源作品序列。');
+  function dedicated(id: string, clueId: string) {
+    const report = inspectEditorialReveal(project, id, clueId);
+    const [evidence] = report.evidence;
+    if (report.evidence.length !== 1 || !evidence || evidence.disposition !== 'review' || evidence.channel !== 'sound' ||
+        evidence.at.kind !== 'mix-audio' || evidence.resolution.status !== 'located' ||
+        evidence.resolution.location.atMs !== report.target?.atMs)
+      throw new Error('仅支持有唯一明确作品音效依据且调度与计划一致的线索；不推断画面、对白或其他揭晓顺序。');
+    const clip = editorialSequence(project, id)!.audioMix?.clips?.find(row => row.id === (evidence.at.kind === 'mix-audio' ? evidence.at.clipId : ''));
+    if (!clip) throw new Error('独立音效已缺失。');
+    // The existing native move checks shared evidence, fades, external tracks,
+    // the source range and actual mix scheduling even at an unchanged time.
+    moveEditorialRevealSound(project, id, clueId, clip.id, clip.startMs);
+    return { clue: report.clue, clip, atMs: evidence.resolution.location.atMs };
+  }
+  const mapped = input.mappings.map(row => ({ source: dedicated(input.sourceSequenceId, row.sourceClueId),
+    target: dedicated(sequenceId, row.targetClueId) })).sort((a, b) => a.source.atMs - b.source.atMs);
+  const [first, second] = mapped;
+  if (!first || !second || first.source.atMs === second.source.atMs || first.target.atMs === second.target.atMs ||
+      first.source.clip.id === second.source.clip.id || first.target.clip.id === second.target.clip.id)
+    throw new Error('两条线索必须有不同的独立音效及明确先后。');
+  const slots = mapped.map(row => row.target.atMs).sort((a,b) => a-b);
+  const rows = mapped.map((row, i) => ({ sourceClueId: row.source.clue.id, sourceName: row.source.clue.name, sourceTimeMs: row.source.atMs,
+    targetClueId: row.target.clue.id, targetName: row.target.clue.name, clipId: row.target.clip.id,
+    beforeMs: row.target.atMs, afterMs: slots[i]! }));
+  const changed = rows.some(row => row.beforeMs !== row.afterMs);
+  const targetMix = resolveEditorialAudioMix(editorialView(project, sequenceId))!;
+  const chosenIds = new Set(rows.map(row => row.clipId));
+  const untouched = (mix: typeof targetMix) => mix.clips.filter(clip => !chosenIds.has(clip.mixSourceClipId ?? clip.id))
+    .sort((a,b) => a.id.localeCompare(b.id));
+  let draft = project;
+  if (changed) {
+    for (const row of rows) draft = moveEditorialRevealSound(draft, sequenceId, row.targetClueId, row.clipId, row.afterMs).project;
+    const actual = resolveEditorialAudioMix(editorialView(draft, sequenceId))!;
+    if (stableReceiptJson(untouched(actual)) !== stableReceiptJson(untouched(targetMix)) ||
+        stableReceiptJson(actual.mutedNativeClipIds) !== stableReceiptJson(targetMix.mutedNativeClipIds))
+      throw new Error('换序会改变其他录音的正式混音，旧方案保留。');
+    for (const row of rows) {
+      const moved = actual.clips.find(clip => clip.id === row.clipId);
+      if (!moved || actual.clips.some(clip => clip.id !== row.clipId && clip.bus === 'effects' &&
+          clip.startMs < moved.endMs && moved.startMs < clip.endMs))
+        throw new Error('换序后的独立音效会与其他音效重叠，旧方案保留。');
+    }
+  }
+  const planDigest = bytesToHex(sha256(stableReceiptJson([project.id, sequenceId, input.sourceSequenceId, mapped, rows, targetMix])));
+  return { project: draft, changed, rows, planDigest, coverage: 'dedicated-scheduled-sound-order-only' as const };
+}
+
+export function applyEditorialRevealOrder(project: Project, sequenceId: string, raw: unknown, expectedPlanDigest: string) {
+  const plan = planEditorialRevealOrder(project, sequenceId, raw);
+  if (plan.planDigest !== expectedPlanDigest) throw new Error('来源、目标或调度已变化，请重新核对揭晓顺序。');
+  return plan;
 }
 
 /**

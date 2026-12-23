@@ -1,14 +1,75 @@
 import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import { useContext, useState } from 'react';
-import type { EditorialReveal, RevealPoint } from '../../../domain/models/editorialReveal';
+import type { EditorialReveal, EditorialRevealOrderSelection, RevealPoint } from '../../../domain/models/editorialReveal';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
+import { applyEditorialRevealOrder, planEditorialRevealOrder, inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal, type RevealLocation } from '../../../domain/services/EditorialRevealService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
 const KNOWLEDGE = { saw: '看见', heard: '听见', misread: '误会', pretends: '装不知', unaware: '不知情（此处）' } as const;
 type CharacterState = keyof typeof KNOWLEDGE;
 const orderLabel: Record<string, string> = { 'audience-earlier': '观众先知', simultaneous: '同时', 'audience-later': '观众后知' };
+
+function RevealOrderControls({ snapshot, sequenceId }: { snapshot: EditorProjectSnapshot; sequenceId: string }) {
+  const { project } = snapshot;
+  const preview = useContext(GenesisScriptContext);
+  const alternatives = (project.editorialSequences ?? []).filter(row => row.id !== sequenceId && (row.reveals?.length ?? 0) >= 2);
+  const target = project.editorialSequences?.find(row => row.id === sequenceId);
+  const [sourceId, setSourceId] = useState('');
+  const [mapping, setMapping] = useState<EditorialRevealOrderSelection['mappings']>([
+    { sourceClueId: '', targetClueId: '' }, { sourceClueId: '', targetClueId: '' },
+  ]);
+  const [planned, setPlanned] = useState<{ result: ReturnType<typeof planEditorialRevealOrder>; snapshot: EditorProjectSnapshot }>();
+  const [message, setMessage] = useState('');
+  const source = alternatives.find(row => row.id === sourceId);
+  const fresh = planned?.snapshot === snapshot ? planned.result : undefined;
+  const selection = { sourceSequenceId: sourceId, mappings: mapping };
+  const valid = !!source && mapping.every(row => row.sourceClueId && row.targetClueId) &&
+    mapping[0].sourceClueId !== mapping[1].sourceClueId && mapping[0].targetClueId !== mapping[1].targetClueId;
+  if (!alternatives.length || (target?.reveals?.length ?? 0) < 2) return null;
+  const update = (index: number, key: 'sourceClueId' | 'targetClueId', value: string) => {
+    setMapping(old => index === 0 ? [{ ...old[0], [key]: value }, old[1]] : [old[0], { ...old[1], [key]: value }]);
+    setPlanned(undefined); setMessage('');
+  };
+  const run = (apply: boolean) => {
+    try {
+      if (editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已变化，请重新核对。');
+      if (apply) {
+        if (!fresh?.changed) throw Error('请先核对当前换序。');
+        const next = applyEditorialRevealOrder(project, sequenceId, selection, fresh.planDigest);
+        editorProjectStore.updateProject(next.project, '只借两处独立音效揭晓顺序');
+        setPlanned(undefined); setMessage('已采用顺序；可用撤销退回。');
+      } else {
+        setPlanned({ result: planEditorialRevealOrder(project, sequenceId, selection), snapshot });
+        setMessage('');
+      }
+    } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)); }
+  };
+  return <details><summary>只借两处独立音效揭晓顺序</summary>
+    <label>当前工程来源序列<select value={sourceId} onChange={event => {
+      setSourceId(event.target.value); setMapping([{ sourceClueId:'', targetClueId:'' }, { sourceClueId:'', targetClueId:'' }]);
+      setPlanned(undefined); setMessage('');
+    }}><option value="">明确选来源</option>{alternatives.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+    {source && mapping.map((row, index) => <div key={index}>
+      <label>来源线索 {index + 1}<select value={row.sourceClueId} onChange={event => update(index,'sourceClueId',event.target.value)}>
+        <option value="">选择来源</option>{source.reveals?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <label>新戏线索 {index + 1}<select value={row.targetClueId} onChange={event => update(index,'targetClueId',event.target.value)}>
+        <option value="">选择对应目标</option>{target?.reveals?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+    </div>)}
+    <button type="button" disabled={!valid} onClick={() => run(false)}>核对换序</button>
+    {fresh && <><p>仅核对已标独立音效调度；不借旧音频、时距、画面或默认风格。</p>
+      {fresh.rows.map(row => <p key={row.targetClueId}>{row.sourceName} {row.sourceTimeMs}ms → {row.targetName} {row.beforeMs} → {row.afterMs}ms</p>)}
+      <button type="button" disabled={!preview} onClick={() => {
+        const at = inspectEditorialReveal(fresh.project, sequenceId, fresh.rows[0]!.targetClueId).target;
+        if (!at || !preview?.preview(editorialView(fresh.project, sequenceId), at.shotId, 'project',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: Math.max(0, at.atMs - 600) })) setMessage('无法试播，先关闭现有试播。');
+      }}>试听换序</button>
+      <button type="button" disabled={!fresh.changed} onClick={() => run(true)}>采用换序</button>
+      <button type="button" onClick={() => setPlanned(undefined)}>取消换序</button>
+    </>}
+    {message && <p role="status">{message}</p>}
+  </details>;
+}
 
 export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: EditorProjectSnapshot; sequenceId: string }) {
   const { project } = snapshot;
@@ -65,6 +126,7 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     </button> : <span>无法核对：{resolution.reason}</span>;
   return <details>
     <summary>线索：人物知情与观众揭晓</summary>
+    <RevealOrderControls snapshot={snapshot} sequenceId={sequenceId} />
     <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。移动计划不会改动画面。独立显示可另行试演；显示开关不证明观众能看见，请看片核对。</p>
     <label>线索<select value={clue?.id ?? ''} onChange={event => {
       const match = sequence?.reveals?.find(row => row.id === event.target.value);
