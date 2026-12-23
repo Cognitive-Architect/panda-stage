@@ -45,8 +45,13 @@ if (process.env.FAIL_TEST_CHECK === '1') process.exitCode=1;
   const commands = (): string[][] => readFileSync(join(dir,'commands.log'),'utf8').trim().split('\n').map(line => JSON.parse(line));
   const run = (action: string[], env: Record<string,string> = {}) => {
     write('commands.log', '');
+    // Windows environment names are case-insensitive. Remove inherited
+    // NPM_EXECPATH before installing the fixture manager; otherwise Node's
+    // child-process env sorting can keep the real pnpm instead of this one.
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      !['npm_execpath', 'ci_no_cache', ...Object.keys(env).map(name => name.toLowerCase())].includes(key.toLowerCase())));
     execFileSync(process.execPath, [join(dir,'scripts/ci-local.cjs'), ...action], { cwd:dir,
-      env:{...process.env, npm_execpath:join(dir,'fake-pnpm.cjs'), CI_NO_CACHE:'0', ...env}, stdio:'pipe' });
+      env:{...inherited, npm_execpath:join(dir,'fake-pnpm.cjs'), CI_NO_CACHE:'0', ...env}, stdio:'pipe' });
     return commands();
   };
   return { dir, write, run, commands, close: () => rmSync(dir, {recursive:true,force:true}) };

@@ -219,7 +219,7 @@ export async function decodeImageFileToRgba(filePath: string): Promise<RgbaImage
     }
   }
   try {
-    const electron = await import('electron');
+    const electron = process.versions.electron ? await import('electron') : undefined;
     if (electron?.nativeImage) {
       const img = electron.nativeImage.createFromBuffer(bytes);
       if (!img.isEmpty()) {

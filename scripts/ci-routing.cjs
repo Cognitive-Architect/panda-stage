@@ -17,13 +17,17 @@ function resolveCommit(requested) {
   try { return git(['rev-parse', '--verify', '--end-of-options', `${requested}^{commit}`]); } catch { return null; }
 }
 
-function comparisonBase(head, requested) {
-  const base = resolveCommit(requested);
+function containedCommit(head, base) {
   if (!base) return null;
+  if (base === head) return base;
   try {
     execFileSync('git', ['merge-base', '--is-ancestor', base, head], { cwd: root, stdio: 'ignore' });
     return base;
   } catch { return null; }
+}
+
+function comparisonBase(head, requested) {
+  return containedCommit(head, resolveCommit(requested));
 }
 
 function diagnosticBase(head) {
@@ -77,10 +81,11 @@ function feedbackKind(files) {
 }
 
 function validationPlan({ head, requested, event, draft, local, force, expectedHead }) {
-  const base = comparisonBase(head, requested);
+  const resolvedBase = resolveCommit(requested);
+  const base = containedCommit(head, resolvedBase);
   const diffBase = base || diagnosticBase(head);
   const mode = local ? 'L1' : event === 'pull_request' && draft && !force ? 'L2' : 'L3';
-  if (expectedHead && (!comparisonBase(head, expectedHead) || (resolveCommit(requested) && !base))) throw Error('Checked-out candidate does not contain the declared PR head and base');
+  if (expectedHead && ((expectedHead !== head && !comparisonBase(head, expectedHead)) || (resolvedBase && !base))) throw Error('Checked-out candidate does not contain the declared PR head and base');
   const files = local ? workingFiles(diffBase) : changedFiles(diffBase, head);
   const full = force || event === 'workflow_dispatch' || event === 'push' || event === 'merge_group' || !base;
   const kind = full ? 'full' : feedbackKind(files);

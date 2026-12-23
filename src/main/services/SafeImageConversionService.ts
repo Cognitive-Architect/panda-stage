@@ -215,8 +215,11 @@ export async function convertImageToDerivedPng(
   if (format === 'svg') {
     const rawSvg = await readFile(sourcePath, 'utf8');
     const validated = sanitizeAndValidateSvg(rawSvg);
+    // In Node, the npm electron package resolves/downloads an executable;
+    // nativeImage only exists in a running Electron runtime. Keep the existing
+    // headless fallback without importing the installer.
     try {
-      const electron = await import('electron');
+      const electron = process.versions.electron ? await import('electron') : undefined;
       if (electron?.nativeImage) {
         const dataUrl = `data:image/svg+xml;base64,${Buffer.from(validated.sanitizedSvg, 'utf8').toString('base64')}`;
         const img = electron.nativeImage.createFromDataURL(dataUrl);
@@ -247,7 +250,7 @@ export async function convertImageToDerivedPng(
     throw new UnsafeImageConversionError(`WebP dimensions exceed ${MAX_SAFE_CONVERTED_IMAGE_DIM}px safety limit.`);
   }
   try {
-    const electron = await import('electron');
+    const electron = process.versions.electron ? await import('electron') : undefined;
     if (electron?.nativeImage) {
       const img = electron.nativeImage.createFromBuffer(rawBytes);
       if (!img.isEmpty()) {
@@ -264,7 +267,7 @@ export async function convertImageToDerivedPng(
   }
   let isPackaged: boolean;
   try {
-    const electron = await import('electron');
+    const electron = process.versions.electron ? await import('electron') : undefined;
     isPackaged = Boolean(electron?.app?.isPackaged);
   } catch {
     isPackaged = false;

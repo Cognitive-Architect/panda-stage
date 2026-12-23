@@ -61,23 +61,32 @@ it('never drops cancelled source changes, even when the next commit is docs-only
     mkdirSync(join(dir, 'src')); writeFileSync(join(dir, 'src/save.ts'), 'export const saved = true;\n');
     git('add', '.'); git('commit', '-m', 'B cancelled'); const b = git('rev-parse', 'HEAD');
     writeFileSync(join(dir, 'README.md'), '# C\n'); git('commit', '-am', 'C docs');
-    const scope = (base: string, event = 'pull_request', draft = 'true') => {
-      const output = join(dir, 'output.txt'); writeFileSync(output, '');
-      execFileSync(process.execPath, [join(dir, 'scripts/ci-routing.cjs'), 'scope'], { cwd: dir, env: {
-        ...process.env, BASE_SHA: base, HEAD_SHA: git('rev-parse', 'HEAD'), CI_EVENT: event, PR_DRAFT: draft, EXPECTED_PR_HEAD: event === 'pull_request' ? git('rev-parse', 'HEAD') : '', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '',
-      } });
-      return readFileSync(output, 'utf8');
-    };
-    expect(scope(a)).toContain('docs_only=false');
+    let head = git('rev-parse', 'HEAD');
+    // Exercise the actual exported production routing seam against the real
+    // history without relaunching Node for each assertion on Windows.
+    const { validationPlan } = require(join(dir, 'scripts/ci-routing.cjs'));
+    const scope = (base: string, event = 'pull_request', draft = true) => validationPlan({
+      head, requested: base, event, draft, expectedHead: event === 'pull_request' ? head : '',
+    });
+    expect(scope(a).docsOnly).toBe(false);
     for (const base of ['', '0000000000000000000000000000000000000000', 'invalid']) {
-      expect(scope(base)).toContain('docs_only=false');
+      expect(scope(base).docsOnly).toBe(false);
     }
-    expect(scope(b)).toContain('docs_only=true');
-    expect(scope(b, 'workflow_dispatch')).toContain('docs_only=false');
-    expect(scope(b, 'push')).toContain('docs_only=false');
-    expect(scope(a, 'pull_request', 'false')).toContain('mode=L3');
+    expect(scope(b).docsOnly).toBe(true);
+    expect(scope(b, 'workflow_dispatch').docsOnly).toBe(false);
+    expect(scope(b, 'push').docsOnly).toBe(false);
+    expect(scope(a, 'pull_request', false).mode).toBe('L3');
     mkdirSync(join(dir, 'docs')); git('mv', 'src/save.ts', 'docs/renamed.md'); git('commit', '-m', 'move');
-    expect(scope(b)).toContain('docs_only=false');
+    head = git('rev-parse', 'HEAD');
+    expect(scope(b).docsOnly).toBe(false);
+
+    // One actual CLI invocation covers the workflow output integration.
+    const output = join(dir, 'output.txt');
+    execFileSync(process.execPath, [join(dir, 'scripts/ci-routing.cjs'), 'scope'], { cwd: dir, env: {
+      ...process.env, BASE_SHA: b, HEAD_SHA: head, CI_EVENT: 'pull_request', PR_DRAFT: 'true',
+      EXPECTED_PR_HEAD: head, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '',
+    } });
+    expect(readFileSync(output, 'utf8')).toContain('docs_only=false');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
