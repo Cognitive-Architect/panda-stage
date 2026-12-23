@@ -277,7 +277,7 @@ it('borrows only the order of two explicitly selected scheduled reveal effects, 
   const { planEditorialRevealOrder } = await import('../../../src/domain/services/EditorialRevealService');
   const base = buildProject();
   const sourceId = randomUUID(), targetId = randomUUID(), a = randomUUID(), b = randomUUID(), c = randomUUID(), d = randomUUID();
-  const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const ids: string[] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
   const assetId = randomUUID();
   let project = ProjectSchema.parse({ ...base, assets: [...base.assets, { id: assetId, name:'效果', kind:'audio',
     relativePath:'assets/effect.wav', mimeType:'audio/wav', durationMs:4000 }], shots: base.shots.map(shot => ({...shot, durationMs:4000,
