@@ -24,7 +24,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import { seriesEpisodeScriptDefaults, planSeriesEpisode, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
-import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
+import { collectProjectResourceClosure, projectShotAssetClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
 import { HashService } from './HashService';
 import { selectedSourceVersion } from './selected-source-version';
 import type { Asset } from '../../domain/models/asset';
@@ -995,7 +995,7 @@ export class SeriesProductionService {
     action: Extract<SeriesBatchAction, { kind: 'prepare-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
     if (action.shareMetadata !== true || action.assetIds.length > 32 || new Set(action.assetIds).size !== action.assetIds.length)
       throw new Error('只允许明确选择要共享的有限元数据。');
-    const portablePacket = await this.withOriginalEpisode(journal, action, async (project, _row, root) => {
+    const portablePacket = await this.withOriginalEpisode(journal, action, async (project, row, root) => {
       const template = project.seriesTemplate!;
       const assets = [];
       for (const assetId of action.assetIds) {
@@ -1006,7 +1006,17 @@ export class SeriesProductionService {
       }
       return PortableEpisodeCheckPacketSchema.parse({ version: 1, packetId: randomUUID(), projectId: project.id,
         episodeId: action.episodeId, seriesId: template.spec.seriesId, templateId: template.spec.templateId,
-        templateVersionId: template.spec.versionId, savedManifest: digest(project), assets });
+        templateVersionId: template.spec.versionId, savedManifest: digest(project), assets,
+        ...(action.shareOperation && { operation: { operationId: row.attempt.operationId, state: row.state, authority: 'recorded-only' } }),
+        ...(action.shotIds && { shots: action.shotIds.map(shotId => {
+          const shot = project.shots.find(item => item.id === shotId);
+          if (!shot) throw new Error('所选镜头不属于原分集保存版。');
+          const closure = projectShotAssetClosure(project, shotId)!;
+          return { shotId, digest: digest(shot), assetIds: action.assetIds.filter(id => closure.assetIds.has(id)),
+            dependencyIssueCount: closure.issueCount,
+            dependencyScope: 'selected-assets-only' };
+        }) }),
+      });
     });
     return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], portablePacket };
   }
@@ -1014,33 +1024,76 @@ export class SeriesProductionService {
   private async inspectPortableEpisode(action: Extract<SeriesBatchAction, { kind: 'inspect-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
     const packet = PortableEpisodeCheckPacketSchema.parse(action.packet);
     const denied = () => new Error('请明确选择接收设备上同一原生分集的安全本机目录。');
-    if (!path.isAbsolute(action.projectRoot)) throw denied();
-    const root = await productionRoot(action.projectRoot).catch(() => null);
-    const info = await lstat(action.projectRoot).catch(() => null);
-    if (!root || portablePathKey(root) !== portablePathKey(action.projectRoot) || !info?.isDirectory() || info.isSymbolicLink()) throw denied();
-    const file = path.join(root, PROJECT_FILE_NAME);
-    const fileIdentity = await productionOutputIdentity(file);
-    const portableCheck = await this.projects.withSavedSnapshot(root, async ({ project }) => {
+    const pin = async (selectedRoot: string) => {
+      if (!path.isAbsolute(selectedRoot)) throw denied();
+      const root = await productionRoot(selectedRoot).catch(() => null);
+      const info = await lstat(selectedRoot).catch(() => null);
+      if (!root || portablePathKey(root) !== portablePathKey(selectedRoot) || !info?.isDirectory() || info.isSymbolicLink()) throw denied();
+      const file = path.join(root, PROJECT_FILE_NAME);
+      return { root, file, identity: await productionOutputIdentity(file) };
+    };
+    const local = await pin(action.projectRoot);
+    const incoming = action.incomingProjectRoot && await pin(action.incomingProjectRoot);
+    if (incoming && (!packet.shots || portablePathKey(incoming.root) === portablePathKey(local.root))) throw denied();
+    const validate = (project: Project) => {
       const template = project.seriesTemplate;
       if (project.id !== packet.projectId || template?.kind !== 'episode' || template.episode?.episodeId !== packet.episodeId ||
           template.spec.seriesId !== packet.seriesId || template.spec.templateId !== packet.templateId ||
           template.spec.versionId !== packet.templateVersionId) throw denied();
+    };
+    type AssetStatus = NonNullable<SeriesBatchReceipt['portableCheck']>['assets'][number]['status'];
+    const inspectAssets = async (project: Project, root: string) => {
       const assets = [];
       for (const selected of packet.assets) {
         const asset = project.assets.find(item => item.id === selected.assetId);
         if (!asset) { assets.push({ assetId: selected.assetId, status: 'missing' as const }); continue; }
         const evidence = await inspectPortableAsset(root, asset);
-        const status: NonNullable<SeriesBatchReceipt['portableCheck']>['assets'][number]['status'] =
+        const status: AssetStatus =
           evidence.status === 'missing' ? 'missing' : !selected.sha256 || evidence.status === 'not-verified' ? 'not-verified'
             : evidence.status === 'verified' && evidence.sha256 === selected.sha256 ? 'verified-bytes' : 'different';
         assets.push({ assetId: selected.assetId, status });
       }
+      return assets;
+    };
+    const incomingEvidence = incoming ? await this.projects.withSavedSnapshot(incoming.root, async ({ project }) => {
+      validate(project);
+      return {
+        shots: new Map(project.shots.filter(shot => packet.shots?.some(row => row.shotId === shot.id)).map(shot =>
+          [shot.id, { digest: digest(shot), closure: projectShotAssetClosure(project, shot.id) }])),
+        assets: await inspectAssets(project, incoming.root),
+      };
+    }) : undefined;
+    const portableCheck = await this.projects.withSavedSnapshot(local.root, async ({ project }) => {
+      validate(project);
+      const assets = (await inspectAssets(project, local.root)).map(asset => ({
+        ...asset, ...(incomingEvidence && { incomingStatus: incomingEvidence.assets.find(row => row.assetId === asset.assetId)!.status }),
+      }));
       return { authority: 'metadata-comparison-only' as const, wroteProject: false as const,
-        saved: digest(project) === packet.savedManifest ? 'same-saved-manifest' as const : 'local-saved-version-differs' as const, assets };
+        saved: digest(project) === packet.savedManifest ? 'same-saved-manifest' as const : 'local-saved-version-differs' as const, assets,
+        ...(packet.shots && { shots: packet.shots.map(baseline => {
+          const shot = project.shots.find(item => item.id === baseline.shotId);
+          const saved = shot && digest(shot);
+          const classify = (value?: string) => !value ? 'missing' as const : value === baseline.digest ? 'unchanged' as const : 'changed' as const;
+          const localClosure = projectShotAssetClosure(project, baseline.shotId);
+          const affectedAssetIds = assets.filter(asset => asset.status !== 'verified-bytes' &&
+            (baseline.assetIds.includes(asset.assetId) || localClosure?.assetIds.has(asset.assetId))).map(asset => asset.assetId);
+          const incomingShot = incomingEvidence?.shots.get(baseline.shotId);
+          const other = incomingShot?.digest;
+          const incomingAffectedAssetIds = incomingEvidence?.assets.filter(asset => asset.status !== 'verified-bytes' &&
+            (baseline.assetIds.includes(asset.assetId) || incomingShot?.closure?.assetIds.has(asset.assetId))).map(asset => asset.assetId);
+          return { shotId: baseline.shotId, local: classify(saved), affectedAssetIds,
+            dependencyScope: 'selected-assets-only' as const, baselineDependencyIssueCount: baseline.dependencyIssueCount,
+            localDependencyIssueCount: localClosure?.issueCount,
+            ...(incomingEvidence && { incoming: classify(other), incomingAffectedAssetIds, incomingDependencyIssueCount: incomingShot?.closure?.issueCount, comparisonScope: 'shot-structure-only' as const, comparison: saved === other ? 'same' as const
+              : saved === baseline.digest ? 'incoming-only' as const : other === baseline.digest ? 'local-only' as const : 'divergent' as const }),
+          };
+        }) }),
+      };
     });
-    if (await productionRoot(action.projectRoot).catch(() => null) !== root ||
-        digest(await productionOutputIdentity(file)) !== digest(fileIdentity))
-      throw new Error('接收目录在核对期间变化，请重新选择。');
+    for (const pinned of incoming ? [local, incoming] : [local])
+      if (await productionRoot(pinned.root).catch(() => null) !== pinned.root ||
+          digest(await productionOutputIdentity(pinned.file)) !== digest(pinned.identity))
+        throw new Error('接收目录在核对期间变化，请重新选择。');
     return { batchId: packet.packetId, templateVersionId: packet.templateVersionId, episodes: [], portableCheck };
   }
 

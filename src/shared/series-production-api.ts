@@ -103,10 +103,14 @@ const EpisodeLocation = {
   batchId: z.uuid(), episodeId: z.uuid(), projectId: z.uuid(), projectRoot: Location,
 };
 const ManifestDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+const PortableShotIds = z.array(z.uuid()).min(1).max(16).refine(rows => new Set(rows).size === rows.length);
+const PortableShotBaseline = z.strictObject({ shotId: z.uuid(), digest: ManifestDigest, assetIds: z.array(z.uuid()).max(32), dependencyIssueCount: z.number().int().nonnegative(), dependencyScope: z.literal('selected-assets-only') });
 const ListedAssets = z.array(z.uuid()).max(32).refine(rows => new Set(rows).size === rows.length, '素材 ID 重复。');
 export const PortableEpisodeCheckPacketSchema = z.strictObject({
   version: z.literal(1), packetId: z.uuid(), episodeId: z.uuid(), projectId: z.uuid(),
   seriesId: z.uuid(), templateId: z.uuid(), templateVersionId: z.uuid(), savedManifest: ManifestDigest,
+  operation: z.strictObject({ operationId: z.uuid(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']), authority: z.literal('recorded-only') }).optional(),
+  shots: z.array(PortableShotBaseline).min(1).max(16).refine(rows => new Set(rows.map(row => row.shotId)).size === rows.length).optional(),
   assets: z.array(z.strictObject({ assetId: z.uuid(), sha256: ManifestDigest.optional() })).max(32)
     .refine(rows => new Set(rows.map(row => row.assetId)).size === rows.length, '素材 ID 重复。'),
 });
@@ -115,7 +119,16 @@ const PortableEpisodeCheckSchema = z.strictObject({
   saved: z.enum(['same-saved-manifest', 'local-saved-version-differs']),
   assets: z.array(z.strictObject({ assetId: z.uuid(),
     status: z.enum(['verified-bytes', 'missing', 'different', 'not-verified']),
+    incomingStatus: z.enum(['verified-bytes', 'missing', 'different', 'not-verified']).optional(),
   })).max(32),
+  shots: z.array(z.strictObject({ shotId: z.uuid(), local: z.enum(['unchanged', 'changed', 'missing']),
+    affectedAssetIds: z.array(z.uuid()).max(32), baselineDependencyIssueCount: z.number().int().nonnegative(),
+    localDependencyIssueCount: z.number().int().nonnegative().optional(), dependencyScope: z.literal('selected-assets-only'),
+    incoming: z.enum(['unchanged', 'changed', 'missing']).optional(),
+    incomingAffectedAssetIds: z.array(z.uuid()).max(32).optional(),
+    incomingDependencyIssueCount: z.number().int().nonnegative().optional(),
+    comparisonScope: z.literal('shot-structure-only').optional(),
+    comparison: z.enum(['same', 'local-only', 'incoming-only', 'divergent']).optional() })).max(16).optional(),
   wroteProject: z.literal(false),
 });
 const SeriesTemplateUpgrade = z.strictObject({
@@ -156,8 +169,8 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), ...EpisodeLocation }),
-  z.strictObject({ kind: z.literal('prepare-portable-episode-check'), ...EpisodeLocation, shareMetadata: z.literal(true), assetIds: ListedAssets }),
-  z.strictObject({ kind: z.literal('inspect-portable-episode-check'), projectRoot: Location, packet: PortableEpisodeCheckPacketSchema }),
+  z.strictObject({ kind: z.literal('prepare-portable-episode-check'), ...EpisodeLocation, shareMetadata: z.literal(true), assetIds: ListedAssets, shotIds: PortableShotIds.optional(), shareOperation: z.literal(true).optional() }),
+  z.strictObject({ kind: z.literal('inspect-portable-episode-check'), projectRoot: Location, packet: PortableEpisodeCheckPacketSchema, incomingProjectRoot: Location.optional() }),
   z.strictObject({ kind: z.literal('review-cuts'), batchId: z.uuid(), sceneEpisodeId: z.uuid().optional(),
     operations: z.array(z.strictObject({ episodeId: z.uuid(), operationId: z.uuid() })).max(12).optional(),
     deliveries: z.array(OriginalSeriesDeliveryQuerySchema).max(12).refine(rows =>

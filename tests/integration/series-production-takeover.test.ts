@@ -297,6 +297,12 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     expect(row.state).toBe('completed');
     const originalRoot = row.projectRoot!, projectId = row.projectId!;
     const originalFile = path.join(originalRoot, 'project.json');
+    const original = (await projects.openReadOnly(originalRoot)).project;
+    const shotId = original.shots[0]!.id;
+    const layer = { ...buildProject().shots[0]!.layers[1]!, id: randomUUID(), name: '交接选定物件',
+      source: { kind: 'asset' as const, assetId: rows[0]!.id }, zIndex: original.shots[0]!.layers.length };
+    await projects.save(originalRoot, { ...original, shots: original.shots.map(shot => shot.id === shotId
+      ? { ...shot, layers: [...shot.layers, layer] } : shot) });
     const earlier = await readFile(originalFile);
     const journal = path.join(folder, 'sender-journal', batchId + '.json'), originalJournal = await readFile(journal);
     const copyRoot = path.join(folder, '接收端实际目录.pandastage');
@@ -310,6 +316,10 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     expect(JSON.stringify(issued)).not.toContain(operationId);
     expect(JSON.stringify(issued)).not.toContain(batchId);
     expect(PortableEpisodeCheckPacketSchema.safeParse({ ...issued, grant: 'upload' }).success).toBe(false);
+    const extended = SeriesBatchReceiptSchema.parse(await producer.command({ ...prepare, shotIds: [shotId], shareOperation: true })).portablePacket!;
+    expect(extended).toMatchObject({ operation: { operationId, state: 'completed', authority: 'recorded-only' },
+      shots: [{ shotId, digest: expect.stringMatching(/^[a-f0-9]{64}$/u), assetIds: [rows[0]!.id], dependencyScope: 'selected-assets-only' }] });
+    expect(JSON.stringify(extended)).not.toMatch(/内部素材|仅本机剧本|交接选定物件|authorization/u);
 
     const readerJournal = path.join(folder, 'receiver-does-not-have-journal');
     const receiver = new SeriesProductionService(readerJournal, new ProjectService());
@@ -370,6 +380,46 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     expect(await readFile(originalFile)).toEqual(earlier);
     expect(await readFile(journal)).toEqual(originalJournal);
     expect(await readdir(folder)).not.toContain('receiver-does-not-have-journal');
+    const compare = { ...check, packet: extended, incomingProjectRoot: originalRoot };
+    expect((await receiver.command(compare)).portableCheck?.shots).toEqual([{ shotId, local: 'changed', incoming: 'unchanged',
+      comparison: 'local-only', comparisonScope: 'shot-structure-only', affectedAssetIds: [rows[0]!.id], incomingAffectedAssetIds: [], dependencyScope: 'selected-assets-only', baselineDependencyIssueCount: 0, localDependencyIssueCount: 0, incomingDependencyIssueCount: 0 }]);
+    await writeFile(path.join(copyRoot, rows[0]!.relativePath), await readFile(path.join(originalRoot, rows[4]!.relativePath)));
+    expect((await receiver.command(compare)).portableCheck?.shots?.[0]?.affectedAssetIds).toEqual([rows[0]!.id]);
+    await writeFile(path.join(copyRoot, rows[0]!.relativePath), await readFile(path.join(originalRoot, rows[0]!.relativePath)));
+    // A late copy can change only bytes without changing any shot JSON.
+    const sameRoot = path.join(folder, '迟到原样工程.pandastage');
+    await cp(copyRoot, sameRoot, { recursive: true });
+    const sameCompare = { ...compare, incomingProjectRoot: sameRoot };
+    const latePath = path.join(sameRoot, rows[0]!.relativePath);
+    const exactBytes = await readFile(latePath);
+    await rm(latePath);
+    expect((await receiver.command(sameCompare)).portableCheck).toMatchObject({
+      shots: [{ comparison: 'same', comparisonScope: 'shot-structure-only', affectedAssetIds: [], incomingAffectedAssetIds: [rows[0]!.id] }],
+      assets: [ { assetId: rows[0]!.id, status: 'verified-bytes', incomingStatus: 'missing' }, ...rows.slice(1, 4).map(() => expect.anything()) ],
+    });
+    await writeFile(latePath, await readFile(path.join(originalRoot, rows[4]!.relativePath)));
+    expect((await receiver.command(sameCompare)).portableCheck).toMatchObject({
+      shots: [{ comparison: 'same', incomingAffectedAssetIds: [rows[0]!.id] }],
+      assets: [ { assetId: rows[0]!.id, status: 'verified-bytes', incomingStatus: 'different' }, ...rows.slice(1, 4).map(() => expect.anything()) ],
+    });
+    await writeFile(latePath, exactBytes);
+    expect((await receiver.command(sameCompare)).portableCheck?.shots?.[0]?.incomingAffectedAssetIds).toEqual([]);
+    expect(await readFile(path.join(sameRoot, 'project.json'))).toEqual(edited);
+    const damagedDependency = (await projects.openReadOnly(sameRoot)).project;
+    await expect(projects.save(sameRoot, { ...damagedDependency,
+      assets: damagedDependency.assets.filter(asset => asset.id !== rows[0]!.id) })).rejects.toThrow(/schema validation/);
+    expect(await readFile(path.join(sameRoot, 'project.json'))).toEqual(edited);
+    const incomingProject = (await projects.openReadOnly(originalRoot)).project;
+    await projects.save(originalRoot, { ...incomingProject, shots: incomingProject.shots.map(shot => shot.id === shotId
+      ? { ...shot, name: '迟到的原机修改' } : shot) });
+    const incomingEdited = await readFile(originalFile);
+    expect((await receiver.command(compare)).portableCheck?.shots).toEqual([{ shotId, local: 'changed', incoming: 'changed',
+      comparison: 'divergent', comparisonScope: 'shot-structure-only', affectedAssetIds: [], incomingAffectedAssetIds: [], dependencyScope: 'selected-assets-only', baselineDependencyIssueCount: 0, localDependencyIssueCount: 0, incomingDependencyIssueCount: 0 }]);
+    expect(await readFile(path.join(copyRoot, 'project.json'))).toEqual(edited);
+    expect(await readFile(originalFile)).toEqual(incomingEdited);
+    expect((await projects.openReadOnly(copyRoot)).project.shots[0]?.name).toBe('接收端已手修');
+    expect((await projects.openReadOnly(originalRoot)).project.shots[0]?.name).toBe('迟到的原机修改');
+    expect(await readFile(journal)).toEqual(originalJournal);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
