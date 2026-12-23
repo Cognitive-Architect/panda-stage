@@ -128,6 +128,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('plan-existing'), batchId: z.uuid(), brief: SeriesProductionBriefSchema }),
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), ...EpisodeLocation }),
   z.strictObject({ kind: z.literal('prepare-portable-episode-check'), ...EpisodeLocation, shareMetadata: z.literal(true), assetIds: ListedAssets }),
@@ -234,7 +235,7 @@ const EpisodeTakeover = z.strictObject({
     totals: SeriesQuotaReceiptSchema.shape.episodes.element.shape.totals, operations: SeriesQuotaReceiptSchema.shape.operations }).optional(),
 });
 export type SeriesEpisodeTakeover = z.infer<typeof EpisodeTakeover>;
-export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), quota: SeriesQuotaReceiptSchema.optional(),
+export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), quota: SeriesQuotaReceiptSchema.optional(),
   episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional(), takeover: EpisodeTakeover.optional(),
   portablePacket: PortableEpisodeCheckPacketSchema.optional(), portableCheck: PortableEpisodeCheckSchema.optional(),
 });

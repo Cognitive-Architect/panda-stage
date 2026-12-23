@@ -69,9 +69,11 @@ const Receipt = z.strictObject({
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
-  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
+  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
+type PriorityChange = { episodeId: string | null;
+  resolve: (receipt: SeriesBatchReceipt) => void; reject: (cause: unknown) => void };
 const validId = z.uuid();
 // A running journal with an intent token can be the last durable write before a crash.
 const needsSaveProof = (row: Receipt) => row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
@@ -82,12 +84,21 @@ const episodeReceiptIdentity = (row: Receipt) => ({
   storyEnd: row.episode.storyEnd, projectRoot: row.projectRoot, projectId: row.projectId,
   ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
 });
-const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }: Journal) => ({ batchId, templateVersionId, planning,
-  ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodes.map(row => ({
-  ...episodeReceiptIdentity(row), operationId: row.attempt.operationId, state: row.state,
-  ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
-  projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
-})) });
+// The saved original order and episode identities remain unchanged while the
+// temporary selection changes only scheduling and the corresponding receipt order.
+const episodeOrder = ({ episodes, urgentEpisodeId }: Journal) => urgentEpisodeId
+  ? [...episodes].sort((a, b) => Number(b.episode.episodeId === urgentEpisodeId) - Number(a.episode.episodeId === urgentEpisodeId))
+  : episodes;
+const publicReceipt = (journal: Journal) => {
+  const { batchId, templateVersionId, planning, quota, urgentEpisodeId } = journal;
+  return { batchId, templateVersionId, planning, ...(urgentEpisodeId && { urgentEpisodeId }),
+    ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
+      ...episodeReceiptIdentity(row), operationId: row.attempt.operationId, state: row.state,
+      ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
+      projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds,
+      notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
+    })) };
+};
 
 const portablePathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
 
@@ -313,6 +324,8 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
 export class SeriesProductionService {
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly workers = new Map<string, Promise<void>>();
+  // Only the current worker owns a batch journal while an episode is running.
+  private readonly priorityChanges = new Map<string, PriorityChange[]>();
   constructor(private readonly directory: string, private readonly projects: ProjectService,
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
@@ -391,6 +404,13 @@ export class SeriesProductionService {
         return stored ?? requested;
       });
       return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
+    }
+    if (action.kind === 'urgent-episode') {
+      const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
+      if (waiting) return new Promise<SeriesBatchReceipt>((resolve, reject) => waiting.push({ episodeId: action.episodeId, resolve, reject }));
+      // Other processes must still acquire the existing batch lease. A change
+      // never starts/retries work by itself.
+      return this.lockBatch(action.batchId, async () => this.setUrgentEpisode(await this.require(action.batchId), action.episodeId));
     }
     if (action.kind === 'quota') return this.lockBatch(action.batchId, async () => {
       const journal = await this.require(action.batchId);
@@ -889,20 +909,47 @@ export class SeriesProductionService {
     return result;
   }
 
+  private async setUrgentEpisode(journal: Journal, episodeId: string | null): Promise<SeriesBatchReceipt> {
+    if (episodeId !== null && !journal.episodes.some(row => row.episode.episodeId === episodeId))
+      throw new Error('临时优先分集不属于此批次。');
+    const urgentEpisodeId = episodeId ?? undefined;
+    if (journal.urgentEpisodeId !== urgentEpisodeId) {
+      await this.write({ ...journal, urgentEpisodeId });
+      journal.urgentEpisodeId = urgentEpisodeId;
+    }
+    return publicReceipt(journal);
+  }
+
   private admitBatch(batchId: string, admit: () => Promise<{ receipt: SeriesBatchReceipt; admitted: boolean }>) {
     const key = batchId.toLowerCase();
     return new Promise<SeriesBatchReceipt>((resolve, reject) => {
       const job = this.lockBatch(batchId, async () => {
         const { receipt, admitted } = await admit();
-        if (admitted) this.workers.set(key, job);
+        if (!admitted) { resolve(receipt); return; }
+        this.workers.set(key, job);
+        const changes: PriorityChange[] = [];
+        this.priorityChanges.set(key, changes);
         resolve(receipt);
-        if (!admitted) return;
-        // Journal admission and its worker use the same ownership interval.
-        // A different process cannot take the lease between ACK and dispatch.
-        const journal = await this.require(batchId);
-        for (const row of journal.episodes) {
-          if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
-          await this.perform(journal, row);
+        try {
+          // Journal admission and its worker use the same ownership interval.
+          // Priority changes settle durably between episodes, never mid-save.
+          const journal = await this.require(batchId);
+          const attempted = new Set<string>();
+          for (;;) {
+            while (changes.length) {
+              const change = changes.shift()!;
+              try { change.resolve(await this.setUrgentEpisode(journal, change.episodeId)); }
+              catch (cause) { change.reject(cause); }
+            }
+            const row = episodeOrder(journal).find(item => !attempted.has(item.episode.episodeId) &&
+              (item.state === 'pending' || item.state === 'running' || item.state === 'uncertain'));
+            if (!row) break;
+            attempted.add(row.episode.episodeId);
+            await this.perform(journal, row);
+          }
+        } finally {
+          this.priorityChanges.delete(key);
+          for (const change of changes) change.reject(new Error('批次未能结算临时优先，请查询后重试。'));
         }
       });
       void job.finally(() => {

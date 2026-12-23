@@ -156,6 +156,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           const previousBatchId = receiptRef.current?.batchId;
           if (!applyReceipt(response.value, order)) return;
           if (action.kind === 'status') setStatusIssue('');
+          if (action.kind === 'urgent-episode') setSavedPlan(undefined);
           if (action.kind === 'submit' || previousBatchId !== response.value.batchId) {
             setPreviewPlan(undefined); setSavedPlan(undefined);
           }
@@ -191,7 +192,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const selectedDialogue = selectedShot?.dialogues.find(row => row.id === dialogueId);
   const currentPlan = visibleSeriesPlan({ draftPlanInput, savedPlan, receipt });
   const draftPreview = visibleSeriesPlan({ draftPlanInput, previewPlan });
-  const visibleResults = currentPlan ? [...receipt?.episodes ?? []].sort((a, b) =>
+  const visibleResults = currentPlan && !receipt?.urgentEpisodeId ? [...receipt?.episodes ?? []].sort((a, b) =>
     currentPlan.episodes.findIndex(row => row.episodeId === a.episodeId) -
     currentPlan.episodes.findIndex(row => row.episodeId === b.episodeId)) : receipt?.episodes;
   const draftKey = JSON.stringify([receipt?.batchId, editing?.savedAt, editing?.episodeId, shotId, dialogueId, recording, script]);
@@ -284,6 +285,9 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         <label>批次 ID<input value={batchId} onChange={event => setBatchId(event.target.value)} /></label>
         <button type="button" onClick={() => void invoke({ kind: 'status', batchId })}>查询批次</button>
         <button type="button" onClick={() => void invoke({ kind: 'recover', batchId })}>恢复待运行分集</button>
+        {receipt?.urgentEpisodeId && <button type="button" onClick={() => void invoke({
+          kind: 'urgent-episode', batchId: receipt.batchId, episodeId: null,
+        })}>恢复原制作顺序</button>}
       </fieldset>
       {receipt?.episodes.some(row => row.projectId) && <details onToggle={event => setReviewSaved(event.currentTarget.open)}>
         <summary>基于已保存分集重排计划</summary>
@@ -295,11 +299,17 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       </details>}
       {draftPreview && <SeriesProductionPlanSummary plan={draftPreview} />}
       {currentPlan && !draftPreview && <SeriesProductionPlanSummary plan={currentPlan} />}
+      {receipt?.urgentEpisodeId && <p>临时优先只影响待运行分集，不打断当前集，不改变制作策略。</p>}
       {visibleResults && <ul>{visibleResults.map(row => {
         const focus = seriesPlanFocus(currentPlan, row);
         return <li key={row.episodeId}>{row.name} · {({
         pending: '待开始', running: '正在生产', uncertain: '保存待核对', partial: '部分完成', completed: '完成', failed: '有缺项',
-      })[row.state]}
+      })[row.state]} · {seriesPolicyLabels[row.productionPolicy ?? 'balanced']}
+        {row.episodeId === receipt?.urgentEpisodeId ? <span> · 临时优先</span> : receipt &&
+          (row.state === 'pending' || row.state === 'partial' || row.state === 'failed') &&
+          <button type="button" disabled={busy} onClick={() => void invoke({
+            kind: 'urgent-episode', batchId: receipt.batchId, episodeId: row.episodeId,
+          })}>临时优先本集</button>}
         {row.notices?.length ? <span> · {row.notices.join('；')}</span> : null}
         {focus && <button type="button" disabled={busy || !!running} onClick={() => onOpen(focus.projectRoot, focus)}>先看优先镜头</button>}
         {row.projectRoot && <button type="button" onClick={() => onOpen(row.projectRoot!)}>打开此集</button>}

@@ -259,3 +259,32 @@ it('dismisses the previous batch plan when directly recovering a different batch
   await click('查询批次');
   expect((await savedGoal()).value).toBe('甲集计划');
 });
+
+
+it('routes temporary priority and restoration through the same batch command and keeps each production policy visible', async () => {
+  const batchId = crypto.randomUUID();
+  const episodes: SeriesBatchReceipt['episodes'] = (['quality', 'balanced', 'deadline'] as const).map((productionPolicy, index) => ({
+    episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: '第' + (10 + index) + '集',
+    state: 'pending', productionOrder: index + 1, storyStart: index, storyEnd: index + 1, productionPolicy,
+  }));
+  const initial: SeriesBatchReceipt = { batchId, templateVersionId: crypto.randomUUID(), episodes };
+  const target = episodes[2]!;
+  const call = vi.fn(async (action: SeriesBatchAction) => ({ ok: true, value: action.kind === 'urgent-episode' && action.episodeId
+    ? { ...initial, urgentEpisodeId: target.episodeId, episodes: [target, episodes[0], episodes[1]] } : initial }));
+  const { host, enter, click } = await openPanel(call);
+  await enter(batchId);
+  await click('查询批次');
+  const rows = () => [...host.querySelectorAll('li')].filter(row => row.textContent?.startsWith('第'));
+  expect(rows().map(row => row.textContent)).toEqual([
+    expect.stringContaining('第10集 · 待开始 · 质量优先'),
+    expect.stringContaining('第11集 · 待开始 · 均衡'),
+    expect.stringContaining('第12集 · 待开始 · 截止优先'),
+  ]);
+  await act(async () => rows()[2]!.querySelector('button')!.click());
+  expect(call).toHaveBeenLastCalledWith({ kind: 'urgent-episode', batchId, episodeId: target.episodeId });
+  expect(rows()[0]!.textContent).toContain('第12集 · 待开始 · 截止优先 · 临时优先');
+  await click('恢复原制作顺序');
+  expect(call).toHaveBeenLastCalledWith({ kind: 'urgent-episode', batchId, episodeId: null });
+  expect(rows()[0]!.textContent).toContain('第10集 · 待开始 · 质量优先');
+  expect(host.textContent).not.toContain('恢复原制作顺序');
+});
