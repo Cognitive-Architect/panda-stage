@@ -616,7 +616,7 @@ it.each(['bone', 'part'] as const)('persists and withdraws one actual %s motion 
     const selection = options[0]!;
     expect(selection.rootKeys).toBeUndefined();
     expect(selection.motionKeys).toMatchObject([{ shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 500,
-      track: expect.stringContaining(kind === 'bone' ? boneId : fixture.partIds[0]) }]);
+      track: expect.stringContaining(kind === 'bone' ? boneId : fixture.partIds[0]!) }]);
     expect(selection.reviewLocations).toMatchObject([{ occurrenceId: repeated, frame: 60 }]);
     expect(directorReviewOccurrences(editor.getSnapshot()!.project, selection.motionKeys![0]!, selection.reviewLocations![0]))
       .toMatchObject([{ clue: { occurrenceId: repeated, frame: 60 }, entries: [{ kind: 'plot' }, { kind: 'character' }, { kind: 'frame' }] }]);
