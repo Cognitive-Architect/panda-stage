@@ -20,6 +20,7 @@ interface HandSurfaceSpec {
   readonly prefix: '原手型握点' | '新手型握点';
   readonly bounds: HandAnchorBounds;
   readonly src: string | null;
+  readonly disabled?: boolean;
   readonly point: { readonly x: number; readonly y: number };
   readonly onPoint: (point: { readonly x: number; readonly y: number }) => void;
 }
@@ -41,7 +42,7 @@ function pickPixelPoint(event: MouseEvent<HTMLDivElement>, bounds: HandAnchorBou
   };
 }
 
-function HandAnchorSurface({ label, prefix, bounds, src, point, onPoint }: HandSurfaceSpec) {
+function HandAnchorSurface({ label, prefix, bounds, src, disabled = false, point, onPoint }: HandSurfaceSpec) {
   const minX = bounds.x;
   const maxX = bounds.x + bounds.width;
   const minY = bounds.y;
@@ -57,14 +58,17 @@ function HandAnchorSurface({ label, prefix, bounds, src, point, onPoint }: HandS
       <div
         className="hand-grip-canvas"
         role="button"
-        tabIndex={0}
+        aria-disabled={disabled || undefined}
+        tabIndex={disabled ? -1 : 0}
         aria-label={`在${label}上点击设置握点`}
         data-testid={`hand-grip-pick-${prefix === '原手型握点' ? 'original' : 'replacement'}`}
         onClick={(event) => {
+          if (disabled) return;
           const picked = pickPixelPoint(event, bounds);
           if (picked) onPoint(picked);
         }}
         onKeyDown={(event) => {
+          if (disabled) return;
           if (event.key === 'ArrowLeft') { event.preventDefault(); onPoint({ x: Math.max(minX, round1(point.x - 1)), y: point.y }); }
           if (event.key === 'ArrowRight') { event.preventDefault(); onPoint({ x: Math.min(maxX, round1(point.x + 1)), y: point.y }); }
           if (event.key === 'ArrowUp') { event.preventDefault(); onPoint({ x: point.x, y: Math.max(minY, round1(point.y - 1)) }); }
@@ -86,6 +90,7 @@ function HandAnchorSurface({ label, prefix, bounds, src, point, onPoint }: HandS
           scrubLabel="X"
           value={String(point.x)}
           step={0.5}
+          disabled={disabled}
           scope={prefix}
           onEmptyCommit={() => {}}
           onCommit={(x) => onPoint({ x, y: point.y })}
@@ -95,6 +100,7 @@ function HandAnchorSurface({ label, prefix, bounds, src, point, onPoint }: HandS
           scrubLabel="Y"
           value={String(point.y)}
           step={0.5}
+          disabled={disabled}
           scope={prefix}
           onEmptyCommit={() => {}}
           onCommit={(y) => onPoint({ x: point.x, y })}
@@ -114,6 +120,7 @@ export function HandGripAnchorEditor({
   anchors,
   alignment,
   previewError,
+  disabled = false,
   onChange,
   onReset,
 }: {
@@ -126,6 +133,7 @@ export function HandGripAnchorEditor({
   anchors: HandGripAnchors;
   alignment: AffineMatrix2D | null;
   previewError?: string;
+  disabled?: boolean;
   onChange: (next: HandGripAnchors) => void;
   onReset: () => void;
 }) {
@@ -157,6 +165,7 @@ export function HandGripAnchorEditor({
           prefix="原手型握点"
           bounds={originalBounds}
           src={originalSrc}
+          disabled={disabled}
           point={anchors.original}
           onPoint={(original) => onChange({ ...anchors, original })}
         />
@@ -165,6 +174,7 @@ export function HandGripAnchorEditor({
           prefix="新手型握点"
           bounds={replacementBounds}
           src={replacementSrc}
+          disabled={disabled}
           point={anchors.replacement}
           onPoint={(replacement) => onChange({ ...anchors, replacement })}
         />
@@ -217,7 +227,7 @@ export function HandGripAnchorEditor({
               />
             </div>
           </div>
-          <Button type="button" variant="secondary" onClick={onReset}>重置握点</Button>
+          <Button type="button" variant="secondary" disabled={disabled} onClick={onReset}>重置握点</Button>
         </div>
       </div>
       {previewError && <p role="alert" className="hand-grip-error">{previewError}</p>}

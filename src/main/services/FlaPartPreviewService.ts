@@ -1696,15 +1696,13 @@ export class FlaPartPreviewService {
       (!request.requestId || active.request.requestId === request.requestId) &&
       (!request.sessionId || active.request.sessionId === request.sessionId) &&
       (request.generation === undefined || active.request.generation === request.generation));
+    let cancelledRequestId: string | undefined;
     if (matches && active) {
       this.cancelActive(active, 'RENDER_CANCELLED', 'Part preview was cancelled');
       this.deleteHeldByRequestId(active.request.requestId);
-      return FlaPartPreviewCancelResponseSchema.parse({
-        accepted: true,
-        cancelledRequestId: active.request.requestId,
-      });
+      cancelledRequestId = active.request.requestId;
     }
-    let cancelledRequestId: string | undefined;
+    // Always continue sweeping held plans matching the cancel scope (e.g., sessionId-only cancel).
     for (const [planId, held] of [...this.heldResultsByPlanId.entries()]) {
       if ((!request.requestId || held.plan.requestId === request.requestId) &&
           (!request.sessionId || held.plan.sessionId === request.sessionId) &&
@@ -1911,7 +1909,8 @@ export class FlaPartPreviewService {
     const held = this.getValidHeldResult(planId);
     if (!held || held.plan.planId !== planId ||
         (sessionId && held.plan.sessionId !== sessionId) ||
-        (generation !== undefined && held.plan.generation !== generation)) return null;
+        (generation !== undefined && held.plan.generation !== generation) ||
+        held.parts?.some((part) => part.partStatus === 'invalidated')) return null;
     return structuredClone(held.plan);
   }
 

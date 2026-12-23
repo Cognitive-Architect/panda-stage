@@ -313,6 +313,31 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       // Reopen dialog still works cleanly.
       await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-instance-source-replace"]')!.click());
       expect(document.body.querySelector('[data-testid="character-swap-confirm"]')).not.toBeNull();
+
+      // T6 #2120: temporary suspend (disabled true -> false) preserves selected asset & grip draft!
+      const assetBtn2 = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes(closeUpAsset.name))!;
+      await act(async () => assetBtn2.click());
+      const xInput = document.body.querySelector<HTMLInputElement>('input[aria-label="原手型握点 X"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(xInput, '44');
+        xInput.dispatchEvent(new Event('input', { bubbles: true }));
+        xInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      });
+      await act(async () => {
+        root.render(createElement(CharacterPartInstanceSourceControl, {
+          snapshot, partId: handPart.partId, partName: '右手', source, baseSource: source,
+          autoKey: false, legalKeyFrame: true, overridden: false, disabled: true,
+        }));
+      });
+      expect(document.body.querySelector('[data-testid="character-swap-confirm"]')).toBeNull();
+      await act(async () => {
+        root.render(createElement(CharacterPartInstanceSourceControl, {
+          snapshot, partId: handPart.partId, partName: '右手', source, baseSource: source,
+          autoKey: false, legalKeyFrame: true, overridden: false, disabled: false,
+        }));
+      });
+      expect(document.body.querySelector('[data-testid="character-swap-confirm"]')).not.toBeNull();
+      expect(document.body.querySelector<HTMLInputElement>('input[aria-label="原手型握点 X"]')!.value).toBe('44');
     } finally {
       await act(async () => root.unmount());
       host.remove();

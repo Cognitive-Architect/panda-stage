@@ -677,5 +677,46 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
     expect(propAt1.x).toBeCloseTo(540, 3);
     expect(propAt1.y).toBeCloseTo(420, 3);
     expect(delayed.maxMouthGapPx).toBeLessThanOrEqual(2);
+
+    // T1 #2120: F1 rotation (1 deg, ease-in-out) and F7 rotation (3 deg) must NOT become step!
+    const withRot = ProjectSchema.parse({
+      ...headRotated,
+      shots: headRotated.shots.map(s => s.id !== IDS.shot ? s : {
+        ...s,
+        layers: s.layers.map(l => l.id !== propLayerId ? l : {
+          ...l,
+          shotMotion: {
+            tracks: [{
+              target: { kind: 'layer' as const, layerId: propLayerId },
+              property: 'transform.rotationDeg' as const,
+              keys: [
+                { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+                { timeMs: frameTimeMs(1, headRotated.fps), value: 1, interpolationToNext: 'ease-in-out' as const },
+                { timeMs: frameTimeMs(7, headRotated.fps), value: 3, interpolationToNext: 'linear' as const },
+              ],
+            }],
+          },
+        }),
+      }),
+    });
+    const rotDelayed = planPropMouthAction(withRot, IDS.shot, {
+      propId: propLayerId,
+      actorId: placed.layer.id,
+      handId: handBoneId,
+      gripMarkId: gripMark.id,
+      mouthMarkId: mouthMark.id,
+      graspFrame: 2,
+      mouthFrame: 4,
+      openEndFrame: 6,
+      releaseFrame: 8,
+      flightEndFrame: 12,
+      releasePush: { x: 10, y: -2 },
+    });
+    const rotReopened = await saveAndReopenProject(rotDelayed.project);
+    const rotProp = rotReopened.shots[0]!.layers.find(l => l.id === propLayerId)!;
+    const rotTrack = rotProp.shotMotion!.tracks.find(t => t.property === 'transform.rotationDeg')!;
+    const rotKeyF1 = rotTrack.keys.find(k => k.timeMs === frameTimeMs(1, rotReopened.fps))!;
+    expect(rotKeyF1.value).toBe(1);
+    expect(rotKeyF1.interpolationToNext).toBe('ease-in-out');
   });
 });

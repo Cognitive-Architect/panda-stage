@@ -171,8 +171,32 @@ export function planPropMouthAction(
       ],
       false,
     );
-    // Keep a crisp hold before graspFrame (no drift between prevMs and graspMs).
-    next = motion.setKeyEasing(next, { shotId, layerId: prop.id, timeMs: prevMs }, 'step');
+    // Keep a crisp hold ONLY on displacement tracks before graspFrame — never alter rotation/scale/opacity easing!
+    next = {
+      ...next,
+      shots: next.shots.map(row => row.id !== shotId ? row : {
+        ...row,
+        layers: row.layers.map(layer => {
+          if (layer.id !== prop.id || !layer.shotMotion) return layer;
+          return {
+            ...layer,
+            shotMotion: {
+              ...layer.shotMotion,
+              tracks: layer.shotMotion.tracks.map(track => {
+                if (track.target.kind !== 'layer' || track.target.layerId !== prop.id) return track;
+                if (track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY') return track;
+                return {
+                  ...track,
+                  keys: track.keys.map(key => key.timeMs === prevMs
+                    ? { ...key, interpolationToNext: 'step' as const, curveToNext: undefined }
+                    : key),
+                };
+              }),
+            },
+          };
+        }),
+      }),
+    };
   } else {
     const preSample = sampleLayers(saved, shotNow(saved), graspMs);
     const preActor = findVisible(preSample, actor);
@@ -193,10 +217,12 @@ export function planPropMouthAction(
   // Align the hand bone so the prop's *actual grip mark* sits on the actor's
   // evaluated mouth mark across [mouthFrame, openEndFrame] (tracks head & body).
   const lockEndMs = Math.min(shot.durationMs, frameTimeMs(openEndFrame + 1, next.fps));
+  const mouthEndMs = frameTimeMs(openEndFrame, next.fps);
   const mouthTimes = Array.from({ length: openEndFrame - mouthFrame + 1 }, (_, i) => frameTimeMs(mouthFrame + i, next.fps));
   if (lockEndMs > mouthTimes.at(-1)!) mouthTimes.push(lockEndMs);
-  const mouthSamples = mouthTimes.map(timeMs => {
-    const sample = sampleLayers(next, shotNow(next), timeMs);
+  const beforeLock = next;
+  let mouthSamples = mouthTimes.map(timeMs => {
+    const sample = sampleLayers(beforeLock, shotNow(beforeLock), timeMs);
     const actorEval = findVisible(sample, actor);
     const propEval = findVisible(sample, prop);
     const mouthStage = resolveLayerContactMarkStagePoint(actor, actorEval, mouthMark);
@@ -211,13 +237,44 @@ export function planPropMouthAction(
     };
   });
   const solver = new CharacterEndEffectorLockService({ createId });
-  next = solver.addLock(next, { shotId, layerId: actor.id }, {
+  let solved = solver.addLock(beforeLock, { shotId, layerId: actor.id }, {
     boneId: handBone.id,
     space: 'stage',
     target: mouthSamples[0]!.point,
     targetSamples: mouthSamples,
     activeRange: { startMs: mouthSamples[0]!.timeMs, endMs: lockEndMs },
   });
+  // Refine target samples if IK arm rotation turns the attached prop's grip lever arm.
+  for (let pass = 0; pass < 3; pass += 1) {
+    const solvedShot = shotNow(solved);
+    let maxErr = 0;
+    const adjusted = mouthSamples.map(entry => {
+      const sample = sampleLayers(solved, solvedShot, entry.timeMs);
+      const actorEval = findVisible(sample, actor);
+      const propEval = findVisible(sample, prop);
+      const mouthStage = resolveLayerContactMarkStagePoint(actor, actorEval, mouthMark);
+      const gripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(propEval), gripMark.start);
+      const dx = mouthStage.x - gripStage.x;
+      const dy = mouthStage.y - gripStage.y;
+      if (entry.timeMs <= mouthEndMs) {
+        maxErr = Math.max(maxErr, Math.hypot(dx, dy));
+      }
+      return {
+        timeMs: entry.timeMs,
+        point: { x: entry.point.x + dx, y: entry.point.y + dy },
+      };
+    });
+    if (maxErr <= CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) break;
+    mouthSamples = adjusted;
+    solved = solver.addLock(beforeLock, { shotId, layerId: actor.id }, {
+      boneId: handBone.id,
+      space: 'stage',
+      target: mouthSamples[0]!.point,
+      targetSamples: mouthSamples,
+      activeRange: { startMs: mouthSamples[0]!.timeMs, endMs: lockEndMs },
+    });
+  }
+  next = solved;
 
   // Ensure the held prop tracks the hand bone origin -> grip offset smoothly.
   const releaseMs = frameTimeMs(releaseFrame, next.fps);

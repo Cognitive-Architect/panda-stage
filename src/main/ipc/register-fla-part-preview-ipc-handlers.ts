@@ -56,9 +56,31 @@ export function registerFlaPartPreviewIpcHandlers(
     return flaInvoke.partRefetch.response.parse(await dependencies.service.refetchPart(request));
   };
 
+  const invalidate = (event: IpcMainInvokeEvent, rawRequest: unknown) => {
+    requireTrustedSender(event, dependencies.getMainWindow());
+    let request;
+    try {
+      request = flaInvoke.partInvalidate.request.parse(rawRequest);
+    } catch {
+      return flaInvoke.partInvalidate.response.parse({ ok: false });
+    }
+    const ok = dependencies.service.invalidatePart(
+      request.sessionId,
+      request.planId,
+      request.unitId,
+      request.errorMessage,
+    );
+    return flaInvoke.partInvalidate.response.parse({
+      ok,
+      planId: request.planId,
+      unitId: request.unitId,
+    });
+  };
+
   ipc.handle(flaInvoke.partPreview, preview);
   ipc.handle(flaInvoke.partPreviewCancel, cancel);
   ipc.handle(flaInvoke.partRefetch, refetch);
+  ipc.handle(flaInvoke.partInvalidate, invalidate);
 
   return () => {
     ipc.dispose();

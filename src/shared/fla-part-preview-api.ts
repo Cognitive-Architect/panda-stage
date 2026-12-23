@@ -390,6 +390,21 @@ export const FlaPartRefetchRequestSchema = z.object({
   generation: z.number().int().positive().max(2_147_483_647),
 }).strict();
 
+export const FlaPartInvalidateRequestSchema = z.object({
+  format: z.literal('fla-part-invalidate'),
+  version: z.literal(1),
+  sessionId: z.uuid(),
+  planId: z.uuid(),
+  unitId: z.string().regex(/^part-[a-z0-9-]{8,160}$/u),
+  errorMessage: z.string().trim().min(1).max(300).optional(),
+}).strict();
+
+export const FlaPartInvalidateResponseSchema = z.object({
+  ok: z.boolean(),
+  planId: z.uuid().optional(),
+  unitId: z.string().min(1).max(180).optional(),
+}).strict();
+
 export const FlaPartRefetchResponseSchema = z.union([
   z.object({
     ok: z.literal(true),
@@ -415,6 +430,8 @@ export const FlaPartRefetchResponseSchema = z.union([
 ]);
 
 export type FlaPartPreviewRequest = z.infer<typeof FlaPartPreviewRequestSchema>;
+export type FlaPartInvalidateRequest = z.infer<typeof FlaPartInvalidateRequestSchema>;
+export type FlaPartInvalidateResponse = z.infer<typeof FlaPartInvalidateResponseSchema>;
 export type FlaPartRefetchRequest = z.infer<typeof FlaPartRefetchRequestSchema>;
 export type FlaPartRefetchResponse = z.infer<typeof FlaPartRefetchResponseSchema>;
 export type FlaPartPreviewErrorCode = z.infer<typeof FlaPartPreviewErrorCodeSchema>;

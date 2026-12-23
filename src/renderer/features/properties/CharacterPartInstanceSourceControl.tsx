@@ -9,7 +9,7 @@ import {
 } from '../../../domain';
 import { characterPartInstanceSourceBounds } from '../../../domain/character-part-instance';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
-import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
 import {
   CharacterResourceSwapDialog,
@@ -107,9 +107,10 @@ export function CharacterPartInstanceSourceControl({
   const submitTokenRef = useRef<object | null>(null);
   const pickerRef = useRef<PickRequest | null>(null);
   pickerRef.current = picker;
+  const projectInstanceId = editorProjectStore.getProjectInstanceId();
   useLayoutEffect(() => {
-    editLifetime.current = disabled ? null : {};
-    if (disabled) {
+    const activePicker = pickerRef.current;
+    if (activePicker && (activePicker.target.scope.projectInstanceId !== projectInstanceId || activePicker.target.partId !== partId)) {
       submitTokenRef.current = null;
       setBusy(false);
       setPicker(null);
@@ -117,6 +118,16 @@ export function CharacterPartInstanceSourceControl({
       setGripAnchors(null);
       setFallback(null);
       setError('');
+    }
+  }, [projectInstanceId, partId]);
+
+  useLayoutEffect(() => {
+    editLifetime.current = disabled ? null : {};
+    if (disabled) {
+      // Temporary suspend (hide inspector / playback): invalidate in-flight writes
+      // while preserving a valid selection & grip draft for the same target.
+      submitTokenRef.current = null;
+      setBusy(false);
     }
     return () => {
       editLifetime.current = null;
@@ -364,7 +375,7 @@ export function CharacterPartInstanceSourceControl({
             onClick={() => void submit(fallback, true)}>替换并保留刚性绑定</Button>
         </div>
       )}
-      {picker && !disabled && (
+      {picker && !disabled && picker.target.scope.projectInstanceId === projectInstanceId && picker.target.partId === partId && (
         <CharacterResourceSwapDialog open currentValue={currentValue} confirmDisabled={busy}
           title={`替换素材 · ${partName}`} graphicDefinitions={graphics} graphicSelectionMode="definition"
           thumbnails={thumbnails} imageAssets={images} onThumbnailError={onThumbnailError}
@@ -381,8 +392,9 @@ export function CharacterPartInstanceSourceControl({
                   anchors={resolvedAnchors}
                   alignment={anchorPreview?.ok ? anchorPreview.visual.alignment : null}
                   previewError={anchorPreview && !anchorPreview.ok ? anchorPreview.message : undefined}
-                  onChange={(next) => { setGripAnchors(next); setFallback(null); }}
-                  onReset={() => { setGripAnchors(null); setFallback(null); }}
+                  disabled={busy || disabled}
+                  onChange={(next) => { invalidatePendingSubmission(); setGripAnchors(next); setFallback(null); }}
+                  onReset={() => { invalidatePendingSubmission(); setGripAnchors(null); setFallback(null); }}
                 />
               )}
               {busy && <span role="status">正在准备素材…</span>}

@@ -7,6 +7,7 @@ import type { FlaPartPreviewResponse, FlaPartRefetchResponse } from '../../src/s
 import type { FlaRenderableTargetCatalogEntry } from '../../src/shared/fla-static-snapshot-api';
 import { FlaCharacterImportFlow } from '../../src/renderer/features/fla-import/FlaCharacterImportFlow';
 import { FlaInspectionLifecycle } from '../../src/renderer/fla-import/fla-inspection-lifecycle';
+import { CharacterService } from '../../src/domain';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject } from './domain/testProject';
 
@@ -195,6 +196,11 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
           }
           return Promise.resolve(resp);
         }),
+        partInvalidate: vi.fn(async (req: { planId: string; unitId: string }) => ({
+          ok: true,
+          planId: req.planId,
+          unitId: req.unitId,
+        })),
         partRefetch: vi.fn(async (req: { requestId: string; sessionId: string; planId: string; unitId: string; generation: number }): Promise<FlaPartRefetchResponse> => {
           refetchCalls.push({ planId: req.planId, unitId: req.unitId });
           return {
@@ -313,6 +319,15 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         const livePanel = document.body.querySelector('[data-testid="fla-character-import-parts-panel"]');
         expect(livePanel).not.toBeNull();
         expect(livePanel!.textContent).not.toContain('待补取');
+      });
+
+      // C3 #2120: explicitly invalidate one part via IPC button and confirm UI shows 待补取.
+      const invalidateBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-part-invalidate-button"]')!;
+      expect(invalidateBtn.textContent?.trim()).toBe('标为失效');
+      await act(async () => invalidateBtn.click());
+      await vi.waitFor(() => {
+        expect(window.pandaStage.fla.partInvalidate).toHaveBeenCalledTimes(1);
+        expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!.textContent).toContain('待补取');
       });
 
       // Stale response guard: start 抬手 (deferred), switch to 侧身 (resolves immediately), then resolve stale 抬手.
@@ -462,6 +477,147 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       expect(partCalls).toHaveLength(9);
       await act(async () => btns[0]!.click());
       await vi.waitFor(() => expect(partCalls).toHaveLength(10));
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('batch imports 2 checked poses sequentially across revision bumps and skips them on repeat (C1/T4 #2120)', async () => {
+    const sourceSha = 'e'.repeat(64);
+    const entries = [makePoseEntry(1, '站立'), makePoseEntry(2, '转身')];
+    const base = buildProject();
+    const baseAsset = base.assets.find(a => a.kind === 'image')!;
+    editorProjectStore.open('batch-import-2120', base);
+    const sessionId = randomUUID();
+    const createdNames: string[] = [];
+    let lastCreateError = '';
+    let startedListener: ((payload: unknown) => void) | undefined;
+    const storage = new Map<string, string>();
+    vi.stubGlobal('URL', Object.assign(URL, {
+      createObjectURL: vi.fn(() => `blob:mock-${randomUUID()}`),
+      revokeObjectURL: vi.fn(),
+    }));
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((k: string) => storage.get(k) ?? null),
+      setItem: vi.fn((k: string, v: string) => { storage.set(k, v); }),
+      removeItem: vi.fn((k: string) => { storage.delete(k); }),
+    });
+
+    vi.stubGlobal('pandaStage', {
+      fla: {
+        chooseAndInspect: vi.fn(async (reqId: string) => {
+          startedListener?.({ requestId: reqId, sessionId });
+          return {
+            ok: true,
+            sessionId,
+            ir: {
+              source: { basename: 'batch-actor.fla', sha256: sourceSha, sizeBytes: 1024 },
+              document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
+              summary: { sceneCount: 1, symbolCount: 2, layerCount: 1, frameCount: 1, elementCount: 2, mediaCount: 0, soundCount: 0, videoCount: 0 },
+              media: [],
+              compatibility: [],
+            },
+            diagnostics: [],
+          };
+        }),
+        onInspectionStarted: vi.fn((cb: (payload: unknown) => void) => {
+          startedListener = cb;
+          return () => {};
+        }),
+        cancel: vi.fn(async () => ({ cancelled: true })),
+        staticSnapshotCatalog: vi.fn(async () => ({ ok: true, entries, omittedCandidateCount: 0 })),
+        staticSnapshotCancel: vi.fn(async () => ({ accepted: true })),
+        staticSnapshotPreview: vi.fn(async () => ({ ok: false, error: { code: 'RENDER_CANCELLED', message: 'skip' } })),
+        partPreviewCancel: vi.fn(async () => ({ accepted: true })),
+        partPreview: vi.fn(async (req: { requestId: string; sessionId: string; generation: number; target: { renderTargetId: string; selectedFrameIndex: number } }) => {
+          const idx = entries.findIndex(e => e.target.renderTargetId === req.target.renderTargetId);
+          const baseResp = makePartPreviewResponse(req, entries[idx]!.target.userLabel, randomUUID());
+          if (!baseResp.ok || baseResp.status !== 'PREVIEW_READY' || baseResp.capability !== 'EDITABLE_PARTS_READY') return baseResp;
+          const tag = idx === 0 ? 'a' : 'c';
+          const tag2 = idx === 0 ? 'b' : 'd';
+          return {
+            ...baseResp,
+            partPreviews: [
+              { ...baseResp.partPreviews[0]!, occurrenceId: `occ-${tag.repeat(24)}` },
+              { ...baseResp.partPreviews[1]!, occurrenceId: `occ-${tag2.repeat(24)}` },
+            ],
+          };
+        }),
+        partInvalidate: vi.fn(async () => ({ ok: true })),
+      },
+    });
+    const lifecycle = new FlaInspectionLifecycle({
+      chooseAndInspect: (reqId) => window.pandaStage.fla.chooseAndInspect(reqId),
+      onInspectionStarted: (cb) => window.pandaStage.fla.onInspectionStarted(cb),
+      cancel: (sid) => window.pandaStage.fla.cancel(sid),
+    });
+    const attempt = { lifecycle, operation: lifecycle.start() };
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const renderWithLiveSnap = async () => {
+      await act(async () => {
+        root.render(createElement(FlaCharacterImportFlow, {
+          snapshot: editorProjectStore.getSnapshot()!,
+          attempt,
+          onCreateCharacter: async (preview, name) => {
+            try {
+              createdNames.push(name);
+              const live = editorProjectStore.getSnapshot()!.project;
+              const nextProject = new CharacterService().createAdaptiveParts(live, {
+                name,
+                sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+                parts: preview.partPreviews.map((p, idx) => ({
+                  partId: randomUUID(),
+                  assetId: baseAsset.id,
+                  source: {
+                    kind: 'source-instance' as const,
+                    sourceId: `fla:${sourceSha}:${p.occurrenceId}`,
+                    sourcePoseFrame: preview.target.selectedFrameIndex,
+                    effectiveFrame: preview.target.selectedFrameIndex,
+                  },
+                  drawOrder: idx,
+                  visible: true,
+                  imageMapping: {
+                    sourceWidth: baseAsset.width,
+                    sourceHeight: baseAsset.height,
+                    crop: { x: 0, y: 0, width: baseAsset.width, height: baseAsset.height },
+                    exportScale: 1,
+                  },
+                  restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+                })),
+              });
+              const newId = nextProject.characters.at(-1)!.id;
+              editorProjectStore.updateProject(nextProject, `创建 ${name}`);
+              return { characterId: newId } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+            } catch (err) {
+              lastCreateError = err instanceof Error ? err.message : String(err);
+              throw err;
+            }
+          },
+          onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
+          onCreatedCharacter: () => true,
+          onClose: () => {},
+        }));
+      });
+    };
+    try {
+      await renderWithLiveSnap();
+      await vi.waitFor(() => expect(document.body.querySelectorAll('[data-testid="fla-character-import-target"]')).toHaveLength(2));
+      for (const entry of entries) {
+        const cb = document.body.querySelector<HTMLInputElement>(`[data-testid="fla-pose-check-${entry.target.renderTargetId}:0"]`)!;
+        await act(async () => cb.click());
+      }
+      const batchImportBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!;
+      await act(async () => batchImportBtn.click());
+      await vi.waitFor(() => expect(createdNames, lastCreateError || (document.body.querySelector('[role="status"]')?.textContent ?? '')).toEqual(['站立', '转身']));
+      expect(document.body.textContent).toContain('新建 2 套');
+
+      // Re-render with live snapshot & re-run batch import -> must skip both persisted characters!
+      await renderWithLiveSnap();
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain('跳过 2 套已创建角色'));
+      expect(createdNames).toEqual(['站立', '转身']);
     } finally {
       await act(async () => root.unmount());
       host.remove();

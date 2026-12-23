@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { randomUUID } from 'node:crypto';
 import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -703,6 +704,70 @@ describe('FootSupportCanvasOverlay (#1981 / #2032)', () => {
       await act(async () => root.unmount());
     } finally {
       document.body.innerHTML = '';
+    }
+
+    // A1 #2120: unique evaluated foot.L / foot.R bone positions override static marker coordinates.
+    const footBoneL = randomUUID();
+    const footBoneR = randomUUID();
+    const rootBone = randomUUID();
+    const actorDef = project.characters.find(c => c.mode === 'adaptive-parts' && layer.source.kind === 'character' && c.id === layer.source.characterId);
+    expect(actorDef?.mode).toBe('adaptive-parts');
+    if (actorDef?.mode !== 'adaptive-parts') throw new Error('Expected adaptive-parts character');
+    const charWithFeet = {
+      ...actorDef,
+      bones: [
+        { id: rootBone, name: '躯干', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+        { id: footBoneL, name: '左脚', semanticSlot: 'foot.L' as const, parentBoneId: rootBone, restLocal: { x: -30, y: 60, rotationDeg: 0 } },
+        { id: footBoneR, name: '右脚', semanticSlot: 'foot.R' as const, parentBoneId: rootBone, restLocal: { x: 30, y: 60, rotationDeg: 0 } },
+      ],
+    };
+    const poseEntry = (boneId: string, parentBoneId: string | null, tx: number, ty: number) => {
+      const m = { a: 1, b: 0, c: 0, d: 1, tx, ty };
+      return {
+        boneId,
+        parentBoneId,
+        values: { offsetX: 0, offsetY: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 },
+        local: m,
+        world: m,
+        restWorld: m,
+        delta: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+      };
+    };
+    const evalWithFeet = {
+      ...evaluated,
+      x: 820,
+      y: 460,
+      characterBonePose: [
+        poseEntry(rootBone, null, 0, 0),
+        poseEntry(footBoneL, rootBone, -35, 72),
+        poseEntry(footBoneR, rootBone, 38, 74),
+      ],
+    };
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const root2 = createRoot(host2);
+    try {
+      await act(async () => root2.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, character: charWithFeet, evaluated: evalWithFeet, scale: 1, frame: 10, fps: project.fps,
+      })));
+      const leftCircle = host2.querySelector('[data-testid="canvas-foot-support-left"] circle')!;
+      const rightCircle = host2.querySelector('[data-testid="canvas-foot-support-right"] circle')!;
+      expect(leftCircle).not.toBeNull();
+      expect(rightCircle).not.toBeNull();
+      const stageMatrix = characterEndEffectorLayerStageMatrix(evalWithFeet, fixture.clipCenter);
+      const expectedL = applyPoint(stageMatrix, { x: -35, y: 72 });
+      const expectedR = applyPoint(stageMatrix, { x: 38, y: 74 });
+      expect(Number(leftCircle.getAttribute('cx'))).toBeCloseTo(expectedL.x, 2);
+      expect(Number(leftCircle.getAttribute('cy'))).toBeCloseTo(expectedL.y, 2);
+      expect(Number(rightCircle.getAttribute('cx'))).toBeCloseTo(expectedR.x, 2);
+      expect(Number(rightCircle.getAttribute('cy'))).toBeCloseTo(expectedR.y, 2);
+      // Confirm rendered bone coordinates override static foot markers (500, 600).
+      expect(expectedL.x).not.toBeCloseTo(500, 0);
+      expect(expectedR.x).not.toBeCloseTo(500, 0);
+      expect(host2.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toContain('有意离地');
+    } finally {
+      await act(async () => root2.unmount());
+      host2.remove();
     }
 
     // Export stage must never reference the editor-only support-foot overlay or footContact markers.

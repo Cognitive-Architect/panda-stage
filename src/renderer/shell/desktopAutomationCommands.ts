@@ -25,6 +25,7 @@ import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sc
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
+import { planPropMouthAction } from '../../domain/services/PropMouthActionService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -796,6 +797,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const project = new PropGroupService().switchMember(current.project, command.shotId, command.groupId, command.memberId, command.timeMs, command.action);
       editorProjectStore.updateProject(project, command.action === 'independent' ? '单独编辑道具' : '道具归组');
       return outcome(current.revision, { groupId: command.groupId, memberId: command.memberId, action: command.action });
+    }
+    if (command.name === 'prop.mouth-action.plan' || command.name === 'prop.mouth-action.apply') {
+      const { project, ...receipt } = planPropMouthAction(current.project, command.shotId, command.input);
+      if (command.name === 'prop.mouth-action.plan') {
+        const previewed = command.previewInEditor === true && previewDraft(project, command.shotId, 'shot', {
+          width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.graspFrame, project.fps),
+        });
+        return { ok: true, data: { ...receipt, status: 'planned', previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '采纳嘴边开壳动作');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
       const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);

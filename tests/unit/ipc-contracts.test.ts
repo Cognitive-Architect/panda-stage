@@ -157,6 +157,7 @@ describe('IPC channel registry', () => {
       'fla:part-preview',
       'fla:part-preview-cancel',
       'fla:part-refetch',
+      'fla:part-invalidate',
       'fla:character-create',
       'fla:character-create-status',
       'fla:frame-sequence-render',

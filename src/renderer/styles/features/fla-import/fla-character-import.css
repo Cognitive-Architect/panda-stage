@@ -381,6 +381,12 @@
   font-weight: 500;
 }
 
+.fla-character-import-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+}
+
 .fla-character-import-part-refetch {
   display: grid;
   gap: var(--ui-space-1);
