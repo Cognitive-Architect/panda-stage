@@ -263,7 +263,7 @@ export function resolveClipSyncPoint(
 ): ResolvedClipSyncPoint | undefined {
   const { sourceStartMs, sourceEndMs } = clipSourceRange(clip);
   if (clip.syncPointSourceMs !== undefined) {
-    const outOfTrimRange = clip.syncPointSourceMs < sourceStartMs || clip.syncPointSourceMs > sourceEndMs;
+    const outOfTrimRange = clip.syncPointSourceMs < sourceStartMs || clip.syncPointSourceMs >= sourceEndMs;
     const preRollMs = clip.syncPointSourceMs - sourceStartMs;
     return {
       origin: 'manual',
@@ -303,8 +303,8 @@ export function setAudioClipSyncPoint(
     return update(project, { ...shot, audioClips: shot.audioClips.map(row => row.id === clipId ? nextClip : row) });
   }
   const { sourceStartMs, sourceEndMs } = clipSourceRange(clip);
-  if (!Number.isSafeInteger(syncPointSourceMs) || syncPointSourceMs < sourceStartMs || syncPointSourceMs > sourceEndMs) {
-    throw new Error(`片内响点须位于当前裁切范围 [${sourceStartMs}ms, ${sourceEndMs}ms] 内。`);
+  if (!Number.isSafeInteger(syncPointSourceMs) || syncPointSourceMs < sourceStartMs || syncPointSourceMs >= sourceEndMs) {
+    throw new Error(`片内响点须位于当前裁切范围 [${sourceStartMs}ms, ${sourceEndMs}ms) 内。`);
   }
   if (clip.syncPointSourceMs === syncPointSourceMs) return project;
   return update(project, {
@@ -355,14 +355,14 @@ export function planAlignAudioClipSyncPointToCue(
   const { durationMs: clipDuration, sourceStartMs, sourceEndMs } = clipSourceRange(clip);
   const syncPointSourceMs = options?.syncPointSourceMs ?? clip.syncPointSourceMs;
   if (syncPointSourceMs === undefined || !Number.isSafeInteger(syncPointSourceMs) ||
-      syncPointSourceMs < sourceStartMs || syncPointSourceMs > sourceEndMs) {
+      syncPointSourceMs < sourceStartMs || syncPointSourceMs >= sourceEndMs) {
     return {
       ok: false,
       project,
       impactShotMs: driverTime,
       preRollMs: 0,
       shortfallMs: 0,
-      reason: `片内响点不在当前裁切范围 [${sourceStartMs}ms, ${sourceEndMs}ms] 内，请重新选点。`,
+      reason: `片内响点不在当前裁切范围 [${sourceStartMs}ms, ${sourceEndMs}ms) 内，请重新选点。`,
     };
   }
   const preRollMs = syncPointSourceMs - sourceStartMs;
@@ -504,6 +504,7 @@ export function followEffectCues(previous: Project, edited: Project,
       }), audioClips: shot.audioClips.map(clip => {
         if (!audioIds.has(clip.id)) return clip;
         const oldClip = old.audioClips.find(row => row.id === clip.id);
+        if (resolveClipSyncPoint(clip)?.outOfTrimRange) throw new Error('原响点已裁出当前范围，请重新选点。');
         if (clip.syncPointSourceMs !== undefined && oldClip && clip.startMs - oldClip.startMs !== delta && clip.startMs + delta < 0) {
           throw new Error(`音效“${clip.name}”片头放不下前奏（差额 ${-(clip.startMs + delta)}ms），保留原版。`);
         }
