@@ -3,42 +3,66 @@ import { expect, it } from 'vitest';
 const require = createRequire(import.meta.url);
 const { summarizeRun } = require('../../scripts/ci-measure.cjs');
 const t = (seconds: number) => new Date(Date.UTC(2026,11,23,0,0,seconds)).toISOString();
-const run = { id: 1, head_sha:'candidate', event:'pull_request', run_attempt:1, created_at:t(0), run_started_at:t(10), status:'completed', conclusion:'success' };
+const run = { id:1, head_sha:'candidate', event:'pull_request', run_attempt:1, created_at:t(0), run_started_at:t(10), status:'completed', conclusion:'success' };
 let jobId = 0;
-const job = (name: string, start: number, end: number, conclusion = 'success') => ({
-  id: ++jobId, run_id:run.id, head_sha:run.head_sha, run_attempt:run.run_attempt, name, started_at:t(start), completed_at:t(end), status:'completed', conclusion, steps:[],
+const step = (name:string, conclusion='success', at=20) => ({name,conclusion,completed_at:t(at)});
+const job = (name:string,start:number,end:number,conclusion='success',steps:ReturnType<typeof step>[] = []) => ({
+  id:++jobId, run_id:run.id, head_sha:run.head_sha, run_attempt:run.run_attempt, name, started_at:t(start), completed_at:t(end), status:'completed', conclusion, steps,
 });
+const all = <T>(jobs:T[]) => ({total_count:jobs.length,jobs});
+const normalJobs = () => [
+  job('CI scope and plan',10,20,'success',[step('Validate diff whitespace'),step('Plan complete verification')]),
+  job('Flash CI feedback (L2 only)',10,30,'success',[step('Early feedback (selected range)','success',25)]),
+  ...['static-build','unit-1','unit-2','integration-1'].map((id,i)=>job('CI / '+id,20,40+i*2,'success',[step('Execute assigned checks'),step('Publish compact coverage receipt')])),
+  job('Core CI',48,50,'success',[step('Verify complete matrix coverage')]),job('Final CI result',50,60),
+];
 it('accounts separately for queue, selected feedback, full result and overlapping runner occupation', () => {
-  const result = summarizeRun(run, [
-    {...job('Flash CI feedback (L2 only)',10,30), steps:[{name:'Early feedback (selected range)',conclusion:'success',completed_at:t(25)}]},
-    job('CI / unit-1',20,50), job('CI / unit-2',20,40), job('Final CI result',50,60),
-  ], [{start:t(10),end:t(25)},{start:t(20),end:t(30)}]);
-  expect(result).toMatchObject({ queueSeconds:10, selectedFeedback:{result:'success',seconds:25},finalCompleteSeconds:60,
-    totalCompletedJobSpanSeconds:60, peakCompletedJobConcurrency:3, completedRunnerMinutes:80/60, agentBlockedSeconds:20 });
+  const jobs = normalJobs();
+  const result = summarizeRun(run,all(jobs),[{start:t(10),end:t(25)},{start:t(20),end:t(30)}]);
+  expect(result).toMatchObject({queueSeconds:10,selectedFeedback:{result:'success',seconds:25},finalCompleteSeconds:60,
+    totalCompletedJobSpanSeconds:60,peakCompletedJobConcurrency:5,completedRunnerMinutes:(10+20+20+22+24+26+2+10)/60,
+    agentBlockedSeconds:20,eligibleForSuccessComparison:true,scope:{layout:'4',known:true}});
 });
-it('does not report expanded scope or a failed/cancelled/incomplete run as verified speedup', () => {
-  const failed = {...job('CI / unit-1',20,30,'failure'),steps:[{name:'Execute assigned checks',conclusion:'failure',completed_at:t(29)}]};
-  const result = summarizeRun({...run, status:'in_progress', conclusion:null}, [
-    {...job('Flash CI feedback (L2 only)',10,20),steps:[{name:'Scope expanded to complete checks',conclusion:'success',completed_at:t(18)}]},
-    failed, {...job('CI / unit-2',20,40),status:'in_progress',completed_at:null},
-  ]);
-  expect(result).toMatchObject({ selectedFeedback:null, finalCompleteSeconds:null, totalCompletedJobSpanSeconds:null, conclusion:null,
-    firstFailedCheckCompletion:{job:'CI / unit-1',step:'Execute assigned checks',seconds:29}, completedRunnerMinutes:20/60,
-    unfinishedJobs:['CI / unit-2'] });
-});
-
-it('rejects wrong run, attempt and truncated snapshots; retry timing is explicitly cumulative', () => {
+it('retains partial diagnosis for arrays, truncated pagination, or final-only snapshots', () => {
   const final = job('Final CI result',50,60);
-  expect(() => summarizeRun(run,{total_count:2,jobs:[final]})).toThrow(/incomplete/i);
-  expect(() => summarizeRun(run,[{...final,run_id:2}])).toThrow(/mismatched/i);
-  expect(() => summarizeRun(run,[{...final,head_sha:'different'}])).toThrow(/mismatched/i);
-  expect(() => summarizeRun(run,[job('CI / unit-1',20,30)])).toThrow(/missing its Final/);
-  const retry = summarizeRun({...run,run_attempt:2},[{...final,run_attempt:2}]);
-  expect(retry).toMatchObject({queueSeconds:null,finalCompleteSeconds:null,cumulativeRetryFinalSeconds:60,agentBlockedSeconds:null});
+  for (const payload of [[final],{total_count:2,jobs:[final]},all([final]), normalJobs()]) {
+    const result = summarizeRun(run,payload);
+    expect(result).toMatchObject({completeData:false,eligibleForSuccessComparison:false,finalCompleteSeconds:null,totalCompletedJobSpanSeconds:null,
+      completedRunnerMinutes:null,peakCompletedJobConcurrency:null,observedFinalSuccessFromInitialTriggerSeconds:60});
+    expect(result.observedRunnerMinutes).toBeGreaterThan(0);
+  }
+  expect(()=>summarizeRun(run,all([{...final,run_id:2}]))).toThrow(/mismatched/i);
+  expect(()=>summarizeRun(run,all([{...final,head_sha:'other'}]))).toThrow(/mismatched/i);
+  expect(()=>summarizeRun(run,all([{...final,run_attempt:2}]))).toThrow(/mismatched/i);
 });
-
+it('does not include red, cancelled, incomplete or partial retry in success comparison', () => {
+  const jobs=normalJobs();
+  const failed=jobs.map(j=>j.name==='CI / unit-1'?{...j,conclusion:'failure',steps:[step('Execute assigned checks','failure',29)]}:j);
+  const result=summarizeRun({...run,conclusion:'failure'},all(failed));
+  expect(result).toMatchObject({conclusion:'failure',eligibleForSuccessComparison:false,finalCompleteSeconds:null,observedFinalSuccessFromInitialTriggerSeconds:60,
+    firstFailedCheckCompletion:{job:'CI / unit-1',step:'Execute assigned checks',seconds:29}});
+  expect(result.completedRunnerMinutes).toBeGreaterThan(0);
+  for (const status of ['in_progress','completed']) {
+    const partial=failed.slice(0,3).map(j=>j.name==='CI / static-build'?{...j,status:'in_progress',completed_at:null}:j);
+    expect(summarizeRun({...run,status,conclusion:status==='completed'?'cancelled':null},all(partial)))
+      .toMatchObject({eligibleForSuccessComparison:false,finalCompleteSeconds:null,completedRunnerMinutes:null,unfinishedJobs:['CI / static-build']});
+  }
+  const retry=summarizeRun({...run,run_attempt:2},all(jobs.slice(-1).map(j=>({...j,run_attempt:2}))));
+  expect(retry).toMatchObject({queueSeconds:null,finalCompleteSeconds:null,cumulativeRetryFinalSeconds:null,observedFinalSuccessFromInitialTriggerSeconds:60,completedRunnerMinutes:null});
+  const fullRetry=summarizeRun({...run,run_attempt:2},all(jobs.map(j=>({...j,run_attempt:2}))));
+  expect(fullRetry).toMatchObject({queueSeconds:null,finalCompleteSeconds:null,cumulativeRetryFinalSeconds:60,completedRunnerMinutes:null});
+});
+it('recognizes docs-only only from a valid route marker and serial from its original checks', () => {
+  const final=job('Final CI result',50,60),core=job('Core CI',45,50);
+  const route=job('CI scope and plan',10,20,'success',[step('Validate diff whitespace'),step('Validate documentation links'),step('Confirm docs-only scope')]);
+  expect(summarizeRun(run,all([final,core,route]))).toMatchObject({scope:{layout:'docs'},eligibleForSuccessComparison:true});
+  const serial=job('CI / serial',20,45,'success',['Typecheck','Lint','Unit tests','Integration tests','Build'].map(name=>step(name+' (serial compatibility)')));
+  const serialRoute=job('CI scope and plan',10,20,'success',[step('Validate diff whitespace'),step('Plan complete verification')]);
+  expect(summarizeRun(run,all([final,core,serialRoute,serial]))).toMatchObject({scope:{layout:'1'},eligibleForSuccessComparison:true});
+  expect(summarizeRun(run,all([final,core,serialRoute]))).toMatchObject({scope:{known:false},eligibleForSuccessComparison:false});
+});
 it('counts a scope-expansion validation failure without claiming selected feedback', () => {
-  const expanded = {...job('Flash CI feedback (L2 only)',10,25,'failure'),steps:[{name:'Scope expanded to complete checks',conclusion:'failure',completed_at:t(24)}]};
-  const result = summarizeRun({...run,conclusion:'failure'},[expanded,job('Final CI result',50,60,'failure')]);
+  const expanded=job('Flash CI feedback (L2 only)',10,25,'failure',[step('Scope expanded to complete checks','failure',24)]);
+  const result=summarizeRun({...run,conclusion:'failure'},all([expanded,job('Final CI result',50,60,'failure')]));
   expect(result).toMatchObject({selectedFeedback:null,firstFailedCheckCompletion:{seconds:24},finalCompleteSeconds:null});
 });

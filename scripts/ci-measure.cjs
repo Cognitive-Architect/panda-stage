@@ -1,4 +1,5 @@
 const { readFileSync } = require('node:fs');
+const { matrixPlan } = require('./ci-matrix.cjs');
 
 const time = value => {
   const result = Date.parse(value ?? '');
@@ -21,10 +22,50 @@ function blockedSeconds(intervals) {
   return span / 1000;
 }
 
+function plannedScope(jobs) {
+  const byName = new Map(jobs.map(job => [job.name, job]));
+  const core = byName.get('Core CI'), final = byName.get('Final CI result'), route = byName.get('CI scope and plan');
+  const ok = (job, name) => job?.steps?.some(step => step.name === name && step.conclusion === 'success');
+  const jobOk = job => job?.status === 'completed' && job.conclusion === 'success';
+  const serialChecks = ['Typecheck', 'Lint', 'Unit tests', 'Integration tests', 'Build'];
+  if (byName.size !== jobs.length || !core || !final) return { known: false, reason: 'Missing or duplicate Core/Final job' };
+  if (jobs.some(job => !['CI scope and plan', 'Core CI', 'Final CI result', 'Flash CI feedback (L2 only)'].includes(job.name) && !job.name.startsWith('CI / '))) {
+    return { known: false, reason: 'Unexpected job outside recognized CI plan' };
+  }
+  if (!route) {
+    if (jobs.some(job => job.name.startsWith('CI / '))) return { known: false, reason: 'Matrix jobs missing their routing plan' };
+    // Historical original serial workflow before route/matrix separation.
+    const present = serialChecks.every(name => core.steps?.some(step => step.name === name));
+    const docs = ok(core, 'Validate documentation links') && serialChecks.every(name => core.steps?.some(step => step.name === name && step.conclusion === 'skipped'));
+    if (docs) return { known: true, layout: 'legacy-docs', successful: jobOk(core) && ok(core,'Validate diff whitespace') };
+    if (present) return { known: true, layout: 'legacy-serial', successful: jobOk(core) && ok(core,'Validate diff whitespace') && serialChecks.every(name => ok(core, name)) };
+    return { known: false, reason: 'No evidence of applicable complete legacy checks' };
+  }
+  const matrixJobs = jobs.filter(job => job.name.startsWith('CI / '));
+  // A successful docs-only marker is emitted only after route/link/whitespace
+  // validation. Merely missing matrix jobs is never evidence of docs-only.
+  if (ok(route, 'Confirm docs-only scope')) {
+    if (matrixJobs.some(job => job.conclusion !== 'skipped')) return { known: false, reason: 'Docs-only marker conflicts with matrix jobs' };
+    return { known: true, layout: 'docs', successful: jobOk(route) && ok(route, 'Validate diff whitespace') && ok(route, 'Validate documentation links') };
+  }
+  const names = matrixJobs.map(job => job.name.slice('CI / '.length)).sort();
+  const layout = ['1','4','8','16'].find(value => {
+    const expected = matrixPlan(value).map(task => task.id).sort();
+    return expected.length === names.length && expected.every((name, i) => name === names[i]);
+  });
+  if (!layout) return { known: false, reason: 'Incomplete or unknown planned matrix layout' };
+  const routeOk = jobOk(route) && ok(route, 'Validate diff whitespace') && ok(route, 'Plan complete verification');
+  const successful = layout === '1'
+    ? routeOk && jobOk(matrixJobs[0]) && serialChecks.every(name => ok(matrixJobs[0], name + ' (serial compatibility)'))
+    : routeOk && matrixJobs.every(job => jobOk(job) && ok(job, 'Execute assigned checks') && ok(job, 'Publish compact coverage receipt')) && ok(core, 'Verify complete matrix coverage');
+  return { known: true, layout, successful };
+}
+
 function summarizeRun(run, payload, blocked) {
   const jobs = Array.isArray(payload) ? payload : payload.jobs;
   if (!Array.isArray(jobs) || !run.id || !run.head_sha || !Number.isInteger(run.run_attempt)) throw Error('Missing run or job identity');
-  if (!Array.isArray(payload) && payload.total_count !== jobs.length) throw Error('Incomplete GitHub jobs response; include all pages');
+  const paginationComplete = !Array.isArray(payload) && Number.isInteger(payload.total_count) && payload.total_count === jobs.length;
+  const coverage = plannedScope(jobs);
   if (new Set(jobs.map(job => job.id)).size !== jobs.length || jobs.some(job => !job.id ||
       job.run_id !== run.id || job.head_sha !== run.head_sha || job.run_attempt !== run.run_attempt)) throw Error('Mismatched or duplicate job identity');
   const created = time(run.created_at), started = time(run.run_started_at);
@@ -33,11 +74,18 @@ function summarizeRun(run, payload, blocked) {
   const active = jobs.filter(job => job.status !== 'completed' && job.status !== 'skipped');
   const final = jobs.find(job => job.name === 'Final CI result');
   const intervals = jobs.flatMap(job => {
+    if (job.status !== 'completed' || job.conclusion === 'skipped') return [];
     const start = time(job.started_at), end = time(job.completed_at);
     return start !== null && end !== null && end >= start ? [{ start, end }] : [];
   });
   const terminal = run.status === 'completed' && active.length === 0;
-  if (terminal && run.conclusion === 'success' && (!final || final.status !== 'completed' || final.conclusion !== 'success')) throw Error('Successful run missing its Final CI result');
+  const missingTimes = jobs.filter(job => job.conclusion !== 'skipped' &&
+    seconds(time(job.completed_at), time(job.started_at)) === null).map(job => job.name);
+  const completeData = terminal && paginationComplete && coverage.known && missingTimes.length === 0;
+  const finalSucceeded = final?.status === 'completed' && final.conclusion === 'success';
+  const coreSucceeded = jobs.some(job => job.name === 'Core CI' && job.status === 'completed' && job.conclusion === 'success');
+  const eligible = completeData && run.conclusion === 'success' && coreSucceeded && finalSucceeded &&
+    coverage.successful && seconds(time(final.completed_at), created) !== null && jobs.every(job => ['success','skipped'].includes(job.conclusion));
   const firstAttempt = run.run_attempt === 1;
   const allFinished = intervals.length ? Math.max(...intervals.map(x => x.end)) : null;
   const completions = jobs.flatMap(job => (job.steps ?? []).map(step => ({ job: job.name, step: step.name, conclusion: step.conclusion, at: time(step.completed_at) }))).filter(x => x.at !== null);
@@ -48,19 +96,30 @@ function summarizeRun(run, payload, blocked) {
   for (const p of points) { concurrent += p.delta; peak = Math.max(peak, concurrent); }
   return {
     run: run.id, head: run.head_sha ?? null, event: run.event ?? null, attempt: run.run_attempt ?? null,
-    status: run.status, conclusion: terminal ? run.conclusion : null,
+    status: run.status, conclusion: run.status === 'completed' ? run.conclusion : null,
+    paginationComplete, scope: coverage, completeData, eligibleForSuccessComparison: eligible,
+    missingTimestamps: missingTimes,
+    incompleteReasons: [
+      ...(!paginationComplete ? ['Jobs pagination not proven complete'] : []),
+      ...(!coverage.known ? [coverage.reason] : []),
+      ...(!terminal ? ['Run or jobs not terminal'] : []),
+      ...(missingTimes.length ? ['Missing job timestamps'] : []),
+    ],
     timingOrigin: firstAttempt ? 'initial trigger' : 'initial trigger (includes previous attempts)',
     queueSeconds: firstAttempt ? seconds(started, created) : null,
-    totalCompletedJobSpanSeconds: terminal ? seconds(allFinished, created) : null,
-    finalCompleteSeconds: terminal && firstAttempt && final?.conclusion === 'success' ? seconds(time(final.completed_at), created) : null,
-    cumulativeRetryFinalSeconds: terminal && !firstAttempt && final?.conclusion === 'success' ? seconds(time(final.completed_at), created) : null,
+    totalCompletedJobSpanSeconds: completeData && firstAttempt ? seconds(allFinished, created) : null,
+    observedFinalSuccessFromInitialTriggerSeconds: finalSucceeded ? seconds(time(final.completed_at), created) : null,
+    finalCompleteSeconds: eligible && firstAttempt ? seconds(time(final.completed_at), created) : null,
+    cumulativeRetryFinalSeconds: eligible && !firstAttempt ? seconds(time(final.completed_at), created) : null,
     agentBlockedSeconds: blockedSeconds(blocked),
     selectedFeedback: feedback ? { result: feedback.conclusion, seconds: seconds(feedback.at, created) } : null,
     firstFailedCheckCompletion: failure ? { job: failure.job, step: failure.step, seconds: seconds(failure.at, created) } : null,
     // Occupancy from completed jobs only. Overlap counts on separate machines;
     // prior attempts/other cancelled runs require their own exported job records.
-    completedRunnerMinutes: intervals.reduce((sum,x) => sum + x.end-x.start,0) / 60000,
-    peakCompletedJobConcurrency: peak,
+    observedRunnerMinutes: intervals.reduce((sum,x) => sum + x.end-x.start,0) / 60000,
+    observedPeakConcurrency: peak,
+    completedRunnerMinutes: completeData && firstAttempt ? intervals.reduce((sum,x) => sum + x.end-x.start,0) / 60000 : null,
+    peakCompletedJobConcurrency: completeData && firstAttempt ? peak : null,
     unfinishedJobs: active.map(job => job.name),
     jobs: jobs.map(job => ({ name:job.name, result:job.conclusion ?? null, seconds:seconds(time(job.completed_at),time(job.started_at)) })),
   };

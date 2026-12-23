@@ -6,7 +6,7 @@ the stable **Core CI** and **Final CI result** complete-check contexts (Windows 
 Core runs diff whitespace checks, typecheck, lint, unit, integration, and
 build. Changes limited to root README/AGENTS/DESIGN Markdown and `docs/**/*.md`
 instead check whitespace and relative links without installing dependencies.
-Mixed, unknown and empty diffs run Core; there is no file registration rule.
+Mixed, unknown and empty diffs run Core; in mixed changes the route also checks applicable changed Markdown links using the same selection as L1/L2. Unknown comparisons do not claim documentation validation. There is no file registration rule.
 
 [ci-routing.cjs](../scripts/ci-routing.cjs) computes the cumulative validation scope, documentation links and local/early feedback. It compares the whole PR base to HEAD,
 including deletions and both sides of renames. PRs check the actual synthetic merge candidate against its target base. Missing/invalid baselines expand to complete verification; HEAD^ is only a diagnostic diff, never proof of prior verification. Main pushes and manual dispatches always run the full path. The local L1 entry selects related tests from the current workspace and explicit changed test files; unknown/global/deleted inputs require the full path.
@@ -50,9 +50,16 @@ coverage and cost evidence support a switch. Explicit full runs can select
 1, 4, 8 or 16 jobs. All layouts include both typechecks, ESLint, the full
 unit/contract and integration configurations, and direct renderer/Electron builds.
 Vitest uses native shards with two workers per shard. A failed shard does not
-cancel unrelated checks. The first shard of each suite records the unsharded
-Vitest file manifest, and the Core summary checks actual per-file receipts for
-missing/duplicate files, wrong candidate and failures, including skip counts.
+cancel unrelated checks. The first shard of each suite records the unsharded Vitest file manifest.
+In each test process, the native reporter snapshots selected test identities
+and modes before execution, then checks final identity/status against the
+JSON report (including duplicate-named tests). Required cases cannot be
+replaced by skipped cases, and a whole required suite with zero executed
+cases fails closed. Predeclared non-selected cases and todo remain distinct;
+Vitest does not expose the reason for every conditional skip, so it stays
+unknown rather than fabricated. The Core summary checks file/identity
+coverage and available failure/cancellation/receipt diagnostics. A missing or
+damaged receipt cannot interrupt other valid results or turn the run green.
 Final's existing check name remains unchanged. Machine execution time in the
 receipt excludes checkout and preparation; use Actions job timestamps for total
 runner occupancy and end-to-end timings. The single-job compatibility layout executes the original complete command chain without matrix report artifacts; it is not permission to accept missing receipts on parallel layouts.
@@ -94,8 +101,17 @@ test isolation by default.
 Export the GitHub Actions workflow-run JSON and its complete jobs JSON (all
 pages, same run and attempt). `pnpm ci:measure run.json jobs.json`
 reports queue time, selected feedback/first failed check **completion**
-latency, the final result, completed-runner minutes, actual concurrency and
-unfinished jobs. Do not count scope expansion as a successful L2 validation.
+latency, the final result, observed runner minutes/concurrency and unfinished
+jobs. Export the jobs response envelope including the correct `total_count`;
+bare arrays and truncated/mismatched plan snapshots are not complete evidence.
+Only a verified applicable scope and terminal successful Core/Final plus
+overall workflow success may supply `finalCompleteSeconds` and
+`eligibleForSuccessComparison`. A lone successful Final step or a failure
+elsewhere keeps only the observed Final timestamp, not a successful full
+result. Observed resource totals remain separate from complete costs; when
+coverage/pagination/timestamps are incomplete, full cost and concurrency are
+null. A partial retry records its known job intervals and cumulative observed
+Final success timestamp, not the complete prior-attempt cost. Do not count scope expansion as a successful L2 validation.
 A failed step's completion is an upper bound on first actionable log time.
 Earlier attempts, canceled runs and prewarming are separate run records. Retry
 latencies from the initial trigger are cumulative, not a new cold-start
@@ -111,3 +127,11 @@ different quantities. Unmeasured comparisons remain pending. A single clean
 Linux test run does not replace Windows, installed Electron, hardware or
 creative UAT. If the new matrix cannot preserve coverage, select serial
 layout 1 and revalidate the affected candidate; no performance hard gate.
+
+Example: a snapshot containing only one completed Final job reports
+`observedFinalSuccessFromInitialTriggerSeconds` and its observed runner
+minutes, while `completeData=false`, `eligibleForSuccessComparison=false`,
+`finalCompleteSeconds=null`, and `completedRunnerMinutes=null`.
+A workflow that failed despite a successful Final is likewise not eligible.
+Capture the same-candidate, same-scope success evidence before calculating a
+speedup; the measurement helper does not infer that comparability from job names.
