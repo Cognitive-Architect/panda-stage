@@ -10,7 +10,11 @@ import type { RequestFootContactPick } from './FootContactControls';
 export function LayerContactControls({ shotId, layer, onPick, onClose, suspended }: {
   shotId: string; layer: Layer; onPick: RequestFootContactPick; onClose: () => void; suspended: boolean;
 }) {
-  const [kind, setKind] = useState<LayerContactKind>('ground');
+  const isCharacter = layer.source.kind === 'character';
+  const availableKinds: readonly LayerContactKind[] = isCharacter
+    ? ['mouth', 'grip']
+    : (Object.keys(CONTACT_MARK_NAMES) as LayerContactKind[]);
+  const [kind, setKind] = useState<LayerContactKind>(isCharacter ? 'mouth' : 'ground');
   const [name, setName] = useState('');
   const [draft, setDraft] = useState<{ start: LayerContactMark['start']; end?: LayerContactMark['end']; scope: string }>();
   const [notice, setNotice] = useState('');
@@ -39,10 +43,10 @@ export function LayerContactControls({ shotId, layer, onPick, onClose, suspended
       setNotice('');
     } catch (error) { setNotice(error instanceof Error ? error.message : '无法保存接触标记。'); }
   };
-  return <div className="timeline-selection-bar" role="group" aria-label="场景接触标记">
+  return <div className="timeline-selection-bar" role="group" aria-label={isCharacter ? '角色接触标记' : '场景接触标记'}>
     <select aria-label="接触类型" value={kind} onChange={event => {
       setKind(event.target.value as LayerContactKind); setDraft(undefined);
-    }}>{Object.entries(CONTACT_MARK_NAMES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
+    }}>{availableKinds.map(value => <option key={value} value={value}>{CONTACT_MARK_NAMES[value]}</option>)}</select>
     <input aria-label="接触标记名称" placeholder={CONTACT_MARK_NAMES[kind]} value={name} maxLength={120}
       onChange={event => setName(event.target.value)} />
     <button type="button" className="timeline-selection-btn" onClick={() => pick()}>

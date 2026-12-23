@@ -54,6 +54,7 @@ export interface StageRenderPart {
   /** Stable runtime render-part identity, never a persisted Project Layer. */
   readonly id: string;
   readonly slot: 'single' | 'body' | 'head' | 'face' | 'adaptive-part';
+  readonly characterPartId?: string;
   readonly drawOrder: number;
   readonly asset: RenderModelAsset;
   readonly sourceUrl: string;
@@ -395,10 +396,12 @@ function buildFormalStageRenderModel(
       // Standalone native symbols carry the structured drawing on the layer.
       // Its single part supplies geometry only, with no baked frame to look up.
       const structuredLayer = part.slot === 'single' && visual.flaGraphic?.structureFrame;
+      const characterPartId = 'characterPartId' in part.source ? part.source.characterPartId : undefined;
       if (!part.assetId && (part.flaGraphic || part.particleBatch || structuredLayer)) {
         return {
           id: part.partId,
           slot: part.slot,
+          ...(characterPartId ? { characterPartId } : {}),
           drawOrder: part.drawOrder,
           asset: syntheticGraphicAsset(part),
           sourceUrl: '',
@@ -422,6 +425,7 @@ function buildFormalStageRenderModel(
       return {
         id: part.partId,
         slot: part.slot,
+        ...(characterPartId ? { characterPartId } : {}),
         drawOrder: part.drawOrder,
         asset,
         sourceUrl,

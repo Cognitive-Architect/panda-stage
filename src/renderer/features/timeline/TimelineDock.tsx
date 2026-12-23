@@ -243,7 +243,7 @@ export function TimelineDock({
   const [contactTarget, setContactTarget] = useState<{ instance: typeof projectInstance; shotId: string; layerId: string } | null>(null);
   const [surfaceTarget, setSurfaceTarget] = useState<typeof contactTarget>(null);
   const surfaceLayer = shot?.layers.find(layer => layer.id === selectedLayerId && !layer.locked &&
-    layer.source.kind !== 'character' && layer.source.kind !== 'control');
+    layer.source.kind !== 'control');
   const surfaceMatches = !!surfaceTarget && surfaceTarget.instance === projectInstance && surfaceTarget.shotId === shot?.id
     && surfaceTarget.layerId === surfaceLayer?.id;
   const canMarkContact = !!shot?.layers.some(layer => layer.id === selectedLayerId && layer.source.kind === 'character' && !layer.locked);

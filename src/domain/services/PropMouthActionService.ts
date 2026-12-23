@@ -1,0 +1,226 @@
+import { contactHandBones } from '../character-semantic-slots';
+import { CHARACTER_END_EFFECTOR_LOCK_TOLERANCE, characterEndEffectorLayerStageMatrix } from '../character-end-effector-lock';
+import { createCharacterPartAnimationClip } from '../character-part-animation';
+import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
+import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../layer-parent-space';
+import type { Layer } from '../models/layer';
+import type { Project } from '../models/project';
+import type { Shot } from '../models/shot';
+import { assertShotEditable } from '../models/shotFinal';
+import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
+import { projectShotDialogueVisual } from '../selectors/temporalRender';
+import { frameTimeMs, lastValidFrameTime, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
+import { CharacterEndEffectorLockService } from './CharacterEndEffectorLockService';
+import { pointThroughContactMatrix, resolveLayerContactMarkStagePoint } from './LayerContactMarkService';
+import { LayerMotionService } from './LayerMotionService';
+import { LayerService } from './LayerService';
+import { propCopyOutsideFrame } from './prop-contact-visuals';
+import type { Point } from '../geometry';
+
+const layers = new LayerService();
+const motion = new LayerMotionService();
+
+export interface PropMouthActionInput {
+  readonly propId: string;
+  readonly actorId: string;
+  readonly handId: string;
+  readonly gripMarkId: string;
+  readonly mouthMarkId: string;
+  readonly graspFrame: number;
+  readonly mouthFrame: number;
+  readonly openEndFrame: number;
+  readonly releaseFrame: number;
+  readonly flightEndFrame: number;
+  readonly releasePush?: Point;
+  readonly depthMode?: 'preserve' | 'inherit';
+}
+
+export interface PropMouthActionResult {
+  readonly project: Project;
+  readonly propId: string;
+  readonly actorId: string;
+  readonly handId: string;
+  readonly shellOpenFrame: number;
+  readonly maxMouthGapPx: number;
+  readonly releaseOrigin: Point;
+  readonly releaseVelocity: Point;
+}
+
+const sampleLayers = (project: Project, shot: Shot, timeMs: number, outputFrame = false) =>
+  projectShotDialogueVisual(
+    project,
+    shot,
+    evaluateShotAtTime(shot, timeMs, project, outputFrame
+      ? { graphicFrameTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs) }
+      : undefined),
+  ).layers;
+
+const findVisible = (sample: readonly EvaluatedLayer[], layer: Layer) => {
+  const row = sample.find(item => item.id === layer.id);
+  if (!row?.visible || row.opacity <= 0.01 || row.control || row.parentSpaceUnavailable || row.effectiveCameraSpace === 'screen') {
+    throw new Error(`${layer.name}在嘴边动作区间内没有可用的世界姿态。`);
+  }
+  return row;
+};
+
+const propCopies = (shot: Shot, prop: Layer) => new Set(
+  shot.layers
+    .filter(row => prop.source.kind === 'asset' && row.source.kind === 'asset' && row.source.assetId === prop.source.assetId)
+    .map(row => row.id),
+);
+
+function assertSingleProp(
+  sample: readonly EvaluatedLayer[],
+  copies: ReadonlySet<string>,
+  expectedId: string,
+  frame: number,
+  view: { project: Project; shot: Shot; timeMs: number; outputFrame?: boolean },
+) {
+  const visible = sample.filter(row => row.visible && row.opacity > 0.01 && !row.control && copies.has(row.id) &&
+    !propCopyOutsideFrame(view.project, view.shot, view.timeMs, row, view.outputFrame));
+  if (visible.length !== 1 || visible[0]?.id !== expectedId) {
+    throw new Error(`第 ${frame} 帧必须只有一个可见的道具实例。`);
+  }
+}
+
+/**
+ * Coordinates a held prop following the actor's hand, aligning its grip mark
+ * to the actor's `mouth` contact mark during the shell-opening beat (even after
+ * wrist, head, or body edits), and releasing into an independent world-space
+ * trajectory while preserving unrelated performances and manual timings.
+ */
+export function planPropMouthAction(
+  saved: Project,
+  shotId: string,
+  input: PropMouthActionInput,
+  createId: () => string = () => crypto.randomUUID(),
+): PropMouthActionResult {
+  assertShotEditable(saved, shotId);
+  const shot = saved.shots.find(row => row.id === shotId);
+  const prop = shot?.layers.find(row => row.id === input.propId);
+  const actor = shot?.layers.find(row => row.id === input.actorId);
+  if (!shot || !prop || !actor || prop.locked || actor.locked || prop.id === shot.backgroundLayerId) {
+    throw new Error('请选择可编辑的角色与道具图层。');
+  }
+  const gripMark = prop.contactMarks?.find(mark => mark.id === input.gripMarkId && mark.kind === 'grip');
+  const mouthMark = actor.contactMarks?.find(mark => mark.id === input.mouthMarkId && mark.kind === 'mouth');
+  if (!gripMark || !mouthMark) {
+    throw new Error('请先标定道具握点与角色嘴边接触标记。');
+  }
+  const { graspFrame, mouthFrame, openEndFrame, releaseFrame, flightEndFrame } = input;
+  if (!(graspFrame < mouthFrame && mouthFrame <= openEndFrame && openEndFrame <= releaseFrame && releaseFrame < flightEndFrame)) {
+    throw new Error('帧顺序须满足 抓起 < 到嘴边 ≤ 开壳结束 ≤ 放开 < 结束。');
+  }
+  if (frameTimeMs(flightEndFrame) > lastValidFrameTime(shot.durationMs, saved.fps)) {
+    throw new Error('嘴边动作超出当前镜头时长。');
+  }
+  const character = actor.source.kind === 'character'
+    ? saved.characters.find(row => actor.source.kind === 'character' && row.id === actor.source.characterId)
+    : undefined;
+  if (character?.mode !== 'adaptive-parts' || activeRiglessAppearance(character, actor)) {
+    throw new Error('请选择带手部骨骼的分件角色。');
+  }
+  const handBone = contactHandBones(resolveEffectiveRig(character, actor)).find(bone => bone.id === input.handId);
+  if (!handBone) {
+    throw new Error('请选择角色已标定的手部骨骼。');
+  }
+  const partTarget = handBone.partId ? { target: { kind: 'character-part' as const, partId: handBone.partId } } : {};
+  let next = layers.setParentKey(saved, shotId, prop.id, frameTimeMs(graspFrame), actor.id, {
+    ...partTarget,
+    depthMode: input.depthMode ?? 'preserve',
+  });
+  // Align the hand bone so the prop's grip mark sits exactly on the actor's
+  // evaluated mouth mark across [mouthFrame, openEndFrame] (tracks head & body).
+  const shotNow = (p: Project) => p.shots.find(row => row.id === shotId)!;
+  const lockEndMs = Math.min(shot.durationMs, frameTimeMs(openEndFrame + 1, next.fps));
+  const mouthTimes = Array.from({ length: openEndFrame - mouthFrame + 1 }, (_, i) => frameTimeMs(mouthFrame + i, next.fps));
+  if (lockEndMs > mouthTimes.at(-1)!) mouthTimes.push(lockEndMs);
+  const mouthSamples = mouthTimes.map(timeMs => {
+    const evaluated = findVisible(sampleLayers(next, shotNow(next), timeMs), actor);
+    const target = resolveLayerContactMarkStagePoint(actor, evaluated, mouthMark);
+    return { timeMs, point: target };
+  });
+  const solver = new CharacterEndEffectorLockService({ createId });
+  next = solver.addLock(next, { shotId, layerId: actor.id }, {
+    boneId: handBone.id,
+    space: 'stage',
+    target: mouthSamples[0]!.point,
+    targetSamples: mouthSamples,
+    activeRange: { startMs: mouthSamples[0]!.timeMs, endMs: lockEndMs },
+  });
+
+  // Ensure the held prop tracks the hand bone origin -> grip offset smoothly.
+  const center = createCharacterPartAnimationClip(next, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
+  const releaseMs = frameTimeMs(releaseFrame, next.fps);
+  const beforeReleaseMs = frameTimeMs(releaseFrame - 1, next.fps);
+  const solvedAt = (timeMs: number) => sampleLayers(next, shotNow(next), timeMs);
+  const worldPivot = (row: EvaluatedLayer): Point => {
+    const m = evaluatedLayerWorldMatrix(row);
+    return { x: m.tx, y: m.ty };
+  };
+  const propRelease = worldPivot(findVisible(solvedAt(releaseMs), prop));
+  const propBefore = worldPivot(findVisible(solvedAt(beforeReleaseMs), prop));
+  const releaseVelocity: Point = {
+    x: propRelease.x - propBefore.x + (input.releasePush?.x ?? 0),
+    y: propRelease.y - propBefore.y + (input.releasePush?.y ?? 0),
+  };
+
+  next = layers.setParentKey(next, shotId, prop.id, releaseMs, null, { depthMode: input.depthMode ?? 'preserve' });
+  next = motion.applyStagedPositionSamples(
+    next,
+    { shotId, layerId: prop.id },
+    Array.from({ length: flightEndFrame - releaseFrame + 1 }, (_, i) => ({
+      timeMs: frameTimeMs(releaseFrame + i, next.fps),
+      point: {
+        x: propRelease.x + releaseVelocity.x * i,
+        y: propRelease.y + releaseVelocity.y * i,
+      },
+    })),
+    false,
+  );
+
+  // Validate single prop continuity and mouth alignment gap across the sequence.
+  const finalShot = shotNow(next);
+  const copies = propCopies(finalShot, prop);
+  let maxMouthGapPx = 0;
+  for (let frame = graspFrame; frame <= flightEndFrame; frame++) {
+    const timeMs = frameTimeMs(frame, next.fps);
+    const frameSample = sampleLayers(next, finalShot, timeMs);
+    if (copies.size > 0) {
+      assertSingleProp(frameSample, copies, prop.id, frame, { project: next, shot: finalShot, timeMs });
+    }
+    if (frame >= mouthFrame && frame <= openEndFrame) {
+      const actorEval = findVisible(frameSample, actor);
+      const leaf = actorEval.characterBonePose?.find(row => row.boneId === handBone.id)?.world;
+      if (!leaf) throw new Error(`第 ${frame} 帧缺少可求值手姿。`);
+      const handStage = pointThroughContactMatrix(
+        characterEndEffectorLayerStageMatrix(actorEval, center),
+        { x: leaf.tx, y: leaf.ty },
+      );
+      const mouthStage = resolveLayerContactMarkStagePoint(actor, actorEval, mouthMark);
+      const gap = Math.hypot(handStage.x - mouthStage.x, handStage.y - mouthStage.y);
+      if (gap > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) {
+        throw new Error(`第 ${frame} 帧手部未对齐嘴边标记（差 ${gap.toFixed(1)} px）。`);
+      }
+      maxMouthGapPx = Math.max(maxMouthGapPx, gap);
+    }
+  }
+  const boundAfterRelease = resolveLayerParentBindingAtTime(
+    finalShot.layers.find(row => row.id === prop.id)!,
+    releaseMs,
+  ).parentLayerId;
+  if (boundAfterRelease) {
+    throw new Error('放开后道具未能脱离手部独立运动。');
+  }
+
+  return {
+    project: next,
+    propId: prop.id,
+    actorId: actor.id,
+    handId: handBone.id,
+    shellOpenFrame: mouthFrame,
+    maxMouthGapPx,
+    releaseOrigin: propRelease,
+    releaseVelocity,
+  };
+}

@@ -20,3 +20,132 @@
   outline: 2px solid var(--ui-color-focus-ring);
   outline-offset: 2px;
 }
+
+.hand-grip-anchor-editor {
+  margin-bottom: var(--ui-space-3);
+  padding-bottom: var(--ui-space-3);
+  border-bottom: 1px solid var(--ui-color-separator);
+}
+
+.hand-grip-anchor-editor > summary {
+  cursor: pointer;
+  color: var(--ui-color-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: var(--ui-space-2);
+}
+
+.hand-grip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--ui-space-3);
+  align-items: start;
+}
+
+.hand-grip-surface {
+  display: grid;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.hand-grip-surface-label {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--ui-space-1);
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hand-grip-canvas,
+.hand-grip-preview {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 112px;
+  overflow: hidden;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-app);
+}
+
+.hand-grip-canvas {
+  cursor: crosshair;
+}
+
+.hand-grip-canvas img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.hand-grip-preview-stage {
+  position: relative;
+  overflow: visible;
+}
+
+.hand-grip-preview-original {
+  position: absolute;
+  inset: 0;
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.hand-grip-preview-replacement {
+  position: absolute;
+  left: 0;
+  top: 0;
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.hand-grip-crosshair {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--ui-color-selected-border);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  box-shadow: 0 0 0 1px var(--ui-color-surface-app);
+}
+
+.hand-grip-coords {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ui-space-1);
+}
+
+.hand-grip-coords label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+}
+
+.hand-grip-coords input {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hand-grip-empty {
+  color: var(--ui-color-text-muted);
+  font-size: 11px;
+}
+
+.hand-grip-error {
+  margin: var(--ui-space-1) 0 0;
+  color: var(--ui-color-error-text);
+  font-size: 12px;
+}

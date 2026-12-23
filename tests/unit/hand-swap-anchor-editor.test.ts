@@ -1,0 +1,177 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import {
+  CharacterService,
+  LayerService,
+  type CharacterPart,
+  type ImageAsset,
+} from '../../src/domain';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { CharacterPartInstanceSourceControl } from '../../src/renderer/features/properties/CharacterPartInstanceSourceControl';
+import { IDS, buildProject } from './domain/testProject';
+
+vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+function setupHandInstance() {
+  const base = buildProject();
+  const baseAsset = base.assets.find((a): a is ImageAsset => a.id === IDS.assetChar && a.kind === 'image')!;
+  const closeUpAsset: ImageAsset = {
+    ...baseAsset,
+    id: randomUUID(),
+    name: '近景握拳',
+    relativePath: 'assets/closeup-hand.png',
+    width: 300,
+    height: 180,
+    sha256: undefined,
+  };
+  const handPart: CharacterPart = {
+    partId: randomUUID(),
+    assetId: baseAsset.id,
+    source: { kind: 'manual', sourceId: 'hand:right' },
+    drawOrder: 0,
+    visible: true,
+    imageMapping: { sourceWidth: 160, sourceHeight: 160, crop: { x: 0, y: 0, width: 160, height: 160 }, exportScale: 1 },
+    restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 10, ty: 20 },
+  };
+  const originalNoHash = { ...baseAsset, width: 160, height: 160, sha256: undefined };
+  const created = new CharacterService().createAdaptiveParts({
+    ...base,
+    assets: base.assets.map(a => a.id === baseAsset.id ? originalNoHash : a).concat(closeUpAsset),
+  }, {
+    name: 'Hand swap actor',
+    parts: [handPart],
+    sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+  });
+  const characterId = created.characters.at(-1)!.id;
+  const placed = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, characterId, { x: 400, y: 360 });
+  editorProjectStore.open('hand-swap-anchor-editor', placed.project);
+  shotStore.select(IDS.shot);
+  timelineUiStore.seek(0, placed.project.shots[0]!.durationMs);
+  expect(selectionStore.enterCharacterInstanceEdit(placed.layer.id)).toBe(true);
+  selectionStore.selectCharacterInstanceItem('part', handPart.partId);
+  return {
+    layerId: placed.layer.id,
+    handPart,
+    originalAsset: originalNoHash,
+    closeUpAsset,
+  };
+}
+
+describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #2032)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    selectionStore.clear();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  });
+
+  it('lets the author pick/adjust grip anchors on original & replacement artwork, previews alignment, cancels cleanly, and commits one undoable hand swap', async () => {
+    vi.stubGlobal('pandaStage', {
+      assets: {
+        readThumbnail: vi.fn(async () => ({ ok: true, status: 'ready', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' })),
+      },
+    });
+    const { layerId, handPart, originalAsset, closeUpAsset } = setupHandInstance();
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const source = {
+      kind: 'image' as const,
+      assetId: originalAsset.id,
+      imageMapping: handPart.imageMapping!,
+    };
+
+    const render = () => act(async () => {
+      root.render(createElement(CharacterPartInstanceSourceControl, {
+        snapshot: editorProjectStore.getSnapshot() ?? snapshot,
+        partId: handPart.partId,
+        partName: '右手',
+        source,
+        baseSource: source,
+        autoKey: false,
+        legalKeyFrame: true,
+        overridden: false,
+        disabled: false,
+      }));
+    });
+
+    try {
+      await render();
+      // Open original-size replacement picker so close-up margins stay exact.
+      const trigger = host.querySelector<HTMLButtonElement>('[data-testid="character-instance-source-original"]')!;
+      await act(async () => trigger.click());
+
+      // Select close-up hand asset in the swap dialog.
+      const assetBtn = [...document.body.querySelectorAll('button')]
+        .find(btn => btn.textContent?.includes(closeUpAsset.name));
+      expect(assetBtn, 'close-up hand asset button').toBeDefined();
+      await act(async () => assetBtn!.click());
+
+      // Expand the grip anchor calibration section and adjust both anchors.
+      const anchorEditor = document.body.querySelector('[data-testid="hand-grip-anchor-editor"]');
+      expect(anchorEditor, 'hand-grip-anchor-editor').not.toBeNull();
+      const setNumber = async (label: string, value: string) => {
+        const input = document.body.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+        expect(input, label).not.toBeNull();
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+      };
+      await setNumber('原手型握点 X', '32');
+      await setNumber('原手型握点 Y', '48');
+      await setNumber('新手型握点 X', '210');
+      await setNumber('新手型握点 Y', '126');
+      const preview = document.body.querySelector('[data-testid="hand-grip-anchor-preview"]')!;
+      expect(preview).not.toBeNull();
+      expect(preview.getAttribute('data-gap-px')).toBe('0.000');
+
+      // Cancel must NOT write the project or add history.
+      const cancelBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="character-swap-cancel"]')!;
+      await act(async () => cancelBtn.click());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === layerId)?.characterPartOverrides).toBeUndefined();
+
+      // Re-open, select close-up hand, set anchors, and confirm.
+      await act(async () => trigger.click());
+      const assetBtn2 = [...document.body.querySelectorAll('button')]
+        .find(btn => btn.textContent?.includes(closeUpAsset.name))!;
+      await act(async () => assetBtn2.click());
+      await setNumber('原手型握点 X', '32');
+      await setNumber('原手型握点 Y', '48');
+      await setNumber('新手型握点 X', '210');
+      await setNumber('新手型握点 Y', '126');
+      const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="character-swap-confirm"]')!;
+      await act(async () => confirmBtn.click());
+
+      await vi.waitFor(() => {
+        const override = editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+          .find(l => l.id === layerId)?.characterPartOverrides?.[handPart.partId]?.visual;
+        expect(override).toBeDefined();
+      });
+      const visual = editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+        .find(l => l.id === layerId)!.characterPartOverrides![handPart.partId]!.visual!;
+      const mappedX = visual.alignment.a * 210 + visual.alignment.c * 126 + visual.alignment.tx;
+      const mappedY = visual.alignment.b * 210 + visual.alignment.d * 126 + visual.alignment.ty;
+      expect(mappedX).toBeCloseTo(32, 3);
+      expect(mappedY).toBeCloseTo(48, 3);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+      // Single undo reverts ONLY the hand swap.
+      await act(async () => { editorProjectStore.undo(); });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+        .find(l => l.id === layerId)?.characterPartOverrides).toBeUndefined();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+});

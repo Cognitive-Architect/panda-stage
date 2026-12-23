@@ -40,6 +40,7 @@ import {
   buildCoverageMaskClips,
   isDrawableStageLayer,
 } from '../../domain/selectors/coverageMaskGeometry';
+import { resolveCharacterPropOcclusionSplits } from '../../domain/selectors/propOcclusionSplit';
 import { CoverageMaskClipGroup, wrapCompositionPartClips } from './coverageMaskClip';
 import { renderFlaGraphicCanvas } from '../features/canvas/flaGraphicCanvasRenderer';
 import { canRetainStagePartNodes } from './persistent-stage-parts';
@@ -1181,7 +1182,32 @@ export function StageRenderer({
             {...outputSpace}
           >
           {directOutput && solidClear ? <Rect width={displayModel!.width} height={displayModel!.height} fill="black" listening={false} /> : null}
-          {displayModel!.layers.map((layer) => {
+          {(() => {
+            const shotForOcclusion = project.shots.find(candidate => candidate.id === displayModel!.shotId);
+            const occlusionSplit = shotForOcclusion
+              ? resolveCharacterPropOcclusionSplits({
+                  project,
+                  shot: shotForOcclusion,
+                  timeMs: displayModel!.timeMs,
+                  layers: displayModel!.layers.flatMap(stageLayer => {
+                    const sourceLayer = shotForOcclusion.layers.find(row => row.id === stageLayer.id);
+                    if (!sourceLayer || !isDrawableStageLayer(stageLayer)) return [];
+                    return [{
+                      id: stageLayer.id,
+                      layer: sourceLayer,
+                      effectiveDepth: stageLayer.effectiveDepth,
+                      visible: stageLayer.render.visible,
+                      opacity: stageLayer.render.opacity,
+                      parts: stageLayer.parts.map(part => ({
+                        characterPartId: part.characterPartId,
+                        drawOrder: part.drawOrder,
+                      })),
+                    }];
+                  }),
+                })
+              : null;
+            const layerById = new Map(displayModel!.layers.map(row => [row.id, row]));
+            return displayModel!.layers.map((layer) => {
             const render = layer.render;
             // Author-level mask Layers are authoring-only; their coverage is
             // applied by `CoverageMaskClipGroup` on each target Layer.
@@ -1195,6 +1221,47 @@ export function StageRenderer({
             const clip = coverageMaskClips.clips.get(layer.id) ?? null;
             const image = imageState.images.get(primaryPart.id);
             if (!image && !layer.visual) return null;
+            const hiddenPartIds = occlusionSplit?.hiddenPartIdsByCharacterId.get(layer.id);
+            const mainParts = hiddenPartIds
+              ? layer.parts.filter(part => !(part.characterPartId && hiddenPartIds.has(part.characterPartId)))
+              : layer.parts;
+            const frontOverlays = occlusionSplit?.frontOverlaysAfterPropId.get(layer.id);
+            const renderFrontOverlays = () => frontOverlays?.map((overlay) => {
+              const charLayer = layerById.get(overlay.characterLayerId);
+              if (!charLayer?.visual || !charLayer.render.visible) return null;
+              const charProjection = resolveLayerCameraTransform(charLayer, displayCamera, displayModel!.width, displayModel!.height);
+              if (!charProjection) return null;
+              const charClip = coverageMaskClips.clips.get(charLayer.id) ?? null;
+              const thumbParts = charLayer.parts.filter(part => Boolean(part.characterPartId && overlay.characterPartIds.has(part.characterPartId)));
+              if (thumbParts.length === 0) return null;
+              return (
+                <CoverageMaskClipGroup clip={charClip} key={`${charLayer.id}:thumb-front:${layer.id}`}>
+                <StageLayerSpace space={charLayer.parentSpace} projection={charProjection}>
+                <Group
+                  listening={false}
+                  name="stage-prop-front-thumb"
+                  opacity={charLayer.render.opacity}
+                  rotation={charLayer.render.rotationDeg}
+                  scaleX={charLayer.render.scaleX}
+                  scaleY={charLayer.render.scaleY}
+                  x={charLayer.render.x}
+                  y={charLayer.render.y}
+                >
+                  <PersistentStageParts
+                    composite={false}
+                    headGroup={charLayer.visual.headGroup}
+                    images={imageState.images}
+                    ownerLayerId={`${charLayer.id}:thumb-front:${layer.id}`}
+                    parts={thumbParts}
+                    resources={charLayer.resources}
+                    scheduleLayerDraw={drawMode === 'legacy-raf'}
+                    visualBounds={charLayer.visual.combinedLocalBounds}
+                  />
+                </Group>
+                </StageLayerSpace>
+                </CoverageMaskClipGroup>
+              );
+            });
             // #1460: one shared decision for the per-triangle pin-warp texture
             // path vs. the ordinary image path. Invalid/unsupported warp data
             // resolves to `plain` and keeps the pre-#1460 rendering.
@@ -1205,8 +1272,9 @@ export function StageRenderer({
             if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {
               if (!image) return null;
               return (
-                <CoverageMaskClipGroup clip={clip} key={layer.id}>
-                <StageLayerSpace key={layer.id} space={layer.parentSpace} projection={projection}>
+                <Fragment key={layer.id}>
+                <CoverageMaskClipGroup clip={clip}>
+                <StageLayerSpace space={layer.parentSpace} projection={projection}>
                 <KonvaImage
                   height={render.height}
                   image={image}
@@ -1223,6 +1291,8 @@ export function StageRenderer({
                 />
                 </StageLayerSpace>
                 </CoverageMaskClipGroup>
+                {renderFrontOverlays()}
+                </Fragment>
               );
             }
             // #1471 R3: the warped Layer's composite/effects cache rect follows
@@ -1232,8 +1302,9 @@ export function StageRenderer({
               ? pinWarpMeshDrawBounds(pinWarp)
               : layer.visual.combinedLocalBounds;
             return (
-              <CoverageMaskClipGroup clip={clip} key={layer.id}>
-              <StageLayerSpace key={layer.id} space={layer.parentSpace} projection={projection}>
+              <Fragment key={layer.id}>
+              <CoverageMaskClipGroup clip={clip}>
+              <StageLayerSpace space={layer.parentSpace} projection={projection}>
               <Group
                 listening={render.listening}
                 {...(layer.visual.explicitCompositionCrop && layer.visual.compositionCrop ? { clipX: layer.visual.compositionCrop.x,
@@ -1257,7 +1328,7 @@ export function StageRenderer({
                   headGroup={layer.visual.headGroup}
                   images={imageState.images}
                   ownerLayerId={layer.id}
-                  parts={layer.parts}
+                  parts={mainParts}
                   pinWarp={pinWarp}
                   resources={layer.resources}
                   scheduleLayerDraw={drawMode === 'legacy-raf'}
@@ -1267,8 +1338,11 @@ export function StageRenderer({
               </Group>
               </StageLayerSpace>
               </CoverageMaskClipGroup>
+              {renderFrontOverlays()}
+              </Fragment>
             );
-          })}
+            });
+          })()}
           </Group>
           <SubtitleSpace {...outputSpace}>
             {outputCaptions

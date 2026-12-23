@@ -19,11 +19,13 @@ import {
   captureCharacterPartInstanceEditTarget,
   characterPartInstanceImageSource,
   deleteCharacterPartAttachmentAtTarget,
+  planCharacterPartReplacementPreview,
   replaceCharacterPartInstanceSource,
   restoreCharacterPartInstanceSource,
   type CharacterPartInstanceEditTarget,
   type CharacterPartAttachmentWriteTarget,
 } from '../characters/characterPartInstanceEdit';
+import { HandGripAnchorEditor, type HandGripAnchors } from '../characters/HandGripAnchorEditor';
 
 type SizeMode = 'fit' | 'original';
 type PickRequest = {
@@ -32,9 +34,22 @@ type PickRequest = {
   writeTarget: CharacterPartAttachmentWriteTarget;
   currentSource: CharacterPartVisualSource;
 };
-type Replacement = PickRequest & { source: CharacterPartVisualSource };
+type Replacement = PickRequest & { source: CharacterPartVisualSource; anchors?: HandGripAnchors };
 
 const EMPTY_IMAGES: readonly ImageAsset[] = [];
+
+function defaultAnchor(width: number, height: number) {
+  return { x: Math.round(width * 5) / 10, y: Math.round(height * 5) / 10 };
+}
+
+function sourceThumbnailUrl(
+  thumbnails: Readonly<Record<string, { status: string; url?: string }>>,
+  assetId: string | undefined,
+): string | null {
+  if (!assetId) return null;
+  const entry = thumbnails[assetId];
+  return entry?.status === 'ready' && entry.url ? entry.url : null;
+}
 
 export function CharacterPartInstanceSourceControl({
   snapshot, partId, partName, source, baseSource, overridden, disabled, autoKey, activeKind, currentPointId, legalKeyFrame,
@@ -55,6 +70,8 @@ export function CharacterPartInstanceSourceControl({
   const keyMode = writeTarget === 'key' || (writeTarget === 'auto' && autoKey);
   const canReplace = !disabled && (!keyMode || legalKeyFrame);
   const [picker, setPicker] = useState<PickRequest | null>(null);
+  const [pendingSwap, setPendingSwap] = useState<ResourceSwapValue | null>(null);
+  const [gripAnchors, setGripAnchors] = useState<HandGripAnchors | null>(null);
   const [fallback, setFallback] = useState<Replacement | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -87,6 +104,8 @@ export function CharacterPartInstanceSourceControl({
     returnFocus.current = trigger;
     setError('');
     setFallback(null);
+    setPendingSwap(null);
+    setGripAnchors(null);
     setPicker({ target, sizeMode, writeTarget, currentSource: keyMode ? source : baseSource });
   };
 
@@ -110,21 +129,53 @@ export function CharacterPartInstanceSourceControl({
 
   const confirm = (value: ResourceSwapValue) => {
     const request = picker;
+    const anchors = gripAnchors ?? undefined;
     setPicker(null);
+    setPendingSwap(null);
+    setGripAnchors(null);
     if (!request || disabled) return;
     const current = request.currentSource;
     if ((value.kind === 'image' && current.kind === 'image' && value.assetId === current.assetId) ||
         (value.kind === 'fla-graphic' && current.kind === 'fla-graphic' && value.animationId === current.animationId)) {
       // Keeping the selected entry preserves its actual crop, node path,
       // author frame and instance transforms, not just its library ID.
-      void submit({ ...request, source: current });
+      void submit({ ...request, source: current, anchors });
     } else if (value.kind === 'image') {
       const asset = images.find(entry => entry.id === value.assetId);
-      if (asset) void submit({ ...request, source: characterPartInstanceImageSource(asset) });
+      if (asset) void submit({ ...request, source: characterPartInstanceImageSource(asset), anchors });
     } else {
       void submit({ ...request, source: { kind: 'fla-graphic', animationId: value.animationId } });
     }
   };
+
+  const baseImageAsset = baseSource.kind === 'image'
+    ? images.find(entry => entry.id === baseSource.assetId)
+    : undefined;
+  const activeSwapValue = pendingSwap ?? currentValue;
+  const replacementImageAsset = activeSwapValue.kind === 'image' && activeSwapValue.assetId
+    ? images.find(entry => entry.id === activeSwapValue.assetId)
+    : undefined;
+  const originalAnchorDims = baseImageAsset && baseSource.kind === 'image'
+    ? {
+        width: baseSource.imageMapping?.sourceWidth ?? baseImageAsset.width,
+        height: baseSource.imageMapping?.sourceHeight ?? baseImageAsset.height,
+      }
+    : null;
+  const resolvedAnchors: HandGripAnchors | null =
+    picker && baseImageAsset && replacementImageAsset && originalAnchorDims
+      ? gripAnchors ?? {
+          original: defaultAnchor(originalAnchorDims.width, originalAnchorDims.height),
+          replacement: defaultAnchor(replacementImageAsset.width, replacementImageAsset.height),
+        }
+      : null;
+  const anchorPreview = picker && resolvedAnchors && replacementImageAsset
+    ? planCharacterPartReplacementPreview({
+        target: picker.target,
+        source: characterPartInstanceImageSource(replacementImageAsset),
+        sizeMode: picker.sizeMode,
+        anchors: resolvedAnchors,
+      })
+    : null;
 
   const restore = () => {
     const target = captureCharacterPartInstanceEditTarget(partId);
@@ -204,9 +255,34 @@ export function CharacterPartInstanceSourceControl({
         <CharacterResourceSwapDialog open currentValue={currentValue}
           title={`替换素材 · ${partName}`} graphicDefinitions={graphics} graphicSelectionMode="definition"
           thumbnails={thumbnails} imageAssets={images} onThumbnailError={onThumbnailError}
+          context={resolvedAnchors && baseImageAsset && replacementImageAsset && originalAnchorDims ? (
+            <HandGripAnchorEditor
+              originalLabel={baseImageAsset.name}
+              originalSrc={sourceThumbnailUrl(thumbnails, baseImageAsset.id)}
+              originalWidth={originalAnchorDims.width}
+              originalHeight={originalAnchorDims.height}
+              replacementLabel={replacementImageAsset.name}
+              replacementSrc={sourceThumbnailUrl(thumbnails, replacementImageAsset.id)}
+              replacementWidth={replacementImageAsset.width}
+              replacementHeight={replacementImageAsset.height}
+              anchors={resolvedAnchors}
+              alignment={anchorPreview?.ok ? anchorPreview.visual.alignment : null}
+              previewError={anchorPreview && !anchorPreview.ok ? anchorPreview.message : undefined}
+              onChange={setGripAnchors}
+              onReset={() => setGripAnchors(null)}
+            />
+          ) : undefined}
+          onSelectionChange={(value) => {
+            setPendingSwap(value);
+            setGripAnchors(null);
+          }}
           returnFocusTo={returnFocus.current} allowSameValueConfirm={Boolean(pickerIsKey || (overridden &&
             (pickerSource.kind === 'image' || (!pickerSource.nodePath && !pickerSource.regionRef && !pickerSource.regionVector))))}
-          onCancel={() => setPicker(null)} onConfirm={confirm} />
+          onCancel={() => {
+            setPicker(null);
+            setPendingSwap(null);
+            setGripAnchors(null);
+          }} onConfirm={confirm} />
       )}
     </details>
   );

@@ -290,8 +290,7 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     const frameStart = frameTimeMs(frame);
     for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
       const at = pose(next, solvedShot, time);
-      if (frame >= overlapStart && frame < overlapEnd)
-        assertSingleVisibleProp(at, sameProp, prop.id, `共握第 ${frame} 帧`, { project: next, shot: solvedShot, timeMs: time });
+      assertSingleVisibleProp(at, sameProp, prop.id, frame >= overlapStart && frame < overlapEnd ? `共握第 ${frame} 帧` : `交接第 ${frame} 帧`, { project: next, shot: solvedShot, timeMs: time });
       const held = visible(at, prop);
       for (const { grip, center } of paths) {
         if (frame < grip.graspFrame || frame >= grip.releaseFrame) continue;

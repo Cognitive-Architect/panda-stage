@@ -2,6 +2,7 @@ import type { CharacterPartVisualSource, ImageAsset, VisualLocalRect } from '../
 import {
   CharacterPartInstanceService,
   characterPartInstanceBaseVisualSource,
+  type CharacterPartInstanceReplaceInput,
 } from '../../../domain/services/CharacterPartInstanceService';
 import { CharacterPartAttachmentEventService } from '../../../domain/services/CharacterPartAttachmentEventService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -33,8 +34,31 @@ export interface CharacterPartInstanceReplaceOptions {
   readonly allowRigidFallback?: boolean;
   readonly visibleBounds?: VisualLocalRect;
   readonly originalVisibleBounds?: VisualLocalRect;
+  readonly anchors?: CharacterPartInstanceReplaceInput['anchors'];
   readonly isCurrent?: () => boolean;
   readonly writeTarget?: CharacterPartAttachmentWriteTarget;
+}
+
+export function planCharacterPartReplacementPreview(input: {
+  readonly target: CharacterPartInstanceEditTarget;
+  readonly source: CharacterPartVisualSource;
+  readonly sizeMode: 'fit' | 'original';
+  readonly anchors?: CharacterPartInstanceReplaceInput['anchors'];
+}) {
+  const { snapshot, scope, partId } = input.target;
+  try {
+    const visual = new CharacterPartInstanceService().planReplacement(snapshot.project, {
+      shotId: scope.shotId,
+      layerId: scope.layerId,
+      partId,
+      source: input.source,
+      sizeMode: input.sizeMode,
+      ...(input.anchors ? { anchors: input.anchors } : {}),
+    });
+    return { ok: true as const, visual };
+  } catch (error) {
+    return { ok: false as const, message: error instanceof Error ? error.message : '无法预览握点对齐。' };
+  }
 }
 
 export function characterPartInstanceImageSource(asset: ImageAsset): CharacterPartVisualSource {
@@ -88,7 +112,7 @@ function pixelBounds(asset: ImageAsset, image: HTMLImageElement | undefined): Vi
 
 /** Both Inspector and an explicit Stage Part drop use the same guarded edit. */
 export async function replaceCharacterPartInstanceSource({
-  target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, isCurrent, writeTarget = 'auto',
+  target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, anchors, isCurrent, writeTarget = 'auto',
 }: CharacterPartInstanceReplaceOptions): Promise<boolean> {
   const active = () => targetCurrent(target) && (isCurrent?.() ?? true);
   if (!active()) return false;
@@ -134,7 +158,15 @@ export async function replaceCharacterPartInstanceSource({
   }
   if (!active()) return false;
   const key = writesAttachmentKey(target, writeTarget);
-  const input = { ...address, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds };
+  const input = {
+    ...address,
+    source,
+    sizeMode,
+    allowRigidFallback,
+    visibleBounds,
+    originalVisibleBounds,
+    ...(anchors ? { anchors } : {}),
+  };
   return editorProjectStore.editProjectWithResult((project) => ({
     project: key
       ? new CharacterPartAttachmentEventService().setSource(project, { ...input, timeMs: target.timeMs })
