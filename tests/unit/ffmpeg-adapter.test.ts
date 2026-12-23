@@ -250,11 +250,15 @@ describe('FFmpegAdapter', () => {
     }, new AbortController().signal)).rejects.toThrow('packet clock');
   });
 
-  it.each(['alpha-tag', 'clock', 'key-boundary', 'alpha-frames'] as const)('rejects independent alpha WebM with invalid %s evidence', async invalid => {
+  it.each(['alpha-tag', 'clock', 'decode-clock', 'missing-duration', 'key-boundary', 'alpha-frames', 'side-data-as-packet', 'truncated-json'] as const)('rejects independent alpha WebM with invalid %s evidence', async invalid => {
     const stream = { codec_type: 'video', codec_name: 'vp9', profile: 'Profile 0', pix_fmt: 'yuv420p',
       width: 16, height: 16, time_base: '1/1000', start_pts: 0, tags: { ALPHA_MODE: invalid === 'alpha-tag' ? '0' : '1' } };
-    const packets = '0,0,41,' + (invalid === 'key-boundary' ? '___' : 'K__') + ',\n' +
-      (invalid === 'clock' ? '43,43' : '42,42') + ',41,___,\n';
+    const packets = JSON.stringify({ packets: [
+      { pts: 0, dts: 0, duration: 41, flags: invalid === 'key-boundary' ? '___' : 'K__', side_data_list: [{}] },
+      { pts: invalid === 'clock' ? 43 : 42, dts: invalid === 'decode-clock' ? 43 : 42,
+        ...(invalid === 'missing-duration' ? {} : { duration: 41 }), flags: '___', side_data_list: [{}] },
+      ...(invalid === 'side-data-as-packet' ? [{}] : []),
+    ] });
     const decoded = [
       '0,0,0,1,640,' + 'a'.repeat(32),
       '1,0,0,1,256,' + 'b'.repeat(32),
@@ -262,7 +266,7 @@ describe('FFmpegAdapter', () => {
       ...(invalid === 'alpha-frames' ? [] : ['1,1,1,1,256,' + 'd'.repeat(32)]),
     ].join('\n');
     const response = (stdout: string): ProcessResult => ({ code: 0, signal: null, stdout, stderr: '' });
-    const runner = new FakeRunner([response(JSON.stringify({ streams: [stream] })), response(packets), response(decoded)]);
+    const runner = new FakeRunner([response(JSON.stringify({ streams: [stream] })), response(invalid === 'truncated-json' ? packets.slice(0, -2) : packets), response(decoded)]);
     await expect(new FFmpegAdapter({ runner }).inspectIndependentWebm('review.webm', {
       fps: 24, width: 16, height: 16, frameCount: 2, keyFrames: [0],
     }, new AbortController().signal)).rejects.toThrow(/WebM|alpha/i);
@@ -278,7 +282,10 @@ describe('FFmpegAdapter', () => {
       width: 16, height: 16, time_base: '1/1000', start_pts: videoStart, tags: { ALPHA_MODE: '1' } };
     const audio = { codec_type: 'audio', codec_name: 'opus', sample_rate: '48000', time_base: '1/1000', start_pts: audioStart,
       extradata: '\n00000000: 4f70 7573 4865 6164 0102 ' + preSkip + ' 80bb 0000  OpusHead\n' };
-    const packets = `${videoStart},${videoStart},41,K__,\n${videoStart + 42},${videoStart + 42},41,___,\n`;
+    const packets = JSON.stringify({ packets: [
+      { pts: videoStart, dts: videoStart, duration: 41, flags: 'K_', side_data_list: [{}] },
+      { pts: videoStart + 42, dts: videoStart + 42, duration: 41, flags: '__', side_data_list: [{}] },
+    ] });
     const decoded = [
       '0,0,0,1,640,' + 'a'.repeat(32), '1,0,0,1,256,' + 'b'.repeat(32),
       '0,1,1,1,640,' + 'c'.repeat(32), '1,1,1,1,256,' + 'd'.repeat(32),
@@ -291,6 +298,50 @@ describe('FFmpegAdapter', () => {
     if (allowed) await expect(result).resolves.toMatchObject({ frames: ['a'.repeat(32) + ':' + 'b'.repeat(32),
       'c'.repeat(32) + ':' + 'd'.repeat(32)] });
     else await expect(result).rejects.toThrow('absolute clock or Opus pre-skip');
+  });
+
+  it.each([true, false])('requires actual first decoded sample evidence for the legacy Opus convention (%s)', async valid => {
+    const video = { codec_type: 'video', codec_name: 'vp9', profile: 'Profile 0', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/1000', start_pts: 7, tags: { ALPHA_MODE: '1' } };
+    const audio = { codec_type: 'audio', codec_name: 'opus', sample_rate: '48000', time_base: '1/1000', start_pts: -7,
+      extradata: '\n00000000: 4f70 7573 4865 6164 0101 3801 80bb 0000  OpusHead\n' };
+    const packets = JSON.stringify({ packets: [
+      { pts: 7, dts: 7, duration: 41, flags: 'K_', side_data_list: [{}] },
+      { pts: 49, dts: 49, duration: 41, flags: '__', side_data_list: [{}] },
+    ] });
+    const first = JSON.stringify({ packets_and_frames: [
+      { type: 'packet', pts: -7, dts: -7, duration: 20 },
+      { type: 'frame', pts: valid ? 0 : 7, best_effort_timestamp: valid ? 0 : 7, nb_samples: 648 },
+    ] });
+    const decoded = [
+      '0,0,0,1,640,' + 'a'.repeat(32), '1,0,0,1,256,' + 'b'.repeat(32),
+      '0,1,1,1,640,' + 'c'.repeat(32), '1,1,1,1,256,' + 'd'.repeat(32),
+    ].join('\n');
+    const response = (stdout: string): ProcessResult => ({ code: 0, signal: null, stdout, stderr: '' });
+    const runner = new FakeRunner([response(JSON.stringify({ streams: [video, audio] })), response(packets), response(first), response(decoded)]);
+    const result = new FFmpegAdapter({ runner }).inspectIndependentWebm('mixed.webm', {
+      fps: 24, width: 16, height: 16, frameCount: 2, keyFrames: [0], mixed: true,
+    }, new AbortController().signal);
+    if (valid) await expect(result).resolves.toMatchObject({ frames: ['a'.repeat(32) + ':' + 'b'.repeat(32), 'c'.repeat(32) + ':' + 'd'.repeat(32)] });
+    else await expect(result).rejects.toThrow('legacy Opus preroll proof');
+  });
+
+  it('keeps legacy nested BlockAdditional JSON distinct from actual WebM packets', async () => {
+    const stream = { codec_type: 'video', codec_name: 'vp9', profile: 'Profile 0', pix_fmt: 'yuv420p',
+      width: 16, height: 16, time_base: '1/1000', start_pts: 0, tags: { alpha_mode: '1' } };
+    // Actual compact JSON shape emitted by the bundled FFprobe 5.1 release.
+    const packets = '{ "packets": [\n{ "pts": 0, "dts": 0, "duration": 41, "flags": "K_", "side_data_list": [\n{ }\n] },' +
+      '\n{ "pts": 42, "dts": 42, "duration": 41, "flags": "__", "side_data_list": [\n{ }\n] }\n] }';
+    const decoded = [
+      '0,0,0,1,640,' + 'a'.repeat(32), '1,0,0,1,256,' + 'b'.repeat(32),
+      '0,1,1,1,640,' + 'c'.repeat(32), '1,1,1,1,256,' + 'd'.repeat(32),
+    ].join('\n');
+    const response = (stdout: string): ProcessResult => ({ code: 0, signal: null, stdout, stderr: '' });
+    const runner = new FakeRunner([response(JSON.stringify({ streams: [stream] })), response(packets), response(decoded)]);
+    await expect(new FFmpegAdapter({ runner }).inspectIndependentWebm('review.webm', {
+      fps: 24, width: 16, height: 16, frameCount: 2, keyFrames: [0],
+    }, new AbortController().signal)).resolves.toMatchObject({ frames: ['a'.repeat(32) + ':' + 'b'.repeat(32), 'c'.repeat(32) + ':' + 'd'.repeat(32)] });
+    expect(runner.calls[1]?.args).toContain('json=compact=1');
   });
 
   it('reads the version banner and actual MP4 encoders together, ignoring build flags', async () => {

@@ -1971,10 +1971,17 @@ export class FFmpegAdapter {
         row.time_base !== '1/1000' || typeof start !== 'number' || !Number.isSafeInteger(start) ||
         (!expected.mixed && start !== 0) || !tags ||
         String(tags.alpha_mode ?? tags.ALPHA_MODE) !== '1') throw Error('Independent alpha WebM stream configuration did not match.');
+    // FFprobe 5.1's CSV writer emits an extra empty physical row for
+    // Matroska BlockAdditional (VP9 alpha) side data. Read the actual packet
+    // objects instead; nested side data is not a presentation slot. Compact
+    // JSON keeps the complete bounded table within the packet capture limit.
     const packet = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
-      '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'csv=p=0', file], { signal, packetTable: true });
+      '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'json=compact=1', file], { signal, packetTable: true });
     signal.throwIfAborted();
-    const packets = packet.stdout.trim().split(/\r?\n/u);
+    if (packet.code !== 0 || packet.stderr.trim()) throw Error('Independent WebM packet clock or key boundaries did not match.');
+    let packets: unknown;
+    try { packets = (JSON.parse(packet.stdout) as { packets?: unknown }).packets; }
+    catch { throw Error('Independent WebM packet table was not complete JSON.'); }
     if (expected.mixed) {
       const audio = streams.find(stream => stream.codec_type === 'audio');
       // The native mixer uses libopus at 48 kHz with its default 312-sample
@@ -1985,20 +1992,43 @@ export class FFmpegAdapter {
         ? /^00000000:\s*([a-f0-9]{4}(?:\s+[a-f0-9]{4}){5})\b/imu.exec(audio.extradata)?.[1] : undefined;
       const head = headHex ? Buffer.from(headHex.replace(/\s+/gu, ''), 'hex') : undefined;
       if (audio?.codec_name !== 'opus' || Number(audio.sample_rate) !== 48000 || audio.time_base !== '1/1000' ||
-          !head || head.subarray(0, 8).toString('ascii') !== 'OpusHead' || head[8] !== 1 || head.readUInt16LE(10) !== 312 ||
-          ![Math.floor(312 / 48), Math.ceil(312 / 48)].some(delay =>
-            (start === 0 && audio.start_pts === -delay) || (start === delay && audio.start_pts === 0))) {
+          !head || head.subarray(0, 8).toString('ascii') !== 'OpusHead' || head[8] !== 1 || head.readUInt16LE(10) !== 312) {
         throw Error('Independent WebM mixed absolute clock or Opus pre-skip did not match.');
+      }
+      const canonical = [Math.floor(312 / 48), Math.ceil(312 / 48)].some(delay =>
+        (start === 0 && audio.start_pts === -delay) || (start === delay && audio.start_pts === 0));
+      if (!canonical) {
+        // The native legacy muxer (the bundled FFmpeg 4.1 release) shifts
+        // video by +7 ms while its Matroska Opus demuxer exposes -7 ms
+        // preroll. This is NOT an arbitrary shared offset. Establish the
+        // precise first packet and decoded, pre-skip-trimmed first sample
+        // frame before accepting this one additional, observed convention.
+        const delay = Math.ceil(312 / 48);
+        if (start !== delay || audio.start_pts !== -delay)
+          throw Error('Independent WebM mixed absolute clock or Opus pre-skip did not match.');
+        const first = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'a:0',
+          '-read_intervals', '%+#1', '-show_entries', 'packet=pts,dts,duration:frame=pts,best_effort_timestamp,nb_samples',
+          '-of', 'json', file], { signal });
+        signal.throwIfAborted();
+        let rows: unknown;
+        try { rows = (JSON.parse(first.stdout) as { packets_and_frames?: unknown }).packets_and_frames; }
+        catch { throw Error('Independent WebM legacy Opus preroll proof did not match.'); }
+        if (first.code !== 0 || first.stderr.trim() || !Array.isArray(rows) || rows.length !== 2 ||
+            rows[0]?.type !== 'packet' || rows[0].pts !== -delay || rows[0].dts !== -delay || rows[0].duration !== 20 ||
+            rows[1]?.type !== 'frame' || rows[1].pts !== 0 || rows[1].best_effort_timestamp !== 0 || rows[1].nb_samples !== 960 - 312)
+          throw Error('Independent WebM legacy Opus preroll proof did not match.');
       }
     }
     const starts = new Set(expected.keyFrames);
-    if (packet.code !== 0 || packet.stderr.trim() || packets.length !== expected.frameCount ||
-        packets.some((line, index) => {
-          const [pts, dts, duration, flags] = line.split(',');
+    if (!Array.isArray(packets) || packets.length !== expected.frameCount ||
+        packets.some((entry: unknown, index) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+          const { pts, dts, duration, flags } = entry as Record<string, unknown>;
           const time = start + Math.round(index * 1000 / expected.fps);
-          return !/^-?\d+$/u.test(pts ?? '') || !/^-?\d+$/u.test(dts ?? '') || Number(pts) !== time || Number(dts) !== time ||
-            ![Math.floor(1000 / expected.fps), Math.ceil(1000 / expected.fps)].includes(Number(duration)) ||
-            !flags || starts.has(index) && !flags.startsWith('K');
+          return typeof pts !== 'number' || !Number.isSafeInteger(pts) || typeof dts !== 'number' || !Number.isSafeInteger(dts) ||
+            pts !== time || dts !== time || typeof duration !== 'number' || !Number.isSafeInteger(duration) ||
+            ![Math.floor(1000 / expected.fps), Math.ceil(1000 / expected.fps)].includes(duration) ||
+            typeof flags !== 'string' || !flags || starts.has(index) && !flags.startsWith('K');
         })) throw Error('Independent WebM packet clock or key boundaries did not match.');
     const frames = await this.readIndependentWebmFrames(file, expected, signal);
     // Matroska stream-copy normalizes tag spelling to uppercase on some FFmpeg builds.
