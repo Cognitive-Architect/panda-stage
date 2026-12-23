@@ -1582,6 +1582,34 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
       const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
       const signatures = new Map<string, string>();
+      const signatureOf = (candidate: Candidate) => {
+        const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
+          .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
+        return bytesToHex(sha256(JSON.stringify(ordered)));
+      };
+      const candidateSignatures = new Map<string, string>();
+      if (ranking) {
+        // A measured representative belongs to an exact live candidate and
+        // native delta, not its current director preference. Keep that valid
+        // receipt when an equivalent row becomes preferred or is prepared
+        // later. Otherwise use declared direction then original plan order.
+        const representatives = new Map<string, { row: BatchRow; measured: boolean }>();
+        for (const row of scoped) {
+          if (row.status !== 'ready') continue;
+          const candidate = set.candidates.get(row.id);
+          if (!candidate?.changes.length) continue;
+          const signature = signatureOf(candidate);
+          candidateSignatures.set(row.id, signature);
+          const cached = retained?.candidates.get(candidate);
+          const measured = !!cached && cached.version === candidate.version && cached.signature === signature;
+          const previous = representatives.get(signature);
+          if (!previous || measured && !previous.measured ||
+              measured === previous.measured && !!row.direction && !previous.row.direction) {
+            representatives.set(signature, { row, measured });
+          }
+        }
+        for (const [signature, representative] of representatives) signatures.set(signature, representative.row.id);
+      }
       const ranked: { row: BatchRow; version: number; tier: number; error?: number; score?: ReturnType<typeof scoreRehearsalBatchCandidate> }[] = [];
       const timingEntries = [];
       const evidence: ({ id: string; status: string; version?: number; duplicateOf?: string } &
@@ -1602,11 +1630,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           continue;
         }
         // Deduplicate actual native differences before any optional timing triage.
-        const ordered = candidate.changes.map(change => [pathKey(change.path), change.after !== undefined, change.after] as const)
-          .sort(([first], [second]) => first < second ? -1 : first === second ? 0 : 1);
-        const signature = bytesToHex(sha256(JSON.stringify(ordered)));
+        const signature = candidateSignatures.get(row.id) ?? signatureOf(candidate);
         const duplicateOf = signatures.get(signature);
-        if (duplicateOf) {
+        if (duplicateOf && duplicateOf !== row.id) {
           duplicates++;
           if (contactSound) timingEntries.push({ id: row.id, status: 'duplicate', duplicateOf });
           if (ranking) evidence.push({ id: row.id, status: 'duplicate', duplicateOf });

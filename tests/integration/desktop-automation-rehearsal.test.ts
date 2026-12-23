@@ -900,6 +900,61 @@ it('finds five compatible measured directions by replacing the locally best near
   } finally { run({ kind: 'release', setId }); editorProjectStore.clear(); }
 });
 
+it('keeps exact measured native duplicate evidence when a new label becomes preferred on zero budget', () => {
+  const project = buildProject();
+  editorProjectStore.open('flash-duplicate-measurement-rank.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!, expectedRevision = initial.revision, setId = randomUUID();
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => { throw Error('Measurement reranking must not render.'); });
+  const variant = (direction: string, offset: number) => ({ label: direction, direction, operations: [{
+    name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': offset } },
+  }] });
+  const observed = vi.spyOn(batchRanking, 'measureRehearsalBatchCandidate');
+  try {
+    expect(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: '重复演法重排', shotIds: [IDS.shot],
+      variants: [variant('新偏好', 25), variant('原偏好', 25), variant('另一种', 75)] }))
+      .toMatchObject({ ok: true, data: { pending: 3 } });
+    const page = run({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const [duplicate, representative, other] = (page.data.rows as { id: string }[]).map(row => row.id);
+    const ranking = { allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
+      target: { x: 500, y: 600 }, scalePx: 10, weight: 1 } };
+    const action = { kind: 'batch-shortlist', setId, ranking };
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [representative, other] })).toMatchObject({ ok: true });
+    expect(run({ ...action, preferredDirections: ['原偏好'], ranking: { ...ranking, maxNewMeasurements: 2 } }))
+      .toMatchObject({ ok: true, data: { recommendations: [{ id: representative }, { id: other }],
+        ranking: { measurement: { newMeasurements: 2, reusedMeasurements: 0 } } } });
+    expect(observed).toHaveBeenCalledTimes(2);
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [duplicate] })).toMatchObject({ ok: true });
+    const reversed = { ...action, preferredDirections: ['新偏好'], ranking: { ...ranking, maxNewMeasurements: 0 } };
+    for (const preferredDirections of [['新偏好'], ['原偏好'], ['新偏好']]) {
+      expect(run({ ...reversed, preferredDirections })).toMatchObject({ ok: true, data: {
+        recommendations: [{ id: representative }, { id: other }],
+        ranking: { candidatesMeasured: 2, candidatesScored: 2, measurement: { newMeasurements: 0, reusedMeasurements: 2, remainingIds: [] },
+          rows: expect.arrayContaining([expect.objectContaining({ id: duplicate, status: 'duplicate', duplicateOf: representative }),
+            expect.objectContaining({ id: representative, status: 'scored', geometry: { point: { x: 525, y: 600 }, distancePx: 25, status: 'checked' } })]) },
+      } });
+    }
+    expect(observed).toHaveBeenCalledTimes(2);
+    // Releasing the measured representative invalidates its receipt: an
+    // equivalent remaining candidate must get its own current-version proof.
+    expect(run({ kind: 'release', setId, candidateId: representative })).toMatchObject({ ok: true });
+    expect(run(reversed)).toMatchObject({ ok: true, data: {
+      recommendations: [{ id: other }], ranking: { measurement: { newMeasurements: 0, reusedMeasurements: 1, remainingIds: [duplicate] } },
+    } });
+    expect(run({ ...reversed, ranking: { ...ranking, maxNewMeasurements: 1 } })).toMatchObject({ ok: true, data: {
+      recommendations: [{ id: duplicate }, { id: other }], ranking: { measurement: { newMeasurements: 1, reusedMeasurements: 1, remainingIds: [] } },
+    } });
+    expect(observed).toHaveBeenCalledTimes(3);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { observed.mockRestore(); run({ kind: 'release', setId }); editorProjectStore.clear(); }
+});
+
 it('reranks only the requested prepared batch candidates by a real cue-to-clip offset without rendering or listening', () => {
   const base = buildProject();
   const assetId = randomUUID(), clipId = randomUUID(), markerId = randomUUID(), cueId = randomUUID();
