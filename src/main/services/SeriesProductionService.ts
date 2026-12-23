@@ -1,3 +1,5 @@
+import { readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { isDeepStrictEqual } from 'node:util';
 import { defaultSeriesCutId } from '../../shared/series-saved-scene';
 import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
 import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
@@ -37,7 +39,7 @@ import type { ProjectOperationCoordinator } from './ProjectOperationCoordinator'
 import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } from './SeriesProductionPlan';
 import { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-drafts';
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
-import { createProductionRecoveryStore, inspectProductionRestart, productionOutputIdentity, productionRoot } from '../ipc/desktop-automation-production-recovery';
+import { createProductionRecoveryStore, inspectProductionRestart, productionOutputIdentity, productionRoot, verifyProductionRecoveryProof } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, roughCutSceneSelection, readRoughCutSceneCoverage, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
@@ -973,7 +975,7 @@ export class SeriesProductionService {
     if (!canonicalRoot || !rootInfo?.isDirectory() || rootInfo.isSymbolicLink() ||
         row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot)) throw denied();
     const projectFile = path.join(root, PROJECT_FILE_NAME);
-    const portableIdentity = action.kind === 'prepare-portable-episode-check' ? await productionOutputIdentity(projectFile) : undefined;
+    const savedIdentity = await productionOutputIdentity(projectFile);
     const result = await this.projects.withSavedSnapshot(root, async ({ project }) => {
       const template = project.seriesTemplate;
       if (project.id !== row.projectId || template?.kind !== 'episode' || template.spec.versionId !== templatePin(journal, row).templateVersionId ||
@@ -984,7 +986,7 @@ export class SeriesProductionService {
     // Do not splice a newer batch/operation or retargeted project into an older read.
     const latest = await this.require(journal.batchId);
     if (await productionRoot(root).catch(() => null) !== canonicalRoot || digest(latest) !== digest(journal) ||
-        portableIdentity && digest(await productionOutputIdentity(projectFile)) !== digest(portableIdentity))
+        digest(await productionOutputIdentity(projectFile)) !== digest(savedIdentity))
       throw new Error('交接记录在读取期间改变，请重新读取。');
     return result;
   }
@@ -1062,6 +1064,32 @@ export class SeriesProductionService {
       const localQuota = quota?.episodes.find(item => item.episodeId === action.episodeId);
       const drafts = this.recoveryProfile ? await createRehearsalDraftStore(this.recoveryProfile)
         .list(project.id, root, 0, 20).catch(() => undefined) : undefined;
+      const director = this.recoveryProfile ? createDirectorReviewStore(this.recoveryProfile) : undefined;
+      const directorChoices: SeriesEpisodeTakeover['directorChoices'] = director ? await (async () => {
+        const page = await director.list(project.id, root, undefined, 20);
+        let unreadableCount = page.reviews.filter(row => row.status === 'unavailable').length;
+        const choices = await Promise.all(page.reviews.flatMap(row => row.status === 'recorded' && row.confirmedRehearsal
+          ? [(async () => {
+            const record = await director.get(project.id, root, row.reviewId).catch(() => undefined);
+            if (!record?.confirmedRehearsal || !record.capture ||
+                !isDeepStrictEqual(record.confirmedRehearsal, row.confirmedRehearsal)) { unreadableCount++; return undefined; }
+            // A terminal deletion can legitimately read undefined, but a
+            // missing owner (Shot, layer or track) is not the recorded deletion.
+            // Keep the stricter saved-target rule local to this handoff view.
+            const addressed = record.shotIds.every(id => project.shots.some(shot => shot.id === id)) &&
+              record.changes.every(change => readRehearsalValue(project, change.path).found);
+            const matched = addressed && await verifyProductionRecoveryProof({ kind: 'director', reviewId: record.id, ...record.capture },
+              project, async () => record);
+            return { reviewId: record.id, title: record.title, shotIds: record.shotIds,
+              selection: record.confirmedRehearsal, changedProperties: record.changes.length,
+              savedTargets: matched ? 'match' as const : 'not-verified' as const,
+              deferredCount: record.deferredRehearsalBeats?.length ?? 0,
+              ...(record.deferredRehearsalBeats && { deferredBeats: record.deferredRehearsalBeats }) };
+          })()] : []));
+        return { scope: 'original-confirmations-only' as const, status: 'page' as const,
+          entries: choices.filter(row => row !== undefined), nextReviewId: page.nextReviewId, unreadableCount };
+      })().catch(() => ({ scope: 'original-confirmations-only' as const, status: 'unavailable' as const,
+        entries: [], nextReviewId: null, unreadableCount: 0 })) : undefined;
       // We cannot prove a candidate against newer unsaved editor revisions here.
       // Returning a durable draft never implies formal adoption or permission to apply it.
       return { authority: 'local-desktop', episodeId: action.episodeId, projectId: project.id,
@@ -1076,8 +1104,9 @@ export class SeriesProductionService {
         saved: { updatedAt: project.updatedAt, previousReceiptAt: row.projectUpdatedAt, state: savedState,
           sourceId: source ? source.id : undefined, shotIds },
         historicalGaps: row.gaps ?? [],
-        ...(drafts ? { candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: drafts.summaries.map(({ id, label }) => ({ id, label })),
+        ...(drafts ? { candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: drafts.summaries.map(({ id, label, source, shotIds }) => ({ id, label, source, shotIds })),
           total: drafts.total, unreadableCount: drafts.unreadableCount } } : {}),
+        ...(directorChoices && { directorChoices }),
         ...(quota && localQuota ? { quota: { authority: quota.authority, external: quota.external, totals: localQuota.totals,
           operations: quota.operations.filter(item => item.episodeId === action.episodeId) } } : {}),
       };

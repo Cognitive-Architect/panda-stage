@@ -391,8 +391,21 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           <ul>{handoffValue.historicalGaps.map((gap, index) => <li key={index}>{gap.label}：{gap.detail ?? gap.status}</li>)}</ul>
         </details>}
         {handoffValue.candidates && <details><summary>保留排练（采纳状态未核对）· {handoffValue.candidates.total}</summary>
-          <ul>{handoffValue.candidates.entries.map(item => <li key={item.id}>{item.label} · {item.id}</li>)}</ul>
+          <ul>{handoffValue.candidates.entries.map(item => <li key={item.id}>{item.label} · {item.id}
+            {item.source && ` · 原候选 ${item.source.candidateId}／v${item.source.candidateVersion}`}</li>)}</ul>
           {handoffValue.candidates.unreadableCount > 0 && <p>有 {handoffValue.candidates.unreadableCount} 条未能读取。</p>}
+        </details>}
+        {handoffValue.directorChoices && <details><summary>原导演采纳记录（只读核对）</summary>
+          {handoffValue.directorChoices.status === 'unavailable' ? <p>原采纳记录不可读，不能据此认领或重发。</p> :
+            <>
+              <ul>{handoffValue.directorChoices.entries.map(item => <li key={item.reviewId}>{item.title} ·
+                {item.savedTargets === 'match' ? '查询时保存版的改动目标匹配' : '保存目标未核实（可能未保存或后来修改）'} ·
+                候选 {item.selection.candidateId}／v{item.selection.candidateVersion} · 回执 {item.reviewId}
+                {item.deferredCount > 0 && ` · 原待补项 ${item.deferredCount}`}
+                {item.deferredBeats?.map((beat, i) => <p key={i}>原待补：{beat.label}（{beat.startMs}–{beat.endMs}ms） · {beat.reason}</p>)}</li>)}</ul>
+              {handoffValue.directorChoices.unreadableCount > 0 && <p>有 {handoffValue.directorChoices.unreadableCount} 条未能读取。</p>}
+              {handoffValue.directorChoices.nextReviewId && <p>还有其他记录，可打开本集的采纳历史继续核对。</p>}
+            </>}
         </details>}
       </section>}
       {receipt?.quota && <details>

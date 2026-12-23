@@ -5,6 +5,7 @@ import { SeriesEpisodeOptionsSchema } from '../domain/models/seriesTemplate';
 import { DirectorCameraModeSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { AudioOverrideForSeriesSchema, GenesisRecipeSelectionsSchema, GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { ProjectNameSchema } from './project-api';
+import { RehearsalDeferredBeatsSchema } from './desktop-automation-rehearsal-api';
 import { ProductionRecoveryBlockerSchema, ProductionRecoveryConflictSchema } from './structured-script-input';
 
 const Location = z.string().trim().min(1).max(4096);
@@ -253,8 +254,19 @@ const EpisodeTakeover = z.strictObject({
     sourceId: z.uuid().optional(), shotIds: z.array(z.uuid()).max(1000) }),
   historicalGaps: z.array(SeriesCutGapSchema).max(1000),
   candidates: z.strictObject({
-    scope: z.literal('retained-preview-only'), adoption: z.literal('unverified'), entries: z.array(z.strictObject({ id: z.uuid(), label: z.string() })).max(20),
+    scope: z.literal('retained-preview-only'), adoption: z.literal('unverified'), entries: z.array(z.strictObject({
+      id: z.uuid(), label: z.string(), source: z.strictObject({ candidateId: z.uuid(), candidateVersion: z.int().positive() }).optional(),
+      shotIds: z.array(z.uuid()).max(32).optional(),
+    })).max(20),
     total: z.number().int().nonnegative(), unreadableCount: z.number().int().nonnegative(),
+  }).optional(),
+  directorChoices: z.strictObject({
+    scope: z.literal('original-confirmations-only'), status: z.enum(['page', 'unavailable']),
+    entries: z.array(z.strictObject({ reviewId: z.uuid(), title: z.string().max(160), shotIds: z.array(z.uuid()).max(32),
+      selection: z.strictObject({ setId: z.uuid(), candidateId: z.uuid(), candidateVersion: z.int().positive() }),
+      changedProperties: z.int().positive(), savedTargets: z.enum(['match', 'not-verified']),
+      deferredCount: z.int().nonnegative(), deferredBeats: RehearsalDeferredBeatsSchema.optional(),
+    })).max(20), nextReviewId: z.uuid().nullable(), unreadableCount: z.int().nonnegative(),
   }).optional(),
   quota: z.strictObject({ authority: SeriesQuotaReceiptSchema.shape.authority, external: SeriesQuotaReceiptSchema.shape.external,
     totals: SeriesQuotaReceiptSchema.shape.episodes.element.shape.totals, operations: SeriesQuotaReceiptSchema.shape.operations }).optional(),
