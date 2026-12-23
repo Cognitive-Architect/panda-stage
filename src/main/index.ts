@@ -279,8 +279,8 @@ async function createApplicationWindows(): Promise<void> {
           showMessageBox: (target, options) =>
             dialog.showMessageBox(target, options),
         }),
-      synchronizeRenderer: (recheckOf) =>
-        rendererCloseSynchronizer?.synchronize(recheckOf) ??
+      synchronizeRenderer: (recheckOf, saved) =>
+        rendererCloseSynchronizer?.synchronize(recheckOf, saved) ??
         Promise.resolve({
           ok: false as const,
           error: 'Renderer close synchronizer is unavailable.',
@@ -1214,9 +1214,10 @@ async function initialize(): Promise<void> {
       );
       const window = mainWindow;
       if (window && !window.isDestroyed()) {
-        return confirmSavedPerformanceIssues(saved, options => dialog.showMessageBox(window, options),
+        const proceed = await confirmSavedPerformanceIssues(saved, options => dialog.showMessageBox(window, options),
           shotId => performances.retrySavedPerformances(saved.project.id, saved.projectRoot, shotId),
           () => performances.readSavedPerformanceIssues(saved.project.id, saved.projectRoot));
+        return { proceed };
       }
     },
     confirmHistoryBeforeExit: async (discarded) => {

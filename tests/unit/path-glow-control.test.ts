@@ -64,15 +64,17 @@ it('shows registered artwork as unsupported instead of offering a misplaced loca
   }
 });
 
-it('retimes the authored end from the inspector without mistaking a manual brightness key for the fade phase', async () => {
+it.each([false, true])('retimes the authored end without moving a manual brightness key (ambiguous legacy %s)', async legacy => {
   const settings = { kind: 'path-glow' as const, points: [{ x: .1, y: .2 }, { x: .8, y: .9 }],
     radius: 4, width: 3, color: '#ffcc88', progress: 0, strength: 0 };
   const initial = editLayerEffectStack(buildProject(), IDS.shot, [IDS.layerAsset], {
     kind: 'path-glow.schedule', settings, startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000,
   });
   const effectId = initial.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack![0]!.id;
-  const key = { property: 'strength', timeMs: 900, value: .3, interpolation: 'ease-in' as const };
+  const key = { property: 'strength', timeMs: 900, value: legacy ? 0 : .3, interpolation: 'ease-in' as const };
   const project = editLayerEffectStack(initial, IDS.shot, [IDS.layerAsset], { kind: 'key.set', effectId, key });
+  const effect = project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack![0]!;
+  if (legacy) delete effect.pathGlowPhases;
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -85,6 +87,17 @@ it('retimes the authored end from the inspector without mistaking a manual brigh
     await act(async () => root.render(createElement(PathGlowControl, { snapshot, shot, layer, timeMs: 0, suspended: false })));
     const [,,fade,end] = host.querySelectorAll<HTMLInputElement>('input[type="number"]');
     expect(fade?.value).toBe('800');
+    const save = [...host.querySelectorAll('button')].find(row => row.textContent === '保存路径与四阶段')!;
+    if (legacy) {
+      expect(save.disabled).toBe(true);
+      const selection = host.querySelector<HTMLSelectElement>('select[aria-label="原完全消退关键帧"]')!;
+      expect([...selection.options].map(option => option.value)).toEqual(['', '900', '1000']);
+      await act(async () => {
+        selection.value = '1000';
+        selection.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    }
+    expect(save.disabled).toBe(false);
     expect(end?.value).toBe('1000');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(end, '1200');
@@ -98,6 +111,13 @@ it('retimes the authored end from the inspector without mistaking a manual brigh
     ]));
     expect(updated.keys).toHaveLength(6);
     expect(editor.history.getSnapshot().undoCount).toBe(1);
+    if (legacy) {
+      const { ProjectSchema } = await import('../../src/domain');
+      const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editor.getEditingSnapshot()!.project)));
+      expect(reopened.shots[0]!.layers.find(row => row.id === layer.id)!.effectStack![0]).toEqual(updated);
+      expect(editor.undo()).toBe(true);
+      expect(editor.getEditingSnapshot()!.project.shots[0]!.layers.find(row => row.id === layer.id)!.effectStack![0]).toEqual(effect);
+    }
   } finally {
     await act(async () => root.unmount()); editor.clear(); host.remove(); vi.unstubAllGlobals();
   }

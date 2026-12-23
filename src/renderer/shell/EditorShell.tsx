@@ -2,6 +2,7 @@ import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
+import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
@@ -510,6 +511,13 @@ export class EditorShellSession {
     return update;
   }
 
+  acknowledgeNativeSave(saved: NonNullable<NativeCloseSyncRequest['saved']>): void {
+    const current = this.store.getSnapshot();
+    if (saved.openInstanceId !== this.store.getProjectInstanceId() ||
+        current?.projectRoot !== saved.projectRoot || current.project.id !== saved.project.id) return;
+    this.store.markSaved(saved.project, saved.revision);
+  }
+
   async prepareForNativeClose(
     getSnapshot: () => EditorProjectSnapshot | null,
     options: {
@@ -843,11 +851,19 @@ export class EditorShellSession {
   private async runControllerTransition<T>(
     operation: () => Promise<T>,
   ): Promise<T> {
+    const before = this.store.getSnapshot();
+    const instance = this.store.getProjectInstanceId();
     this.controllerTransitionDepth += 1;
     try {
       return await operation();
     } finally {
       this.controllerTransitionDepth -= 1;
+      // A cancelled switch can skip the autosave effect while the temporary
+      // project is unwinding. Catch up only the original, still-open editor.
+      const current = this.store.getSnapshot();
+      if (current?.dirty && current !== before && instance === this.store.getProjectInstanceId()) {
+        await this.registerCurrentOpenInstance();
+      }
     }
   }
 }
@@ -2106,7 +2122,8 @@ export function EditorShell(): React.JSX.Element {
   }, [openInstanceId, projectSnapshot?.projectRoot, recoveryCandidate, session]);
 
   useEffect(() => {
-    return window.pandaStage.nativeClose.onSyncRequest(({ requestId, recheckOf }) => {
+    return window.pandaStage.nativeClose.onSyncRequest(({ requestId, recheckOf, saved }) => {
+      if (saved) session.acknowledgeNativeSave(saved);
       const pendingRecord = flaCharacterRecoveryRecordRef.current;
       const persistedRecord = readPendingFlaCharacterCreateRecord();
       const previousProbe = safeFlaCharacterCloseProbeRef.current;

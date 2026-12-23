@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import type { Layer, Shot } from '../../../domain';
 import { supportsLayerPathGlow } from '../../../domain/models/layer';
 import type { ImageAsset } from '../../../domain/models/asset';
-import type { LayerEffectEntry } from '../../../domain/models/layerEffectStack';
-import { editLayerEffectStack, readPathGlowPhases } from '../../../domain/services/LayerEffectStackService';
+import { PathGlowPhasesSchema, type LayerEffectEntry, type PathGlowPhases } from '../../../domain/models/layerEffectStack';
+import { editLayerEffectStack, inspectPathGlowPhases, pathGlowPhaseFields } from '../../../domain/services/LayerEffectStackService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -57,7 +57,16 @@ function PathDraft({ snapshot, shot, layer, timeMs, suspended, existing, asset, 
   // Reserve up to 250 ms for a visible decay; on a short remainder, share
   // the available time between progression and decay instead of leaving 2 ms.
   const fade = end - Math.min(250, Math.max(1, Math.round((end - start) / 3)));
-  const [times, setTimes] = useState(readPathGlowPhases(existing) ?? {
+  const [{ phases, candidates, needsConfirmation }] = useState(() => inspectPathGlowPhases(existing));
+  const [original, setOriginal] = useState(() => candidates && ({
+    startMs: candidates.startMs[0]!, fullMs: candidates.fullMs[0]!,
+    fadeMs: candidates.fadeMs[0]!, endMs: candidates.endMs[0]!,
+  }));
+  const [confirmed, setConfirmed] = useState<Partial<Record<keyof PathGlowPhases, boolean>>>({});
+  const incomplete = needsConfirmation?.some(([field]) => !confirmed[field]);
+  const invalidOrder = original && !incomplete && !PathGlowPhasesSchema.safeParse(original).success;
+  const unresolved = incomplete || invalidOrder;
+  const [times, setTimes] = useState(phases ?? original ?? {
     startMs: progress[0]?.timeMs ?? start,
     fullMs: progress.at(-1)?.timeMs ?? Math.min(fade, start + 400),
     fadeMs: strength.at(-2)?.timeMs ?? fade,
@@ -84,13 +93,16 @@ function PathDraft({ snapshot, shot, layer, timeMs, suspended, existing, asset, 
   }, [asset.id, asset.sha256, snapshot.projectRoot]);
   const disabled = suspended || layer.locked;
   const apply = () => {
-    if (disabled || !validPoints || points.length < 2 || editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getEditingSnapshot() !== snapshot ||
+    if (disabled || unresolved || !validPoints || points.length < 2 || editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getEditingSnapshot() !== snapshot ||
         shotStore.getCurrentShotId() !== shot.id || selectionStore.getSelectedLayerId() !== layer.id) {
       setError('当前镜头、图层或工程版本已改变。'); return;
     }
+    if (!PathGlowPhasesSchema.safeParse(times).success) {
+      setError('请按起光、推进完成、开始收光、完全消退的顺序设置时间。'); return;
+    }
     try {
       const result = editLayerEffectStack(snapshot.project, shot.id, [layer.id], {
-        kind: 'path-glow.schedule', effectId: existing?.id, settings: { kind: 'path-glow', points, ...style, progress: 0, strength: 0 }, ...times,
+        kind: 'path-glow.schedule', effectId: existing?.id, originalPhases: original, settings: { kind: 'path-glow', points, ...style, progress: 0, strength: 0 }, ...times,
       });
       const id = existing?.id ?? result.shots.find(row => row.id === shot.id)?.layers.find(row => row.id === layer.id)?.effectStack?.at(-1)?.id;
       editorProjectStore.updateProject(result, '编辑局部路径光效');
@@ -120,14 +132,28 @@ function PathDraft({ snapshot, shot, layer, timeMs, suspended, existing, asset, 
     </label>
     <Button disabled={disabled || !points.length} onClick={() => setPoints(points.slice(0,-1))}>撤销末点</Button>
     <Button disabled={disabled || !pointText.length} onClick={() => setPoints([])}>清空路径</Button>
-    {([['startMs','起光'],['fullMs','推进完成'],['fadeMs','开始收光'],['endMs','完全消退']] as const).map(([field,label]) =>
+    {candidates && original && needsConfirmation?.map(([field, label]) =>
+      <label key={field}>原{label}关键帧
+        <select disabled={disabled} aria-label={`原${label}关键帧`} value={confirmed[field] ? original[field] : ''}
+          onChange={event => {
+            const time = Number(event.currentTarget.value);
+            if (times[field] === original[field]) setTimes({ ...times, [field]: time });
+            setOriginal({ ...original, [field]: time });
+            setConfirmed({ ...confirmed, [field]: true });
+          }}>
+          <option value="" disabled>请选择</option>
+          {candidates[field].map(time => <option key={time} value={time}>{time} ms</option>)}
+        </select>
+      </label>)}
+    {invalidOrder && <p role="alert">请按起光、推进完成、开始收光、完全消退的顺序选择原关键帧。</p>}
+    {pathGlowPhaseFields.map(([field,label]) =>
       <label key={field}>{label}（ms）<input disabled={disabled} type="number" step={1} min={0} max={shot.durationMs}
         value={times[field]} onChange={event => setTimes({ ...times, [field]: event.currentTarget.valueAsNumber })} /></label>)}
     {([['width','光线宽度'],['radius','光晕半径']] as const).map(([field,label]) =>
       <label key={field}>{label}<input disabled={disabled} type="number" min={field === 'width' ? 1 : 0} max={32}
         value={style[field]} onChange={event => setStyle({ ...style, [field]: event.currentTarget.valueAsNumber })} /></label>)}
     <label>颜色<input disabled={disabled} type="color" value={style.color} onChange={event => setStyle({ ...style, color: event.currentTarget.value })} /></label>
-    <Button disabled={disabled || !validPoints || points.length < 2} onClick={apply}>保存路径与四阶段</Button>
+    <Button disabled={disabled || unresolved || !validPoints || points.length < 2} onClick={apply}>保存路径与四阶段</Button>
     <p>仅调整改动的阶段键，保留其他手工关键帧；门板动作、接触声与其他效果不变。禁用或复制可在有序效果中操作。</p>
     {error && <p role="alert">{error}</p>}
   </>;

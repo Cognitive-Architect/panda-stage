@@ -217,6 +217,34 @@ it.each([false, true])('leaves ambiguous imported legacy zero-strength anchors u
   expect(editor.history.getSnapshot().undoCount).toBe(0);
 });
 
+it.each([[900, 0], [1100, 0], [1100, .4]] as const)(
+  'requires the original end when edited brightness competes with a manual key at %i ms (%f)', (timeMs, value) => {
+  const schedule = {
+    kind: 'path-glow.schedule' as const, settings: { kind: 'path-glow' as const,
+      points: [{ x: .1, y: .2 }, { x: .9, y: .8 }], radius: 4, color: '#ffcc88', width: 3, progress: 0, strength: 0 },
+    startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000,
+  };
+  const effect = (p: Project) => p.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!.effectStack![0]!;
+  const initial = editLayerEffectStack(buildProject(), IDS.shot, [IDS.layerAsset], schedule);
+  const effectId = effect(initial).id;
+  const ending = { property: 'strength', timeMs: 1000, value: .2, interpolation: 'ease-out' as const };
+  const manual = { property: 'strength', timeMs, value, interpolation: 'ease-in' as const };
+  const legacy = [ending, manual].reduce((p, key) =>
+    editLayerEffectStack(p, IDS.shot, [IDS.layerAsset], { kind: 'key.set', effectId, key }), initial);
+  delete effect(legacy).pathGlowPhases;
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(legacy)));
+  const retime = (endMs?: number) => editLayerEffectStack(reopened, IDS.shot, [IDS.layerAsset], {
+    ...schedule, effectId, endMs: 1200,
+    ...(endMs !== undefined && { originalPhases: { startMs: 100, fullMs: 500, fadeMs: 800, endMs } }),
+  });
+  expect(() => retime()).toThrow(/完全消退/);
+  expect(() => retime(950)).toThrow();
+  const changed = retime(1000);
+  expect(effect(changed).keys).toEqual(expect.arrayContaining([manual, { ...ending, timeMs: 1200 }]));
+  expect(effect(changed).keys).not.toContainEqual(ending);
+  expect(effect(changed).pathGlowPhases?.endMs).toBe(1200);
+});
+
 it('pins the exact legacy start pair only on a timing edit, preserving adjacent manual keys when the start is moved', () => {
   const schedule = {
     kind: 'path-glow.schedule' as const, settings: { kind: 'path-glow' as const,
@@ -257,6 +285,14 @@ it('retains known legacy phase identity through actual removal without pinning o
   const remove = (p: Project, timeMs: number) =>
     editLayerEffectStack(p, IDS.shot, [IDS.layerAsset], { kind: 'key.remove', effectId, property: 'strength', timeMs });
   expect(effect(remove(legacy, 900)).pathGlowPhases).toBeUndefined();
+  // A second candidate for full progress must not erase end identity.
+  const competing = structuredClone(legacy);
+  effect(competing).keys!.push({ property: 'progress', timeMs: 600, value: .7, interpolation: 'linear' });
+  expect(() => remove(competing, 1000)).toThrow(/确认并保存原阶段/);
+  const confirmed = editLayerEffectStack(competing, IDS.shot, [IDS.layerAsset], {
+    ...schedule, effectId, originalPhases: { startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000 },
+  });
+  expect(effect(remove(confirmed, 1000)).pathGlowPhases?.endMs).toBe(1000);
   const removed = remove(legacy, 1000);
   expect(effect(removed).pathGlowPhases?.endMs).toBe(1000);
   expect(effect(removed).keys?.find(key => key.property === 'strength' && key.timeMs === 1000)).toBeUndefined();

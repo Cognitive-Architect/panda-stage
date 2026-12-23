@@ -118,6 +118,7 @@ export class ProjectSessionController {
     automation?.check();
     const requestedRoot = rawProjectRoot.trim();
     const currentEditor = this.store.getSnapshot();
+    const originalInstance = this.store.getProjectInstanceId();
     if (
       currentEditor && !automation?.verifyOpened &&
       this.sameRoot(currentEditor.projectRoot, requestedRoot)
@@ -216,7 +217,15 @@ export class ProjectSessionController {
           dirty: true,
           ...(automation?.choice ? { choice: automation.choice } : {}),
         });
-        if (guarded.outcome === 'cancelled') {
+        if (originalInstance !== this.store.getProjectInstanceId()) {
+          throw new ProjectSessionSwitchError('SWITCH_CANCELLED', 'The open project changed during the switch.');
+        }
+        if (guarded.outcome === 'saved' || guarded.outcome === 'saved-cancelled') {
+          const result = this.store.markSaved(currentEditor.project, currentEditor.revision);
+          currentForRollback = this.store.getSnapshot();
+          if (result === 'stale') throw new ProjectSessionSwitchError('SWITCH_CANCELLED', 'New edits arrived during save.');
+        }
+        if (guarded.outcome === 'cancelled' || guarded.outcome === 'saved-cancelled') {
           throw new ProjectSessionSwitchError(
             'SWITCH_CANCELLED',
             'Project switch was cancelled.',
@@ -234,13 +243,7 @@ export class ProjectSessionController {
             'The current project recovery state could not be discarded, so the switch was cancelled.',
           );
         }
-        if (guarded.outcome === 'saved') {
-          this.store.markSaved(
-            currentEditor.project,
-            currentEditor.revision,
-          );
-          currentForRollback = this.store.getSnapshot();
-        } else {
+        if (guarded.outcome === 'discarded') {
           discardedCurrentSession = true;
         }
       }

@@ -7,6 +7,9 @@ import type {
   UnsavedChangesIntent,
   UnsavedChangesResolution,
 } from '../../shared/close-guard';
+import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
+
+type Resynchronize = (saved?: NativeCloseSyncRequest['saved']) => Promise<void>;
 
 export interface UnsavedCloseControllerDependencies {
   getDirtyProject: () => AutosaveTrackRequest | null;
@@ -15,7 +18,7 @@ export interface UnsavedCloseControllerDependencies {
     project: AutosaveTrackRequest,
     intent: UnsavedChangesIntent,
   ) => Promise<UnsavedCloseChoice>;
-  save: (project: AutosaveTrackRequest) => Promise<boolean | void>;
+  save: (project: AutosaveTrackRequest) => Promise<{ proceed: boolean } | void>;
   discard: (project: AutosaveTrackRequest, intent: UnsavedChangesIntent) => Promise<void | (() => void)>;
   confirmHistoryBeforeExit?: (project: AutosaveTrackRequest | null) => Promise<boolean | void>;
   reportSaveFailure: (
@@ -105,9 +108,9 @@ export async function confirmSavedPerformanceIssues(
   const choice = await prompt(options(initial, canRetry));
   if (!canRetry) return choice.response === 0;
   if (choice.response !== 0) return choice.response === 1;
-  // If scope could not be resolved at all, recheck only after the explicit
-  // retry choice; never pretend the current save receipt proved no pending.
-  let remaining = readUnavailable ? await readCurrent() : initial;
+  // Even a successful read can describe a missing owner. The user may
+  // have restored the original directory while the prompt was open.
+  let remaining = unavailable(initial) ? await readCurrent() : initial;
   for (const { shotId } of remaining.filter(row => row.pending > 0))
     remaining = mergeOmissions(await retry(shotId).catch(() => { readUnavailable = true; return remaining; }));
   if (remaining.length || unavailable(remaining)) return (await prompt(options(remaining, false))).response === 0;
@@ -132,7 +135,7 @@ export class UnsavedCloseController {
     private readonly dependencies: UnsavedCloseControllerDependencies,
   ) {}
 
-  async requestClose(resynchronize?: () => Promise<void>): Promise<UnsavedCloseOutcome> {
+  async requestClose(resynchronize?: Resynchronize): Promise<UnsavedCloseOutcome> {
     const resolution = await this.request(
       this.dependencies.getDirtyProject(),
       'close',
@@ -143,7 +146,7 @@ export class UnsavedCloseController {
       resolution === 'saved' ||
       resolution === 'discarded'
       ? 'allow-close'
-      : resolution === 'cancelled'
+      : resolution === 'saved-cancelled'
         ? 'cancelled'
         : resolution;
   }
@@ -164,7 +167,7 @@ export class UnsavedCloseController {
     project: AutosaveTrackRequest | null,
     intent: UnsavedChangesIntent,
     choice?: UnsavedCloseChoice,
-    resynchronize?: () => Promise<void>,
+    resynchronize?: Resynchronize,
   ): Promise<UnsavedChangesResolution> {
     if (this.inFlight) return choice || this.explicitSwitchInFlight ? Promise.resolve('cancelled') : this.inFlight;
     this.explicitSwitchInFlight = Boolean(choice);
@@ -186,7 +189,7 @@ export class UnsavedCloseController {
     project: AutosaveTrackRequest | null,
     intent: UnsavedChangesIntent,
     selectedChoice?: UnsavedCloseChoice,
-    resynchronize?: () => Promise<void>,
+    resynchronize?: Resynchronize,
   ): Promise<UnsavedChangesResolution> {
     while (true) {
       if (!project) {
@@ -205,6 +208,7 @@ export class UnsavedCloseController {
 
       const choice = selectedChoice ?? await this.dependencies.prompt(project, intent);
       if (choice === 'cancel') return 'cancelled';
+      let proceed = true;
       let finishDiscard: void | (() => void) = undefined;
       if (choice === 'discard') {
         if (intent === 'close') {
@@ -225,19 +229,25 @@ export class UnsavedCloseController {
         }
       } else {
         try {
-          if (await this.dependencies.save(project) === false) return 'cancelled';
+          const saved = await this.dependencies.save(project);
+          proceed = saved?.proceed ?? true;
         } catch (error) {
           await this.dependencies.reportSaveFailure(project, error, intent);
           return 'save-failed';
         }
       }
       const resolution = choice === 'discard' ? 'discarded' : 'saved';
-      if (intent === 'switch') return resolution;
+      if (intent === 'switch') return proceed ? resolution : 'saved-cancelled';
 
       // Native save/cleanup and retained-history prompts can all await disk/UI.
       // Reuse the same close handshake, and accept the old decision only for
       // its exact version (Main/Renderer dirty can differ for that version).
-      await resynchronize?.();
+      // Cancelling the history prompt cancels leaving, never the write.
+      if (choice === 'save' && project.openInstanceId !== undefined) {
+        const { projectRoot, project: snapshot, revision, openInstanceId } = project;
+        await resynchronize?.({ projectRoot, project: snapshot, revision, openInstanceId });
+      } else if (proceed) await resynchronize?.();
+      if (!proceed) return 'cancelled';
       const after = this.closeSnapshot();
       if (!after || sameCloseVersion(project, after)) {
         finishDiscard?.();

@@ -756,7 +756,7 @@ describe('saved performance feedback before closing', () => {
     const read = vi.fn(async () => [{ shotId, pending: 1, omitted: 0 }]);
     const retry = vi.fn(async () => []);
     const confirm = () => confirmSavedPerformanceIssues(saved([]), prompt, retry, read, choice === 'save');
-    const save = vi.fn(async () => confirm());
+    const save = vi.fn(async () => ({ proceed: await confirm() }));
     const discard = vi.fn(async () => undefined);
     const reportSaveFailure = vi.fn(), reportDiscardFailure = vi.fn();
     const value = new UnsavedCloseController({
@@ -770,6 +770,7 @@ describe('saved performance feedback before closing', () => {
     expect(reportSaveFailure).not.toHaveBeenCalled();
     expect(reportDiscardFailure).not.toHaveBeenCalled();
     expect(retry).not.toHaveBeenCalled();
+    if (choice === 'save') expect(await value.requestSwitch(dirtyProject)).toBe('saved-cancelled');
   });
 
   it('does not offer a useless retry for permanently omitted records', async () => {

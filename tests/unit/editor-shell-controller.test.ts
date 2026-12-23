@@ -92,6 +92,22 @@ function createHarness() {
 }
 
 describe('EditorShell ProjectSessionController ownership', () => {
+  it('synchronizes edits skipped while a cancelled switch unwinds', async () => {
+    const { session, controller, store, update } = createHarness();
+    const project = migrateProject(exampleProject);
+    store.open('a.pandastage', project);
+    controller.switchProject.mockImplementationOnce(async () => {
+      store.updateProject({ ...project, name: 'During switch' });
+      await session.syncAutosave(store.getSnapshot());
+      expect(update).not.toHaveBeenCalled();
+      throw new Error('Cancelled switch');
+    });
+    await expect(session.switchProject('b.pandastage')).rejects.toThrow('Cancelled switch');
+    expect(update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      revision: 1, dirty: true, project: expect.objectContaining({ name: 'During switch' }),
+    }));
+  });
+
   it('constructs one controller across rerenders and store state changes', () => {
     const harness = createHarness();
 

@@ -47,7 +47,7 @@ export class RendererCloseSynchronizer {
     this.timeoutMs = dependencies.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  synchronize(recheckOf?: string): Promise<RendererCloseSyncResult> {
+  synchronize(recheckOf?: string, saved?: NativeCloseSyncRequest['saved']): Promise<RendererCloseSyncResult> {
     const window = this.dependencies.getWindow();
     if (!window || window.isDestroyed()) {
       return Promise.resolve({
@@ -59,6 +59,7 @@ export class RendererCloseSynchronizer {
     const request = NativeCloseSyncRequestSchema.parse({
       requestId: this.createRequestId(),
       ...(recheckOf ? { recheckOf } : {}),
+      ...(saved && { saved }),
     });
     const promise = new Promise<RendererCloseSyncResult>((resolve) => {
       const timeout = setTimeout(() => {

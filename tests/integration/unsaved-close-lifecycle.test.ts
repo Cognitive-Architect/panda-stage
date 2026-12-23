@@ -16,6 +16,7 @@ import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOper
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { RecoveryFileSystemService } from '../../src/main/services/RecoveryFileSystemService';
+import type { NativeCloseSyncRequest } from '../../src/shared/native-close-sync';
 import { UnsavedCloseController } from '../../src/main/services/UnsavedCloseController';
 import type { AutosaveTrackRequest } from '../../src/shared/recovery-api';
 import { UnsavedCloseGuard } from '../../src/main/windows/unsaved-close-guard';
@@ -191,7 +192,7 @@ describe('unsaved close integration lifecycle', () => {
 
   it.each([
     ['save', 'mirrored'], ['save', 'renderer-only'], ['discard', 'mirrored'], ['discard', 'renderer-only'],
-    ['save', 'unchanged'], ['discard', 'unchanged'],
+    ['save', 'unchanged'], ['discard', 'unchanged'], ['save', 'cancel-undo'], ['save', 'undo-during-save'],
   ] as const)('rechecks %s close before approving a %s revision', async (choice, location) => {
     const root = await projectRoot();
     const coordinator = new ProjectOperationCoordinator();
@@ -223,6 +224,7 @@ describe('unsaved close integration lifecycle', () => {
     const save = vi.fn(async (snapshot: AutosaveTrackRequest) => {
       await projects.save(snapshot.projectRoot, snapshot.project, snapshot.revision);
       await afterAction();
+      return { proceed: location !== 'cancel-undo' || snapshot.revision !== approved.revision };
     });
     const discard = vi.fn(async (snapshot: AutosaveTrackRequest) => {
       const finish = await autosave.discard(snapshot.projectRoot, snapshot.project.id, { retainTracking: true });
@@ -238,7 +240,8 @@ describe('unsaved close integration lifecycle', () => {
     // Exercise the production Main request/response chain and production Renderer
     // autosave flush, with only the Electron transport replaced by an in-process sender.
     const window = { isDestroyed: () => false, webContents: { id: 1, send: vi.fn() } };
-    const send = vi.fn((_window, request: { requestId: string; recheckOf?: string }) => {
+    const send = vi.fn((_window, request: NativeCloseSyncRequest) => {
+      if (request.saved) session.acknowledgeNativeSave(request.saved);
       void session.prepareForNativeClose(editor.getSnapshot).then(
         () => synchronizer.handleResponse(1, { requestId: request.requestId, ok: true }),
         error => synchronizer.handleResponse(1, { requestId: request.requestId, ok: false, error: String(error) }),
@@ -246,10 +249,35 @@ describe('unsaved close integration lifecycle', () => {
     });
     const synchronizer = new RendererCloseSynchronizer({ getWindow: () => window, send });
     const closeWindow = vi.fn(), reportRendererSyncFailure = vi.fn();
-    const guard = new UnsavedCloseGuard({ controller, synchronizeRenderer: recheckOf => synchronizer.synchronize(recheckOf),
+    const guard = new UnsavedCloseGuard({ controller, synchronizeRenderer: (prior, saved) => synchronizer.synchronize(prior, saved),
       closeWindow, quitApplication: vi.fn(), reportRendererSyncFailure });
     guard.handleWindowClose({ preventDefault: vi.fn() });
     await vi.waitFor(() => expect(afterAction).toHaveBeenCalledOnce());
+    if (location === 'cancel-undo' || location === 'undo-during-save') {
+      if (location === 'cancel-undo') {
+        release();
+        await guard.waitForIdle();
+        expect(closeWindow).not.toHaveBeenCalled();
+        expect(editor.getSnapshot()?.dirty).toBe(false);
+      }
+      expect(editor.undo()).toBe(true);
+      await session.syncAutosave(editor.getSnapshot());
+      if (location === 'cancel-undo') guard.handleWindowClose({ preventDefault: vi.fn() });
+      else release();
+      await guard.waitForIdle();
+      expect(reportRendererSyncFailure).not.toHaveBeenCalled();
+      expect(closeWindow).not.toHaveBeenCalled();
+      expect(editor.getSnapshot()).toMatchObject({ dirty: true, project: created.project });
+      expect(prompt).toHaveBeenLastCalledWith(expect.objectContaining({ revision: 2, dirty: true }), 'close');
+      expect((await projects.openReadOnly(root)).project.name).toBe(approved.project.name);
+      guard.handleWindowClose({ preventDefault: vi.fn() });
+      await guard.waitForIdle();
+      expect(closeWindow).toHaveBeenCalledOnce();
+      expect((await projects.openReadOnly(root)).project.name).toBe(created.project.name);
+      await autosave.stopAll();
+      synchronizer.dispose();
+      return;
+    }
     if (location === 'unchanged') {
       release();
       await guard.waitForIdle();

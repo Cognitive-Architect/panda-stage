@@ -67,6 +67,7 @@ export const ProjectSwitchGuardRequestSchema = z
 
 export const ProjectSwitchGuardOutcomeSchema = z.enum([
   'saved',
+  'saved-cancelled',
   'discarded',
   'cancelled',
   'save-failed',

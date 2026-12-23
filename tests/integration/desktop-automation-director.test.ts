@@ -776,8 +776,18 @@ it('warns about the unmatched pending owner even when the verified directory has
     const records = async () => (await reader.list(before.id, root, undefined, 20, IDS.shot)).reviews;
     expect(await records()).toMatchObject([{ savedPerformance: { savedAt: 2000 } }]);
 
-    await rename(root, copy); await rename(original, root);
-    expect(await read()).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    // Restore A while the warning is still open. "Retry check" must
+    // resolve the current owner again, even though reading B succeeded.
+    prompt.mockClear();
+    prompt.mockImplementationOnce(async options => {
+      expect(options.buttons[0]).toBe('重试检查');
+      await rename(root, copy); await rename(original, root);
+      expect(await read()).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+      return { response: 0 };
+    }).mockResolvedValueOnce({ response: 1 });
+    expect(await confirmSavedPerformanceIssues({ project: savedB, projectRoot: root }, prompt, retry, read, false)).toBe(false);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await read()).toEqual(unavailableOmission);
     expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(unavailableOmission);
     expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(unavailableOmission);
     expect(await records()).toMatchObject([{ savedPerformance: { savedAt: 2000 } }, { savedPerformance: { savedAt: 1000 } }]);

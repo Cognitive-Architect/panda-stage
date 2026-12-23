@@ -18,6 +18,7 @@ export const UnsavedChangesIntentSchema = z.enum(['close', 'switch']);
 export const UnsavedChangesResolutionSchema = z.enum([
   'clean',
   'saved',
+  'saved-cancelled',
   'discarded',
   'cancelled',
   'save-failed',
