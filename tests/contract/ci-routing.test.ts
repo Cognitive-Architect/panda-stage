@@ -11,16 +11,18 @@ const yaml = require('js-yaml');
 const workflow = yaml.load(readFileSync('.github/workflows/ci.yml', 'utf8'));
 
 describe('CI-LEAN-03 Core Integration lean', () => {
-  it('parses one Core with single typecheck, direct build commands, and a stable final check', () => {
-    expect(Object.keys(workflow.jobs)).toEqual(['feedback', 'core', 'final']);
-    const commands = workflow.jobs.core.steps.map((step: { run?: string }) => step.run).filter(Boolean).join('\n');
-    for (const command of ['git diff --check', 'pnpm typecheck', 'pnpm lint', 'pnpm test:unit', 'pnpm test:integration', 'pnpm build:renderer && pnpm build:electron']) expect(commands).toContain(command);
-    expect(commands.match(/pnpm typecheck/g)).toHaveLength(1);
-    expect(commands).not.toContain('pnpm build\n');
+  it('runs complete Windows matrix checks and keeps stable final contexts', () => {
+    expect(Object.keys(workflow.jobs)).toEqual(['feedback', 'route', 'checks', 'core', 'final']);
+    expect(workflow.jobs.route.steps.some((step: { run?: string }) => step.run?.includes('git diff --check'))).toBe(true);
+    expect(workflow.jobs.checks['runs-on']).toBe('windows-latest');
+    expect(workflow.jobs.checks.strategy['fail-fast']).toBe(false);
+    expect(workflow.jobs.core.name).toBe('Core CI');
+    expect(workflow.jobs.core.needs).toEqual(['route', 'checks']);
     expect(workflow.jobs.final.needs).toBe('core');
     expect(workflow.jobs.final.name).toBe('Final CI result');
-    expect(workflow.jobs.core.steps.filter((step: { run?: string }) => step.run === 'pnpm install --frozen-lockfile')).toHaveLength(1);
-    expect(commands).not.toMatch(/verify:|full-suites|subsystem/i);
+    expect(workflow.jobs.checks.steps.filter((step: { run?: string }) => step.run === 'pnpm install --frozen-lockfile')).toHaveLength(1);
+    expect(workflow.jobs.checks.steps.some((step: { run?: string }) => step.run === 'pnpm ci:matrix-job')).toBe(true);
+    expect(workflow.jobs.core.steps.some((step: { run?: string }) => step.run === 'node scripts/ci-matrix.cjs verify')).toBe(true);
     expect(existsSync('.github/workflows/full-ci.yml')).toBe(false);
   });
   it('keeps the standalone Electron workbench verifier outside automated Core CI', () => {
@@ -37,7 +39,7 @@ describe('CI-LEAN-03 Core Integration lean', () => {
     expect(workflow.concurrency.group).toContain('github.event_name');
     expect(workflow.concurrency['cancel-in-progress']).toBe("${{ github.event_name == 'pull_request' }}");
     expect(workflow.on.pull_request.types).toContain('ready_for_review');
-    expect(workflow.jobs.core.steps[0].with.ref).toBe('${{ github.sha }}');
+    expect(workflow.jobs.route.steps[0].with.ref).toBe('${{ github.sha }}');
   });
   it('uses the small docs-only fast path and sends mixed, unknown and empty diffs to Core', () => {
     expect(isDocsOnly(['README.md', 'docs/development.md'])).toBe(true);

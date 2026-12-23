@@ -6,6 +6,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      layout:
+        description: Full CI parallel layout (1 = serial compatibility)
+        type: choice
+        options: ['1', '4', '8', '16']
+        default: '16'
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -46,9 +52,13 @@ jobs:
       - name: Early feedback (not full CI)
         run: node scripts/ci-routing.cjs feedback
 
-  core:
-    name: Core CI
+  route:
+    name: CI scope and plan
     runs-on: windows-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      layout: ${{ steps.plan.outputs.layout }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,46 +83,108 @@ jobs:
           BASE_SHA: ${{ steps.scope.outputs.base }}
           HEAD_SHA: ${{ github.sha }}
         run: node scripts/ci-routing.cjs check-docs
+      - name: Plan complete verification
+        id: plan
+        env:
+          # Limited trial on the construction PR; do not switch ordinary PR/main
+          # defaults until equivalent Windows coverage and actual cost are known.
+          CI_LAYOUT: ${{ inputs.layout || (github.head_ref == 'integration/project-flash-ci-2124' && '16') || vars.FLASH_CI_LAYOUT || '1' }}
+        run: node scripts/ci-matrix.cjs plan
+
+  checks:
+    name: CI / ${{ matrix.id }}
+    needs: route
+    if: needs.route.outputs.docs_only == 'false'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          # Tests include Git contract fixtures; candidate itself is exact.
+          fetch-depth: 1
       - uses: pnpm/action-setup@v4
-        if: steps.scope.outputs.docs_only != 'true'
       - uses: actions/setup-node@v4
-        if: steps.scope.outputs.docs_only != 'true'
         with:
           node-version: 22
           cache: pnpm
       - name: Install dependencies
-        if: steps.scope.outputs.docs_only != 'true'
         run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        if: steps.scope.outputs.docs_only != 'true'
+      # This compatibility layout deliberately avoids the new receipt/report
+      # mechanism entirely. Keep the original complete command chain available.
+      - name: Typecheck (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm typecheck
-      - name: Lint
-        if: steps.scope.outputs.docs_only != 'true'
+      - name: Lint (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm lint
-      - name: Unit tests
-        if: steps.scope.outputs.docs_only != 'true'
-        # Bound hosted Windows contention between renderer and media fixtures.
+      - name: Unit tests (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm test:unit --maxWorkers=2
-      - name: Integration tests
-        if: steps.scope.outputs.docs_only != 'true'
-        # Real file writes and render fixtures compete for the hosted Windows runner.
-        # Limit contention without relaxing per-test deadlines or dropping suites.
+      - name: Integration tests (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm test:integration --maxWorkers=2
-      - name: Build
-        if: steps.scope.outputs.docs_only != 'true'
+      - name: Build (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm build:renderer && pnpm build:electron
-      - name: Summarize checks
-        if: always()
+      - name: Execute assigned checks
+        if: needs.route.outputs.layout != '1'
         env:
-          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-          JOB_STATUS: ${{ job.status }}
+          CI_LAYOUT: ${{ needs.route.outputs.layout }}
+          CI_TASK: ${{ matrix.id }}
+          CI_CANDIDATE: ${{ github.sha }}
+          CI_RECEIPTS: ${{ runner.temp }}/flash-ci-receipt
+        run: pnpm ci:matrix-job
+      - name: Publish compact coverage receipt
+        if: always() && needs.route.outputs.layout != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flash-ci-${{ matrix.id }}
+          path: ${{ runner.temp }}/flash-ci-receipt/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  core:
+    name: Core CI
+    needs: [route, checks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check route and matrix status
+        env:
+          ROUTE: ${{ needs.route.result }}
+          CHECKS: ${{ needs.checks.result }}
+          DOCS_ONLY: ${{ needs.route.outputs.docs_only }}
+          LAYOUT: ${{ needs.route.outputs.layout }}
         run: |
-          "## Core CI: $env:JOB_STATUS" >> $env:GITHUB_STEP_SUMMARY
-          if ($env:DOCS_ONLY -eq 'true') {
-            "Docs only: diff check and relative links; no dependency install." >> $env:GITHUB_STEP_SUMMARY
-          } else {
-            "Core: diff check, typecheck, lint, unit, integration, build." >> $env:GITHUB_STEP_SUMMARY
-          }
+          test "$ROUTE" = success
+          if [ "$DOCS_ONLY" = true ]; then
+            test "$CHECKS" = skipped
+            echo "Core CI: docs only (diff and link checks passed)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$DOCS_ONLY" = false
+            test "$CHECKS" = success
+            if [ "$LAYOUT" = 1 ]; then echo "Core CI: serial compatibility checks passed" >> "$GITHUB_STEP_SUMMARY"; fi
+          fi
+      - uses: actions/checkout@v4
+        if: needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        if: needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        with:
+          pattern: flash-ci-*
+          path: ${{ runner.temp }}/flash-ci-receipts
+      - name: Verify complete matrix coverage
+        if: needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        env:
+          CI_LAYOUT: ${{ needs.route.outputs.layout }}
+          CI_CANDIDATE: ${{ github.sha }}
+          CI_RECEIPTS: ${{ runner.temp }}/flash-ci-receipts
+        run: node scripts/ci-matrix.cjs verify
 
   final:
     name: Final CI result

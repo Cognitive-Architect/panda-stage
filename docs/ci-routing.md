@@ -43,3 +43,18 @@ its exact check is identified, evidence proves it already fails on base/main
 or an existing issue tracks it, the receipt records the cause and tracking
 issue, and OWNER explicitly agrees to proceed. CI does not waive red checks
 or authorize automatic merges.
+
+## Complete-check matrix trial
+
+The router produces an exact candidate and one native matrix. The construction
+PR tests 16 Windows jobs; ordinary PRs and main retain the serial layout until
+coverage and cost evidence support a switch. Explicit full runs can select
+1, 4, 8 or 16 jobs. All layouts include both typechecks, ESLint, the full
+unit/contract and integration configurations, and direct renderer/Electron builds.
+Vitest uses native shards with two workers per shard. A failed shard does not
+cancel unrelated checks. The first shard of each suite records the unsharded
+Vitest file manifest, and the Core summary checks actual per-file receipts for
+missing/duplicate files, wrong candidate and failures, including skip counts.
+Final's existing check name remains unchanged. Machine execution time in the
+receipt excludes checkout and preparation; use Actions job timestamps for total
+runner occupancy and end-to-end timings. The single-job compatibility layout executes the original complete command chain without matrix report artifacts; it is not permission to accept missing receipts on parallel layouts.
