@@ -14,6 +14,13 @@ describe('synchronous export Stage drawing', () => {
     expect(layers.every((layer) => layer.draw.mock.calls.length === 1)).toBe(true);
   });
 
+  it('only paints the visible scene when an export layer also owns a hit canvas', () => {
+    const layer = { drawScene: vi.fn(), draw: vi.fn() };
+    drawStageLayersSynchronously([layer]);
+    expect(layer.drawScene).toHaveBeenCalledOnce();
+    expect(layer.draw).not.toHaveBeenCalled();
+  });
+
   it('fails closed when the Stage has no output layers', () => {
     expect(() => drawStageLayersSynchronously([])).toThrow(
       'no scene layers to draw',

@@ -69,7 +69,7 @@ declare global {
       onCancelExport: (
         callback: (request: ExportCancelRenderRequest) => void,
       ) => () => void;
-      frameReady: (payload: ExportFrameCapture<HTMLCanvasElement>) => number | undefined;
+      frameReady: (payload: ExportFrameCapture<HTMLCanvasElement>) => number | Promise<number> | undefined;
       frameFailed: (payload: ExportFrameFailed) => void;
     };
   }
