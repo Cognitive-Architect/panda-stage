@@ -93,7 +93,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     <label>字幕开头<select value={subtitleOpening} disabled={disabled || busy} onChange={event => setSubtitleOpening(event.target.value === 'onset' ? 'onset' : 'keep')}>
       <option value="keep">保留原时点</option><option value="onset">新录音开口时</option>
     </select></label>
-    <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较两种时段</button>
+    <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较时段方案</button>
     {ready && <ul className="auto-scene-issues">
       <li>原对白 {span(ready.oldTiming)} · 原录音 {ready.oldAssetId ? span(ready.oldRecording) : '未录音'}
         {onPreview && <button type="button" disabled={disabled || busy || ready.target.occurrences.some(row => !row.matchesEditing)} onClick={() => {
@@ -102,10 +102,13 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
             fit: 'contain', startTimeMs: Math.max(0, ready.oldTiming.startMs - 250) })) setError('请先关闭当前预览。');
         }}>听原版</button>}</li>
       {ready.choices.map(choice => {
-        const modeLabel = choice.mode === 'keep' ? '保留时段' : choice.mode === 'adjust' ? '调整时段' : '借镜尾时段';
-        const actionLabel = choice.mode === 'keep' ? '保留版' : choice.mode === 'adjust' ? '调整版' : '借尾版';
+        const labels = {
+          keep: { mode: '保留时段', action: '保留版' },
+          adjust: { mode: '调整时段', action: '调整版' },
+          'borrow-tail': { mode: '借镜尾时段', action: '借尾版' },
+        }[choice.mode];
         return <li key={choice.mode}>
-          <strong>{modeLabel}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
+          <strong>{labels.mode}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
           {choice.borrowTail && <div>
             借用镜尾 {seconds(choice.borrowTail.borrowMs)} · 镜尾可用 {seconds(choice.borrowTail.availableTailMs)}
             {choice.borrowTail.shortfallMs > 0
@@ -115,8 +118,8 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
           {choice.blockers.map(message => <div key={message}>{message}</div>)}
           {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
           {choice.conflictingAudio.map(row => <div key={row.clipId}>相邻配音：{row.name} · {span(row)}</div>)}
-          {onPreview && <button type="button" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, false)}>试听{actionLabel}</button>}
-          <button type="button" className="auto-scene-primary-btn" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, true)}>采纳{actionLabel}</button>
+          {onPreview && <button type="button" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, false)}>试听{labels.action}</button>}
+          <button type="button" className="auto-scene-primary-btn" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, true)}>采纳{labels.action}</button>
         </li>;
       })}
       <li>{ready.mouth === 'analyze' ? '新录音将重新分析自动口型，保留手调' : ready.mouth === 'none' ? '心声或旁白不新增张嘴' : ready.mouth === 'native' ? '沿用本角色的正式自动说话表现' : '需要确认说话实例'}</li>

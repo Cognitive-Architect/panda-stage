@@ -194,6 +194,30 @@ export function applyRippleRangeEdit(
   const removedClipIds = new Set<string>();
   const shiftedDialogueClipDelta = new Map<string, { startMs: number; endMs: number }>();
 
+  const shiftDialogue = (dialogue: Shot['dialogues'][number]) => {
+    movedDialogueIds.push(dialogue.id);
+    const updated = {
+      ...dialogue,
+      startMs: dialogue.startMs + deltaMs,
+      endMs: dialogue.endMs + deltaMs,
+      ...(dialogue.subtitleWindow
+        ? {
+            subtitleWindow: {
+              startMs: dialogue.subtitleWindow.startMs + deltaMs,
+              endMs: dialogue.subtitleWindow.endMs + deltaMs,
+            },
+          }
+        : {}),
+    };
+    if (dialogue.audioClipId) {
+      shiftedDialogueClipDelta.set(dialogue.audioClipId, {
+        startMs: updated.startMs,
+        endMs: updated.endMs,
+      });
+    }
+    return updated;
+  };
+
   const nextDialogues: Shot['dialogues'] = [];
   for (const dialogue of shot.dialogues) {
     if (!includeDialogues || input.alreadyMovedDialogueIds?.has(dialogue.id)) {
@@ -202,54 +226,14 @@ export function applyRippleRangeEdit(
     }
     if (input.action === 'insert-gap') {
       if (dialogue.startMs >= startMs) {
-        movedDialogueIds.push(dialogue.id);
-        const updated = {
-          ...dialogue,
-          startMs: dialogue.startMs + deltaMs,
-          endMs: dialogue.endMs + deltaMs,
-          ...(dialogue.subtitleWindow
-            ? {
-                subtitleWindow: {
-                  startMs: dialogue.subtitleWindow.startMs + deltaMs,
-                  endMs: dialogue.subtitleWindow.endMs + deltaMs,
-                },
-              }
-            : {}),
-        };
-        if (dialogue.audioClipId) {
-          shiftedDialogueClipDelta.set(dialogue.audioClipId, {
-            startMs: updated.startMs,
-            endMs: updated.endMs,
-          });
-        }
-        nextDialogues.push(updated);
+        nextDialogues.push(shiftDialogue(dialogue));
       } else {
         nextDialogues.push(dialogue);
       }
     } else if (dialogue.endMs <= startMs) {
       nextDialogues.push(dialogue);
     } else if (dialogue.startMs >= endMs) {
-      movedDialogueIds.push(dialogue.id);
-      const updated = {
-        ...dialogue,
-        startMs: dialogue.startMs + deltaMs,
-        endMs: dialogue.endMs + deltaMs,
-        ...(dialogue.subtitleWindow
-          ? {
-              subtitleWindow: {
-                startMs: dialogue.subtitleWindow.startMs + deltaMs,
-                endMs: dialogue.subtitleWindow.endMs + deltaMs,
-              },
-            }
-          : {}),
-      };
-      if (dialogue.audioClipId) {
-        shiftedDialogueClipDelta.set(dialogue.audioClipId, {
-          startMs: updated.startMs,
-          endMs: updated.endMs,
-        });
-      }
-      nextDialogues.push(updated);
+      nextDialogues.push(shiftDialogue(dialogue));
     } else if (input.action === 'close-gap') {
       throw new Error(`区间 [${startMs}ms, ${endMs}ms] 内存在对白，不能直接闭合空隙。`);
     } else if (dialogue.startMs >= startMs && dialogue.endMs <= endMs) {
@@ -268,11 +252,10 @@ export function applyRippleRangeEdit(
       const linked = shiftedDialogueClipDelta.get(clip.id);
       if (linked) {
         movedAudioClipIds.push(clip.id);
-        const shift = linked.startMs - clip.startMs;
         nextAudioClips.push({
           ...clip,
-          startMs: Math.max(0, clip.startMs + shift),
-          endMs: Math.max(0, clip.endMs + shift),
+          startMs: Math.max(0, clip.startMs + deltaMs),
+          endMs: Math.max(0, clip.endMs + deltaMs),
         });
       } else {
         nextAudioClips.push(clip);

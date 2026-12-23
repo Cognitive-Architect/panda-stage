@@ -53,8 +53,10 @@ export function describeScriptLineVoiceTarget(project: Project, shotId: string) 
 }
 
 /** A whole-sentence replacement reuses the exact source-link and native binding
- * path. It never ripples another Dialogue, trims a new recording silently, or
- * claims that a candidate mouth draft has already been analyzed. */
+ * path. `keep` and `adjust` never ripple another Dialogue; explicit `borrow-tail`
+ * borrows remaining tail time within the same shot without changing shot duration,
+ * never silently trims a new recording, and never claims a candidate mouth draft
+ * has already been analyzed. */
 export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput) {
   const { shotId, dialogueId } = input;
   const revision = planScriptLineRevision(project, input);
@@ -97,11 +99,13 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     const conflicts = shot.dialogues.filter(row => row.id !== dialogueId && row.endMs > row.startMs &&
       (overlapsNew(oldRecording, recordingTiming, row) || overlapsNew(oldTiming, dialogueTiming, row)))
       .map(row => ({ dialogueId: row.id, text: row.text, ...timeSpan(row) }));
-    const conflictingAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id &&
+    let conflictingAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id &&
       overlapsNew(oldRecording, recordingTiming, row)).map(row => ({ clipId: row.id, name: row.name, ...timeSpan(row) }));
     let borrowTail: ScriptLineVoiceBorrowTailSummary | undefined;
     let borrowMovedDialogueIds = new Set<string>();
     let borrowMovedClipIds = new Set<string>();
+    const shortfallBlocker = (borrowMs: number, availableTailMs: number, shortfallMs: number) =>
+      `镜尾可用时间不足：需借 ${borrowMs}ms，镜尾仅余 ${availableTailMs}ms（差 ${shortfallMs}ms），保留原版。`;
     if (mode === 'borrow-tail') {
       const earlierConflicts = conflicts.filter(row => row.startMs < oldTiming.endMs);
       const subsequentConflicts = conflicts.filter(row => row.startMs >= oldTiming.endMs);
@@ -112,7 +116,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           const availableTailMs = Math.max(0, shot.durationMs - oldTiming.endMs);
           const shortfallMs = Math.max(0, borrowMs - availableTailMs);
           borrowTail = { borrowMs, rippleStartMs: oldTiming.endMs, availableTailMs, shortfallMs, remainingTailMs: 0, movedDialogueIds: [], movedAudioClipIds: [] };
-          blockers.push(`镜尾可用时间不足：需借 ${borrowMs}ms，镜尾仅余 ${availableTailMs}ms（差 ${shortfallMs}ms），保留原版。`);
+          blockers.push(shortfallBlocker(borrowMs, availableTailMs, shortfallMs));
         } else {
           blockers.push('无需借用镜尾时间，请直接使用保留时段或调整时段。');
         }
@@ -124,7 +128,10 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         borrowMovedDialogueIds = new Set(movedDialogueIds);
         const movedAudioClipIds: string[] = [];
         for (const row of movedDialogues) {
-          if (resolveDialogueSpeakerLayer(shot, row)?.locked) {
+          const movedSpeaker = resolveDialogueSpeakerLayer(shot, row);
+          if (!isNarratorDialogue(row) && !row.autoSpeechDisabled && row.speakerLayerId !== null && !movedSpeaker) {
+            blockers.push(`后续对白“${row.text}”说话实例未确认，保留原版。`);
+          } else if (movedSpeaker?.locked) {
             blockers.push(`后续对白“${row.text}”说话图层已锁定，保留原版。`);
           }
           if (row.voiceSplice || row.preparedAudio) {
@@ -144,6 +151,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         const unboundDialogueAudio = shot.audioClips.filter(row => row.role === 'dialogue' && row.id !== oldClip?.id && !borrowMovedClipIds.has(row.id) &&
           (overlapsNew(oldRecording, recordingTiming, row) ||
             movedDialogues.some(moved => row.endMs > moved.startMs + borrowMs && row.startMs < moved.endMs + borrowMs)));
+        conflictingAudio = unboundDialogueAudio.map(row => ({ clipId: row.id, name: row.name, ...timeSpan(row) }));
         if (unboundDialogueAudio.length) {
           blockers.push('后续存在未绑定到顺延对白的对白音轨，保留原版。');
         }
@@ -156,7 +164,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         const hasMovedMouthPose = shot.timelineEvents.some(event =>
           event.type === 'mouth-pose' && event.dialogueId !== undefined && borrowMovedDialogueIds.has(event.dialogueId));
         if (hasMovedAnchor || hasMovedCue || hasMovedMouthPose) {
-          blockers.push('后续对白包含手调口型或关联动作提示，需单独确认，保留原版。');
+          blockers.push('后续对白包含既有口型或关联动作提示，需单独确认，保留原版。');
         }
         const maxAllowedEndMs = occurrences.length > 0 ? Math.min(shot.durationMs, ...occurrences.map(row => row.sourceOutMs)) : shot.durationMs;
         const lastDialogueEndMs = Math.max(...movedDialogues.map(row => Math.max(row.endMs, row.subtitleWindow?.endMs ?? row.endMs, getClip(shot, row)?.endMs ?? row.endMs)));
@@ -165,7 +173,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         const remainingTailMs = Math.max(0, availableTailMs - borrowMs);
         borrowTail = { borrowMs, rippleStartMs, availableTailMs, shortfallMs, remainingTailMs, movedDialogueIds, movedAudioClipIds };
         if (shortfallMs > 0) {
-          blockers.push(`镜尾可用时间不足：需借 ${borrowMs}ms，镜尾仅余 ${availableTailMs}ms（差 ${shortfallMs}ms），保留原版。`);
+          blockers.push(shortfallBlocker(borrowMs, availableTailMs, shortfallMs));
         }
       }
     } else {
@@ -190,7 +198,12 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           });
           const restored = resizeShotDurationNonDestructive(rippled.project, shotId, shot.durationMs);
           if (restored.retainedCount > 0) throw new Error('恢复原镜长时存在越界内容，保留原版。');
-          baseForBind = restored.project;
+          baseForBind = shot.retainedBeyondDuration
+            ? {
+                ...restored.project,
+                shots: restored.project.shots.map(s => s.id === shotId ? { ...s, retainedBeyondDuration: shot.retainedBeyondDuration } : s),
+              }
+            : restored.project;
         }
         const arranged = line.endMs <= line.startMs && input.recordingStartMs !== undefined
           ? dialogue.setTiming(baseForBind, { shotId, dialogueId, ...recordingTiming }) : baseForBind;
