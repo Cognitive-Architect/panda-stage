@@ -131,7 +131,7 @@ function writeResult(output, result) {
 }
 
 const rehearsalFrozenRevisionActions = new Set(['batch-status', 'sequence-status']);
-const rehearsalRevisionActions = new Set(['start', 'start-sequence', 'sequence-retain', 'sequence-recall', 'sequence-continue', 'sequence-prepare-new', 'sequence-list', 'sequence-discard', 'start-batch', 'batch-advance', 'batch-rebuild', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe', 'artwork-return-impact']);
+const rehearsalRevisionActions = new Set(['start', 'ensemble-rhythm-start', 'start-sequence', 'sequence-retain', 'sequence-recall', 'sequence-continue', 'sequence-prepare-new', 'sequence-list', 'sequence-discard', 'start-batch', 'batch-advance', 'batch-rebuild', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe', 'artwork-return-impact']);
 
 function withBoundProject(request, bound) {
   if (!bound || 'session' in request || 'expectedRevision' in request || 'snapshot' in request ||

@@ -37,8 +37,8 @@ function markerIdentity(project: Project, shotId: string, recipeId: string, dial
 }
 const markerName = (recipeName: string, label: string) => `${recipeName} · ${label}`.slice(0, 120);
 
-/** Remap selected cue times only; no source action, appearance, audio, or camera is instantiated. */
-export function planEnsembleRhythm(project: Project, shotId: string, raw: EnsembleRhythmSelection) {
+/** Compute only the selected cue clocks, independent of marker publication. */
+export function planEnsembleRhythmClock(project: Project, shotId: string, raw: EnsembleRhythmSelection) {
   const input = EnsembleRhythmSelectionSchema.parse(raw);
   const recipe = project.actionRecipes?.find(row => row.id === input.recipeId);
   const shot = project.shots.find(row => row.id === shotId);
@@ -89,8 +89,20 @@ export function planEnsembleRhythm(project: Project, shotId: string, raw: Ensemb
   const selected = adapt(fixed, kept);
   if (!selected) return blocked({ code: 'target-too-short', message: '目标对白帧数不足，不能同时保留锁定的间隔与其他节拍顺序。' },
     fixed.size ? adapt(new Set(), []) ?? undefined : undefined);
-  const colliding = selected.marks.find(row => {
-    const id = markerIdentity(project, shotId, recipe.id, dialogue.id, row.sourceMarkerId);
+  return { ...report, canApply: true as const, blockers: [], ...selected };
+}
+
+/** Remap selected cue times for native marker publication; no source content is instantiated. */
+export function planEnsembleRhythm(project: Project, shotId: string, raw: EnsembleRhythmSelection) {
+  const input = EnsembleRhythmSelectionSchema.parse(raw);
+  const clock = planEnsembleRhythmClock(project, shotId, input);
+  if (!clock.canApply) return clock;
+  const { marks, lockedIntervals, ...report } = clock;
+  const recipe = project.actionRecipes!.find(row => row.id === input.recipeId)!;
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const blocked = (blocker: Blocker) => ({ ...report, canApply: false as const, blockers: [blocker] });
+  const colliding = marks.find(row => {
+    const id = markerIdentity(project, shotId, recipe.id, input.targetDialogueId, row.sourceMarkerId);
     const name = markerName(recipe.name, row.label);
     const old = shot.timelineMarkers?.find(marker => marker.id === id);
     return (old && (old.name !== name || old.timeMs !== row.timeMs || old.footContact)) ||
@@ -99,13 +111,13 @@ export function planEnsembleRhythm(project: Project, shotId: string, raw: Ensemb
   if (colliding) return blocked({ code: 'marker-conflict', message: `「${colliding.label}」已有同名同时间标记，或上次采纳的标记已被调整。原标记未改动。` });
   const markers = shot.timelineMarkers ?? [];
   const present = new Set(markers.map(marker => marker.id));
-  const newMarkers = selected.marks.filter(row => !present.has(
-    markerIdentity(project, shotId, recipe.id, dialogue.id, row.sourceMarkerId))).length;
+  const newMarkers = marks.filter(row => !present.has(
+    markerIdentity(project, shotId, recipe.id, input.targetDialogueId, row.sourceMarkerId))).length;
   const availableSlots = SHOT_TIMELINE_MARKER_LIMIT - markers.length;
   if (newMarkers > availableSlots) return { ...blocked({ code: 'marker-capacity',
     message: `本镜只剩 ${availableSlots} 个标记位置，本次需新增 ${newMarkers} 个。先少选几个节拍，已存在的标记不会重建。` }),
     newMarkers, availableSlots };
-  return { ...report, canApply: true as const, blockers: [], ...selected };
+  return { ...report, canApply: true as const, blockers: [], marks, lockedIntervals };
 }
 
 export function applyEnsembleRhythm(project: Project, shotId: string, input: EnsembleRhythmSelection) {

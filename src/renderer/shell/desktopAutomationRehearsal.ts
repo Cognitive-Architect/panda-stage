@@ -1,3 +1,6 @@
+import { planEnsembleRhythmClock } from '../../domain/actions/ensemble-rhythm';
+import { effectDriverTime } from '../../domain/models/effectCue';
+import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
 import { resolveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -824,6 +827,78 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       sets.set(set.id, set);
       return result({ status: 'voice-audition-ready', setId: set.id, revision, candidates, readOnly: true });
     }
+    if (action.kind === 'ensemble-rhythm-start') {
+      if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择节拍。' };
+      const base = editor.current.project;
+      const shot = base.shots.find(row => row.id === action.shotId);
+      const anchor = shot?.effectCues?.find(row => row.id === action.anchorCueId);
+      const moving = shot?.effectCues?.find(row => row.id === action.movingCueId);
+      const event = shot?.timelineEvents.find(row => row.id === action.actorEventId && row.type === 'character-action');
+      const layer = shot?.layers.find(row => row.id === event?.layerId);
+      const actor = layer && resolveLayerCharacter(base, layer);
+      const source = event?.type === 'character-action' && actor?.mode === 'adaptive-parts' && actor.actions?.find(row => row.id === event.actionId);
+      const movedEvents = new Set([event?.id, ...moving?.eventIds ?? []].filter((id): id is string => !!id));
+      const touched = new Set([event?.layerId, ...moving?.layerIds ?? [], ...shot?.timelineEvents.filter(row => movedEvents.has(row.id)).map(row => row.layerId) ?? [],
+        ...moving?.parentKeys?.map(row => row.layerId) ?? []].filter((id): id is string => !!id));
+      const referencesLayer = (id: string | null | undefined) => !!id && touched.has(id);
+      const supportedOwner = shot?.layers.some(owner => touched.has(owner.id) && (owner.endEffectorLocks?.length || owner.contactPasses?.length || owner.doorGrip ||
+        owner.parentLayerId || owner.parentKeys?.length || shot.timelineMarkers?.some(row => row.footContact?.layerId === owner.id)));
+      // Contact receipts live on the prop/door, not necessarily on the actor.
+      // An independently attached or previously solved object must not be
+      // silently dragged out of its proved contact interval by this timing-only slice.
+      const dependentContact = shot?.layers.some(owner => referencesLayer(owner.parentLayerId) ||
+        owner.parentKeys?.some(key => referencesLayer(key.parentLayerId)) ||
+        owner.animationTimeLink && (referencesLayer(owner.animationTimeLink.sourceLayerId) || movedEvents.has(owner.animationTimeLink.eventId)) ||
+        owner.doorGrip && (referencesLayer(owner.doorGrip.actorLayerId) || movedEvents.has(owner.doorGrip.sourceEventId) || movedEvents.has(owner.doorGrip.eventId)) ||
+        owner.contactPasses?.some(pass => pass.locks.some(lock => referencesLayer(lock.layerId)) ||
+          pass.parents.some(key => referencesLayer(key.before?.parentLayerId) || referencesLayer(key.after?.parentLayerId)) ||
+          referencesLayer(pass.handoffTiming?.first.actorId) || referencesLayer(pass.handoffTiming?.second.actorId) ||
+          referencesLayer(pass.catchTiming?.receiverId) || referencesLayer(pass.catchTiming?.flight.releaseFromActorId) ||
+          pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => referencesLayer(pair.left)))) ||
+        base.shots.some(other => other.id !== shot?.id && other.layers.some(owner => owner.contactPasses?.some(pass =>
+          pass.handoffLink?.kind === 'editorial' && pass.handoffLink.rightShotId === shot?.id &&
+          pass.handoffLink.actorPairs.some(pair => referencesLayer(pair.right)))));
+      if (!shot || shot.sharedSceneLink || !anchor || !moving || moving.driver.kind !== 'event' || moving.driver.id !== event?.id ||
+          !layer || layer.locked || !source || !('kind' in source) || source.kind !== 'layered' || moving.cameraKeyTimes?.length ||
+          supportedOwner || dependentContact) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '请选择新演员已有的独立分件动作及关联；足锁、椅面、接触或运镜需另行正式重算。' };
+      }
+      if (actor?.mode !== 'adaptive-parts' || source.tracks.some(track => !actor.parts.some(part => part.partId === track.partId)) ||
+          source.boneTracks?.some(track => !actor.bones?.some(bone => bone.id === track.boneId))) {
+        return { ok: false, code: 'INVALID_REQUEST', message: '新演员的动作部件或关节未匹配，保留原节奏并先校准动作。' };
+      }
+      const [lock] = action.selection.lockedIntervals;
+      if (!lock) throw Error('请选择相邻原节拍。');
+      const set: Set = { id: crypto.randomUUID(), goal: '只借原节奏 · 新演员已有动作', base, revision: editor.current.revision,
+        shotIds: [shot.id], scopeOptions: {}, candidates: new Map() };
+      const candidates = [summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base)];
+      const limitations: string[] = [];
+      const clocks = new Set<number>();
+      for (const [label, lockedIntervals] of [['B · 按新对白适配', []], ['C · 保留原相邻帧距', [lock]]] as const) {
+        try {
+          const plan = planEnsembleRhythmClock(base, shot.id, { ...action.selection, lockedIntervals: [...lockedIntervals] });
+          if (!plan.canApply) throw Error(plan.blockers[0]?.message ?? '所选节奏不可用。');
+          const from = plan.marks.find(row => row.sourceMarkerId === lock.fromMarkerId);
+          const to = plan.marks.find(row => row.sourceMarkerId === lock.toMarkerId);
+          if (!from || !to || from.targetFrame >= to.targetFrame || from.timeMs !== effectDriverTime(shot, anchor.driver))
+            throw Error('原节奏第一点须精确对应本镜已固定接点；此版不移动它。');
+          if (to.timeMs === effectDriverTime(shot, moving.driver) || clocks.has(to.timeMs)) throw Error('本版与已有演法时点相同。');
+          const candidate = build(set, { label, operations: [{ name: 'effects.retime', shotId: shot.id,
+            cueId: moving.id, targetTimeMs: to.timeMs }] });
+          const updated = candidate.project.shots.find(row => row.id === shot.id)!;
+          if (effectDriverTime(updated, anchor.driver) !== from.timeMs || effectDriverTime(updated, moving.driver) !== to.timeMs ||
+              JSON.stringify(updated.camera) !== JSON.stringify(shot.camera) || JSON.stringify(updated.dialogues) !== JSON.stringify(shot.dialogues)) {
+            set.candidates.delete(candidate.id);
+            throw Error('未能保留已选第一接点、对白或机位。');
+          }
+          clocks.add(to.timeMs);
+          candidates.push(summary(candidate, base));
+        } catch (error) { limitations.push(label + '：' + (error instanceof Error ? error.message : '无法试演。')); }
+      }
+      sets.set(set.id, set);
+      return result({ setId: set.id, revision: set.revision, candidates, limitations });
+    }
+
     if (action.kind === 'intent-start' || action.kind === 'style-camera-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
       const base = editor.current.project;

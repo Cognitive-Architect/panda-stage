@@ -1,3 +1,4 @@
+import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
@@ -468,6 +469,10 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
+    z.strictObject({ kind: z.literal('ensemble-rhythm-start'), expectedRevision: TimeMsSchema, shotId: z.uuid(),
+      selection: EnsembleRhythmSelectionSchema, anchorCueId: z.uuid(), movingCueId: z.uuid(), actorEventId: z.uuid(),
+    }).refine(row => row.anchorCueId !== row.movingCueId && row.selection.markerIds.length === 2 && row.selection.lockedIntervals.length === 1,
+      'Select two source beats, one interval, and two distinct existing target cues.'),
     z.strictObject({ kind: z.literal('start'), expectedRevision: z.number().int().nonnegative(),
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32),
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),

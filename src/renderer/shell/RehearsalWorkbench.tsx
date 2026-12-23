@@ -1,3 +1,4 @@
+import { EnsembleRhythmRehearsalControls } from './EnsembleRhythmRehearsalControls';
 import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
 import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
@@ -650,6 +651,14 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   return <><dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
     onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
+    {session && currentProject?.id === projectId && <EnsembleRhythmRehearsalControls key={session.instanceId + ':' + shot.id + ':' + revision}
+      project={currentProject} shot={shot} revision={revision} blocked={pending || !visible} dispatch={task => handle(task)} release={async setId => {
+        const live = currentScope.current.session;
+        if (!live || live.sessionId !== session.sessionId || live.projectId !== session.projectId || live.instanceId !== session.instanceId ||
+            editorProjectStore.getProjectInstanceId() !== session.instanceId || editorProjectStore.getSnapshot()?.project.id !== session.projectId) return;
+        const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+        if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+      }} />}
     <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets}
       directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
