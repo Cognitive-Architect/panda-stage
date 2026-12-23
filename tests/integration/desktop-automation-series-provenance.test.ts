@@ -1185,3 +1185,97 @@ it('searches every fully authorized dialogue in a saved range and retains late j
     expect(await readFile(path.join(root, 'project.json'))).toEqual(sourceJson);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('keeps historical style decisions retractable while revoked and excluded example details obey current authorization', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-style-history-scope-'));
+  try {
+    const projects = new ProjectService();
+    const stages = await Promise.all(['a', 'b', 'c', 'd', 'target'].map(async (episodeId, index) => {
+      const root = path.join(folder, episodeId + '.pandastage'), stage = await stagePerformance(projects, root);
+      return { ...stage, episodeId, root, index };
+    }));
+    const userData = path.join(folder, 'app');
+    let series = createDesktopAutomationSeries({ userData });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const stage of stages) await data({ action: 'link-episode', episode: { episodeId: stage.episodeId, projectRoot: stage.root,
+      projectId: stage.staged.id, productionOrder: stage.index + 1, label: stage.episodeId, story: { start: 0, end: 500 } } });
+    const scope = { kind: 'style' as const, label: '同一风格' };
+    for (const stage of stages.slice(0, 4)) {
+      const id = stage.episodeId, selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
+      await data({ action: 'save-resource', resource: { id, episodeId: id, resourceId: stage.actionId, kind: 'character-action',
+        recordedBy: '记录者', status: 'unused-candidate', suitability: '慢下来', selection } });
+      const review = await data({ action: 'review-performance', resourceRecordId: id });
+      await data({ action: 'approve-resource', resourceRecordId: id, expectedDefinitionHash: String(review.definitionHash), expectedPerformanceHash: String(review.performanceHash),
+        approval: { scope, director: '导演', note: '例片私有理由-' + id, ...(id === 'b' ? { retainMethodText: true as const } : {}),
+          performance: { ...selection, reasonAuthor: '私人署名-' + id, conditions: '普通戏', usage: 'example', styleChoice: { purpose: '揭晓', motive: 'intentional' } } } });
+    }
+    const query = () => data({ action: 'query', episodeId: 'target', recommendResources: true, recommendationStyle: scope.label });
+    const first = (await query()).styleSuggestions as SeriesStyleSuggestion[];
+    expect(first[0]?.examples).toHaveLength(4);
+    const habitScope = { kind: 'habit' as const, key: '本人习惯', story: { start: 0, end: 500 }, target: { kind: 'series' as const } };
+    await data({ action: 'decide-style-suggestion', episodeId: 'target', recommendationStyle: scope.label, reviewToken: first[0]!.reviewToken,
+      director: '接收导演', method: '本人确认的手法', decision: 'activate', representativeResourceId: 'a', habitScope });
+    const initial = await query();
+    expect(initial.styleDecisions).toMatchObject([{ state: 'activated', hadHabit: true, habit: { resourceRecordId: 'a' }, examples: [{ reason: '例片私有理由-a' }, { reason: '例片私有理由-b' }, { reason: '例片私有理由-c' }, { reason: '例片私有理由-d' }] }]);
+    await data({ action: 'withdraw-approval', resourceRecordId: 'a', approvalScope: scope, performanceUsage: 'example' });
+    const lostSource = await query();
+    expect(lostSource.styleDecisions).toMatchObject([{ state: 'activated', hadHabit: true, habitRecordStatus: 'recorded' }]);
+    expect((lostSource.styleDecisions as Record<string, unknown>[])[0]).not.toHaveProperty('habit');
+    expect((lostSource.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition).not.toHaveProperty('habit');
+    await data({ action: 'withdraw-approval', resourceRecordId: 'a', approvalScope: habitScope, performanceUsage: 'example' });
+    await data({ action: 'exclude-resource', resourceRecordId: 'b', scope: { kind: 'work', episodeId: 'target' }, excluded: true });
+    series = createDesktopAutomationSeries({ userData });
+    const result = await query();
+    const history = (result.styleDecisions as { key: string; reviewToken: string; dispositionHash: string; examples: unknown[] }[])[0]!;
+    const historical = { examples: [
+      { evidenceStatus: 'withdrawn' }, { evidenceStatus: 'excluded', reason: '例片私有理由-b' },
+      { evidenceStatus: 'verified', reason: '例片私有理由-c' }, { evidenceStatus: 'verified', reason: '例片私有理由-d' },
+    ] };
+    expect(history).toMatchObject({ ...historical, method: '本人确认的手法', hadHabit: true, habitRecordStatus: 'withdrawn' });
+    expect(history).not.toHaveProperty('habit');
+    expect(JSON.stringify(history)).not.toContain('\"resourceRecordId\":\"a\"');
+    expect(history.examples[0]).toEqual({ evidenceStatus: 'withdrawn' });
+    expect(history.examples[1]).toEqual({ evidenceStatus: 'excluded', reason: '例片私有理由-b' });
+    const nested = (result.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition;
+    expect(nested).toMatchObject({ ...historical, hadHabit: true });
+    expect(nested).not.toHaveProperty('habit');
+    expect(JSON.stringify(nested)).not.toContain('\"resourceRecordId\":\"a\"');
+    expect(JSON.stringify(nested)).not.toContain('例片私有理由-a');
+    expect(JSON.stringify(nested)).not.toContain('私人署名-b');
+    // The new approval supersedes the previously retained text permission.
+    // Withdrawing this newer, unretained approval cannot revive the older permission.
+    const newBReview = await data({ action: 'review-performance', resourceRecordId: 'b' });
+    await data({ action: 'approve-resource', resourceRecordId: 'b', expectedDefinitionHash: String(newBReview.definitionHash),
+      expectedPerformanceHash: String(newBReview.performanceHash), approval: { scope, director: '导演', note: '例片私有理由-b',
+        performance: { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stages[1]!.event.id, startMs: 100, endMs: 300,
+          reasonAuthor: '私人署名-b', conditions: '普通戏', usage: 'example', styleChoice: { purpose: '揭晓', motive: 'intentional' } } } });
+    await data({ action: 'withdraw-approval', resourceRecordId: 'b', approvalScope: scope, performanceUsage: 'example' });
+    series = createDesktopAutomationSeries({ userData });
+    const revokedRetention = await query();
+    expect((revokedRetention.styleDecisions as { examples: unknown[] }[])[0]?.examples[1]).toEqual({ evidenceStatus: 'excluded' });
+    expect((revokedRetention.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition?.examples[1]).toEqual({ evidenceStatus: 'excluded' });
+    expect(JSON.stringify(revokedRetention.styleDecisions)).not.toContain('例片私有理由-b');
+    const changedSource = stages[2]!;
+    const changed = (await projects.openReadOnly(changedSource.root)).project;
+    await projects.save(changedSource.root, { ...changed, shots: changed.shots.map(shot => ({ ...shot,
+      timelineEvents: shot.timelineEvents.filter(row => row.id !== changedSource.event.id) })) });
+    const afterChange = await query();
+    expect(afterChange.styleSuggestions).toEqual([]);
+    expect(afterChange.styleDecisions).toMatchObject([{ examples: [
+      { evidenceStatus: 'withdrawn' }, { evidenceStatus: 'excluded' },
+      { evidenceStatus: 'stale' }, { evidenceStatus: 'verified', reason: '例片私有理由-d' },
+    ] }]);
+    expect(JSON.stringify(afterChange.styleDecisions)).not.toContain('例片私有理由-c');
+    expect(await data({ action: 'withdraw-style-decision', episodeId: 'target', decisionKey: history.key,
+      expectedReviewToken: history.reviewToken, expectedDispositionHash: history.dispositionHash })).toMatchObject({ status: 'discarded' });
+    const discarded = await query();
+    expect(discarded.styleDecisions).toMatchObject([{state:'discarded', hadHabit:true, habitRecordStatus:'withdrawn'}]);
+    expect((discarded.styleDecisions as Record<string, unknown>[])[0]).not.toHaveProperty('habit');
+    const saved = JSON.parse(await readFile(path.join(userData, 'creative-studio-continuity.json'), 'utf8'));
+    expect(saved.series[0].styleDecisions[0]).toMatchObject({ state: 'discarded', hadHabit: true, examples: [{ reason: '例片私有理由-a' }, { reason: '例片私有理由-b' }, { reason: '例片私有理由-c' }, { reason: '例片私有理由-d' }] });
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

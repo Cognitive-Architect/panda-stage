@@ -352,20 +352,24 @@ it('uses the same guarded suggestion decision command for a held conjecture and 
   const examples = ['one','two'].map(id => ({ resourceRecordId: id, episodeId: id, shotId: IDS.shot,
     reason: '原始理由 ' + id, reasonAuthor: '原导演' }));
   const reviewToken = 'a'.repeat(64), dispositionHash = 'b'.repeat(64);
-  let disposition: import('../../src/shared/desktop-automation-series-api').SeriesStyleDecision | undefined;
+  let disposition: import('../../src/shared/desktop-automation-series-api').SeriesStyleDecisionView | undefined;
+  let historicalOnly = false;
   const bridge = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
     WorkbenchPerformanceCommandSchema.parse(command);
     if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'current', label: '本集' }] } };
     if (command.action === 'decide-style-suggestion') {
       disposition = { key: 'c'.repeat(64), reviewToken, episodeId: 'current', style: '慢揭晓', purpose: '揭晓',
         conditions: '普通戏', state: command.decision === 'hold' ? 'held' : 'local-approved',
-        director: command.director, method: command.method, examples, counterexamples: [], constraints: [], witnesses: [] };
+        director: command.director, method: command.method, hadHabit: command.decision !== 'hold', examples: examples.map(row => ({ ...row, evidenceStatus: 'verified' })),
+        counterexamples: [], constraints: [], witnesses: [] };
       return { ok: true, data: { status: disposition.state } };
     }
     if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
-      styleSuggestions: command.recommendationStyle ? [{ status: 'pending-review', reviewToken, style: '慢揭晓',
+      styleSuggestions: command.recommendationStyle && !historicalOnly ? [{ status: 'pending-review', reviewToken, style: '慢揭晓',
         purpose: '揭晓', conditions: '普通戏', examples, counterexamples: [], constraints: [], ...(disposition && { disposition, dispositionHash }) }] : [],
-      styleDecisions: disposition ? [{ ...disposition, dispositionHash }] : [],
+      styleDecisions: disposition ? [{ ...disposition, dispositionHash, ...(historicalOnly && { examples: [
+        { evidenceStatus: 'withdrawn' }, { evidenceStatus: 'excluded', reason: '已许可留存的手法文字' },
+      ] }) }] : [],
     } };
     return { ok: true, data: {} };
   });
@@ -411,5 +415,13 @@ it('uses the same guarded suggestion decision command for a held conjecture and 
         target: { kind: 'work', episodeId: 'current' } },
     }));
     expect(host.textContent).toContain('局部认可');
+    historicalOnly = true;
+    await fill(host, '本集查找的风格（选填）', '');
+    await fill(host, '本集查找的风格（选填）', '慢揭晓');
+    const history = host.querySelector('[aria-label="已保存的风格决定"]')!;
+    expect(history.textContent).toContain('已撤认');
+    expect(history.textContent).toContain('本次不适用／停荐');
+    expect(history.textContent).toContain('已许可留存的手法文字');
+    expect(history.textContent).not.toContain('原始理由 one');
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

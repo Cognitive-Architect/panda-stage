@@ -13,7 +13,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
-import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleDecision, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -129,7 +129,7 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
 }
 
 type StyleDecisionCommand = Extract<DesktopSeriesCommand, { action: 'decide-style-suggestion' }>;
-type StyleDecisionRow = SeriesStyleDecision & { dispositionHash: string; habitRecordStatus?: 'none'|'withdrawn'|'recorded'|'changed' };
+type StyleDecisionRow = SeriesStyleDecisionView & { dispositionHash: string; habitRecordStatus?: 'none'|'withdrawn'|'recorded'|'changed' };
 function StyleDecisionControls({ suggestion, episodeId, shotId, disabled, submit }: {
   suggestion: SeriesStyleSuggestion; episodeId: string; shotId: string | null; disabled: boolean;
   submit(command: Omit<StyleDecisionCommand, 'name' | 'seriesId' | 'episodeId' | 'action'>): void;
@@ -634,9 +634,13 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
       {!!currentRecommendations?.styleDecisions.length && <section aria-label="已保存的风格决定"><h3>已保存的风格决定</h3>
         {currentRecommendations.styleDecisions.map(decision => <div key={decision.key}>
           <p>{decision.method} · {decision.director} · {({ held: '猜想（不生效）', 'local-approved': '局部认可', activated: '长期启用记录', discarded: '已放弃' })[decision.state]}</p>
-          {decision.habit && <p>{decision.habitRecordStatus === 'changed' ? '后来已手工修改' :
-            decision.habitRecordStatus === 'withdrawn' ? '原习惯认可已撤回或来源更换' : '开镜时重新核对来源及适用范围'}</p>}
-          <small>原始代表例片：{decision.examples.map(row => row.reason + '（' + row.reasonAuthor + '）').join('；')}</small>
+          {(decision.hadHabit || decision.habit) && <p>{decision.habitRecordStatus === 'changed' ? '后来已手工修改' :
+            decision.habitRecordStatus === 'withdrawn' ? '原习惯认可已撤回或来源更换' : decision.habit ? '开镜时重新核对来源及适用范围' : '历史习惯来源不再可核对，保留原决定记录'}</p>}
+          {([['历史正例', decision.examples], ['历史反例', decision.counterexamples], ['历史受限选择', decision.constraints]] as const)
+            .map(([title, evidence]) => evidence.length > 0 && <p key={title}><small>{title}：{evidence.map(row => {
+              const status = { verified: '仍有效', excluded: '本次不适用／停荐', withdrawn: '已撤认', stale: '来源或版本失效', unavailable: '来源不可用', 'not-checked': '尚未核对' }[row.evidenceStatus] ?? '历史记录，尚未核对';
+              return [status, row.reason, row.reasonAuthor].filter(Boolean).join(' · ');
+            }).join('；')}</small></p>)}
           {decision.state !== 'discarded' && <Button variant="secondary" disabled={busy || snapshot.dirty} onClick={() => void withdrawDecision(decision)}>撤回这份决定</Button>}
         </div>)}
       </section>}

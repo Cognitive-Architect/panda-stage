@@ -150,9 +150,10 @@ export interface SeriesStyleSuggestionEvidence {
   reason: string;
   reasonAuthor: string;
   exception?: string;
+  evidenceVersion?: string;
 }
 const styleSuggestionEvidenceSchema = z.strictObject({
-  resourceRecordId: id, episodeId: id, shotId: id, reason: z.string().max(512), reasonAuthor: label, exception: label.optional(),
+  resourceRecordId: id, episodeId: id, shotId: id, reason: z.string().max(512), reasonAuthor: label, exception: label.optional(), evidenceVersion: reviewHash.optional(),
 });
 export const SeriesStyleDecisionSchema = z.strictObject({
   key: reviewHash, reviewToken: reviewHash, episodeId: id, style: label, purpose: label, conditions: label,
@@ -162,8 +163,15 @@ export const SeriesStyleDecisionSchema = z.strictObject({
   examples: z.array(styleSuggestionEvidenceSchema).min(2).max(12),
   counterexamples: z.array(styleSuggestionEvidenceSchema).max(12), constraints: z.array(styleSuggestionEvidenceSchema).max(12),
   habit: z.strictObject({ resourceRecordId: id, scope: SeriesHabitScopeSchema, approvalHash: reviewHash }).optional(),
+  hadHabit: z.literal(true).optional(),
 });
 export type SeriesStyleDecision = z.infer<typeof SeriesStyleDecisionSchema>;
+export type SeriesStyleHistoryEvidence = { evidenceStatus: 'verified' | 'excluded' | 'withdrawn' | 'stale' | 'unavailable' | 'not-checked' } & Partial<SeriesStyleSuggestionEvidence>;
+export type SeriesStyleDecisionView = Omit<SeriesStyleDecision, 'examples' | 'counterexamples' | 'constraints' | 'purpose' | 'conditions' | 'habit' | 'hadHabit'> & {
+  examples: SeriesStyleHistoryEvidence[]; counterexamples: SeriesStyleHistoryEvidence[]; constraints: SeriesStyleHistoryEvidence[];
+  purpose?: string; conditions?: string;
+  hadHabit: boolean; habit?: Pick<NonNullable<SeriesStyleDecision['habit']>, 'resourceRecordId' | 'scope'>;
+};
 export interface SeriesStyleSuggestion {
   status: 'pending-review';
   reviewToken: string;
@@ -173,7 +181,7 @@ export interface SeriesStyleSuggestion {
   examples: SeriesStyleSuggestionEvidence[];
   counterexamples: SeriesStyleSuggestionEvidence[];
   constraints: SeriesStyleSuggestionEvidence[];
-  disposition?: SeriesStyleDecision;
+  disposition?: SeriesStyleDecisionView;
   dispositionHash?: string;
 }
 const handoffRef = z.strictObject({

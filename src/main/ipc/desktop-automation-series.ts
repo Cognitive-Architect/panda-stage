@@ -23,7 +23,7 @@ import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../.
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
   DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleDecisionView, type SeriesStyleHistoryEvidence, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -414,7 +414,7 @@ type StyleReviewCandidate = { key: string; witnesses: string[]; suggestion: Seri
   sources: { episodeId: string; root: string; version: string }[] };
 
 function decisionHabitStatus(series: Series, decision: SeriesStyleDecision) {
-  if (!decision.habit) return 'none' as const;
+  if (!decision.habit) return decision.hadHabit ? 'withdrawn' as const : 'none' as const;
   const resource = series.resources.find(row => row.id === decision.habit?.resourceRecordId);
   const live = resource?.scopedApprovals?.find(row => sameScope(row.scope, decision.habit!.scope) && row.performance?.usage === 'example');
   return !live ? 'withdrawn' as const : fingerprint(live) === decision.habit.approvalHash ? 'recorded' as const : 'changed' as const;
@@ -1020,6 +1020,7 @@ export function createDesktopAutomationSeries(options: {
       if (!decision) return reject('此建议决定已变化，请刷新。');
       if (!removeDecisionHabit(series, decision)) return reject('此认可后来已手工修改，请先核对原习惯。');
       decision.state = 'discarded';
+      if (decision.habit) decision.hadHabit = true;
       delete decision.habit;
       const rejections = series.styleRejections ??= [];
       const rejected = rejections.find(row => row.key === decision.key);
@@ -1028,7 +1029,8 @@ export function createDesktopAutomationSeries(options: {
       await save(store, workbench, () => {
         if (workbench && !matchedEditor(workbench)) throw Error('工程已切换，重新打开场记。');
       });
-      return ok({ status: 'discarded', decision, affectsSavedProjects: false });
+      return ok({ status: 'discarded', decision: { key: decision.key, reviewToken: decision.reviewToken, episodeId: decision.episodeId,
+        style: decision.style, state: decision.state, director: decision.director, method: decision.method, hadHabit: !!decision.hadHabit }, affectsSavedProjects: false });
     }
     if (command.action === 'reject-style-suggestion' || command.action === 'decide-style-suggestion') {
       const candidates = new Map<string, StyleReviewCandidate>();
@@ -1103,7 +1105,7 @@ export function createDesktopAutomationSeries(options: {
           command.decision === 'local-approve' ? 'local-approved' : command.decision === 'activate' ? 'activated' : 'discarded',
         director: command.director, method: command.method, witnesses: candidate.witnesses,
         examples: candidate.suggestion.examples, counterexamples: candidate.suggestion.counterexamples,
-        constraints: candidate.suggestion.constraints, ...(selected && { habit: { resourceRecordId: selected.resource.id,
+        constraints: candidate.suggestion.constraints, ...((selected || prior?.habit || prior?.hadHabit) && { hadHabit: true }), ...(selected && { habit: { resourceRecordId: selected.resource.id,
           scope: selected.approval.scope, approvalHash: fingerprint(selected.approval) } }) });
       series.styleDecisions = [...(series.styleDecisions ?? []).filter(row => row !== prior), decision];
       if (command.decision === 'discard') markRejected();
@@ -2092,6 +2094,7 @@ export function createDesktopAutomationSeries(options: {
     const styleOverflow = styleSources.size > styleSourceLimit;
     // Never reject or rebuild from an arbitrary subset: an old occurrence from outside that subset could look new later.
     const styleChecked = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
+    const styleSourceStatus = new Map<string, Awaited<ReturnType<typeof pinnedPerformanceEpisode>>['status']>();
     if (style && !styleOverflow) {
       for (const { resource, approval, performance, choice, purpose, reason } of styleEvidence) {
         const key = styleGroupKey(purpose, performance.conditions);
@@ -2111,6 +2114,7 @@ export function createDesktopAutomationSeries(options: {
           styleChecked.set(resource.episodeId, check);
         }
         const verified = await check;
+        styleSourceStatus.set(resource.episodeId, verified.status);
         if (verified.status !== 'verified' || resourceEvidence(verified.project, resource).status !== 'verified' ||
             !approval.performanceHash || approval.performanceHash !== performanceEvidence(verified.project, resource, performance)) continue;
         const bucket = choice.motive === 'constraint' ? 'constraints' : performance.usage === 'counterexample' ? 'counterexamples' : 'examples';
@@ -2119,8 +2123,10 @@ export function createDesktopAutomationSeries(options: {
           shotId: performance.shotId, reason, reasonAuthor: performance.reasonAuthor,
           ...(choice.exception ? { exception: choice.exception } : {}) };
         remember(resource, byEpisode.get(resource.episodeId)!, verified);
-        group[bucket].set(occurrence, { display, approval, root: verified.root, fileVersion: verified.version, version: fingerprint([occurrence, display, approval.director,
-          approval.performanceHash, resource.sourcePin?.definitionHash, performance.startMs, performance.endMs]) });
+        const version = fingerprint([occurrence, display, approval.director,
+          approval.performanceHash, resource.sourcePin?.definitionHash, performance.startMs, performance.endMs]);
+        group[bucket].set(occurrence, { display: { ...display, evidenceVersion: version }, approval, root: verified.root,
+          fileVersion: verified.version, version });
       }
       // A withdrawn/superseded saved choice predates the rejection too. It is
       // never shown as active evidence and cannot become new by re-approval.
@@ -2247,6 +2253,17 @@ export function createDesktopAutomationSeries(options: {
         }
       }
     }
+    const historicalStyleDecisions = style ? series.styleDecisions?.filter(row => row.episodeId === current?.episodeId && row.style === style) ?? [] : [];
+    // A retained reason is authorized independently of the live source. Pin
+    // every historical record before the common read-publication barrier, even
+    // if its retained text is outside the ordinary recommendation page.
+    const historicalResourceIds = new Set(historicalStyleDecisions.flatMap(decision =>
+      [...decision.examples, ...decision.counterexamples, ...decision.constraints].map(row => row.resourceRecordId)));
+    const historyResources = new Map(series.resources.filter(resource => historicalResourceIds.has(resource.id)).map(resource => [resource.id, resource]));
+    for (const resource of historyResources.values()) {
+      const episode = byEpisode.get(resource.episodeId);
+      if (episode) remember(resource, episode);
+    }
     // Rejection reconstruction already runs in the write queue. For a read, publish
     // only proofs that still match after all saved-source and retained-text reads.
     const valid = rejectionCandidates ? undefined :
@@ -2266,6 +2283,51 @@ export function createDesktopAutomationSeries(options: {
       !visiblePerformanceRecords.has(row.id) || valid.has(visiblePerformanceRecords.get(row.id)!)) : resources;
     const visibleMethods = (valid ? retainedMethods.filter(row => valid.has(retainedPresentations.get(row.resourceRecordId)!)) : retainedMethods)
       .map(row => row.sourceEvidence === 'verified' && !live(row) ? { ...row, sourceEvidence: 'stale' as const } : row);
+    type StyleBucket = 'examples' | 'counterexamples' | 'constraints';
+    function historicalDecisionView(decision: SeriesStyleDecision, currentReviewToken?: string): SeriesStyleDecisionView {
+      const group = styleGroups.get(styleGroupKey(decision.purpose, decision.conditions));
+      const projectEvidence = (row: StyleEvidence, bucket: StyleBucket): SeriesStyleHistoryEvidence => {
+        const resource = historyResources.get(row.resourceRecordId);
+        const currentRecord = resource?.episodeId === row.episodeId && (!valid || valid.has(retainedPresentations.get(row.resourceRecordId)!));
+        if (!resource || !currentRecord) return { evidenceStatus: 'unavailable' };
+        const matchingApproval = (approval: Approval) => {
+          const performance = approval.performance;
+          const actualBucket = performance?.styleChoice?.motive === 'constraint' ? 'constraints' :
+            performance?.usage === 'counterexample' ? 'counterexamples' : 'examples';
+          return approval.scope.kind === 'style' && approval.scope.label === decision.style && actualBucket === bucket && !!performance &&
+            performance.shotId === row.shotId && approval.note === row.reason && performance.reasonAuthor === row.reasonAuthor &&
+            performance.styleChoice?.exception === row.exception && !!performance.styleChoice?.purpose &&
+            styleGroupKey(performance.styleChoice.purpose, performance.conditions) === styleGroupKey(decision.purpose, decision.conditions);
+        };
+        const active = approvalsOf(resource).filter(matchingApproval);
+        const archived = resource.approvalHistory?.filter(matchingApproval) ?? [];
+        const liveEvidence = [...(group?.[bucket].values() ?? [])].find(entry =>
+          entry.display.resourceRecordId === row.resourceRecordId && entry.display.episodeId === row.episodeId &&
+          entry.display.shotId === row.shotId && entry.display.reason === row.reason && entry.display.reasonAuthor === row.reasonAuthor &&
+          entry.display.exception === row.exception && (row.evidenceVersion ? entry.version === row.evidenceVersion : currentReviewToken === decision.reviewToken));
+        const excluded = resource.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, command));
+        if (!excluded && active.length && liveEvidence && live(liveEvidence.display))
+          return { ...row, evidenceStatus: 'verified' };
+        const retained = [...active, ...archived.filter(approval => approval.outcome !== 'superseded')].some(approval => bucket === 'counterexamples' ? approval.retainCounterexampleEvidence :
+          bucket === 'examples' && retainablePerformanceNote(approval) === row.reason);
+        const sourceStatus = styleSourceStatus.get(resource.episodeId);
+        const evidenceStatus = excluded ? 'excluded' : archived.some(approval => approval.outcome === 'withdrawn') && !active.length ? 'withdrawn' :
+          !active.length ? 'stale' : sourceStatus === 'unavailable' || sourceStatus === 'mismatched' ? 'unavailable' :
+          styleOverflow || !sourceStatus || !row.evidenceVersion && currentReviewToken !== decision.reviewToken ? 'not-checked' : 'stale';
+        // Never send original actor/shot/episode locators or attribution from
+        // a no-longer-authorized review. Explicitly retained prose remains text only.
+        return { evidenceStatus, ...(retained && { reason: row.reason }) };
+      };
+      const { purpose, conditions, examples, counterexamples, constraints, habit, hadHabit, ...ownDecision } = decision;
+      const visible = { examples: examples.map(row => projectEvidence(row, 'examples')),
+        counterexamples: counterexamples.map(row => projectEvidence(row, 'counterexamples')),
+        constraints: constraints.map(row => projectEvidence(row, 'constraints')) };
+      const visibleHabit = habit && decisionHabitStatus(series, decision) === 'recorded' &&
+        visible.examples.some(row => row.evidenceStatus === 'verified' && row.resourceRecordId === habit.resourceRecordId)
+        ? { resourceRecordId: habit.resourceRecordId, scope: habit.scope } : undefined;
+      return { ...ownDecision, ...visible, hadHabit: !!habit || !!hadHabit, ...(visibleHabit && { habit: visibleHabit }), ...([...visible.examples, ...visible.counterexamples, ...visible.constraints]
+        .some(row => row.evidenceStatus === 'verified') && { purpose, conditions }) };
+    }
     const rejections = new Map(series.styleRejections?.map(({ key, witnesses }) => [key, new Set(witnesses)]));
     const styleSuggestions = [...styleGroups.keys()].sort().flatMap(groupKey => {
       const { head, examples, counterexamples, constraints, declared } = styleGroups.get(groupKey)!;
@@ -2289,7 +2351,7 @@ export function createDesktopAutomationSeries(options: {
       const suggestion: SeriesStyleSuggestion = { ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
         counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
         constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display),
-        ...(disposition && { disposition, dispositionHash: fingerprint(disposition) }) };
+        ...(disposition && { disposition: historicalDecisionView(disposition, reviewToken), dispositionHash: fingerprint(disposition) }) };
       rejectionCandidates?.set(reviewToken, { key, witnesses, suggestion, representatives: new Map(independent.slice(0, 12)
         .map(([, row]) => [row.display.resourceRecordId, { approval: row.approval, root: row.root, version: row.fileVersion }])),
         sources: [...independent.map(([, row]) => row), ...counterexamples.values(), ...constraints.values()]
@@ -2344,7 +2406,8 @@ export function createDesktopAutomationSeries(options: {
         recommendations: recommendations.filter(live), counterexamples: counterexamples.filter(live),
         excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
       } : {}),
-      ...(style ? { styleSuggestions, styleDecisions: series.styleDecisions?.filter(row => row.episodeId === current?.episodeId && row.style === style).map(row => ({ ...row, dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })) ?? [], ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+      ...(style ? { styleSuggestions, styleDecisions: historicalStyleDecisions.map(row => ({ ...historicalDecisionView(row, styleSuggestions.find(item => item.disposition?.key === row.key)?.reviewToken),
+        dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })), ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 
