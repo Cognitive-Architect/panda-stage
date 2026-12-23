@@ -1,3 +1,5 @@
+import { shotStore } from '../../stores/shotStore';
+import { placeCharacterInCurrentShot } from '../characters/placeCharacterInCurrentShot';
 import { X } from 'lucide-react';
 import { posePixel } from './pose-pixel';
 import { DecorativeIcon, Button } from '../../ui';
@@ -149,20 +151,27 @@ interface ActiveRequest {
   poseKey?: string;
 }
 
-const completedPosesByInstanceSource = new Map<string, Map<string, string>>();
 const MAX_CACHED_POSE_PLANS = 8;
 
-function getOrCreateCompletedPoseMap(key: string): Map<string, string> {
-  let map = completedPosesByInstanceSource.get(key);
-  if (!map) {
-    if (completedPosesByInstanceSource.size >= 32) {
-      const oldest = completedPosesByInstanceSource.keys().next().value;
-      if (oldest !== undefined) completedPosesByInstanceSource.delete(oldest);
+type PoseIndexEntry = { characterId: string; source: string };
+
+function poseSource(character: EditorProjectSnapshot['project']['characters'][number]): string {
+  return JSON.stringify(character.mode === 'adaptive-parts'
+    ? character.parts.map(({ source }) => [source.sourceId,
+        source.kind === 'source-instance' ? source.sourcePoseFrame : null]).sort()
+    : character.expressions?.map(expression => expression.assetId).sort());
+}
+
+// A copied project may retain its IDs while the underlying pose changes.
+function readPoseIndex(key: string): Map<string, PoseIndexEntry> {
+  try {
+    const data: unknown = JSON.parse(localStorage.getItem(key) ?? '{}');
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      return new Map(Object.entries(data).filter(([, entry]) =>
+        typeof entry?.characterId === 'string' && typeof entry.source === 'string'));
     }
-    map = new Map<string, string>();
-    completedPosesByInstanceSource.set(key, map);
-  }
-  return map;
+  } catch { /* Storage is optional. Fall back to matching prepared parts. */ }
+  return new Map();
 }
 
 function poseKeyOf(renderTargetId: string, frameIndex: number): string {
@@ -335,6 +344,17 @@ export function FlaCharacterImportFlow({
   const [selectedFrameIndex, setSelectedFrameIndex] = useState(0);
   const selectedFrameIndexRef = useRef(0);
   const sourceSha256Ref = useRef<string | null>(null);
+  const poseIndexRef = useRef(new Map<string, PoseIndexEntry>());
+  const poseStorageKey = useRef('');
+  const rememberPose = (poseKey: string, characterId: string) => {
+    const index = poseIndexRef.current;
+    const character = editorProjectStore.getSnapshot()?.project.characters.find(c => c.id === characterId);
+    if (!character) return;
+    index.set(poseKey, { characterId, source: poseSource(character) });
+    try {
+      localStorage.setItem(poseStorageKey.current, JSON.stringify(Object.fromEntries(index)));
+    } catch { /* In-memory reuse still works when local storage is full. */ }
+  };
   const [checkedPoseKeys, setCheckedPoseKeys] = useState<ReadonlySet<string>>(() => new Set());
   const poseCacheRef = useRef(new Map<string, FlaPartPreviewResponse>());
   const poseCachedAtRef = useRef(new Map<string, number>());
@@ -896,6 +916,8 @@ export function FlaCharacterImportFlow({
         sessionIdRef.current = response.sessionId;
         // Match the original bytes used in persisted part IDs, including compatibility-recovered FLA files.
         sourceSha256Ref.current = response.trace?.originalSourceSha256 ?? response.ir.source.sha256;
+        poseStorageKey.current = 'panda-stage:fla-poses:v1:' + baselineRef.current?.projectId + ':' + sourceSha256Ref.current;
+        poseIndexRef.current = readPoseIndex(poseStorageKey.current);
         setSourceBasename(response.ir.source.basename);
         setName(getSuggestedName(response.ir.source.basename));
         void (async () => {
@@ -1014,8 +1036,26 @@ export function FlaCharacterImportFlow({
     transition,
   ]);
 
+  const previewUrls = useRef(new Map<Uint8Array, string>());
+  useEffect(() => () => {
+    for (const url of previewUrls.current.values()) URL.revokeObjectURL(url);
+    previewUrls.current.clear();
+  }, []);
   useEffect(() => {
+    // Single-part repairs retain the byte buffers of all untouched images.
+    const previous = previewUrls.current;
+    const next = new Map<Uint8Array, string>();
+    const imageUrl = (bytes: Uint8Array) => {
+      const url = next.get(bytes) ?? previous.get(bytes) ?? pngObjectUrl(bytes);
+      next.set(bytes, url);
+      return url;
+    };
+    const releaseUnused = () => {
+      for (const [bytes, url] of previous) if (!next.has(bytes)) URL.revokeObjectURL(url);
+      previewUrls.current = next;
+    };
     if (!preview?.ok || preview.status !== 'PREVIEW_READY') {
+      releaseUnused();
       setPreviewImages(null);
       return undefined;
     }
@@ -1024,14 +1064,14 @@ export function FlaCharacterImportFlow({
     if (previewRequestChanged) {
       setPartsExpanded(preview.capability === 'EDITABLE_PARTS_READY' && pickedRequest === preview.requestId);
     }
-    const source = pngObjectUrl(preview.nativePreview.bytes);
+    const source = imageUrl(preview.nativePreview.bytes);
     const reassembled = preview.capability === 'EDITABLE_PARTS_READY'
-      ? pngObjectUrl(preview.reassembledPreview.bytes)
+      ? imageUrl(preview.reassembledPreview.bytes)
       : null;
     const parts = preview.capability === 'EDITABLE_PARTS_READY'
       ? preview.partPreviews.map((part) => ({
           unitId: part.unitId,
-          src: pngObjectUrl(part.image.bytes),
+          src: imageUrl(part.image.bytes),
           sha256: part.image.sha256,
           sourceSymbolId: part.sourceSymbolId,
           occurrencePath: part.occurrencePath,
@@ -1043,11 +1083,7 @@ export function FlaCharacterImportFlow({
         }))
       : [];
     setPreviewImages({ source, reassembled, parts });
-    return () => {
-      URL.revokeObjectURL(source);
-      if (reassembled) URL.revokeObjectURL(reassembled);
-      for (const part of parts) URL.revokeObjectURL(part.src);
-    };
+    releaseUnused();
   }, [preview, pickedRequest]);
 
   const selectedTarget = candidateEntries.find(
@@ -1288,6 +1324,9 @@ export function FlaCharacterImportFlow({
   const completeCommittedOperation = (result: FlaCharacterCreateOutcome): void => {
     const pending = verifyCommittedOperation(result);
     if (!pending) return;
+    if (pending.preview.requestId !== pickedRequest) {
+      rememberPose(poseKeyOf(pending.preview.target.renderTargetId, pending.preview.target.selectedFrameIndex), result.characterId);
+    }
     const opened = onCreatedCharacter(result.characterId);
     if (!clearRecoveryCredential(pending.credential)) {
       setOperationOutcome('COMMITTED');
@@ -1437,28 +1476,51 @@ export function FlaCharacterImportFlow({
     return true;
   };
 
-  const isPosePersistedInProject = (
+  const findPersistedPose = (
     entry: FlaRenderableTargetCatalogEntry,
     frame: number,
     liveSnap: EditorProjectSnapshot | null,
     sha: string | null,
-    doneKey: string | null,
     cachedEntry?: FlaPartPreviewResponse,
-  ): boolean => {
-    if (!liveSnap || !sha) return false;
+  ): string | undefined => {
+    if (!liveSnap || !sha) return undefined;
     const poseKey = poseKeyOf(entry.target.renderTargetId, frame);
-    const createdId = doneKey ? completedPosesByInstanceSource.get(doneKey)?.get(poseKey) : undefined;
-    if (createdId && liveSnap.project.characters.some(c => c.id === createdId)) return true;
+    const indexed = poseIndexRef.current.get(poseKey);
+    if (indexed) {
+      const character = liveSnap.project.characters.find(c => c.id === indexed.characterId);
+      if (character && poseSource(character) === indexed.source) return character.id;
+    }
     // Occurrence IDs include the source, render target, frame and instance path. Labels are not unique.
     if (!cachedEntry?.ok || cachedEntry.status !== 'PREVIEW_READY' ||
-        cachedEntry.capability !== 'EDITABLE_PARTS_READY' || !cachedEntry.partPreviews.length) return false;
+        cachedEntry.capability !== 'EDITABLE_PARTS_READY' || !cachedEntry.partPreviews.length) return undefined;
     const expected = cachedEntry.partPreviews.map(part => 'fla:' + sha + ':' + part.occurrenceId);
-    return liveSnap.project.characters.some(character => {
+    return liveSnap.project.characters.find(character => {
       if (character.mode !== 'adaptive-parts' || character.parts.length !== expected.length) return false;
       const remaining = new Set(expected);
       return character.parts.every(({ source }) => source.kind === 'source-instance' &&
         source.sourcePoseFrame === frame && remaining.delete(source.sourceId)) && remaining.size === 0;
+    })?.id;
+  };
+
+  const placePose = (characterId: string) => {
+    const baseline = baselineRef.current;
+    if (!baseline || pendingCreateOperationRef.current || phaseRef.current === 'committing' ||
+        !sameProjectIdentity(baseline, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId())) return;
+    batchPrepTokenRef.current += 1;
+    const placed = placeCharacterInCurrentShot({
+      characterId, getCurrentCharacterId: () => characterId,
+      expectedProjectInstanceId: baseline.openInstanceId,
+      expectedShotId: shotStore.getCurrentShotId(),
+      defaultTransformPending: false, leaveAssembly: () => true,
+      reportStatus: message => {
+        if (message) { setStatusMessage(message); transition('error'); }
+      },
     });
+    if (placed) {
+      transition('created');
+      void cancelOwnedWork();
+      onCloseRef.current();
+    }
   };
 
   const handleBatchPrepareChecked = async (eligibleCheckedTargets: readonly FlaRenderableTargetCatalogEntry[]): Promise<void> => {
@@ -1484,14 +1546,13 @@ export function FlaCharacterImportFlow({
     let skipped = 0;
     let failed = 0;
     let needsRepair = 0;
-    const doneKey = JSON.stringify([currentOpenInstanceId, sha]);
     onCommittingChange?.(true);
     try {
       for (const entry of eligibleCheckedTargets) {
         if (!mountedRef.current || sessionIdRef.current !== ownedSessionId || batchPrepTokenRef.current !== token) break;
         const frame = entry.target.selectedFrameIndex ?? 0;
         const poseKey = poseKeyOf(entry.target.renderTargetId, frame);
-        if (isPosePersistedInProject(entry, frame, editorProjectStore.getSnapshot(), sha, doneKey, poseCacheRef.current.get(poseKey))) {
+        if (findPersistedPose(entry, frame, editorProjectStore.getSnapshot(), sha, poseCacheRef.current.get(poseKey))) {
           skipped += 1;
           continue;
         }
@@ -1503,7 +1564,9 @@ export function FlaCharacterImportFlow({
           else failed += 1;
           continue;
         }
-        if (isPosePersistedInProject(entry, frame, editorProjectStore.getSnapshot(), sha, doneKey, ready)) {
+        const existing = findPersistedPose(entry, frame, editorProjectStore.getSnapshot(), sha, ready);
+        if (existing) {
+          rememberPose(poseKey, existing);
           skipped += 1;
           continue;
         }
@@ -1561,7 +1624,7 @@ export function FlaCharacterImportFlow({
           setOperationSafetyState('terminal');
           transition('preview-ready');
           if (created.characterId) {
-            getOrCreateCompletedPoseMap(doneKey).set(
+            rememberPose(
               poseKeyOf(ready.target.renderTargetId, ready.target.selectedFrameIndex),
               created.characterId,
             );
@@ -1768,17 +1831,6 @@ export function FlaCharacterImportFlow({
     onCommittingChange?.(true);
     try {
       const result = await onCreateCharacter(preview, name.trim(), operationId);
-      if (
-        result.characterId &&
-        sourceSha256Ref.current &&
-        currentOpenInstanceId !== null
-      ) {
-        const doneKey = JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]);
-        getOrCreateCompletedPoseMap(doneKey).set(
-          poseKeyOf(preview.target.renderTargetId, preview.target.selectedFrameIndex),
-          result.characterId,
-        );
-      }
       completeCommittedOperation(result);
     } catch (error) {
       const operationError = error instanceof FlaCharacterCreateOperationError
@@ -1827,7 +1879,11 @@ export function FlaCharacterImportFlow({
     (phase === 'preview-ready' || (phase === 'error' && graphicErrorRetryable)) &&
     name.trim().length > 0 &&
     !invalidatedRef.current;
-  const canCreate = (!hasPendingOperation &&
+  const existingPose = selectedTarget && !activeGraphicTarget && !picked && !hasPendingOperation
+    ? findPersistedPose(selectedTarget, selectedFrameIndex, baselineSnapshotRef.current,
+        sourceSha256Ref.current, preview ?? undefined)
+    : undefined;
+  const canCreate = (!hasPendingOperation && !refetchingUnitId &&
     (phase === 'preview-ready' || phase === 'whole-image-only') &&
     canConfirmFlaCharacterPreview(preview) &&
     name.trim().length > 0 &&
@@ -2008,15 +2064,11 @@ export function FlaCharacterImportFlow({
                       asset.flaSnapshot.renderTargetId === targetId &&
                       asset.flaSnapshot.selectedFrameIndex === entryFrame),
                   );
-                  const doneKey = sourceSha256Ref.current && currentOpenInstanceId !== null
-                    ? JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current])
-                    : null;
-                  const completedCharacterOnReopen = isPosePersistedInProject(
+                  const completedCharacterOnReopen = findPersistedPose(
                     entry,
                     entryFrame,
-                    snapshot,
+                    baselineSnapshotRef.current,
                     sourceSha256Ref.current,
-                    doneKey,
                     cachedEntry,
                   );
                   const image = selected && previewImages
@@ -2072,6 +2124,13 @@ export function FlaCharacterImportFlow({
                           {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
                         </span>
                       </button>
+                      {completedCharacterOnReopen && !hasPendingOperation && (
+                        <Button className="fla-character-import-place" variant="secondary" type="button" data-testid="fla-place-pose"
+                          disabled={phase === 'committing' || phase === 'preparing' || invalidatedRef.current}
+                          onClick={() => placePose(completedCharacterOnReopen)}>
+                          装到新出场
+                        </Button>
+                      )}
                     </div>
                   );
                 })}
@@ -2259,6 +2318,17 @@ export function FlaCharacterImportFlow({
                       ?? previewImages.parts[0];
                     if (!selectedPart) return null;
                     const refetchTargetPoseKey = activePoseKey;
+                    const isSelectedPose = () => selectedTargetIdRef.current &&
+                      poseKeyOf(selectedTargetIdRef.current, selectedFrameIndexRef.current) === refetchTargetPoseKey;
+                    const applyPartChange = (updated: FlaPartPreviewResponse) => {
+                      const existing = poseCacheRef.current.get(refetchTargetPoseKey);
+                      if (existing?.ok && existing.status === 'PREVIEW_READY' && existing.planId === preview.planId) {
+                        poseCacheRef.current.set(refetchTargetPoseKey, updated);
+                      }
+                      if (!isSelectedPose()) return;
+                      setPreview(current => current?.ok && current.status === 'PREVIEW_READY' &&
+                        current.planId === preview.planId ? updated : current);
+                    };
                     const handleRefetch = async () => {
                       const ownedSessionId = sessionIdRef.current;
                       const expectedBaseline = baselineRef.current;
@@ -2280,27 +2350,16 @@ export function FlaCharacterImportFlow({
                           !mountedRef.current ||
                           refetchGenerationRef.current !== gen ||
                           sessionIdRef.current !== ownedSessionId ||
-                          !sameProjectIdentity(expectedBaseline, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId()) ||
-                          (selectedTargetIdRef.current ? poseKeyOf(selectedTargetIdRef.current, selectedFrameIndexRef.current) : '') !== refetchTargetPoseKey
+                          !sameProjectIdentity(expectedBaseline, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId())
                         ) return;
                         if (result.ok) {
-                          setPreview(current => {
-                            if (!current?.ok || current.status !== 'PREVIEW_READY' || current.capability !== 'EDITABLE_PARTS_READY' || current.planId !== expectedPlanId) {
-                              return current;
-                            }
-                            const updated: FlaPartPreviewResponse = {
-                              ...current,
-                              partPreviews: current.partPreviews.map(part =>
-                                part.unitId === result.unitId ? result.partPreview : part) as typeof current.partPreviews,
-                              reassembledPreview: result.reassembledPreview ?? current.reassembledPreview,
-                            };
-                            const existing = poseCacheRef.current.get(refetchTargetPoseKey);
-                            if (existing?.ok && existing.status === 'PREVIEW_READY' && existing.planId === expectedPlanId) {
-                              poseCacheRef.current.set(refetchTargetPoseKey, updated);
-                            }
-                            return updated;
+                          applyPartChange({
+                            ...preview,
+                            partPreviews: preview.partPreviews.map(part =>
+                              part.unitId === result.unitId ? result.partPreview : part) as typeof preview.partPreviews,
+                            reassembledPreview: result.reassembledPreview ?? preview.reassembledPreview,
                           });
-                          setStatusMessage(`已单独补取零件并刷新受影响预览。`);
+                          if (isSelectedPose()) setStatusMessage(`已单独补取零件并刷新受影响预览。`);
                         } else {
                           if (result.error.code === 'PLAN_EXPIRED') {
                             const existing = poseCacheRef.current.get(refetchTargetPoseKey);
@@ -2308,7 +2367,11 @@ export function FlaCharacterImportFlow({
                               evictPoseCacheKey(refetchTargetPoseKey);
                             }
                           }
-                          setStatusMessage(`补取失败：${result.error.message}`);
+                          if (isSelectedPose()) setStatusMessage(`补取失败：${result.error.message}`);
+                        }
+                      } catch {
+                        if (mountedRef.current && sessionIdRef.current === ownedSessionId && isSelectedPose()) {
+                          setStatusMessage('补取失败，请重试。');
                         }
                       } finally {
                         if (refetchGenerationRef.current === gen) setRefetchingUnitId(null);
@@ -2337,6 +2400,8 @@ export function FlaCharacterImportFlow({
                             const expectedBaseline = baselineRef.current;
                             if (!ownedSessionId || !expectedBaseline || refetchingUnitId) return;
                             const expectedPlanId = preview.planId;
+                            const gen = ++refetchGenerationRef.current;
+                            setRefetchingUnitId(selectedPart.unitId);
                             try {
                               const result = await window.pandaStage.fla.partInvalidate({
                                 format: 'fla-part-invalidate',
@@ -2348,35 +2413,27 @@ export function FlaCharacterImportFlow({
                               });
                               if (
                                 !mountedRef.current ||
+                                refetchGenerationRef.current !== gen ||
                                 sessionIdRef.current !== ownedSessionId ||
-                                !sameProjectIdentity(expectedBaseline, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId()) ||
-                                (selectedTargetIdRef.current ? poseKeyOf(selectedTargetIdRef.current, selectedFrameIndexRef.current) : '') !== refetchTargetPoseKey
+                                !sameProjectIdentity(expectedBaseline, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId())
                               ) return;
                               if (result.ok) {
-                                setPreview(current => {
-                                  if (!current?.ok || current.status !== 'PREVIEW_READY' || current.capability !== 'EDITABLE_PARTS_READY' || current.planId !== expectedPlanId) {
-                                    return current;
-                                  }
-                                  const updated: FlaPartPreviewResponse = {
-                                    ...current,
-                                    partPreviews: current.partPreviews.map(part =>
-                                      part.unitId === selectedPart.unitId
-                                        ? { ...part, partStatus: 'invalidated' as const, errorMessage: '已标记待补取' }
-                                        : part) as typeof current.partPreviews,
-                                  };
-                                  const existing = poseCacheRef.current.get(refetchTargetPoseKey);
-                                  if (existing?.ok && existing.status === 'PREVIEW_READY' && existing.planId === expectedPlanId) {
-                                    poseCacheRef.current.set(refetchTargetPoseKey, updated);
-                                  }
-                                  return updated;
+                                applyPartChange({
+                                  ...preview,
+                                  partPreviews: preview.partPreviews.map(part =>
+                                    part.unitId === selectedPart.unitId
+                                      ? { ...part, partStatus: 'invalidated' as const, errorMessage: '已标记待补取' }
+                                      : part) as typeof preview.partPreviews,
                                 });
-                                setStatusMessage('已将此部件标记为待补取，其他姿势不受影响。');
+                                if (isSelectedPose()) setStatusMessage('已将此部件标记为待补取，其他姿势不受影响。');
                               } else {
-                                setStatusMessage('未能将此部件标记为待补取，请刷新预览后重试。');
+                                if (isSelectedPose()) setStatusMessage('未能将此部件标记为待补取，请刷新预览后重试。');
                               }
                             } catch {
                               if (!mountedRef.current || sessionIdRef.current !== ownedSessionId) return;
-                              setStatusMessage('标记待补取失败，请重试。');
+                              if (isSelectedPose()) setStatusMessage('标记待补取失败，请重试。');
+                            } finally {
+                              if (refetchGenerationRef.current === gen) setRefetchingUnitId(null);
                             }
                           })()}
                         >
@@ -2475,15 +2532,15 @@ export function FlaCharacterImportFlow({
             <button
               className="fla-character-import-create"
               data-testid="fla-character-import-create"
-              disabled={!canCreate && !canQueryStatus}
-              onClick={() => void createCharacter()}
+              disabled={existingPose ? phase === 'committing' : !canCreate && !canQueryStatus}
+              onClick={() => existingPose ? placePose(existingPose) : void createCharacter()}
               type="button"
             >
               {phase === 'committing'
                 ? hasPendingOperation
                   ? '正在查询保存结果…'
                   : '正在保存角色…'
-                : createLabel}
+                : existingPose ? '装到新出场' : createLabel}
             </button>
           </div>
         </footer>

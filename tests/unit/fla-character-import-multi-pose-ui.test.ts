@@ -9,6 +9,7 @@ import { FlaCharacterImportFlow } from '../../src/renderer/features/fla-import/F
 import { FlaInspectionLifecycle } from '../../src/renderer/fla-import/fla-inspection-lifecycle';
 import { CharacterService } from '../../src/domain';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import { buildProject } from './domain/testProject';
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -310,7 +311,10 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       expect(panel.textContent).toContain('待补取');
 
       const refetchBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-part-refetch-button"]')!;
+      const urls = vi.mocked(URL.createObjectURL);
+      const beforeRepair = urls.mock.calls.length;
       await act(async () => refetchBtn.click());
+      expect(urls.mock.calls.length - beforeRepair).toBe(2); // repaired part + composite
       await vi.waitFor(() => expect(refetchCalls).toHaveLength(1));
       expect(refetchCalls[0]).toEqual({
         planId: planIds.get(entries[0]!.target.renderTargetId)!,
@@ -331,6 +335,19 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!.textContent).toContain('待补取');
       });
       expect(document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]')!.disabled).toBe(true);
+      // A late repair belongs to its old plan, never to the pose currently displayed.
+      const refetch = vi.mocked(window.pandaStage.fla.partRefetch);
+      const repair = refetch.getMockImplementation()!;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      refetch.mockImplementationOnce(async req => { await gate; return repair(req); });
+      await act(async () => refetchBtn.click());
+      await act(async () => btnFor('转身').click());
+      await act(async () => release());
+      expect(btnFor('转身').getAttribute('aria-pressed')).toBe('true');
+      await act(async () => btnFor('站立').click());
+      expect(btnFor('站立').textContent).not.toContain('待补取');
+
       // Stale response guard: start 抬手 (deferred), switch to 侧身 (resolves immediately), then resolve stale 抬手.
       holdNextForTarget = entries[2]!.target.renderTargetId;
       await act(async () => btnFor('抬手').click());
@@ -495,6 +512,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
     const query = vi.fn<() => Promise<unknown>>();
     const baseAsset = base.assets.find(a => a.kind === 'image')!;
     editorProjectStore.open('batch-import-2120', base);
+    shotStore.select(base.shots[0]!.id);
     const sessionId = randomUUID();
     const createdNames: string[] = [];
     let lastCreateError = '';
@@ -649,7 +667,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         await act(async () => button.click());
         expect(query).toHaveBeenCalledOnce();
         expect(createdNames).toEqual(['站立']);
-        expect(storage.size).toBe(0);
+        expect(storage.has('panda-stage:fla-character-create:pending:v1')).toBe(false);
         await reopen(editorProjectStore.getSnapshot()!.project);
         expect(createdNames).toEqual(['站立', '转身']);
         return;
@@ -664,15 +682,33 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       await vi.waitFor(() => expect(document.body.textContent).toContain('跳过 ' + expected.length + ' 套已创建角色'));
       expect(createdNames).toEqual(expected);
       const saved = editorProjectStore.getSnapshot()!.project;
+      if (scenario === 'normal') {
+        const row = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-target"]')!;
+        await act(async () => row.click());
+        expect(document.body.querySelector('[data-testid="fla-character-import-create"]')!.textContent).toBe('装到新出场');
+        const before = editorProjectStore.history.getSnapshot().undoCount;
+        const place = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-place-pose"]')!;
+        expect(place.textContent).toBe('装到新出场');
+        await act(async () => place.click());
+        const placed = editorProjectStore.getSnapshot()!.project;
+        expect(placed.characters).toEqual(saved.characters);
+        expect(placed.shots[0]!.layers).toHaveLength(saved.shots[0]!.layers.length + 1);
+        expect(placed.shots[0]!.layers.some(layer => layer.source?.kind === 'character' && layer.source.characterId === saved.characters.at(-2)!.id)).toBe(true);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(before + 1);
+        await act(async () => { editorProjectStore.undo(); });
+        expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(saved.shots);
+      }
       if (scenario === 'same-name') {
+        const previews = vi.mocked(window.pandaStage.fla.partPreview).mock.calls.length;
         const renamed = saved.characters.map((c, i) => ({ ...c, name: '改名' + i }));
         await reopen({ ...saved, characters: renamed });
         expect(createdNames).toEqual(expected);
         expect(document.body.textContent).toContain('跳过 2 套');
+        expect(window.pandaStage.fla.partPreview).toHaveBeenCalledTimes(previews);
         await reopen(new CharacterService().deleteCharacter({ ...saved, characters: renamed }, renamed.at(-1)!.id));
         expect(createdNames).toEqual([...expected, '站立']);
       } else if (scenario === 'invalid') {
-        const row = document.body.querySelectorAll<HTMLButtonElement>('.fla-character-import-target-row button')[1]!;
+        const row = document.body.querySelectorAll<HTMLButtonElement>('.fla-character-import-target-row [data-testid="fla-character-import-target"]')[1]!;
         expect(row.textContent).toContain('待补取');
         await act(async () => row.click());
         await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-parts-toggle"]')?.click());

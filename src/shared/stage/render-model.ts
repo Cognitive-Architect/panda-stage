@@ -193,6 +193,21 @@ function localPartRender(
   };
 }
 
+// A separated thumb and palm must not each draw the entire character's trails.
+export function splitCharacterHistory(
+  groups: readonly StageHistoryGroup[] | undefined,
+  only?: ReadonlySet<string>,
+  hidden?: ReadonlySet<string>,
+): readonly StageHistoryGroup[] {
+  if (!only && !hidden) return groups ?? [];
+  return (groups ?? []).map(group => ({
+    ...group,
+    parts: group.parts.filter(({ characterPartId: id }) => only
+      ? Boolean(id && only.has(id)) : !id || !hidden?.has(id)),
+    histories: group.histories && splitCharacterHistory(group.histories, only, hidden),
+  }));
+}
+
 export function buildStageHistoryGroups(
   project: Pick<RenderModelProject, 'assets'>, visual: LayerVisualParts, assetUrls: StageAssetUrlMap = {},
 ): StageHistoryGroup[] {
@@ -206,6 +221,7 @@ export function buildStageNestedGroup(project: Pick<RenderModelProject, 'assets'
       const asset = part.assetId ? project.assets.find(row => row.id === part.assetId) : undefined;
       const id = `${owner}:${part.partId}`;
       return { id, slot: part.slot, drawOrder: part.drawOrder,
+        ...('characterPartId' in part.source ? { characterPartId: part.source.characterPartId } : {}),
         asset: asset ?? { id: part.partId, kind: 'image', name: part.partId, relativePath: '', mimeType: 'image/png',
           width: part.localRect.width, height: part.localRect.height },
         sourceUrl: asset && !part.nestedGroup ? assetUrls[asset.id] ?? '' : '',

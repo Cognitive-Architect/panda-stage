@@ -3320,7 +3320,7 @@ export function CanvasStage({
                           ? resolveCharacterPropOcclusionSplits({
                               project: snapshot.project,
                               shot,
-                              timeMs: resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs, snapshot.project.fps),
+                              timeMs: temporalCanvasModel!.evaluatedShot.timeMs,
                               layers: sortedStageLayers.map(item => ({
                                 id: item.layer.id,
                                 layer: item.layer,
@@ -3336,6 +3336,34 @@ export function CanvasStage({
                             })
                           : null;
                         const stageLayerById = new Map(sortedStageLayers.map(item => [item.layer.id, item]));
+                        const warpFor = (stageLayer: typeof sortedStageLayers[number]): SelectableLayerPinWarp | null => {
+                          const { layer, render, visual } = stageLayer;
+                          // #1460: one shared decision + evaluated mesh for the
+                          // bitmap pin-warp path, matching Stage/Preview/Export.
+                          // #1471 R1: authoring uses the mesh directly (the pin
+                          // handles must stay visible) while `resolvePinWarpDrawPlan`
+                          // routes a strict rest mesh to the plain bitmap path.
+                          const pinWarpMesh = resolvePinWarpMesh(
+                            stageLayer.evaluated,
+                            visual,
+                            { isBackground: render.isBackground },
+                          );
+                          const evaluatedPinWarp = stageLayer.evaluated.pinWarp;
+                          return (
+                            pinWarpMesh &&
+                            layer.pinWarp &&
+                            evaluatedPinWarp?.status === 'valid'
+                              ? {
+                                  mesh: layer.pinWarp.mesh,
+                                  authoredWarp: layer.pinWarp,
+                                  sampleTimeMs: pinWarpEditingTimeMs ?? undefined,
+                                  restPins: layer.pinWarp.restPins,
+                                  pins: evaluatedPinWarp.pins,
+                                  rect: pinWarpMesh.rect,
+                                  committed: pinWarpMesh,
+                                }
+                              : null);
+                        };
                         return sortedStageLayers.map((stageLayer) => {
                         const { layer, render, visual } = stageLayer;
                         const projection = resolveLayerCameraTransform(stageLayer.evaluated, displayCamera, stageWidth, stageHeight);
@@ -3364,6 +3392,10 @@ export function CanvasStage({
                                     onError={() => {}}
                                     onSelect={() => {}}
                                     onlyCharacterPartIds={overlay.characterPartIds}
+                                    effectStack={charStageLayer.visual?.adjustedEffects ?? charStageLayer.evaluated.effectStack}
+                                    historyAssets={snapshot?.project.assets}
+                                    effects={activeEffects?.layerId === charStageLayer.layer.id ? activeEffects.effects : charStageLayer.layer.visualEffects}
+                                    pinWarp={warpFor(charStageLayer)}
                                     render={charStageLayer.render}
                                     selected={false}
                                     transformerVisible={false}
@@ -3385,31 +3417,7 @@ export function CanvasStage({
                         const instanceHasParts = characterView?.nodes.some((node) => node.role === 'part') === true;
                         const scopedLayer = activeCharacterInstanceScope?.layerId === layer.id;
                         const outsideInstance = Boolean(activeCharacterInstanceScope) && !scopedLayer;
-                        // #1460: one shared decision + evaluated mesh for the
-                        // bitmap pin-warp path, matching Stage/Preview/Export.
-                        // #1471 R1: authoring uses the mesh directly (the pin
-                        // handles must stay visible) while `resolvePinWarpDrawPlan`
-                        // routes a strict rest mesh to the plain bitmap path.
-                        const pinWarpMesh = resolvePinWarpMesh(
-                          stageLayer.evaluated,
-                          visual,
-                          { isBackground: render.isBackground },
-                        );
-                        const evaluatedPinWarp = stageLayer.evaluated.pinWarp;
-                        const pinWarp: SelectableLayerPinWarp | null =
-                          pinWarpMesh &&
-                          layer.pinWarp &&
-                          evaluatedPinWarp?.status === 'valid'
-                            ? {
-                                mesh: layer.pinWarp.mesh,
-                                authoredWarp: layer.pinWarp,
-                                sampleTimeMs: pinWarpEditingTimeMs ?? undefined,
-                                restPins: layer.pinWarp.restPins,
-                                pins: evaluatedPinWarp.pins,
-                                rect: pinWarpMesh.rect,
-                                committed: pinWarpMesh,
-                              }
-                            : null;
+                        const pinWarp = warpFor(stageLayer);
                         const pinWarpEditing: SelectableLayerPinWarpEditing | null =
                           pinWarp && pinWarpToolActive && selectedLayerId === layer.id &&
                           shot && pinWarpEditingTimeMs !== null
