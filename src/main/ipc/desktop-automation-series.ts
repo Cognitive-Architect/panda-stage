@@ -22,8 +22,8 @@ import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-gri
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
-  DesktopSeriesCommandSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesStyleDecision, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -60,6 +60,7 @@ const SeriesStoreSchema = z.strictObject({
     id: z.string(), episodes: z.array(SeriesEpisodeSchema), bindings: z.array(SeriesBindingSchema),
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
     assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
+    styleDecisions: z.array(SeriesStyleDecisionSchema).max(128).optional(),
     styleRejections: z.array(z.strictObject({
       key: z.string().regex(/^[0-9a-f]{64}$/u), witnesses: z.array(z.string().regex(/^[0-9a-f]{64}$/u)),
     })).optional(),
@@ -400,6 +401,30 @@ const sameScope = (left: Approval['scope'], right: Approval['scope']) =>
   left.kind === right.kind && (left.kind === 'habit' && right.kind === 'habit' ? fingerprint(left) === fingerprint(right) : left.kind === 'series' || (left.kind === 'work' && right.kind === 'work' ?
     left.episodeId === right.episodeId : left.kind === 'style' && right.kind === 'style' && left.label === right.label));
 
+type StyleReviewCandidate = { key: string; witnesses: string[]; suggestion: SeriesStyleSuggestion;
+  representatives: Map<string, { approval: Approval; root: string; version: string }>;
+  sources: { episodeId: string; root: string; version: string }[] };
+
+function decisionHabitStatus(series: Series, decision: SeriesStyleDecision) {
+  if (!decision.habit) return 'none' as const;
+  const resource = series.resources.find(row => row.id === decision.habit?.resourceRecordId);
+  const live = resource?.scopedApprovals?.find(row => sameScope(row.scope, decision.habit!.scope) && row.performance?.usage === 'example');
+  return !live ? 'withdrawn' as const : fingerprint(live) === decision.habit.approvalHash ? 'recorded' as const : 'changed' as const;
+}
+
+function removeDecisionHabit(series: Series, decision: SeriesStyleDecision) {
+  if (!decision.habit) return true;
+  const resource = series.resources.find(row => row.id === decision.habit?.resourceRecordId);
+  if (!resource) return true; // Deleted source already removed its native habit.
+  const live = resource.scopedApprovals?.find(row => sameScope(row.scope, decision.habit!.scope) &&
+    row.performance?.usage === 'example');
+  if (!live) return true;
+  if (fingerprint(live) !== decision.habit.approvalHash) return false; // A later manual approval owns this exact scope.
+  resource.approvalHistory = archiveApprovals(resource, [live], 'withdrawn');
+  resource.scopedApprovals = resource.scopedApprovals?.filter(row => row !== live);
+  return true;
+}
+
 function matchesRecommendationScope(scope: NonNullable<Resource['approval']>['scope'],
   query: Extract<DesktopSeriesCommand, { action: 'query' }>) {
   return scope.kind === 'series' || (scope.kind === 'work' ? scope.episodeId === query.episodeId :
@@ -657,10 +682,12 @@ export function createDesktopAutomationSeries(options: {
           return { ok: false, code: 'REVISION_CONFLICT', message: '当前工程未绑定到所选分集，旧定位已失效。' };
         return reject('当前工程未绑定到所选分集。');
       }
-      const forTarget = command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
-      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion') &&
+      const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision';
+      const forTarget = styleDecision || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
+      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision) &&
         command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
+      if (styleDecision && editor?.dirty) return reject('请先保存当前工程，再决定风格建议。');
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
       if (isVoiceOperation(command)) {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程使用本集声音场记。');
@@ -976,18 +1003,101 @@ export function createDesktopAutomationSeries(options: {
       } : command);
       return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
     }
-    if (command.action === 'reject-style-suggestion') {
-      const candidates = new Map<string, { key: string; witnesses: string[] }>();
+    if (command.action === 'withdraw-style-decision') {
+      const decision = series.styleDecisions?.find(row => row.key === command.decisionKey &&
+        row.episodeId === command.episodeId && row.reviewToken === command.expectedReviewToken && fingerprint(row) === command.expectedDispositionHash);
+      if (!decision) return reject('此建议决定已变化，请刷新。');
+      if (!removeDecisionHabit(series, decision)) return reject('此认可后来已手工修改，请先核对原习惯。');
+      decision.state = 'discarded';
+      delete decision.habit;
+      const rejections = series.styleRejections ??= [];
+      const rejected = rejections.find(row => row.key === decision.key);
+      if (rejected) rejected.witnesses = [...new Set([...rejected.witnesses, ...decision.witnesses])];
+      else rejections.push({ key: decision.key, witnesses: decision.witnesses });
+      await save(store, workbench, () => {
+        if (workbench && !matchedEditor(workbench)) throw Error('工程已切换，重新打开场记。');
+      });
+      return ok({ status: 'discarded', decision, affectsSavedProjects: false });
+    }
+    if (command.action === 'reject-style-suggestion' || command.action === 'decide-style-suggestion') {
+      const candidates = new Map<string, StyleReviewCandidate>();
       const checked = await query(series, { name: command.name, action: 'query', seriesId: series.id,
         episodeId: command.episodeId, recommendResources: true, recommendationStyle: command.recommendationStyle, limit: 24 }, candidates);
       const candidate = candidates.get(command.reviewToken);
       if (!checked.ok || !candidate) return reject('建议或证据已变化，请刷新后再决定。');
-      const rejections = series.styleRejections ??= [];
-      const prior = rejections.find(({ key }) => key === candidate.key);
-      if (prior) prior.witnesses = [...new Set([...prior.witnesses, ...candidate.witnesses])];
-      else rejections.push(candidate);
-      await save(store, workbench);
-      return ok({ status: 'rejected', episodeId: command.episodeId, affectsSavedProjects: false });
+      const markRejected = () => {
+        const rejections = series.styleRejections ??= [];
+        const prior = rejections.find(({ key }) => key === candidate.key);
+        if (prior) prior.witnesses = [...new Set([...prior.witnesses, ...candidate.witnesses])];
+        else rejections.push({ key: candidate.key, witnesses: candidate.witnesses });
+      };
+      if (command.action === 'reject-style-suggestion') {
+        markRejected();
+        await save(store, workbench);
+        return ok({ status: 'rejected', episodeId: command.episodeId, affectsSavedProjects: false });
+      }
+      const target = series.episodes.find(row => row.episodeId === command.episodeId);
+      const targetSaved = target && await pinnedPerformanceEpisode(target);
+      if (!target || targetSaved?.status !== 'verified') return reject('当前分集已失效，请重新核对。');
+      const prior = series.styleDecisions?.find(row => row.key === candidate.key && row.episodeId === command.episodeId);
+      if ((prior && fingerprint(prior)) !== command.expectedDispositionHash) return reject('建议的决定后来有变化，请刷新。');
+      if (candidate.witnesses.length > 4096 || (!prior && (series.styleDecisions?.length ?? 0) >= 128))
+        return reject('风格决定已达到留存上限。');
+      let selected: { resource: Resource; approval: Approval } | undefined;
+      const scope = command.habitScope;
+      if (scope && command.representativeResourceId) {
+        const representative = candidate.representatives.get(command.representativeResourceId);
+        const resource = series.resources.find(row => row.id === command.representativeResourceId);
+        if (!representative || !resource || !representative.approval.performance ||
+            !candidate.suggestion.examples.some(row => row.resourceRecordId === resource.id))
+          return reject('须选择本建议已核对的代表正例，不能使用反例或受限选择。');
+        const destination = scope.target;
+        if (command.decision === 'local-approve' && ((destination.kind !== 'work' && destination.kind !== 'shot') ||
+              destination.episodeId !== target.episodeId || destination.kind === 'shot' &&
+              !targetSaved.project.shots.some(row => row.id === destination.shotId)) ||
+            command.decision === 'activate' && destination.kind !== 'series' && destination.kind !== 'character')
+          return reject('明确限定当前集/镜头或长期系列/角色范围。');
+        const sourceEp = series.episodes.find(row => row.episodeId === resource.episodeId);
+        const source = sourceEp && await pinnedPerformanceEpisode(sourceEp);
+        if (source?.status !== 'verified' || source.root !== representative.root || source.version !== representative.version ||
+            destination.kind === 'character' && !exactHabitActor(source.project, series.bindings, resource.episodeId,
+              destination.identityId, representative.approval.performance)) return reject('代表片段或角色身份已改变。');
+        const original = representative.approval;
+        const { styleChoice: _choice, comparisonId: _comparison, ...performance } = original.performance!;
+        void _choice; void _comparison;
+        const approval: Approval = { director: command.director, scope, note: command.method,
+          performance: { ...performance, reasonAuthor: command.director },
+          performanceHash: original.performanceHash };
+        // A suggestion must not silently replace an independently authored existing habit.
+        const conflicting = resource.scopedApprovals?.find(row => sameScope(row.scope, scope) && row.performance?.usage === 'example');
+        if (conflicting && (!prior?.habit || prior.habit.resourceRecordId !== resource.id ||
+            prior.habit.approvalHash !== fingerprint(conflicting))) return reject('该范围已有独立认可，请先核对原习惯。');
+        selected = { resource, approval };
+      }
+      const assertCurrentDecisionEvidence = async () => {
+        const sourceStillCurrent = await Promise.all([...candidate.sources, { episodeId: target.episodeId, root: targetSaved.root, version: targetSaved.version }]
+          .map(async proof => {
+            const linked = series.episodes.find(row => row.episodeId === proof.episodeId);
+            if (!linked || await realpath(linked.projectRoot).catch(() => undefined) !== proof.root) return false;
+            return await projectFileVersion(proof.root).catch(() => undefined) === proof.version;
+          }));
+        const finalEditor = workbench && matchedEditor(workbench);
+        if (sourceStillCurrent.some(value => !value) || workbench && (!finalEditor || finalEditor.dirty)) throw Error('建议来源或当前分集已变化。');
+      };
+      if (prior && !removeDecisionHabit(series, prior)) return reject('此认可后来已手工修改，请先核对原习惯。');
+      if (selected) selected.resource.scopedApprovals = [...(selected.resource.scopedApprovals ?? []), selected.approval];
+      const decision = SeriesStyleDecisionSchema.parse({ key: candidate.key, reviewToken: command.reviewToken,
+        episodeId: command.episodeId, style: candidate.suggestion.style, purpose: candidate.suggestion.purpose,
+        conditions: candidate.suggestion.conditions, state: command.decision === 'hold' ? 'held' :
+          command.decision === 'local-approve' ? 'local-approved' : command.decision === 'activate' ? 'activated' : 'discarded',
+        director: command.director, method: command.method, witnesses: candidate.witnesses,
+        examples: candidate.suggestion.examples, counterexamples: candidate.suggestion.counterexamples,
+        constraints: candidate.suggestion.constraints, ...(selected && { habit: { resourceRecordId: selected.resource.id,
+          scope: selected.approval.scope, approvalHash: fingerprint(selected.approval) } }) });
+      series.styleDecisions = [...(series.styleDecisions ?? []).filter(row => row !== prior), decision];
+      if (command.decision === 'discard') markRejected();
+      await save(store, workbench, assertCurrentDecisionEvidence);
+      return ok({ status: decision.state, decision, affectsSavedProjects: false });
     }
     if (command.action === 'search-performances') {
       const result = await searchPerformances(series, command);
@@ -1713,7 +1823,7 @@ export function createDesktopAutomationSeries(options: {
   }
 
   async function query(series: Series, command: Extract<DesktopSeriesCommand, {action: 'query'}>,
-    rejectionCandidates?: Map<string, { key: string; witnesses: string[] }>): Promise<DesktopAutomationResult> {
+    rejectionCandidates?: Map<string, StyleReviewCandidate>): Promise<DesktopAutomationResult> {
     const current = series.episodes.find(item => item.episodeId === command.episodeId);
     if ((command.episodeId || command.openingShotId) && !current) return reject('The requested episode is not linked.');
     const previous = current ? series.episodes.filter(item => item.episodeId !== current.episodeId && item.story.end <= (command.storyTime ?? current.story.start))
@@ -1914,7 +2024,7 @@ export function createDesktopAutomationSeries(options: {
     // Style decisions must not depend on the fact/resource display page or whichever saved project was opened first.
     const style = command.recommendResources && current ? command.recommendationStyle : undefined;
     type StyleEvidence = SeriesStyleSuggestion['examples'][number];
-    type StyleEvidenceGroup = Map<string, { display: StyleEvidence; version: string }>;
+    type StyleEvidenceGroup = Map<string, { display: StyleEvidence; version: string; approval: Approval; root: string; fileVersion: string }>;
     const styleGroups = new Map<string, { head: Omit<SeriesStyleSuggestion, 'examples' | 'counterexamples' | 'constraints' | 'reviewToken'>;
       examples: StyleEvidenceGroup; counterexamples: StyleEvidenceGroup; constraints: StyleEvidenceGroup; declared: Set<string> }>();
     const comparable = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu, ' ');
@@ -1961,7 +2071,7 @@ export function createDesktopAutomationSeries(options: {
           shotId: performance.shotId, reason, reasonAuthor: performance.reasonAuthor,
           ...(choice.exception ? { exception: choice.exception } : {}) };
         remember(resource, byEpisode.get(resource.episodeId)!, verified);
-        group[bucket].set(occurrence, { display, version: fingerprint([occurrence, display, approval.director,
+        group[bucket].set(occurrence, { display, approval, root: verified.root, fileVersion: verified.version, version: fingerprint([occurrence, display, approval.director,
           approval.performanceHash, resource.sourcePin?.definitionHash, performance.startMs, performance.endMs]) });
       }
       // A withdrawn/superseded saved choice predates the rejection too. It is
@@ -2127,10 +2237,16 @@ export function createDesktopAutomationSeries(options: {
         positiveVersions, negativeVersions, restrictedVersions, witnesses]);
       // Retain every reviewed occurrence: removing a conflicting constraint or
       // reclassifying an old example does not create a new independent choice.
-      rejectionCandidates?.set(reviewToken, { key, witnesses });
-      return [{ ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
+      const disposition = series.styleDecisions?.find(row => row.key === key && row.episodeId === current.episodeId);
+      const suggestion: SeriesStyleSuggestion = { ...head, reviewToken, examples: independent.slice(0, 12).map(([, evidence]) => evidence.display),
         counterexamples: [...counterexamples.values()].slice(0, 12).map(evidence => evidence.display),
-        constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display) }];
+        constraints: [...constraints.values()].slice(0, 12).map(evidence => evidence.display),
+        ...(disposition && { disposition, dispositionHash: fingerprint(disposition) }) };
+      rejectionCandidates?.set(reviewToken, { key, witnesses, suggestion, representatives: new Map(independent.slice(0, 12)
+        .map(([, row]) => [row.display.resourceRecordId, { approval: row.approval, root: row.root, version: row.fileVersion }])),
+        sources: [...independent.map(([, row]) => row), ...counterexamples.values(), ...constraints.values()]
+          .map(row => ({ episodeId: row.display.episodeId, root: row.root, version: row.fileVersion })) });
+      return [suggestion];
     }).slice(0, command.limit ?? 12);
     const opening = openingResult?.report;
     // The opening actor binding is part of the recommendation context, not
@@ -2180,7 +2296,7 @@ export function createDesktopAutomationSeries(options: {
         recommendations: recommendations.filter(live), counterexamples: counterexamples.filter(live),
         excludedRecommendations: excludedRecommendations.filter(live), retainedMethods: visibleMethods, retainedNextOffset,
       } : {}),
-      ...(style ? { styleSuggestions, ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
+      ...(style ? { styleSuggestions, styleDecisions: series.styleDecisions?.filter(row => row.episodeId === current?.episodeId && row.style === style).map(row => ({ ...row, dispositionHash: fingerprint(row), habitRecordStatus: decisionHabitStatus(series, row) })) ?? [], ...(styleOverflow ? { styleEvidenceStatus: 'source-limit' } : {}) } : {}), opening, resourceNextOffset, nextOffset: offset + page.length < relevant.length ? offset + page.length : null,
     });
   }
 
@@ -2411,11 +2527,11 @@ export function createDesktopAutomationSeries(options: {
     return ok({ binding: moved, impact, affectsSavedProjects: false });
   }
 
-  async function save(store: Store, workbench?: WorkbenchPerformanceScope): Promise<void> {
+  async function save(store: Store, workbench?: WorkbenchPerformanceScope, beforePublish?: () => void | Promise<void>): Promise<void> {
     if (workbench && !matchedEditor(workbench)) throw new Error('The active editor scope changed before the continuity update.');
     await writeDurableJsonFile(store, {
       targetPath: filename, temporaryPath: path.join(options.userData, `.continuity-${randomUUID()}.tmp`),
-      maxBytes: MAX_STORE_BYTES, label: 'Series continuity',
+      maxBytes: MAX_STORE_BYTES, label: 'Series continuity', afterSync: beforePublish,
     });
   }
 }
