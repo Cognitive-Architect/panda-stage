@@ -1,8 +1,9 @@
+import { locateComicChoiceHistory } from '../../shared/rehearsal-comic-history';
 import { EnsembleRhythmRehearsalControls } from './EnsembleRhythmRehearsalControls';
 import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
 import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
-import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
 import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
@@ -90,7 +91,8 @@ function pickLabel(path: RehearsalSelector[]) {
     'field' in selector && scopeLabels[selector.field] ? [scopeLabels[selector.field]] : []);
   return fields.join(' · ') || '局部改动';
 }
-type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number; pinnedVideoCount?: number };
+type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number; pinnedVideoCount?: number;
+  liveComicCue?: boolean; comicChoiceHistory?: RehearsalDraft['comicChoiceHistory']; comicChoiceConfirmed?: RehearsalDraft['comicChoiceConfirmed']; comicChoiceMissingImagesAtRetention?: string[] };
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
@@ -278,6 +280,18 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       timelineUiStore.seek(target.timeMs, shot.durationMs);
       onClose();
     }
+  }
+
+  function jumpToComicHistory(history: NonNullable<Draft['comicChoiceHistory']>) {
+    const current = editorProjectStore.getSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== revision ||
+        editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== history.shotId || shot.id !== history.shotId) {
+      setError('工程或镜头已变化，请重新打开换梗记录。'); return;
+    }
+    const position = locateComicChoiceHistory(current.project, history);
+    if (position === undefined) { setError('触发对白、图层或画稿已变化；旧记录仅供查阅。'); return; }
+    timelineUiStore.seek(position, shot.durationMs);
+    onClose();
   }
 
   function declareAirborne(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId: string | null) {
@@ -955,7 +969,15 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       {!drafts.length && <p>暂无留存。</p>}
       {drafts.map(draft => <div className="rehearsal-workbench-row" key={draft.id}>
         <span>{draft.label}{draft.retainedForConfirmation ? ' · 采纳前留存' : ''}</span>
-        <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)} onClick={() => resumeDraft(draft.id)}>找回</Button>
+        {draft.comicChoiceHistory ? <>
+          <span>{draft.comicChoiceConfirmed ? '已采纳记录' : '采纳尚未确认'} · {draft.comicChoiceHistory.choice.purpose} ·
+            {' 触发「' + draft.comicChoiceHistory.choice.cue.token + '」 ' + draft.comicChoiceHistory.triggerMs + '–' + draft.comicChoiceHistory.restoreMs + ' ms'}</span>
+          <span>原对照：{draft.comicChoiceHistory.variants.map(row => row.label + (draft.comicChoiceConfirmed?.candidateId === row.candidateId ? '（当时采纳）' : '')).join('、')}。旧版仅查记录，当前工程重新试演。
+            {!!draft.comicChoiceMissingImagesAtRetention?.length && ' 留存时有对照图缺件。'}</span>
+          <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)}
+            onClick={() => jumpToComicHistory(draft.comicChoiceHistory!)}>定位原触发</Button>
+        </> : <Button variant="secondary" disabled={pending || draft.liveComicCue || !draft.shotIds.includes(shot.id)}
+          onClick={() => resumeDraft(draft.id)}>找回</Button>}
         <Button variant="secondary" disabled={pending || !draft.shotIds.includes(shot.id)}
           onClick={() => void navigator.clipboard.writeText(draft.id).then(() => setNotice('已复制留档编号。'),
             () => setError('无法复制留档编号。'))}>复制编号</Button>

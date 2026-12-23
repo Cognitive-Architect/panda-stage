@@ -92,7 +92,8 @@ export function ComicArtworkChoiceControls({ project, shot, revision, blocked, d
           if (result.status === 'retention-incomplete') { setPartial(row.id); setNotice('历史媒体未完整留存。先不要采纳，或明确接受缺件后再采纳。'); return; }
           if (result.status !== 'confirmed') { setNotice(String(result.message ?? '本次未采纳')); return; }
           await run({ kind: 'release', setId: group.id }); if (owned.current?.id === group.id) owned.current = undefined;
-          if (living.current) { setGroup(undefined); setPartial(undefined); setNotice('已采纳，可用工程撤销恢复原版。'); }
+          if (living.current) { setGroup(undefined); setPartial(undefined); setNotice(result.comicHistoryStatus === 'unavailable' ? String(result.comicHistoryWarning ?? '已采纳，换梗回执未能登记。') :
+            result.comicHistoryStatus === 'recorded' ? '已采纳，换梗对照已留档；可用工程撤销恢复原版。' : '已采纳，可用工程撤销恢复原版。'); }
         })}>{partial === row.id ? '接受缺件并采纳' : '仅采纳此版'}</Button>}
       </div>)}
       <Button variant="secondary" disabled={blocked} onClick={() => dispatch(async run => {

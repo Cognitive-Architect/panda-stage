@@ -2,6 +2,7 @@ import { planCharacterReach } from '../../domain/services/CharacterReachService'
 import { characterEndEffectorLockActiveAt } from '../../domain/character-end-effector-lock';
 import { prepareShot } from '../../domain/prepared-shot';
 import { evaluatePreparedShotAtTime } from '../../domain/evaluate-shot-at-time';
+import { comicDialogueDigest } from '../../shared/rehearsal-comic-history';
 import { planEnsembleRhythmClock } from '../../domain/actions/ensemble-rhythm';
 import { effectDriverTime } from '../../domain/models/effectCue';
 import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
@@ -28,7 +29,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -101,6 +102,9 @@ type Set = {
   assemblyHandRepair?: Z.infer<typeof AssemblyHandRepairOperationGuardSchema>;
   assemblyHandPreviewed?: boolean;
   liveComicCue?: true;
+  comicChoiceHistory?: ComicChoiceHistory;
+  comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
+  comicChoiceHistoryUnavailable?: true;
   explicitBatchArtwork?: true;
   castingOnly?: true;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
@@ -425,6 +429,70 @@ function summary(candidate: Candidate, projectForImpact: Project) {
   };
 }
 
+/** Source safety is independent of whether optional comparison metadata can
+ * be retained. Each visual no-gag row must match a native B cue/layer; a pure
+ * mute row keeps the explicitly referenced original source layers in this Shot. */
+function comicLiveArtworkGuards(set: Set, variants: readonly Variant[], rows: readonly ReturnType<typeof summary>[]) {
+  const guards = new Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>();
+  const replacements = variants.flatMap((variant, index) => {
+    const op = variant.operations[0], row = rows[index + 1];
+    const candidate = row && set.candidates.get(row.id);
+    const version = candidate?.artworkVersions[0];
+    return op?.name === 'shot.artwork-return' && op.input.comicChoice && version
+      ? [{ cue: op.input.comicChoice.cue, layerId: op.input.targets?.[0]?.layerId, version }] : [];
+  });
+  variants.forEach((variant, index) => {
+    const op = variant.operations[0], row = rows[index + 1];
+    if (op?.name !== 'shot.comic-cue' || !row) return;
+    const target = op.input.target;
+    const pureMute = !!op.input.muteEffects?.length && !target && !op.input.omitReactionEventId && !op.input.linePresentation;
+    const matches = replacements.filter(replacement => pureMute || target?.kind === 'visibility' && !target.visible &&
+      target.layerId === replacement.layerId && stableReceiptJson(op.input.cue) === stableReceiptJson(replacement.cue));
+    const pins = [...new Map(matches.map(({ version }) => [version.before.id, version.before])).values()];
+    if (pins.length) guards.set(row.id, pins);
+  });
+  return guards;
+}
+
+function comicHistory(set: Set, variants: readonly Variant[], rows: readonly ReturnType<typeof summary>[]): ComicChoiceHistory | undefined {
+  // This records only a fully prepared original/replacement/no-gag (+ optional
+  // independent mute) comparison. Other legitimate comic cues stay live-only.
+  if (variants.length < 2 || variants.length > 3 || rows.length !== variants.length + 1) return;
+  const operations = variants.map(row => row.operations[0]);
+  const replacementIndex = operations.findIndex(op => op?.name === 'shot.artwork-return' && op.input.comicChoice);
+  const replacement = operations[replacementIndex];
+  if (replacement?.name !== 'shot.artwork-return' || !replacement.input.comicChoice) return;
+  const { comicChoice: choice } = replacement.input;
+  const layerId = replacement.input.targets?.[0]?.layerId;
+  const shot = set.base.shots.find(row => row.id === replacement.shotId);
+  const dialogue = shot?.dialogues.find(row => row.id === choice.cue.dialogueId);
+  const noGagIndex = operations.findIndex(op => op?.name === 'shot.comic-cue' &&
+    stableReceiptJson(op.input.cue) === stableReceiptJson(choice.cue) &&
+    op.input.target?.kind === 'visibility' && op.input.target.layerId === layerId && !op.input.target.visible &&
+    !op.input.muteEffects && !op.input.omitReactionEventId && !op.input.linePresentation);
+  if (!shot || !dialogue || !layerId || noGagIndex < 0) return;
+  const quietIndex = operations.findIndex(op => op?.name === 'shot.comic-cue' && op.input.muteEffects?.length &&
+    !op.input.cue && !op.input.target && !op.input.omitReactionEventId && !op.input.linePresentation);
+  if (variants.length === 3 && quietIndex < 0) return;
+  const artwork = set.candidates.get(rows[replacementIndex + 1]!.id)?.artworkVersions[0];
+  const noGagShot = set.candidates.get(rows[noGagIndex + 1]!.id)?.project.shots.find(row => row.id === shot.id);
+  const generated = noGagShot?.timelineEvents.filter(event => event.type === 'visibility' && event.layerId === layerId &&
+    !shot.timelineEvents.some(prior => prior.id === event.id)).sort((a, b) => a.startMs - b.startMs);
+  if (!artwork || generated?.length !== 2 || generated[0]?.type !== 'visibility' || generated[0].visible) return;
+  const proofs = rows.flatMap((row, i) => {
+    const candidate = set.candidates.get(row.id);
+    const kind = i === 0 ? 'original' : i === replacementIndex + 1 ? 'replacement' : i === noGagIndex + 1 ? 'no-gag' : 'quiet';
+    const quiet = operations[quietIndex];
+    return candidate ? [{ candidateId: row.id, version: row.version, label: row.label, kind,
+      deltaDigest: bytesToHex(sha256(stableReceiptJson(nativeReceiptChanges(candidate.changes)))),
+      ...(kind === 'quiet' && quiet?.name === 'shot.comic-cue' && { mutedEffects: quiet.input.muteEffects }) }] : [];
+  });
+  const parsed = ComicChoiceHistorySchema.safeParse({ setId: set.id, shotId: shot.id, layerId, choice, fps: set.base.fps,
+    dialogueDigest: comicDialogueDigest(dialogue),
+    triggerMs: generated[0].startMs, restoreMs: generated[1]!.startMs, artwork, variants: proofs });
+  return parsed.success ? parsed.data : undefined;
+}
+
 type AttributedChange = { path: RehearsalSelector[]; before?: unknown; after?: unknown; sources?: RehearsalChange['sources']; retimeBundle?: string };
 
 /** A retime/linked operation can own an entire member while the final native
@@ -637,6 +705,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   function use(set: Set) {
     return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512) +
+      (set.comicChoiceHistory ? JSON.stringify(set.comicChoiceHistory).length * 2 : 0) +
+      (set.comicLiveArtwork ? JSON.stringify([...set.comicLiveArtwork]).length * 2 : 0) +
       (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2 + (set.batch.gridCost ?? 0) + (set.batch.measurement?.cost ?? 0)) ?? 0) +
       (set.sequence?.cost ?? 0);
   }
@@ -1180,6 +1250,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             }
           }
           if (!replacement) limitations.push(variant.label + '不可达，未找到可用减量候选。');
+        }
+      }
+      if (comicCue) {
+        set.comicLiveArtwork = comicLiveArtworkGuards(set, action.variants, candidates);
+        if (totalUse() + use(set) > CHANGE_BUDGET)
+          throw Error('排练容量不足以保留换梗现场所需画稿校验；请先释放不用的候选。');
+        set.comicChoiceHistory = comicHistory(set, action.variants, candidates);
+        if (totalUse() + use(set) > CHANGE_BUDGET) set.comicChoiceHistory = undefined;
+        if (!set.comicChoiceHistory && action.variants.some(variant => variant.operations.some(comicArtwork))) {
+          set.comicChoiceHistoryUnavailable = true;
+          limitations.push('本组未取得完整换梗对照的留存证明；仍可独立试演与采纳各合法候选。');
         }
       }
       sets.set(set.id, set);
@@ -2079,7 +2160,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const view = projectWithRetainedImages(candidate);
       const shots = view.shots.filter(shot => set.shotIds.includes(shot.id));
       const media = collectExportPreparationMedia({ ...view, shots });
-      const allImages = media.flatMap(({ asset }) => asset.kind === 'image' ? [asset] : []);
+      const comic = beforeConfirmation && set.comicChoiceHistory;
+      const renderedImages = media.flatMap(({ asset }) => asset.kind === 'image' ? [asset] : []);
+      // Preserve the compared source pair even when the adopted edit is silence
+      // or visibility; the ordinary frozen-media owner handles exact bytes.
+      const comparisonImages = comic ? [comic.artwork.before, comic.artwork.after].flatMap(version =>
+        set.base.assets.filter(asset => asset.kind === 'image' && asset.id === version.id && asset.sha256 === version.sha256)) : [];
+      const allImages = comic ? [...new Map([...comparisonImages, ...renderedImages].map(asset => [asset.id, asset])).values()]
+        .filter(asset => asset.kind === 'image') : renderedImages;
       const allAudio = media.flatMap(({ asset }) => asset.kind === 'audio' && (asset.mimeType === 'audio/mpeg' || asset.mimeType === 'audio/wav') ? [asset] : []);
       const audio = allAudio.slice(0, 128);
       const pinnedAudioIds = new Set(audio.map(asset => asset.id));
@@ -2131,6 +2219,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(unfrozenMedia.length ? { unfrozenMedia: unfrozenMedia.slice(0, 128), unfrozenMediaCount: unfrozenMedia.length } : {}),
         ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
         ...(set.liveComicCue ? { liveComicCue: true } : {}),
+        ...(comic && { comicChoiceHistory: comic }),
+        ...(beforeConfirmation && set.comicLiveArtwork?.has(candidate.id) && { comicLiveArtwork: set.comicLiveArtwork.get(candidate.id) }),
         ...(set.repair || set.repairReadOnly || set.intent?.mode === 'style-camera' ? { repairReadOnly: true } : {}),
       });
     };
@@ -2905,6 +2995,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),
           ...(directorReceipt && revision !== editor.current.revision ? { directorReceipt } : {}),
+          ...(set.comicChoiceHistoryUnavailable && revision !== editor.current.revision ? { comicHistoryStatus: 'unavailable',
+            comicHistoryWarning: '已采纳此合法演法；本组未取得完整换梗对照留存证明。不要重复采纳。' } : {}),
           ...(defaultReviewUnavailable && revision !== editor.current.revision ? { directorReviewStatus: 'unavailable',
             warning: '已采纳；未能留存可单独撤回的导演回执。' } : {}),
         });

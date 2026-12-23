@@ -299,12 +299,12 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     },
     async retain(projectId: string, root: string, value: RehearsalDraft): Promise<'stored' | 'existing' | 'collision'> {
       let draft = RehearsalDraftSchema.parse(value);
-      if (draft.projectId !== projectId) throw new Error('Draft does not belong to this Project.');
+      if (draft.projectId !== projectId || draft.comicChoiceConfirmed) throw new Error('Draft does not belong to this Project or bears an untrusted settlement.');
       const serialized = serializeRehearsalRecord(draft, MAX_REHEARSAL_DRAFT_BYTES);
       if (Buffer.byteLength(serialized) > MAX_REHEARSAL_DRAFT_BYTES) throw new Error('The draft exceeds its storage budget.');
       const file = await filename(projectId, root, draft.id);
       return writes.runExclusive(path.dirname(file), async () => {
-        const versionContent = (value: RehearsalDraft) => JSON.parse(JSON.stringify({ ...value, missingImageIds: undefined, missingAudioIds: undefined, missingVideoIds: undefined }));
+        const versionContent = (value: RehearsalDraft) => JSON.parse(JSON.stringify({ ...value, missingImageIds: undefined, missingAudioIds: undefined, missingVideoIds: undefined, comicChoiceConfirmed: undefined }));
         const same = (left: RehearsalDraft, right: RehearsalDraft) =>
           isDeepStrictEqual(versionContent(left), versionContent(right));
         const prior = await store.get(projectId, root, draft.id).catch(error => {
@@ -338,6 +338,33 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         } finally {
           await unlink(temp).catch(() => undefined);
         }
+      });
+    },
+    async recordComicAcceptance(projectId: string, root: string, expected: RehearsalDraft,
+      proof: NonNullable<RehearsalDraft['comicChoiceConfirmed']>) {
+      if (!expected.comicChoiceHistory || expected.projectId !== projectId) throw Error('Missing comic comparison history.');
+      const file = await filename(projectId, root, expected.id);
+      return writes.runExclusive(path.dirname(file), async () => {
+        const current = await store.get(projectId, root, expected.id);
+        // inspect() can discover missing media after the immutable admission.
+        // Match every other retained field before settling this exact candidate.
+        const basis = (draft: RehearsalDraft) => ({ ...draft, comicChoiceConfirmed: undefined,
+          missingImageIds: undefined, missingVideoIds: undefined, missingAudioIds: undefined });
+        if (!isDeepStrictEqual(basis(current), basis(expected))) throw Error('Comic comparison draft changed.');
+        if (current.comicChoiceConfirmed) {
+          if (!isDeepStrictEqual(current.comicChoiceConfirmed, proof)) throw Error('Comic comparison already settled.');
+          return;
+        }
+        const settled = RehearsalDraftSchema.parse({ ...current, comicChoiceConfirmed: proof });
+        const payload = serializeRehearsalRecord(settled, MAX_REHEARSAL_DRAFT_BYTES);
+        if (Buffer.byteLength(payload) > MAX_REHEARSAL_DRAFT_BYTES) throw Error('Comic settlement exceeds storage budget.');
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(payload); await handle.sync(); }
+          finally { await handle.close(); }
+          await rename(temp, file);
+        } finally { await unlink(temp).catch(() => undefined); }
       });
     },
     async get(projectId: string, root: string, draftId: string): Promise<RehearsalDraft> {
@@ -485,6 +512,12 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         summaries.push({
           id: draft.id, label: draft.label, source: draft.source, shotIds: draft.shotIds,
           retainedForConfirmation: draft.retainedForConfirmation === true,
+          ...(draft.liveComicCue && { liveComicCue: true }),
+          ...(draft.comicChoiceHistory && { comicChoiceHistory: draft.comicChoiceHistory,
+            comicChoiceMissingImagesAtRetention: [draft.comicChoiceHistory.artwork.before, draft.comicChoiceHistory.artwork.after]
+              .filter(version => !draft.images?.some(image => image.id === version.id && image.sha256 === version.sha256) ||
+                draft.missingImageIds?.includes(version.id)).map(version => version.id),
+            ...(draft.comicChoiceConfirmed && { comicChoiceConfirmed: draft.comicChoiceConfirmed }) }),
           pinnedImageCount: draft.images?.length ?? 0,
           pinnedAudioCount: draft.audio?.length ?? 0,
           pinnedVideoCount: draft.videos?.length ?? 0,

@@ -32,6 +32,24 @@ export const ShotArtworkReturnInputSchema = z.strictObject({
   comicChoice: ComicArtworkChoiceSchema.optional(),
 });
 const TimeMsSchema = z.number().int().nonnegative();
+export const ComicChoiceHistorySchema = z.strictObject({
+  setId: z.uuid(), shotId: z.uuid(), layerId: z.uuid(), choice: ComicArtworkChoiceSchema,
+  dialogueDigest: z.hash('sha256'), fps: z.number().positive(), triggerMs: TimeMsSchema, restoreMs: TimeMsSchema,
+  artwork: ShotArtworkVersionsSchema,
+  variants: z.array(z.strictObject({ candidateId: z.uuid(), version: z.int().positive(), label: z.string().min(1).max(120),
+    kind: z.enum(['original', 'replacement', 'no-gag', 'quiet']), deltaDigest: z.hash('sha256'),
+    mutedEffects: z.array(z.uuid()).min(1).max(12).optional() })).min(3).max(4),
+}).refine(row => row.artwork.shotId === row.shotId && row.triggerMs < row.restoreMs &&
+  new Set(row.variants.map(v => v.candidateId)).size === row.variants.length &&
+  new Set(row.variants.map(v => v.kind)).size === row.variants.length &&
+  ['original', 'replacement', 'no-gag'].every(kind => row.variants.some(v => v.kind === kind)) &&
+  row.variants.every(v => (v.kind === 'quiet') === Boolean(v.mutedEffects)), 'The comic comparison must identify exact distinct prepared variants.');
+export type ComicChoiceHistory = z.infer<typeof ComicChoiceHistorySchema>;
+const ComicChoiceConfirmedSchema = z.strictObject({
+  candidateId: z.uuid(), candidateVersion: z.int().positive(), beforeRevision: z.int().nonnegative(),
+  afterRevision: z.int().positive(), sessionId: z.uuid(), instanceId: z.int().nonnegative(),
+}).refine(row => row.afterRevision > row.beforeRevision);
+
 const EditorialCueLocation = z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() });
 export const RehearsalRequiredCueSchema = z.strictObject({
   kind: z.enum(['dialogue', 'sound', 'action']), shotId: z.uuid(), id: z.uuid(),
@@ -230,6 +248,9 @@ export const RehearsalDraftSchema = z.strictObject({
   historicalConflict: z.literal(true).optional(),
   adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),
+  comicChoiceHistory: ComicChoiceHistorySchema.optional(),
+  comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
+  comicChoiceConfirmed: ComicChoiceConfirmedSchema.optional(),
   repairReadOnly: z.literal(true).optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
   shotIds: DraftShotIdsSchema,
@@ -254,7 +275,26 @@ export const RehearsalDraftSchema = z.strictObject({
   omittedImageCount: z.int().nonnegative().optional(),
   unfrozenMedia: z.array(z.strictObject({ id: z.uuid(), kind: z.enum(['audio', 'video']), name: z.string().max(240) })).max(128).optional(),
   unfrozenMediaCount: z.int().nonnegative().optional(),
-}).refine(draft => !draft.adoptionGate || [
+}).refine(draft => !draft.comicLiveArtwork || (draft.liveComicCue && draft.retainedForConfirmation),
+'A live comic artwork guard belongs only to the native confirmation path.')
+.refine(draft => !draft.comicChoiceHistory || (draft.liveComicCue && draft.retainedForConfirmation &&
+  draft.shotIds.length === 1 && draft.shotIds[0] === draft.comicChoiceHistory.shotId &&
+  draft.comicChoiceHistory.variants.some(row => row.candidateId === draft.source.candidateId && row.version === draft.source.candidateVersion && row.kind !== 'original')),
+'Comic history must describe the retained native confirmation candidate.')
+.refine(draft => {
+  const history = draft.comicChoiceHistory;
+  if (!history) return true;
+  const selected = history.variants.find(row => row.candidateId === draft.source.candidateId);
+  const same = (left: z.infer<typeof ArtworkVersionSchema>, right: z.infer<typeof ArtworkVersionSchema>) =>
+    left.id === right.id && left.sha256 === right.sha256;
+  return selected?.kind === 'replacement' ? Boolean(draft.artworkVersions?.some(version =>
+    version.shotId === history.shotId && same(version.before, history.artwork.before) && same(version.after, history.artwork.after)))
+    : Boolean(draft.comicLiveArtwork?.some(version => same(version, history.artwork.before)));
+}, 'Comic history must retain the independent exact live source guard.')
+.refine(draft => !draft.comicChoiceConfirmed || (draft.comicChoiceHistory &&
+  draft.comicChoiceConfirmed.candidateId === draft.source.candidateId && draft.comicChoiceConfirmed.candidateVersion === draft.source.candidateVersion),
+'Comic acceptance can only belong to this exact retained candidate.')
+.refine(draft => !draft.adoptionGate || [
   ...draft.adoptionGate.required?.map(row => row.shotId) ?? [], ...draft.adoptionGate.proof?.map(row => row.required.shotId) ?? [],
   ...draft.adoptionGate.deferred?.map(row => row.shotId) ?? [],
 ].every(shotId => draft.shotIds.includes(shotId)), 'Adoption requirements must match the retained Shot scope.')

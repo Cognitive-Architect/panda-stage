@@ -3247,7 +3247,8 @@ export async function startDesktopAutomation(options: {
             }
             const draft = RehearsalDraftSchema.safeParse(prepared.data.retainedDraft);
             const confirmation = z.uuid().safeParse(prepared.data.confirmationId);
-            if (!confirmation.success || !draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation ||
+            if (!confirmation.success || !draft.success || draft.data.projectId !== command.session.projectId || !draft.data.retainedForConfirmation || draft.data.comicChoiceConfirmed ||
+                (draft.data.comicChoiceHistory && draft.data.comicChoiceHistory.setId !== setId) ||
                 draft.data.source.candidateId !== candidateId || draft.data.id !== candidateId ||
                 prepared.data.revision !== beforeRevision ||
                 !isDeepStrictEqual(draft.data.adoptionGate?.proof, checks?.data) ||
@@ -3256,10 +3257,16 @@ export async function startDesktopAutomation(options: {
             }
             const sequenceMedia = z.array(SequenceMediaIdentitySchema).min(1).max(16).optional().safeParse(prepared.data.sequenceMedia);
             if (!sequenceMedia.success) return failure('COMMAND_FAILED', '无法验证混合续排素材。');
+            const changedArtwork = draft.data.artworkVersions?.flatMap(version => [version.before, version.after]);
+            // Live source eligibility is independent of optional history metadata.
+            // C/D guard the exact original source; B's ordinary artwork proof
+            // includes both versions, even when the B-only comparison has no history.
+            const comicLiveArtwork = draft.data.liveComicCue
+              ? [...draft.data.comicLiveArtwork ?? [], ...changedArtwork ?? []] : undefined;
             try {
               if (sequenceMedia.data) await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sequenceMedia.data);
               await timeRehearsal('liveArtworkCheck', () => rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root,
-                draft.data.artworkVersions?.flatMap(version => [version.before, version.after])));
+                comicLiveArtwork ?? changedArtwork));
             } catch {
               return failure('COMMAND_FAILED', '新画稿缺失、旧画稿不可恢复或入库内容已变；请检查来源后重新试演。');
             }
@@ -3324,6 +3331,8 @@ export async function startDesktopAutomation(options: {
             }
             if (sequenceMedia.data) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, sequenceMedia.data); }
             catch { release?.(); return failure('REVISION_CONFLICT', '混合续排素材已变化，未采纳。'); }
+            if (comicLiveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, comicLiveArtwork); }
+            catch { release?.(); return failure('REVISION_CONFLICT', '换梗现场所需画稿已变化，未采纳。'); }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;
@@ -3335,6 +3344,20 @@ export async function startDesktopAutomation(options: {
               if (stored.adoptionGate?.deferred) data.deferredRehearsalBeats = stored.adoptionGate.deferred;
               // The edit is already committed. Neither observation nor receipt storage may trigger a replay.
               Object.assign(data, addObservation(data));
+              if (stored.comicChoiceHistory && data.changed === true) {
+                try {
+                  if (data.candidateId !== candidateId || typeof data.revision !== 'number' || data.revision <= beforeRevision)
+                    throw Error('Comic comparison settlement does not match the confirmed candidate.');
+                  await rehearsalDrafts.recordComicAcceptance(command.session.projectId, scope.root, stored, {
+                    candidateId, candidateVersion: stored.source.candidateVersion, sessionId, instanceId: command.session.instanceId,
+                    beforeRevision, afterRevision: data.revision,
+                  });
+                  data.comicHistoryStatus = 'recorded';
+                } catch {
+                  data.comicHistoryStatus = 'unavailable';
+                  data.comicHistoryWarning = '已采纳；未能登记换梗对照的采纳回执。不要重复采纳。';
+                }
+              }
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success && data.candidateId === candidateId &&

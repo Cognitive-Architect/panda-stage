@@ -30,6 +30,21 @@ export function comicInnerVoiceClip(shot: Shot, dialogueId: string) {
   return clip;
 }
 
+export function resolveComicCueTimes(shot: Shot, fps: number, cue: NonNullable<ComicPerfCue['cue']>) {
+  const line = shot.dialogues.find(row => row.id === cue.dialogueId);
+  const found = line?.text.indexOf(cue.token) ?? -1;
+  if (!line || found < 0 || line.text.indexOf(cue.token, found + 1) >= 0)
+    throw new Error('触发字必须只在选中的对白中出现一次；不猜测旁白或录音时刻。');
+  // Authored frame offset, not a phoneme/word alignment promise.
+  const first = firstExportFrameTimeAtOrAfter(line.startMs, fps);
+  const beginFrame = frameIndexForTimeMs(first, fps) + cue.offsetFrames;
+  const startMs = frameTimeMs(beginFrame, fps);
+  const endMs = frameTimeMs(beginFrame + cue.durationFrames, fps);
+  if (startMs < line.startMs || startMs >= line.endMs || endMs <= startMs || endMs >= shot.durationMs)
+    throw new Error('触发帧必须位于所选对白内，恢复帧必须仍在镜头内。');
+  return { line, startMs, endMs };
+}
+
 export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation }: ComicPerfCue,
   createId = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
@@ -67,17 +82,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
     }
   }
   if (target && cue) {
-    const line = shot.dialogues.find(row => row.id === cue.dialogueId);
-    const found = line?.text.indexOf(cue.token) ?? -1;
-    if (!line || found < 0 || line.text.indexOf(cue.token, found + 1) >= 0)
-      throw new Error('触发字必须只在选中的对白中出现一次；不猜测旁白或录音时刻。');
-    // A manually authored frame offset, not a phoneme/word alignment promise.
-    const first = firstExportFrameTimeAtOrAfter(line.startMs, project.fps);
-    const beginFrame = frameIndexForTimeMs(first, project.fps) + cue.offsetFrames;
-    const startMs = frameTimeMs(beginFrame, project.fps);
-    const endMs = frameTimeMs(beginFrame + cue.durationFrames, project.fps);
-    if (startMs < line.startMs || startMs >= line.endMs || endMs <= startMs || endMs >= shot.durationMs)
-      throw new Error('触发帧必须位于所选对白内，恢复帧必须仍在镜头内。');
+    const { startMs, endMs } = resolveComicCueTimes(shot, project.fps, cue);
     const layer = shot.layers.find(row => row.id === target.layerId);
     if (!layer || layer.locked || layer.id === shot.backgroundLayerId || layer.source.kind === 'composition')
       throw new Error('不能覆盖已锁定、背景或子合成层。');
