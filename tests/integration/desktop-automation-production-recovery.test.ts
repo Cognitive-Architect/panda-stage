@@ -904,7 +904,7 @@ it('recovers the original saved director receipt if the final unit checkpoint wa
   }
 }, 15_000);
 
-it('reopens the exact native movie after the enclosing production settlement was lost without rerunning the export', async () => {
+it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie after the enclosing production settlement was lost without rerunning the export (%s)', async scenario => {
   const { readFile, realpath } = await import('node:fs/promises');
   const { vi } = await import('vitest');
   const { ExportPreparationService } = await import('../../src/main/services/ExportPreparationService');
@@ -981,6 +981,51 @@ it('reopens the exact native movie after the enclosing production settlement was
     const bytes = await readFile(outputPath);
     expect(await adapter.probeVideo(outputPath)).toMatchObject({ width: 16, height: 16, frameCount: 12, hasAudio: false });
     drop.mockRestore();
+    if (scenario === 'result-chunks') {
+      const { jobId, nativeJobId } = originalProof;
+      const reference = (await wire.run('job.status', { jobId })).data.resultRef;
+      expect(reference).toEqual({ jobId, nativeJobId, expectedRevision: 0, totalBytes: bytes.length, mimeType: 'video/mp4' });
+      const { totalBytes, mimeType, ...ref } = reference;
+      const request = { ...ref, session: wire.session(), byteLimit: 137 };
+      const first = (await wire.run('job.result.read', request)).data;
+      expect(first).toMatchObject({ byteOffset: 0, byteCount: 137, totalBytes, mimeType, nextOffset: 137 });
+      expect(first).not.toHaveProperty('outputPath');
+      expect(Buffer.from(first.chunkBase64, 'base64')).toEqual(bytes.subarray(0, 137));
+      // Each request uses a new connection; this explicitly starts another
+      // authenticated client after the first segment has already arrived.
+      const reconnected = await desktopAutomationSocket(wire.descriptor);
+      const middle = (await reconnected('job.result.read', { ...request, byteOffset: 137 })).data;
+      const chunks = [first, middle];
+      while (chunks.at(-1)!.nextOffset !== null) {
+        chunks.push((await reconnected('job.result.read', { ...request, byteOffset: chunks.at(-1)!.nextOffset })).data);
+      }
+      expect(Buffer.concat(chunks.map(chunk => Buffer.from(chunk.chunkBase64, 'base64')))).toEqual(bytes);
+      expect(chunks.at(-1)).toMatchObject({ nextOffset: null, totalBytes });
+      const rejected = async (params: object, code: string) => {
+        await expect(reconnected('job.result.read', params)).rejects.toMatchObject({
+          stdout: expect.stringContaining('"code":"' + code + '"'),
+        });
+      };
+      await rejected({ ...request, byteOffset: totalBytes }, 'INVALID_REQUEST');
+      await rejected({ ...request, byteLimit: 49_153 }, 'INVALID_REQUEST');
+      await rejected({ ...request, nativeJobId: randomUUID() }, 'NOT_FOUND');
+      await rejected({ ...request, jobId: randomUUID() }, 'NOT_FOUND');
+      expect((await wire.run('help', { command: 'job.result.read' })).data).toMatchObject({
+        name: 'job.result.read', category: 'read', examples: [{ parameters: { byteOffset: 0 } }],
+      });
+      await rejected({ ...request, outputPath: path.join(dir, 'other.mp4') }, 'INVALID_REQUEST');
+      await rejected({ ...request, expectedRevision: 1 }, 'REVISION_CONFLICT');
+      await writeFile(outputPath, Buffer.alloc(bytes.length, 17));
+      await rejected(request, 'NOT_FOUND');
+      // Simulate a different Project instance with the same project id and
+      // original bytes. Neither a stale nor newly rebound instance is valid.
+      editorProjectStore.clear();
+      editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+      await rejected(request, 'STALE_SESSION');
+      await rejected({ ...request, session: wire.session() }, 'STALE_SESSION');
+      expect(started).toHaveBeenCalledTimes(1);
+      return;
+    }
     wire.close(); editorProjectStore.clear();
     editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
     wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });

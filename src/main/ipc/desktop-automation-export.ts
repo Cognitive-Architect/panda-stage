@@ -1,9 +1,12 @@
 import path from 'node:path';
+import { lstat, open } from 'node:fs/promises';
+import { constants, type BigIntStats } from 'node:fs';
+import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { productionExportSourceDigest } from './desktop-automation-production-recovery';
 import type { Project } from '../../domain';
 import type { ProductionCheck } from '../../shared/export-production-check';
 import type { ExportCacheAction } from '../../shared/export-cache';
-import type { DesktopAutomationResult, DesktopExportCommand } from '../../shared/desktop-automation-api';
+import type { DesktopAutomationResult, DesktopExportCommand, DesktopVideoResultReadCommand } from '../../shared/desktop-automation-api';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import type { ExportPreparationCandidate, ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { resolveExportScope, type ExportStartFormalRequest, type ExportStartResponse } from '../../shared/export-types';
@@ -16,6 +19,8 @@ type Receipt = Extract<DesktopAutomationResult, { ok: true }>['data'];
 type FrozenReceipt = Pick<ExportPreparationCandidate, 'snapshotId' | 'scope' | 'renderSettings' | 'pngSequence' | 'composition'> & { plannedDurationMs?: number };
 type Job = {
   id: string;
+  projectRoot: string;
+  sessionId: string;
   projectId: string;
   instanceId: number;
   revision: number;
@@ -49,6 +54,18 @@ export function createDesktopExportJobs(
   projectService?: Pick<ProjectService, 'saveAsCopy'>,
 ) {
   const jobs = new Map<string, Job>();
+  const publishedVideo = (job: Job) => {
+    const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
+    const identity = native?.status === 'completed' ? native.publishedFileIdentity : undefined;
+    const format = job.candidate?.renderSettings && 'format' in job.candidate.renderSettings
+      ? job.candidate.renderSettings.format : undefined;
+    const mimeType = format === 'mp4' ? 'video/mp4' : format === 'webm' ? 'video/webm' : undefined;
+    const file = native && exporter.getCompletedOutputPath(native.jobId);
+    const size = identity ? Number(identity.split(':')[2]) : 0;
+    if (!native || !identity || !mimeType || !file || !job.media || job.candidate?.pngSequence ||
+        !Number.isSafeInteger(size) || size <= 0) return;
+    return { nativeJobId: native.jobId, identity, file, size, mimeType };
+  };
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
     const candidate = job.candidate;
@@ -57,6 +74,7 @@ export function createDesktopExportJobs(
     const retry = candidate && (current === 'pending' || current === 'failed')
       ? preparation.peekSnapshotRetryStatus(candidate.snapshotId) : undefined;
     const expired = current === 'pending' && !retry?.available;
+    const published = publishedVideo(job);
     return {
       jobId: job.id, status: expired ? 'failed' : current, phase: expired ? 'expired' : native?.phase ?? job.phase,
       cancelling: job.cancelling === true || native?.status === 'cancelling',
@@ -76,6 +94,8 @@ export function createDesktopExportJobs(
       ...(job.nativeCopy && { copy: job.nativeCopy }),
       ...(job.issues && { issues: job.issues }), ...(job.error && { error: job.error }),
       ...(job.nativeJobId && { nativeJobId: job.nativeJobId }),
+      ...(published && { resultRef: { jobId: job.id, nativeJobId: published.nativeJobId,
+        expectedRevision: job.revision, totalBytes: published.size, mimeType: published.mimeType } }),
       ...(native?.drawing && { drawing: native.drawing }),
       ...(native && { completedFrames: native.completedFrames, totalFrames: native.totalFrames,
         durationMs: native.durationMs, error: native.error, originalError: native.originalError, cleanupError: native.cleanupError,
@@ -216,6 +236,58 @@ export function createDesktopExportJobs(
       const [device, inode, size, mtime, ctime] = identity;
       return { size: size!, mtime: mtime!, ctime: ctime!, inode: inode!, device: device! };
     },
+    async readPublishedVideo(command: DesktopVideoResultReadCommand, root: string): Promise<DesktopAutomationResult> {
+      const { jobId, nativeJobId, session, expectedRevision, byteOffset = 0,
+        byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES } = command;
+      const job = jobs.get(jobId);
+      const rootKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+      const matchesSnapshot = () => {
+        const current = getSnapshot(root);
+        return current?.project.id === session.projectId && current.openInstanceId === session.instanceId &&
+          current.revision === expectedRevision;
+      };
+      if (!job) return { ok: false, code: 'NOT_FOUND',
+        message: 'The original video job is unavailable or expired. Inspect its original saved delivery receipt; do not repeat the export automatically.' };
+      if (job.sessionId !== session.sessionId || job.projectId !== session.projectId ||
+          job.instanceId !== session.instanceId || job.revision !== expectedRevision ||
+          rootKey(job.projectRoot) !== rootKey(root) || !matchesSnapshot()) return { ok: false, code: 'STALE_SESSION',
+        message: 'The original video result is not bound to the current Project version. Query the original job in its original scope; do not repeat the export.' };
+      const published = publishedVideo(job);
+      if (!published || published.nativeJobId !== nativeJobId) return { ok: false, code: 'NOT_FOUND',
+        message: 'No readable original completed video matches this reference. Check job.status before requesting a fresh reference.' };
+      if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= published.size ||
+          !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Read a valid byte range from the original result reference.' };
+      }
+      const identity = (stat: BigIntStats): string | undefined =>
+        stat.isFile() && stat.nlink === 1n
+          ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : undefined;
+      const unavailable = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND',
+        message: 'The original published file changed or cannot be read. Inspect the original job and output; no write was repeated.' });
+      try {
+        if (identity(await lstat(published.file, { bigint: true })) !== published.identity) return unavailable();
+        const handle = await open(published.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        let bytes: Buffer;
+        try {
+          if (identity(await handle.stat({ bigint: true })) !== published.identity) return unavailable();
+          bytes = Buffer.alloc(Math.min(byteLimit, published.size - byteOffset));
+          const read = await handle.read(bytes, 0, bytes.length, byteOffset);
+          if (read.bytesRead !== bytes.length || identity(await handle.stat({ bigint: true })) !== published.identity) return unavailable();
+        } finally {
+          await handle.close();
+        }
+        if (identity(await lstat(published.file, { bigint: true })) !== published.identity) return unavailable();
+        if (!matchesSnapshot() || jobs.get(jobId) !== job || publishedVideo(job)?.identity !== published.identity ||
+            job.nativeJobId !== nativeJobId) return { ok: false, code: 'STALE_SESSION',
+          message: 'The Project or original result changed during this read. Query the original job again.' };
+        const next = byteOffset + bytes.length;
+        return ok({ jobId, nativeJobId, revision: expectedRevision, mimeType: published.mimeType,
+          byteOffset, byteCount: bytes.length, totalBytes: published.size,
+          nextOffset: next < published.size ? next : null, chunkBase64: bytes.toString('base64') });
+      } catch {
+        return unavailable();
+      }
+    },
     whenPrepared: (jobId: string) => jobs.get(jobId)?.prepareSettlement,
     async whenExportSettled(jobId: string) {
       const job = jobs.get(jobId);
@@ -278,7 +350,7 @@ export function createDesktopExportJobs(
         (target?.format === 'sprite-sheet' && !target.options.transparent)) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'Select a consistent image format; sprite sheets require transparent frames.' };
       }
-      const job: Job = { id: command.jobId, projectId: command.session.projectId, instanceId: command.session.instanceId,
+      const job: Job = { id: command.jobId, projectRoot, sessionId: command.session.sessionId, projectId: command.session.projectId, instanceId: command.session.instanceId,
         revision: snapshot.revision, phase: 'preparing', signature: JSON.stringify(command),
         ...(captureProductionExport && command.name === 'export.prepare' && { productionSourceDigest: productionExportSourceDigest(snapshot.project) }) };
       jobs.set(job.id, job);

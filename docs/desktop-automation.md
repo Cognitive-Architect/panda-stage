@@ -95,6 +95,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 若只想快速比较代表帧，`rehearsal.frame.summary` 使用同一个任务及 `session,expectedRevision,shotId,jobId`。先考虑明确的 `focusFrames`、请求优先帧和已有的像素变化、求值疑点；以同一帧横看各版，不为了摘要再渲染。 `budget:{level}` 有 `minimal`（4 张）、`economy`（6 张）、`balanced`（默认 8 张）、`detailed`（24 张）和 `custom`（传 `maxImages`，1–48 张）。结果只返回读取引用、各版缺失和未入选范围；预算不足或某版缺失的关注帧列在 `focusIncomplete`。需看片时逐个用返回的 `rehearsal.frame.read` 引用加当前会话与修订；摘要本身不传 PNG，不能代替全段看片或证明无穿帮。 已请求审片检查时，摘要另列已留档的求值、地面支撑和声音时钟证据，给出镜头内精确时间与画格是否仍可读（每版最多 6 条，另计省略）；可将画格填入 `focusFrames` 追问，不额外占用本次选图预算；也保留实测像素变化与未比较范围。声音时钟不是听感，画格丢失不会被算作已看片。
 
+正式视频作业（MP4/WebM）完成并有原生媒体探测及发布文件身份时，`job.status` 给出 `resultRef:{jobId,nativeJobId,expectedRevision,totalBytes,mimeType}`。当前原工程的 `session` 加此引用中的三个编号/修订字段可调用 `job.result.read`，选填 `byteOffset` 与 `byteLimit`（原始字节最多 48 KiB；默认从零开始、最长一段）。返回实际字节数、`chunkBase64`、总量及 `nextOffset`；按偏移逐段领取可在 CLI 断开重连后继续，读取不重跑导出。引用无临时路径，不包含成片内容。只允许原桌面会话、工程实例、目录、修订、原生作业与实际发布文件身份均一致的读取；文件改写、作业回收、切换工程、越界均拒绝。不能跨桌面重启或工程改版领取旧引用；先查询原作业状态/已保存的正式交付凭证，不因旧引用失效自动重发。项目包、诊断结果和序列目录不在此视频入口内。
+
 读取 `director.review` 的 `action:{kind:"detail",reviewId,receiptMode?}` 时，`brief` 只回已保存的摘要、变化数和展开动作，不发送旧／新内容或画格；`standard` 沿用原回执，也是默认。 `detailed` 另按镜头与共享项目字段结算变化；`diagnostic` 再区分已记录的采集身份、临时对照和留档画格的核验状态。仅显式请求 `comparisonJobId` 或 `includeRetainedStill` 才查视觉证据，`brief` 不与这两项同用。读取任一档均不重放或提交编辑。
 
 观察任务已受理但尚未取帧时，`jobId` 可立即查询或取消。普通观察返回 `status: "running", phase: "queued"`，排练观察返回 `status: "running", queued: true`，旧客户端可继续按原 `status` 轮询。取消排队项不停止当前取帧；在正式观察队列的下一次接续处，显式优先画格批次可先于普通等待项，同级按先来先做，连续最多三次优先超前后先做最早等待项。合法替换承袭原有等待位置，不中断已经开始的观察；排队期间如果源修订或打开实例已经失效，不能转用新工程画面，需按错误回执重新观察。 同会话、工程实例、修订和排练组下，候选身份／版本、帧范围、优先画格与成像配置完全一致的普通连续观察共享进行中的取帧；界面与 CLI 仍各用自己的 `jobId` 查询、读图和取消。取消只放弃该回执，最后一方取消才停止共用取帧。已有多个回执的排队任务不可整体替代；已完成结果仍走显式重用，审片、跟拍、对齐和重试不参与该合并。

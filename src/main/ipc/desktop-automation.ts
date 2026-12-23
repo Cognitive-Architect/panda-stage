@@ -179,7 +179,7 @@ function queueFailure(error: unknown) {
 }
 const discoveryNames = new Set<string>(['session.info', 'capabilities', 'help']);
 const desktopExportNames = new Set<string>([...DesktopExportCommandSchema.options.map(schema => schema.shape.name.value),
-  DesktopFrameObservationCommandSchema.shape.name.value, 'export.cache', 'export.idle', 'export.enqueue', 'export.deliver', 'export.queue', 'export.derive']);
+  DesktopFrameObservationCommandSchema.shape.name.value, 'job.result.read', 'export.cache', 'export.idle', 'export.enqueue', 'export.deliver', 'export.queue', 'export.derive']);
 const sessionExport = (name: string) => name === 'export.queue' || name === 'export.derive';
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
@@ -241,6 +241,8 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'blocked', reason: 'NO_PROJECT' };
   if (name === 'animation.frame.read') return context.hasProject ? { status: 'conditional', reason: 'ANIMATION_FRAME_REQUIRED' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
+  if (name === 'job.result.read') return context.hasProject ? { status: 'conditional', reason: 'ORIGINAL_VIDEO_RESULT_REQUIRED' }
+    : { status: 'blocked', reason: 'NO_PROJECT' };
   if (name === 'asset.image.read') return context.hasProject ? { status: 'conditional', reason: 'IMAGE_OR_VIDEO_SAMPLE_REQUIRED' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
   if (context.paused) return { status: 'blocked', reason: 'PAUSED' };
@@ -289,7 +291,7 @@ function describeCommand(name: string, context: EditorAvailability, flaAvailable
   if (name === 'series.continuity') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
-  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
+  const category = discovery ? 'discovery' : (name === 'state' || name === 'query' || name === 'dialogue.alignment.inspect' || name === 'dialogue.recording-review' || name === 'production.status' || name === 'job.result.read' || name === 'asset.image.read' || name === 'resource.part-source' || name === 'graphic.native.trace.plan' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.export' || name === 'animation.frame.read' || name === 'character.appearance.read' || name === 'motion-preset.list' || name === 'motion.universal.list' || name === 'character.autorig.inspect' || name === 'fla.video.import.status' || isLibraryCommand(name)) ? 'read'
     : isFlaInspectionCommand(name) ? 'inspection'
     : desktopExportNames.has(name) ? 'export'
     : projectLifecycleNames.has(name) ? 'lifecycle'
@@ -321,6 +323,12 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
     expectedRevision: 0, script: { version: 1, shots: [{ name: '开场', durationMs: 3000 }] } },
     note: 'Replace session and expectedRevision with current state. Plan is read-only; apply the same script and planToken to commit.' },
+  ] : name === 'job.result.read' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
+      expectedRevision: 0, jobId: '550e8400-e29b-41d4-a716-446655440002',
+      nativeJobId: '550e8400-e29b-41d4-a716-446655440003', byteOffset: 0 },
+    note: 'Use the original job.status resultRef and the matching current session. Continue from nextOffset; do not re-export.' },
   ] : name === 'production.submit' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
@@ -350,8 +358,8 @@ export async function startDesktopAutomation(options: {
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>>;
-  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity'> &
-    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity'>>;
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
+    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -2211,7 +2219,15 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'rehearsal.frame.read') {
         const read = options.frameObservation?.readRehearsalFrame;
         if (!read) reply(failure('UNAVAILABLE', 'Retained rehearsal frame reading is unavailable.'));
-        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => read(command, root));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, async root => {
+          const result = await read(command, root);
+          if (!result.ok) return result;
+          // A Project may have switched while the file handle was open.
+          // Check the active editor again before releasing any bytes.
+          return new Promise<DesktopAutomationResult>(resolve => readObservationScope(readyWindow, command.session,
+            command.expectedRevision, scope => resolve(!scope.ok ? scope
+              : sameDeliveryDestination(scope.root, root) ? result : failure('STALE_SESSION', 'The active Project has changed.'))));
+        });
         return;
       }
       if (command.name === 'observe.frames') {
@@ -2284,6 +2300,20 @@ export async function startDesktopAutomation(options: {
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, undefined,
           root => jobs.cache(command.action, root, command.session.projectId));
+        return;
+      }
+      if (command.name === 'job.result.read') {
+        const read = options.exportJobs?.readPublishedVideo;
+        if (!read) reply(failure('UNAVAILABLE', 'Formal video result reading is unavailable.'));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, async root => {
+          const result = await read(command, root);
+          if (!result.ok) return result;
+          // A Project may have switched while the file handle was open.
+          // Check the active editor again before releasing any bytes.
+          return new Promise<DesktopAutomationResult>(resolve => readObservationScope(readyWindow, command.session,
+            command.expectedRevision, scope => resolve(!scope.ok ? scope
+              : sameDeliveryDestination(scope.root, root) ? result : failure('STALE_SESSION', 'The active Project has changed.'))));
+        });
         return;
       }
       if (command.name === 'export.prepare' || command.name === 'export.start' || command.name === 'export.mode' ||

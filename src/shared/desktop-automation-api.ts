@@ -1742,6 +1742,11 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
+/** Read only a bounded portion of the original published video result. */
+export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.literal('job.result.read'), ...Scene,
+  expectedRevision: TimeMsSchema, jobId: z.uuid(), nativeJobId: z.uuid(),
+  byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
+export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
 const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla'])).min(1).max(8);
 const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
@@ -1785,6 +1790,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   DesktopSeriesCommandSchema,
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
+  DesktopVideoResultReadCommandSchema,
   z.strictObject({ name: z.literal('export.derive'), sessionId: z.uuid(), ...DerivativeSchema.shape }),
   z.strictObject({ name: z.literal('export.deliver'), ...Scene, expectedRevision: TimeMsSchema, items: z.array(DesktopQueueSubmission).min(1) }),
   z.strictObject({ name: z.literal('export.enqueue'), ...Scene, expectedRevision: TimeMsSchema, ...DesktopQueueSubmission.shape }),

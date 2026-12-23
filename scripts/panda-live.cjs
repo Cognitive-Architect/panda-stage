@@ -530,7 +530,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           if (!answer) {
             const command = isBind ? { name: 'query', target: { kind: 'project' } }
               : parsed.useBoundProject ? withBoundProject(request, bound) : request;
-            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile'].includes(command.name);
+            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
             try {
               answer = await transport.send(command, parsed.timings === true);
             } catch (error) {
