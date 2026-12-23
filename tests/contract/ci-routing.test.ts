@@ -1,15 +1,18 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const require = createRequire(import.meta.url);
-const { isDocsOnly } = require('../../scripts/ci-routing.cjs');
+const { isDocsOnly, sourceInspectionTests } = require('../../scripts/ci-routing.cjs');
 const yaml = require('js-yaml');
 const workflow = yaml.load(readFileSync('.github/workflows/ci.yml', 'utf8'));
 
 describe('CI-LEAN-03 Core Integration lean', () => {
   it('parses one Core with single typecheck, direct build commands, and a stable final check', () => {
-    expect(Object.keys(workflow.jobs)).toEqual(['core', 'final']);
+    expect(Object.keys(workflow.jobs)).toEqual(['feedback', 'core', 'final']);
     const commands = workflow.jobs.core.steps.map((step: { run?: string }) => step.run).filter(Boolean).join('\n');
     for (const command of ['git diff --check', 'pnpm typecheck', 'pnpm lint', 'pnpm test:unit', 'pnpm test:integration', 'pnpm build:renderer && pnpm build:electron']) expect(commands).toContain(command);
     expect(commands.match(/pnpm typecheck/g)).toHaveLength(1);
@@ -31,11 +34,53 @@ describe('CI-LEAN-03 Core Integration lean', () => {
     expect(integrationConfig).toContain("include: ['tests/integration/**/*.test.ts']");
   });
   it('cancels superseded PR runs', () => {
-    expect(workflow.concurrency).toEqual({ group: 'ci-${{ github.ref }}', 'cancel-in-progress': "${{ github.ref != 'refs/heads/main' }}" });
+    expect(workflow.concurrency.group).toContain('github.event_name');
+    expect(workflow.concurrency['cancel-in-progress']).toBe("${{ github.event_name == 'pull_request' }}");
+    expect(workflow.on.pull_request.types).toContain('ready_for_review');
+    expect(workflow.jobs.core.steps[0].with.ref).toBe('${{ github.sha }}');
   });
   it('uses the small docs-only fast path and sends mixed, unknown and empty diffs to Core', () => {
     expect(isDocsOnly(['README.md', 'docs/development.md'])).toBe(true);
     expect(isDocsOnly(['docs\\architecture.md'])).toBe(true);
     for (const files of [[], ['new/unknown.ts'], ['README.md', 'src/main/index.ts'], ['docs/fixture.png'], ['package.json']]) expect(isDocsOnly(files)).toBe(false);
   });
+});
+
+// FC01–FC05: execute the actual CLI in a disposable Git history, not a mocked diff.
+it('never drops cancelled source changes, even when the next commit is docs-only', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-scope-'));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  try {
+    git('init'); git('config', 'user.name', 'CI Fixture'); git('config', 'user.email', 'fixture@example.test');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, 'README.md'), '# A\n');
+    git('add', '.'); git('commit', '-m', 'A'); const a = git('rev-parse', 'HEAD');
+    mkdirSync(join(dir, 'src')); writeFileSync(join(dir, 'src/save.ts'), 'export const saved = true;\n');
+    git('add', '.'); git('commit', '-m', 'B cancelled'); const b = git('rev-parse', 'HEAD');
+    writeFileSync(join(dir, 'README.md'), '# C\n'); git('commit', '-am', 'C docs');
+    const scope = (base: string, event = 'pull_request', draft = 'true') => {
+      const output = join(dir, 'output.txt'); writeFileSync(output, '');
+      execFileSync(process.execPath, [join(dir, 'scripts/ci-routing.cjs'), 'scope'], { cwd: dir, env: {
+        ...process.env, BASE_SHA: base, HEAD_SHA: git('rev-parse', 'HEAD'), CI_EVENT: event, PR_DRAFT: draft, EXPECTED_PR_HEAD: event === 'pull_request' ? git('rev-parse', 'HEAD') : '', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '',
+      } });
+      return readFileSync(output, 'utf8');
+    };
+    expect(scope(a)).toContain('docs_only=false');
+    for (const base of ['', '0000000000000000000000000000000000000000', 'invalid']) {
+      expect(scope(base)).toContain('docs_only=false');
+    }
+    expect(scope(b)).toContain('docs_only=true');
+    expect(scope(b, 'workflow_dispatch')).toContain('docs_only=false');
+    expect(scope(b, 'push')).toContain('docs_only=false');
+    expect(scope(a, 'pull_request', 'false')).toContain('mode=L3');
+    mkdirSync(join(dir, 'docs')); git('mv', 'src/save.ts', 'docs/renamed.md'); git('commit', '-m', 'move');
+    expect(scope(b)).toContain('docs_only=false');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('includes native source-inspection tests beyond the import graph', () => {
+  const tests = sourceInspectionTests(['src/renderer/features/shots/ShotManager.tsx', 'src/renderer/features/timeline/TimelineDock.tsx']);
+  expect(tests).toContain('tests/unit/editor-issue341-portrait-shot-inspector.test.ts');
+  expect(tests).toContain('tests/contract/issue197-timeline-collapse-space.test.ts');
 });

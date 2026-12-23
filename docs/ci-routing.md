@@ -1,8 +1,7 @@
 # Core CI
 
 Daily PRs and pushes to `main` use [ci.yml](../.github/workflows/ci.yml):
-one Windows **Core CI** job followed by the thin **Final CI result** check.
-Draft and Ready PRs use the same checks.
+the Windows **Core CI** and **Final CI result** complete-check contexts. Draft PRs also get separately named L2 early feedback while the existing complete-check path is retained.
 
 Core runs diff whitespace checks, typecheck, lint, unit, integration, and
 build. Changes limited to root README/AGENTS/DESIGN Markdown and `docs/**/*.md`
@@ -11,14 +10,11 @@ Mixed, unknown and empty diffs run Core; there is no file registration rule.
 
 [ci-routing.cjs](../scripts/ci-routing.cjs) only determines this docs-only
 scope and checks documentation links. It compares the whole PR base to HEAD,
-including deletions and both sides of renames. Main pushes use the previous
-commit from the event; manual runs fall back to the current commit's parent.
-There is no subsystem classifier or path-to-suite database.
+including deletions and both sides of renames. PRs check the actual synthetic merge candidate against its target base. Missing/invalid baselines expand to complete verification; HEAD^ is only a diagnostic diff, never proof of prior verification. Main pushes and manual dispatches always run the full path. The local L1 entry selects related tests from the current workspace and explicit changed test files; unknown/global/deleted inputs require the full path.
 
-PR runs use concurrency group `ci-${{ github.ref }}` and cancel superseded
-runs. Running `main` checks are not cancelled by newer pushes. **Final CI
+PR runs share an event/ref concurrency group and cancel superseded runs. Main and explicit manual requests use isolated run groups. Draft/Ready transitions trigger a new run without requiring a commit. **Final CI
 result** succeeds only when Core succeeds; it remains the stable required
-branch-protection context. No Ready proof or provenance status is required.
+branch-protection context. L2 does not stand in for L3.
 
 The retired subsystem aggregators and manual Full workflow are not daily
 verification entry points. Use the commands in [package.json](../package.json)
@@ -27,6 +23,8 @@ and the [development guide](development.md) for local verification.
 Configuration checks:
 
 ```powershell
+pnpm ci:feedback # HEAD vs current workspace, optional BASE_SHA for cumulative comparison
+pnpm ci:full # explicit full local check
 node --check scripts/ci-routing.cjs
 pnpm exec vitest run tests/contract/ci-routing.test.ts
 git diff --check
