@@ -864,7 +864,7 @@ export class SeriesProductionService {
         if (digest(project) !== journal.templateSignature) throw new Error('原模板证据不再可核对。');
         return project.seriesTemplate!.spec;
       });
-    if (spec.seriesId !== original.seriesId || spec.templateId !== original.templateId || spec.versionId !== action.expectedVersionId)
+    if (!original || spec.seriesId !== original.seriesId || spec.templateId !== original.templateId || spec.versionId !== action.expectedVersionId)
       throw new Error('新版模板不属于原系列模板或所选版本已变化。');
     const ids = action.scope.kind === 'selected' ? new Set(action.scope.episodeIds) : undefined;
     if (ids && [...ids].some(id => !journal.episodes.some(row => row.episode.episodeId === id))) throw new Error('所选分集不属于原批次。');

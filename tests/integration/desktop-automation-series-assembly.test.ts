@@ -2,7 +2,7 @@ import { assemblyHandRepairFixture } from '../helpers/assemblyHandRepairFixture'
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, DesktopRehearsalOperationSchema } from '../../src/shared/desktop-automation-api';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -236,7 +236,7 @@ it('returns to the exact saved stand-in, rechecks legal files after reopen and a
   const created = await service.create(root, { name: '借手补拍' });
   const fixture = assemblyHandRepairFixture();
   const { project: source, guard: raw } = fixture;
-  const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
   const assets = await Promise.all(source.assets.map(async asset => {
     if (asset.kind !== 'image') throw Error('fixture image');
     const buffer = encodeRgbaPng({ width: asset.width, height: asset.height, data:
@@ -332,9 +332,12 @@ it('returns to the exact saved stand-in, rechecks legal files after reopen and a
     const candidate = (opened.candidates as { id: string; changed: number }[]).find(row => row.changed > 0)!;
     expect(native({ kind: 'preview', setId: opened.setId, candidateId: candidate.id, shotId: fixture.shotId }).status).toBe('previewed');
     const confirm = { kind: 'confirm', setId: opened.setId, candidateId: candidate.id, expectedRevision: initial.revision };
+    const operation = DesktopRehearsalOperationSchema.parse(planned.operation);
+    if (operation.name !== 'character.part.instance.edit' || operation.edit.kind !== 'attachment-key' ||
+        operation.edit.mode !== 'source' || !operation.edit.assemblyRepair) throw Error('Missing original hand repair guard');
     const prepared = native(confirm, { prepareRehearsalConfirmation: true });
     expect(prepared).toMatchObject({ status: 'confirmation-draft-ready', retainedDraft: {
-      assemblyHandRepair: planned.operation.edit.assemblyRepair,
+      assemblyHandRepair: operation.edit.assemblyRepair,
       artworkVersions: [{ before: { id: raw.originalAssetId }, after: { id: raw.replacementAssetId } }],
     } });
     expect(editorProjectStore.getSnapshot()).toBe(initial);

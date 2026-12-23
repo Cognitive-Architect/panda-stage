@@ -683,7 +683,7 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       }))).project;
       let submittedBake: QueueSubmission | undefined;
       const submitMany = vi.fn(async (_root: string, snapshot: TrackedProjectSnapshot, [submission]: readonly QueueSubmission[]) => {
-        if (!submission || !('scope' in submission.target)) throw new Error('Missing video bake submission');
+        if (!submission || !('scope' in submission.target) || !submission.target.scope) throw new Error('Missing video bake submission');
         submittedBake = submission;
         expect(resolveExportScope(snapshot.project, submission.target.scope).durationMs).toBe(800);
         return { deliveries: [{ ok: false as const, jobId: submission.jobId, reason: 'QUEUE_STORAGE_UNAVAILABLE' }] };
@@ -701,7 +701,8 @@ it('creates five real projects, durably retains an incomplete third, and resumes
       await bakeWorker.command({ kind: 'retarget', request: { mode: 'reprepare', jobId: bakeId,
         expectedSavedAt: bakeSource.updatedAt, operationId: randomUUID(), outputPath: path.join(parent, 'bake-only-moved.mp4') } });
       const renewed = retarget.mock.calls[0]?.[1];
-      if (!renewed || !('scope' in renewed.submission.target) || !submittedBake || !('scope' in submittedBake.target))
+      if (!renewed || !('scope' in renewed.submission.target) || !renewed.submission.target.scope ||
+          !submittedBake || !('scope' in submittedBake.target) || !submittedBake.target.scope)
         throw new Error('Expected video scope for both bake submissions');
       expect(resolveExportScope(renewed.snapshot.project, renewed.submission.target.scope).durationMs).toBe(800);
       expect(renewed.submission.target.scope).toEqual(submittedBake.target.scope);
