@@ -262,7 +262,7 @@ export type SeriesPerformanceSearchRow = {
   story?: { start: number; end: number };
   source?: { currentSavedAt: string; shotName: string; actorName: string; layerName: string; characterId: string; actionName: string;
     identities: { identityId: string; label: string }[];
-    expressionEventCount: number; startMs: number; endMs: number; dialogueEvidence?: { text: string; startMs: number; endMs: number }[]; borrowOccurrence?: z.infer<typeof performanceLocator>;
+    expressionEventCount: number; startMs: number; endMs: number; dialogueEvidence?: { text: string; startMs: number; endMs: number }[]; dialogueEvidenceOmitted?: number; borrowOccurrence?: z.infer<typeof performanceLocator>;
     context?: { manualCameraAtStart: { centerX: number; centerY: number; zoom: number; rotationDeg?: number };
       authoredAudio: { clipId: string; name: string; role: string; muted: boolean }[];
       occurrence: z.infer<typeof performanceLocator> }; };

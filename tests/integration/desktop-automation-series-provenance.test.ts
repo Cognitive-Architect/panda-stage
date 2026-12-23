@@ -1140,3 +1140,48 @@ it('does not treat a legacy dependency without an approved content digest as an 
     expect(await readFile(projectFile)).toEqual(originalJson);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('searches every fully authorized dialogue in a saved range and retains late joint matches within the bounded evidence page', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-late-dialogue-'));
+  try {
+    const projects = new ProjectService(), root = path.join(folder, 'source.pandastage'), targetRoot = path.join(folder, 'target.pandastage');
+    const { actionId, event, staged } = await stagePerformance(projects, root);
+    const target = await projects.create(targetRoot, { name: '接收分集' });
+    const shot = staged.shots[0]!;
+    const line = (text: string, startMs: number, endMs: number) => ({ id: randomUUID(), text, startMs, endMs,
+      speakerType: 'narrator' as const, subtitleStyleId: shot.defaultSubtitleStyleId });
+    const dialogues = [line('不可泄露的半句之前', 95, 105),
+      ...Array.from({ length: 24 }, (_, index) => line('共有证据甲' + index, 110 + index * 7, 115 + index * 7)),
+      line('唯一深处台词乙', 300, 308), line('另一个晚到的台词乙', 310, 318),
+      line('不可泄露的半句之后', 390, 410)];
+    await projects.save(root, ProjectSchema.parse({ ...staged, shots: [{ ...shot, dialogues }] }));
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app') });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    await data({ action: 'link-episode', episode: { episodeId: 'source', projectRoot: root, projectId: staged.id, productionOrder: 1,
+      label: '原分集', story: { start: 0, end: 1000 } } });
+    await data({ action: 'link-episode', episode: { episodeId: 'target', projectRoot: targetRoot, projectId: target.project.id, productionOrder: 2,
+      label: '新分集', story: { start: 1000, end: 2000 } } });
+    const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 400 };
+    await data({ action: 'save-resource', resource: { id: 'dialogue-range', episodeId: 'source', kind: 'character-action', resourceId: actionId,
+      status: 'unused-candidate', recordedBy: 'Editor', suitability: '开门', selection } });
+    const review = await data({ action: 'review-performance', resourceRecordId: 'dialogue-range' });
+    await data({ action: 'approve-resource', resourceRecordId: 'dialogue-range', expectedDefinitionHash: String(review.definitionHash),
+      expectedPerformanceHash: String(review.performanceHash), expectedSceneContextHash: String(review.sceneContextHash),
+      approval: { scope: { kind: 'series' }, director: 'Director', note: '导演理由丙', performance: { ...selection,
+        reasonAuthor: 'Director', purpose: '开门', conditions: '正常', comparisonId: 'scope', usage: 'example' } } });
+    const sourceJson = await readFile(path.join(root, 'project.json'));
+    const result = await data({ action: 'search-performances', episodeId: 'target', terms: ['共有证据甲', '唯一深处台词乙', '导演理由丙'] });
+    const rows = result.rows as SeriesPerformanceSearchRow[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ reason: '导演理由丙', source: { dialogueEvidenceOmitted: 2,
+      dialogueEvidence: expect.arrayContaining([{ text: '唯一深处台词乙', startMs: 300, endMs: 308 }]) } });
+    expect(rows[0]!.source?.dialogueEvidence).toHaveLength(24);
+    expect(JSON.stringify(rows)).not.toContain('不可泄露的半句');
+    expect(await data({ action: 'search-performances', episodeId: 'target', terms: ['不可泄露的半句'] })).toMatchObject({ rows: [] });
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(sourceJson);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

@@ -139,6 +139,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
               ...(row.performanceUsage === 'counterexample' && { counterexampleIntent: newIntent.trim() })})}>仅借动作（保留现时衣服）</Button>
           </div>}
           {source.dialogueEvidence?.map((line,index)=><p key={index}>台词 {line.startMs}–{line.endMs}ms：{line.text}</p>)}
+          {!!source.dialogueEvidenceOmitted && <p>另有 {source.dialogueEvidenceOmitted} 条完整获准台词已参与检索，本次仅列有界证据。</p>}
           <p>区间内本角色有 {source.expressionEventCount} 个表情事件。</p>
           {context ? <>
             <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；

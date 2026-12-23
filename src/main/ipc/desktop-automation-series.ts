@@ -1499,7 +1499,8 @@ export function createDesktopAutomationSeries(options: {
     if (!target || (await verify(target)).status !== 'verified') return reject('请选择可核对的已关联分集。');
     const fold = (text: string) => text.normalize('NFKC').toLowerCase();
     const terms = command.terms.map(fold);
-    const matches = (labels: string[]) => terms.every(term => labels.some(value => fold(value).includes(term)));
+    const matches = (labels: string[], dialogueTerms: ReadonlySet<string>) =>
+      terms.every(term => dialogueTerms.has(term) || labels.some(value => fold(value).includes(term)));
     const byEpisode = new Map(inSeries.episodes.map(episode => [episode.episodeId, episode]));
     const authorized = inSeries.resources.flatMap(resource => {
       const episode = byEpisode.get(resource.episodeId);
@@ -1536,6 +1537,7 @@ export function createDesktopAutomationSeries(options: {
           scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const,
           ...(range.usage === 'counterexample' && { performanceUsage: 'counterexample' as const }) };
         const labels = [episode.label];
+        const dialogueTerms = new Set<string>();
         let status: SeriesPerformanceSearchRow['status'] = verified.status;
         let source: SeriesPerformanceSearchRow['source'];
         if (verified.status === 'verified' && 'project' in verified) {
@@ -1563,10 +1565,31 @@ export function createDesktopAutomationSeries(options: {
             if (approval.sceneContextHash && approval.sceneContextHash === approvedSceneEvidence(project, shot, verified.version)) {
               // A partially overlapping line has no verified word-to-frame map.
               // Do not disclose its whole text as if all words lay inside the approved interval.
-              const dialogueEvidence = shot.dialogues.filter(line => line.startMs >= startMs && line.endMs <= endMs)
-                .slice(0, 24).map(line => ({ text: line.text, startMs: line.startMs, endMs: line.endMs }));
-              source.dialogueEvidence = dialogueEvidence;
-              labels.push(...dialogueEvidence.map(line => line.text));
+              const lines = shot.dialogues.filter(line => line.startMs >= startMs && line.endMs <= endMs);
+              // Match the entire permitted interval independently of the
+              // response cap. Reserve a representative for every matched term
+              // before filling the page, so a frequent earlier term cannot
+              // crowd out the unique later line that made this query match.
+              const representatives = new Map<string, number>();
+              const matching: number[] = [], pageLimit = 24;
+              for (const [index, line] of lines.entries()) {
+                const folded = fold(line.text);
+                const found = terms.filter(term => folded.includes(term));
+                if (!found.length) continue;
+                if (matching.length < pageLimit) matching.push(index);
+                for (const term of found) {
+                  dialogueTerms.add(term);
+                  if (!representatives.has(term)) representatives.set(term, index);
+                }
+              }
+              const selected = new Set(representatives.values());
+              for (const index of matching) if (selected.size < pageLimit) selected.add(index);
+              for (let index = 0; index < lines.length && selected.size < pageLimit; index++) selected.add(index);
+              source.dialogueEvidence = [...selected].map(index => {
+                const line = lines[index]!;
+                return { text: line.text, startMs: line.startMs, endMs: line.endMs };
+              });
+              if (lines.length > selected.size) source.dialogueEvidenceOmitted = lines.length - selected.size;
               source.context = { manualCameraAtStart: evaluateManualCamera(shot, startMs),
                 authoredAudio: shot.audioClips.filter(clip => clip.startMs < endMs && clip.endMs > startMs).slice(0, 12)
                   .map(clip => ({ clipId: clip.id, name: clip.name, role: clip.role, muted: !!clip.muted || clip.volume === 0 })),
@@ -1583,7 +1606,7 @@ export function createDesktopAutomationSeries(options: {
         const reason = (status === 'verified' ? approval.note :
           range.usage === 'counterexample' && approval.retainCounterexampleEvidence ? approval.note : retainablePerformanceNote(approval)) ?? '';
         if (status !== 'verified' && !reason) continue;
-        if (!matches([...labels, purpose, reason, conditions])) continue;
+        if (!matches([...labels, purpose, reason, conditions], dialogueTerms)) continue;
         if (found++ < offset) continue;
         if (rows.length >= pageSize) return finish(offset + pageSize);
         shown.push({ seriesId: inSeries.id, work: target, episode, resource,
