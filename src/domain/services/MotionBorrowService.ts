@@ -491,7 +491,7 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
 
     const newXKeys: NumericKeyframe[] = [];
     const newYKeys: NumericKeyframe[] = [];
-    const nextReceiptPoints: typeof receipt.points = [];
+    const nextReceiptPoints: NonNullable<Layer['motionBorrowReceipt']>['points'] = [];
 
     for (let idx = 0; idx < samples.length; idx++) {
       const sample = samples[idx]!;
