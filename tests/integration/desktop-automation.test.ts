@@ -82,18 +82,25 @@ it('discovers a live session and describes real commands without a project or re
     });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
-      total: 8, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
+      total: 9, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
     } });
     expect(filtered.data).not.toHaveProperty('cliFlaBatch');
     const remaining = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: filtered.data.nextOffset }));
-    expect(remaining).toMatchObject({ ok: true, data: { total: 8, nextOffset: null } });
+    expect(remaining).toMatchObject({ ok: true, data: { total: 9, nextOffset: 8 } });
     expect(remaining.data.commands).toHaveLength(7);
-    const scriptCommands = [...filtered.data.commands, ...remaining.data.commands];
+    const last = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 7, offset: remaining.data.nextOffset }));
+    expect(last).toMatchObject({ ok: true, data: { total: 9, nextOffset: null } });
+    expect(last.data.commands).toHaveLength(1);
+    const scriptCommands = [...filtered.data.commands, ...remaining.data.commands, ...last.data.commands];
     expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
       'script.apply', 'script.plan', 'script.rework.list', 'script.rework.withdraw',
       'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.preferences.save', 'script.style.save',
     ]);
     expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
+    expect(scriptCommands).toContainEqual({
+      name: 'script.rule-upgrade.apply', category: 'edit', requiresProject: true, requiresEditor: true,
+      registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
+    });
     const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));
     expect(planning).toMatchObject({ ok: true, data: { total: 1, commands: [{ name: 'script.plan' }] } });
     for (const name of ['project.create', 'batch', 'script.apply']) {
