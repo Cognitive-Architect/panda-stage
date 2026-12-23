@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { productionExportSourceDigest } from './desktop-automation-production-recovery';
 import type { Project } from '../../domain';
 import type { ProductionCheck } from '../../shared/export-production-check';
 import type { ExportCacheAction } from '../../shared/export-cache';
@@ -19,6 +20,7 @@ type Job = {
   instanceId: number;
   revision: number;
   signature: string;
+  productionSourceDigest?: string;
   phase: 'preparing' | 'prepared' | 'starting' | 'running' | 'copying' | 'completed' | 'failed' | 'cancelled';
   candidate?: FrozenReceipt;
   estimate?: ExportReuseEstimate;
@@ -201,6 +203,19 @@ export function createDesktopExportJobs(
       return { ok: false, code: 'UNAVAILABLE', message: 'Export cache unavailable or busy.' };
     },
     whenCopySettled: (jobId: string) => jobs.get(jobId)?.copySettlement,
+    productionExportSource: (jobId: string) => {
+      const job = jobs.get(jobId);
+      if (!job?.productionSourceDigest || !job.candidate) return;
+      return { projectId: job.projectId, instanceId: job.instanceId, revision: job.revision, sourceDigest: job.productionSourceDigest };
+    },
+    productionExportIdentity: (jobId: string) => {
+      const job = jobs.get(jobId);
+      const native = job?.nativeJobId ? exporter.getJob(job.nativeJobId) : undefined;
+      const identity = native?.status === 'completed' ? native.publishedFileIdentity?.split(':') : undefined;
+      if (!identity || identity.length !== 5) return;
+      const [device, inode, size, mtime, ctime] = identity;
+      return { size: size!, mtime: mtime!, ctime: ctime!, inode: inode!, device: device! };
+    },
     whenPrepared: (jobId: string) => jobs.get(jobId)?.prepareSettlement,
     async whenExportSettled(jobId: string) {
       const job = jobs.get(jobId);
@@ -227,7 +242,8 @@ export function createDesktopExportJobs(
       }
       return ok({ ...describe(job), accepted });
     },
-    request(command: Exclude<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>, projectRoot: string): DesktopAutomationResult {
+    request(command: Exclude<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>, projectRoot: string,
+      captureProductionExport = false): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
       if (command.name === 'export.start' || command.name === 'export.mode') {
         if (!existing || existing.projectId !== command.session.projectId ||
@@ -263,7 +279,8 @@ export function createDesktopExportJobs(
         return { ok: false, code: 'INVALID_REQUEST', message: 'Select a consistent image format; sprite sheets require transparent frames.' };
       }
       const job: Job = { id: command.jobId, projectId: command.session.projectId, instanceId: command.session.instanceId,
-        revision: snapshot.revision, phase: 'preparing', signature: JSON.stringify(command) };
+        revision: snapshot.revision, phase: 'preparing', signature: JSON.stringify(command),
+        ...(captureProductionExport && command.name === 'export.prepare' && { productionSourceDigest: productionExportSourceDigest(snapshot.project) }) };
       jobs.set(job.id, job);
       for (const [id, older] of jobs) {
         if (jobs.size <= 32) break;

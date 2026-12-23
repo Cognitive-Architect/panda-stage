@@ -25,7 +25,8 @@ const Proof = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('shots'), ids: z.array(z.uuid()).min(1).max(64) }),
   z.strictObject({ kind: z.literal('copy'), root: z.string(), projectId: z.uuid(), jobId: z.uuid(),
     identity: FileIdentity, contentDigest: z.string().regex(/^[0-9a-f]{64}$/u) }),
-  z.strictObject({ kind: z.literal('export'), file: z.string(), identity: FileIdentity, jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('export'), file: z.string(), identity: FileIdentity, jobId: z.uuid(),
+    sourceDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(), nativeJobId: z.uuid().optional() }),
 ]);
 export type ProductionRecoveryProof = z.infer<typeof Proof>;
 const UnitId = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
@@ -49,7 +50,10 @@ const journalSchema = z.strictObject({
     step: Step.optional(), proof: Proof.optional(), takeOwner: z.uuid().nullable().optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
     original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional(),
     directorDispatch: z.strictObject({ sessionId: z.uuid(), instanceId: z.int().nonnegative(),
-      beforeRevision: z.int().nonnegative() }).optional() })).min(1).max(32),
+      beforeRevision: z.int().nonnegative() }).optional(),
+    exportDispatch: z.strictObject({ sessionId: z.uuid(), instanceId: z.int().nonnegative(),
+      revision: z.int().nonnegative(), sourceDigest: z.string().regex(/^[0-9a-f]{64}$/u) }).optional(),
+  })).min(1).max(32),
 }).refine(({ plan, units }) => typeof plan !== 'string' && plan.units.length === units.length &&
   new Set(units.map(row => row.id)).size === units.length && units.every((row, index) =>
     plan.units[index]?.id === row.id && (!row.step || row.step.id === row.id)), 'Production checkpoint does not match its original unit plan.');
@@ -115,6 +119,7 @@ export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Proj
 }
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
+export const productionExportSourceDigest = (project: Project) => digest(project);
 
 /** A proved no-op still depends on the selected result being durable. */
 export function productionDirectorNoChangeProof(evidence: unknown, revision: DirectorUnitRevision): ProductionRecoveryProof | undefined {
@@ -219,11 +224,19 @@ export async function verifyProductionRecoveryProof(proof: ProductionRecoveryPro
         return current.root === proof.root && current.contentDigest === proof.contentDigest &&
           digest(current.identity) === digest(proof.identity);
       }
-      case 'export': return digest(await productionOutputIdentity(proof.file)) === digest(proof.identity);
+      case 'export': return (await productionExportEvidence(proof, project)) === 'verified-file';
     }
   } catch {
     return false; // Missing evidence cannot make one of the writes eligible to replay.
   }
+}
+
+async function productionExportEvidence(proof: Extract<ProductionRecoveryProof, { kind: 'export' }>, project: Project) {
+  const file = await productionOutputIdentity(proof.file).catch(() => undefined);
+  if (!file || Object.entries(file).some(([key, value]) => proof.identity[key as keyof typeof file] !== value))
+    return 'file-unavailable' as const;
+  return proof.sourceDigest === productionExportSourceDigest(project)
+    ? 'verified-file' as const : 'historical-file' as const;
 }
 
 type DependencyReceipt = Pick<ProductionRecoveryStep, 'status' | 'shotAliases' | 'slotAliases'> &
@@ -271,6 +284,30 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
     // unit settled. Recover that exact proof, never a matching saved value by
     // itself, if interruption left the original dispatch without a final stamp.
     const originalRows = await Promise.all(journal.units.map(async row => {
+      const unit = plan.find(item => item.id === row.id);
+      const exportProof = row.proof?.kind === 'export' ? row.proof : undefined;
+      const exportDispatch = row.exportDispatch;
+      // The formal job may have published and recorded its evidence before
+      // the enclosing unit's final stamp. Only the original recorded job,
+      // destination and captured version can recover that result.
+      if (exportProof?.sourceDigest) {
+        const key = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+        const destination = unit && 'exportMedia' in unit ? unit.exportMedia.outputPath : undefined;
+        const match = destination && (key(exportProof.file) === key(destination) ||
+          await Promise.all([realpath(exportProof.file), realpath(destination)])
+            .then(([a, b]) => key(a) === key(b), () => false));
+        if (!match || !exportProof.nativeJobId || !exportDispatch || exportProof.jobId !== row.original?.jobId ||
+            exportProof.sourceDigest !== exportDispatch.sourceDigest ||
+            (row.state === 'settled' && (row.step?.exportJobId !== exportProof.jobId || row.step.revision !== exportDispatch.revision))) {
+          return { ...row, state: 'unknown' as const, proof: undefined };
+        }
+        if (row.state === 'in-flight' || row.state === 'unknown' || row.state === 'cancelled') {
+          const step: ProductionRecoveryStep = { id: row.id, status: 'succeeded',
+            revision: exportDispatch.revision, exportJobId: exportProof.jobId };
+          return { ...row, state: 'settled' as const, proof: exportProof, step };
+        }
+      }
+
       const revision = revisions.get(row.id);
       const reviewId = row.original?.requestId;
       const dispatch = row.directorDispatch;
@@ -340,8 +377,10 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       const ownerMatches = !revision || row.takeOwner === productionRevisionTakeOwner(project, revision);
       const proofProject = revision && row.state === 'settled' && (row.proof?.kind === 'director' || row.proof?.kind === 'director-no-change' || row.proof?.kind === 'director-root-no-change') && ownerMatches
         ? await withoutVerifiedWrites(revision, id => dependencies.get(id)?.has(row.id) === true) : project;
+      const exportEvidence = row.proof?.kind === 'export' ? await productionExportEvidence(row.proof, project) : undefined;
       const verified = row.state === 'settled' && row.step && row.proof && ownerMatches && proofProject &&
-        recoveryAliasesExist(row.step, project) && await verifyProductionRecoveryProof(row.proof, proofProject, receipt, revision);
+        recoveryAliasesExist(row.step, project) && (exportEvidence ? exportEvidence === 'verified-file'
+          : await verifyProductionRecoveryProof(row.proof, proofProject, receipt, revision));
       // Only records validated by the original native writer are ever seeded.
       const prior = row.step;
       const state = verified ? 'verified' as const : row.state === 'settled' || row.state === 'in-flight' ? 'unknown' as const : row.state;
@@ -351,6 +390,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
       const output = row.proof?.kind === 'copy' ? { kind: 'copy', projectRoot: row.proof.root, jobId: row.proof.jobId }
         : row.proof?.kind === 'export' ? { kind: 'export', outputPath: row.proof.file, jobId: row.proof.jobId } : undefined;
       return { id: row.id, state, ...(verified && prior ? { step: prior, ...(output ? { output } : {}) } : {}),
+        ...(exportEvidence && { exportEvidence }),
         ...(row.original ? { original: row.original } : {}) };
 
     }));

@@ -229,6 +229,7 @@ const SeriesCutReview = z.strictObject({ episodes: z.array(z.strictObject({
     units: z.array(z.strictObject({ id: z.string(), state: z.enum(['verified', 'unknown', 'pending', 'failed', 'cancelled']),
       shotIds: z.array(z.uuid()).optional(), jobId: z.uuid().optional(),
       blockedBy: ProductionRecoveryBlockerSchema.optional(), conflict: ProductionRecoveryConflictSchema.optional(),
+      exportEvidence: z.enum(['verified-file', 'historical-file', 'file-unavailable']).optional(),
     })), eligible: z.array(z.string()), conditional: z.array(z.string()).optional() })),
 });
 export type SeriesCutReview = z.infer<typeof SeriesCutReview>;

@@ -177,6 +177,8 @@ export interface ExportJobRecord {
   originalError?: string | null;
   cleanupError?: string | null;
   outputPath?: string;
+  /** Internal identity captured at native publication, never a later path lookup. */
+  publishedFileIdentity?: string;
   incomplete?: boolean;
   diagnostics?: string[];
   deliveryWarnings?: string[];
@@ -2354,6 +2356,7 @@ export class ExportService {
       active.acceptsCancellation = false;
       this.emit(record);
       await assertOutputTargetUnchanged();
+      const stagedIdentity = await deliveryIdentity(finalOutputStagingPath);
       if (canReplace && targetIdentity) {
         const warning = await this.fileSystem.commitFormalOutputReplacement!(
           finalOutputStagingPath, resolvedOutputPath, targetIdentity,
@@ -2363,6 +2366,13 @@ export class ExportService {
         await this.fileSystem.commitFormalOutputNoReplace(finalOutputStagingPath, resolvedOutputPath);
       }
       finalOutputStagingPath = null;
+      const publishedIdentity = await deliveryIdentity(resolvedOutputPath);
+      // Linking/unlinking changes ctime. All other pinned metadata must match
+      // the actual staged movie before we can identify the published bytes.
+      if (stagedIdentity && publishedIdentity &&
+          stagedIdentity.split(':').slice(0, 4).join(':') === publishedIdentity.split(':').slice(0, 4).join(':')) {
+        record.publishedFileIdentity = publishedIdentity;
+      }
       // The output was decoded and published. Keep receipts in this session only.
       if (!restoredEdition && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;

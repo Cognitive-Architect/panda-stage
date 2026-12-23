@@ -812,6 +812,7 @@ export class SeriesProductionService {
               ...('step' in row && { shotIds: row.step?.shotIds }),
               ...(row.blockedBy && { blockedBy: row.blockedBy }),
               ...('conflict' in row && { conflict: row.conflict }),
+              ...('exportEvidence' in row && { exportEvidence: row.exportEvidence }),
               jobId: ('original' in row ? row.original?.jobId : undefined) ?? ('output' in row ? row.output?.jobId : undefined),
             })) };
         } catch { return unknown; }

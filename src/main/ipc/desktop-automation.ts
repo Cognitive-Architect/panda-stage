@@ -350,7 +350,8 @@ export async function startDesktopAutomation(options: {
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>>;
-  exportJobs?: ReturnType<typeof createDesktopExportJobs>;
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity'> &
+    Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   idleRenderer?: import('../services/IdleRenderService').IdleRenderService;
@@ -888,8 +889,11 @@ export async function startDesktopAutomation(options: {
         try { proof = await productionCopyProof(copy.data.projectRoot, copy.data.projectId, step.copyJobId); }
         catch { /* No exact saved copy evidence. Never replay the unit. */ }
       } else if ('exportMedia' in unit && output.success && step.exportJobId) {
-        try { proof = { kind: 'export', file: output.data.outputPath, identity: await productionOutputIdentity(output.data.outputPath), jobId: step.exportJobId }; }
-        catch { /* No exact output evidence. Never replay the unit. */ }
+        // The native job has already stored its original verified result
+        // below, before this enclosing unit settlement.
+        const original = row.proof;
+        if (original?.kind === 'export' && original.jobId === step.exportJobId && original.file === output.data.outputPath)
+          proof = original;
       } else if ('revise' in unit || 'script' in unit) {
         if (result.data.changed === false) proof = 'revise' in unit
           ? productionDirectorNoChangeProof(result.data.revisionEvidence, unit.revise) : { kind: 'no-change' };
@@ -1112,7 +1116,7 @@ export async function startDesktopAutomation(options: {
             }
             if (!scope.ok) { onOutcome(scope); return; }
             const requested = jobs.request({ name: 'export.prepare', session: job.session, expectedRevision: revision,
-              jobId, ...unit.exportMedia }, scope.root);
+              jobId, ...unit.exportMedia }, scope.root, Boolean(job.recovery));
             if (!requested.ok) {
               onOutcome(requested.code === 'STALE_SESSION' || requested.code === 'REVISION_CONFLICT'
                 ? requested : failure('COMMAND_FAILED', requested.message));
@@ -1142,22 +1146,68 @@ export async function startDesktopAutomation(options: {
                 // Only the original formal job can prove delivery of this output.
                 const proof = job.write = { kind: 'export', unit: productionReceiptSpec(unit), jobId, revision,
                   destination: unit.exportMedia.outputPath, format: unit.exportMedia.target.format } as const;
-                const start = jobs.request({ name: 'export.start', session: job.session, jobId }, confirmed.root);
-                if (!start.ok) {
-                  jobs.inspect({ name: 'job.cancel', jobId });
-                  release(); onOutcome(failure('COMMAND_FAILED', start.message)); return;
-                }
-                void jobs.whenExportSettled(jobId).then(() => {
-                  release();
-                  const result = jobs.inspect({ name: 'job.status', jobId });
-                  if (result.ok && matches(result.data) && result.data.status === 'cancelled' && job.cancelRequested &&
-                      !result.data.incomplete && !result.data.recoveryPath && !result.data.cleanupError) {
-                    step.status = 'cancelled'; stop(index + 1); return;
+                const runExport = async () => {
+                  const journal = job.recovery;
+                  if (journal && row) {
+                    const source = jobs.productionExportSource?.(jobId);
+                    if (source?.projectId === job.session.projectId && source.instanceId === job.session.instanceId && source.revision === revision) {
+                      row.exportDispatch = { sessionId: job.session.sessionId, instanceId: job.session.instanceId,
+                        revision, sourceDigest: source.sourceDigest };
+                    }
+                    await recoveryStore.write(journal);
+                    if (job.cancelRequested) {
+                      jobs.inspect({ name: 'job.cancel', jobId });
+                      release(); step.status = 'cancelled'; stop(index + 1); return;
+                    }
+                    const current = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+                      readObservationScope(target, job.session, revision, resolve));
+                    if (!current.ok || !sameDeliveryDestination(current.root, confirmed.root) || job.cancelRequested) {
+                      jobs.inspect({ name: 'job.cancel', jobId });
+                      release();
+                      if (job.cancelRequested) { step.status = 'cancelled'; stop(index + 1); }
+                      else onOutcome(!current.ok ? current : failure('REVISION_CONFLICT', 'The original Project changed before export.'));
+                      return;
+                    }
                   }
-                  const settled = readFormalOutput(proof, job, result);
-                  if (settled) onOutcome(settled);
-                  else unknown();
-                }, () => { release(); unknown(); });
+                  const start = jobs.request({ name: 'export.start', session: job.session, jobId }, confirmed.root);
+                  if (!start.ok) {
+                    jobs.inspect({ name: 'job.cancel', jobId });
+                    release(); onOutcome(failure('COMMAND_FAILED', start.message)); return;
+                  }
+                  void jobs.whenExportSettled(jobId).then(async () => {
+                    release();
+                    const result = jobs.inspect({ name: 'job.status', jobId });
+                    if (result.ok && matches(result.data) && result.data.status === 'cancelled' && job.cancelRequested &&
+                        !result.data.incomplete && !result.data.recoveryPath && !result.data.cleanupError) {
+                      step.status = 'cancelled'; stop(index + 1); return;
+                    }
+                    const settled = readFormalOutput(proof, job, result);
+                    if (settled?.ok && journal && row?.exportDispatch) {
+                      const output = ProductionMediaDelivery.safeParse(settled.data.output);
+                      if (output.success && output.data.verification === 'formal-media-probe') {
+                        try {
+                          const identity = jobs.productionExportIdentity?.(jobId);
+                          const current = await productionOutputIdentity(output.data.outputPath);
+                          if (!identity || Object.entries(identity).some(([key, value]) => current[key as keyof typeof current] !== value))
+                            throw Error('Native export publication identity unavailable or changed.');
+                          row.proof = { kind: 'export', jobId, file: output.data.outputPath, identity,
+                            sourceDigest: row.exportDispatch.sourceDigest, nativeJobId: output.data.nativeJobId };
+                          // Keep the row in-flight until the enclosing unit
+                          // settles. Losing its receipt cannot lose this proof.
+                          await recoveryStore.write(journal);
+                        } catch {
+                          row.proof = undefined;
+                        }
+                      }
+                    }
+                    if (settled) onOutcome(settled);
+                    else unknown();
+                  }, () => { release(); unknown(); });
+                };
+                void runExport().catch(() => {
+                  jobs.inspect({ name: 'job.cancel', jobId });
+                  release(); unknown();
+                });
               });
             }, () => { release(); onOutcome(failure('COMMAND_FAILED', 'Formal export preparation failed.')); });
           });
