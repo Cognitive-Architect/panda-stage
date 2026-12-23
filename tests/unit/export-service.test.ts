@@ -73,6 +73,7 @@ class MemoryFileSystem implements FrameFileSystem {
   cleanupFailure: Error | null = null;
   projectDirectories: string[] = [];
   writeGate: Promise<void> | null = null;
+  onWriteStarted: ((inFlight: number) => void) | null = null;
   readonly finalFiles = new Map<string, string>();
   readonly stagingFiles = new Map<string, string>();
   readonly finalOutputEvents: string[] = [];
@@ -94,8 +95,10 @@ class MemoryFileSystem implements FrameFileSystem {
   async writeFrame(directory: string, fileName: string, bytes: Uint8Array) {
     this.inFlight += 1;
     this.peakInFlight = Math.max(this.peakInFlight, this.inFlight);
+    this.onWriteStarted?.(this.inFlight);
     if (this.writeGate) await this.writeGate;
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    // Keep the asynchronous write boundary; explicit gates model real contention.
+    await Promise.resolve();
     this.inFlight -= 1;
     if (fileName === this.failAtFile) {
       throw new Error(`simulated write failure: ${fileName}`);
@@ -1188,6 +1191,11 @@ describe('ExportService', () => {
   ])('exports %i ms with %i unique frames and bounded writes', async (durationMs, count) => {
     const renderer = new MemoryRenderer();
     const fileSystem = new MemoryFileSystem();
+    // This case deliberately keeps writes outstanding across a macrotask so
+    // removing the production concurrency cap would increase the measured peak.
+    fileSystem.onWriteStarted = () => {
+      fileSystem.writeGate = new Promise<void>((resolve) => setImmediate(resolve));
+    };
     const service = new ExportService(renderer, fileSystem);
 
     const result = await service.runProbe({ durationMs, fps: 24 });
@@ -1199,8 +1207,8 @@ describe('ExportService', () => {
     expect(new Set(files).size).toBe(count);
     expect(files[0]).toBe('frame_000000.png');
     expect(files.at(-1)).toBe(`frame_${String(count - 1).padStart(6, '0')}.png`);
-    expect(fileSystem.peakInFlight).toBeLessThanOrEqual(3);
-    expect(result.peakPendingWrites).toBeLessThanOrEqual(3);
+    expect(fileSystem.peakInFlight).toBe(3);
+    expect(result.peakPendingWrites).toBe(3);
   });
 
   it('rejects a duplicate concurrent job with the active Job ID', async () => {
@@ -1983,11 +1991,12 @@ describe('ExportService', () => {
     });
     const renderer = new MemoryRenderer();
     const service = new ExportService(renderer, fileSystem);
+    const writesInFlight = new Promise<void>((resolve) => {
+      fileSystem.onWriteStarted = (count) => { if (count === 3) resolve(); };
+    });
     const running = service.runProbe({ durationMs: 3_000, fps: 24 });
 
-    while (fileSystem.inFlight < 3) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
+    await Promise.race([writesInFlight, running.then(() => { throw Error('Probe completed before the in-flight write boundary'); })]);
     const jobId = service.getActiveJobId();
     expect(jobId).not.toBeNull();
     expect(service.cancelActiveJob()).toBe(true);

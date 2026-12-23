@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { ProjectSchema, ShotSchema } from '../domain';
+import { ProjectSchema } from '../domain/models/project';
+import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
