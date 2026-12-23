@@ -12,7 +12,7 @@ import type { ProductionCheck } from '../../shared/export-production-check';
 import { Button, IconButton, PanelSurface } from '../ui';
 import type { ExportJobPhase, ExportJobUpdate } from '../../shared/export-types';
 import type { ExportPreparationCameraMode, PngSequenceOptions } from '../../shared/export-preparation-types';
-import { ExportRecoveryRanges, exportFrameRange, segmentRedrawLabels } from './ExportRecoveryRanges';
+import { ExportRecoveryRanges, RasterDecisionList, exportFrameRange, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { shouldShowExportFrameProgress } from './exportTaskState';
 
 export type ExportTaskStatus =
@@ -37,6 +37,7 @@ export interface ExportTaskState {
   status: ExportTaskStatus;
   drawing?: ExportJobUpdate['drawing'];
   segmentRecoveryRanges?: ExportJobUpdate['segmentRecoveryRanges'];
+  rasterDecisions?: ExportJobUpdate['rasterDecisions'];
   attemptId?: string;
   jobId?: string;
   snapshotId?: string;
@@ -297,6 +298,7 @@ export function ExportTaskSurface({
 
         {report && <ProductionSummary report={report} />}
         {isCompleted && !!task.segmentRecoveryRanges?.length && <ExportRecoveryRanges ranges={task.segmentRecoveryRanges} />}
+        {isCompleted && task.rasterDecisions && <details className="export-task-message"><summary>画格复用与重绘原因</summary><RasterDecisionList decisions={task.rasterDecisions} /></details>}
         {issues.length > 0 ? (
           <ul className="export-task-issues">
             {issues.map((issue, index) => (

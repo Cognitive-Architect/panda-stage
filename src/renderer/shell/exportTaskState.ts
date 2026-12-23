@@ -129,6 +129,7 @@ export function applyExportJobUpdate(
     totalFrames: update.totalFrames,
     ...(update.outputPath ? { outputPath: update.outputPath, incomplete: update.incomplete } : {}),
     issues: completionIssues.length ? completionIssues : current.issues,
+    ...(update.status === 'completed' && update.rasterDecisions ? { rasterDecisions: update.rasterDecisions } : {}),
     ...(update.status === 'completed' && update.segmentRecoveryRanges ? { segmentRecoveryRanges: update.segmentRecoveryRanges } : {}),
     ...(update.status === 'failed' && update.recoveryPath ? { recoveryPath: update.recoveryPath } : {}),
     message:

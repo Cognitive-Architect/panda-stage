@@ -16,13 +16,15 @@ import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { ExportJobUpdateSchema, type ExportJobUpdate, type ExportLoadFormalRequest } from '../../src/shared/export-types';
-import { buildProject } from '../unit/domain/testProject';
+import { deliveryPicture } from '../../src/shared/export-delivery';
+import { buildProject, IDS } from '../unit/domain/testProject';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 
 const run = promisify(execFile);
 const onWindows = process.platform === 'win32';
 
-it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and safely recovers (target kbps: %s)', async (videoBitrateKbps) => {
+it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses valid pictures and safely recovers (target kbps: %s)', async (target) => {
+  const videoBitrateKbps = target === 'tail' ? undefined : target;
   const root = await mkdtemp(path.join(tmpdir(), 'panda-closed-gop-'));
   vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
   try {
@@ -93,14 +95,15 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
         const shot = loaded.project.shots.find(shot => shot.id === request.shotId);
         const changedTexture = shot?.id === shots[1]!.id && loaded.media.some(item => item.assetId === exclusiveId &&
           !Buffer.from(item.bytes).equals(Buffer.from(keyImage)));
-        return { ...request, width, height, pngBytes: pixelFrame(request.frameIndex,
-          shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) };
+        return { ...request, width, height, pngBytes: pixelFrame(target === 'tail' ? shots.findIndex(row => row.id === shot?.id) * 48 : request.frameIndex,
+          (shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) ||
+          (shot?.id === shots[2]!.id && (shot.layers[1]!.x !== shots[2]!.layers[1]!.x || shot.dialogues.some(line => !line.subtitleHidden)))) };
       },
       cancelJob: () => true,
     };
     const startSession = () => new ExportService(renderer, fs, adapter, new ExportVisualIntermediate(mediaRoot, 'raster-a'));
     const firstSession = startSession();
-    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target = videoBitrateKbps,
+    const deliver = async (name: string, doc: typeof project, replaceTexture = false, target: number | undefined = videoBitrateKbps,
       service = startSession()) => {
       const outputPath = path.join(root, name + '.mp4');
       captures = [];
@@ -127,6 +130,36 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
       Array.from({ length: 3 }, () => videoBitrateKbps),
     );
     expect(probeVideo.mock.calls.at(-1)?.[2]).toBeUndefined();
+    if (target === 'tail') {
+      const baseline = await deliver('edited-baseline', edited);
+      const decoded = async (file: string) =>
+        (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-map', '0:a:0', '-f', 'framemd5', '-'], { timeout: 6000 })).stdout;
+      const baselinePixels = await decoded(baseline.outputPath);
+      const captioned = ProjectSchema.parse({ ...edited, shots: edited.shots.map((shot, i) => i !== 2 ? shot : {
+        ...shot, dialogues: [{ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+          text: '片尾字幕', startMs: 0, endMs: 500, subtitleStyleId: IDS.subtitle }],
+      }) });
+      const captionedOutput = await deliver('captioned-tail', captioned);
+      const clean = await deliver('clean-tail', deliveryPicture(captioned, { hideSubtitles: true }));
+      expect(clean.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
+      expect(clean.captures.length).toBeGreaterThan(0);
+      expect(clean.captures.every(frame => frame >= 96 && frame < 108)).toBe(true);
+      expect(await decoded(clean.outputPath)).toEqual(baselinePixels);
+      expect(await decoded(captionedOutput.outputPath)).not.toEqual(baselinePixels);
+      const newTail = structuredClone(deliveryPicture(captioned, { hideSubtitles: true }));
+      newTail.shots[2]!.layers[1]!.x += 40;
+      const ending = await deliver('edited-tail', newTail);
+      expect(ending.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
+      expect(ending.captures.length).toBeGreaterThan(0);
+      expect(ending.captures.every(frame => frame >= 96 && frame < 108)).toBe(true);
+      const outputFrames = async (file: string) => (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0',
+        '-f', 'framemd5', '-'], { timeout: 6000 })).stdout.split(/\r?\n/u).filter(row => row && !row.startsWith('#'));
+      const old = await outputFrames(clean.outputPath), changed = await outputFrames(ending.outputPath);
+      expect(changed.slice(0, 96)).toEqual(old.slice(0, 96));
+      expect(changed.slice(96)).not.toEqual(old.slice(96));
+      expect(ending.result.probe).toMatchObject({ frameCount: 108, hasAudio: true });
+      return;
+    }
     probeVideo.mockClear();
     // The current copy still needs its actual byte digest. The previous
     // session result is never owned by the caller or by the disk marker.
@@ -226,7 +259,7 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }
-}, 45_000);
+}, 70_000);
 
 it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {

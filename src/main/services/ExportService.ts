@@ -8,7 +8,7 @@ import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
-import type { ExportReuseEstimate, SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
+import type { ExportReuseEstimate, RasterDecision, RasterDecisions, SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
@@ -190,6 +190,7 @@ export interface ExportJobRecord {
     renderedByShot?: Record<string, number>;
     discardedCaptures: number;
     visualReuseFrames: number;
+    rasterDecisions?: RasterDecisions;
     checkpointFrames: number;
     encodedReuseFrames: number;
     encodedSegmentsReused?: number;
@@ -209,6 +210,7 @@ export interface ExportJobRecord {
 interface FrameExportMetrics {
   peakPendingWrites: number;
   reusedVisualFrames?: number;
+  rasterDecisions?: RasterDecisions;
   resumedFrames?: number;
   reusedEncodedVideo?: boolean;
   encodedSegmentsReused?: number;
@@ -825,7 +827,7 @@ export class ExportService {
       rendererPrepared = true;
       const prefix = input.candidate.pngSequence?.filePrefix ?? 'frame';
       const directory = staging;
-      const visualReuse = await this.renderPngExportFrames(active, record, input, schedule, directory,
+      const { visualReuse, render } = await this.renderPngExportFrames(active, record, input, schedule, directory,
         (fileName, bytes) => writeNewPngFrame(path.join(directory, prefix + fileName.slice('frame'.length)), bytes), observationRegion);
       await assertOutputTargetUnchanged();
       this.throwIfCancelled(active);
@@ -838,6 +840,13 @@ export class ExportService {
         record.deliveryWarnings = [...(record.deliveryWarnings ?? []), `导出已完成；可清理暂存目录 ${directory}：${this.errorMessage(error)}`];
       });
       staging = null;
+      record.exportStats = {
+        elapsedMs: render.elapsedMs, intervals: {}, route: 'sequence', checkpoint: 'inactive', fallbacks: [],
+        renderedFrames: record.totalFrames - (render.reusedVisualFrames ?? 0) - (render.resumedFrames ?? 0),
+        discardedCaptures: 0, visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
+        encodedReuseFrames: 0, repeatedSegmentFrames: 0, encoderInputFrames: 0, encoderInputBytes: 0, avMux: 'not-needed',
+        rasterDecisions: render.rasterDecisions,
+      };
       record.outputPath = outputPath;
       record.incomplete = false;
       record.status = 'completed';
@@ -932,7 +941,7 @@ export class ExportService {
       !this.renderer.directTargetOutput && !observationRegion && !schedule.selectedLayer
       ? prepareFrozenVisualReuse(input, schedule.shots, 'png', solidClear, this.publishedVisuals, this.visualIntermediate, () => this.renderer.visualCacheIdentity) : undefined;
     const sourceProject = input.candidate.scope ? input.candidate.project : project;
-    await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
+    const render = await this.renderFrames(active, record, { durationMs: schedule.durationMs, ...input.candidate.renderSettings,
       ...(observationRegion ? { width: observationRegion.width, height: observationRegion.height } : {}) },
       directory, () => this.renderer.loadFormal!({
         jobId: active.jobId, project: sourceProject, initialSourceTimeMs: this.firstPngSourceTime(schedule), cameraMode: schedule.selectedLayer ? 'static' : input.candidate.cameraMode,
@@ -949,7 +958,7 @@ export class ExportService {
         visualReuse,
         outputLayerId: schedule.selectedLayer?.id,
       });
-    return visualReuse;
+    return { visualReuse, render };
   }
 
   private async executeSpriteSheet(
@@ -2368,6 +2377,7 @@ export class ExportService {
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
+        ...(render.rasterDecisions && { rasterDecisions: render.rasterDecisions }),
         encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
         repeatedSegmentFrames: render.repeatedSegmentFrames ?? 0,
       };
@@ -2709,6 +2719,8 @@ export class ExportService {
     let peakPendingWrites = 0;
     let totalBytes = 0;
     let reusedVisualFrames = 0;
+    const rasterDecisions: RasterDecisions = {};
+    const decide = (reason: RasterDecision) => { rasterDecisions[reason] = (rasterDecisions[reason] ?? 0) + 1; };
     let resumedFrames = 0;
     const idleJournalFrames = schedule?.idleFrameResume ?? 0;
     const retained = idleJournalFrames ? new Set<number>() : undefined;
@@ -2882,12 +2894,15 @@ export class ExportService {
           frameBytes = checkpointBytes;
           if (heldKey) previousStill = { key: heldKey, bytes: frameBytes };
           resumedFrames += 1;
+          decide('checkpoint-raster');
         } else if (heldKey && heldBytes) {
           // Reuse only bytes: the scheduled frame and CFR slot remain unique.
           frameBytes = heldBytes;
+          decide(heldKey === previousStill?.key ? 'same-job-held' : 'matching-raster');
           previousStill = { key: heldKey, bytes: heldBytes };
           reusedVisualFrames += 1;
         } else {
+          decide(request.shotId && schedule?.visualReuse ? schedule.visualReuse.redrawReason(request.shotId, heldKey) : 'scope-unverified');
           previousStill = undefined;
           // Finish queued frames before changing the window count. The
           // current segment, writer, progress and frozen input stay intact.
@@ -3067,6 +3082,7 @@ export class ExportService {
       ...(timing ? { timing } : {}),
       ...(reusedVisualFrames ? { reusedVisualFrames } : {}),
       ...(resumedFrames ? { resumedFrames } : {}),
+      ...(Object.keys(rasterDecisions).length ? { rasterDecisions } : {}),
       elapsedMs: Math.round(performance.now() - startedAt),
       memory: {
         heapUsedStart: startMemory.heapUsed,
@@ -3243,6 +3259,7 @@ export class ExportService {
         ? { cleanupError: record.cleanupError }
         : {}),
       ...(record.status === 'failed' && record.recoveryPath ? { recoveryPath: record.recoveryPath } : {}),
+      ...(record.status === 'completed' && record.exportStats?.rasterDecisions ? { rasterDecisions: record.exportStats.rasterDecisions } : {}),
       ...(record.status === 'completed' && record.exportStats?.segmentRecoveryRanges
         ? { segmentRecoveryRanges: record.exportStats.segmentRecoveryRanges } : {}),
       ...(record.status === 'completed' && record.deliveryWarnings?.length

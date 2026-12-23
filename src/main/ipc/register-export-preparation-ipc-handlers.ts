@@ -141,7 +141,7 @@ export function registerExportPreparationIpcHandlers(
         const { snapshotId } = action;
         const input = await service.acquireCandidateForExport(snapshotId);
         try {
-          const data = await queue.accept(input, action.edition, action.copies, action.portraitProfileId);
+          const data = await queue.accept(input, action.edition, action.copies, action.portraitProfileId, action.formats);
           return contract.response.parse({ ok: true, data });
         } finally {
           await service.finalizeCandidateExport(snapshotId).catch(() => {

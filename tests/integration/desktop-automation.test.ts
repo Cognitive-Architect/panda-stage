@@ -270,7 +270,10 @@ it('routes formal export jobs only after authenticating the live project, and po
     expect(await run('export.enqueue', params)).toMatchObject({ ok: true, data: { state: 'preparing' } });
     expect(worker.submit).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), expect.objectContaining({ jobId }));
     worker.submitMany.mockResolvedValue({ deliveries: [{ ok: true, jobId }] });
-    const items = [{ jobId, outputPath: params.outputPath, target: params.target, edition: { hideSubtitles: true } }];
+    const items = [{ jobId, outputPath: params.outputPath, target: params.target, edition: { hideSubtitles: true } },
+      { jobId: randomUUID(), outputPath: path.join(dir, 'out.gif'), target: { format: 'gif', scope: { kind: 'project' } } },
+      { jobId: randomUUID(), outputPath: path.join(dir, 'frames'), target: { format: 'png-sequence',
+        scope: { kind: 'sequence', sequenceId: randomUUID() }, options: { shotId: randomUUID(), transparent: false } } }];
     expect(await run('export.deliver', { session, expectedRevision: 7, items }))
       .toMatchObject({ ok: true, data: { deliveries: [{ ok: true, jobId }] } });
     expect(worker.submitMany).toHaveBeenCalledWith(dir, expect.objectContaining({ revision: 7 }), items);

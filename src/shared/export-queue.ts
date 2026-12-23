@@ -5,9 +5,9 @@ import { z } from 'zod';
 import { ActorDeliveryBatchSchema, ActorDeliverySegmentSchema } from './actor-delivery';
 import { ExportOutputConfigurationSchema } from './export-output-profile';
 import { DialogueSilenceSchema } from './dialogue-silence';
-import { DeliveryCopySchema, DeliveryOptionsSchema } from './export-delivery';
+import { DeliveryCopySchema, DeliveryFormatSchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
-import { SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
+import { RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
 import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
@@ -59,7 +59,8 @@ export const QueueItemSchema = z.strictObject({
   completedFrames: z.number().int().nonnegative().optional(),
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
     encodedReuseFrames: z.number(), route: z.string(),
-    visualReuseFrames: z.number().int().nonnegative().optional(), checkpointFrames: z.number().int().nonnegative().optional(),
+    visualReuseFrames: z.number().int().nonnegative().optional(),
+    rasterDecisions: RasterDecisionsSchema.optional(), checkpointFrames: z.number().int().nonnegative().optional(),
     encodedSegmentsReused: z.number().int().nonnegative().optional(), segmentRedrawReasons: SegmentRedrawReasonsSchema.optional(),
     segmentRecoveryRanges: SegmentRecoveryRangesSchema.optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
     discardedCaptures: z.number().int().nonnegative().optional(), encoderInputBytes: z.number().nonnegative().optional(),
@@ -87,7 +88,7 @@ export type QueuePage = z.infer<typeof QueuePageSchema>;
 export const QueueControlSchema = z.union([QueueActionSchema, DeliveryProvenanceActionSchema,
   z.strictObject({ kind: z.literal('derive'), sourceJobId: z.uuid(), target: ReviewTargetSchema }),
   z.strictObject({ kind: z.literal('accept'), snapshotId: z.uuid(), edition: DeliveryOptionsSchema.optional(),
-    copies: z.array(DeliveryCopySchema).optional(), portraitProfileId: z.uuid().optional() }),
+    copies: z.array(DeliveryCopySchema).optional(), portraitProfileId: z.uuid().optional(), formats: z.array(DeliveryFormatSchema).max(2).optional() }),
   z.strictObject({ kind: z.literal('reveal'), jobId: z.uuid() }),
   z.strictObject({ kind: z.literal('actor-retry'), jobId: z.uuid(), projectRoot: DesktopLocalProjectPathSchema,
     revision: z.number().int().nonnegative(), openInstanceId: z.number().int().nonnegative(), dialogueSilence: DialogueSilenceSchema.optional() }),

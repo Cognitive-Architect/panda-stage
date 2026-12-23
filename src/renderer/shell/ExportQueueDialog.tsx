@@ -1,6 +1,6 @@
 import type { ActorDeliverySegment } from '../../shared/actor-delivery';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
-import { SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
+import { RasterDecisionList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
@@ -52,7 +52,7 @@ const pipelineFallbacks: Record<string, string> = {
 };
 
 function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> }) {
-  const route: Record<string, string> = { edition: '同版成片', track: '原画轨', segments: '独立片段', pipe: '流式编码', sequence: '帧序列编码' };
+  const route: Record<string, string> = { edition: '同版成片', track: '原画轨', segments: '独立片段', pipe: '流式编码', sequence: stats.encoderInputFrames ? '帧序列编码' : 'PNG 帧序列' };
   return <details>
     <summary>复用与重做</summary>
     <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
@@ -67,6 +67,7 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
       {stats.visualReuseFrames !== undefined && `单帧复用 ${stats.visualReuseFrames} 帧`}
       {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
     </div>}
+    {stats.rasterDecisions && <RasterDecisionList decisions={stats.rasterDecisions} />}
     {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
     {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
       stats.avMux === 'unchanged-edition' ? '沿用原成片' : '无需合并独立声轨'}</div>}

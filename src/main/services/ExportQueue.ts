@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
-import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryOptions } from '../../shared/export-delivery';
+import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryFormat, type DeliveryOptions } from '../../shared/export-delivery';
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
 import { DeliveryError } from './delivery-review';
@@ -16,6 +16,7 @@ import { readDeliveryIdentity, sameTargetIdentity, assertFrozenOutputUnchanged, 
 import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore';
 import type { ExportService } from './ExportService';
 import { withPresentationViewport } from '../../shared/export-output-profile';
+import { resolveExportScope } from '../../shared/export-types';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 
 type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
@@ -206,7 +207,7 @@ export class ExportQueue {
     return this.receipt(result);
   }
 
-  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string) {
+  async accept(source: FrozenExportInput, edition?: DeliveryOptions, copies?: DeliveryCopy[], portraitProfileId?: string, formats?: DeliveryFormat[]) {
     const mutedRoles = [...new Set([...source.candidate.mutedRoles ?? [], ...edition?.mutedRoles ?? []])];
     const input = edition ? { ...source, candidate: { ...source.candidate,
       project: deliveryPicture(source.candidate.project, edition), ...(mutedRoles.length ? { mutedRoles } : {}) } } : source;
@@ -232,6 +233,23 @@ export class ExportQueue {
         target: { format: 'mp4', scope: { ...scope, profileId: portrait.id }, output: withPresentationViewport({
           width, height, fit, fps, audio, transparent, background, cropPosition, quality, videoBitrateKbps }, portrait) },
         cameraMode: input.candidate.cameraMode });
+    }
+    if (formats?.length) {
+      if (pngSequence || format !== 'mp4' || !('fit' in renderSettings) || input.candidate.presentationId ||
+          input.candidate.composition || input.candidate.actorDelivery) throw new QueueCommandError('INVALID_FORMAT');
+      const scope = input.candidate.scope ?? { kind: 'project' };
+      const firstShot = resolveExportScope(project, scope).shots[0];
+      if (!firstShot) throw new QueueCommandError('INVALID_FORMAT');
+      const { width, height, fit, fps, background, cropPosition, quality } = renderSettings;
+      const output = { width, height, fit, fps, background, cropPosition, quality, audio: false, transparent: false };
+      const { dir, name } = path.parse(outputIntent.targetPath);
+      for (const target of new Set(formats)) {
+        const suffix = target === 'gif' ? '.gif' : '-PNG';
+        additions.push({ jobId: randomUUID(), outputPath: path.join(dir, name + suffix),
+          target: target === 'gif' ? { format: 'gif', scope, output: { ...output, fps: fps > 30 ? 30 : fps } } :
+            { format: 'png-sequence', scope, options: { shotId: firstShot.id, transparent: false }, output },
+          cameraMode: input.candidate.cameraMode });
+      }
     }
     if (copies?.length) {
       if (pngSequence || !('fit' in renderSettings) || format !== 'mp4') throw new QueueCommandError('INVALID_FORMAT');

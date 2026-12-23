@@ -149,7 +149,7 @@ export function createDesktopExportJobs(
       const prepared = await preparation.prepare({
         selectionId, attemptId: job.id, projectRoot: root, projectId, openInstanceId,
         project, dirty, revision, cameraMode: cmd.cameraMode ?? 'static',
-        ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }),
+        ...(images ? ('scope' in target ? { scope: target.scope } : {}) : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }),
         output: target.output ?? (composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
         ...(composition ? { composition } : {}),
         ...(cmd.name === 'export.prepare' && cmd.checkProduction && { checkProduction: true }),

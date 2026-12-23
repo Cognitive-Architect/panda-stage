@@ -12,6 +12,15 @@ export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
 ]);
 export type ExportReuseEstimate = z.infer<typeof ExportReuseEstimateSchema>;
 
+export const RasterDecisionSchema = z.enum([
+  'same-job-held', 'matching-raster', 'checkpoint-raster', 'cache-miss', 'scope-unverified',
+  'dimensions', 'precision', 'source', 'framing', 'clock-pose', 'color-or-alpha',
+  'camera', 'subtitles-or-motion', 'effects-or-composition', 'media-unverified', 'pose-unverified', 'renderer-changed',
+]);
+export const RasterDecisionsSchema = z.partialRecord(RasterDecisionSchema, Count);
+export type RasterDecision = z.infer<typeof RasterDecisionSchema>;
+export type RasterDecisions = z.infer<typeof RasterDecisionsSchema>;
+
 export const SegmentRedrawReasonSchema = z.enum([
   'slot-budget', 'no-indexed-match', 'checkpoint-unavailable', 'checkpoint-verification', 'repeat-link-unavailable',
 ]);
