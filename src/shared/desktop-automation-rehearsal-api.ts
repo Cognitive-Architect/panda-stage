@@ -163,7 +163,16 @@ const GridAxisSchema = z.discriminatedUnion('kind', [
 export const RehearsalBatchGridSchema = z.strictObject({
   version: z.literal(1), labelPrefix: z.string().trim().min(1).max(110),
   axes: z.array(GridAxisSchema).min(1).max(4),
-}).refine(({ axes }) => axes.reduce((count, axis) => count * axis.values.length, 1) <= MAX_GRID_CANDIDATES,
+  sampling: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('uniform'), count: z.int().min(1).max(MAX_GRID_CANDIDATES) }),
+    z.strictObject({ kind: z.literal('random'), count: z.int().min(1).max(MAX_GRID_CANDIDATES), seed: z.int().min(0).max(0xffffffff) }),
+    z.strictObject({ kind: z.literal('focus'), count: z.int().min(1).max(MAX_GRID_CANDIDATES),
+      seed: z.int().min(0).max(0xffffffff), focusRow: z.int().min(1).max(MAX_GRID_CANDIDATES) }),
+  ]).optional(),
+}).refine(({ axes, sampling }) => {
+  const count = axes.reduce((product, axis) => product * axis.values.length, 1);
+  return !sampling || sampling.count <= count && (sampling.kind !== 'focus' || sampling.focusRow <= count);
+}, 'The sample and focus must belong to the declared grid.').refine(({ axes }) => axes.reduce((count, axis) => count * axis.values.length, 1) <= MAX_GRID_CANDIDATES,
   'A variation grid can produce up to 100 candidates.')
   .refine(({ axes }) => new Set(axes.map(axis => axis.label)).size === axes.length &&
     new Set(axes.map(axis => {
@@ -489,6 +498,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       }).optional(),
       ranking: RehearsalBatchRankingSchema.optional(),
     }).refine(action => !(action.ranking && action.contactSound), 'Choose weighted ranking or the standalone contact clock.'),
+    z.strictObject({ kind: z.literal('batch-rebuild'), setId: z.uuid(), expectedRevision: TimeMsSchema,
+      expectedBaseline: z.hash('sha256'), number: z.int().min(1).max(MAX_GRID_CANDIDATES) }),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       candidateIds: z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length),
       retryFailed: z.literal(true).optional() }),

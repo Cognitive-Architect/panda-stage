@@ -1080,3 +1080,78 @@ it('expands a compact parameter grid to 100 stable native rehearsal rows without
     run({ kind: 'release', setId: planId });
   }
 });
+
+it('reconstructs seeded native grid numbers after release without changing the original or reusing a stale candidate identity', () => {
+  const project = buildProject();
+  editorProjectStore.open('rehearsal-seeded-grid.pandastage', project);
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const initial = editorProjectStore.getSnapshot()!;
+  let preview: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+    appVersion: 'test', command: { name: 'rehearsal', session, action },
+  }), candidate => { preview = candidate; return true; });
+  const data = (action: unknown) => {
+    const response = run(action);
+    if (!response.ok) throw new Error(response.message);
+    return response.data;
+  };
+  const axes = ['transform.offsetX', 'transform.offsetY'].map((property, i) => ({
+    kind: 'layer-root-key', label: property, shotId: IDS.shot, layerId: IDS.layerAsset,
+    timeMs: 500, property, values: Array.from({ length: 10 }, (_, value) => (value + 1) * (i ? 2 : 10)),
+  }));
+  const lockedPaths = [[{ field: 'shots' }, { id: IDS.shot }, { field: 'audioClips' }],
+    [{ field: 'shots' }, { id: IDS.shot }, { field: 'layers' }, { id: IDS.layerChar }]];
+  const expectedRevision = initial.revision;
+  const create = (sampling?: unknown) => {
+    const setId = randomUUID();
+    const plan = { kind: 'start-batch', planId: setId, expectedRevision, shotIds: [IDS.shot], goal: '试验种子',
+      grid: { version: 1, labelPrefix: '位移', axes, sampling }, lockedPaths };
+    const status = data(plan);
+    const rows = (offset: number) => data({ kind: 'batch-status', setId, offset, limit: 1 }).rows as {
+      id: string; status: string; gridRow: { number: number; sourceNumber?: number; parameters: unknown[] } }[];
+    return { setId, plan, status, rows };
+  };
+  const a = create({ kind: 'random', count: 100, seed: 42 });
+  const b = create({ kind: 'random', count: 100, seed: 42 });
+  const c = create({ kind: 'random', count: 100, seed: 43 });
+  const uniform = create({ kind: 'uniform', count: 4 });
+  const focus = create({ kind: 'focus', count: 4, seed: 42, focusRow: 55 });
+  try {
+    expect(a.status).toMatchObject({ total: 100, pending: 100, baselineDigest: expect.stringMatching(/^[0-9a-f]{64}$/), mediaEvidence: 'catalog-only' });
+    const requested = [99, 0, 49];
+    const originalRows = requested.map(offset => a.rows(offset)[0]!);
+    expect(originalRows.map(row => row.gridRow)).toEqual(requested.map(offset => b.rows(offset)[0]!.gridRow));
+    expect(originalRows.map(row => row.gridRow)).not.toEqual(requested.map(offset => c.rows(offset)[0]!.gridRow));
+    expect([0, 1, 2, 3].map(offset => uniform.rows(offset)[0]!.gridRow.sourceNumber)).toEqual([13, 38, 63, 88]);
+    expect(focus.rows(0)[0]!.gridRow.sourceNumber).toBe(55);
+    expect(new Set([0, 1, 2, 3].map(offset => focus.rows(offset)[0]!.gridRow.sourceNumber)).size).toBe(4);
+    data({ kind: 'batch-advance', setId: a.setId, expectedRevision, candidateIds: originalRows.map(row => row.id) });
+    for (const row of originalRows) {
+      data({ kind: 'preview', setId: a.setId, candidateId: row.id, shotId: IDS.shot });
+      const before = preview!.shots[0]!;
+      expect(before.audioClips).toEqual(project.shots[0]!.audioClips);
+      expect(before.layers.find(layer => layer.id === IDS.layerChar)).toEqual(project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar));
+      const rebuild = { kind: 'batch-rebuild', setId: a.setId, expectedRevision, expectedBaseline: a.status.baselineDigest, number: row.gridRow.number };
+      expect(run(rebuild)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      data({ kind: 'release', setId: a.setId, candidateId: row.id });
+      expect(run({ ...rebuild, expectedBaseline: '0'.repeat(64) })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      const recovered = (data(rebuild).rows as { id: string; gridRow: unknown; status: string }[])[0]!;
+      expect(recovered).toMatchObject({ gridRow: row.gridRow, status: 'ready' });
+      expect(recovered.id).not.toBe(row.id);
+      expect(run({ kind: 'preview', setId: a.setId, candidateId: row.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+      data({ kind: 'preview', setId: a.setId, candidateId: recovered.id, shotId: IDS.shot });
+      expect(preview!.shots[0]).toEqual(before);
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const row = a.rows(99)[0]!;
+    data({ kind: 'release', setId: a.setId, candidateId: row.id });
+    editorProjectStore.editProject(value => ({ ...value, name: '手工更改' }), 'human');
+    expect(run({ kind: 'batch-rebuild', setId: a.setId, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      expectedBaseline: a.status.baselineDigest, number: 100 })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(a.rows(99)[0]!.status).toBe('released');
+  } finally {
+    for (const batch of [a, b, c, uniform, focus]) run({ kind: 'release', setId: batch.setId });
+  }
+});

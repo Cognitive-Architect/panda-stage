@@ -55,7 +55,7 @@ type Action = Command['action'];
 type Variant = Extract<Action, { kind: 'derive' }>['variant'];
 type BatchStart = Extract<Action, { kind: 'start-batch' }>;
 type Grid = NonNullable<BatchStart['grid']>;
-type GridRow = { number: number; parameters: readonly { label: string; value: string | number }[] };
+type GridRow = { number: number; sourceNumber?: number; parameters: readonly { label: string; value: string | number }[] };
 type BatchVariant = Variant & { direction?: string; gridRow?: GridRow };
 type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type AdoptionGate = NonNullable<RehearsalDraft['adoptionGate']>;
@@ -102,7 +102,7 @@ type Set = {
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
   sequence?: SequencePlan;
-  batch?: { rows: BatchRow[]; signature: string; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
+  batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
   intent?: { mode?: 'style-camera'; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
@@ -243,9 +243,34 @@ function gridStep(axis: Grid['axes'][number], index: number): Variant['operation
   }
 }
 
+function sampleGridIndexes(grid: Grid): number[] {
+  const count = grid.axes.reduce((product, axis) => product * axis.values.length, 1);
+  const pool = Array.from({ length: count }, (_, i) => i);
+  const sampling = grid.sampling;
+  if (!sampling) return pool;
+  const uniform = (rows: number[], size: number) =>
+    Array.from({ length: size }, (_, i) => rows[Math.floor((i + .5) * rows.length / size)]!);
+  if (sampling.kind === 'uniform') return uniform(pool, sampling.count);
+  const seedRank = (index: number) => bytesToHex(sha256(stableReceiptJson([sampling.seed, index])));
+  const ranks = new Map(pool.map(index => [index, seedRank(index)]));
+  const compareSeed = (a: number, b: number) => ranks.get(a)! < ranks.get(b)! ? -1 : ranks.get(a)! > ranks.get(b)! ? 1 : a - b;
+  if (sampling.kind === 'random') return pool.sort(compareSeed).slice(0, sampling.count);
+  // Focus half the review budget on nearest points in the declared
+  // discrete parameter grid, using the remaining half for global coverage.
+  // Distance is in axis-index units, not label order or mixed physical units.
+  const coordinate = (row: number) => grid.axes.map(axis => {
+    const stride = grid.axes.slice(grid.axes.indexOf(axis) + 1).reduce((n, item) => n * item.values.length, 1);
+    return Math.floor(row / stride) % axis.values.length;
+  });
+  const focus = coordinate(sampling.focusRow - 1);
+  const distance = (row: number) => coordinate(row).reduce((sum, value, i) => sum + (value - focus[i]!) ** 2, 0);
+  const near = [...pool].sort((a, b) => distance(a) - distance(b) || compareSeed(a, b)).slice(0, Math.ceil(sampling.count / 2));
+  return [...near, ...uniform(pool.filter(index => !near.includes(index)), sampling.count - near.length)];
+}
+
 function expandBatchGrid(grid: Grid): BatchVariant[] {
   const count = grid.axes.reduce((product, axis) => product * axis.values.length, 1);
-  return Array.from({ length: count }, (_, row) => {
+  return sampleGridIndexes(grid).map((row, offset) => {
     // Mixed radix in declaration order: the last selected axis changes fastest.
     let stride = count, remainder = row;
     const indexes = grid.axes.map(axis => {
@@ -254,11 +279,13 @@ function expandBatchGrid(grid: Grid): BatchVariant[] {
       remainder %= stride;
       return index;
     });
-    const number = row + 1;
+    const number = offset + 1;
     return { label: `${grid.labelPrefix} ${number}`, operations: grid.axes.map((axis, i) => gridStep(axis, indexes[i]!)),
-      gridRow: { number, parameters: grid.axes.map((axis, i) => ({ label: axis.label, value: axis.values[indexes[i]!]! })) } };
+      gridRow: { number, ...(grid.sampling && { sourceNumber: row + 1 }), parameters: grid.axes.map((axis, i) => ({ label: axis.label, value: axis.values[indexes[i]!]! })) } };
   });
 }
+
+const batchBaselineDigest = (project: Project) => bytesToHex(sha256(stableReceiptJson(project)));
 
 function ordinaryArtworkChanges(base: Project, result: Project, shotIds: readonly string[]) {
   return shotIds.flatMap(shotId => {
@@ -600,7 +627,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   function use(set: Set) {
     return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512) +
-      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2) ?? 0) +
+      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2 + (set.batch.gridCost ?? 0)) ?? 0) +
       (set.sequence?.cost ?? 0);
   }
   function totalUse() {
@@ -625,6 +652,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   function batchProgress(set: Set) {
     const rows = set.batch!.rows;
     return { setId: set.id, revision: set.revision, total: rows.length,
+      ...(set.batch!.grid && { gridVersion: set.batch!.grid.version, sampling: set.batch!.grid.sampling, baselineDigest: set.batch!.baselineDigest, mediaEvidence: 'catalog-only' }),
       ...(set.batch!.lockedPaths && { lockedPaths: set.batch!.lockedPaths }),
       ...(set.batch!.autoStatus && { autoStatus: set.batch!.autoStatus }),
       ready: rows.filter(row => row.status === 'ready').length, pending: rows.filter(row => row.status === 'pending').length,
@@ -1267,7 +1295,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const signature = bytesToHex(sha256(JSON.stringify(action)));
       const existing = sets.get(action.planId);
       if (existing) {
-        if (existing.batch?.signature === signature) return result({ status: 'batch-registered', ...batchProgress(existing) });
+        if (existing.batch?.signature === signature) {
+          if (existing.batch.grid && batchBaselineDigest(editor.current.project) !== existing.batch.baselineDigest)
+            return { ok: false, code: 'REVISION_CONFLICT', message: '网格原工程目录版本已变化。' };
+          return result({ status: 'batch-registered', ...batchProgress(existing) });
+        }
         return { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
       }
       if (action.grid?.axes.some(axis => {
@@ -1302,7 +1334,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         id: crypto.randomUUID(), label, direction, gridRow, operations, cost: retainedBatchRowCost({ gridRow }) + (direction?.length ?? 0) * 2 + JSON.stringify(operations).length * 2, attempts: 0, status: 'pending',
       }));
       const set: Set = { id: action.planId, goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths } };
+        revision: editor.current.revision, scopeOptions: {}, candidates: new Map(), batch: { rows, signature, lockedPaths, ...(action.grid && { grid: action.grid, gridCost: JSON.stringify(action.grid).length * 2, baselineDigest: batchBaselineDigest(editor.current.project) }) } };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
       if (action.autoAdvance && editor.readLive) {
@@ -1527,6 +1559,32 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });
+    }
+    if (action.kind === 'batch-rebuild') {
+      const batch = set.batch;
+      if (!batch?.grid || action.expectedBaseline !== batch.baselineDigest)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '找不到同一网格计划的冻结基线。' };
+      if (action.expectedRevision !== set.revision || editor.current.revision !== set.revision ||
+          batchBaselineDigest(editor.current.project) !== batch.baselineDigest)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原工程或素材目录版本已变化；原编号只作历史，须重新登记。' };
+      const row = batch.rows.find(item => item.gridRow?.number === action.number);
+      if (!row || row.status !== 'released')
+        return { ok: false, code: 'INVALID_REQUEST', message: '只允许重建已释放的原网格编号。' };
+      const variant = expandBatchGrid(batch.grid)[action.number - 1];
+      if (!variant || stableReceiptJson(variant.gridRow) !== stableReceiptJson(row.gridRow))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '方案取样版本或参数无法匹配。' };
+      const cost = retainedBatchRowCost(row) + JSON.stringify(variant.operations).length * 2;
+      if (totalUse() - row.cost + cost > CHANGE_BUDGET)
+        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放其他预览。' };
+      // Stable plan number is not an authorization for a now-released
+      // candidate. Issue a fresh short-lived candidate id and use precisely
+      // the same native preparation and lock enforcement as batch-advance.
+      row.id = crypto.randomUUID();
+      row.status = 'pending';
+      row.cost = cost;
+      row.operations = variant.operations;
+      return executeDesktopRehearsal({ session, name: 'rehearsal',
+        action: { kind: 'batch-advance', setId: set.id, expectedRevision: set.revision, candidateIds: [row.id] } }, editor);
     }
     if (action.kind === 'batch-status' || action.kind === 'batch-advance') {
       if (!set.batch) return { ok: false, code: 'INVALID_REQUEST', message: '此排练没有分批计划。' };

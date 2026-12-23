@@ -13,6 +13,7 @@ import { ComicBeatControls } from './ComicBeatControls';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
 import { auditBoneLocation, matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
+import { BatchGridControls } from './BatchGridControls';
 import { CastingAuditionControls, type CastingAuditionReceipt } from './CastingAuditionControls';
 import type { EditorialReviewClue, RehearsalAuditLocator } from '../../shared/rehearsal-observation-audit';
 import { ReferencePhaseControls } from './ReferencePhaseControls';
@@ -764,6 +765,16 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         showCandidates(String(proposal.setId), proposal.candidates as Candidate[]);
         if (Array.isArray(proposal.limitations) && proposal.limitations.length) setNotice(proposal.limitations.join(' '));
       })} />
+    <BatchGridControls key={projectId + ':' + shot.id + ':' + (session?.instanceId ?? '') + ':' + (session?.sessionId ?? '')}
+      shot={shot} fps={editorProjectStore.getSnapshot()?.project.fps ?? 24} revision={revision}
+      disabled={!session || pending || !visible} dispatch={handle} release={async setId => {
+        const live = currentScope.current.session;
+        if (!session || !live || live.sessionId !== session.sessionId || live.projectId !== session.projectId ||
+            live.instanceId !== session.instanceId || editorProjectStore.getProjectInstanceId() !== session.instanceId ||
+            editorProjectStore.getSnapshot()?.project.id !== session.projectId) return;
+        const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+        if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+      }} />
     <CastingAuditionControls key={shot.id} shot={shot} characters={characters} revision={revision} disabled={!session || pending || !visible}
       receipt={candidates[0]?.castingOnly ? audition : undefined}
       submit={(input, requestId) => handle(async run => {
