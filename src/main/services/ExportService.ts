@@ -287,6 +287,8 @@ interface ActiveJob {
   controller: AbortController;
   acceptsCancellation: boolean;
   frameRendererReleased?: true;
+  /** A paused export still owns the next turn after its current foreground borrower. */
+  foregroundHandoff?: true;
   beforeFormalFrame?: () => Promise<void> | undefined;
   completion?: Promise<unknown>;
 }
@@ -545,7 +547,8 @@ export class ExportService {
   }
 
   private notifyRendererAvailable(): void {
-    if (!this.cacheChange && !this.reservesFrameRenderer()) void this.foregroundRequest?.();
+    if (!this.cacheChange && !this.activeJob?.foregroundHandoff && !this.foregroundOwnsRenderer &&
+        !this.reservesFrameRenderer()) void this.foregroundRequest?.();
   }
 
   private waitOutForeground(turn: Promise<void>, signal: AbortSignal): Promise<void> {
@@ -1981,6 +1984,7 @@ export class ExportService {
           // frozen snapshot and independently acknowledges its identity.
           const finishWarmTurn = this.renderer.beginBoundedFormalReuse?.();
           try {
+            active.foregroundHandoff = true;
             this.renderer.releaseJob?.(active.jobId);
             rendererPrepared = false;
             active.frameRendererReleased = true;
@@ -1996,6 +2000,7 @@ export class ExportService {
             framesInTurn = 0;
             lastTurnStarted = performance.now();
           } finally {
+            delete active.foregroundHandoff;
             // Cancellation while the foreground has taken ownership may
             // end the warm scope, never close that active foreground Job.
             finishWarmTurn?.();

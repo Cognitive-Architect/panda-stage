@@ -664,6 +664,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   // Independent of ordinary export selections. The batch splits the same
   // resident-image budget between shared source bytes and per-render staging.
   const preparation = makePreparation(OBSERVATION_IMAGE_BUDGET);
+  const waitingForTurn = (owner: RenderRequest) => waiting.has(owner) || ('assessment' in owner
+    ? activeBatch === owner && Boolean(active?.waitingForRenderer) : Boolean(owner.waitingForRenderer));
   const describe = (job: Job) => {
     if (job.unavailableSilhouette) {
       const { times, fps, includeProtrusion } = job.unavailableSilhouette;
@@ -681,8 +683,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const comparison = job.comparison && paths ? retainedComparison(job, jobs.get(job.comparison.jobId), paths) : undefined;
     return {
       jobId: job.id, kind: 'frame-observation', status: job.status,
-      phase: job.status !== 'running' ? 'finished' : waiting.has(job) ? 'queued' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
-      ...(waiting.has(job) || job.waitingForRenderer ? { waitingForRenderer: true } : {}),
+      phase: job.status !== 'running' ? 'finished' : waitingForTurn(job) ? 'queued' : native?.phase === 'finished' ? 'committing' : native?.phase ?? 'preparing',
+      ...(waitingForTurn(job) ? { waitingForRenderer: true } : {}),
       cancelling: job.cancelling && job.status === 'running', projectId: job.projectId,
       ...(job.savedVersion ? { source: 'saved-project', sourceVersion: job.savedVersion }
         : { revision: job.revision, instanceId: job.instanceId }),
@@ -832,7 +834,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         (!current || sample.protrusionPx > current.protrusionPx || (sample.protrusionPx === current.protrusionPx && sample.shotTimeMs < current.shotTimeMs))
         ? { shotTimeMs: sample.shotTimeMs, protrusionPx: sample.protrusionPx, farthestTipPixel: sample.farthestTipPixel ?? null } : current, null) : undefined;
     return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
-      ...(waiting.has(batch) && { queued: true }), temporary: true, retentionMs, ...probe,
+      ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }), temporary: true, retentionMs, ...probe,
       basis: 'native-transparent-source-over', measuredSamples, frameSamples,
       coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
       ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
@@ -853,7 +855,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     let priorityFramesReady = true;
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
-    ...(waiting.has(batch) && { queued: true }),
+    ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }),
     ...(batch.replacesJobId && { replacesJobId: batch.replacesJobId }),
     ...(batch.replacedByJobId && { replacedByJobId: batch.replacedByJobId }),
     ...(batch.methodTrial && { methodTrial: 'preview-only', benefit: 'not-measured' }),
