@@ -4,8 +4,10 @@ import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix
 import {
   bindEffectCue,
   planAlignAudioClipSyncPointToCue,
+  planAudioClipTrimWithCueSync,
   resolveClipSyncPoint,
   setAudioClipSyncPoint,
+  setEffectCueAudioTiming,
   setEffectMarker,
 } from '../../src/domain/services/EffectCueService';
 import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeService';
@@ -166,5 +168,53 @@ describe('audio clip sync point selection and cue alignment (#2135)', () => {
     } finally {
       editorProjectStore.clear();
     }
+  });
+
+  it('preserves intentional +1/-1 frame offset without drift across repeated retimes, handles trim keeping or removing impact, and supports detach (#2136)', () => {
+    const f = buildShot16Fixture();
+    // 24 fps: 1 frame = 42ms, 3 frames = 125ms
+    const late1Frame = planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, f.bagClipId, { syncPointSourceMs: 120, cueOffsetMs: 42 });
+    expect(late1Frame.ok).toBe(true);
+    expect(late1Frame.impactShotMs).toBe(875); // 833 + 42
+    expect(late1Frame.project.shots[0]!.audioClips.find(c => c.id === f.bagClipId)).toMatchObject({ startMs: 755, endMs: 1355 });
+
+    // Delay landing by 3 frames (833 -> 958), then move back and forth repeatedly: zero drift
+    let cur = late1Frame.project;
+    for (const target of [958, 833, 1000, 958]) {
+      const step = planEffectCueRetime(cur, f.shotId, f.cueId, target);
+      expect(step.receipt.conflicts).toEqual([]);
+      cur = step.project;
+    }
+    const bagAfterJitter = cur.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+    expect(bagAfterJitter.startMs + (bagAfterJitter.syncPointSourceMs! - bagAfterJitter.offsetMs)).toBe(958 + 42);
+
+    // Lead by 1 frame (-42ms) works symmetrically
+    const early1Frame = planAlignAudioClipSyncPointToCue(cur, f.shotId, f.cueId, f.bagClipId, { syncPointSourceMs: 120, cueOffsetMs: -42 });
+    expect(early1Frame.ok).toBe(true);
+    expect(early1Frame.impactShotMs).toBe(958 - 42);
+
+    // Trim part of pre-roll (offsetMs 0 -> 50, duration 550): impact 120ms stays inside [50, 600] and stays anchored at 958 + 42
+    const trimmedKeep = planAudioClipTrimWithCueSync(cur, f.shotId, f.bagClipId, { offsetMs: 50, durationMs: 550 });
+    expect(trimmedKeep.status).toBe('aligned');
+    const bagTrimmedKeep = trimmedKeep.project.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+    expect(bagTrimmedKeep).toMatchObject({ offsetMs: 50, startMs: 958 + 42 - (120 - 50), syncPointSourceMs: 120 });
+
+    // Trim past impact (offsetMs 0 -> 150): flagged as impact-trimmed-out, never silently falls back to onset
+    const trimmedOut = planAudioClipTrimWithCueSync(cur, f.shotId, f.bagClipId, { offsetMs: 150, durationMs: 450 });
+    expect(trimmedOut.status).toBe('impact-trimmed-out');
+    expect(trimmedOut.fallbackToOnset).toBe(false);
+    expect(trimmedOut.reason).toContain('120');
+    expect(trimmedOut.project).toBe(cur);
+
+    // Detach follow: sound stays at current timestamp; moving marker afterwards does NOT move it
+    const detached = setEffectCueAudioTiming(cur, f.shotId, f.cueId, f.bagClipId, 'detach');
+    const bagBeforeDetachMove = detached.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+    expect(bagBeforeDetachMove.startMs).toBe(bagAfterJitter.startMs);
+    expect(detached.shots[0]!.effectCues).toBeUndefined();
+
+    // Persist roundtrip preserves syncPointSourceMs and cue audioSyncOffsets
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(cur)));
+    expect(reopened.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!.syncPointSourceMs).toBe(120);
+    expect(reopened.shots[0]!.effectCues![0]!.audioSyncOffsets).toEqual([{ clipId: f.bagClipId, offsetMs: 42 }]);
   });
 });

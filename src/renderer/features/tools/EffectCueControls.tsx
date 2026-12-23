@@ -4,7 +4,7 @@ import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
 import { planSourceCueRetime } from '../../../domain/services/EffectCueSourceImpact';
 import { AudioClipService } from '../../../domain/services/AudioClipService';
-import { bindEffectCue, effectDrivers, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, planAlignAudioClipSyncPointToCue, resolveClipSyncPoint, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
@@ -44,6 +44,7 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
   const [error, setError] = useState('');
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, EffectRetimeAudioPolicy>>({});
   const [syncDrafts, setSyncDrafts] = useState<Record<string, string>>({});
+  const [syncOffsetDrafts, setSyncOffsetDrafts] = useState<Record<string, string>>({});
   const [retime, setRetime] = useState<{ shotId: string; snapshot: EditorProjectSnapshot;
     result: ReturnType<typeof planSourceCueRetime>; audioPolicy: EffectRetimeAudioPolicy }>();
   const audioSchedule = (item: { sourceMs: number; sourceEndMs: number; outputIntervals: { startMs: number; endMs: number }[] } | null) =>
@@ -170,26 +171,30 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
           </Button>{' '}<Button type="button" variant="secondary" onClick={() => timing('detach')}>仅断开此声音</Button>
           {clip.role !== 'dialogue' && <details>
             <summary>片内响点对位</summary>
+            {resolveClipSyncPoint(clip)?.outOfTrimRange && <p role="alert">原响点 {clip.syncPointSourceMs}ms 已被裁出当前范围，请重新选点或取消。</p>}
             <label>片内响点（ms）<input type="number" min={clip.offsetMs} max={clip.offsetMs + (clip.endMs - clip.startMs)} step={1}
               disabled={locked}
               value={syncDrafts[id] ?? String(clip.syncPointSourceMs ?? clip.offsetMs)}
               onChange={event => setSyncDrafts(previous => ({ ...previous, [id]: event.target.value }))} /></label>
+            <label>相对偏移（ms，负提前/正延后）<input type="number" min={-60000} max={60000} step={1}
+              disabled={locked}
+              value={syncOffsetDrafts[id] ?? String(cue.audioSyncOffsets?.find(row => row.clipId === id)?.offsetMs ?? 0)}
+              onChange={event => setSyncOffsetDrafts(previous => ({ ...previous, [id]: event.target.value }))} /></label>
             <Button type="button" variant="secondary" disabled={locked} onClick={() => run(() => {
               if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
               const rawText = (syncDrafts[id] ?? String(clip.syncPointSourceMs ?? clip.offsetMs)).trim();
-              if (!rawText) throw new Error('请输入有效的片内响点毫秒数。');
+              const rawOffset = (syncOffsetDrafts[id] ?? String(cue.audioSyncOffsets?.find(row => row.clipId === id)?.offsetMs ?? 0)).trim();
+              if (!rawText || !rawOffset) throw new Error('请输入有效的片内响点与偏移毫秒数。');
               const syncMs = Math.round(Number(rawText));
-              if (!Number.isSafeInteger(syncMs)) throw new Error('请输入有效的片内响点毫秒数。');
+              const cueOffsetMs = Math.round(Number(rawOffset));
+              if (!Number.isSafeInteger(syncMs) || !Number.isSafeInteger(cueOffsetMs)) throw new Error('请输入有效的片内响点与偏移毫秒数。');
               editorProjectStore.editProject(project => {
-                const res = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, id, { syncPointSourceMs: syncMs });
+                const res = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, id, { syncPointSourceMs: syncMs, cueOffsetMs });
                 if (!res.ok) throw new Error(res.reason ?? '无法对准动作标记。');
                 return res.project;
               }, '对准撞击响点');
-              setSyncDrafts(previous => {
-                const next = { ...previous };
-                delete next[id];
-                return next;
-              });
+              setSyncDrafts(previous => { const next = { ...previous }; delete next[id]; return next; });
+              setSyncOffsetDrafts(previous => { const next = { ...previous }; delete next[id]; return next; });
             })}>对准动作标记</Button>
           </details>}
           {!contact && (cue.driver.kind === 'event' || cue.driver.kind === 'marker') && <label>本次移动时怎样处理 {clip.name}
