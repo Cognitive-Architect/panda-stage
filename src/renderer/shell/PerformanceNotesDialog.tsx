@@ -40,7 +40,7 @@ async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof W
 
 type HandoffOccurrence = Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence'];
 type HandoffRow = { reference: SeriesPerformanceHandoffRef; status: string; reasonCode?: string; reason?: string; reasonAuthor?: string; conditions?: string;
-  characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string }[] };
+  characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string; reasonCode?: string }[] };
 
 function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled }: {
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; disabled: boolean;
@@ -100,7 +100,7 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
         setRows(rows);
         const mediaLabels: Record<string, string> = { missing: '缺失', damaged: '损坏或版本不符', unavailable: '未核对' };
         setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (row.mediaIssues?.map(item =>
-          (mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
+          (item.reasonCode === 'missing-historical-digest' ? '缺历史素材摘要，需核对并重新认可当前版本' : mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
       } else if (selectedId) {
         const result = await send(editor, { ...base, action: 'prepare-performance-handoff',
           resourceRecordIds: [selectedId], shareMetadata: true });

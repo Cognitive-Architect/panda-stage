@@ -1075,3 +1075,68 @@ it('relinks retained approved prose to exact new positive and counter evidence w
     expect(await readFile(path.join(folder,'missing-old.pandastage','project.json'))).toEqual(stages[0]!.bytes);
   }finally{await rm(folder,{recursive:true,force:true});}
 });
+
+it('does not treat a legacy dependency without an approved content digest as an exact handoff, even after same-path byte replacement', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-handoff-historical-digest-'));
+  try {
+    const projects = new ProjectService();
+    const hashedRoot = path.join(folder, 'hashed.pandastage'), legacyRoot = path.join(folder, 'legacy.pandastage'), targetRoot = path.join(folder, 'target.pandastage');
+    const hashed = await stagePerformance(projects, hashedRoot), legacy = await stagePerformance(projects, legacyRoot);
+    const legacyProject = ProjectSchema.parse({ ...legacy.staged, assets: legacy.staged.assets.map(asset => asset.id === IDS.assetChar
+      ? { ...asset, sha256: undefined } : asset) });
+    await projects.save(legacyRoot, legacyProject);
+    const target = await projects.create(targetRoot, { name: '接收分集' });
+    const receiver = ProjectSchema.parse({ ...hashed.staged, id: target.project.id });
+    await projects.save(targetRoot, receiver);
+    for (const [root, fixture] of [[hashedRoot, hashed], [legacyRoot, legacy]] as const) {
+      await mkdir(path.join(root, 'assets'), { recursive: true });
+      for (const asset of fixture.staged.assets) await writeFile(path.join(root, asset.relativePath), fixture.image);
+    }
+    const selectFlashback = vi.fn(async () => { throw Error('Unverified handoff must not open an import source'); });
+    const series = createDesktopAutomationSeries({ userData: path.join(folder, 'app'),
+      readLiveOpeningSnapshot: () => ({ project: receiver, revision: 1, openInstanceId: 7, dirty: false }), selectFlashback });
+    const data = async (command: Spec) => {
+      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    for (const [index, episodeId, projectRoot, projectId, actorId] of [
+      [1, 'hashed', hashedRoot, hashed.staged.id, hashed.actor.id], [2, 'legacy', legacyRoot, legacy.staged.id, legacy.actor.id],
+      [3, 'target', targetRoot, receiver.id, hashed.actor.id],
+    ] as const) {
+      await data({ action: 'link-episode', episode: { episodeId, projectRoot, projectId, productionOrder: index, label: episodeId, story: { start: index * 1000, end: (index + 1) * 1000 } } });
+      await data({ action: 'bind', binding: { episodeId, identityId: 'same-actor', objectId: actorId, label: '同一角色', kind: 'character' } });
+    }
+    const packets = [];
+    for (const [episodeId, fixture] of [['hashed', hashed], ['legacy', legacy]] as const) {
+      const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: fixture.event.id, startMs: 100, endMs: 300 };
+      await data({ action: 'save-resource', resource: { id: episodeId, episodeId, kind: 'character-action', resourceId: fixture.actionId,
+        status: 'unused-candidate', recordedBy: 'Editor', suitability: '开门', selection } });
+      const proof = await data({ action: 'review-performance', resourceRecordId: episodeId });
+      await data({ action: 'approve-resource', resourceRecordId: episodeId, expectedDefinitionHash: String(proof.definitionHash), expectedPerformanceHash: String(proof.performanceHash),
+        approval: { scope: { kind: 'series' }, director: 'Director', note: '只用于交接', performance: { ...selection,
+          reasonAuthor: 'Director', purpose: '开门', conditions: '正常', comparisonId: 'same', usage: 'example' } } });
+      const prepared = await data({ action: 'prepare-performance-handoff', episodeId, resourceRecordIds: [episodeId], shareMetadata: true });
+      packets.push(SeriesPerformanceHandoffPacketSchema.parse(prepared.packet));
+    }
+    const packet = { ...packets[0]!, performances: packets.flatMap(item => item.performances) };
+    const legacyFile = path.join(legacyRoot, legacyProject.assets.find(asset => asset.id === IDS.assetChar)!.relativePath);
+    const projectFile = path.join(legacyRoot, 'project.json'), originalJson = await readFile(projectFile);
+    expect((await projects.openReadOnly(legacyRoot)).project.assets.find(asset => asset.id === IDS.assetChar)?.sha256).toBeUndefined();
+    const verify = async () => expect(await data({ action: 'preview-performance-handoff', episodeId: 'target', packet })).toMatchObject({
+      rows: [{ status: 'mapping-ready', resourceRecordId: 'hashed' }, { status: 'unverified-media', mediaIssues: [{ assetId: IDS.assetChar, health: 'unavailable', reasonCode: 'missing-historical-digest' }] }],
+      wroteProject: false,
+    });
+    await verify();
+    await writeFile(legacyFile, legacy.image.replace('rect', 'circle'));
+    await verify();
+    const ref = packet.performances[1]!;
+    const search = await data({ action: 'search-performances', episodeId: 'target', terms: ['开门'] });
+    const occurrence = (search.rows as SeriesPerformanceSearchRow[]).find(row => row.resourceRecordId === 'legacy')?.source?.borrowOccurrence;
+    expect(occurrence).toBeDefined();
+    expect(await series({ name: 'series.continuity', seriesId: 'series', action: 'prepare-flashback', episodeId: 'target',
+      occurrence: occurrence!, currentCharacterId: hashed.actor.id, handoffReference: ref })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(selectFlashback).not.toHaveBeenCalled();
+    expect(await readFile(projectFile)).toEqual(originalJson);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

@@ -1594,6 +1594,17 @@ export function createDesktopAutomationSeries(options: {
     return finish(null);
   }
 
+  // For an exact handoff, present nonempty legacy bytes are not proof of
+  // the bytes covered by the historical approval. Ordinary legacy reads
+  // retain their established health semantics.
+  async function inspectHandoffMedia(root: string, asset: Project['assets'][number] | undefined) {
+    if (!asset) return { health: 'missing' as const };
+    const health = await inspectGenesisAsset(root, asset);
+    return health === 'ready' && !asset.sha256
+      ? { health: 'unavailable' as const, reasonCode: 'missing-historical-digest' as const }
+      : { health };
+  }
+
   async function prepareFlashback(inSeries: Series, command: Extract<DesktopSeriesCommand,{action:'prepare-flashback'}>, workbench?: WorkbenchPerformanceScope) {
     const selected=command.occurrence;
     const target=inSeries.episodes.find(row=>row.episodeId===command.episodeId);
@@ -1622,8 +1633,11 @@ export function createDesktopAutomationSeries(options: {
         savedPerformanceToken(current!,target,source,record,row,checked.presentation.saved!.version)===selected.token);
       if (command.handoffReference) {
         const ref = command.handoffReference;
+        const dependencies = new Set<string>();
         if (!current || !record || !approved || approved.approval.scope.kind !== 'series' ||
-            JSON.stringify(handoffRefFor(current, checked.project, source, record, target.episodeId)) !== JSON.stringify(ref)) return undefined;
+            JSON.stringify(handoffRefFor(current, checked.project, source, record, target.episodeId, dependencies)) !== JSON.stringify(ref)) return undefined;
+        const assets = new Map(checked.project.assets.map(asset => [asset.id, asset]));
+        for (const id of dependencies) if ((await inspectHandoffMedia(checked.root, assets.get(id))).health !== 'ready') return undefined;
         const receivers = handoffTargetCharacters(current, editor.project, target.episodeId, ref.identityRef);
         if (receivers.size !== 1 || !command.currentCharacterId || !receivers.has(command.currentCharacterId)) return undefined;
       }
@@ -1757,7 +1771,7 @@ export function createDesktopAutomationSeries(options: {
     const verified = new Map<string, ReturnType<typeof pinnedPerformanceEpisode>>();
     const rows = [];
     const proofs: { index: number; source: Episode; record: Resource; root: string; version: string; ref: SeriesPerformanceHandoffRef; characterId: string }[] = [];
-    const checkedMedia = new Map<string, GenesisAssetHealth>();
+    const checkedMedia = new Map<string, Awaited<ReturnType<typeof inspectHandoffMedia>>>();
     for (const ref of command.packet.performances) {
       const owners = series.episodes.filter(row => row.projectId === ref.projectId);
       const source = owners[0];
@@ -1789,9 +1803,9 @@ export function createDesktopAutomationSeries(options: {
       for (const assetId of dependencies) {
         const key = ref.projectId + '/' + assetId;
         const asset = assets.get(assetId);
-        const health = checkedMedia.get(key) ?? (asset ? await inspectGenesisAsset(sourceProject.root, asset) : 'missing');
-        checkedMedia.set(key, health);
-        if (health !== 'ready') mediaIssues.push({ assetId, health });
+        const checked = checkedMedia.get(key) ?? await inspectHandoffMedia(sourceProject.root, asset);
+        checkedMedia.set(key, checked);
+        if (checked.health !== 'ready') mediaIssues.push({ assetId, ...checked });
       }
       if (mediaIssues.length) {
         const status = mediaIssues.some(item => item.health === 'missing') ? 'missing-media'
