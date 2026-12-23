@@ -27,52 +27,105 @@ function matrixPlan(layout) {
   return result;
 }
 
-function verifyReceipts(layout, candidate, receipts) {
+function summarizeReceipts(layout, candidate, receipts, readProblems = [], jobStatuses = []) {
   const expected = matrixPlan(layout);
-  if (receipts.length !== expected.length || new Set(receipts.map(r => r.id)).size !== expected.length) throw Error('Missing or duplicated matrix receipt');
-  const manifests = {};
-  const observed = { unit: [], integration: [] };
+  const problems = [...readProblems], tasks = [];
+  const manifests = {}, observed = { unit: [], integration: [] };
   const counts = { unit: { passed: 0, skipped: 0 }, integration: { passed: 0, skipped: 0 } };
   const skips = [], caseIds = new Set();
   let elapsedMs = 0;
+  const expectedIds = new Set(expected.map(task => task.id));
+  const label = value => typeof value === 'string' ? value : 'unknown';
+  const validFiles = value => Array.isArray(value) && value.length > 0 && value.every(file =>
+    typeof file === 'string' && file.startsWith('tests/') && !file.split('/').includes('..') && !/[\\\0\r\n]/.test(file));
+  for (const receipt of receipts) if (!expectedIds.has(receipt?.id)) problems.push(`Unexpected or malformed matrix receipt: ${label(receipt?.id)}`);
   for (const task of expected) {
-    const receipt = receipts.find(r => r.id === task.id);
-    if (!receipt || receipt.candidate !== candidate || receipt.platform !== 'win32' || receipt.results.length !== task.commands.length) throw Error(`Invalid receipt: ${task.id}`);
+    const matches = receipts.filter(r => r?.id === task.id);
+    const taskStatus = { id: task.id, status: 'success', checks: [] };
+    const actual = jobStatuses.filter(job => job?.name === `CI / ${task.id}`);
+    if (actual.length === 1) taskStatus.jobConclusion = actual[0].conclusion ?? actual[0].status ?? 'unknown';
+    tasks.push(taskStatus);
+    if (matches.length !== 1) {
+      taskStatus.status = matches.length ? 'invalid' : 'missing';
+      problems.push(`${matches.length ? 'Duplicated' : 'Missing'} matrix receipt: ${task.id}`);
+      taskStatus.checks = task.commands.map(command => ({ command, status: 'missing' }));
+      continue;
+    }
+    const receipt = matches[0];
+    if (receipt.candidate !== candidate || receipt.platform !== 'win32' || !Array.isArray(receipt.results) ||
+        !Number.isFinite(receipt.elapsedMs) || receipt.elapsedMs < 0) {
+      taskStatus.status = 'invalid';
+      problems.push(`Invalid receipt: ${task.id}`);
+      taskStatus.checks = task.commands.map(command => ({ command, status: 'unverified' }));
+      continue;
+    }
     elapsedMs += receipt.elapsedMs;
+    for (const result of receipt.results) {
+      if (!task.commands.includes(result?.command)) {
+        taskStatus.status = 'invalid';
+        problems.push(`Unexpected check in ${task.id}: ${label(result?.command)}`);
+      }
+    }
     for (const command of task.commands) {
-      const result = receipt.results.find(r => r.command === command);
-      if (!result || result.status !== 'success') throw Error(`Missing or failed check: ${command}`);
-      const match = /^(unit|integration):(\d+)\/(\d+)$/.exec(command);
-      if (!match) continue;
-      const [, suite, index] = match;
-      if (!Array.isArray(result.files) || !result.files.length) throw Error(`No verified test files: ${command}`);
-      if (index === '1') {
-        if (!Array.isArray(result.manifest) || !result.manifest.length) throw Error(`No expected file manifest: ${suite}`);
-        manifests[suite] = result.manifest;
+      const matches = receipt.results.filter(r => r?.command === command);
+      const result = matches[0];
+      const check = { command, status: result?.status ?? 'missing' };
+      taskStatus.checks.push(check);
+      if (matches.length !== 1 || result.status !== 'success') {
+        check.status = matches.length > 1 ? 'invalid' : matches.length === 0 ? 'missing' :
+          ['failure','cancelled','skipped'].includes(result.status) ? result.status : 'invalid';
+        taskStatus.status = 'incomplete';
+        if (result?.error) check.error = result.error;
+        if (result?.diagnostic) check.diagnostic = result.diagnostic;
+        problems.push(`${matches.length > 1 ? 'Duplicated' : 'Missing or failed'} check: ${command} (${check.status})`);
+        continue;
       }
-      const validated = verifyCaseCoverage(result.cases, result.files);
-      if (result.passed !== validated.passed || result.skipped !== validated.skipped) throw Error(`Case totals disagree: ${command}`);
-      for (const row of result.cases) {
-        const key = `${suite}:${row.id}`;
-        if (caseIds.has(key)) throw Error(`Duplicated case coverage: ${row.file}: ${row.name}`);
-        caseIds.add(key);
+      try {
+        const match = /^(unit|integration):(\d+)\/(\d+)$/.exec(command);
+        if (!match) continue;
+        const [, suite, index] = match;
+        if (!validFiles(result.files)) throw Error(`No verified test files: ${command}`);
+        if (index === '1' && !validFiles(result.manifest)) throw Error(`No expected file manifest: ${suite}`);
+        const validated = verifyCaseCoverage(result.cases, result.files);
+        if (result.passed !== validated.passed || result.skipped !== validated.skipped) throw Error(`Case totals disagree: ${command}`);
+        const keys = result.cases.map(row => `${suite}:${row.id}`);
+        if (keys.some(key => caseIds.has(key))) throw Error(`Duplicated case coverage: ${command}`);
+        for (const key of keys) caseIds.add(key);
+        if (index === '1') manifests[suite] = result.manifest;
+        observed[suite].push(...result.files);
+        counts[suite].passed += validated.passed;
+        counts[suite].skipped += validated.skipped;
+        skips.push(...validated.skips.map(item => `${suite}: ${item}`));
+        check.files = result.files.length;
+        check.passed = validated.passed;
+        check.skipped = validated.skipped;
+      } catch (error) {
+        check.status = 'invalid'; check.error = error.message;
+        taskStatus.status = 'incomplete';
+        problems.push(error.message);
       }
-      observed[suite].push(...result.files);
-      counts[suite].passed += validated.passed;
-      counts[suite].skipped += validated.skipped;
-      skips.push(...validated.skips.map(item => `${suite}: ${item}`));
     }
   }
   for (const suite of suites) {
-    if (!counts[suite].passed) throw Error(`No required ${suite} cases executed; complete coverage unavailable`);
+    if (!counts[suite].passed) problems.push(`No required ${suite} cases executed; complete coverage unavailable`);
     const manifest = manifests[suite];
     const files = observed[suite];
+    const sortedManifest = manifest ? [...manifest].sort() : [];
     if (!manifest || new Set(manifest).size !== manifest.length || new Set(files).size !== files.length ||
-      files.length !== manifest.length || [...files].sort().join('\n') !== [...manifest].sort().join('\n')) {
-      throw Error(`Missing or duplicated ${suite} file coverage`);
+      files.length !== manifest.length || [...files].sort().some((file, index) => file !== sortedManifest[index])) {
+      problems.push(`Missing or duplicated ${suite} file coverage`);
     }
   }
-  return { counts, skips, files: Object.fromEntries(suites.map(suite => [suite, observed[suite].length])), executionMinutes: elapsedMs / 60000 };
+  return { complete: problems.length === 0, problems, tasks, counts, skips,
+    files: Object.fromEntries(suites.map(suite => [suite, observed[suite].length])),
+    expectedFiles: Object.fromEntries(suites.map(suite => [suite, manifests[suite]?.length ?? null])),
+    executionMinutes: elapsedMs / 60000 };
+}
+
+function verifyReceipts(layout, candidate, receipts) {
+  const summary = summarizeReceipts(layout, candidate, receipts);
+  if (!summary.complete) throw Error(summary.problems.join('\n'));
+  return summary;
 }
 
 function pnpm(args, capture = false, extraEnv = {}) {
@@ -159,6 +212,24 @@ function testReport(data, evidence) {
   return { files, cases, ...validated };
 }
 
+function failedTestDiagnostic(report) {
+  try {
+    const data = JSON.parse(readFileSync(report, 'utf8'));
+    if (!Array.isArray(data.testResults)) return { report: 'invalid' };
+    const failures = data.testResults.flatMap(file => {
+      const name = relativeTest(file.name);
+      const cases = (file.assertionResults ?? []).filter(test => !['passed', 'skipped', 'todo'].includes(test.status))
+        .map(test => ({ file: name, name: test.fullName, status: test.status,
+          message: test.failureMessages?.[0]?.slice(0, 500) ?? null }));
+      if (file.status === 'failed' && !cases.length) cases.push({ file: name, name: null, status: 'failed', message: file.message?.slice(0, 500) ?? null });
+      return cases;
+    });
+    return { report: 'available', files: data.testResults.length,
+      passed: data.numPassedTests ?? null, skipped: data.numPendingTests ?? null,
+      failed: data.numFailedTests ?? null, failures };
+  } catch (error) { return { report: error.code === 'ENOENT' ? 'missing' : 'invalid' }; }
+}
+
 function runCheck(command, out) {
   if (command === 'renderer-types') pnpm(['exec', 'tsc', '--noEmit']);
   else if (command === 'electron-types') pnpm(['exec', 'tsc', '-p', 'tsconfig.electron.json', '--noEmit']);
@@ -176,10 +247,17 @@ function runCheck(command, out) {
     const manifest = index === '1' ? JSON.parse(pnpm(['exec', 'vitest', 'list', '--filesOnly', '--json', ...config], true)).map(t => relativeTest(t.file)) : undefined;
     const report = path.join(out, `${suite}-${index}.report.json`);
     const caseReport = path.join(out, `${suite}-${index}.cases.json`);
-    pnpm(['exec', 'vitest', 'run', ...config, `--shard=${index}/${count}`, '--maxWorkers=2', '--reporter=default', '--reporter=json',
-      '--reporter=./scripts/ci-case-reporter.mjs', `--outputFile.json=${report}`], false, { CI_CASE_RECEIPT: caseReport });
-    const data = JSON.parse(readFileSync(report, 'utf8'));
-    return { manifest, ...testReport(data, JSON.parse(readFileSync(caseReport, 'utf8'))) };
+    try {
+      pnpm(['exec', 'vitest', 'run', ...config, `--shard=${index}/${count}`, '--maxWorkers=2', '--reporter=default', '--reporter=json',
+        '--reporter=./scripts/ci-case-reporter.mjs', `--outputFile.json=${report}`], false, { CI_CASE_RECEIPT: caseReport });
+      const data = JSON.parse(readFileSync(report, 'utf8'));
+      return { manifest, ...testReport(data, JSON.parse(readFileSync(caseReport, 'utf8'))) };
+    } catch (error) {
+      // Keep the primary exit/coverage error. A missing or corrupt report is
+      // separate diagnostic information, never a second exception.
+      error.diagnostic = failedTestDiagnostic(report);
+      throw error;
+    }
   }
   return {};
 }
@@ -192,7 +270,7 @@ function execute(layout, id, out, candidate) {
   for (const command of task.commands) {
     const begin = Date.now();
     try { results.push({ command, status: 'success', ...runCheck(command, out), elapsedMs: Date.now() - begin }); }
-    catch (error) { console.error(error); results.push({ command, status: 'failure', elapsedMs: Date.now() - begin }); }
+    catch (error) { console.error(error); results.push({ command, status: 'failure', error: error.message, diagnostic: error.diagnostic, elapsedMs: Date.now() - begin }); }
   }
   const receipt = { id, candidate, platform: process.platform, elapsedMs: Date.now() - start, results };
   writeFileSync(path.join(out, 'receipt.json'), JSON.stringify(receipt));
@@ -200,8 +278,21 @@ function execute(layout, id, out, candidate) {
 }
 
 function loadReceipts(dir) {
-  return readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry =>
-    JSON.parse(readFileSync(path.join(dir, entry.name, 'receipt.json'), 'utf8')));
+  const receipts = [], problems = [];
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); }
+  catch (error) { return { receipts, problems: [`Receipt directory unavailable: ${error.code ?? 'unknown'}`] }; }
+  for (const entry of entries.filter(entry => entry.isDirectory())) {
+    try { receipts.push(JSON.parse(readFileSync(path.join(dir, entry.name, 'receipt.json'), 'utf8'))); }
+    catch (error) { problems.push(`Unreadable receipt ${entry.name}: ${error.code ?? 'invalid JSON'}`); }
+  }
+  return { receipts, problems };
+}
+
+function readJobStatuses(file) {
+  if (!file || !existsSync(file)) return [];
+  try { return readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)); }
+  catch { return []; } // supplemental evidence only; receipt checks still decide
 }
 
 function main() {
@@ -213,12 +304,14 @@ function main() {
     console.log(output);
   } else if (action === 'run') execute(layout, process.env.CI_TASK, process.env.CI_RECEIPTS, candidate);
   else if (action === 'verify') {
-    const summary = verifyReceipts(layout, candidate, loadReceipts(process.env.CI_RECEIPTS));
-    const message = `## Core CI: complete coverage\nCandidate: ${candidate}\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`;
+    const loaded = loadReceipts(process.env.CI_RECEIPTS);
+    const summary = summarizeReceipts(layout, candidate, loaded.receipts, loaded.problems, readJobStatuses(process.env.CI_JOB_STATUS));
+    const message = `## Core CI: ${summary.complete ? 'complete coverage' : 'incomplete coverage'}\nCandidate: ${candidate}\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`;
     console.log(message);
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, message);
+    if (!summary.complete) process.exitCode = 1;
   } else throw Error(`Unknown matrix command: ${action}`);
 }
 
 if (require.main === module) main();
-module.exports = { matrixPlan, verifyReceipts, testReport, verifyCaseCoverage };
+module.exports = { matrixPlan, verifyReceipts, summarizeReceipts, loadReceipts, failedTestDiagnostic, testReport, verifyCaseCoverage };

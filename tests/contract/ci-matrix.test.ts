@@ -1,8 +1,11 @@
 import { createRequire } from 'node:module';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const { matrixPlan, verifyReceipts, testReport } = require('../../scripts/ci-matrix.cjs');
+const { matrixPlan, verifyReceipts, summarizeReceipts, loadReceipts, testReport, failedTestDiagnostic } = require('../../scripts/ci-matrix.cjs');
 type Task = { id: string; commands: string[] };
 const candidate = 'test-candidate';
 
@@ -105,4 +108,47 @@ it('allows a legitimately skipped shard but rejects a full required suite with n
   second.cases = second.cases!.map(row => ({ ...row, mode: 'skip', state: 'skipped' }));
   second.passed = 0; second.skipped = 1; second.skips = ['declared conditional'];
   expect(() => verifyReceipts('4', candidate, items)).toThrow(/no required unit cases executed/i);
+});
+
+it('retains other successful check receipts and first-cause diagnostics when multiple checks fail', () => {
+  const good = receipts('4');
+  const mixed = good.filter(r => r.id !== 'unit-2').map(r => ({ ...r, results: r.results.map(result =>
+    result.command === 'renderer-types' ? { ...result, status: 'failure', error: 'tsc exited 2' } :
+    result.command === 'integration:1/1' ? { ...result, status: 'cancelled' } : result) }));
+  const summary = summarizeReceipts('4', candidate, mixed, ['Unreadable receipt flash-ci-unit-2: invalid JSON'], [{name:'CI / unit-2',status:'completed',conclusion:'cancelled'}]);
+  expect(summary.complete).toBe(false);
+  expect(summary.tasks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'static-build', status: 'incomplete', checks: expect.arrayContaining([
+      {command:'renderer-types',status:'failure',error:'tsc exited 2'}, {command:'lint',status:'success'},
+    ]) }),
+    expect.objectContaining({id:'unit-1',status:'success'}), expect.objectContaining({id:'unit-2',status:'missing',jobConclusion:'cancelled'}),
+    expect.objectContaining({id:'integration-1',status:'incomplete',checks:[{command:'integration:1/1',status:'cancelled'}]}),
+  ]));
+  expect(summary.counts.unit.passed).toBe(1);
+  expect(summary.problems).toEqual(expect.arrayContaining([expect.stringContaining('invalid JSON'), expect.stringContaining('renderer-types'), expect.stringContaining('unit-2'), expect.stringContaining('integration:1/1')]));
+  expect(summarizeReceipts('4', candidate, good).complete).toBe(true);
+});
+it('reads independent receipts even when one is corrupt, and preserves failed test identity', () => {
+  const dir = mkdtempSync(join(tmpdir(),'panda-ci-receipts-'));
+  try {
+    mkdirSync(join(dir,'good')); mkdirSync(join(dir,'corrupt'));
+    writeFileSync(join(dir,'good','receipt.json'),JSON.stringify(receipts('4')[0]));
+    writeFileSync(join(dir,'corrupt','receipt.json'),'{bad');
+    expect(loadReceipts(dir)).toMatchObject({receipts:[{id:'static-build'}],problems:[expect.stringContaining('corrupt')]});
+    const file = join(dir,'report.json');
+    writeFileSync(file, JSON.stringify({numPassedTests:1,numFailedTests:1,numPendingTests:0,testResults:[{name:process.cwd()+'/'+sampleFile,status:'failed',assertionResults:[{fullName:'required case',status:'failed',failureMessages:['original failure']}] }]}));
+    expect(failedTestDiagnostic(file)).toMatchObject({report:'available', passed:1, failed:1, failures:[{file:sampleFile,name:'required case',message:'original failure'}]});
+    expect(failedTestDiagnostic(join(dir,'missing.json'))).toEqual({report:'missing'});
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+it('rejects corrupt non-string manifest items without dropping other task evidence', () => {
+  const bad = receipts('4');
+  const row = bad.find(r => r.id === 'unit-1')!.results[0]!;
+  for (const manifest of [row.manifest!.map(file => [file]), [{toString:null}, row.manifest![1]]]) {
+    const modified = bad.map(r => ({...r,results:r.results.map(check => check.command === 'unit:1/2' ? {...check,manifest} : check)}));
+    const summary = summarizeReceipts('4',candidate,modified);
+    expect(summary.complete).toBe(false);
+    expect(summary.tasks).toEqual(expect.arrayContaining([expect.objectContaining({id:'unit-1',status:'incomplete'}), expect.objectContaining({id:'integration-1',status:'success'})]));
+  }
 });
