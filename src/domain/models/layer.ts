@@ -549,6 +549,11 @@ export const LayerSchema = z
         timeMs: MillisecondsSchema,
         offsetX: FiniteNumberSchema,
         offsetY: FiniteNumberSchema,
+        interpX: AnimationKeySchema.shape.interpolationToNext.optional(),
+        interpY: AnimationKeySchema.shape.interpolationToNext.optional(),
+        curveX: AnimationKeySchema.shape.curveToNext,
+        curveY: AnimationKeySchema.shape.curveToNext,
+        manual: z.literal(true).optional(),
       })).min(1).max(256),
     }).optional(),
   })

@@ -253,7 +253,8 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
         delayFrames,
         baseOffsetX,
         baseOffsetY,
-        points: samples.map((_, idx) => ({
+        points: samples.map(({ interpX, interpY, curveX, curveY }, idx) => ({
+          interpX, interpY, curveX, curveY,
           timeMs: targetTimes[idx]!,
           offsetX: nextXKeys[idx]!.value,
           offsetY: nextYKeys[idx]!.value,
@@ -321,7 +322,7 @@ export interface BorrowedMotionDiff {
 
 /** Compare a layer's live position keyframes against its persisted motionBorrowReceipt
  * so preview and reopen can clearly distinguish borrowed vs manually edited points. */
-export function inspectBorrowedMotionManualEdits(layer: Layer): BorrowedMotionDiff {
+export function inspectBorrowedMotionManualEdits(layer: Layer, incoming: readonly number[] = []): BorrowedMotionDiff {
   const receipt = layer.motionBorrowReceipt;
   if (!receipt) {
     return { hasReceipt: false, sourceLayerId: null, borrowedTimesMs: [], manuallyModifiedTimesMs: [], manuallyAddedTimesMs: [] };
@@ -337,12 +338,15 @@ export function inspectBorrowedMotionManualEdits(layer: Layer): BorrowedMotionDi
   for (const pt of receipt.points) {
     const kx = xKeys.find(k => k.timeMs === pt.timeMs);
     const ky = yKeys.find(k => k.timeMs === pt.timeMs);
-    if (!kx || !ky || Math.abs(kx.value - pt.offsetX) > 1e-4 || Math.abs(ky.value - pt.offsetY) > 1e-4) {
+    if (!kx || !ky || pt.manual ||
+        kx.interpolationToNext !== (pt.interpX ?? 'linear') || ky.interpolationToNext !== (pt.interpY ?? 'linear') ||
+        JSON.stringify(kx.curveToNext) !== JSON.stringify(pt.curveX) || JSON.stringify(ky.curveToNext) !== JSON.stringify(pt.curveY) ||
+        Math.abs(kx.value - pt.offsetX) > 1e-4 || Math.abs(ky.value - pt.offsetY) > 1e-4) {
       manuallyModifiedTimesMs.push(pt.timeMs);
     }
   }
-  const minTime = Math.min(...borrowedTimesMs);
-  const maxTime = Math.max(...borrowedTimesMs);
+  const minTime = Math.min(...borrowedTimesMs, ...incoming);
+  const maxTime = Math.max(...borrowedTimesMs, ...incoming);
   const addedSet = new Set<number>();
   for (const key of [...xKeys, ...yKeys]) {
     if (key.timeMs >= minTime && key.timeMs <= maxTime && !receiptTimeSet.has(key.timeMs)) {
@@ -470,7 +474,7 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
       continue;
     }
 
-    const diff = inspectBorrowedMotionManualEdits(target);
+    const diff = inspectBorrowedMotionManualEdits(target, targetTimes);
     const allManualTimes = [...new Set([...diff.manuallyModifiedTimesMs, ...diff.manuallyAddedTimesMs])].sort((a, b) => a - b);
     const manualSet = new Set(allManualTimes);
     const overwriteSet = new Set(spec.overwriteManualTimesMs ?? []);
@@ -487,7 +491,7 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
 
     const newXKeys: NumericKeyframe[] = [];
     const newYKeys: NumericKeyframe[] = [];
-    const nextReceiptPoints: { timeMs: number; offsetX: number; offsetY: number }[] = [];
+    const nextReceiptPoints: typeof receipt.points = [];
 
     for (let idx = 0; idx < samples.length; idx++) {
       const sample = samples[idx]!;
@@ -497,7 +501,7 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
       if (preservedSet.has(timeMs)) {
         // Keep the user's manually edited keyframe untouched; record original receipt value so it remains detectable as manual!
         const oldPt = receipt.points.find(p => p.timeMs === timeMs);
-        nextReceiptPoints.push(oldPt ?? { timeMs, offsetX: computedX, offsetY: computedY });
+        nextReceiptPoints.push(oldPt ?? { manual: true, timeMs, offsetX: computedX, offsetY: computedY });
         continue;
       }
       newXKeys.push({
@@ -508,7 +512,8 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
         timeMs, value: computedY, interpolationToNext: sample.interpY,
         ...(sample.curveY ? { curveToNext: sample.curveY } : {}),
       });
-      nextReceiptPoints.push({ timeMs, offsetX: computedX, offsetY: computedY });
+      nextReceiptPoints.push({ timeMs, offsetX: computedX, offsetY: computedY,
+        interpX: sample.interpX, interpY: sample.interpY, curveX: sample.curveX, curveY: sample.curveY });
     }
     const nextReceiptTimes = new Set(nextReceiptPoints.map(p => p.timeMs));
     for (const oldPt of receipt.points) {

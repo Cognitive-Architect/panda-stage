@@ -342,3 +342,20 @@ it('retains the exact step endpoint and samples asynchronous eased axes (#2153 R
   expect(middle.value).toBeGreaterThan(-50);
   expect(middle.curveToNext?.window).toBeDefined();
 });
+
+it('protects step, curve and delayed collisions through repeated reapply (#2153 R7)', () => {
+  const f = buildThreeSporesFixture();
+  const input = { shotId: f.shotId, sourceLayerId: f.spore1Id, targets: [{ layerId: f.spore3Id }] };
+  let project = planMotionBorrow(f.project, input).candidateProject!;
+  const keys = () => project.shots[0]!.layers.find(l => l.id === f.spore3Id)!.shotMotion!.tracks.find(a => a.property === 'transform.offsetX')!.keys;
+  keys()[1]!.interpolationToNext = 'step';
+  keys()[2]!.curveToNext = { bezier: { x1: 0.1, y1: 0.2, x2: 0.5, y2: 0.8 } };
+  keys().push({ timeMs: frameTimeMs(20, 24), value: 312, interpolationToNext: 'linear' });
+  const manual = structuredClone([keys()[1]!, keys()[2]!, keys().at(-1)!]);
+  for (const delayFrames of [4, 4]) {
+    const plan = planMotionBorrowReapply(ProjectSchema.parse(project), { ...input, targets: [{ layerId: f.spore3Id, delayFrames }] });
+    expect(plan.appliedTargets[0]!.preservedManualTimesMs).toEqual(manual.map(k => k.timeMs));
+    project = plan.candidateProject!;
+    expect(keys()).toEqual(expect.arrayContaining(manual));
+  }
+});
