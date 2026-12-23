@@ -1,3 +1,4 @@
+import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
 import { planCharacterReach } from '../../domain/services/CharacterReachService';
 import { characterEndEffectorLockActiveAt } from '../../domain/character-end-effector-lock';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -98,6 +99,7 @@ type SequencePlan = {
 };
 type Set = {
   ensembleGrip?: true;
+  ensembleFraming?: true;
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
@@ -959,16 +961,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             owner.contactMarks?.some(mark => mark.id === action.grip!.gripMarkId && mark.kind === 'grip')))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '请选择独立道具的明确握点及新演员动作起点；不移动道具或猜测接触对象。' };
       }
+      if (action.cameraFraming) assertEnsembleRhythmCameraKey(base, shot.id, action.cameraFraming);
       const [lock] = action.selection.lockedIntervals;
       if (!lock) throw Error('请选择相邻原节拍。');
       const set: Set = { id: crypto.randomUUID(), goal: '只借原节奏 · 新演员已有动作', base, revision: editor.current.revision,
         shotIds: [shot.id], scopeOptions: action.grip ? { allowSharedDefinitions: true } : {}, candidates: new Map(),
-        ...(action.grip && { ensembleGrip: true as const }) };
-      const candidates = [summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base)];
+        ...(action.grip && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }) };
+      const candidates: (ReturnType<typeof summary> & { cameraFraming?: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'> })[] =
+        [summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base)];
       const limitations: string[] = [];
       const clocks = new Set<number>();
       for (const [label, lockedIntervals] of [['B · 按新对白适配', []], ['C · 保留原相邻帧距', [lock]]] as const) {
         let candidate: Candidate | undefined;
+        let cameraFraming: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'> | undefined;
         try {
           const plan = planEnsembleRhythmClock(base, shot.id, { ...action.selection, lockedIntervals: [...lockedIntervals] });
           if (!plan.canApply) throw Error(plan.blockers[0]?.message ?? '所选节奏不可用。');
@@ -1028,8 +1033,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 [], undefined, [], retimed.retimeBaseline?.[0]);
             }
           }
+          if (action.cameraFraming) {
+            const prior = candidate;
+            const { project: framedProject, ...proof } = reframeEnsembleRhythmCamera(prior.project, shot.id, event.id, action.cameraFraming);
+            cameraFraming = proof;
+            set.candidates.delete(prior.id);
+            candidate = makeCandidate(set, label, framedProject, [], prior.changes, false, pathKeys(prior.followingPaths),
+              [], undefined, [], prior.retimeBaseline?.[0]);
+          }
           clocks.add(to.timeMs);
-          candidates.push(summary(candidate, base));
+          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }) });
         } catch (error) {
           if (candidate) set.candidates.delete(candidate.id);
           limitations.push(label + '：' + (error instanceof Error ? error.message : '无法试演。'));
@@ -2277,6 +2290,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     // A grip proof is tied to the exact native actor and prop geometry.
     // It cannot travel through a retained or recombined generic candidate
     // without that proof; the adopted native action remains editable.
+    if (set.ensembleFraming && (!['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind) ||
+        set.revision !== editor.current.revision && action.kind !== 'release'))
+      return { ok: false, code: set.revision !== editor.current.revision ? 'REVISION_CONFLICT' : 'INVALID_REQUEST',
+        message: '构图试演仅对当前版本的明确演员和机位帧有效；请整版核对，不拆分或跨版本留存。' };
     if (set.ensembleGrip && !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
       return { ok: false, code: 'INVALID_REQUEST', message: '握点试演请在当前工程整版核对采纳；不拆分或跨版本留存旧求解结果。' };
     if (set.ensembleGrip && set.revision !== editor.current.revision && action.kind !== 'release')

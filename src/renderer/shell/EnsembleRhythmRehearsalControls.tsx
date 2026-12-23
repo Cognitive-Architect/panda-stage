@@ -9,7 +9,7 @@ import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
-type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown };
+type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown; cameraFraming?: { keyTimeMs: number; coverage: string } };
 
 /** Two selected source beats, two explicit local cues; no old actor or sound copied. */
 export function EnsembleRhythmRehearsalControls({ project, shot, revision, blocked, dispatch, release }: {
@@ -23,6 +23,8 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const [second, setSecond] = useState('');
   const [anchor, setAnchor] = useState('');
   const [moving, setMoving] = useState('');
+  const [cameraTime, setCameraTime] = useState('');
+  const [cameraActor, setCameraActor] = useState('');
   const [hand, setHand] = useState('');
   const [grip, setGrip] = useState('');
   const [approach, setApproach] = useState(0);
@@ -62,8 +64,13 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const validGrip = !hand && !grip || hands.some(bone => bone.id === hand) && !!selectedGrip &&
     [approach, contact, recovery].every(value => Number.isInteger(value) && value >= 0 && value <= 120) &&
     approach < contact && contact < recovery;
+  const cameraKeys = shot.camera?.mode === 'manual' && !shot.camera.overrides?.length ? shot.camera.keys.filter(key =>
+    !key.dialogueAnchorId && key.timeMs < shot.durationMs && !cues.some(cue => cue.cameraKeyTimes?.includes(key.timeMs))) : [];
+  const cameraActors = shot.layers.filter(row => row.source.kind === 'character');
+  const validFraming = !cameraTime && !cameraActor || cameraKeys.some(row => String(row.timeMs) === cameraTime) &&
+    cameraActors.some(row => row.id === cameraActor);
   const ready = !!from && !!to && from.offsetMs < to.offsetMs && Number.isInteger(duration) && duration > to.offsetMs &&
-    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip;
+    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip && validFraming;
   if (!recipes.length || !movingCues.length) return null;
   return <details><summary>新演员只借相邻节奏 · 带声试演</summary>
     {!group ? <fieldset disabled={blocked}>
@@ -92,6 +99,12 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
           <label>自新动作起点恢复帧<input type="number" min={2} max={120} value={recovery} onChange={e => setRecovery(e.target.valueAsNumber)}/></label>
         </>}
       </>}
+      {cameraKeys.length > 0 && <label>重算本镜机位帧<select value={cameraTime} onChange={e => {
+        setCameraTime(e.target.value); if (!e.target.value) setCameraActor('');
+      }}><option value="">保留原机位</option>{cameraKeys.map(row => <option key={row.timeMs} value={row.timeMs}>{row.timeMs} ms</option>)}</select></label>}
+      {cameraTime && <label>构图居中演员<select value={cameraActor} onChange={e => setCameraActor(e.target.value)}>
+        <option value="">明确选演员</option>{cameraActors.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>}
+      {cameraTime && <small>仅按本版动作覆盖的所选机位帧重算演员几何中心；倍率、旋转和其他机位键保留。</small>}
       <Button disabled={!ready} onClick={() => dispatch(async run => {
         if (!alive.current || registering.current || owner.current) return;
         registering.current = true;
@@ -99,6 +112,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
           const result = await run({ kind: 'ensemble-rhythm-start', expectedRevision: revision, shotId: shot.id,
             selection: { recipeId, targetDialogueId: dialogueId, sourceDurationMs: duration, markerIds: [first, second],
               lockedIntervals: [{ fromMarkerId: first, toMarkerId: second }] }, anchorCueId: anchor, movingCueId: moving, actorEventId: selected!.event.id,
+            ...(cameraTime && cameraActor && { cameraFraming: { layerId: cameraActor, keyTimeMs: Number(cameraTime) } }),
             ...(hand && selectedGrip && { grip: { handBoneId: hand, targetLayerId: selectedGrip.layer.id, gripMarkId: selectedGrip.mark.id,
               approachOffsetFrames: approach, contactOffsetFrames: contact, recoveryOffsetFrames: recovery } }) });
           const id = String(result.setId);
@@ -112,6 +126,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
         onChange={e => setAcceptDefinition(e.target.checked)}/>同意新增当前实例专用握点动作定义，不改变已有角色动作</label>}
       <label>采纳理由<input value={note} maxLength={160} onChange={e => setNote(e.target.value)}/></label>
       {group.candidates.map(row => <div key={row.id}><span>{row.label}</span>
+        {row.cameraFraming && <small>{row.cameraFraming.keyTimeMs} ms · 已核对演员几何中心，仍需看片</small>}
         <Button disabled={blocked} variant="secondary" onClick={() => dispatch(async run => {
           const result = await run({ kind: 'preview', setId: group.id, candidateId: row.id, shotId: shot.id,
             currentCandidate: { revision, version: row.version } });
