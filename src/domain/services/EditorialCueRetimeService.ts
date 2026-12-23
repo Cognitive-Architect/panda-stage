@@ -8,7 +8,7 @@ import { effectDriverTime, type EffectRetimeAudioPolicy } from '../models/effect
 import type { Layer } from '../models/layer';
 import type { TimelineEvent } from '../models/timeline-event';
 import { ProjectSchema, type Project } from '../models/project';
-import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch } from '../models/editorialCueRetimeBatch';
+import { EditorialCueRetimeBatchSchema, type EditorialCueRetimeBatch, type EditorialSecondaryCompression } from '../models/editorialCueRetimeBatch';
 import { prepareShot } from '../prepared-shot';
 import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { assertShotEditable } from '../models/shotFinal';
@@ -19,7 +19,7 @@ import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthori
 import { planEffectCueRetime } from './EffectCueRetimeService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
-import { isBatchShiftablePointEvent, type BatchShiftablePointEvent } from './TimelineEventBatchService';
+import { isBatchShiftablePointEvent, TimelineEventBatchService, type BatchShiftablePointEvent } from './TimelineEventBatchService';
 
 const digest = (value: unknown) => bytesToHex(sha256(stableReceiptJson(value)));
 type Input = { sequenceId: string; occurrenceId: string; cueId: string; deltaFrames: number; audioPolicy?: EffectRetimeAudioPolicy };
@@ -60,7 +60,109 @@ export function editingFrameForSource(span: EditorialSpan, sourceMs: number, fps
   return frame;
 }
 
-export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID(), retainSelection = true) {
+type SecondaryOption = {
+  eventId: string; expectedEventDigest: string; layerId: string;
+  fromStartMs: number; toStartMs: number; endMs: number; trimFrames: number;
+};
+class SecondaryTimingConflict extends Error {
+  constructor(message: string, readonly option: SecondaryOption) { super(message); }
+}
+
+/** Contact/attachment evidence belongs to the dependent object, not
+ * necessarily to the moving actor. A timing-only concession cannot re-solve
+ * that world-space relationship, even when its forward keys are unchanged. */
+function hasSecondaryContactDependency(project: Project, sequenceId: string, span: EditorialSpan, layerId: string, eventIds: readonly string[]) {
+  const shot = span.shot;
+  const referencesLayer = (id: string | null | undefined) => id === layerId;
+  const referencesEvent = (id: string | undefined) => id !== undefined && eventIds.includes(id);
+  const attachmentReferences = (attachment: Layer['parentAttachment']) =>
+    attachment?.target.kind === 'composition-child' && referencesLayer(attachment.target.layerId);
+  const parentReferences = (key: NonNullable<Layer['parentKeys']>[number] | undefined) =>
+    referencesLayer(key?.parentLayerId) || attachmentReferences(key?.parentAttachment);
+  const linkReferences = (link: Layer['animationTimeLink']) =>
+    !!link && (referencesLayer(link.sourceLayerId) || referencesEvent(link.eventId));
+  const localDependency = shot.layers.some(owner => referencesLayer(owner.parentLayerId) ||
+    attachmentReferences(owner.parentAttachment) || owner.parentKeys?.some(parentReferences) ||
+    owner.parkedRigParents?.some(row => referencesLayer(row.parentId) || attachmentReferences(row.attachment)) ||
+    linkReferences(owner.animationTimeLink) || linkReferences(owner.parkedRigActionLink) ||
+    !!owner.doorGrip && (referencesLayer(owner.doorGrip.actorLayerId) || referencesEvent(owner.doorGrip.sourceEventId) ||
+      referencesEvent(owner.doorGrip.eventId)) ||
+    owner.contactPasses?.some(pass => referencesLayer(pass.layerId) || pass.locks.some(lock => referencesLayer(lock.layerId)) ||
+      pass.parents.some(key => parentReferences(key.before) || parentReferences(key.after)) ||
+      referencesLayer(pass.handoffTiming?.first.actorId) || referencesLayer(pass.handoffTiming?.second.actorId) ||
+      referencesLayer(pass.catchTiming?.receiverId) || referencesLayer(pass.catchTiming?.flight.releaseFromActorId) ||
+      pass.handoffLink?.kind === 'editorial' && pass.handoffLink.actorPairs.some(pair => referencesLayer(pair.left))));
+  if (localDependency) return true;
+  // The incoming side of a cut handoff can be named only on the outgoing
+  // prop's receipt, including a specifically retained occurrence Take.
+  const peers = [...project.shots, ...editorialClock(editorialView(project, sequenceId)).spans.map(row => row.shot)];
+  return peers.some(peer => peer.layers.some(owner => owner.contactPasses?.some(pass => {
+    const link = pass.handoffLink;
+    return pass.handoffSource?.shotId === shot.id && referencesLayer(pass.handoffSource.propId) ||
+      link?.rightShotId === shot.id && (referencesLayer(link.rightPropId) ||
+        link.kind === 'editorial' && link.rightOccurrenceId === span.occurrence?.id && link.actorPairs.some(pair => referencesLayer(pair.right)));
+  })));
+}
+
+/** Only an explicitly independent ordinary Move has a proven duration
+ * parameter that preserves both authored endpoints. Action source phases,
+ * contact choreography, anchored/linked keys and other channels are not guessed. */
+function secondaryOption(project: Project, sequenceId: string, span: EditorialSpan, cueId: string, deltaMs: number, sourceMin: number, sourceMax: number): SecondaryOption | undefined {
+  if (deltaMs <= 0 || span.rate !== 1) return;
+  const shot = span.shot;
+  const cue = shot.effectCues?.find(row => row.id === cueId);
+  const driver = cue?.driver.kind === 'event' && cue.driver.edge === 'start' ? shot.timelineEvents.find(row => row.id === cue.driver.id) : undefined;
+  if (driver?.type !== 'move') return;
+  const next = shot.timelineEvents.filter(row => row.type === 'move' && row.layerId === driver.layerId &&
+    row.id !== driver.id && row.startMs >= driver.endMs).sort((a, b) => a.startMs - b.startMs);
+  const secondary = next[0];
+  const required = driver.endMs + deltaMs;
+  if (!secondary || secondary.startMs >= required || secondary.endMs <= required ||
+      next[1]?.startMs === secondary.startMs || secondary.startMs < sourceMin || secondary.endMs > sourceMax) return;
+  const layer = shot.layers.find(row => row.id === secondary.layerId);
+  if (!layer || layer.locked || layer.contactPasses?.length || layer.parentLayerId || layer.parentAttachment || layer.parentKeys?.length ||
+      layer.doorGrip || layer.endEffectorLocks?.length || hasSecondaryContactDependency(project, sequenceId, span, layer.id, [driver.id, secondary.id]) ||
+      layer.shotMotion?.tracks.some(track => track.keys.length > 0) ||
+      shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && anchor.target.eventId === secondary.id ||
+        anchor.target.kind === 'motion' && anchor.target.layerId === layer.id) ||
+      shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id &&
+        marker.timeMs >= secondary.startMs && marker.timeMs <= secondary.endMs) ||
+      shot.effectCues?.some(row => row.driver.kind === 'event' && row.driver.id === secondary.id ||
+        row.eventIds.includes(secondary.id) || row.layerIds.includes(layer.id) ||
+        row.parentKeys?.some(key => key.layerId === layer.id) || row.anchorLayerId === layer.id)) return;
+  const fps = project.fps;
+  const sourceAt = (frame: number) => editorialSourceTime(span, exportFrameTimeMs(frame, fps));
+  const startFrame = editingFrameForSource(span, secondary.startMs, fps);
+  const targetFrame = editingFrameForSource(span, required, fps);
+  const endFrame = editingFrameForSource(span, secondary.endMs, fps);
+  // Do not treat a fractional source/editing clock mapping as an exact frame
+  // budget or shorten a secondary into an empty final frame.
+  if (sourceAt(startFrame) !== secondary.startMs || sourceAt(endFrame) !== secondary.endMs ||
+      targetFrame <= startFrame || targetFrame - startFrame > 24 || targetFrame >= endFrame || sourceAt(targetFrame) < required) return;
+  return { eventId: secondary.id, expectedEventDigest: digest(secondary), layerId: secondary.layerId,
+    fromStartMs: secondary.startMs, toStartMs: sourceAt(targetFrame), endMs: secondary.endMs, trimFrames: targetFrame - startFrame };
+}
+
+function compressSecondary(working: Project, shotId: string, option: SecondaryOption) {
+  const timeline = new TimelineEventBatchService();
+  const before = working.shots.find(row => row.id === shotId)!;
+  const base = { shotId, eventIds: [option.eventId], boundaryMode: 'reject' as const };
+  const duration = { ...base, edit: { action: 'unify-duration' as const, durationMs: option.endMs - option.toStartMs } };
+  const first = timeline.plan(working, duration);
+  if (first.skipped.length || first.entries.length !== 1) throw Error('无法缩短指定次要动作。');
+  const shortened = timeline.apply(working, duration);
+  const shift = { ...base, edit: { action: 'shift' as const, deltaMs: option.toStartMs - option.fromStartMs } };
+  const second = timeline.plan(shortened, shift);
+  if (second.skipped.length || second.entries.length !== 1) throw Error('指定次要动作不能安全让时。');
+  const staged = timeline.apply(shortened, shift);
+  const after = staged.shots.find(row => row.id === shotId)!;
+  const expected = { ...before, timelineEvents: before.timelineEvents.map(row => row.id !== option.eventId ? row :
+    { ...row, startMs: option.toStartMs, endMs: option.endMs }) };
+  if (stableReceiptJson(after) !== stableReceiptJson(expected)) throw Error('次要动作让时将改变原生端点或其他内容。');
+  return { ...working, updatedAt: staged.updatedAt, shots: working.shots.map(row => row.id === shotId ? after : row) };
+}
+
+export function planEditorialCueRetime(project: Project, input: Input, createId = () => crypto.randomUUID(), retainSelection = true, secondary?: EditorialSecondaryCompression) {
   const { sequence, clock, span, picked, original, existing, soleStart, soleEnd, sourceMin, sourceMax } =
     resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
   if (!Number.isSafeInteger(input.deltaFrames) || Math.abs(input.deltaFrames) > 240 || !input.deltaFrames)
@@ -81,10 +183,27 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
     throw new Error('目标成片帧不能单独映射为新的接点；原演法保留。');
   const working = span.shot === original ? project : { ...project,
     shots: project.shots.map(row => row.id === original.id ? span.shot : row) };
-  const native = planEffectCueRetime(working, original.id, input.cueId, toMs, input.audioPolicy);
-  if (native.receipt.conflicts.length || !native.receipt.changed)
-    throw new Error(native.receipt.conflicts[0] ?? '原生接点未改变。');
+  let native = planEffectCueRetime(working, original.id, input.cueId, toMs, input.audioPolicy);
+  let compressed: SecondaryOption | undefined;
+  if (native.receipt.conflicts.length || !native.receipt.changed) {
+    const option = retainSelection ? undefined : secondaryOption(project, sequence.id, span, input.cueId, toMs - fromMs, sourceMin, sourceMax);
+    if (!option) throw new Error(native.receipt.conflicts[0] ?? '原生接点未改变。');
+    if (!secondary || secondary.eventId !== option.eventId || secondary.expectedEventDigest !== option.expectedEventDigest ||
+        option.trimFrames > secondary.maxTrimFrames)
+      throw new SecondaryTimingConflict('原停顿不足；必须明确核对并授权此独立次要动作及让时上限。' +
+        (native.receipt.conflicts[0] ?? ''), option);
+    native = planEffectCueRetime(compressSecondary(working, original.id, option), original.id, input.cueId, toMs, input.audioPolicy);
+    if (native.receipt.conflicts.length || !native.receipt.changed)
+      throw new Error(native.receipt.conflicts[0] ?? '获准的次要动作让时仍无法解决冲突。');
+    compressed = option;
+  }
   const alternate = native.project.shots.find(row => row.id === original.id)!;
+  if (compressed) {
+    const before = span.shot.timelineEvents.find(row => row.id === compressed!.eventId);
+    const after = alternate.timelineEvents.find(row => row.id === compressed!.eventId);
+    if (!before || !after || stableReceiptJson(after) !== stableReceiptJson({ ...before, startMs: compressed.toStartMs }))
+      throw Error('已授权的次要动作未保留原结束及其他原生参数；不提交。');
+  }
   const exclusive = (entry: { startMs: number; endMs: number }) =>
     entry.startMs >= sourceMin && entry.startMs < sourceMax && entry.endMs <= sourceMax;
 
@@ -159,7 +278,7 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   const result = saveEditorialSequence(withTake, { ...sequence,
     occurrences: sequence.occurrences.map(row => row.id === picked.id ? { ...row, takeId, cueRetimeSelection: retainSelection ? selection : undefined } : row) });
   return { project: result, takeId, receipt: { ...native.receipt, sequenceId: sequence.id, occurrenceId: picked.id, shotId: original.id,
-    fromFrame, toFrame, frameClock: 'project-editing' as const, fps: project.fps, rate: span.rate, previousTakeId: picked.takeId ?? null } };
+    fromFrame, toFrame, frameClock: 'project-editing' as const, fps: project.fps, rate: span.rate, previousTakeId: picked.takeId ?? null, ...(compressed && { secondaryCompression: compressed }) } };
 }
 
 type BatchPlanRow = ReturnType<typeof planEditorialCueRetime>['receipt'] & { fixedOmitted: number; followingOmitted: number };
@@ -167,7 +286,7 @@ const MAX_BATCH_PREVIEW_FOLLOWERS = 24;
 type Sweep = { kind: 'event' | 'audio' | 'marker'; id: string; startFrame: number; endFrame: number };
 type BatchConflict = { step: number; occurrenceId: string; cueId: string;
   kind: 'native' | 'protected-frame' | 'shared-change'; message: string;
-  sweep?: Sweep; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
+  sweep?: Sweep; secondaryOption?: SecondaryOption; protectedFrame?: NonNullable<EditorialCueRetimeBatch['protectedFrames']>[number] };
 const protectionOrder = ['approved-cut', 'original-voice', 'support', 'manual-edit'];
 
 /** Withdraw only the reviewed occurrence pin, retaining both native takes. */
@@ -344,7 +463,7 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
     try {
       const current = editorialClock(editorialView(draft, input.sequenceId)).spans
         .find(row => row.occurrence?.id === step.occurrenceId);
-      const plan = planEditorialCueRetime(draft, { ...step, sequenceId: input.sequenceId }, undefined, false);
+      const plan = planEditorialCueRetime(draft, { ...step, sequenceId: input.sequenceId }, undefined, false, step.secondary);
       const after = editorialClock(editorialView(plan.project, input.sequenceId)).spans
         .find(row => row.occurrence?.id === step.occurrenceId);
       if (!current || !after) throw new Error('该出镜已不可核对。');
@@ -375,7 +494,8 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
       createdTakes.add(plan.takeId);
       finalTakes.set(step.occurrenceId, plan.takeId);
     } catch (error) {
-      return blocked({ ...at, kind: 'native', message: (error instanceof Error ? error.message : String(error)).slice(0, 600) });
+      return blocked({ ...at, kind: 'native', ...(error instanceof SecondaryTimingConflict && { secondaryOption: error.option }),
+        message: (error instanceof Error ? error.message : String(error)).slice(0, 600) });
     }
   }
   // The native single-occurrence planner makes a Take for each step. Keep only
