@@ -196,7 +196,8 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   project = service.bindAudio(project, { shotId: shot.id, dialogueId: d2!.id, assetId: a2, sourceStartMs: 0, sourceEndMs: 3012 });
   project = service.bindAudio(project, { shotId: shot.id, dialogueId: d3!.id, assetId: a3, sourceStartMs: 0, sourceEndMs: 1862 });
   const manualId = crypto.randomUUID();
-  project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, manualId, { dialogueId: d2!.id, poseId: open, startMs: 2600, endMs: 2900 });
+  // Place manual mouth-pose near the start of d2 (inside [2438, 2563)) to verify reconcileDialogueMouthPoses never clips it.
+  project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, manualId, { dialogueId: d2!.id, poseId: open, startMs: 2450, endMs: 2550 });
   const exprId = crypto.randomUUID();
   project = ProjectSchema.parse({
     ...project,
@@ -240,10 +241,10 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   const keepBorrow = keepInPlacePlan.choices.find(c => c.mode === 'borrow-tail')!;
   expect(keepBorrow.project).not.toBeNull();
   expect(keepBorrow.borrowTail?.conflicts).toEqual(expect.arrayContaining([
-    expect.objectContaining({ kind: 'manual-mouth-pose', severity: 'warning', dialogueId: d2!.id, eventId: manualId, startMs: 2600, endMs: 2900 }),
+    expect.objectContaining({ kind: 'manual-mouth-pose', severity: 'warning', dialogueId: d2!.id, eventId: manualId, startMs: 2450, endMs: 2550 }),
     expect.objectContaining({ kind: 'expression-event', severity: 'warning', dialogueId: d2!.id, eventId: exprId, startMs: 2708, endMs: 2708 }),
   ]));
-  expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2600, endMs: 2900, origin: 'manual', poseId: open });
+  expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2450, endMs: 2550, origin: 'manual', poseId: open });
   expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2708, endMs: 2708 });
 
   const followPlan = planScriptLineVoiceRevision(project, {
@@ -251,7 +252,7 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   });
   const followBorrow = followPlan.choices.find(c => c.mode === 'borrow-tail')!;
   expect(followBorrow.project).not.toBeNull();
-  expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2725, endMs: 3025, origin: 'manual', poseId: open });
+  expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2575, endMs: 2675, origin: 'manual', poseId: open });
   expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2833, endMs: 2833 });
 
   // 4. Sequential replacement of two lines recalculates remaining tail (355ms left after step 1)

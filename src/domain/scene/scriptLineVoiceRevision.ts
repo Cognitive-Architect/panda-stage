@@ -134,7 +134,8 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       const subsequentConflicts = conflicts.filter(row => row.startMs >= oldTiming.endMs);
       if (earlierConflicts.length) blockers.push('新录音会碰到前序对白，无法通过借镜尾解决。');
       if (!subsequentConflicts.length) {
-        if (recordingTiming.endMs > shot.durationMs) {
+        const effectiveMaxEndMs = Math.max(0, shot.durationMs - reservedTailSilenceMs);
+        if (recordingTiming.endMs > effectiveMaxEndMs) {
           const borrowMs = recordingTiming.endMs - oldTiming.endMs;
           const rawAvailableTailMs = Math.max(0, shot.durationMs - oldTiming.endMs);
           const availableTailMs = Math.max(0, rawAvailableTailMs - reservedTailSilenceMs);
@@ -142,7 +143,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           if (reservedTailSilenceMs > 0 && shortfallMs > 0) {
             borrowConflicts.push({
               kind: 'reserved-tail-silence', severity: 'blocker',
-              startMs: Math.max(0, shot.durationMs - reservedTailSilenceMs), endMs: shot.durationMs,
+              startMs: effectiveMaxEndMs, endMs: shot.durationMs,
               label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（可用 ${availableTailMs}ms，差 ${shortfallMs}ms）`,
             });
           }
@@ -263,6 +264,9 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     } else {
       if (conflicts.length) blockers.push('新录音或字幕会碰到所列对白，保留其他人的时段。');
       if (conflictingAudio.length) blockers.push('新录音会碰到其他对白音轨，不移动其他录音。');
+      if (mode === 'adjust' && reservedTailSilenceMs > 0 && recordingTiming.endMs > shot.durationMs - reservedTailSilenceMs) {
+        blockers.push(`新录音会侵占镜尾保护留白 ${reservedTailSilenceMs}ms，保留原版。`);
+      }
     }
     const caption = { startMs: input.recordingStartMs !== undefined && !line.subtitleWindow && mode !== 'keep' ? recordingStartMs : (line.subtitleWindow ?? oldTiming).startMs,
       endMs: line.subtitleWindow?.endMs ?? dialogueTiming.endMs };
@@ -273,7 +277,23 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         const dialogue = new DialogueService();
         let baseForBind = revision.project;
         if (mode === 'borrow-tail' && borrowTail) {
-          const rippled = applyRippleRangeEdit(baseForBind, {
+          const detachedDialogueIds = new Map<string, string>();
+          const preparedForRipple: Project = {
+            ...baseForBind,
+            shots: baseForBind.shots.map(s => s.id !== shotId ? s : {
+              ...s,
+              timelineEvents: s.timelineEvents.map(event => {
+                if (event.type === 'mouth-pose' && event.origin === 'manual' && event.dialogueId && borrowMovedDialogueIds.has(event.dialogueId)) {
+                  detachedDialogueIds.set(event.id, event.dialogueId);
+                  const detached = { ...event };
+                  delete detached.dialogueId;
+                  return detached;
+                }
+                return event;
+              }),
+            }),
+          };
+          const rippled = applyRippleRangeEdit(preparedForRipple, {
             shotId,
             action: 'insert-gap',
             startMs: borrowTail.rippleStartMs,
@@ -282,12 +302,29 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
           });
           const restored = resizeShotDurationNonDestructive(rippled.project, shotId, shot.durationMs);
           if (restored.retainedCount > 0) throw new Error('恢复原镜长时存在越界内容，保留原版。');
-          baseForBind = shot.retainedBeyondDuration
-            ? {
-                ...restored.project,
-                shots: restored.project.shots.map(s => s.id === shotId ? { ...s, retainedBeyondDuration: shot.retainedBeyondDuration } : s),
-              }
-            : restored.project;
+          baseForBind = {
+            ...restored.project,
+            shots: restored.project.shots.map(s => {
+              if (s.id !== shotId) return s;
+              const nextTimelineEvents = s.timelineEvents.map(event => {
+                if (borrowFollowedEventIds.has(event.id)) {
+                  const restoredDialogueId = detachedDialogueIds.get(event.id);
+                  return {
+                    ...event,
+                    startMs: event.startMs + borrowTail.borrowMs,
+                    endMs: event.endMs + borrowTail.borrowMs,
+                    ...(restoredDialogueId ? { dialogueId: restoredDialogueId } : {}),
+                  };
+                }
+                return event;
+              });
+              return {
+                ...s,
+                timelineEvents: nextTimelineEvents,
+                ...(shot.retainedBeyondDuration ? { retainedBeyondDuration: shot.retainedBeyondDuration } : {}),
+              };
+            }),
+          };
         }
         const arranged = line.endMs <= line.startMs && input.recordingStartMs !== undefined
           ? dialogue.setTiming(baseForBind, { shotId, dialogueId, ...recordingTiming }) : baseForBind;
@@ -298,18 +335,6 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         // range). The optional verified actual-onset step follows later.
         if (caption.startMs !== (changed.subtitleWindow ?? changed).startMs || caption.endMs !== (changed.subtitleWindow ?? changed).endMs) {
           next = dialogue.update(next, { shotId, dialogueId, subtitleWindow: caption });
-          after = getShot(next, shotId); changed = getLine(after, dialogueId);
-        }
-        if (mode === 'borrow-tail' && borrowTail && borrowFollowedEventIds.size > 0) {
-          next = {
-            ...next,
-            shots: next.shots.map(s => s.id !== shotId ? s : {
-              ...s,
-              timelineEvents: s.timelineEvents.map(event => borrowFollowedEventIds.has(event.id)
-                ? { ...event, startMs: event.startMs + borrowTail.borrowMs, endMs: event.endMs + borrowTail.borrowMs }
-                : event),
-            }),
-          };
           after = getShot(next, shotId); changed = getLine(after, dialogueId);
         }
         const newClip = getClip(after, changed);
@@ -326,8 +351,9 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         const sameManual = originalManual.every(row => {
           const expected = shiftFollowed(row);
           const actual = after.timelineEvents.find(event => event.id === row.id && event.type === 'mouth-pose' && event.origin === 'manual');
+          const allowedDetach = (expected.dialogueId === dialogueId || (mode === 'borrow-tail' && expected.dialogueId !== undefined && borrowMovedDialogueIds.has(expected.dialogueId))) && actual?.dialogueId === undefined;
           return actual?.type === 'mouth-pose' && expected.type === 'mouth-pose' &&
-            (actual.dialogueId === expected.dialogueId || expected.dialogueId === dialogueId && actual.dialogueId === undefined) &&
+            (actual.dialogueId === expected.dialogueId || allowedDetach) &&
             stableReceiptJson(manualGeometry(expected)) === stableReceiptJson(manualGeometry(actual));
         });
         const expectedOtherDialogues = shot.dialogues.filter(row => row.id !== dialogueId).map(row => {

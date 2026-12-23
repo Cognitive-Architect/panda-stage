@@ -14,8 +14,10 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   onPreview?: (draft: Project, shotId: string, range: 'shot', geometry: EditorialPreviewGeometry) => boolean;
   onAdopt(): void;
 }) {
-  const line = snapshot.project.shots.find(row => row.id === shotId)?.dialogues.find(row => row.id === dialogueId);
-  const oldAssetId = snapshot.project.shots.find(row => row.id === shotId)?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
+  const shot = snapshot.project.shots.find(row => row.id === shotId);
+  const line = shot?.dialogues.find(row => row.id === dialogueId);
+  const subsequentDialogues = (shot?.dialogues ?? []).filter(row => row.id !== dialogueId && line && row.startMs >= line.endMs && row.endMs > row.startMs);
+  const oldAssetId = shot?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
   const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && Boolean(row.sha256) && Boolean(row.durationMs) && row.metadata?.status !== 'error');
   const [assetId, chooseAsset] = useState('');
   const [cropStart, setCropStart] = useState('0');
@@ -23,6 +25,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const [subtitleOpening, setSubtitleOpening] = useState<ScriptLineSubtitleOpening>('keep');
   const [reservedTailSilence, setReservedTailSilence] = useState('0');
   const [manualPerformancePolicy, setManualPerformancePolicy] = useState<BorrowTailManualPolicy>('keep-in-place');
+  const [lockedDialogueIds, setLockedDialogueIds] = useState<string[]>([]);
   const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; result: ScriptLineVoiceRevisionPlan }>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string>();
@@ -42,6 +45,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     sourceStartMs: cropStart.trim() ? Math.round(Number(cropStart) * 1000) : undefined,
     sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined,
     reservedTailSilenceMs: reservedTailSilence.trim() ? Math.max(0, Math.round(Number(reservedTailSilence) * 1000)) : undefined,
+    lockedDialogueIds: lockedDialogueIds.length ? lockedDialogueIds : undefined,
     manualPerformancePolicy };
   function compare() {
     if (disabled || busy || editorProjectStore.getSnapshot() !== snapshot) return;
@@ -97,12 +101,20 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     <label>字幕开头<select value={subtitleOpening} disabled={disabled || busy} onChange={event => setSubtitleOpening(event.target.value === 'onset' ? 'onset' : 'keep')}>
       <option value="keep">保留原时点</option><option value="onset">新录音开口时</option>
     </select></label>
-    <label>镜尾保护留白（秒）<input type="number" min={0} step="0.001" value={reservedTailSilence} disabled={disabled || busy}
-      onChange={event => { setReservedTailSilence(event.target.value); setPlan(undefined); }} /></label>
-    <label>后句手调口型与表情<select value={manualPerformancePolicy} disabled={disabled || busy}
-      onChange={event => { setManualPerformancePolicy(event.target.value === 'follow-dialogue' ? 'follow-dialogue' : 'keep-in-place'); setPlan(undefined); }}>
-      <option value="keep-in-place">原位保留手调</option><option value="follow-dialogue">授权随句移动</option>
-    </select></label>
+    {selectedAsset && <details><summary>借镜尾保护与手调策略</summary>
+      <label>镜尾保护留白（秒）<input type="number" min={0} step="0.001" value={reservedTailSilence} disabled={disabled || busy}
+        onChange={event => { setReservedTailSilence(event.target.value); setPlan(undefined); }} /></label>
+      <label>后句手调口型与表情<select value={manualPerformancePolicy} disabled={disabled || busy}
+        onChange={event => { setManualPerformancePolicy(event.target.value === 'follow-dialogue' ? 'follow-dialogue' : 'keep-in-place'); setPlan(undefined); }}>
+        <option value="keep-in-place">原位保留手调</option><option value="follow-dialogue">授权随句移动</option>
+      </select></label>
+      {subsequentDialogues.map(row => <label key={row.id}>
+        <input type="checkbox" checked={lockedDialogueIds.includes(row.id)} disabled={disabled || busy} onChange={event => {
+          setLockedDialogueIds(prev => event.target.checked ? [...prev, row.id] : prev.filter(id => id !== row.id));
+          setPlan(undefined);
+        }} />锁定后续对白：{row.text}（{span(row)}）
+      </label>)}
+    </details>}
     <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较时段方案</button>
     {ready && <ul className="auto-scene-issues">
       <li>原对白 {span(ready.oldTiming)} · 原录音 {ready.oldAssetId ? span(ready.oldRecording) : '未录音'}
