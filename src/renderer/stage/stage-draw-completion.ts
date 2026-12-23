@@ -1,5 +1,6 @@
 export interface SynchronouslyDrawableLayer {
   draw(): unknown;
+  drawScene?(): unknown;
 }
 
 /** Draws every output scene layer synchronously before the Stage is captured. */
@@ -9,7 +10,12 @@ export function drawStageLayersSynchronously(
   if (layers.length === 0) {
     throw new Error('The export Stage has no scene layers to draw.');
   }
-  for (const layer of layers) layer.draw();
+  for (const layer of layers) {
+    // Hidden export layers do not receive input. Konva.draw() also clears
+    // and redraws a separate full-size hit canvas on each capture.
+    if (layer.drawScene) layer.drawScene();
+    else layer.draw();
+  }
   return layers.length;
 }
 

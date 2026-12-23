@@ -1801,13 +1801,14 @@ export class FFmpegAdapter {
   }
 
   async encodeRawVideoStream(request: {
+    rgb24?: boolean;
     outputPath: string; fps: number; frameCount: number; width: number; height: number;
     quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; h264Encoder?: HardwareH264Encoder;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
-    const { width, height, ...encoding } = request;
+    const { width, height, rgb24, ...encoding } = request;
     if (![width, height].every(size => Number.isInteger(size) && size >= 2 && size % 2 === 0) ||
         width * height * 4 > MAX_RAW_EXPORT_FRAME_BYTES) throw new Error('Unsupported RGBA video frame dimensions.');
-    return this.encodeVideoStream(encoding, input, signal, { width, height });
+    return this.encodeVideoStream(encoding, input, signal, { width, height, rgb24 });
   }
 
   /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
@@ -1819,7 +1820,7 @@ export class FFmpegAdapter {
 
   async encodeIndependentMp4Segment(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
-    rawVideo?: { width: number; height: number };
+    rawVideo?: { width: number; height: number; rgb24?: boolean };
     videoBitrateKbps?: number;
     reordered?: boolean;
   }, input: Readable, signal: AbortSignal): Promise<void> {
@@ -1944,7 +1945,7 @@ export class FFmpegAdapter {
 
   private async encodeVideoStream(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true;
-  }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number }): Promise<void> {
+  }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number; rgb24?: boolean }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
     if (request.h264Encoder && (extension !== '.mp4' || !rawVideo ||
@@ -1975,7 +1976,7 @@ export class FFmpegAdapter {
     frameCount: number;
     gifLoop?: boolean;
     inputPipe?: boolean;
-    rawVideo?: { width: number; height: number };
+    rawVideo?: { width: number; height: number; rgb24?: boolean };
     videoBitrateKbps?: number;
     webmAlpha?: true;
     h264Encoder?: HardwareH264Encoder;
@@ -1992,7 +1993,7 @@ export class FFmpegAdapter {
       '-framerate',
       String(request.fps),
       ...(request.rawVideo
-        ? ['-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', `${request.rawVideo.width}x${request.rawVideo.height}`, '-i', 'pipe:0']
+        ? ['-f', 'rawvideo', '-pixel_format', request.rawVideo.rgb24 ? 'rgb24' : 'rgba', '-video_size', `${request.rawVideo.width}x${request.rawVideo.height}`, '-i', 'pipe:0']
         : request.inputPipe
         ? ['-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0']
         : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),

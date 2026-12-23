@@ -95,6 +95,7 @@ import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, observationRegi
 
 export interface FrameRenderer {
   readonly supportsRawRgba?: boolean;
+  readonly supportsRgb24?: boolean;
   readonly directTargetOutput?: boolean;
   readonly visualCacheIdentity?: string;
   loadProbe(request: ExportLoadProbeRequest): Promise<ExportProbeLoaded>;
@@ -318,6 +319,8 @@ export class ExportService {
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
   private lastMp4?: PublishedMp4;
+  private rangeFrames?: ExportVisualCache;
+  private rangeIdle?: NodeJS.Timeout;
   private previousMp4?: PublishedMp4 & { expiresAt: number };
   private readonly verifiedSegments = new Map<string, string>();
   private lastDecodedSegments?: DecodedMp4Segments;
@@ -336,6 +339,14 @@ export class ExportService {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
 
+  // Only the next nearby cut may borrow the job's existing raster budget.
+  // Release it even if the editor stays open without another export.
+  private rememberRange(frames?: ExportVisualCache) {
+    clearTimeout(this.rangeIdle);
+    this.rangeFrames = frames;
+    if (frames) this.rangeIdle = setTimeout(() => { this.rangeFrames = undefined; }, 60_000).unref();
+  }
+
   async manageExportCache(action: ExportCacheAction, root: string, projectId: string) {
     const budget = this.cacheBudget;
     const storage = this.visualIntermediate;
@@ -346,6 +357,7 @@ export class ExportService {
       const result = await budget.manage(action, cacheOwner(root, projectId));
       if (clear) this.publishedVisuals.clear();
       if (action.kind !== 'inspect') {
+        this.rememberRange();
         this.previousMp4 = undefined;
         this.publishedVisuals.rememberEdition();
       }
@@ -1727,11 +1739,14 @@ export class ExportService {
 
       const renderDirectory = jobDirectory;
       // A direct-target rollout changes the sampling path; don't reuse author-raster output.
-      const createVisualReuse = () => project.activeEditorialSequenceId || input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
-        input, range?.shots ?? project.shots, rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
+      const shortDelivery = record.totalFrames <= 5 * settings.fps;
+      const shortRange = !idle && shortDelivery && exportScope?.kind === 'range' && exportScope.sampleDurationMs === undefined;
+      let rgb24 = false;
+      const createVisualReuse = (packed = rgb24) => project.activeEditorialSequenceId || input.candidate.stageSize || this.renderer.directTargetOutput || process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' ? undefined : prepareFrozenVisualReuse(
+        input, range?.shots ?? project.shots, packed ? 'rgb24' : rgbaAttemptId ? 'rgba' : 'png', solidClear, this.publishedVisuals, this.visualIntermediate,
         () => this.renderer.visualCacheIdentity, cachePlan,
       );
-      let visualReuse = createVisualReuse();
+      let visualReuse: ReturnType<typeof createVisualReuse>;
       let checkpointPath = this.renderer.visualCacheIdentity;
       let checkpointStatus = 'inactive';
       // Keep the existing short-shot policy. For longer explicit shots, let
@@ -1812,7 +1827,9 @@ export class ExportService {
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
           picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
-      const shortDelivery = record.totalFrames <= 5 * settings.fps;
+      const rangeOwner = shortRange ? owner + ':' + input.candidate.openInstanceId : undefined;
+      const rangeFrames = rangeOwner && this.rangeFrames?.owner === rangeOwner ? this.rangeFrames : undefined;
+      this.rememberRange();
       const shortBudget = cachePlan?.writable ? Math.min(MAX_RAW_EXPORT_FRAME_BYTES, cachePlan.memoryBytes) : 0;
       const shortKey = shortDelivery && edition && shortBudget
         ? owner + ':' + edition.key : undefined;
@@ -1989,7 +2006,7 @@ export class ExportService {
         {
           frames: frames(),
           startingHelpers: segments ? startingHelpers : undefined,
-          readCanvas: !!segments && !idle,
+          readCanvas: segments && !idle ? rgb24 ? 'rgb24' : true : undefined,
           startBalanced: !!segments && startBalanced,
           skipFrame: segments?.skip,
           // Straight cuts have no per-frame reuse. The helper loads the same
@@ -2039,20 +2056,25 @@ export class ExportService {
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments) {
         const encoder = encoderIdentity ?? await adapter.getResumeEncoderIdentity().catch(() => undefined);
         const rendererPath = this.renderer.visualCacheIdentity;
+        const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
+        const reuse = createVisualReuse(packed);
         const plan = encoder ? await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
           JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload, shots, signal,
-          this.visualIntermediate.subtitleEnvironment) : undefined;
+          this.visualIntermediate.subtitleEnvironment, shortRange && shotPayload === 'rgba' ? reuse?.planPose : undefined) : undefined;
         if (plan) {
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;
+          rgb24 = packed;
+          visualReuse = reuse;
           try {
+            if (rangeOwner && shotPayload === 'rgba') visualReuse?.applyPlan(rangeOwner, rangeFrames);
             const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
             const result = await runIndependentMp4({
               drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
               verifiedSegments: this.verifiedSegments,
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
-              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba' },
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba', rgb24 },
               adapter: {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment.bind(adapter),
                 inspectIndependentMp4: adapter.inspectIndependentMp4.bind(adapter),
@@ -2075,6 +2097,7 @@ export class ExportService {
             record.completedFrames = 0;
             discardAttempt('segments');
             mark('rejectedSegmentsMs');
+            rgb24 = false;
             rgbaAttemptId = ordinaryAttempt ? randomUUID() : undefined;
             visualReuse = createVisualReuse();
             checkpoint = await openCheckpoint();
@@ -2089,6 +2112,7 @@ export class ExportService {
       startingHelpers?.close();
       startingHelpers = undefined;
       if (!restoredVideo && !segmented && !rendererPrepared) await prepareDrawing();
+      if (!restoredVideo && !segmented) visualReuse ??= createVisualReuse();
       if (!restoredVideo && !segmented && !idleFrameResume && idleShotPrefix && checkpoint?.trackOnly && !h264Encoder) {
         idleFrameResume = idleShotPrefix;
         checkpoint = await openCheckpoint();
@@ -2314,6 +2338,7 @@ export class ExportService {
       mark('cleanupAndPublishMs');
       const publishedMs = Math.round(performance.now() - startedAt);
       await visualReuse?.publish();
+      this.rememberRange(restoredVideo ? rangeFrames : segmented ? visualReuse?.rangeFrames() : undefined);
       const elapsedMs = Math.round(performance.now() - startedAt);
       const route = restoredEdition ? 'edition' : restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
       record.exportStats = {
@@ -2645,7 +2670,7 @@ export class ExportService {
       skipFrame?: (frameIndex: number) => Promise<boolean>;
       needsFrame?: (frameIndex: number) => boolean;
       startingHelpers?: ExportFrameLookahead;
-      readCanvas?: boolean;
+      readCanvas?: ExportRenderFrameRequest['readCanvas'];
       startBalanced?: boolean;
       write: (fileName: string, bytes: Uint8Array, frameIndex: number) => Promise<void> },
     formalVideoSupply?: ExportVideoFrameSupply,
@@ -2874,7 +2899,7 @@ export class ExportService {
             frameUpdate();
           }
           const before = timing ? performance.now() : 0;
-          if (request.rgbaAttemptId && schedule?.readCanvas) request.readCanvas = true;
+          if (request.rgbaAttemptId && schedule?.readCanvas) request.readCanvas = schedule.readCanvas;
           // Two adjacent future frames can share a pose that isn't cached
           // yet. The ordered writer will reuse it, so don't queue it twice.
           let predictedKey: string | undefined;
@@ -2919,7 +2944,15 @@ export class ExportService {
               `Renderer returned mismatched frame ${rendered.frameIndex}.`,
             );
           }
-          if ('rgbaBytes' in rendered) {
+          if (schedule?.readCanvas === 'rgb24' || 'rgbBytes' in rendered) {
+            if (!('rgbBytes' in rendered) || schedule?.readCanvas !== 'rgb24' ||
+                !schedule.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
+                rendered.rgbBytes.byteLength !== rendered.width * rendered.height * 3 ||
+                rendered.width * rendered.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES) {
+              throw new Error('Renderer returned an invalid RGB export payload.');
+            }
+            frameBytes = rendered.rgbBytes;
+          } else if ('rgbaBytes' in rendered) {
             if (!schedule?.rgbaAttemptId || rendered.rgbaAttemptId !== schedule.rgbaAttemptId ||
                 rendered.rgbaBytes.byteLength !== rendered.width * rendered.height * 4 ||
                 rendered.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES) {

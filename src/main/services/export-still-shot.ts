@@ -30,6 +30,7 @@ export function isStillImageBytes(mimeType: string, bytes: Uint8Array): boolean 
 
 const MAX_DISCRETE_EVENTS = 64;
 const MAX_ENTRIES = 24;
+const rangePose = (key: string) => key.startsWith('local:range:');
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 /** Derived rasters only. The cache never owns source files or output paths. */
@@ -38,13 +39,26 @@ export class ExportVisualCache {
   private bytes = 0;
   private edition?: Uint8Array;
 
-  constructor(private readonly budget = MAX_RAW_EXPORT_FRAME_BYTES) {}
+  constructor(private readonly budget = MAX_RAW_EXPORT_FRAME_BYTES, readonly owner?: string) {}
+
+  // Hand the existing pending cache to the next range, retaining only
+  // planned poses shared by both cuts. Never carry over unqualified local keys.
+  selectRange(keys: ReadonlySet<string>, limit: number) {
+    if (limit !== this.budget) { this.clear(); return false; }
+    for (const [key, bytes] of this.rasters) if (!keys.has(key)) {
+      this.rasters.delete(key);
+      this.bytes -= bytes.byteLength;
+    }
+    return this.rasters.size > 0;
+  }
 
   clear() {
     this.rasters.clear();
     this.edition = undefined;
     this.bytes = 0;
   }
+
+  has(key: string) { return this.rasters.has(key); }
 
   get(key: string): Uint8Array | undefined {
     const hit = this.rasters.get(key);
@@ -70,6 +84,8 @@ export class ExportVisualCache {
     if (previous) this.bytes -= previous.byteLength;
     this.rasters.delete(key);
     while (this.bytes + bytes.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES) {
+      // Speculative overlap can fill free slots but never evict another frame.
+      if (rangePose(key)) return;
       const oldest = this.rasters.keys().next().value!;
       this.bytes -= this.rasters.get(oldest)!.byteLength;
       this.rasters.delete(oldest);
@@ -89,7 +105,7 @@ export class ExportVisualCache {
 export function prepareFrozenVisualReuse(
   input: FrozenExportInput,
   shots: Project['shots'],
-  payload: 'rgba' | 'png',
+  payload: 'rgba' | 'rgb24' | 'png',
   solidClear: boolean,
   published: ExportVisualCache,
   intermediate?: ExportVisualIntermediate,
@@ -99,7 +115,7 @@ export function prepareFrozenVisualReuse(
   const renderPath = readRenderPath();
   const { candidate, media } = input;
   const { project, renderSettings: settings } = candidate;
-  const pending = new ExportVisualCache(plan?.memoryBytes);
+  let pending = new ExportVisualCache(plan?.memoryBytes);
   const durableKeys = new Map<string, string>();
   const scopes = new Map<string, readonly { startMs: number; key: string }[]>();
   const byId = new Map(media.map(item => [item.assetId, item] as const));
@@ -173,11 +189,52 @@ export function prepareFrozenVisualReuse(
       });
     }
   }
+  // The encoder already evaluated these exact poses while planning the
+  // segments. A single-use pose needs neither another evaluation nor a
+  // retained raster, except when handing it to the next short range.
+  const poses = new Map<string, string>();
+  const seen = new Set<string>();
+  const repeatsInPlan = new Set<string>();
+  const step = Math.round(1000 / settings.fps);
+  let usePlan = false;
   return {
+    planPose(shotId: string, time: number, key: string) {
+      if (scopes.has(shotId) || !repeats.has(shotId)) return;
+      poses.set(shotId + ':' + time, key);
+      if (seen.has(key)) repeatsInPlan.add(key);
+      seen.add(key);
+    },
+    applyPlan(owner?: string, previous?: ExportVisualCache) {
+      usePlan = poses.size > 0;
+      seen.clear();
+      if (!usePlan || !owner || !plan?.writable || !plan.memoryBytes) return;
+      const selected = new Set<string>();
+      for (const [sample, key] of poses) {
+        // Repeated poses keep their original within-job reuse. Only
+        // unambiguous, exact shot times may transfer between two cuts.
+        if (repeatsInPlan.has(key)) continue;
+        const qualified = 'local:range:' + digest([payload, sample, key]);
+        poses.set(sample, qualified);
+        selected.add(qualified);
+      }
+      const reuse = previous?.owner === owner && previous.selectRange(selected, plan.memoryBytes);
+      pending = reuse ? previous : new ExportVisualCache(plan.memoryBytes, owner);
+    },
+    rangeFrames: () => pending.owner ? pending : undefined,
     keyFor(shotId: string, timeMs: number): string | undefined {
       const ranges = scopes.get(shotId);
       if (!Number.isFinite(timeMs) || readRenderPath() !== renderPath) return undefined;
       if (!ranges) {
+        if (usePlan) {
+          const key = poses.get(shotId + ':' + timeMs);
+          if (key && rangePose(key)) {
+            // Spend scarce raster slots on samples that also line up one step
+            // in either direction. A previous hit always wins at its exact time.
+            return pending.has(key) || (poses.has(shotId + ':' + (timeMs - step)) &&
+              poses.has(shotId + ':' + (timeMs + step))) ? key : undefined;
+          }
+          if (key) return repeatsInPlan.has(key) ? key : undefined;
+        }
         try { return repeats.get(shotId)?.(timeMs); }
         catch {
           // Let the normal renderer handle unsupported input or report errors.

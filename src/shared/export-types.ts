@@ -162,7 +162,7 @@ export const ExportRenderFrameRequestSchema = z
     compositionSampleTimeMs: z.number().finite().nonnegative().optional(),
     rgbaAttemptId: JobIdSchema.optional(),
     rgbaBaseFrameIndex: FrameIndexSchema.optional(),
-    readCanvas: z.literal(true).optional(),
+    readCanvas: z.union([z.literal(true), z.literal('rgb24')]).optional(),
     videoFrames: z.array(ExportVideoFrameMediaSchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
     videoFrameCacheTouches: z.array(ExportVideoFrameKeySchema).max(EXPORT_VIDEO_FRAME_CACHE_LIMIT).optional(),
   })
@@ -182,7 +182,7 @@ export const ExportRenderFrameRequestSchema = z
       context.addIssue({ code: 'custom', message: 'Canvas readback requires a negotiated RGBA shot frame.' });
     }
     if (frame.rgbaBaseFrameIndex !== undefined &&
-        (!frame.rgbaAttemptId || !frame.shotId || frame.rgbaBaseFrameIndex >= frame.frameIndex)) {
+        (frame.readCanvas === 'rgb24' || !frame.rgbaAttemptId || !frame.shotId || frame.rgbaBaseFrameIndex >= frame.frameIndex)) {
       context.addIssue({ code: 'custom', message: 'Invalid RGBA patch base.' });
     }
     const keys = [...(frame.videoFrameCacheTouches ?? []), ...(frame.videoFrames ?? []).map(({ assetId }) => assetId)];
@@ -214,8 +214,14 @@ const frameReadyShape = {
 export const ExportFrameReadySchema = z.union([
   z.object({ ...frameReadyShape, pngBytes: z.instanceof(Uint8Array)
     .refine((bytes) => bytes.byteLength > 8, 'PNG payload is empty.') }).strict(),
+  z.object({ ...frameReadyShape, rgbaAttemptId: JobIdSchema, rgbBytes: z.instanceof(Uint8Array) }).strict(),
   z.object({ ...frameReadyShape, rgbaAttemptId: JobIdSchema, rgbaBytes: z.instanceof(Uint8Array) }).strict(),
 ]).superRefine((frame, context) => {
+    if ('rgbBytes' in frame && (!frame.shotId || frame.width % 2 || frame.height % 2 ||
+        frame.rgbBytes.byteLength !== frame.width * frame.height * 3 ||
+        frame.width * frame.height * 4 > MAX_RAW_EXPORT_FRAME_BYTES)) {
+      context.addIssue({ code: 'custom', message: 'Invalid packed RGB canvas frame.' });
+    }
     if ('rgbaBytes' in frame && (!frame.shotId ||
         frame.rgbaBytes.byteLength !== frame.width * frame.height * 4 ||
         frame.rgbaBytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES)) {
@@ -389,7 +395,7 @@ export type ExportFrameReady = z.infer<typeof ExportFrameReadySchema>;
 export type ExportFrameTransportReady = z.infer<typeof ExportFrameTransportReadySchema>;
 // Only the isolated preload sees the canvas. Main still receives validated bytes.
 export type ExportFrameCapture<Canvas> = ExportFrameTransportReady |
-  (Omit<Extract<ExportFrameTransportReady, { rgbaBytes: Uint8Array }>, 'rgbaBytes'> & { rgbaCanvas: Canvas });
+  (Omit<Extract<ExportFrameTransportReady, { rgbaBytes: Uint8Array }>, 'rgbaBytes'> & { rgbaCanvas: Canvas; rgb24?: true });
 export type ExportFrameFailed = z.infer<typeof ExportFrameFailedSchema>;
 export type ExportJobStatus = z.infer<typeof ExportJobStatusSchema>;
 export type ExportJobPhase = z.infer<typeof ExportJobPhaseSchema>;
