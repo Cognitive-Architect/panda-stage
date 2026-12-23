@@ -476,11 +476,12 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
     }
 
     const diff = inspectBorrowedMotionManualEdits(target);
-    const manualSet = new Set(diff.manuallyModifiedTimesMs);
+    const allManualTimes = [...new Set([...diff.manuallyModifiedTimesMs, ...diff.manuallyAddedTimesMs])].sort((a, b) => a - b);
+    const manualSet = new Set(allManualTimes);
     const overwriteSet = new Set(spec.overwriteManualTimesMs ?? []);
-    const preservedManualTimesMs = diff.manuallyModifiedTimesMs.filter(t => !overwriteSet.has(t));
+    const preservedManualTimesMs = allManualTimes.filter(t => !overwriteSet.has(t));
     const preservedSet = new Set(preservedManualTimesMs);
-    const overwrittenManualTimesMs = diff.manuallyModifiedTimesMs.filter(t => overwriteSet.has(t));
+    const overwrittenManualTimesMs = allManualTimes.filter(t => overwriteSet.has(t));
 
     // Remove old non-preserved borrowed points so timing changes never leave duplicate keys
     const removableOldTimes = new Set(receipt.points.map(pt => pt.timeMs).filter(t => !preservedSet.has(t)));
@@ -514,6 +515,13 @@ export function planMotionBorrowReapply(project: Project, input: MotionBorrowRea
       });
       nextReceiptPoints.push({ timeMs, offsetX: computedX, offsetY: computedY });
     }
+    const nextReceiptTimes = new Set(nextReceiptPoints.map(p => p.timeMs));
+    for (const oldPt of receipt.points) {
+      if (preservedSet.has(oldPt.timeMs) && !nextReceiptTimes.has(oldPt.timeMs)) {
+        nextReceiptPoints.push(oldPt);
+      }
+    }
+    nextReceiptPoints.sort((a, b) => a.timeMs - b.timeMs);
 
     const strippedTarget: Layer = {
       ...target,
