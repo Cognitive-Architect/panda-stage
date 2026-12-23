@@ -1295,6 +1295,7 @@ async function initialize(): Promise<void> {
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
+      retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
       ipcMain,

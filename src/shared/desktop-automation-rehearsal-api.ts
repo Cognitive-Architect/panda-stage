@@ -10,7 +10,7 @@ import { ReferencePhasePickSchema } from '../domain/models/referencePhase';
 import { z } from 'zod';
 import { PreviewAudioMimeTypeSchema } from './asset-preview-audio-api';
 import { ShotSchema } from '../domain/models/shot';
-import { AudioAssetSchema, ImageAssetSchema } from '../domain/models/asset';
+import { AudioAssetSchema, ImageAssetSchema, VideoAssetSchema } from '../domain/models/asset';
 import { AnimationInterpolationSchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { ManualCameraPoseSchema } from '../domain/models/shotCamera';
 import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
@@ -223,6 +223,8 @@ export const RehearsalDraftSchema = z.strictObject({
   images: z.array(ImageAssetSchema).max(128).optional(),
   audio: z.array(AudioAssetSchema.extend({ mimeType: PreviewAudioMimeTypeSchema })).max(128).optional(),
   missingAudioIds: z.array(z.uuid()).max(128).optional(),
+  videos: z.array(VideoAssetSchema).max(128).optional(),
+  missingVideoIds: z.array(z.uuid()).max(128).optional(),
   imageLayerSources: z.array(z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid() })).max(128).optional(),
   missingImageIds: z.array(z.uuid()).max(128).optional(),
   artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
@@ -253,13 +255,15 @@ export const RehearsalDraftSchema = z.strictObject({
     draft.baselineShots.every(shot => draft.shotIds.includes(shot.id))), 'Retained baseline Shots must match the declared scope.'
 ).refine(draft => !draft.historicalConflict || Boolean(draft.baselineShots), 'A read-only conflict draft must retain its original Shots.'
 ).refine(draft => !draft.imageLayerSources?.some(source =>
-  !draft.shotIds.includes(source.shotId) || !draft.images?.some(image => image.id === source.assetId)),
+  !draft.shotIds.includes(source.shotId) || ![...draft.images ?? [], ...draft.videos ?? []].some(image => image.id === source.assetId)),
 'Retained layer sources must reference the scoped image manifest.');
 export type RehearsalDraft = z.infer<typeof RehearsalDraftSchema>;
 
 export function retainedRehearsalCoverage(draft: RehearsalDraft) {
   return {
     missingAudioIds: draft.missingAudioIds ?? [],
+    missingVideoIds: draft.missingVideoIds ?? [],
+    pinnedVideoCount: (draft.videos?.length ?? 0) - (draft.missingVideoIds?.length ?? 0),
     pinnedAudioCount: (draft.audio?.length ?? 0) - (draft.missingAudioIds?.length ?? 0),
     missingImageIds: draft.missingImageIds ?? [],
     mediaScopeIncomplete: draft.imageManifestTruncated === true,
@@ -300,11 +304,12 @@ const conflictResolution = z.strictObject({
 const scope = { session: z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }) };
 export const RetainedRehearsalImageRequestSchema = z.strictObject({ ...scope,
   revision: z.int().nonnegative(), draftId: z.uuid(),
-  assetId: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  assetId: z.union([z.uuid(), z.string().regex(/^[0-9a-f-]{36}#frame:\d+$/iu)]), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
 });
 export type RetainedRehearsalImageRequest = z.infer<typeof RetainedRehearsalImageRequestSchema>;
 export type RetainedRehearsalPreview = Omit<RetainedRehearsalImageRequest, 'assetId' | 'sha256'> & {
   imageIds: ReadonlySet<string>;
+  videoIds: ReadonlySet<string>;
   historicalAudioIds: ReadonlySet<string>;
   liveAudioIds: ReadonlySet<string>;
   unlistedImagesUnavailable: boolean;

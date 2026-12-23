@@ -1,3 +1,4 @@
+import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
@@ -1138,7 +1139,7 @@ export function EditorShell(): React.JSX.Element {
   const [retainedRehearsalPreview, setRetainedRehearsalPreview] = useState<RetainedRehearsalPreview>();
   const retainedPreviewMedia = useMemo<ProductPreviewMediaSource | undefined>(() => {
     if (!retainedRehearsalPreview) return undefined;
-    const { draftId, revision, session, imageIds, unlistedImagesUnavailable,
+    const { draftId, revision, session, imageIds, videoIds, unlistedImagesUnavailable,
       historicalAudioIds, liveAudioIds, historicalAudioUnavailable, historicalVideoUnavailable } = retainedRehearsalPreview;
     return {
       audio: createRetainedProductPreviewAudioSource({
@@ -1152,7 +1153,7 @@ export function EditorShell(): React.JSX.Element {
       }),
       image: async request => {
         const { assetId, sha256 } = request;
-        if (imageIds.has(assetId)) {
+        if (imageIds.has(assetId) || videoIds.has(parseFlaVideoFrameAssetKey(assetId)?.assetId ?? '')) {
           return window.pandaStage.desktopAutomation.readRehearsalImage({ draftId, revision, session, assetId, sha256 });
         }
         if (unlistedImagesUnavailable) return {

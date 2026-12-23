@@ -263,7 +263,7 @@ function ordinaryArtworkChanges(base: Project, result: Project, shotIds: readonl
 
 function imageLayerBindings(shots: Project['shots'], imageIds: ReadonlySet<string>) {
   return shots.flatMap(shot => shot.layers.flatMap(layer =>
-    layer.source.kind === 'asset' && imageIds.has(layer.source.assetId)
+    (layer.source.kind === 'asset' || layer.source.kind === 'video') && imageIds.has(layer.source.assetId)
       ? [{ shotId: shot.id, layerId: layer.id, assetId: layer.source.assetId }] : []));
 }
 
@@ -276,10 +276,10 @@ function restoreRetainedImageBindings(base: Project, projection: Project, source
     ...project,
     shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => {
       const assetId = bindings.get(shot.id + '/' + layer.id);
-      if (!assetId || layer.source.kind !== 'asset' || layer.source.assetId === assetId) return layer;
+      if (!assetId || (layer.source.kind !== 'asset' && layer.source.kind !== 'video') || layer.source.assetId === assetId) return layer;
       if (isBase) {
         const candidateSource = projectedShots.get(shot.id)?.layers.find(row => row.id === layer.id)?.source;
-        if (candidateSource?.kind !== 'asset' || candidateSource.assetId !== layer.source.assetId) return layer;
+        if (candidateSource?.kind !== layer.source.kind || candidateSource.assetId !== layer.source.assetId) return layer;
       }
       return { ...layer, source: { ...layer.source, assetId } };
     }) })),
@@ -570,7 +570,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const used = new Set(collectExportPreparationMedia({ ...project, shots }).map(({ asset }) => asset.id));
     const imageLayerSources = origin.imageLayerSources?.filter(({ shotId, layerId, assetId }) => {
       const actual = shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId)?.source;
-      return used.has(assetId) && actual?.kind === 'asset' && actual.assetId === assetId;
+      return used.has(assetId) && (actual?.kind === 'asset' || actual?.kind === 'video') && actual.assetId === assetId;
     });
     const unfrozenMedia = origin.unfrozenMedia?.filter(asset => used.has(asset.id));
     const unknownUnfrozenCount = Math.max(0, (origin.unfrozenMediaCount ?? 0) - (origin.unfrozenMedia?.length ?? 0));
@@ -579,6 +579,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       unfrozenMediaCount: (unfrozenMedia?.length ?? 0) + unknownUnfrozenCount,
       images: origin.images?.filter(asset => used.has(asset.id)),
       audio: origin.audio?.filter(asset => used.has(asset.id)),
+      videos: origin.videos?.filter(asset => used.has(asset.id)),
+      missingVideoIds: origin.missingVideoIds?.filter(id => used.has(id)),
       missingImageIds: origin.missingImageIds?.filter(id => used.has(id)),
       missingAudioIds: origin.missingAudioIds?.filter(id => used.has(id)),
     };
@@ -1226,10 +1228,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       // Validate the visual candidate, including versions no longer present in
       // the live catalog, without ever installing this snapshot in the Editor.
-      const pinned = new Map([...draft.images ?? [], ...draft.audio ?? []].map(asset => [asset.id, asset]));
+      const pinned = new Map([...draft.images ?? [], ...draft.audio ?? [], ...draft.videos ?? []].map(asset => [asset.id, asset]));
       function parseProjection(project: Project) {
         const ids = new Set(project.assets.map(asset => asset.id));
-        return ProjectSchema.parse({ ...project, assets: [...project.assets, ...[...pinned.values()].filter(asset => !ids.has(asset.id))] });
+        return ProjectSchema.parse({ ...project, assets: [...project.assets.map(asset =>
+          pinned.get(asset.id)?.kind === 'video' ? pinned.get(asset.id)! : asset),
+          ...[...pinned.values()].filter(asset => !ids.has(asset.id))] });
       }
       const verifiedProject = parseProjection(presentation);
       const set: Set = { id: crypto.randomUUID(), goal: draft.goal, shotIds: draft.shotIds,
@@ -1499,7 +1503,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return candidate;
     };
     function projectWithRetainedImages(candidate: Candidate) {
-      const captured = new Map([...candidate.retained?.images ?? [], ...candidate.retained?.audio ?? []].map(asset => [asset.id, asset]));
+      const captured = new Map([...candidate.retained?.images ?? [], ...candidate.retained?.audio ?? [], ...candidate.retained?.videos ?? []].map(asset => [asset.id, asset]));
       if (!captured.size) return candidate.project;
       return { ...candidate.project,
         assets: [...candidate.project.assets.filter(asset => !captured.has(asset.id)), ...captured.values()] };
@@ -1524,12 +1528,18 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const scopedShotIds = set.shotIds;
     const originalAudioIds = set.originalAudioIds;
     function changedMedia(candidate: Candidate): string[] {
-      if (!candidate.retained?.images?.length && !candidate.retained?.audio?.length) return [];
+      if (!candidate.retained?.images?.length && !candidate.retained?.audio?.length && !candidate.retained?.videos?.length) return [];
       const current = new Map(editor.current.project.assets.map(asset => [asset.id, asset.sha256]));
       const view = projectWithRetainedImages(candidate);
       const scoped = view.shots.filter(shot => scopedShotIds.includes(shot.id));
       const used = new Set(collectExportPreparationMedia({ ...view, shots: scoped }).map(({ asset }) => asset.id));
-      const versions = [...candidate.retained.images ?? [], ...candidate.retained.audio ?? []].filter(image => used.has(image.id) && current.get(image.id) !== image.sha256).map(image => image.id);
+      const versions = [...candidate.retained.images ?? [], ...candidate.retained.audio ?? [], ...candidate.retained.videos ?? []].filter(asset => {
+        if (!used.has(asset.id)) return false;
+        if (current.get(asset.id) !== asset.sha256) return true;
+        if (asset.kind !== 'video') return false;
+        const live = editor.current.project.assets.find(row => row.id === asset.id);
+        return live?.kind !== 'video' || stableReceiptJson(live.videoTiming) !== stableReceiptJson(asset.videoTiming);
+      }).map(asset => asset.id);
       for (const source of candidate.retained.imageLayerSources ?? []) {
         const actual = editor.current.project.shots.find(shot => shot.id === source.shotId)?.layers.find(layer => layer.id === source.layerId)?.source;
         // The retained manifest describes the preview. Before adoption a replaced
@@ -1538,7 +1548,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           layerId === source.layerId && version.shotId === source.shotId && version.after.id === source.assetId);
         const original = binding?.version.before;
         const expectedId = original?.id ?? source.assetId;
-        if (actual?.kind !== 'asset' || actual.assetId !== expectedId ||
+        if ((actual?.kind !== 'asset' && actual?.kind !== 'video') || actual.assetId !== expectedId ||
             (original && current.get(expectedId) !== original.sha256)) versions.push(source.assetId);
       }
       return [...new Set(versions)];
@@ -1570,7 +1580,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const allAudio = media.flatMap(({ asset }) => asset.kind === 'audio' && (asset.mimeType === 'audio/mpeg' || asset.mimeType === 'audio/wav') ? [asset] : []);
       const audio = allAudio.slice(0, 128);
       const pinnedAudioIds = new Set(audio.map(asset => asset.id));
-      const unfrozenMedia = media.flatMap(({ asset }) => asset.kind !== 'image' && !pinnedAudioIds.has(asset.id) ? [{
+      const oldUnfrozen = new Set(candidate.retained?.unfrozenMedia?.filter(asset => asset.kind === 'video').map(asset => asset.id));
+      const incompleteOldMedia = (candidate.retained?.unfrozenMediaCount ?? 0) > (candidate.retained?.unfrozenMedia?.length ?? 0);
+      const videos = media.flatMap(({ asset }) => asset.kind === 'video' && !oldUnfrozen.has(asset.id) &&
+        (!incompleteOldMedia || candidate.retained?.videos?.some(row => row.id === asset.id)) ? [asset] : []).slice(0, 128);
+      const pinnedVideoIds = new Set(videos.map(asset => asset.id));
+      const unfrozenMedia = media.flatMap(({ asset }) => asset.kind !== 'image' && !pinnedAudioIds.has(asset.id) && !pinnedVideoIds.has(asset.id) ? [{
         id: asset.id, kind: asset.kind, name: asset.name.slice(0, 240),
       }] : []);
       // Required artwork must survive the bounded native media manifest.
@@ -1578,7 +1593,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const required = new Set(requiredArtworkIds);
       const images = (required.size ? [...allImages.filter(asset => required.has(asset.id)),
         ...allImages.filter(asset => !required.has(asset.id))] : allImages).slice(0, 128);
-      const assetIds = new Set(images.map(image => image.id));
+      const assetIds = new Set([...images, ...videos].map(image => image.id));
       const layerSources = imageLayerBindings(shots, assetIds);
       const baselineShots = baseline.shots.filter(shot => set.shotIds.includes(shot.id));
       // Do not turn a large snapshot into a global edit gate. The delta and
@@ -1605,6 +1620,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(candidate.artworkVersions.length ? { artworkVersions: candidate.artworkVersions } : {}),
         ...(set.batch || set.explicitBatchArtwork ? { explicitBatchArtwork: true } : {}),
         ...(audio.length ? { audio } : {}),
+        ...(videos.length ? { videos } : {}),
         ...(layerSources.length ? { imageLayerSources: layerSources.slice(0, 128) } : {}),
         ...(allImages.length > 128 || layerSources.length > 128 ? { imageManifestTruncated: true } : {}),
         ...(allImages.length > 128 ? { omittedImageCount: allImages.length - images.length } : {}),
@@ -1739,7 +1755,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const candidate = find(id);
           const retained = candidate.retained;
           return changedMedia(candidate).length > 0 || !!retained?.imageManifestTruncated || !!retained?.unfrozenMediaCount ||
-            !!retained?.missingImageIds?.length || (!!retained && scopedPreviewAudio(candidate).historicalAudioUnavailable);
+            !!retained?.missingImageIds?.length || !!retained?.missingVideoIds?.length || (!!retained && scopedPreviewAudio(candidate).historicalAudioUnavailable);
         })) {
           return { ok: false, code: 'COMMAND_FAILED', message: 'Use the retained candidate preview for historical media. The live observation uses current source assets.' };
         }
@@ -2095,9 +2111,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         const view = projectWithRetainedImages(shown);
         const unavailable = new Set(retained?.unfrozenMedia?.map(asset => asset.id));
         const mediaListIncomplete = (retained?.unfrozenMediaCount ?? 0) > unavailable.size;
-        const historicalVideoUnavailable = mediaListIncomplete || retained?.unfrozenMedia?.some(asset => asset.kind === 'video') === true;
+        const videoIds = new Set(retained?.videos?.map(asset => asset.id));
+        const missingVideos = new Set(retained?.missingVideoIds ?? []);
+        const historicalVideoUnavailable = mediaListIncomplete || missingVideos.size > 0 || retained?.unfrozenMedia?.some(asset => asset.kind === 'video') === true;
         const preview = historicalVideoUnavailable ? { ...view,
-          assets: view.assets.filter(asset => asset.kind !== 'video' || (!mediaListIncomplete && !unavailable.has(asset.id))),
+          assets: view.assets.filter(asset => asset.kind !== 'video' || (videoIds.has(asset.id) && !missingVideos.has(asset.id)) || (!mediaListIncomplete && !unavailable.has(asset.id) && !missingVideos.has(asset.id))),
         } : view;
         const artworkReview = [...set.candidates.values()].some(row => row.artworkVersions.length > 0);
         if (action.auditLocation) {
@@ -2113,7 +2131,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }
         }
         if (!set.shotIds.includes(action.shotId) || !editor.preview(preview, action.shotId, retained ? {
-          draftId: retained.id, revision: editor.current.revision, session, imageIds,
+          draftId: retained.id, revision: editor.current.revision, session, imageIds, videoIds,
           ...scopedPreviewAudio(candidate, mediaListIncomplete),
           unlistedImagesUnavailable: retained.imageManifestTruncated === true, historicalVideoUnavailable,
         } : undefined, artworkReview || liveCandidate ? 'shot' : undefined, action.auditLocation?.timeMs, liveCandidate ? true : undefined)) {
@@ -2140,7 +2158,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // source edits to the original binding, never to a replacement image.
         let baseline = historical ? set.base : current;
         if (!historical && current !== set.base) {
-          const images = new Set(set.base.assets.filter(asset => asset.kind === 'image').map(asset => asset.id));
+          const images = new Set(set.base.assets.filter(asset => asset.kind === 'image' || asset.kind === 'video').map(asset => asset.id));
           const sources = imageLayerBindings(set.base.shots.filter(shot => set.shotIds.includes(shot.id)), images);
           if (sources.length) baseline = restoreRetainedImageBindings(current, current, sources).base;
         }

@@ -86,7 +86,7 @@ function pickLabel(path: RehearsalSelector[]) {
     'field' in selector && scopeLabels[selector.field] ? [scopeLabels[selector.field]] : []);
   return fields.join(' · ') || '局部改动';
 }
-type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number };
+type Draft = { id: string; source: NonNullable<Extract<Action, { kind: 'discard-draft' }>['expectedSource']>; label: string; shotIds: string[]; retainedForConfirmation: boolean; pinnedImageCount: number; pinnedAudioCount?: number; pinnedVideoCount?: number };
 const PAGE_SIZE = 20;
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 
@@ -448,9 +448,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     const missing = Array.isArray(data.missingImageIds) ? data.missingImageIds.length : 0;
     const missingAudio = Array.isArray(data.missingAudioIds) ? data.missingAudioIds.length : 0;
     const unpinned = Number(data.unfrozenMediaCount ?? 0);
+    const missingVideos = Array.isArray(data.missingVideoIds) ? data.missingVideoIds.length : 0;
     const warnings = [
       missing || data.mediaScopeIncomplete ? '部分历史图片未留存，预览不会换用现版。' : undefined,
       missingAudio ? `${missingAudio} 项历史音频不可用，预览不会换用现版。` : undefined,
+      missingVideos ? `${missingVideos} 项历史视频不可用，预览不会换用现版。` : undefined,
       unpinned ? `${unpinned} 项历史音视频未冻结。` : undefined,
       data.fullScopedBaseline === false ? '本次只留差异；后续有重叠修改时不能完整恢复旧景。' : undefined,
     ].filter(Boolean);
@@ -608,7 +610,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       workbench.close();
       const confirmed = await requestConfirm({
         title: `移除留存「${draft.label}」？`, danger: true, confirmLabel: '移除留存',
-        description: `影响 ${draft.shotIds.length} 个镜头的排练留存及 ${draft.pinnedImageCount} 张历史图片、${draft.pinnedAudioCount ?? 0} 项历史音频的引用；保留正式镜头。`,
+        description: `影响 ${draft.shotIds.length} 个镜头的排练留存及 ${draft.pinnedImageCount} 张历史图片、${draft.pinnedAudioCount ?? 0} 项历史音频、${draft.pinnedVideoCount ?? 0} 项历史视频的引用；保留正式镜头。`,
       });
       if (!confirmed || !workbench.isConnected || !currentScope.current.visible ||
         currentScope.current.visibilityEpoch !== visibilityEpoch) return;

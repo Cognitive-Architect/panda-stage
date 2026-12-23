@@ -339,6 +339,7 @@ const failure = (code: FailureCode, message: string): Extract<DesktopAutomationR
 /** The local socket has only this set of typed commands and never calls IPC chosen by the client. */
 export async function startDesktopAutomation(options: {
   ipcMain: IpcMain;
+  retainedVideoDecoder?: Pick<import('../services/FlaEmbeddedVideoService').FlaEmbeddedVideoService, 'readSampleFrame'>;
   getWindow: () => BrowserWindow | null;
   userData: string;
   appVersion: string;
@@ -379,7 +380,7 @@ export async function startDesktopAutomation(options: {
   type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
-  const rehearsalDrafts = createRehearsalDraftStore(options.userData);
+  const rehearsalDrafts = createRehearsalDraftStore(options.userData, options.retainedVideoDecoder);
   const repairBudget = createRepairBudgetStore(options.userData);
   function repairBudgetCounts({ consumed, known, stopped }: Awaited<ReturnType<typeof repairBudget.read>>) {
     return { consumed, known, ...(stopped && { stopped }) };
@@ -3033,7 +3034,7 @@ export async function startDesktopAutomation(options: {
             if (requirements?.some(row => row.error)) return { ok: true, data: { status: 'adoption-blocked', candidateId,
               revision: beforeRevision, requirements, retainedDraftId: stored.id,
               message: '必要录音尚未就绪；不采纳半段表演。' } };
-            if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
+            if (!acceptPartialMedia && (coverage.missingImageIds.length || coverage.missingAudioIds.length || coverage.missingVideoIds.length || coverage.mediaScopeIncomplete || coverage.unfrozenMediaCount)) {
               return { ok: true, data: { status: 'retention-incomplete', revision: beforeRevision, retainedDraftId: stored.id, ...coverage,
                 message: 'This candidate is retained with incomplete historical media. Review the gaps before accepting them; the formal Project is unchanged.' } };
             }
