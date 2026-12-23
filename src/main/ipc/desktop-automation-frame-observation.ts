@@ -357,6 +357,7 @@ type Batch = {
   reusableVariants?: Map<string, string>;
   reusableNativeChanges?: Map<string, string>;
   cutFrameKeys?: Map<string, Map<number, string>>;
+  cutPoseKeys?: Map<string, Map<number, string>>;
   flatScope?: string;
   flatLanes?: Map<string, FlatShotProof | null>;
   motionScope?: string;
@@ -1542,14 +1543,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const reuseMotion = Boolean(motionSourceId);
     const verifiedFlatReuse = reuseUnchangedShot || reuseMotion;
     const verifyCutReuse = Boolean(acrossShots && !editorialReview && !geometryOnly && !continuous?.retryOf);
-    if (verifyCutReuse) batch.cutFrameKeys = new Map();
+    if (verifyCutReuse) {
+      batch.cutFrameKeys = new Map();
+      batch.cutPoseKeys = new Map();
+    }
     const admittedFlatEpoch = verifiedFlatReuse ? readVisualEpoch?.() : undefined;
     const reusable = new Map<string, { sourceId: string; frames: Map<number, Job> }>();
-    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string) {
+    function matchingFrames(source: Batch, sourceId: string, visualEpoch?: string, directOnly = true) {
       const captured = retainedContinuousFrames(source, sourceId);
       return new Map(frameIndexes!.flatMap(frame => {
         const retained = captured.get(frame);
-        return retained && (visualEpoch === undefined || retained.job.flatRendererEpoch === visualEpoch)
+        // Only attach direct frame owners to borrowedFrames; callers scoring
+        // full-window matches pass directOnly = false to include cross-occurrence aliases.
+        const ownsFrame = !directOnly || retained?.job.frames?.some(row => row.frameIndex === frame);
+        return retained && ownsFrame && (visualEpoch === undefined || retained.job.flatRendererEpoch === visualEpoch)
           ? [[frame, retained.job] as const] : [];
       }));
     }
@@ -1592,7 +1599,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             source.status === 'completed' && source.reusableRenderScope === batch.reusableRenderScope);
           const matchCount = (source: Batch, variantId: string) =>
             source.reusableVariants?.get(variantId) === batch.reusableVariants!.get(variantId)
-              ? matchingFrames(source, variantId, epoch).size : 0;
+              ? matchingFrames(source, variantId, epoch, false).size : 0;
           const fullWindow = frameIndexes?.length ?? 0;
           previousBatch = (fullWindow > 0 ? candidates.find(source => variants.every(variant => matchCount(source, variant.id) === fullWindow)) : undefined)
             ?? candidates.find(source => variants.every(variant => matchCount(source, variant.id) > 0))
@@ -1906,7 +1913,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const existing = batch.cutFrameKeys!.get(variant.id);
         if (existing) return existing;
         const keys = new Map<number, string>();
+        const poseKeys = new Map<number, string>();
         batch.cutFrameKeys!.set(variant.id, keys);
+        batch.cutPoseKeys!.set(variant.id, poseKeys);
         if ((action.cameraMode ?? 'static') !== 'static') return keys;
         const { audition } = editorial ?? prepareVariant(variant).editorial!;
         const projection = { ...audition, activeEditorialSequenceId: undefined, editorialSequences: undefined, shotTakes: undefined };
@@ -1927,12 +1936,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           // sequence captions distinctly so gaps reuse while differing subtitle
           // states never borrow from each other or leak native shot subtitles.
           const captionKey = editorialCaptionReuseKey(sequenceSubtitleCaptions(audition, time), localFontSession);
+          const unchangedOccurrence = Boolean(editorialOccurrenceId && occurrenceId && occurrenceId !== editorialOccurrenceId);
           // An isolated edit only installs a temporary take on the selected
           // occurrence. All other appearances retain the same frozen inputs,
           // including complex characters that have no flat motion proof.
-          if (editorialOccurrenceId && occurrenceId && occurrenceId !== editorialOccurrenceId) {
+          if (unchangedOccurrence) {
             keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, 'unchanged', captionKey]));
-            continue;
           }
           if (occurrenceId && dialogueShiftedOccurrences.has(occurrenceId)) continue;
           if (!poses.has(shot)) {
@@ -1960,7 +1969,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
           let key: string | undefined;
           try { key = poses.get(shot)?.(shotLocalTimeMs); } catch { poses.set(shot, undefined); }
-          if (key) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key, captionKey]));
+          if (key) {
+            poseKeys.set(index, JSON.stringify([shot.id, shotLocalTimeMs, key, captionKey]));
+            if (!unchangedOccurrence) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key, captionKey]));
+          }
         }
         return keys;
       }
@@ -2048,19 +2060,56 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!epoch || invalidateFlatReuse(batch)) return;
         const row = batch.continuousRows!.get(variant.id)!;
         const keys = batch.cutFrameKeys?.get(variant.id);
-        if (!keys?.size) return;
+        const poseKeys = batch.cutPoseKeys?.get(variant.id);
+        if (!keys?.size && !poseKeys?.size) return;
         const target = new Set(desired.map(time => Math.round(time * editorial.audition.fps / 1000)));
         const current = retainedContinuousFrames(batch, variant.id);
         const missing = [...target].filter(index => !current.has(index));
         if (!missing.length) return;
         const matches = new Map<number, { frame: ObservedFrame; job: Job }>();
+        // 1) Cross-lane exact-index match (includes unchanged occurrences on unsupported shots).
         for (const [sourceId, sourceKeys] of batch.cutFrameKeys!) {
           if (sourceId === variant.id) continue;
           const source = retainedContinuousFrames(batch, sourceId);
           for (const index of missing) {
-            if (!keys.has(index) || keys.get(index) !== sourceKeys.get(index) || matches.has(index)) continue;
+            if (!keys?.has(index) || keys.get(index) !== sourceKeys.get(index) || matches.has(index)) continue;
             const retained = source.get(index);
             if (retained?.job.flatRendererEpoch === epoch) matches.set(index, retained);
+          }
+        }
+        // 2) Same-lane and cross-lane formal pose match across repeated occurrences
+        //    so duplicate Shot appearances share one PNG file and one decoder slot.
+        if (poseKeys?.size) {
+          const retainedByPose = new Map<string, { frame: ObservedFrame; job: Job }>();
+          const indexSource = (sourceId: string, source: Map<number, { frame: ObservedFrame; job: Job }>) => {
+            const srcPoseKeys = batch.cutPoseKeys?.get(sourceId);
+            if (!srcPoseKeys?.size) return;
+            for (const [srcIndex, retained] of source) {
+              if (retained.job.flatRendererEpoch !== epoch) continue;
+              const srcPose = srcPoseKeys.get(srcIndex);
+              if (srcPose && !retainedByPose.has(srcPose)) retainedByPose.set(srcPose, retained);
+            }
+          };
+          indexSource(variant.id, current);
+          for (const sourceId of batch.cutPoseKeys!.keys()) {
+            if (sourceId !== variant.id) indexSource(sourceId, retainedContinuousFrames(batch, sourceId));
+          }
+          for (const index of missing) {
+            if (matches.has(index)) continue;
+            const poseKey = poseKeys.get(index);
+            const retained = poseKey ? retainedByPose.get(poseKey) : undefined;
+            if (!retained) continue;
+            const timeMs = exportFrameTimeMs(index, editorial.audition.fps);
+            const mapped = mapProjectTime(editorial.audition, timeMs);
+            if (!mapped.shot || mapped.transition) continue;
+            matches.set(index, {
+              job: retained.job,
+              frame: {
+                ...retained.frame,
+                frameIndex: index,
+                editorial: { timeMs, shotId: mapped.shot.id, ...(mapped.occurrenceId ? { occurrenceId: mapped.occurrenceId } : {}) },
+              },
+            });
           }
         }
         if (!matches.size) return;
@@ -2171,14 +2220,26 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               if (editorial && batch.cutFrameKeys) {
                 await borrowCurrentCutFrames(variant, editorial, desired);
               }
-              const healthy = new Set([...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.editorial?.timeMs ?? frame.shotTimeMs));
-              const missing = desired.filter(time => !healthy.has(time));
+              const retainedFrameTimes = () => new Set(
+                [...retainedContinuousFrames(batch, variant.id).values()].map(({ frame }) => frame.editorial?.timeMs ?? frame.shotTimeMs),
+              );
+              let knownTimes = retainedFrameTimes();
+              const missing = desired.filter(time => !knownTimes.has(time));
               for (let index = 0; index < missing.length && !batch.cancelling; index += MAX_OBSERVATION_SAMPLES) {
                 if (!sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
                   row.error = 'The Project revision changed before all frames could freeze.';
                   break;
                 }
-                const segment = missing.slice(index, index + MAX_OBSERVATION_SAMPLES).filter(time => editorial || time < target.durationMs);
+                const rawSegment = missing.slice(index, index + MAX_OBSERVATION_SAMPLES).filter(time => editorial || time < target.durationMs);
+                if (!rawSegment.length) continue;
+                // Re-check newly captured segments in this same lane so later repeated occurrences
+                // reuse earlier occurrences rendered within the same batch.
+                let segment = rawSegment;
+                if (index > 0 && editorial && batch.cutPoseKeys?.get(variant.id)?.size) {
+                  await borrowCurrentCutFrames(variant, editorial, rawSegment);
+                  knownTimes = retainedFrameTimes();
+                  segment = rawSegment.filter(time => !knownTimes.has(time));
+                }
                 if (!segment.length) continue;
                 const id = randomUUID();
                 const cmd: ObservationCommand = { name: 'observe.frames', session, expectedRevision: action.expectedRevision,

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { effectDriverTime, normalizeEffectCues } from '../../domain/models/effectCue';
 import type { Asset, Project, Shot } from '../../domain';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 
@@ -52,15 +53,35 @@ export function flatMotionProof(project: Project, shot: Shot): FlatShotProof | u
 }
 
 /**
+ * Accept effect cues only when every cue is settled at its live driver clock
+ * with intact target references. Formal pose evaluation then captures every
+ * visual follower (layers, events, parent keys, camera keys, dialogues) while
+ * leaving unsettled or dangling cues on the conservative full-capture path.
+ */
+function hasVerifiedEffectCues(shot: Shot): boolean {
+  const cues = shot.effectCues;
+  if (!cues?.length) return true;
+  const layerIds = new Set(shot.layers.map(layer => layer.id));
+  const normalized = normalizeEffectCues(shot).effectCues;
+  if (!normalized || normalized.length !== cues.length) return false;
+  return cues.every((cue, i) =>
+    normalized[i] === cue &&
+    effectDriverTime(shot, cue.driver) === cue.lastDriverMs &&
+    (!cue.sourceLayerId || layerIds.has(cue.sourceLayerId)) &&
+    (!cue.anchorLayerId || layerIds.has(cue.anchorLayerId)));
+}
+
+/**
  * Reuse gate for editorial multi-shot cuts with composite/single-image characters,
- * control parents, manual/hybrid cameras, dialogues, and discrete expression/flip
- * events. Does not relax `flatShotProof` or `flatMotionProof`; callers must feed
- * the returned image digests (and a process-local font session) into
- * `prepareRepeatFrame` with the real Shot (including `audioClips`).
+ * control parents, manual/hybrid cameras, dialogues, discrete expression/flip
+ * events, and settled effect cues. Does not relax `flatShotProof` or
+ * `flatMotionProof`; callers must feed the returned image digests (and a
+ * process-local font session) into `prepareRepeatFrame` with the real Shot
+ * (including `audioClips`).
  */
 export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotProof | undefined {
   if (shot.sharedSceneLink || shot.projectedCompositionId || shot.retainedBeyondDuration ||
-      shot.effectCues?.length || shot.camera?.autoFraming ||
+      !hasVerifiedEffectCues(shot) || shot.camera?.autoFraming ||
       (shot.camera && shot.camera.mode !== 'manual' && shot.camera.mode !== 'hybrid') ||
       !shot.layers.length) return;
   // collectExportPreparationMedia omits skin mouthOpen overrides and silent

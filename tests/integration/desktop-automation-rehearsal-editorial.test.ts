@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { evaluatedLayerWorldMatrix, ProjectSchema } from '../../src/domain';
+import { evaluatedLayerWorldMatrix, ProjectSchema, type Project } from '../../src/domain';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
+import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import { editorialReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
@@ -657,9 +658,10 @@ it('isolates candidate edits to the chosen occurrence even when the first occurr
     const xAt = async (frame: { path: string }) => decodeRgbaPng(await readFile(frame.path)).data[0];
     expect([await xAt(result.candidates[0].frames[0]), await xAt(result.candidates[0].frames[72])]).toEqual([10, 10]);
     expect([await xAt(result.candidates[1].frames[0]), await xAt(result.candidates[1].frames[48]), await xAt(result.candidates[1].frames[72])]).toEqual([10, 20, 50]);
-    expect(capturedTimes).toHaveLength(168);
+    // occurrences[2] overlaps occurrences[0] across source 500..2000 ms (36 frames at 24 fps), so Original reuses those 36 frames.
+    expect(capturedTimes).toHaveLength(132);
     expect(result.candidates.map((lane: { pictureFrames: unknown }) => lane.pictureFrames))
-      .toEqual([{ reused: 0, freshlyCaptured: 120 }, { reused: 72, freshlyCaptured: 48 }]);
+      .toEqual([{ reused: 36, freshlyCaptured: 84 }, { reused: 72, freshlyCaptured: 48 }]);
     expect(result.candidates[1].frames.slice(0, 72).map((f: { path: string }) => f.path))
       .toEqual(result.candidates[0].frames.slice(0, 72).map((f: { path: string }) => f.path));
     const derived = (await run('rehearsal', { session, action: {
@@ -891,6 +893,14 @@ async function setupComplexEditorialFixture(options?: {
   propKeys?: readonly { timeMs: number; value: number; interpolationToNext: 'linear' }[];
   subtitleCues?: readonly { id: string; text: string; startMs: number; endMs: number; styleId?: string; anchorY?: number }[];
   encodeCaptionState?: boolean;
+  encodeExtraLayerId?: string;
+  customizeShot1?: (ids: {
+    propLayerId: string;
+    controlId: string;
+    compositeLayerId: string;
+    sfxClipId: string;
+    propAssetId: string;
+  }, shot: Project['shots'][number]) => Project['shots'][number];
 }) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-complex-'));
   const root = path.join(directory, 'complex.pandastage');
@@ -1009,7 +1019,12 @@ async function setupComplexEditorialFixture(options?: {
       },
     ],
     voiceProfiles: [...source.voiceProfiles, { id: compositeVoiceId, name: '狗蛋配音', characterId: compositeCharId, locale: 'zh-CN', rate: 1, pitch: 0 }],
-    shots: [shot1, shot2],
+    shots: [
+      options?.customizeShot1
+        ? options.customizeShot1({ propLayerId, controlId, compositeLayerId, sfxClipId, propAssetId }, shot1)
+        : shot1,
+      shot2,
+    ],
     editorialSequences: [{
       id: sequenceId, name: '复杂序列',
       ...(options?.subtitleCues !== undefined ? { subtitleCues: [...options.subtitleCues] } : {}),
@@ -1053,6 +1068,11 @@ async function setupComplexEditorialFixture(options?: {
             captionMarker = captions.length === 0 ? 0 : captions[0]!.text === '开场字幕' ? 1 : captions[0]!.text === '修改后字幕' ? 2 : 3;
           }
         }
+        let extraVisual = 0;
+        if (options?.encodeExtraLayerId) {
+          const extra = evaluated.layers.find(l => l.id === options.encodeExtraLayerId);
+          extraVisual = extra && extra.visible ? Math.max(1, Math.round(extra.opacity * 100)) & 0xff : 0;
+        }
         const data = new Uint8Array([
           Math.round(prop?.x ?? 0) & 0xff,
           Math.round(actorWorldX) & 0xff,
@@ -1060,7 +1080,7 @@ async function setupComplexEditorialFixture(options?: {
           255,
           captionMode,
           captionMarker,
-          0,
+          extraVisual,
           255,
           0, 0, 0, 0, 0, 0, 0, 0,
         ]);
@@ -1209,12 +1229,14 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
   try {
     const { run, session, start, cand440, shot1, propLayerId, controlId, sfxClipId, renderedTimes, observe, renderStandalone, readPixel } = ctx;
 
-    // 1) Initial 341 -> 440: Original draws 120; Candidate borrows 115 and draws only F87–F91 (5 frames).
+    // 1) Initial 341 -> 440: Original draws 72 unique frames (occ3 reuses occ1); Candidate borrows 115 and draws only F87–F91 (5 frames).
     const j1 = await observe(cand440);
     expect(j1.status, JSON.stringify({ sheetError: j1.sheetError, c0: j1.candidates[0]?.error, c1: j1.candidates[1]?.error })).toBe('completed');
-    expect(j1.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+    expect(j1.candidates[0].pictureFrames).toEqual({ reused: 48, freshlyCaptured: 72 });
     expect(j1.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
-    expect(renderedTimes).toHaveLength(125);
+    expect(renderedTimes).toHaveLength(77);
+    expect(j1.candidates[0].frames[72].path).toBe(j1.candidates[0].frames[0].path);
+    expect(j1.candidates[0].frames[72].editorial).toMatchObject({ timeMs: 3000, occurrenceId: ctx.occ3 });
 
     // 2) Repeat unchanged: 0 newly drawn frames on both lanes.
     const j2 = await observe(cand440);
@@ -1333,9 +1355,9 @@ it('matches an independent full recompute for the original #2022 375/708/958 ms 
     expect(expectedChanged).toContain(89);
     expect(expectedChanged).not.toContain(17);
 
-    expect(j1.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+    expect(j1.candidates[0].pictureFrames).toEqual({ reused: 48, freshlyCaptured: 72 });
     expect(j1.candidates[1].pictureFrames).toEqual({ reused: 120 - expectedChanged.length, freshlyCaptured: expectedChanged.length });
-    expect(j1Rendered.slice(120).map(t => Math.round(t * 24 / 1000))).toEqual(expectedChanged);
+    expect(j1Rendered.slice(72).map(t => Math.round(t * 24 / 1000))).toEqual(expectedChanged);
     expect(j3.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
     expect(j3.candidates[1].pictureFrames).toEqual({ reused: 120 - expectedChanged.length, freshlyCaptured: expectedChanged.length });
     expect(j3Rendered.map(t => Math.round(t * 24 / 1000))).toEqual(expectedChanged);
@@ -1373,7 +1395,9 @@ it('reuses unchanged occurrences under empty subtitleCues: [] and partial subtit
       })).data.candidate.id;
       const j1 = await observe(cand440);
       expect(j1.status).toBe('completed');
-      expect(j1.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+      expect(j1.candidates[0].pictureFrames).toEqual(
+        scenario.name === 'empty' ? { reused: 48, freshlyCaptured: 72 } : { reused: 24, freshlyCaptured: 96 },
+      );
       // occ1 (F0–47) and occ2 (F48–71) plus unchanged occ3 frames must reuse even with subtitleCues: [] or gaps!
       expect(j1.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
 
@@ -1424,7 +1448,9 @@ it('reuses unchanged occurrences under empty subtitleCues: [] and partial subtit
       await ctx.whenSettled(switchJobId);
       const jSwitch = (await run('job.status', { jobId: switchJobId })).data;
       expect(jSwitch.status).toBe('completed');
-      expect(jSwitch.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+      expect(jSwitch.candidates[0].pictureFrames).toEqual(
+        scenario.name === 'empty' ? { reused: 48, freshlyCaptured: 72 } : { reused: 24, freshlyCaptured: 96 },
+      );
       const native = scenario.name === 'empty';
       const oldF0 = await readPixel(j2.candidates[1].frames[0].path);
       expect([...oldF0.slice(4, 6)]).toEqual(native ? [1, 0] : [2, 1]);
@@ -1438,5 +1464,233 @@ it('reuses unchanged occurrences under empty subtitleCues: [] and partial subtit
     } finally {
       await ctx.cleanup();
     }
+  }
+}, 60_000);
+
+// Tracks #2031: settled effectCue reuse, sound-only edits, marker retime, and undo.
+it('reuses unchanged frames while retaining a settled effectCue, updates sound on volume edits, and tracks marker retimes and undo', async () => {
+  const markerId = randomUUID();
+  const cueId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({
+    propKeys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+      { timeMs: 375, value: 341, interpolationToNext: 'linear' },
+      { timeMs: 708, value: 341, interpolationToNext: 'linear' },
+      { timeMs: 958, value: 378, interpolationToNext: 'linear' },
+      { timeMs: 1167, value: 378, interpolationToNext: 'linear' },
+    ],
+    customizeShot1: (ids, shot) => ({
+      ...shot,
+      timelineMarkers: [{ id: markerId, name: '麻袋砸门板', timeMs: 958 }],
+      effectCues: [{
+        id: cueId,
+        name: '麻袋砸门板',
+        driver: { kind: 'marker', id: markerId },
+        lastDriverMs: 958,
+        sourceLayerId: ids.propLayerId,
+        layerIds: [ids.propLayerId],
+        eventIds: [],
+        audioClipIds: [ids.sfxClipId],
+      }],
+    }),
+  });
+  try {
+    const { run, session, start, cand440, shot1, propLayerId, sfxClipId, renderedTimes, observe, renderStandalone, readPixel } = ctx;
+    const ops460 = [{
+      name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+      edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } },
+    }];
+    const cand460 = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '麻袋460', operations: ops460 } },
+    })).data.candidate.id;
+
+    const j1 = await observe(cand440);
+    expect(j1.status).toBe('completed');
+    const j2 = await observe(cand440);
+    expect(j2.status).toBe('completed');
+    expect(j2.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j2.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(renderedTimes).toEqual([]);
+
+    const j3 = await observe(cand460);
+    expect(j3.status).toBe('completed');
+    const j3Rendered = [...renderedTimes];
+
+    // SFX volume-only edit reuses all 240 picture frames and produces a new soundtrack.
+    const candSfx = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '仅改音效音量', operations: [{
+        name: 'audio.edit', shotId: shot1.id, clipId: sfxClipId, edit: { kind: 'volume', volume: 0.4 },
+      }] } },
+    })).data.candidate.id;
+    const jSfx = await observe(candSfx);
+    expect(jSfx.status).toBe('completed');
+    expect(jSfx.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(jSfx.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(await readFile(jSfx.candidates[1].audioPath)).not.toEqual(await readFile(j1.candidates[1].audioPath));
+
+    // Retiming the bound 958 ms marker shifts both the sack motion and the linked sound.
+    const opsRetime = [{ name: 'effects.retime', shotId: shot1.id, cueId, targetTimeMs: 1083 }];
+    const candRetime = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '移标记1083', operations: opsRetime } },
+    })).data.candidate.id;
+    const jRetime = await observe(candRetime);
+    expect(jRetime.status).toBe('completed');
+    const jRetimeRendered = [...renderedTimes];
+    // The second appearance starts at 3 s. The 500 ms thud moves 708 → 833 ms
+    // within it. Compare actual samples, excluding WAV header metadata.
+    const original = await readFile(j1.candidates[0].audioPath);
+    const shifted = await readFile(jRetime.candidates[1].audioPath);
+    const wave = readWaveMetadata(original)!;
+    expect(readWaveMetadata(shifted)).toEqual(wave);
+    const at = (ms: number) => wave.dataOffset! + Math.round(ms * wave.sampleRate / 1000) * wave.blockAlign;
+    const sameAudio = (from: number, to: number) =>
+      original.subarray(at(from), at(to)).equals(shifted.subarray(at(from), at(to)));
+    expect(sameAudio(0, 3708)).toBe(true);
+    expect(sameAudio(3708, 3709)).toBe(false);
+    expect(sameAudio(4332, 4333)).toBe(false);
+    expect(sameAudio(4333, 5000)).toBe(true);
+
+    // Undo back to 958 ms restores both picture and sound equivalence with Original.
+    const opsUndo = [{ name: 'effects.retime', shotId: shot1.id, cueId, targetTimeMs: 958 }];
+    const candUndo = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, candidateId: candRetime, variant: { label: '撤回958', operations: opsUndo } },
+    })).data.candidate.id;
+    const jUndo = await observe(candUndo);
+    expect(jUndo.status).toBe('completed');
+    expect(await readFile(jUndo.candidates[1].audioPath)).toEqual(await readFile(j1.candidates[0].audioPath));
+
+    // Independent full renders establish exact changed intervals without hardcoding frame numbers.
+    const fullOrig = await renderStandalone(null);
+    const full460 = await renderStandalone(ops460);
+    const fullRetime = await renderStandalone(opsRetime);
+    const expectedChanged460: number[] = [];
+    const expectedChangedRetime: number[] = [];
+    for (let i = 0; i < 120; i++) {
+      if (!fullOrig.bytes[i]!.equals(full460.bytes[i]!)) expectedChanged460.push(i);
+      if (!fullOrig.bytes[i]!.equals(fullRetime.bytes[i]!)) expectedChangedRetime.push(i);
+    }
+    expect(expectedChanged460).toContain(89);
+    expect(expectedChanged460).not.toContain(17);
+    expect(expectedChangedRetime.length).toBeGreaterThan(0);
+
+    expect(j3.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j3.candidates[1].pictureFrames).toEqual({ reused: 120 - expectedChanged460.length, freshlyCaptured: expectedChanged460.length });
+    expect(j3Rendered.map(t => Math.round(t * 24 / 1000))).toEqual(expectedChanged460);
+    expect(jRetime.candidates[1].pictureFrames.reused).toBeGreaterThan(72);
+    expect(jRetimeRendered.length).toBeGreaterThan(0);
+
+    for (let i = 0; i < 120; i++) {
+      expect(await readFile(j3.candidates[1].frames[i].path)).toEqual(full460.bytes[i]);
+      expect(await readFile(jRetime.candidates[1].frames[i].path)).toEqual(fullRetime.bytes[i]);
+      expect(await readFile(jUndo.candidates[1].frames[i].path)).toEqual(fullOrig.bytes[i]);
+    }
+    expect((await readPixel(j3.candidates[1].frames[17].path))[0]).toBe((800 + 341) & 0xff);
+    expect((await readPixel(j3.candidates[1].frames[89].path))[0]).toBe((800 + 460) & 0xff);
+    for (const cutFrame of [47, 48, 71, 72]) {
+      expect(await readFile(j3.candidates[0].frames[cutFrame].path)).toEqual(fullOrig.bytes[cutFrame]);
+      expect(await readFile(j3.candidates[1].frames[cutFrame].path)).toEqual(full460.bytes[cutFrame]);
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+}, 60_000);
+
+// Tracks #2031: visual effectCue invalidation and conservative fallback for unsettled cues.
+it('prevents stale frames when moving a visual effectCue and falls back conservatively for unsettled cues', async () => {
+  const markerId = randomUUID();
+  const cueId = randomUUID();
+  const flashLayerId = randomUUID();
+  const showFlashEventId = randomUUID();
+  const hideFlashEventId = randomUUID();
+  const ctx = await setupComplexEditorialFixture({
+    encodeExtraLayerId: flashLayerId,
+    customizeShot1: (ids, shot) => ({
+      ...shot,
+      layers: [
+        ...shot.layers,
+        {
+          id: flashLayerId,
+          name: '撞击闪光',
+          anchor: 'center',
+          locked: false,
+          source: { kind: 'asset', assetId: ids.propAssetId },
+          x: 640, y: 360, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: false, flipX: false, zIndex: 10,
+        },
+      ],
+      timelineEvents: [
+        ...shot.timelineEvents,
+        { id: showFlashEventId, layerId: flashLayerId, startMs: 958, endMs: 958, type: 'visibility', visible: true },
+        { id: hideFlashEventId, layerId: flashLayerId, startMs: 1125, endMs: 1125, type: 'visibility', visible: false },
+      ],
+      timelineMarkers: [{ id: markerId, name: '撞击闪光标记', timeMs: 958 }],
+      effectCues: [{
+        id: cueId,
+        name: '撞击闪光联动',
+        driver: { kind: 'marker', id: markerId },
+        lastDriverMs: 958,
+        sourceLayerId: ids.propLayerId,
+        layerIds: [flashLayerId],
+        eventIds: [showFlashEventId, hideFlashEventId],
+        audioClipIds: [ids.sfxClipId],
+      }],
+    }),
+  });
+  try {
+    const { run, session, start, shot1, renderedTimes, observe, renderStandalone, readPixel } = ctx;
+    const opsMove = [{ name: 'effects.retime', shotId: shot1.id, cueId, targetTimeMs: 1208 }];
+    const candMove = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '移闪光1208', operations: opsMove } },
+    })).data.candidate.id;
+
+    const jMove = await observe(candMove);
+    expect(jMove.status).toBe('completed');
+    const fullOrig = await renderStandalone(null);
+    const fullMove = await renderStandalone(opsMove);
+
+    for (let i = 0; i < 120; i++) {
+      expect(await readFile(jMove.candidates[1].frames[i].path)).toEqual(fullMove.bytes[i]);
+    }
+    // Old flash window (958 ms -> local frame 23 -> occ3 F95) must be cleared; new window (1208 ms -> local frame 29 -> occ3 F101) must show flash.
+    expect((await readPixel(jMove.candidates[0].frames[95].path))[6]).toBe(100);
+    expect((await readPixel(jMove.candidates[1].frames[95].path))[6]).toBe(0);
+    expect((await readPixel(jMove.candidates[0].frames[101].path))[6]).toBe(0);
+    expect((await readPixel(jMove.candidates[1].frames[101].path))[6]).toBe(100);
+    // Unchanged frames outside old and new flash windows must stay reused.
+    expect(jMove.candidates[1].pictureFrames.reused).toBeGreaterThan(100);
+
+    // Moving the marker without settling lastDriverMs forces conservative full re-capture of occ3 (72/48).
+    const unsettledProject = {
+      ...ctx.project,
+      shots: ctx.project.shots.map(shot => shot.id !== shot1.id ? shot : {
+        ...shot,
+        timelineMarkers: [{ id: markerId, name: '撞击闪光标记', timeMs: 1300 }],
+      }),
+    };
+    editorProjectStore.open(ctx.root, unsettledProject);
+    const { session: nextSession, revision: nextRevision } = (await run('query', { target: { kind: 'project' } })).data;
+    const nextStart = (await run('rehearsal', {
+      session: nextSession, action: {
+        kind: 'start', goal: '未结算联动保守重画', expectedRevision: nextRevision, shotIds: [shot1.id, ctx.secondId],
+        variants: [{ label: '微调460', operations: [{ name: 'layer.keyframe', shotId: shot1.id, layerId: ctx.propLayerId,
+          edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } } }] }],
+      },
+    })).data;
+    renderedTimes.length = 0;
+    const jobId = randomUUID();
+    await run('rehearsal', {
+      session: nextSession, action: {
+        kind: 'observe', setId: nextStart.setId, shotId: shot1.id, jobId, expectedRevision: nextRevision,
+        candidateIds: [nextStart.setId, nextStart.candidates[0].id],
+        continuous: { editorialSequenceId: ctx.sequenceId, editorialOccurrenceId: ctx.occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
+        output: { width: 2, height: 2 },
+      },
+    });
+    await ctx.whenSettled(jobId);
+    const jUnsettled = (await run('job.status', { jobId })).data;
+    expect(jUnsettled.status).toBe('completed');
+    expect(jUnsettled.candidates[1].pictureFrames).toEqual({ reused: 72, freshlyCaptured: 48 });
+    expect(fullOrig.bytes[95]).not.toEqual(fullMove.bytes[95]);
+  } finally {
+    await ctx.cleanup();
   }
 }, 60_000);
