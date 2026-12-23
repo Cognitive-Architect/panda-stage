@@ -1,23 +1,28 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const require = createRequire(import.meta.url);
-const { isDocsOnly } = require('../../scripts/ci-routing.cjs');
+const { isDocsOnly, sourceInspectionTests } = require('../../scripts/ci-routing.cjs');
 const yaml = require('js-yaml');
 const workflow = yaml.load(readFileSync('.github/workflows/ci.yml', 'utf8'));
 
 describe('CI-LEAN-03 Core Integration lean', () => {
-  it('parses one Core with single typecheck, direct build commands, and a stable final check', () => {
-    expect(Object.keys(workflow.jobs)).toEqual(['core', 'final']);
-    const commands = workflow.jobs.core.steps.map((step: { run?: string }) => step.run).filter(Boolean).join('\n');
-    for (const command of ['git diff --check', 'pnpm typecheck', 'pnpm lint', 'pnpm test:unit', 'pnpm test:integration', 'pnpm build:renderer && pnpm build:electron']) expect(commands).toContain(command);
-    expect(commands.match(/pnpm typecheck/g)).toHaveLength(1);
-    expect(commands).not.toContain('pnpm build\n');
+  it('runs complete Windows matrix checks and keeps stable final contexts', () => {
+    expect(Object.keys(workflow.jobs)).toEqual(['feedback', 'route', 'checks', 'core', 'final']);
+    expect(workflow.jobs.route.steps.some((step: { run?: string }) => step.run?.includes('git diff --check'))).toBe(true);
+    expect(workflow.jobs.checks['runs-on']).toBe('windows-latest');
+    expect(workflow.jobs.checks.strategy['fail-fast']).toBe(false);
+    expect(workflow.jobs.core.name).toBe('Core CI');
+    expect(workflow.jobs.core.needs).toEqual(['route', 'checks']);
     expect(workflow.jobs.final.needs).toBe('core');
     expect(workflow.jobs.final.name).toBe('Final CI result');
-    expect(workflow.jobs.core.steps.filter((step: { run?: string }) => step.run === 'pnpm install --frozen-lockfile')).toHaveLength(1);
-    expect(commands).not.toMatch(/verify:|full-suites|subsystem/i);
+    expect(workflow.jobs.checks.steps.filter((step: { run?: string }) => step.run === 'pnpm install --frozen-lockfile')).toHaveLength(1);
+    expect(workflow.jobs.checks.steps.some((step: { run?: string }) => step.run === 'pnpm ci:matrix-job')).toBe(true);
+    expect(workflow.jobs.core.steps.some((step: { run?: string }) => step.run === 'node scripts/ci-matrix.cjs verify')).toBe(true);
     expect(existsSync('.github/workflows/full-ci.yml')).toBe(false);
   });
   it('keeps the standalone Electron workbench verifier outside automated Core CI', () => {
@@ -31,11 +36,136 @@ describe('CI-LEAN-03 Core Integration lean', () => {
     expect(integrationConfig).toContain("include: ['tests/integration/**/*.test.ts']");
   });
   it('cancels superseded PR runs', () => {
-    expect(workflow.concurrency).toEqual({ group: 'ci-${{ github.ref }}', 'cancel-in-progress': "${{ github.ref != 'refs/heads/main' }}" });
+    expect(workflow.concurrency.group).toContain('github.event_name');
+    expect(workflow.concurrency['cancel-in-progress']).toBe("${{ github.event_name == 'pull_request' }}");
+    expect(workflow.on.pull_request.types).toContain('ready_for_review');
+    expect(workflow.jobs.route.steps[0].with.ref).toBe('${{ github.sha }}');
   });
   it('uses the small docs-only fast path and sends mixed, unknown and empty diffs to Core', () => {
     expect(isDocsOnly(['README.md', 'docs/development.md'])).toBe(true);
     expect(isDocsOnly(['docs\\architecture.md'])).toBe(true);
     for (const files of [[], ['new/unknown.ts'], ['README.md', 'src/main/index.ts'], ['docs/fixture.png'], ['package.json']]) expect(isDocsOnly(files)).toBe(false);
   });
+});
+
+// FC01–FC05: execute the actual CLI in a disposable Git history, not a mocked diff.
+it('never drops cancelled source changes, even when the next commit is docs-only', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-scope-'));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  try {
+    git('init'); git('config', 'user.name', 'CI Fixture'); git('config', 'user.email', 'fixture@example.test');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, 'README.md'), '# A\n');
+    git('add', '.'); git('commit', '-m', 'A'); const a = git('rev-parse', 'HEAD');
+    mkdirSync(join(dir, 'src')); writeFileSync(join(dir, 'src/save.ts'), 'export const saved = true;\n');
+    git('add', '.'); git('commit', '-m', 'B cancelled'); const b = git('rev-parse', 'HEAD');
+    writeFileSync(join(dir, 'README.md'), '# C\n'); git('commit', '-am', 'C docs');
+    let head = git('rev-parse', 'HEAD');
+    // Exercise the actual exported production routing seam against the real
+    // history without relaunching Node for each assertion on Windows.
+    const { validationPlan } = require(join(dir, 'scripts/ci-routing.cjs'));
+    const scope = (base: string, event = 'pull_request', draft = true) => validationPlan({
+      head, requested: base, event, draft, expectedHead: event === 'pull_request' ? head : '',
+    });
+    expect(scope(a).docsOnly).toBe(false);
+    for (const base of ['', '0000000000000000000000000000000000000000', 'invalid']) {
+      expect(scope(base).docsOnly).toBe(false);
+    }
+    expect(scope(b).docsOnly).toBe(true);
+    expect(scope(b, 'workflow_dispatch').docsOnly).toBe(false);
+    expect(scope(b, 'push').docsOnly).toBe(false);
+    expect(scope(a, 'pull_request', false).mode).toBe('L3');
+    mkdirSync(join(dir, 'docs')); git('mv', 'src/save.ts', 'docs/renamed.md'); git('commit', '-m', 'move');
+    head = git('rev-parse', 'HEAD');
+    expect(scope(b).docsOnly).toBe(false);
+
+    // One actual CLI invocation covers the workflow output integration.
+    const output = join(dir, 'output.txt');
+    execFileSync(process.execPath, [join(dir, 'scripts/ci-routing.cjs'), 'scope'], { cwd: dir, env: {
+      ...process.env, BASE_SHA: b, HEAD_SHA: head, CI_EVENT: 'pull_request', PR_DRAFT: 'true',
+      EXPECTED_PR_HEAD: head, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '',
+    } });
+    expect(readFileSync(output, 'utf8')).toContain('docs_only=false');
+    expect(readFileSync(output, 'utf8')).toContain('docs_check=true');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('includes native source-inspection tests beyond the import graph', () => {
+  const tests = sourceInspectionTests(['src/renderer/features/shots/ShotManager.tsx', 'src/renderer/features/timeline/TimelineDock.tsx']);
+  expect(tests).toContain('tests/unit/editor-issue341-portrait-shot-inspector.test.ts');
+  expect(tests).toContain('tests/contract/issue197-timeline-collapse-space.test.ts');
+});
+
+it('checks the same changed Markdown for local, Draft and Ready mixed changes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-mixed-docs-'));
+  const git = (...args: string[]) => execFileSync('git', args, {cwd:dir,encoding:'utf8'}).trim();
+  try {
+    git('init'); mkdirSync(join(dir,'scripts')); mkdirSync(join(dir,'docs'));
+    copyFileSync('scripts/ci-routing.cjs',join(dir,'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir,'README.md'),'# baseline\n');
+    writeFileSync(join(dir,'package.json'),'{}');
+    writeFileSync(join(dir,'docs','deleted.md'),'[old](absent.md)');
+    writeFileSync(join(dir,'code.ts'),'[moved](../package.json)');
+    git('add','.'); git('-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','-m','base');
+    const base=git('rev-parse','HEAD');
+    writeFileSync(join(dir,'README.md'),'[bad](missing.md)');
+    writeFileSync(join(dir,'package.json'),'{"name":"fixture"}');
+    git('rm','docs/deleted.md'); mkdirSync(join(dir,'docs'),{recursive:true}); git('mv','code.ts','docs/moved.md'); git('add','.');
+    git('-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','-m','mixed');
+    const head=git('rev-parse','HEAD');
+    const {validationPlan,checkPlanDocs,checkDocs}=require(join(dir,'scripts/ci-routing.cjs'));
+    const draft=validationPlan({head,requested:base,event:'pull_request',draft:true,expectedHead:head});
+    const ready=validationPlan({head,requested:base,event:'pull_request',draft:false,expectedHead:head});
+    expect(draft).toMatchObject({mode:'L2',docsOnly:false,docsCheck:true});
+    expect(ready).toMatchObject({mode:'L3',docsOnly:false,docsCheck:true});
+    for(const plan of [draft,ready]) expect(()=>checkPlanDocs(plan)).toThrow(/README.md: invalid link missing.md/);
+    expect(()=>checkDocs(base,head)).toThrow(/README.md: invalid link missing.md/);
+    writeFileSync(join(dir,'README.md'),'[fixed](package.json)');
+    const local=validationPlan({head,requested:base,local:true});
+    expect(local).toMatchObject({mode:'L1',docsOnly:false,docsCheck:true});
+    expect(()=>checkPlanDocs(local)).not.toThrow();
+    git('-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','-am','fix link');
+    expect(()=>checkDocs(base,git('rev-parse','HEAD'))).not.toThrow();
+    const step=workflow.jobs.route.steps.find((step:{name?:string})=>step.name==='Validate documentation links');
+    expect(step.if).toBe("steps.scope.outputs.docs_check == 'true'");
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+it('defers mixed link failures to Core without masking independent failures', () => {
+  const { route, checks, core } = workflow.jobs;
+  const links = route.steps.find((step: { id?: string }) => step.id === 'links');
+  expect(links['continue-on-error']).toBe("${{ steps.scope.outputs.docs_only == 'false' }}");
+  expect(route.outputs.docs_result).toBe('${{ steps.links.outcome }}');
+  expect(checks.if).toBe("needs.route.outputs.docs_only == 'false'");
+  const verdict = core.steps.find((step: { name?: string }) => step.name === 'Check route and matrix status');
+  expect(verdict.env.DOCS_RESULT).toBe('${{ needs.route.outputs.docs_result }}');
+  expect(verdict.run).toContain('test "$DOCS_RESULT" = success');
+  expect(verdict.run).toContain('test "$CHECKS" = success');
+  const plan = route.steps.find((step: { id?: string }) => step.id === 'plan');
+  expect(plan.env.CI_LAYOUT).toContain('inputs.layout || vars.FLASH_CI_LAYOUT || (github.head_ref');
+});
+
+it('reports a broken link and still reaches the selected business check', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-independent-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir });
+    git('init');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n');
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-m', 'base');
+    mkdirSync(join(dir, 'tests/unit'), { recursive: true });
+    writeFileSync(join(dir, 'tests/unit/example.test.ts'), '');
+    writeFileSync(join(dir, 'README.md'), '[bad](missing.md)');
+    mkdirSync(join(dir, 'node_modules/eslint/bin'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules/eslint/bin/eslint.js'), "console.error('business failure'); process.exitCode = 1;");
+    const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('README.md: invalid link missing.md');
+    expect(result.stderr).toContain('business failure');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

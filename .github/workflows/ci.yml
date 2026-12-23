@@ -2,83 +2,229 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      layout:
+        description: Full CI parallel layout (1 = serial compatibility)
+        type: choice
+        options: ['1', '4', '8', '16']
+        default: '16'
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  core:
-    name: Core CI
+  feedback:
+    name: Flash CI feedback (L2 only)
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft
     runs-on: windows-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.sha }}
+      EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      CI_EVENT: pull_request
+      PR_DRAFT: 'true'
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Determine docs-only scope
+          ref: ${{ github.sha }}
+      - name: Determine early feedback scope
         id: scope
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node scripts/ci-routing.cjs scope
-      - name: Validate diff whitespace
-        env:
-          BASE_SHA: ${{ steps.scope.outputs.base }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: git diff --check $env:BASE_SHA $env:HEAD_SHA
-      - name: Validate documentation links
-        if: steps.scope.outputs.docs_only == 'true'
-        env:
-          BASE_SHA: ${{ steps.scope.outputs.base }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: node scripts/ci-routing.cjs check-docs
       - uses: pnpm/action-setup@v4
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.selection == 'related'
       - uses: actions/setup-node@v4
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.selection == 'related'
         with:
           node-version: 22
           cache: pnpm
       - name: Install dependencies
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.selection == 'related'
         run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        if: steps.scope.outputs.docs_only != 'true'
+      - name: Early feedback (selected range)
+        if: steps.scope.outputs.selection == 'docs' || steps.scope.outputs.selection == 'related'
+        run: node scripts/ci-routing.cjs feedback
+      - name: Scope expanded to complete checks
+        if: steps.scope.outputs.selection == 'full'
+        run: node scripts/ci-routing.cjs feedback
+
+  route:
+    name: CI scope and plan
+    runs-on: windows-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      docs_check: ${{ steps.scope.outputs.docs_check }}
+      docs_result: ${{ steps.links.outcome }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      layout: ${{ steps.plan.outputs.layout }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Determine docs-only scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_EVENT: ${{ github.event_name }}
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: node scripts/ci-routing.cjs scope
+      - name: Validate diff whitespace
+        env:
+          BASE_SHA: ${{ steps.scope.outputs.base }}
+          HEAD_SHA: ${{ github.sha }}
+        run: git diff --check $env:BASE_SHA $env:HEAD_SHA
+      - name: Validate documentation links
+        id: links
+        # For mixed changes Core enforces the original outcome after independent checks.
+        continue-on-error: ${{ steps.scope.outputs.docs_only == 'false' }}
+        if: steps.scope.outputs.docs_check == 'true'
+        env:
+          BASE_SHA: ${{ steps.scope.outputs.base }}
+          HEAD_SHA: ${{ github.sha }}
+        run: node scripts/ci-routing.cjs check-docs
+      - name: Confirm docs-only scope
+        if: steps.scope.outputs.docs_only == 'true'
+        run: echo "Only diff and changed Markdown links are applicable"
+      - name: Plan complete verification
+        id: plan
+        env:
+          # Limited trial on the construction PR; do not switch ordinary PR/main
+          # defaults until equivalent Windows coverage and actual cost are known.
+          CI_LAYOUT: ${{ inputs.layout || vars.FLASH_CI_LAYOUT || (github.head_ref == 'integration/project-flash-ci-2124' && '16') || '1' }}
+        run: node scripts/ci-matrix.cjs plan
+
+  checks:
+    name: CI / ${{ matrix.id }}
+    needs: route
+    if: needs.route.outputs.docs_only == 'false'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          # Tests include Git contract fixtures; candidate itself is exact.
+          fetch-depth: 1
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      # This compatibility layout deliberately avoids the new receipt/report
+      # mechanism entirely. Keep the original complete command chain available.
+      - name: Typecheck (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm typecheck
-      - name: Lint
-        if: steps.scope.outputs.docs_only != 'true'
+      - name: Lint (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm lint
-      - name: Unit tests
-        if: steps.scope.outputs.docs_only != 'true'
-        # Bound hosted Windows contention between renderer and media fixtures.
+      - name: Unit tests (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm test:unit --maxWorkers=2
-      - name: Integration tests
-        if: steps.scope.outputs.docs_only != 'true'
-        # Real file writes and render fixtures compete for the hosted Windows runner.
-        # Limit contention without relaxing per-test deadlines or dropping suites.
+      - name: Integration tests (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm test:integration --maxWorkers=2
-      - name: Build
-        if: steps.scope.outputs.docs_only != 'true'
+      - name: Build (serial compatibility)
+        if: needs.route.outputs.layout == '1'
         run: pnpm build:renderer && pnpm build:electron
-      - name: Summarize checks
+      - name: Execute assigned checks
+        if: needs.route.outputs.layout != '1'
+        env:
+          CI_LAYOUT: ${{ needs.route.outputs.layout }}
+          CI_TASK: ${{ matrix.id }}
+          CI_CANDIDATE: ${{ github.sha }}
+          CI_RECEIPTS: ${{ runner.temp }}/flash-ci-receipt
+        run: pnpm ci:matrix-job
+      - name: Publish compact coverage receipt
+        if: always() && needs.route.outputs.layout != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flash-ci-${{ matrix.id }}
+          path: ${{ runner.temp }}/flash-ci-receipt/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  core:
+    name: Core CI
+    permissions:
+      contents: read
+      actions: read
+    needs: [route, checks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        if: always() && !cancelled() && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        if: always() && !cancelled() && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        with:
+          pattern: flash-ci-*
+          path: ${{ runner.temp }}/flash-ci-receipts
+      - name: Collect available job conclusions
+        if: always() && !cancelled() && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1' && needs.checks.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS_FILE: ${{ runner.temp }}/flash-ci-job-status.ndjson
+        run: |
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '.jobs[] | {name, status, conclusion}' > "$STATUS_FILE"; then
+            echo "Collected available job conclusions"
+          else
+            rm -f "$STATUS_FILE"
+            echo "Job status API unavailable; missing receipts remain unverified" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Verify complete matrix coverage
+        id: coverage
+        if: always() && !cancelled() && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        env:
+          CI_LAYOUT: ${{ needs.route.outputs.layout }}
+          CI_CANDIDATE: ${{ github.sha }}
+          CI_RECEIPTS: ${{ runner.temp }}/flash-ci-receipts
+          CI_JOB_STATUS: ${{ runner.temp }}/flash-ci-job-status.ndjson
+        run: node scripts/ci-matrix.cjs verify
+      - name: Check route and matrix status
         if: always()
         env:
-          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-          JOB_STATUS: ${{ job.status }}
+          ROUTE: ${{ needs.route.result }}
+          CHECKS: ${{ needs.checks.result }}
+          DOCS_ONLY: ${{ needs.route.outputs.docs_only }}
+          LAYOUT: ${{ needs.route.outputs.layout }}
+          DOCS_CHECK: ${{ needs.route.outputs.docs_check }}
+          DOCS_RESULT: ${{ needs.route.outputs.docs_result }}
+          COVERAGE: ${{ steps.coverage.outcome }}
         run: |
-          "## Core CI: $env:JOB_STATUS" >> $env:GITHUB_STEP_SUMMARY
-          if ($env:DOCS_ONLY -eq 'true') {
-            "Docs only: diff check and relative links; no dependency install." >> $env:GITHUB_STEP_SUMMARY
-          } else {
-            "Core: diff check, typecheck, lint, unit, integration, build." >> $env:GITHUB_STEP_SUMMARY
-          }
+          echo "Route: $ROUTE; checks: $CHECKS; links: $DOCS_RESULT; coverage receipt: $COVERAGE" >> "$GITHUB_STEP_SUMMARY"
+          test "$ROUTE" = success
+          if [ "$DOCS_CHECK" = true ]; then
+            test "$DOCS_RESULT" = success
+          else
+            test "$DOCS_CHECK" = false
+            test "$DOCS_ONLY" = false
+          fi
+          if [ "$DOCS_ONLY" = true ]; then
+            test "$CHECKS" = skipped
+            echo "Core CI: docs only (diff and link checks passed)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$DOCS_ONLY" = false
+            test "$CHECKS" = success
+            if [ "$LAYOUT" = 1 ]; then echo "Core CI: serial compatibility checks passed" >> "$GITHUB_STEP_SUMMARY"; else test "$COVERAGE" = success; fi
+          fi
 
   final:
     name: Final CI result

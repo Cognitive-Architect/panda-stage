@@ -148,7 +148,9 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
       expect(clean.result.render).toMatchObject({ encodedSegmentsReused: 2, encodedFramesReused: 96 });
       expect(clean.captures.length).toBeGreaterThan(0);
       expect(clean.captures.every(frame => frame >= 96 && frame < 108)).toBe(true);
-      expect(await decoded(clean.outputPath)).toEqual(baselinePixels);
+      const cleanPixels = await decoded(clean.outputPath);
+      const cleanBytes = await readFile(clean.outputPath);
+      expect(cleanPixels).toEqual(baselinePixels);
       expect(await decoded(captionedOutput.outputPath)).not.toEqual(baselinePixels);
       const newTail = structuredClone(deliveryPicture(captioned, { hideSubtitles: true }));
       newTail.shots[2]!.layers[1]!.x += 40;
@@ -158,7 +160,14 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
       expect(ending.captures.every(frame => frame >= 96 && frame < 108)).toBe(true);
       const outputFrames = async (file: string) => (await run(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0',
         '-f', 'framemd5', '-'], { timeout: 6000 })).stdout.split(/\r?\n/u).filter(row => row && !row.startsWith('#'));
-      const old = await outputFrames(clean.outputPath), changed = await outputFrames(ending.outputPath);
+      // The immutable clean delivery was decoded above with video mapped as
+      // stream 0 and audio as stream 1. Reuse its actual video framemd5 rows,
+      // not a second decode or a path-keyed cache that could survive overwrite.
+      expect(await readFile(clean.outputPath)).toEqual(cleanBytes);
+      const old = cleanPixels.split(/\r?\n/u).filter(row => /^0\s*,/u.test(row));
+      const changed = await outputFrames(ending.outputPath);
+      expect(old).toHaveLength(108);
+      expect(changed).toHaveLength(108);
       expect(changed.slice(0, 96)).toEqual(old.slice(0, 96));
       expect(changed.slice(96)).not.toEqual(old.slice(96));
       expect(ending.result.probe).toMatchObject({ frameCount: 108, hasAudio: true });

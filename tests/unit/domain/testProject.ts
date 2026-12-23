@@ -1,8 +1,5 @@
-import {
-  PROJECT_SCHEMA_VERSION,
-  ProjectSchema,
-  type Project,
-} from '../../../src/domain';
+import { PROJECT_SCHEMA_VERSION } from '../../../src/domain/constants';
+import { ProjectSchema, type Project } from '../../../src/domain/models/project';
 
 /**
  * Stable UUID identifiers for the test fixture. The formal current schema enforces

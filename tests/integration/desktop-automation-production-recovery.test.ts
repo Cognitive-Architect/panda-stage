@@ -657,6 +657,10 @@ it.each(['success', 'partial', 'missing'] as const)('reconciles a pending produc
       projects,
     );
     const dispatched: string[] = [];
+    // The native copy and saves run asynchronously after resume. Start polling
+    // for settlement only after the last expected script has actually saved.
+    let markSaved!: () => void;
+    const independentSaved = new Promise<void>(resolve => { markSaved = resolve; });
     wire = await openRecoveryWire(dir, original.id, {
       exportJobs,
       executeScript: command => {
@@ -677,13 +681,18 @@ it.each(['success', 'partial', 'missing'] as const)('reconciles a pending produc
           ...(producer && variant !== 'missing' && layer ? { slotAliases: { cup: { shotId, layerId: layer.id, binding } } } : {}),
         } };
       },
-      afterScript: async () => { await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project); },
+      afterScript: async () => {
+        const script = dispatched.at(-1);
+        await projects.save(doc.projectRoot, editorProjectStore.getSnapshot()!.project);
+        if (script === independent.script) markSaved();
+      },
     });
     const identity = { operationId, session: wire.session() };
     expect((await wire.run('production.reconcile', identity)).data).toMatchObject({
       eligible: ['prior', 'follow', 'deliver', 'independent'], conditional: ['follow', 'deliver'],
     });
     await wire.run('production.resume', { ...identity, expectedRevision: 0 });
+    await independentSaved;
     await expect.poll(async () => (await wire!.run('production.status', identity)).data.status)
       .toBe(variant === 'success' ? 'completed' : 'partial');
     expect(dispatched).toEqual(variant === 'missing' ? [prior.script, independent.script] : [prior.script, follow.script, independent.script]);
