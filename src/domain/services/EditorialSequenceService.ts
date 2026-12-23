@@ -1,5 +1,5 @@
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
-import type { EditorialOccurrence, EditorialSequence } from '../models/editorialSequence';
+import { localTransitionReceipts, type EditorialOccurrence, type EditorialSequence } from '../models/editorialSequence';
 import { ProjectSchema, type Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
@@ -12,6 +12,7 @@ export function sequencesReferencingShot(project: Project, shotId: string) {
 }
 
 export function saveEditorialSequence(project: Project, value: EditorialSequence): Project {
+  value = localTransitionReceipts(value, project.id);
   // Ordinary take switches/copies cannot retain another occurrence's pickup receipt.
   value = { ...value, occurrences: value.occurrences.map(row => row.pickupSelection &&
     (row.takeId !== row.pickupSelection.takeId || row.id !== row.pickupSelection.input.outgoingOccurrenceId || value.id !== row.pickupSelection.input.sequenceId)

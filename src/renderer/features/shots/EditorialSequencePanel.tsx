@@ -1,3 +1,4 @@
+import { EditorialTransitionChoicePanel } from './EditorialTransitionChoicePanel';
 import { separateArtworkOccurrence } from '../../../domain/services/EditorialArtworkOccurrenceService';
 import { VerticalCutPanel } from './VerticalCutPanel';
 import { EditorialCueRetimePanel } from './EditorialCueRetimePanel';
@@ -178,6 +179,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
         <EditorialPresentationPanel key={`delivery:${active.id}`} project={project} sequence={active} durationMs={clock.durationMs}
           saveCaptions={cues => catchEdit(model => saveSequenceSubtitles(model, active.id, cues), '保存作品字幕')}
           saveProfile={profile => catchEdit(model => saveSequencePresentation(model, active.id, profile), '保存交付包装')} />
+        <EditorialTransitionChoicePanel key={'transition:' + active.id} snapshot={snapshot} sequence={active} disabled={disabled} />
         <EditorialMixerPanel key={active.id} project={project} sequence={active} durationMs={clock.durationMs}
           save={audioMix => catchEdit(model => saveEditorialSequence(model, { ...active, audioMix }), '编辑作品混音')} />
         <EditorialRevealPanel key={`reveal:${active.id}`} snapshot={snapshot} sequenceId={active.id} />

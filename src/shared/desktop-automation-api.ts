@@ -6,7 +6,7 @@ import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { MainRepairBudgetSchema } from './rehearsal-repair-api';
 import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
-import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
+import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema, EditorialTransitionReceiptSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
 import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseRuleUpgradeSchema } from '../domain/models/museAdaptation';
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
@@ -1421,6 +1421,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('pickup.shorten'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), pickupFrame: z.int().min(3).max(86_400), expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
     z.strictObject({ kind: z.literal('pickup.withdraw'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('transition.plan'), expectedRevision: TimeMsSchema, input: EditorialTransitionPlanSchema, play: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('transition.discard'), expectedRevision: TimeMsSchema, receipt: EditorialTransitionReceiptSchema, confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('transition.apply'), expectedRevision: TimeMsSchema, choice: EditorialTransitionChoiceSchema,
       reverse: z.literal(true).optional(), preview: z.literal(true).optional(), allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),

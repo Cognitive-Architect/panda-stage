@@ -1,3 +1,4 @@
+import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
@@ -388,7 +389,9 @@ export class ProjectService {
     const timestamp = this.now().toISOString();
     const portable = { ...project };
     delete portable.partSourceEvidence;
-    return ProjectSchema.parse({ ...portable, id: this.createId(), name, createdAt: timestamp, updatedAt: timestamp,
+    const id = this.createId();
+    return ProjectSchema.parse({ ...portable, id, name, createdAt: timestamp, updatedAt: timestamp,
+      editorialSequences: project.editorialSequences?.map(sequence => localTransitionReceipts(sequence, id)),
       assets: project.assets.map(asset => asset.kind === 'image' && asset.sha256
         ? { ...asset, importedImageOrigin: imageSourceIdentity(project.id, asset) } : asset) });
   }

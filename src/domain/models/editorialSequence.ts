@@ -1,3 +1,5 @@
+import { EditorialTransitionSchema, EditorialTransitionReceiptSchema } from './editorialTransitionChoice';
+export { EditorialTransitionSchema, type EditorialTransition } from './editorialTransitionChoice';
 import { EditorialRevealSchema } from './editorialReveal';
 import { CameraBorrowReceiptSchema } from './cameraBorrow';
 import { VerticalCutReceiptSchema } from './verticalCut';
@@ -11,14 +13,6 @@ import { IdSchema, NameSchema } from './common';
 const Time = z.number().int().nonnegative().safe();
 export const EditorialRangeSchema = z.strictObject({ startMs: Time, endMs: Time })
   .refine(range => range.endMs > range.startMs, '作品范围需要正时长。');
-export const EditorialTransitionSchema = z.strictObject({
-  kind: z.enum(['cut', 'fade', 'dissolve', 'flash', 'wipe']),
-  durationMs: Time.max(30_000),
-  direction: z.enum(['left', 'right']).optional(),
-  preserveTiming: z.literal(true).optional(),
-});
-export type EditorialTransition = z.infer<typeof EditorialTransitionSchema>;
-
 export const EditorialOccurrenceSchema = z.strictObject({
   id: IdSchema, shotId: IdSchema, takeId: IdSchema.optional(),
   sourceInMs: Time, sourceOutMs: Time,
@@ -45,6 +39,7 @@ export const EditorialSequenceSchema = z.strictObject({
   reveals: z.array(EditorialRevealSchema).max(48).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   range: EditorialRangeSchema.optional(),
   audioMix: EditorialAudioMixSchema.optional(),
+  transitionChoices: z.array(EditorialTransitionReceiptSchema).max(64).optional(),
   subtitleCues: z.array(EditorialSubtitleSchema).max(4096).optional(),
   presentations: z.array(EditorialPresentationSchema).max(12).optional(),
   // Frozen presentation-only geometry; never authored by a sequence edit.
@@ -58,6 +53,16 @@ export const EditorialSequenceSchema = z.strictObject({
 });
 export type EditorialSequence = z.infer<typeof EditorialSequenceSchema>;
 export type EditorialOccurrence = z.infer<typeof EditorialOccurrenceSchema>;
+
+/** A copied native cut has no authority to reverse its source project's
+ * choices. Keep its ordinary occurrences/mix, but retain only local receipts. */
+export function localTransitionReceipts(sequence: EditorialSequence, projectId: string): EditorialSequence {
+  const rows = sequence.transitionChoices;
+  if (!rows) return sequence;
+  const local = rows.filter(row => row.choice.projectId === projectId && row.choice.sequenceId === sequence.id);
+  return local.length === rows.length ? sequence : { ...sequence, transitionChoices: local.length ? local : undefined };
+}
+
 
 
 // Explicit request-scoped protection; never serialized as an occurrence property.

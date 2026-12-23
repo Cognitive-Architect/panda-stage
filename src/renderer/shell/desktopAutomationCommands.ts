@@ -11,7 +11,7 @@ import { planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialC
 import { adoptPropPickup, inspectPropPickupContinuity, planPropPickupComparison, planShorterPropPickup, shortenPropPickup, withdrawPropPickup } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
-import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
+import { applyEditorialTransitionChoice, commitEditorialTransitionChoice, discardEditorialTransitionReceipt, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
 import { inspectEditorialReveal, moveEditorialReveal, moveEditorialRevealSound, moveEditorialRevealVisual, saveEditorialReveal } from '../../domain/services/EditorialRevealService';
@@ -1189,9 +1189,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           ? [editorialSequence(project, action.sequenceId)].filter(Boolean) : project.editorialSequences ?? [],
       });
       if (action.kind === 'references') return outcome(current.revision, { references: sequencesReferencingShot(project, action.shotId) });
+      if (action.kind === 'transition.discard') {
+        const next = discardEditorialTransitionReceipt(project, action.receipt);
+        editorProjectStore.editProject(() => next, '移除跨镜声画留档（保留剪辑与混音）');
+        return outcome(current.revision, { status: 'receipt-discarded' });
+      }
       if (action.kind === 'transition.plan' || action.kind === 'transition.apply') {
         const plan = action.kind === 'transition.plan' ? planEditorialTransitionChoice(project, action.input)
-          : { choice: action.choice, ...applyEditorialTransitionChoice(project, action.choice, action.reverse === true) };
+          : { choice: action.choice, ...(action.preview ? applyEditorialTransitionChoice : commitEditorialTransitionChoice)(project, action.choice, action.reverse === true) };
         const impact = crosscutVoiceTrimImpact(project, plan.project, plan.choice.sequenceId);
         if (action.kind === 'transition.apply' && !action.preview) {
           const refusal = voiceTrimRefusal(impact, action.allowCrosscutVoiceTrim);
