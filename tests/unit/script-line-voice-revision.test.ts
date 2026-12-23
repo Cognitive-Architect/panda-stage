@@ -236,6 +236,8 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
     expect.objectContaining({ kind: 'reserved-tail-silence', severity: 'blocker' }),
   ]));
 
+  const inside = crypto.randomUUID();
+  project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, inside, { dialogueId: d2!.id, poseId: open, startMs: 3450, endMs: 3550 });
   // 3. Manual mouth-pose + expression on subsequent dialogue: compare keep-in-place vs follow-dialogue
   const keepInPlacePlan = planScriptLineVoiceRevision(project, {
     sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, manualPerformancePolicy: 'keep-in-place',
@@ -249,10 +251,21 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2450, endMs: 2550, origin: 'manual', poseId: open });
   expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2708, endMs: 2708 });
 
+  expect(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({ startMs: 3450, endMs: 3550, dialogueId: d2!.id });
+  expect(keepBorrow.borrowTail?.conflicts.find(c => c.eventId === manualId)?.label).toContain('解除对白关联');
+  const secondBorrow = planScriptLineVoiceRevision(keepBorrow.project!, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong2, sourceEndMs: 2688,
+    manualPerformancePolicy: 'follow-dialogue',
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(secondBorrow.borrowTail?.followedEventIds).toContain(inside);
+  expect(secondBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({
+    startMs: 3575, endMs: 3675, dialogueId: d2!.id,
+  });
   const followPlan = planScriptLineVoiceRevision(project, {
     sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, manualPerformancePolicy: 'follow-dialogue',
   });
   const followBorrow = followPlan.choices.find(c => c.mode === 'borrow-tail')!;
+  expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({ startMs: 3575, endMs: 3675, dialogueId: d2!.id });
   expect(followBorrow.project).not.toBeNull();
   expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === manualId)).toMatchObject({ startMs: 2575, endMs: 2675, origin: 'manual', poseId: open });
   expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === exprId)).toMatchObject({ startMs: 2833, endMs: 2833 });

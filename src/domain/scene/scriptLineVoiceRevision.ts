@@ -199,7 +199,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
                 seenFollowableEvents.add(event.id);
                 borrowConflicts.push({ kind: 'manual-mouth-pose', severity: 'warning', dialogueId: row.id, dialogueText: row.text,
                   eventId: event.id, startMs: event.startMs, endMs: event.endMs,
-                  label: `后续对白“${row.text}”含手调口型（${event.startMs}–${event.endMs}ms）` });
+                  label: `后续对白“${row.text}”含手调口型（${event.startMs}–${event.endMs}ms）` + (manualPerformancePolicy === 'keep-in-place' && event.startMs < row.startMs + borrowMs ? '，保留原位将解除对白关联' : '') });
                 if (manualPerformancePolicy === 'follow-dialogue') followedEventIdList.push(event.id);
               }
             } else if (event.type === 'expression' && movedSpeaker && event.layerId === movedSpeaker.id &&
@@ -308,6 +308,12 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
             shots: restored.project.shots.map(s => {
               if (s.id !== shotId) return s;
               const nextTimelineEvents = s.timelineEvents.map(event => {
+                const linked = detachedDialogueIds.get(event.id);
+                if (linked && !borrowFollowedEventIds.has(event.id) && event.type === 'mouth-pose') {
+                  const moved = s.dialogues.find(row => row.id === linked);
+                  return moved && event.startMs >= moved.startMs && event.endMs <= moved.endMs
+                    ? { ...event, dialogueId: linked } : event;
+                }
                 if (borrowFollowedEventIds.has(event.id)) {
                   const restoredDialogueId = detachedDialogueIds.get(event.id);
                   return {
@@ -352,9 +358,9 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         const sameManual = originalManual.every(row => {
           const expected = shiftFollowed(row);
           const actual = after.timelineEvents.find(event => event.id === row.id && event.type === 'mouth-pose' && event.origin === 'manual');
+          if (expected.type !== 'mouth-pose' || actual?.type !== 'mouth-pose') return false;
           const allowedDetach = (expected.dialogueId === dialogueId || (mode === 'borrow-tail' && expected.dialogueId !== undefined && borrowMovedDialogueIds.has(expected.dialogueId))) && actual?.dialogueId === undefined;
-          return actual?.type === 'mouth-pose' && expected.type === 'mouth-pose' &&
-            (actual.dialogueId === expected.dialogueId || allowedDetach) &&
+          return (actual.dialogueId === expected.dialogueId || allowedDetach) &&
             stableReceiptJson(manualGeometry(expected)) === stableReceiptJson(manualGeometry(actual));
         });
         const expectedOtherDialogues = shot.dialogues.filter(row => row.id !== dialogueId).map(row => {
