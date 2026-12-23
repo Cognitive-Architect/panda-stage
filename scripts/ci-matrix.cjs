@@ -33,7 +33,7 @@ function verifyReceipts(layout, candidate, receipts) {
   const manifests = {};
   const observed = { unit: [], integration: [] };
   const counts = { unit: { passed: 0, skipped: 0 }, integration: { passed: 0, skipped: 0 } };
-  const skips = [];
+  const skips = [], caseIds = new Set();
   let elapsedMs = 0;
   for (const task of expected) {
     const receipt = receipts.find(r => r.id === task.id);
@@ -50,13 +50,21 @@ function verifyReceipts(layout, candidate, receipts) {
         if (!Array.isArray(result.manifest) || !result.manifest.length) throw Error(`No expected file manifest: ${suite}`);
         manifests[suite] = result.manifest;
       }
+      const validated = verifyCaseCoverage(result.cases, result.files);
+      if (result.passed !== validated.passed || result.skipped !== validated.skipped) throw Error(`Case totals disagree: ${command}`);
+      for (const row of result.cases) {
+        const key = `${suite}:${row.id}`;
+        if (caseIds.has(key)) throw Error(`Duplicated case coverage: ${row.file}: ${row.name}`);
+        caseIds.add(key);
+      }
       observed[suite].push(...result.files);
-      counts[suite].passed += result.passed;
-      counts[suite].skipped += result.skipped;
-      skips.push(...result.skips.map(item => `${suite}: ${item}`));
+      counts[suite].passed += validated.passed;
+      counts[suite].skipped += validated.skipped;
+      skips.push(...validated.skips.map(item => `${suite}: ${item}`));
     }
   }
   for (const suite of suites) {
+    if (!counts[suite].passed) throw Error(`No required ${suite} cases executed; complete coverage unavailable`);
     const manifest = manifests[suite];
     const files = observed[suite];
     if (!manifest || new Set(manifest).size !== manifest.length || new Set(files).size !== files.length ||
@@ -67,14 +75,14 @@ function verifyReceipts(layout, candidate, receipts) {
   return { counts, skips, files: Object.fromEntries(suites.map(suite => [suite, observed[suite].length])), executionMinutes: elapsedMs / 60000 };
 }
 
-function pnpm(args, capture = false) {
+function pnpm(args, capture = false, extraEnv = {}) {
   // Invoked through pnpm run, using the actual package manager JS entry rather
   // than a shell interpolation (also works with Windows .cmd launchers).
   const manager = process.env.npm_execpath;
   if (!manager) throw Error('Run via pnpm ci:matrix-job');
   const jsEntry = /\.(?:c|m)?js$/i.test(manager);
   const result = spawnSync(jsEntry ? process.execPath : manager, jsEntry ? [manager, ...args] : args, {
-    cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit', maxBuffer: 16 * 1024 * 1024,
+    cwd: root, env: { ...process.env, ...extraEnv }, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit', maxBuffer: 16 * 1024 * 1024,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw Error(`pnpm ${args.join(' ')} exited ${result.status ?? 'on signal'}`);
@@ -87,22 +95,68 @@ function relativeTest(file) {
   return normalized;
 }
 
-function testReport(data) {
+// Required cases are the actual Vitest collection for this config, platform,
+// and invocation. Capture before execution, never infer from pass/skip counts.
+// A declared skip or todo is non-selected, not an executed case; Vitest does
+// not expose skipIf's predicate, so absent notes remain explicitly unknown.
+function verifyCaseCoverage(cases, files) {
+  if (!Array.isArray(cases) || !cases.length) throw Error('Missing case coverage evidence');
+  const ids = new Set(), coveredFiles = new Set(), skips = [];
+  let passed = 0, todo = 0;
+  for (const row of cases) {
+    if (!row?.id || typeof row.name !== 'string' || !Array.isArray(row.titlePath) || !row.titlePath.length || row.titlePath.some(title => typeof title !== 'string') || !files.includes(row.file) ||
+        ids.has(row.id)) throw Error('Missing, invalid or duplicated case identity');
+    ids.add(row.id);
+    coveredFiles.add(row.file);
+    if (row.mode === 'run' && row.state === 'passed') passed++;
+    else if ((row.mode === 'skip' || row.mode === 'todo') && row.state === 'skipped') {
+      if (row.mode === 'todo') todo++;
+      skips.push(`${row.file}: ${row.name} [${row.mode === 'todo' ? 'todo' : 'declared skip'}; reason: ${row.reason ?? 'not supplied by Vitest'}]`);
+    } else throw Error(`Required or unexpected case not executed: ${row.file}: ${row.name} (${row.mode} → ${row.state}; ${row.reason ?? 'no reason supplied'})`);
+  }
+  if (files.some(file => !coveredFiles.has(file))) throw Error('Missing case evidence for a test file');
+  return { passed, skipped: skips.length, todo, skips };
+}
+
+function testReport(data, evidence) {
   if (!data.success || data.numFailedTests !== 0 || data.numFailedTestSuites !== 0 || !Array.isArray(data.testResults) || !data.testResults.length) throw Error('Invalid or empty test report');
-  const files = [], skips = [];
-  let passed = 0;
+  if (!Array.isArray(evidence?.collected) || !Array.isArray(evidence?.completed)) throw Error('Missing native case evidence');
+  const files = [], countsByFile = new Map(), assertionKeys = new Map();
   for (const file of data.testResults) {
     if (file.status !== 'passed' || !Array.isArray(file.assertionResults) || !file.assertionResults.length) throw Error('Incomplete test file report');
-    files.push(relativeTest(file.name));
+    const name = relativeTest(file.name);
+    files.push(name);
+    const counts = { passed: 0, skipped: 0, todo: 0 }, keys = [];
     for (const assertion of file.assertionResults) {
-      if (assertion.status === 'passed') passed++;
-      else if (assertion.status === 'skipped' || assertion.status === 'todo') skips.push(`${relativeTest(file.name)}: ${assertion.fullName}`);
+      if (assertion.status === 'passed' || assertion.status === 'skipped' || assertion.status === 'todo') counts[assertion.status]++;
       else throw Error(`Incomplete or failed test: ${assertion.fullName} (${assertion.status})`);
+      if (!Array.isArray(assertion.ancestorTitles) || typeof assertion.title !== 'string') throw Error('Missing JSON case identity');
+      keys.push(JSON.stringify([[...assertion.ancestorTitles, assertion.title], assertion.status]));
+    }
+    countsByFile.set(name, counts);
+    assertionKeys.set(name, keys.sort());
+  }
+  const completed = new Map(evidence.completed.map(test => [test.id, test]));
+  if (completed.size !== evidence.completed.length || completed.size !== evidence.collected.length) throw Error('Missing or duplicate native case results');
+  const cases = evidence.collected.map(test => {
+    const result = completed.get(test.id);
+    if (!result || result.file !== test.file || result.name !== test.name || JSON.stringify(result.titlePath) !== JSON.stringify(test.titlePath)) throw Error(`Missing or mismatched required case: ${test.file}: ${test.name}`);
+    return { ...test, state: result.state, reason: result.reason ?? null };
+  });
+  const validated = verifyCaseCoverage(cases, files);
+  for (const file of files) {
+    const fileCases = cases.filter(row => row.file === file);
+    const observed = verifyCaseCoverage(fileCases, [file]);
+    const keys = fileCases.map(row => JSON.stringify([row.titlePath, row.mode === 'todo' ? 'todo' : row.state])).sort();
+    if (JSON.stringify(keys) !== JSON.stringify(assertionKeys.get(file))) throw Error(`Case identities/statuses disagree with JSON report: ${file}`);
+    const expected = countsByFile.get(file);
+    if (observed.passed !== expected.passed || observed.skipped !== expected.skipped + expected.todo || observed.todo !== expected.todo) {
+      throw Error(`Case results do not agree with JSON report: ${file}`);
     }
   }
-  if (data.numTotalTests !== passed + skips.length || data.numPassedTests !== passed ||
-      data.numPendingTests + data.numTodoTests !== skips.length) throw Error('Test report totals do not agree with executed assertions');
-  return { files, passed, skipped: skips.length, skips };
+  if (data.numTotalTests !== validated.passed + validated.skipped || data.numPassedTests !== validated.passed ||
+      data.numPendingTests + data.numTodoTests !== validated.skipped) throw Error('Test report totals do not agree with executed assertions');
+  return { files, cases, ...validated };
 }
 
 function runCheck(command, out) {
@@ -121,9 +175,11 @@ function runCheck(command, out) {
     const config = suite === 'integration' ? ['--config', 'vitest.integration.config.ts'] : [];
     const manifest = index === '1' ? JSON.parse(pnpm(['exec', 'vitest', 'list', '--filesOnly', '--json', ...config], true)).map(t => relativeTest(t.file)) : undefined;
     const report = path.join(out, `${suite}-${index}.report.json`);
-    pnpm(['exec', 'vitest', 'run', ...config, `--shard=${index}/${count}`, '--maxWorkers=2', '--reporter=default', '--reporter=json', `--outputFile.json=${report}`]);
+    const caseReport = path.join(out, `${suite}-${index}.cases.json`);
+    pnpm(['exec', 'vitest', 'run', ...config, `--shard=${index}/${count}`, '--maxWorkers=2', '--reporter=default', '--reporter=json',
+      '--reporter=./scripts/ci-case-reporter.mjs', `--outputFile.json=${report}`], false, { CI_CASE_RECEIPT: caseReport });
     const data = JSON.parse(readFileSync(report, 'utf8'));
-    return { manifest, ...testReport(data) };
+    return { manifest, ...testReport(data, JSON.parse(readFileSync(caseReport, 'utf8'))) };
   }
   return {};
 }
@@ -165,4 +221,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { matrixPlan, verifyReceipts, testReport };
+module.exports = { matrixPlan, verifyReceipts, testReport, verifyCaseCoverage };
