@@ -31,7 +31,7 @@ import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
-import { scoreRehearsalBatchCandidate } from './rehearsalBatchRanking';
+import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
@@ -106,7 +106,8 @@ type Set = {
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
   sequence?: SequencePlan;
-  batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner };
+  batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
+    measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
   intent?: { mode?: 'style-camera'; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
@@ -631,7 +632,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
   function use(set: Set) {
     return [...set.candidates.values()].reduce((total, row) => total + row.cost, 512) +
-      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2 + (set.batch.gridCost ?? 0)) ?? 0) +
+      (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2 + (set.batch.gridCost ?? 0) + (set.batch.measurement?.cost ?? 0)) ?? 0) +
       (set.sequence?.cost ?? 0);
   }
   function totalUse() {
@@ -1559,6 +1560,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (selected && scoped.length !== selected.size) {
         return { ok: false, code: 'NOT_FOUND', message: '候选编号不属于这组排练。' };
       }
+      // Only the current session plan and a single exact observation basis
+      // own these small receipts. Rebuilt/released candidates cannot inherit
+      // measurements by reusing a grid number or label. Compact candidates
+      // rematerialize their project each read; pin native delta, not that object.
+      const basis = ranking?.allPrepared ? rehearsalBatchMeasurementBasis(ranking) : undefined;
+      let basisReset = false;
+      if (basis !== undefined && set.batch.measurement?.basis !== basis) {
+        const cost = 512 * set.batch.rows.length + basis.length * 2;
+        if (totalUse() - (set.batch.measurement?.cost ?? 0) + cost > CHANGE_BUDGET)
+          return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足以保留本轮测量，请先释放不用的排练组。' };
+        basisReset = !!set.batch.measurement;
+        set.batch.measurement = { basis, cost, candidates: new WeakMap() };
+      }
+      const retained = basis !== undefined ? set.batch.measurement : undefined;
+      const maxNewMeasurements = ranking?.maxNewMeasurements ?? MAX_GRID_CANDIDATES;
+      let newMeasurements = 0, reusedMeasurements = 0;
+      const remainingIds: string[] = [];
       const limit = action.limit ?? 5;
       const preferred = new Map((action.preferredDirections ?? []).map((label, index) => [label, index]));
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
@@ -1596,7 +1614,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         signatures.set(signature, row.id);
         if (ranking) {
-          const score = scoreRehearsalBatchCandidate(candidate.project, ranking);
+          let score: ReturnType<typeof scoreRehearsalBatchCandidate>;
+          if (retained) {
+            const cached = retained.candidates.get(candidate);
+            if (cached && cached.version === candidate.version && cached.signature === signature) {
+              reusedMeasurements++;
+              score = weightRehearsalBatchMeasurement(cached.value, ranking);
+            } else {
+              if (newMeasurements >= maxNewMeasurements) {
+                remainingIds.push(row.id);
+                evidence.push({ id: row.id, version: candidate.version, status: 'not-measured-budget' });
+                continue;
+              }
+              const value = measureRehearsalBatchCandidate(candidate.project, ranking);
+              newMeasurements++;
+              retained.candidates.set(candidate, { version: candidate.version, signature, value });
+              score = weightRehearsalBatchMeasurement(value, ranking);
+            }
+          } else score = scoreRehearsalBatchCandidate(candidate.project, ranking);
           evidence.push({ id: row.id, version: candidate.version, ...score,
             status: score.error === undefined ? 'insufficient-evidence' : 'scored' });
           if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error, score });
@@ -1690,8 +1725,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(ranking && { ranking: { geometry: ranking.geometry,
           ...(ranking.sound && { sound: ranking.sound }),
           pixelCapture: false, soundReview: ranking.sound ? 'not-listened' : 'not-requested',
-          candidatesRequested: scoped.length, candidatesReady: ready.length, candidatesMeasured: evidence.length - duplicates - unchanged - unavailable,
+          candidatesRequested: scoped.length, candidatesReady: ready.length, candidatesMeasured: evidence.length - duplicates - unchanged - unavailable - remainingIds.length,
           candidatesScored: ranked.length, rows: evidence,
+          ...(retained && { measurement: { scope: 'current-session', maxNewMeasurements, newMeasurements, reusedMeasurements,
+            basisReset, remainingIds, status: remainingIds.length ? 'paused-budget' : 'eligible-complete',
+            provisional: remainingIds.length > 0 || scoped.some(row => row.status === 'pending') } }),
           ...(screening && { screening, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
             ...(diverse && { diversity: { ...diverse, selectedDirections: directions.size, requestedDirections: limit,
               missingDirections: Math.max(0, limit - directions.size), basis: 'measured-point-and-optional-authored-clock', algorithm: 'greedy-target-error' } }) }),

@@ -12,6 +12,7 @@ import { setShotCameraKey } from '../../src/domain/shot-camera';
 import { resolveProductPreviewAudios } from '../../src/renderer/shell/productPreviewAudio';
 import { resolveCompositionAudioClips } from '../../src/domain/composition-playback';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
+import * as batchRanking from '../../src/renderer/shell/rehearsalBatchRanking';
 
 it('compares five isolated variants, derives and combines edits, then commits exactly one undoable edit', () => {
   const project = buildProject();
@@ -810,11 +811,31 @@ it('screens every prepared batch beyond twelve and does not rename near-identica
   const ranking = { allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
     target: { x: 500, y: 600 }, scalePx: 10, weight: 1 }, diversity: { minimumDistancePx: 25 } };
   const action = { kind: 'batch-shortlist', setId, ranking };
+  const observed = vi.spyOn(batchRanking, 'measureRehearsalBatchCandidate');
+  try {
+    expect(run({ ...action, ranking: { ...ranking, maxNewMeasurements: 3 } })).toMatchObject({ ok: true, data: {
+      ranking: { candidatesMeasured: 3, measurement: { status: 'paused-budget', provisional: true, newMeasurements: 3,
+        reusedMeasurements: 0, remainingIds: ids.slice(3, 16) },
+        screening: expect.arrayContaining([expect.objectContaining({ id: ids[12], decision: 'not-measured-budget' })]) } } });
+    expect(observed).toHaveBeenCalledTimes(3);
+    expect(run({ ...action, ranking: { ...ranking, maxNewMeasurements: 4 } })).toMatchObject({ ok: true, data: {
+      ranking: { candidatesMeasured: 7, measurement: { status: 'paused-budget', newMeasurements: 4, reusedMeasurements: 3,
+        remainingIds: ids.slice(7, 16) } } } });
+    expect(observed).toHaveBeenCalledTimes(7);
+    expect(run({ ...action, ranking: { ...ranking, geometry: { ...ranking.geometry, target: { x: 600, y: 600 }, weight: 3 },
+      maxNewMeasurements: 0 } })).toMatchObject({ ok: true, data: { ranking: { candidatesMeasured: 7,
+        measurement: { newMeasurements: 0, reusedMeasurements: 7, status: 'paused-budget' } } } });
+    expect(observed).toHaveBeenCalledTimes(7);
+    expect(run({ ...action, ranking: { ...ranking, geometry: { ...ranking.geometry, frameIndex: 13 },
+      maxNewMeasurements: 0 } })).toMatchObject({ ok: true, data: { recommendations: [], ranking: { candidatesMeasured: 0,
+        measurement: { basisReset: true, newMeasurements: 0, reusedMeasurements: 0, remainingIds: ids.slice(0, 16) } } } });
+    expect(observed).toHaveBeenCalledTimes(7);
+  } finally { observed.mockRestore(); }
   const slate = run(action);
   expect(slate).toMatchObject({ ok: true, data: { ready: 17, failed: 1, pending: 1, duplicates: 1,
     recommendations: [0, 12, 13, 14, 15].map(i => ({ id: ids[i], reason: 'measured-distinct-direction' })),
     ranking: { scope: 'all-prepared-in-plan', pixelCapture: false, candidatesRequested: 19, candidatesReady: 17,
-      candidatesMeasured: 16, candidatesScored: 16, diversity: { selectedDirections: 5, missingDirections: 0 },
+      candidatesMeasured: 16, candidatesScored: 16, measurement: { newMeasurements: 16, reusedMeasurements: 0, basisReset: true, remainingIds: [] }, diversity: { selectedDirections: 5, missingDirections: 0 },
       notReadyIds: ids.slice(17), screening: expect.arrayContaining([
         { id: ids[1], status: 'ready', decision: 'near-measured-direction', separation: { status: 'near-measured-direction', against: ids[0], distancePx: 1 }, label: variants[1]!.label, direction: variants[1]!.direction, attempts: 1 },
         expect.objectContaining({ id: ids[16], decision: 'duplicate' }),
@@ -917,6 +938,15 @@ it('reranks only the requested prepared batch candidates by a real cue-to-clip o
         expect.objectContaining({ id: muted, status: 'insufficient-evidence' })]),
       screening: expect.arrayContaining([expect.objectContaining({ id: muted, decision: 'insufficient-evidence' })]),
       diversity: { algorithm: 'greedy-target-error', minimumOffsetMs: 10 } } } });
+  const scoreSpy = vi.spyOn(batchRanking, 'measureRehearsalBatchCandidate');
+  try {
+    expect(run({ ...select, ranking: { allPrepared: true, geometry: { ...geometry, weight: 1 },
+      sound: { ...sound, weight: 10, expectedOffsetMs: 55 }, maxNewMeasurements: 0 } })).toMatchObject({ ok: true, data: {
+      ranking: { candidatesMeasured: 5, measurement: { reusedMeasurements: 5, newMeasurements: 0, basisReset: false },
+        rows: expect.arrayContaining([expect.objectContaining({ id: onTime, status: 'scored', geometry: { point: { x: 540, y: 600 }, distancePx: 40, status: 'checked' }, sound: {
+          status: 'checked', actualOffsetMs: 50, errorMs: 5, frame: 12, cueTimeMs: 500 } })]) } } });
+    expect(scoreSpy).not.toHaveBeenCalled();
+  } finally { scoreSpy.mockRestore(); }
   expect(editorProjectStore.getSnapshot()).toBe(initial);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   run({ kind: 'release', setId });
@@ -1182,6 +1212,10 @@ it('reconstructs seeded native grid numbers after release without changing the o
     expect(focus.rows(0)[0]!.gridRow.sourceNumber).toBe(55);
     expect(new Set([0, 1, 2, 3].map(offset => focus.rows(offset)[0]!.gridRow.sourceNumber)).size).toBe(4);
     data({ kind: 'batch-advance', setId: a.setId, expectedRevision, candidateIds: originalRows.map(row => row.id) });
+    const rankGrid = { kind: 'batch-shortlist', setId: a.setId, ranking: { allPrepared: true,
+      geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 500, y: 600 }, scalePx: 10, weight: 1 } } };
+    const measured = data(rankGrid);
+    expect(measured).toMatchObject({ ranking: { measurement: { newMeasurements: originalRows.length, reusedMeasurements: 0 } } });
     for (const row of originalRows) {
       data({ kind: 'preview', setId: a.setId, candidateId: row.id, shotId: IDS.shot });
       const before = preview!.shots[0]!;
@@ -1194,6 +1228,11 @@ it('reconstructs seeded native grid numbers after release without changing the o
       const recovered = (data(rebuild).rows as { id: string; gridRow: unknown; status: string }[])[0]!;
       expect(recovered).toMatchObject({ gridRow: row.gridRow, status: 'ready' });
       expect(recovered.id).not.toBe(row.id);
+      expect(data({ ...rankGrid, ranking: { ...rankGrid.ranking, maxNewMeasurements: 0 } })).toMatchObject({ ranking: {
+        measurement: { newMeasurements: 0, reusedMeasurements: originalRows.length - 1, remainingIds: [recovered.id] } } });
+      expect(data({ ...rankGrid, ranking: { ...rankGrid.ranking, maxNewMeasurements: 1 } })).toMatchObject({ ranking: {
+        measurement: { newMeasurements: 1, reusedMeasurements: originalRows.length - 1, remainingIds: [] } } });
+
       expect(run({ kind: 'preview', setId: a.setId, candidateId: row.id, shotId: IDS.shot })).toMatchObject({ ok: false });
       data({ kind: 'preview', setId: a.setId, candidateId: recovered.id, shotId: IDS.shot });
       expect(preview!.shots[0]).toEqual(before);
@@ -1203,6 +1242,7 @@ it('reconstructs seeded native grid numbers after release without changing the o
     const row = a.rows(99)[0]!;
     data({ kind: 'release', setId: a.setId, candidateId: row.id });
     editorProjectStore.editProject(value => ({ ...value, name: '手工更改' }), 'human');
+    expect(run(rankGrid)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(run({ kind: 'batch-rebuild', setId: a.setId, expectedRevision: editorProjectStore.getSnapshot()!.revision,
       expectedBaseline: a.status.baselineDigest, number: 100 })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(a.rows(99)[0]!.status).toBe('released');
