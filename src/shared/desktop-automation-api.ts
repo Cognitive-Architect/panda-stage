@@ -1020,7 +1020,7 @@ export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('edito
 const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial.reveal'), ...Scene,
   expectedRevision: TimeMsSchema, sequenceId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list') }),
-    z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional() }),
+    z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional(), evidenceId: z.uuid().optional() }).refine(row => !row.audition || !row.evidenceId),
     z.strictObject({ kind: z.literal('save'), clue: EditorialRevealSchema }),
     z.strictObject({ kind: z.literal('move'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema, standaloneSoundClipId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('move-visual'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema,

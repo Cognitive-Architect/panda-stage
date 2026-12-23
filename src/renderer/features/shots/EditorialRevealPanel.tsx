@@ -1,3 +1,4 @@
+import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import { useContext, useState } from 'react';
 import type { EditorialReveal, RevealPoint } from '../../../domain/models/editorialReveal';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
@@ -14,6 +15,7 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
   const view = editorialView(project, sequenceId), clock = editorialClock(view);
   const sequence = project.editorialSequences?.find(row => row.id === sequenceId);
   const preview = useContext(GenesisScriptContext);
+  const [sourceClue, setSourceClue] = useState('');
   const [selected, setSelected] = useState('');
   const [name, setName] = useState('');
   const [targetText, setTarget] = useState('');
@@ -31,14 +33,19 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
   const inputInteger = (value: string) => value.trim() ? Number(value) : NaN;
   const point = (): RevealPoint => {
     const [kind, id] = source.split(':');
+    if (kind === 'sequence-subtitle' && id) return { kind: 'sequence-subtitle', cueId: id };
     if (kind === 'mix' && id) return { kind: 'mix-audio', clipId: id };
     if (!span?.occurrence) throw new Error('请选择具体的镜头引用。');
     const pin = { occurrenceId: span.occurrence.id, shotId: span.occurrence.shotId };
+    if (id && (kind === 'dialogue' || kind === 'narration')) return { ...pin, kind: 'dialogue', dialogueId: id, channel: kind };
+    if (id && kind === 'subtitle') return { ...pin, kind: 'subtitle', dialogueId: id };
     if (id && kind === 'marker') return { ...pin, kind: 'driver', driver: { kind: 'marker', id } };
     if (id && kind === 'visual') return { ...pin, kind: 'driver', driver: { kind: 'event', id, edge: 'start' } };
     if (id && kind === 'audio') return { ...pin, kind: 'audio', clipId: id };
     return { ...pin, kind: 'frame', sourceTimeMs: inputInteger(sourceTime) };
   };
+  const sourceLink = () => { const separator = sourceClue.indexOf(':'); return separator < 0 ? undefined :
+    { sourceId: sourceClue.slice(0, separator), clueKey: sourceClue.slice(separator + 1) }; };
   const edit = (update: () => typeof project, result: string) => {
     try {
       if (editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变，请重试。');
@@ -61,8 +68,12 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
     <p>只检查人工标记的证据，不判断观众实际看见或听懂了什么。移动计划不会改动画面。独立显示可另行试演；显示开关不证明观众能看见，请看片核对。</p>
     <label>线索<select value={clue?.id ?? ''} onChange={event => {
       const match = sequence?.reveals?.find(row => row.id === event.target.value);
+      setSourceClue(match?.sourceClue ? `${match.sourceClue.sourceId}:${match.sourceClue.clueKey}` : '');
       setSelected(event.target.value); setName(match?.name ?? ''); setTarget(match ? String(match.audienceTargetMs) : ''); setMessage('');
     }}><option value="">新线索</option>{sequence?.reveals?.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+    <label>原著线索<select value={sourceClue} onChange={event => setSourceClue(event.target.value)}>
+      <option value="">未关联原著</option>{project.genesisScriptSources?.flatMap(row => row.adaptation?.clues.map(item =>
+        <option key={`${row.id}:${item.key}`} value={`${row.id}:${item.key}`}>{row.adaptation!.title} · {item.text}</option>) ?? [])}</select></label>
     <label>线索名称<input value={name} onChange={event => setName(event.target.value)} maxLength={160} /></label>
     <label>观众计划揭晓（作品毫秒）<input type="number" min={0} max={clock.durationMs - 1} value={targetText}
       onChange={event => setTarget(event.target.value)} /></label>
@@ -76,6 +87,9 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
       {span?.shot.timelineMarkers?.map(row => <option key={row.id} value={`marker:${row.id}`}>时间轴标记：{row.name}</option>)}
       {span?.shot.timelineEvents.filter(row => row.type === 'visibility' && row.visible).map(row =>
         <option key={row.id} value={`visual:${row.id}`}>独立显示：{span.shot.layers.find(item => item.id === row.layerId)?.name} · {row.startMs}ms</option>)}
+      {span?.shot.dialogues.flatMap(line => [<option key={`voice:${line.id}`} value={`${isNarratorDialogue(line) ? 'narration' : 'dialogue'}:${line.id}`}>{isNarratorDialogue(line) ? '旁白' : '对白'}：{line.text}</option>,
+        ...(!line.subtitleHidden && sequence?.subtitleCues === undefined ? [<option key={`subtitle:${line.id}`} value={`subtitle:${line.id}`}>字幕：{line.text}</option>] : [])])}
+      {sequence?.subtitleCues?.map(row => <option key={`subtitle:${row.id}`} value={`sequence-subtitle:${row.id}`}>作品字幕：{row.text}</option>)}
       {span?.shot.audioClips.map(row => <option key={row.id} value={`audio:${row.id}`}>镜头录音：{row.name}</option>)}
       {sequence?.audioMix?.clips?.map(row => <option key={row.id} value={`mix:${row.id}`}>作品混音：{row.name}</option>)}
     </select></label>
@@ -85,11 +99,13 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
       const id = crypto.randomUUID();
       edit(() => {
         const next = saveEditorialReveal(project, sequenceId, { id, name: name.trim(), audienceTargetMs: inputInteger(targetText),
-          happens: point(), knowledge: [], evidence: [], reactions: [] });
+          sourceClue: sourceLink(), happens: point(), knowledge: [], evidence: [], reactions: [] });
         setSelected(id);
         return next;
       }, '线索及事件发生点已保存。');
     }}>建立线索并记录事件发生</button> : <>
+      <button type="button" disabled={JSON.stringify(sourceLink()) === JSON.stringify(clue.sourceClue)}
+        onClick={() => save(() => ({ ...clue, sourceClue: sourceLink() }), '原著线索关联已更新。')}>更新原著关联</button>
       <button type="button" disabled={!name.trim() || name.trim() === clue.name}
         onClick={() => save(() => ({ ...clue, name: name.trim() }), '名称已更新。')}>更新名称</button>
       <button type="button" onClick={() => save(() => ({ ...clue, happens: point() }), '事件发生点已更新。')}>更新事件发生点</button>
@@ -118,13 +134,21 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
           : { kind: 'narrator', at: point(), note: note.trim() || undefined }] }), '知情记录已添加。')}>添加人物／叙述者记录</button>
       <label><input type="checkbox" checked={intentional} onChange={event => setIntentional(event.target.checked)} />刻意让观众提前知道</label>
       <button type="button" disabled={!note.trim()} onClick={() => save(() => ({ ...clue, evidence: [...clue.evidence, {
-        id: crypto.randomUUID(), at: point(), note: note.trim(), disposition: intentional ? 'intentional-early' : 'review',
+        id: crypto.randomUUID(), at: point(), note: note.trim(),
+        channel: ['frame','marker','visual'].includes(source.split(':')[0]!) ? 'picture' :
+          source.startsWith('audio:') && span?.shot.audioClips.find(row => row.id === source.slice(6))?.role === 'sfx' ||
+          source.startsWith('mix:') && sequence?.audioMix?.clips?.find(row => row.id === source.slice(4))?.bus === 'effects' ? 'sound' : undefined, disposition: intentional ? 'intentional-early' : 'review',
       }] }), '观众依据已添加。')}>添加观众依据</button>
       <button type="button" disabled={!note.trim()} onClick={() => save(() => ({ ...clue, reactions: [...clue.reactions, {
         id: crypto.randomUUID(), at: point(), note: note.trim(), characterId: actor || undefined,
       }] }), '只登记这处依赖，不修改演法。')}>添加依赖反应／镜头</button>
     </>}
     {report && <>
+      {report.source && <><p>{report.source.title} · {report.source.version} · 原著发生 {report.source.clue.occurred} · 原著揭晓 {report.source.clue.sourceReveal} · 原改编计划 {report.source.clue.adaptationRevealMs}ms</p>
+        {report.source.clue.knowledge.map((row,index) => <p key={index}>{row.actor} · 原改编 {row.atMs}ms · {row.opportunity}</p>)}
+        {report.source.excerpts.map(row => <blockquote key={row.key}>{row.at.chapter} · {row.text}</blockquote>)}</>}
+      {clue?.sourceClue && !report.source && <p>原著关联已缺失，不能核对。</p>}
+      <p>五类已标调度：{report.channels.map(row => `${({picture:'画面',dialogue:'对白',narration:'旁白',subtitle:'字幕',sound:'音效'})[row.channel]} ${row.status === 'located' ? '有位置' : row.status === 'partial' ? '部分未知' : '未知'}`).join(' · ')}</p>
       <p>事件发生：{locate(report.happens)} <button type="button" disabled={!preview || !report.target}
         onClick={() => play(report.target, 600)}>从揭晓计划前试听</button></p>
       {report.earliest ? <p>已标最早疑似泄底：{report.earliest.note} · {report.earliest.atMs}ms
@@ -137,7 +161,9 @@ export function EditorialRevealPanel({ snapshot, sequenceId }: { snapshot: Edito
         <button type="button" onClick={() => save(() => ({ ...report.clue, knowledge: report.clue.knowledge.filter((_, i) => i !== index) }),
           '知情记录已移除。')}>移除知情记录</button></li>)}</ul>
       <ul>{report.evidence.map(row => <li key={row.id}>{row.note}
+        {row.channel === null && ' · 通道未标明'}
         {row.disposition === 'intentional-early' ? ' · 刻意提前' : row.finding === 'possible-spoiler' ? ' · 疑似泄底' : ''}
+        {row.resolution.status === 'located' && row.resolution.basis === 'scheduled-subtitle' && ' · 字幕调度（请看片）'}
         {row.resolution.status === 'located' && row.resolution.basis === 'scheduled-audio' ? ' · 作品音频调度（请试听）' : ''}
         {locate(row.resolution)}
         {row.disposition === 'review' && row.at.kind === 'driver' && row.at.driver.kind === 'event' &&

@@ -711,9 +711,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         id: row.id, name: row.name, audienceTargetMs: row.audienceTargetMs })), revision: current.revision } };
       if (action.kind === 'inspect') {
         const data = inspectEditorialReveal(current.project, sequenceId, action.clueId);
-        const point = action.audition === 'earliest' ? data.earliest : action.audition === 'target' ? data.target : undefined;
+        const evidence = action.evidenceId ? data.evidence.find(row => row.id === action.evidenceId)?.resolution : undefined;
+        const point = evidence?.status === 'located' ? evidence.location : action.audition === 'earliest' ? data.earliest : action.audition === 'target' ? data.target : undefined;
         const previewed = !!point && previewDraft({ ...current.project, activeEditorialSequenceId: sequenceId }, point.shotId, 'project',
-          { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: Math.max(0, point.atMs - 600) });
+          { width: current.project.width, height: current.project.height, fit: 'contain', startTimeMs: Math.max(0, point.atMs - (action.evidenceId ? 0 : 600)) });
         return { ok: true, data: { ...data, previewed, revision: current.revision } };
       }
       if (action.kind === 'save') {

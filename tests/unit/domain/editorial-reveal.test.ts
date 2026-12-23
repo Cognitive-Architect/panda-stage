@@ -226,3 +226,49 @@ it('moves the actual native visual reveal one second on one occurrence without t
   expect(editorialView(copiedClue, sequenceId)).toEqual(originalClock);
   expect(() => move(saved, 900)).toThrow('同一次');
 });
+
+it('links a saved original clue and resolves five explicitly marked channels on the chosen repeat, then auditions only that evidence', async () => {
+  const { model, clue, sequenceId, clipId, chosen } = fixture();
+  const sourceId = randomUUID(), dialogueId = randomUUID(), narrationId = randomUUID(), narrationClip = randomUUID(), soundClip = randomUUID();
+  const at = { chapter: '第80章', start: 80, end: 80 };
+  const current = ProjectSchema.parse({ ...model, genesisScriptSources: [{ id: sourceId, name: '原著', shots: [], adaptation: {
+    workId: randomUUID(), version: 'V1', title: '修表铺', readThrough: at, excerpts: [{ key: 'ledger', at, text: '账本揭晓父亲来修表。' }],
+    claims: [{ key: 'fact', kind: 'fact', text: '父亲回来修表', sourceKeys: ['ledger'] }],
+    clues: [{ key: 'clue', text: '怀表', claimKeys: ['fact'], occurred: 35, sourceReveal: 80, adaptationRevealMs: 2300,
+      knowledge: [{ actor: '妹妹', atMs: 1200, opportunity: '见表' }], cues: [] }], links: [] } }],
+    shots: model.shots.map(shot => ({ ...shot, dialogues: [
+      { id: dialogueId, text: '你见过这块表吗？', characterId: model.characters[0]!.id, voiceProfileId: model.voiceProfiles[0]!.id,
+        audioClipId: clipId, subtitleStyleId: model.subtitleStyles[0]!.id, startMs: 900, endMs: 1200 },
+      { id: narrationId, text: '此时她还不知道。', speakerType: 'narrator', audioClipId: narrationClip,
+        subtitleStyleId: model.subtitleStyles[0]!.id, startMs: 1200, endMs: 1400, subtitleHidden: true }],
+      audioClips: [...shot.audioClips, { ...shot.audioClips[0]!, id: narrationClip, startMs: 1200, endMs: 1400 }, { ...shot.audioClips[0]!, id: soundClip, role: 'sfx' }] })) });
+  const pin = { shotId: IDS.shot, occurrenceId: chosen };
+  const evidence = [
+    { id: randomUUID(), at: { kind: 'frame' as const, ...pin, sourceTimeMs: 700 }, channel: 'picture' as const, note: '特写', disposition: 'intentional-early' as const },
+    { id: randomUUID(), at: { kind: 'dialogue' as const, ...pin, dialogueId, channel: 'dialogue' as const }, note: '对白', disposition: 'review' as const },
+    { id: randomUUID(), at: { kind: 'dialogue' as const, ...pin, dialogueId: narrationId, channel: 'narration' as const }, note: '旁白', disposition: 'review' as const },
+    { id: randomUUID(), at: { kind: 'subtitle' as const, ...pin, dialogueId }, note: '字幕', disposition: 'review' as const },
+    { id: randomUUID(), at: { kind: 'audio' as const, ...pin, clipId: soundClip }, channel: 'sound' as const, note: '声响', disposition: 'review' as const },
+  ];
+  const saved = saveEditorialReveal(current, sequenceId, { ...clue, sourceClue: { sourceId, clueKey: 'clue' }, evidence });
+  const reopened = await saveAndReopenProject(saved);
+  const report = inspectEditorialReveal(reopened, sequenceId, clue.id);
+  expect(report.source).toMatchObject({ sourceId, version: 'V1', clue: { occurred: 35, sourceReveal: 80 }, excerpts: [{ key: 'ledger' }] });
+  expect(report.channels.map(row => [row.channel, row.status])).toEqual(['picture','dialogue','narration','subtitle','sound'].map(channel => [channel,'located']));
+  expect(report.evidence.map(row => row.resolution.status === 'located' && row.resolution.location.atMs)).toEqual([1600,1720,2020,1800,1800]);
+  expect(report.evidence[0]?.finding).toBe('intentional-early');
+  const sequence = reopened.editorialSequences![0]!;
+  const muted = saveEditorialSequence(reopened, { ...sequence, audioMix: { mutedNativeClipIds: [occurrenceId(chosen, [], narrationClip)] }, subtitleCues: [] });
+  expect(inspectEditorialReveal(muted, sequenceId, clue.id).channels.map(row => row.status)).toEqual(['located','located','unknown','unknown','located']);
+  editorProjectStore.open('clue.pandastage', reopened);
+  try {
+    const sessionId = randomUUID(), snapshot = editorProjectStore.getSnapshot()!;
+    const session = { sessionId, projectId: reopened.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    let previewStart: number | undefined;
+    const reply = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test', deadlineMs: Date.now()+5000,
+      command: { name: 'editorial.reveal', session, expectedRevision: snapshot.revision, sequenceId, action: {kind:'inspect',clueId:clue.id,evidenceId:evidence[2]!.id} } }),
+      (_candidate,_shot,mode,geometry) => { previewStart = geometry?.startTimeMs; return mode === 'project'; });
+    expect(reply).toMatchObject({ok:true,data:{previewed:true}}); expect(previewStart).toBe(2020);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { editorProjectStore.clear(); }
+});
