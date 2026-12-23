@@ -71,6 +71,7 @@ import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { applyShotTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1962,6 +1963,32 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'shot.take.compose.plan') {
+      const plan = planShotTakeComposition(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: 0,
+        })
+        : undefined;
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, baseTakeId: plan.baseTakeId,
+        canApply: plan.canApply, conflicts: plan.conflicts, sources: plan.sources,
+        ...(previewed !== undefined ? { previewed } : {}),
+      });
+    }
+    if (command.name === 'shot.take.compose.apply') {
+      let appliedTakeId = '';
+      let appliedSources: ReturnType<typeof planShotTakeComposition>['sources'] | undefined;
+      editorProjectStore.editProject(project => {
+        const applied = applyShotTakeComposition(project, command);
+        appliedTakeId = applied.takeId;
+        appliedSources = applied.plan.sources;
+        return applied.project;
+      }, '合成跨版创作方案');
+      return outcome(current.revision, {
+        command: command.name, shotId: command.shotId, takeId: appliedTakeId, sources: appliedSources,
+      });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>
