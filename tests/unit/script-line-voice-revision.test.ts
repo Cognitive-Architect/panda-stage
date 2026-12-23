@@ -85,6 +85,7 @@ it('borrows tail time for a longer replacement line while keeping shot duration,
     ...project,
     shots: project.shots.map(s => s.id !== shot.id ? s : {
       ...s,
+      dialogues: [...s.dialogues, { ...d3!, id: crypto.randomUUID(), text: '待录', startMs: 7450, endMs: 7450 }],
       audioClips: [...s.audioClips, { id: sfxClipId, name: '拳', assetId: sfxAsset, startMs: 1417, endMs: 1967, offsetMs: 0, volume: 1, role: 'sfx' as const }],
       timelineEvents: [...s.timelineEvents, { id: exprEventId, type: 'expression' as const, layerId: d1!.speakerLayerId!, startMs: 1208, endMs: 1208, expressionId: base.characters[0]!.expressions![0]!.id }],
     }),
@@ -100,6 +101,7 @@ it('borrows tail time for a longer replacement line while keeping shot duration,
   expect(after.durationMs).toBe(7792);
   expect(after.dialogues[0]).toMatchObject({ id: d1!.id, startMs: 0, endMs: 2563 });
   expect(after.dialogues[1]).toMatchObject({ id: d2!.id, startMs: 2563, endMs: 5575, subtitleWindow: { startMs: 2605, endMs: 5525 } });
+  expect(after.dialogues[3]).toEqual(project.shots[0]!.dialogues[3]);
   expect(after.dialogues[2]).toMatchObject({ id: d3!.id, startMs: 5575, endMs: 7437 });
   expect(after.audioClips.find(c => c.id === after.dialogues[1]!.audioClipId)).toMatchObject({ startMs: 2563, endMs: 5575 });
   expect(after.audioClips.find(c => c.id === after.dialogues[2]!.audioClipId)).toMatchObject({ startMs: 5575, endMs: 7437 });
