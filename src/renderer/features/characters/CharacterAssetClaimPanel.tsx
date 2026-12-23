@@ -40,6 +40,16 @@ export function CharacterAssetClaimPanel({
   const [picker, setPicker] = useState<{ index: number; trigger: HTMLElement } | null>(null);
   const [error, setError] = useState('');
   const graphics = snapshot.project.animations.filter(isFlaGraphicDefinition);
+  const imageDisabledReason = (assetId: string): string | undefined => {
+    const status = thumbnails[assetId]?.status;
+    if (!imageAssets.some(asset => asset.id === assetId) || status === 'missing') {
+      return '图片不可用，请重新选择或重试加载。';
+    }
+    return status === 'ready' ? undefined : '图片正在加载，请稍后确认。';
+  };
+  const imageProblems = draft?.expressions.map(({ source }) =>
+    source?.kind === 'image' ? imageDisabledReason(source.assetId) : undefined);
+  const hasImageProblem = imageProblems?.some(Boolean) ?? false;
 
   const updateExpression = (index: number, update: Partial<ExpressionDraft>): void => {
     setDraft(current => current && {
@@ -57,7 +67,7 @@ export function CharacterAssetClaimPanel({
   };
 
   const confirm = (): void => {
-    if (!draft?.talking || disabled) return;
+    if (!draft?.talking || disabled || hasImageProblem) return;
     const expressions = draft.expressions.flatMap(({ name, source }) => source ? [{ name, source }] : []);
     if (expressions.length !== 3) return;
     try {
@@ -72,8 +82,6 @@ export function CharacterAssetClaimPanel({
           ? `“${graphicProblem.name}”的元件预览失败，请重试或换一张。`
           : `“${graphicProblem.name}”的元件正在准备预览，请稍后确认。`);
       }
-      const missing = expressions.find(({ source }) => source.kind === 'image' && thumbnails[source.assetId]?.status === 'missing');
-      if (missing) throw new Error(`“${missing.name}”的图片不可用，请重新选择。`);
       characterStore.claimCharacterAssets(character.id, {
         expressions,
         talkingAnimationId: draft.talking.id,
@@ -132,6 +140,7 @@ export function CharacterAssetClaimPanel({
                 {source?.kind === 'fla-graphic' && graphic ? `${graphic.name} · 第 ${source.firstFrame + 1} 帧` : image?.name ?? (source ? '素材不可用' : '选择表情')}
               </Button>
             </div>
+            {imageProblems?.[index] ? <p role="status">{imageProblems[index]}</p> : null}
             {preview?.snapshot === snapshot && preview.result === 'failed' ? (
               <div role="alert">
                 元件预览失败。可换一张，或
@@ -152,17 +161,18 @@ export function CharacterAssetClaimPanel({
       {error ? <p role="alert">{error}</p> : null}
       <div className="graphic-face-pagination">
         <Button variant="secondary" onClick={close}>取消</Button>
-        <Button disabled={disabled || !draft.talking || draft.expressions.some(expression => !expression.source || !expression.name.trim())}
+        <Button disabled={disabled || !draft.talking || hasImageProblem || draft.expressions.some(expression => !expression.source || !expression.name.trim())}
           onClick={confirm}>应用</Button>
       </div>
       {picker ? (
         <CharacterResourceSwapDialog open confirmLabel="选用素材" title={`选择「${draft.expressions[picker.index]?.name || '表情'}」素材`}
           currentValue={currentValue} imageAssets={imageAssets} thumbnails={thumbnails} graphicDefinitions={graphics}
-          getDisabledReason={asset => thumbnails[asset.id]?.status === 'missing' ? '图片不可用' : undefined}
+          getDisabledReason={asset => imageDisabledReason(asset.id)}
           onThumbnailError={onThumbnailError} returnFocusTo={picker.trigger} onCancel={() => setPicker(null)}
           onConfirm={value => {
             if (value.kind === 'image') {
-              if (value.assetId) updateExpression(picker.index, { preview: undefined, source: { kind: 'image', assetId: value.assetId } });
+              if (!value.assetId || imageDisabledReason(value.assetId)) return;
+              updateExpression(picker.index, { preview: undefined, source: { kind: 'image', assetId: value.assetId } });
             } else {
               updateExpression(picker.index, { preview: undefined, source: { ...value, firstFrame: value.firstFrame ?? 0 } });
             }
