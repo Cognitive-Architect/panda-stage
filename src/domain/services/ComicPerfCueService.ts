@@ -1,3 +1,6 @@
+import { setManualMouthPose } from './mouthPoses';
+import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { projectShotMouth } from '../selectors/temporalRender';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { ComicPerfCue } from '../models/comicPerfCue';
 import { ProjectSchema, type Project } from '../models/project';
@@ -90,6 +93,23 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
       // Reuse the formal Expression service, including expression ownership.
       next = upsertExpressionEventAtTime(next, shotId, layer.id, target.expressionId, startMs, createId, 'frame');
       next = upsertExpressionEventAtTime(next, shotId, layer.id, restore.currentExpressionId, endMs, createId, 'frame');
+      if (target.mouth === 'freeze-rest') {
+        // Only an independently registered mouth can be frozen without
+        // covering the selected expression with a full-face mouth image.
+        const character = resolveLayerCharacter(project, layer);
+        const rest = character?.mouthPoseSet?.poses.find(pose => pose.id === character.mouthPoseSet?.restPoseId);
+        if (rest?.target.kind !== 'mouth' || shot.timelineEvents.some(event => event.layerId === layer.id &&
+          (event.type === 'mouth-pose' && event.origin === 'manual' && event.startMs < endMs && event.endMs > startMs ||
+          event.type === 'mouth-cue' && event.startMs >= startMs && event.startMs < endMs)))
+          throw new Error('冻结口型需要独立嘴部姿势并且不覆盖该区间的人工口型。');
+        next = setManualMouthPose(next, shotId, layer.id, createId(), { startMs, endMs, poseId: rest.id });
+        const mouthAt = (source: Project, timeMs: number) => {
+          const value = source.shots.find(row => row.id === shotId)!;
+          return projectShotMouth(source, value, evaluateShotAtTime(value, timeMs, source)).layers.find(row => row.id === layer.id)?.mouthPose?.id;
+        };
+        if (mouthAt(next, startMs) !== rest.id || mouthAt(next, endMs) !== mouthAt(project, endMs))
+          throw new Error('正式口型采样没有按指定帧冻结及恢复。');
+      }
       if (stateAt(next, startMs)?.currentExpressionId !== target.expressionId ||
           stateAt(next, endMs)?.currentExpressionId !== restore.currentExpressionId)
         throw new Error('正式采样未能精确切入与恢复该表情。');
