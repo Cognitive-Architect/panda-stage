@@ -11,7 +11,7 @@ type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string;
   gridRow: { number: number; sourceNumber?: number; parameters: { label: string; value: number | string }[] } };
 type Page = { setId: string; revision: number; baselineDigest: string; total: number; ready: number; pending: number;
-  failed: number; released: number; rows: Row[]; nextOffset: number | null };
+  failed: number; released: number; mediaEvidence?: string; rows: Row[]; nextOffset: number | null };
 
 const PAGE = 20;
 const values = (text: string) => text.split(/[,，]/u).map(value => value.trim() ? Number(value) : NaN);
@@ -117,7 +117,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       <Button disabled={frozen || !canStart} onClick={start}>登记批量计划</Button>
     </fieldset>
     {page && <section aria-label="批量计划结果">
-      <p>素材身份按登记时目录记录；实际文件与画音需通过正式预览核验。<br />请求 {page.total}；就绪 {page.ready}；等待 {page.pending}；失败 {page.failed}；已释放 {page.released}。</p>
+      <p>{page.mediaEvidence === 'actual-file-digests' ? '已记录登记时实际素材字节摘要，重建前重新核验；仍须通过正式预览核对画音。' : '实际素材版本未完整核对，原编号仅为计划记录，不能认作可精确重建。'}<br />请求 {page.total}；就绪 {page.ready}；等待 {page.pending}；失败 {page.failed}；已释放 {page.released}。</p>
       {stale && <p>工程修订已变化；以下仅为原计划记录。结束整组后可重新登记。</p>}
       <details><summary>计划与基线编号</summary><p>{page.setId} · {page.baselineDigest}</p></details>
       <Button disabled={disabled || stale || !page.rows.some(row => row.status === 'pending')} onClick={() => update({

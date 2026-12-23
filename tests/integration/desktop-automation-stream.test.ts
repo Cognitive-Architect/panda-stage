@@ -141,7 +141,8 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
 });
 
 async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | Promise<DesktopAutomationResult> | undefined,
-  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true) {
+  exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true,
+  readLiveProjectSnapshot?: Parameters<typeof startDesktopAutomation>[0]['readLiveProjectSnapshot']) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -152,7 +153,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
       { sender, senderFrame }, { requestId: request.requestId, result }));
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'stream-test', exportJobs,
+    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   const rehearsal = (command: unknown) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame }, command);
@@ -1490,3 +1491,85 @@ it('reuses mixed native key steps after saved takeover, recomputes affected scop
     await rm(dir, { force: true, recursive: true });
   }
 }, 25_000);
+
+it('pins grid registration to actual dependency bytes and refuses same-number rebuild after external replacement', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-grid-media-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '排练素材核对' });
+  const fixture = buildProject();
+  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), png);
+    return { ...asset, relativePath,
+      sha256: asset.id === IDS.assetBg ? undefined : createHash('sha256').update(png).digest('hex') };
+  }));
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  const client = startClient(wire.file);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const setId = randomUUID();
+  try {
+    expect((await client.send({ name: 'bind', projectId: initial.project.id, instanceId })).result.ok).toBe(true);
+    const start = { kind: 'start-batch', planId: setId, expectedRevision: initial.revision, goal: '实际素材版本', shotIds: [IDS.shot],
+      grid: { version: 1, labelPrefix: '网格位移', axes: [{ kind: 'layer-root-key', label: '横向', shotId: IDS.shot,
+        layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX', values: [10, 20] }] } };
+    const started = (await client.send({ name: 'rehearsal', session, action: start })).result;
+    expect(started, JSON.stringify(started)).toMatchObject({ ok: true, data: { setId } });
+    const page = await gui({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const first = (page.data.rows as { id: string }[])[0]!;
+    expect(await gui({ kind: 'batch-advance', setId, expectedRevision: initial.revision, candidateIds: [first.id] })).toMatchObject({ ok: true });
+    expect(await gui({ kind: 'release', setId, candidateId: first.id })).toMatchObject({ ok: true });
+    const rebuild = { kind: 'batch-rebuild', setId, expectedRevision: initial.revision,
+      expectedBaseline: page.data.baselineDigest, number: 1 };
+    const file = path.join(root, assets.find(asset => asset.id === IDS.assetBg)!.relativePath);
+    expect(initial.project.assets.find(asset => asset.id === IDS.assetBg)?.sha256).toBeUndefined();
+    const alternate = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(17, 99, 233, 255) });
+    await writeFile(file, alternate);
+    // Registration may be retried, but it must not re-pin the current bytes.
+    expect(await gui(rebuild)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining(IDS.assetBg) });
+    expect(await gui(start)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(started).toMatchObject({ data: { mediaEvidence: 'actual-file-digests' } });
+    expect(page).toMatchObject({ data: { mediaEvidence: 'actual-file-digests' } });
+    expect(await gui({ kind: 'batch-status', setId })).toMatchObject({ ok: true, data: { rows: [{ id: first.id, status: 'released' }, expect.anything()] } });
+    await rm(file);
+    expect(await gui(rebuild)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining(IDS.assetBg) });
+    await writeFile(file, png);
+    expect(await gui(rebuild)).toMatchObject({ ok: true, data: { mediaEvidence: 'actual-file-digests', rows: [
+      expect.objectContaining({ status: 'ready', id: expect.not.stringContaining(first.id), gridRow: expect.objectContaining({ number: 1 }) }),
+    ] } });
+    // An initially missing file is not retroactively pinned by its return.
+    const unknownSet = randomUUID();
+    await rm(file);
+    const unknown = await gui({ ...start, planId: unknownSet });
+    expect(unknown).toMatchObject({ ok: true, data: { mediaEvidence: 'unverified-media',
+      mediaIssues: [{ assetId: IDS.assetBg, health: 'missing' }] } });
+    const unknownPage = await gui({ kind: 'batch-status', setId: unknownSet });
+    if (!unknownPage.ok) throw Error(unknownPage.message);
+    const unknownRow = (unknownPage.data.rows as { id: string }[])[0]!;
+    expect(await gui({ kind: 'batch-advance', setId: unknownSet, expectedRevision: initial.revision, candidateIds: [unknownRow.id] })).toMatchObject({ ok: true });
+    expect(await gui({ kind: 'release', setId: unknownSet, candidateId: unknownRow.id })).toMatchObject({ ok: true });
+    await writeFile(file, png);
+    expect(await gui({ ...rebuild, setId: unknownSet, expectedBaseline: unknownPage.data.baselineDigest }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining(IDS.assetBg) });
+    expect(await gui({ kind: 'release', setId: unknownSet })).toMatchObject({ ok: true });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    await gui({ kind: 'release', setId });
+    client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);

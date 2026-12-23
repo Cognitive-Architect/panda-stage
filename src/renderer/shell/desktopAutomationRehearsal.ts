@@ -1382,7 +1382,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (existing.batch?.signature === signature) {
           if (existing.batch.grid && batchBaselineDigest(editor.current.project) !== existing.batch.baselineDigest)
             return { ok: false, code: 'REVISION_CONFLICT', message: '网格原工程目录版本已变化。' };
-          return result({ status: 'batch-registered', ...batchProgress(existing) });
+          return result({ status: 'batch-registered', registration: 'existing', ...batchProgress(existing) });
         }
         return { ok: false, code: 'INVALID_REQUEST', message: '这个编号已登记不同的排练计划。' };
       }
@@ -1427,7 +1427,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       sets.set(set.id, set);
       scheduleRehearsalBatchTurn();
-      return result({ status: 'batch-registered', ...batchProgress(set) });
+      return result({ status: 'batch-registered', registration: 'new', ...batchProgress(set) });
     }
 
     if (action.kind === 'discard-draft' || action.kind === 'list-drafts') return { ok: false, code: 'UNAVAILABLE', message: 'Discard is handled by the desktop draft store.' };

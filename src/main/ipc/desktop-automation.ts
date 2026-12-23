@@ -21,6 +21,8 @@ import { RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalD
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
+import { gridCatalogDigest, gridMediaConflict, gridMediaReady, pinGridMedia, type GridMediaPin } from './desktop-automation-grid-media';
+import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -399,6 +401,18 @@ export async function startDesktopAutomation(options: {
     return { consumed, known, ...(stopped && { stopped }) };
   }
 
+  // The Renderer owns the plan. Main owns only its original file proof,
+  // which is never reconstructed from a later registration retry.
+  type GridProof = { session: ProductionReceipt['session']; root: string; revision: number; baseline: string;
+    shotIds: string[]; grid: z.infer<typeof RehearsalBatchGridSchema>; media: GridMediaPin };
+  const gridProofs = new Map<string, GridProof>();
+  const gridBusy = new Set<string>();
+  function gridReply(result: DesktopAutomationResult, proof: GridProof | undefined): DesktopAutomationResult {
+    if (!result.ok || !proof) return result;
+    return { ...result, data: { ...result.data, mediaEvidence: gridMediaReady(proof.media) ? 'actual-file-digests' : 'unverified-media',
+      mediaIssues: proof.media.rows.filter(row => row.health !== 'ready').map(({ assetId, health }) => ({ assetId, health })),
+      unresolvedMediaDependencies: proof.media.unresolved, ...(proof.media.truncated && { mediaProofTruncated: true }) } };
+  }
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
     limit: number; revision: number; instanceId: number; candidates: Map<string, LocalRepairReservation> }>();
   // One transient evidence/commit permission per exact marker in this Main.
@@ -2722,6 +2736,97 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal') {
         const action = command.action;
+        const gridStart = action.kind === 'start-batch' && action.grid ? action : undefined;
+        const gridRebuild = action.kind === 'batch-rebuild' ? action : undefined;
+        if (gridStart || gridRebuild) {
+          const expectedRevision = (gridStart ?? gridRebuild)!.expectedRevision;
+          if (command.session.sessionId !== sessionId) {
+            reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.')); return;
+          }
+          const id = gridStart?.planId ?? gridRebuild!.setId;
+          if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
+          gridBusy.add(id);
+          const finish = (result: DesktopAutomationResult) => { gridBusy.delete(id); reply(result); };
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            if (!scope.ok) { finish(scope); return; }
+            void (async () => {
+              try {
+                const live = () => {
+                  const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+                  return snapshot?.openInstanceId === command.session.instanceId && snapshot.project.id === command.session.projectId &&
+                    snapshot.revision === expectedRevision ? snapshot.project : undefined;
+                };
+                const project = live();
+                if (!project) { finish(failure('REVISION_CONFLICT', '正式工程的素材基线尚未同步，请重新核对。')); return; }
+                const baseline = gridCatalogDigest(project);
+                const stored = gridProofs.get(id);
+                const existing = stored && sameProductionSession(stored.session, command.session) && stored.root === scope.root ? stored : undefined;
+                if (gridRebuild && (!existing || existing.revision !== expectedRevision ||
+                    existing.baseline !== baseline || gridRebuild.expectedBaseline !== baseline)) {
+                  finish(failure('REVISION_CONFLICT', '原网格实际素材版本无法核对；原编号只作历史，须重新登记。')); return;
+                }
+                const shotIds = gridStart?.shotIds ?? existing!.shotIds;
+                const grid = gridStart?.grid ?? existing!.grid;
+                const media = await pinGridMedia(scope.root, project, shotIds, grid);
+                const confirmed = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+                  readObservationScope(readyWindow, command.session, expectedRevision, resolve));
+                if (!confirmed.ok) { finish(confirmed); return; }
+                const current = live();
+                if (confirmed.root !== scope.root || !current || gridCatalogDigest(current) !== baseline || socket.destroyed) {
+                  finish(failure('REVISION_CONFLICT', '核对素材期间工程已变化，请重新登记。')); return;
+                }
+                // A duplicate plan ID may not reset its original file proof.
+                // Rebuild uses the exact old proof and never promotes unknown
+                // old bytes simply because the file exists now.
+                if (existing && (existing.revision !== expectedRevision || existing.baseline !== baseline ||
+                    gridRebuild && !gridMediaReady(existing.media) || !isDeepStrictEqual(existing.media, media))) {
+                  finish(failure('REVISION_CONFLICT', gridMediaConflict(existing.media, media) ?? '原网格素材或目录版本已变化，请重新登记。')); return;
+                }
+                if (gridRebuild && !gridMediaReady(media)) {
+                  finish(failure('REVISION_CONFLICT', gridMediaConflict(existing!.media, media) ?? '原网格素材版本未核对。')); return;
+                }
+                dispatch(readyWindow, command, undefined, result => {
+                  gridBusy.delete(id);
+                  if (!result.ok) return result;
+                  if (gridStart) {
+                    if (result.data.setId !== id || result.data.revision !== expectedRevision ||
+                        result.data.baselineDigest !== baseline || result.data.status !== 'batch-registered')
+                      return failure('REVISION_CONFLICT', '无法核对网格登记回执。');
+                    if (result.data.registration === 'new') {
+                      const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision, baseline, shotIds, grid, media };
+                      gridProofs.set(id, proof);
+                      if (gridProofs.size > 128) gridProofs.delete(gridProofs.keys().next().value!);
+                      return gridReply(result, proof);
+                    }
+                    // Existing plans without their original Main receipt
+                    // cannot claim a file version after an eviction or retry.
+                    return gridReply(result, gridProofs.get(id) === existing ? existing : undefined);
+                  }
+                  return gridReply(result, existing);
+                });
+              } catch {
+                finish(failure('COMMAND_FAILED', '无法安全核对网格素材版本，未重建原方案。'));
+              }
+            })();
+          });
+          return;
+        }
+        if (action.kind === 'batch-status' || action.kind === 'batch-advance' || action.kind === 'batch-shortlist' ||
+            action.kind === 'release' && !action.candidateId) {
+          if (action.kind === 'release' && gridBusy.has(action.setId)) {
+            reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return;
+          }
+          const proof = gridProofs.get(action.setId);
+          if (proof && sameProductionSession(proof.session, command.session)) {
+            if (action.kind === 'release') gridBusy.add(action.setId);
+            dispatch(readyWindow, command, undefined, result => {
+              if (action.kind === 'release') gridBusy.delete(action.setId);
+              if (result.ok && action.kind === 'release') { if (gridProofs.get(action.setId) === proof) gridProofs.delete(action.setId); return result; }
+              return gridReply(result, proof);
+            });
+            return;
+          }
+        }
         const starting = action.kind === 'repair-start' && action.scope.tier === 'continuous' ? action : undefined;
         const follow = action.kind === 'repair-derive' || action.kind === 'repair-review' ? action : undefined;
         const tracked = follow && trackedRepairs.get(follow.setId);
