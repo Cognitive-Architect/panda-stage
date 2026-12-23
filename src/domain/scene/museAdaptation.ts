@@ -246,8 +246,26 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
     const impactedClaims = adaptation.claims.filter(row => row.sourceKeys.some(id => changed.has(id))).map(row => row.key);
     const impactedClues = adaptation.clues.filter(row => row.claimKeys.some(id => impactedClaims.includes(id))).map(row => row.key);
     if (!versions.size) for (const row of bindings) versions.add(row.sourceVersion);
+    // A linked Shot is evidence of impact, not an automatic source-to-prop
+    // mapping. Show only the current prop on surviving originally recorded native layer IDs.
+    // The historical asset identity is not guaranteed by a surviving layer ID;
+    // manual asset replacement remains review-only. Newly added and other chapter layers remain outside.
+    const advisoryShots = [...new Set(rows.map(row => row.shotId))].map(shotId => {
+      const baseline = source.shots.find(row => row.shotId === shotId);
+      const live = project.shots.find(row => row.id === shotId);
+      const props = live?.layers.flatMap(layer => {
+        if (!baseline?.layerIds.includes(layer.id) || layer.id === live.backgroundLayerId || layer.source.kind !== 'asset') return [];
+        const assetId = layer.source.assetId;
+        const asset = project.assets.find(row => row.id === assetId && row.kind === 'image' && row.usage === 'prop');
+        return asset ? [{ layerId: layer.id, assetId, name: layer.name, locked: !!layer.locked, basis: 'current-registered-layer-only' as const }] : [];
+      }) ?? [];
+      return { shotId, name: live?.name ?? baseline?.name ?? null,
+        disposition: 'review-only-no-source-prop-binding' as const,
+        propCount: props.length, props: props.slice(0, 32),
+        propCoverage: props.length > 32 ? 'truncated' as const : 'source-prop-identity-unknown' as const };
+    });
     impact = { fromVersion: versions.size > 1 ? null : [...versions][0] ?? adaptation.version, proposedVersion: compare.version, changedExcerptKeys: [...changed],
-      impactedClaims, impactedClues, rows, missingKeys: compare.removedKeys.filter(id => !original.has(id)),
+      impactedClaims, impactedClues, rows, advisoryShots, missingKeys: compare.removedKeys.filter(id => !original.has(id)),
       additionalKeys: compare.replacements.filter(item => !original.has(item.key)).map(item => item.key),
       suggestedShotIds: [...new Set(rows.filter(row => row.disposition === 'review-existing').map(row => row.shotId))],
       applied: false };

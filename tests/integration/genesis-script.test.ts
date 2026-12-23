@@ -1422,8 +1422,21 @@ it('retains bounded Muse evidence through formal Genesis save and reopens versio
       command: { name: 'script.apply', session: { sessionId, projectId: guard.projectId, instanceId: guard.instanceId }, script: revisionScript, planToken: revision.token, update },
     }), blockedActions)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     expect(blockedActions.commit).not.toHaveBeenCalled();
-    const revised = await controller.startScript({ ...revisionCapture, token: revision.token, allowPartialConfirm: true,
-      updateSourceId: source.id }, sync, command => scripts.commit(command), '按来源修订已绑定对白', () => true);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview: () => false,
+    };
+    const agentSession = { sessionId, projectId: guard.projectId, instanceId: guard.instanceId };
+    const runRevision = (command: object) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000, command,
+    }), actions);
+    const agentPlan = await runRevision({ name: 'script.plan', session: agentSession, script: revisionScript, update });
+    if (!agentPlan.ok) throw new Error(agentPlan.message);
+    expect(agentPlan.data.update).toMatchObject({ changedShotIds: [first.id], createdShotIds: [] });
+    const revised = await runRevision({ name: 'script.apply', session: agentSession, script: revisionScript,
+      planToken: agentPlan.data.planToken, update: { sourceId: source.id }, allowPartialConfirm: true });
     if (!revised.ok) throw new Error(revised.message);
     const onDisk = (await projects.openReadOnly(root)).project;
     expect(onDisk.shots.find(row => row.id === second.id)).toEqual(second);
@@ -1441,8 +1454,8 @@ it('retains bounded Muse evidence through formal Genesis save and reopens versio
     const replay = scripts.plan({ ...capture(), script: revisionScript, update });
     expect(replay).toMatchObject({ ok: true, update: { changed: false, replayed: true, createdShotIds: [] } });
     const { withdrawScriptRework } = await import('../../src/domain/scene/scriptReworkWithdrawal');
-    expect(revised.receiptId).toBeDefined();
-    const withdrawn = withdrawScriptRework(onDisk, source.id, revised.receiptId!);
+    expect(revised.data.receiptId).toBeDefined();
+    const withdrawn = withdrawScriptRework(onDisk, source.id, String(revised.data.receiptId));
     expect(withdrawn.applied).toBeGreaterThan(0);
     expect(withdrawn.project.shots.find(row => row.id === first.id)?.dialogues[0]?.text).toBe(first.dialogues[0]?.text);
     expect(withdrawn.project.shots.find(row => row.id === second.id)).toEqual(second);
