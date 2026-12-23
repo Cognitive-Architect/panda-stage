@@ -61,7 +61,7 @@ it('reopens a retained variable-clock video after real same-name replacement, de
     const initial = await projects.create(root, { name: '项目' });
     const shotOnly = new ShotService().create(initial.project, { name: '原镜', durationMs: 1000 });
     const shotId = shotOnly.shots[0]!.id;
-    const video: VideoAsset = { id: randomUUID(), kind: 'video', name: '参考', relativePath: 'assets/reference.gif',
+    const video: VideoAsset & { sha256: string } = { id: randomUUID(), kind: 'video', name: '参考', relativePath: 'assets/reference.gif',
       mimeType: 'image/gif', width: 8, height: 8, sha256: hash(gif), durationMs: 170,
       videoTiming: { codec: 'gif', timeBase: { numerator: 1, denominator: 100 }, startTick: 0, endTick: 17, presentationTicks: [0, 1, 13], hasAudio: false } };
     const file = path.join(root, video.relativePath);
