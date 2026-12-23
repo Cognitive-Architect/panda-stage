@@ -1719,7 +1719,7 @@ it('plans the raw script without inherited stored camera and rhythm through the 
     }), { plan: nativePlan, commit: vi.fn(), preview: () => false });
     expect(agent).toMatchObject({ ok: true });
     expect(nativePlan).toHaveBeenCalledWith(expect.objectContaining({ inheritDirectorPreferences: false, direction: undefined }));
-    const agentPlan = await nativePlan.mock.results[0]!.value;
+    const agentPlan: ReturnType<GenesisScriptService['plan']> = await nativePlan.mock.results[0]!.value;
     if (!agentPlan.ok) throw Error(agentPlan.message);
     expect(agentPlan.plan.candidateProject!.shots.find(row => row.id === agentPlan.plan.createdShotIds[0])?.direction).toBeUndefined();
     expect(editor.getSnapshot()).toBe(initial);
