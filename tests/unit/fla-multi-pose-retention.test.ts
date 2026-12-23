@@ -1,10 +1,15 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { findMatchingFlaSnapshotAsset } from '../../src/domain/selectors/flaSnapshotReuse';
+import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
+import {
+  buildRenderableTargetCatalog,
+  prepareFlaStaticSnapshotDisplaySource,
+} from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { createDesktopFlaInspectionJobs } from '../../src/main/ipc/desktop-automation-fla';
 import { FlaStaticSnapshotCommitService } from '../../src/main/services/FlaStaticSnapshotCommitService';
 import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
@@ -485,6 +490,98 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
     } finally {
       partService.invalidateAll();
       renderSession.close();
+    }
+  });
+
+  it('prepares and retains F0-F3 from the same Graphic symbol through real FlaPartPreviewService (R1 #2118)', async () => {
+    const domXml = `<DOMDocument width="64" height="64" frameRate="24" currentTimeline="1" xmlns="http://ns.adobe.com/xfl/2008/">
+      <media/>
+      <symbols><Include href="ActorPose.xml"/></symbols>
+      <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="L1"><frames><DOMFrame index="0" duration="1"><elements>
+        <DOMSymbolInstance libraryItemName="ActorPose" symbolType="graphic" loop="single frame" firstFrame="0"/>
+      </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines>
+    </DOMDocument>`;
+    const frameBlock = (index: number, colorA: string, colorB: string) => `<DOMFrame index="${index}" duration="1"><elements>
+      <DOMShape><matrix><Matrix a="1" d="1" tx="${index * 4}" ty="0"/></matrix>
+        <fills><FillStyle index="1"><SolidColor color="${colorA}"/></FillStyle></fills>
+        <edges><Edge fillStyle1="1" edges="!0 0|200 0|200 200|0 200|0 0"/></edges></DOMShape>
+      <DOMShape><matrix><Matrix a="1" d="1" tx="${20 + index * 2}" ty="4"/></matrix>
+        <fills><FillStyle index="1"><SolidColor color="${colorB}"/></FillStyle></fills>
+        <edges><Edge fillStyle1="1" edges="!0 0|160 0|160 160|0 160|0 0"/></edges></DOMShape>
+    </elements></DOMFrame>`;
+    const symXml = `<DOMSymbolItem name="ActorPose" symbolType="graphic" xmlns="http://ns.adobe.com/xfl/2008/">
+      <timelines><DOMTimeline name="ActorPose"><layers><DOMLayer name="L1"><frames>
+        ${frameBlock(0, '#ff0000', '#00ff00')}
+        ${frameBlock(1, '#0000ff', '#ffff00')}
+        ${frameBlock(2, '#ff00ff', '#00ffff')}
+        ${frameBlock(3, '#884400', '#448800')}
+      </frames></DOMLayer></layers></DOMTimeline></timelines>
+    </DOMSymbolItem>`;
+    const zip = new JSZip();
+    zip.file('DOMDocument.xml', domXml);
+    zip.file('LIBRARY/ActorPose.xml', symXml);
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const sessionId = randomUUID();
+    const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview');
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) throw new Error(prepared.message);
+    const catalog = await buildRenderableTargetCatalog(bytes, undefined, { includeAuthoredStates: true });
+    expect(catalog.ok).toBe(true);
+    if (!catalog.ok) throw new Error(catalog.message);
+    const poseTargets = catalog.entries
+      .map(entry => entry.target)
+      .filter(target => target.kind === 'graphic-symbol' && target.sourceLibraryItemName === 'ActorPose')
+      .sort((a, b) => (a.selectedFrameIndex ?? 0) - (b.selectedFrameIndex ?? 0));
+    expect(poseTargets.map(target => target.selectedFrameIndex), JSON.stringify(catalog.entries.map(e => ({ k: e.target.kind, n: e.target.userLabel, f: e.target.selectedFrameIndex, r: e.catalogRole })))).toEqual([0, 1, 2, 3]);
+
+    const service = new FlaPartPreviewService({
+      flaImportService: {
+        getSession: (id: string) => id === sessionId
+          ? { sessionId, sourceBytes: bytes, originalSourceSha256: sha256, ir: { source: { basename: 'actor.fla', sha256 } } }
+          : null,
+      } as never,
+      renderSession: {
+        prepareDisplaySourceForPartPreview: async () => ({ ok: true, source: prepared.source }),
+      } as never,
+      rasterizer: {
+        rasterize: async (input) => ({
+          pngBytes: Uint8Array.from(encodeRgbaPng({
+            width: input.width,
+            height: input.height,
+            data: new Uint8Array(input.width * input.height * 4).fill(255),
+          })),
+          width: input.width,
+          height: input.height,
+          pixelCount: input.pixelCount,
+        }),
+        cancel: () => true,
+        close: () => undefined,
+      },
+      wallTimeMs: 10_000,
+    });
+    try {
+      const planIds: string[] = [];
+      for (let i = 0; i < poseTargets.length; i++) {
+        const target = poseTargets[i]!;
+        const resp = await service.preview({
+          format: 'fla-part-preview',
+          version: 1,
+          requestId: randomUUID(),
+          sessionId,
+          generation: i + 1,
+          target: { renderTargetId: target.renderTargetId, selectedFrameIndex: target.selectedFrameIndex ?? 0 },
+        });
+        expect(resp.ok, `Frame ${target.selectedFrameIndex} should prepare: ${JSON.stringify(resp)}`).toBe(true);
+        if (!resp.ok || resp.status !== 'PREVIEW_READY') throw new Error('Expected PREVIEW_READY');
+        planIds.push(resp.planId);
+      }
+      expect(new Set(planIds).size).toBe(4);
+      for (let i = 0; i < 4; i++) {
+        expect(service.getPlan(planIds[i]!, sessionId, i + 1)?.target.selectedFrameIndex).toBe(i);
+      }
+    } finally {
+      service.close();
     }
   });
 });

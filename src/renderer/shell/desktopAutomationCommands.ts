@@ -9,7 +9,7 @@ import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../do
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
-import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
@@ -1709,7 +1709,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const queryTimeMs = command.frame !== undefined
         ? frameTimeMs(command.frame, fps)
         : command.timeMs ?? timelineUiStore.getSnapshot().currentTimeMs;
-      const frame = frameIndexForTimeMs(queryTimeMs, fps);
+      const frame = frameIndexForTimeMs(
+        resolveTimelineFrameTime(queryTimeMs, shot.durationMs, fps),
+        fps,
+      );
       const footLayers = [...new Set((shot.timelineMarkers ?? []).flatMap(m => m.footContact ? [m.footContact.layerId] : []))];
       const footSupport = footLayers.map(layerId => {
         const summary = summarizeFootSupportTimeline(shot, layerId, fps);

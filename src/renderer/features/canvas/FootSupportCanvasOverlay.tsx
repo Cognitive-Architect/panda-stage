@@ -73,32 +73,33 @@ export function FootSupportCanvasOverlay({
           space: evaluated.effectiveCameraSpace ?? 'world',
         })
       : null;
-    const latestPoint = (side: 'left' | 'right'): FootMarkerAnchor | null => {
-      let best: { frame: number; x: number; y: number } | undefined;
+    const currentFramePoint = (side: 'left' | 'right'): FootMarkerAnchor | null => {
+      let best: { x: number; y: number } | undefined;
       for (const marker of markers) {
         const contact = marker.footContact;
         if (!contact || contact.side !== side) continue;
         const point = contact.forefoot ?? contact.heel;
         if (!point) continue;
-        const markerFrame = frameIndexForTimeMs(marker.timeMs, fps);
-        if (markerFrame > frame) continue;
-        if (!best || markerFrame >= best.frame) {
-          best = { frame: markerFrame, x: point.x, y: point.y };
+        if (frameIndexForTimeMs(marker.timeMs, fps) === frame) {
+          best = { x: point.x, y: point.y };
         }
       }
-      if (!best) return null;
-      const projected = projectPoint({ x: best.x, y: best.y }, cameraToStage);
-      return { ...projected, side };
+      return best ? { ...projectPoint(best, cameraToStage), side } : null;
     };
-    const fallbackCenter = projectPoint({ x: evaluated.x, y: evaluated.y }, cameraToStage);
-    const offset = 28;
-    const left = latestPoint('left') ?? { x: fallbackCenter.x - offset, y: fallbackCenter.y + 40, side: 'left' as const };
-    const right = latestPoint('right') ?? { x: fallbackCenter.x + offset, y: fallbackCenter.y + 40, side: 'right' as const };
-    const badge = {
-      x: (left.x + right.x) / 2,
-      y: Math.max(left.y, right.y) + (scale > 0 ? 18 / scale : 18),
-    };
-    return { left, right, badge };
+    const left = currentFramePoint('left');
+    const right = currentFramePoint('right');
+    const visibleFeet = [left, right].filter((foot): foot is FootMarkerAnchor => foot !== null);
+    let badgeCenter: { readonly x: number; readonly y: number };
+    if (visibleFeet.length > 0) {
+      badgeCenter = {
+        x: visibleFeet.reduce((sum, foot) => sum + foot.x, 0) / visibleFeet.length,
+        y: Math.max(...visibleFeet.map((foot) => foot.y)) + (scale > 0 ? 18 / scale : 18),
+      };
+    } else {
+      const center = projectPoint({ x: evaluated.x, y: evaluated.y }, cameraToStage);
+      badgeCenter = { x: center.x, y: center.y + (scale > 0 ? 28 / scale : 28) };
+    }
+    return { feet: visibleFeet, badge: badgeCenter };
   }, [camera, evaluated.effectiveCameraSpace, evaluated.effectiveDepth, evaluated.x, evaluated.y, fps, frame, markers, scale]);
 
   if (!status || !anchors) return null;
@@ -118,42 +119,44 @@ export function FootSupportCanvasOverlay({
       data-intentional-airborne={status.intentionalAirborne ? 'true' : 'false'}
       aria-label={`支撑脚状态：${label}`}
     >
-      <svg aria-hidden="true" width={PROJECT_WIDTH} height={PROJECT_HEIGHT}>
-        {[anchors.left, anchors.right].map((foot) => {
-          const supporting = isSideSupporting(foot.side);
-          const state = supporting
-            ? 'supporting'
-            : status.support === 'unknown'
-              ? 'unknown'
-              : status.intentionalAirborne
-                ? 'intentional-airborne'
-                : 'lifted';
-          return (
-            <g
-              key={foot.side}
-              data-testid={`canvas-foot-support-${foot.side}`}
-              data-foot-state={state}
-            >
-              <circle
-                className={`canvas-foot-support-ring canvas-foot-support-ring--${state}`}
-                cx={foot.x}
-                cy={foot.y}
-                r={supporting ? 8 : 7}
-                vectorEffect="non-scaling-stroke"
-              />
-              {supporting ? (
+      {anchors.feet.length > 0 ? (
+        <svg aria-hidden="true" width={PROJECT_WIDTH} height={PROJECT_HEIGHT}>
+          {anchors.feet.map((foot) => {
+            const supporting = isSideSupporting(foot.side);
+            const state = supporting
+              ? 'supporting'
+              : status.support === 'unknown'
+                ? 'unknown'
+                : status.intentionalAirborne
+                  ? 'intentional-airborne'
+                  : 'lifted';
+            return (
+              <g
+                key={foot.side}
+                data-testid={`canvas-foot-support-${foot.side}`}
+                data-foot-state={state}
+              >
                 <circle
-                  className="canvas-foot-support-core"
+                  className={`canvas-foot-support-ring canvas-foot-support-ring--${state}`}
                   cx={foot.x}
                   cy={foot.y}
-                  r={3.5}
+                  r={supporting ? 8 : 7}
                   vectorEffect="non-scaling-stroke"
                 />
-              ) : null}
-            </g>
-          );
-        })}
-      </svg>
+                {supporting ? (
+                  <circle
+                    className="canvas-foot-support-core"
+                    cx={foot.x}
+                    cy={foot.y}
+                    r={3.5}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ) : null}
+              </g>
+            );
+          })}
+        </svg>
+      ) : null}
       <span
         className="canvas-foot-support-badge"
         data-testid="canvas-foot-support-badge"

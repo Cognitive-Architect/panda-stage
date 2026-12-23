@@ -124,21 +124,58 @@ export function planPropMouthAction(
   if (!handBone) {
     throw new Error('请选择角色已标定的手部骨骼。');
   }
+  const shotNow = (p: Project) => p.shots.find(row => row.id === shotId)!;
+  const center = createCharacterPartAnimationClip(saved, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
+  const worldPivot = (row: EvaluatedLayer): Point => {
+    const m = evaluatedLayerWorldMatrix(row);
+    return { x: m.tx, y: m.ty };
+  };
+  const handStageOf = (actorEval: EvaluatedLayer): Point => {
+    const leaf = actorEval.characterBonePose?.find(row => row.boneId === handBone.id)?.world;
+    if (!leaf) throw new Error('缺少可求值手姿。');
+    return pointThroughContactMatrix(
+      characterEndEffectorLayerStageMatrix(actorEval, center),
+      { x: leaf.tx, y: leaf.ty },
+    );
+  };
+  // Snap the prop's actual grip mark onto the hand bone at graspFrame so the prop
+  // pivots cleanly around its grip mark (works for eccentric grips as well).
+  const graspMs = frameTimeMs(graspFrame, saved.fps);
+  const preSample = sampleLayers(saved, shotNow(saved), graspMs);
+  const preActor = findVisible(preSample, actor);
+  const preProp = findVisible(preSample, prop);
+  const preHandStage = handStageOf(preActor);
+  const preGripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(preProp), gripMark.start);
+  const prePivot = worldPivot(preProp);
+  const snappedOrigin: Point = {
+    x: prePivot.x + (preHandStage.x - preGripStage.x),
+    y: prePivot.y + (preHandStage.y - preGripStage.y),
+  };
+  let next = layers.updatePosition(saved, shotId, prop.id, snappedOrigin);
   const partTarget = handBone.partId ? { target: { kind: 'character-part' as const, partId: handBone.partId } } : {};
-  let next = layers.setParentKey(saved, shotId, prop.id, frameTimeMs(graspFrame), actor.id, {
+  next = layers.setParentKey(next, shotId, prop.id, graspMs, actor.id, {
     ...partTarget,
     depthMode: input.depthMode ?? 'preserve',
   });
-  // Align the hand bone so the prop's grip mark sits exactly on the actor's
+  // Align the hand bone so the prop's *actual grip mark* sits on the actor's
   // evaluated mouth mark across [mouthFrame, openEndFrame] (tracks head & body).
-  const shotNow = (p: Project) => p.shots.find(row => row.id === shotId)!;
   const lockEndMs = Math.min(shot.durationMs, frameTimeMs(openEndFrame + 1, next.fps));
   const mouthTimes = Array.from({ length: openEndFrame - mouthFrame + 1 }, (_, i) => frameTimeMs(mouthFrame + i, next.fps));
   if (lockEndMs > mouthTimes.at(-1)!) mouthTimes.push(lockEndMs);
   const mouthSamples = mouthTimes.map(timeMs => {
-    const evaluated = findVisible(sampleLayers(next, shotNow(next), timeMs), actor);
-    const target = resolveLayerContactMarkStagePoint(actor, evaluated, mouthMark);
-    return { timeMs, point: target };
+    const sample = sampleLayers(next, shotNow(next), timeMs);
+    const actorEval = findVisible(sample, actor);
+    const propEval = findVisible(sample, prop);
+    const mouthStage = resolveLayerContactMarkStagePoint(actor, actorEval, mouthMark);
+    const gripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(propEval), gripMark.start);
+    const handStage = handStageOf(actorEval);
+    return {
+      timeMs,
+      point: {
+        x: mouthStage.x + (handStage.x - gripStage.x),
+        y: mouthStage.y + (handStage.y - gripStage.y),
+      },
+    };
   });
   const solver = new CharacterEndEffectorLockService({ createId });
   next = solver.addLock(next, { shotId, layerId: actor.id }, {
@@ -150,14 +187,9 @@ export function planPropMouthAction(
   });
 
   // Ensure the held prop tracks the hand bone origin -> grip offset smoothly.
-  const center = createCharacterPartAnimationClip(next, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
   const releaseMs = frameTimeMs(releaseFrame, next.fps);
   const beforeReleaseMs = frameTimeMs(releaseFrame - 1, next.fps);
   const solvedAt = (timeMs: number) => sampleLayers(next, shotNow(next), timeMs);
-  const worldPivot = (row: EvaluatedLayer): Point => {
-    const m = evaluatedLayerWorldMatrix(row);
-    return { x: m.tx, y: m.ty };
-  };
   const propRelease = worldPivot(findVisible(solvedAt(releaseMs), prop));
   const propBefore = worldPivot(findVisible(solvedAt(beforeReleaseMs), prop));
   const releaseVelocity: Point = {
@@ -179,7 +211,7 @@ export function planPropMouthAction(
     false,
   );
 
-  // Validate single prop continuity and mouth alignment gap across the sequence.
+  // Validate single prop continuity and actual prop grip-mark to mouth gap across the sequence.
   const finalShot = shotNow(next);
   const copies = propCopies(finalShot, prop);
   let maxMouthGapPx = 0;
@@ -191,16 +223,12 @@ export function planPropMouthAction(
     }
     if (frame >= mouthFrame && frame <= openEndFrame) {
       const actorEval = findVisible(frameSample, actor);
-      const leaf = actorEval.characterBonePose?.find(row => row.boneId === handBone.id)?.world;
-      if (!leaf) throw new Error(`第 ${frame} 帧缺少可求值手姿。`);
-      const handStage = pointThroughContactMatrix(
-        characterEndEffectorLayerStageMatrix(actorEval, center),
-        { x: leaf.tx, y: leaf.ty },
-      );
+      const propEval = findVisible(frameSample, prop);
+      const gripStage = pointThroughContactMatrix(evaluatedLayerWorldMatrix(propEval), gripMark.start);
       const mouthStage = resolveLayerContactMarkStagePoint(actor, actorEval, mouthMark);
-      const gap = Math.hypot(handStage.x - mouthStage.x, handStage.y - mouthStage.y);
+      const gap = Math.hypot(gripStage.x - mouthStage.x, gripStage.y - mouthStage.y);
       if (gap > CHARACTER_END_EFFECTOR_LOCK_TOLERANCE) {
-        throw new Error(`第 ${frame} 帧手部未对齐嘴边标记（差 ${gap.toFixed(1)} px）。`);
+        throw new Error(`第 ${frame} 帧道具握点未对齐嘴边标记（差 ${gap.toFixed(1)} px）。`);
       }
       maxMouthGapPx = Math.max(maxMouthGapPx, gap);
     }

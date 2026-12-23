@@ -677,17 +677,25 @@ describe('FootSupportCanvasOverlay (#1981 / #2032)', () => {
         expect(overlay.getAttribute('data-intentional-airborne')).toBe(String(expected.intentionalAirborne));
       }
       expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('右脚撑地');
+      expect(host.querySelector('[data-testid="canvas-foot-support-right"]')?.getAttribute('data-foot-state')).toBe('supporting');
       await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
         shot, layer, evaluated, scale: 1, frame: 10, fps: project.fps,
       })));
       expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toContain('有意离地');
-      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')?.getAttribute('data-foot-state')).toBe('intentional-airborne');
+      // Without reliable foot locator at frame 10, render status badge only (no fake circle).
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')).toBeNull();
+      expect(host.querySelector('[data-testid="canvas-foot-support-right"]')).toBeNull();
       await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
         shot, layer, evaluated, scale: 1, frame: 4, fps: project.fps,
       })));
       expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('双脚支撑');
-      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')).toBeNull();
       expect(host.querySelector('[data-testid="canvas-foot-support-right"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 2, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('左脚撑地');
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')?.getAttribute('data-foot-state')).toBe('supporting');
       await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
         shot, layer, evaluated, scale: 1, frame: 0, fps: project.fps,
       })));

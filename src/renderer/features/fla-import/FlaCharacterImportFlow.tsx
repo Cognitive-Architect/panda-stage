@@ -15,8 +15,9 @@ import type {
   FlaRenderableTargetCatalogEntry,
   FlaStaticSnapshotPreviewRequest,
 } from '../../../shared/fla-static-snapshot-api';
-import type {
-  FlaPartPreviewResponse,
+import {
+  FLA_PART_PREVIEW_LIMITS,
+  type FlaPartPreviewResponse,
 } from '../../../shared/fla-part-preview-api';
 import {
   FlaInspectionLifecycle,
@@ -149,6 +150,7 @@ interface ActiveRequest {
 }
 
 const completedPosesByInstanceSource = new Map<string, Set<string>>();
+const MAX_CACHED_POSE_PLANS = 8;
 
 function getOrCreateCompletedPoseSet(key: string): Set<string> {
   let set = completedPosesByInstanceSource.get(key);
@@ -324,7 +326,24 @@ export function FlaCharacterImportFlow({
   const sourceSha256Ref = useRef<string | null>(null);
   const [checkedPoseKeys, setCheckedPoseKeys] = useState<ReadonlySet<string>>(() => new Set());
   const poseCacheRef = useRef(new Map<string, FlaPartPreviewResponse>());
+  const poseCachedAtRef = useRef(new Map<string, number>());
+  const posePlanGenerationRef = useRef(new Map<string, number>());
+  const batchPrepTokenRef = useRef(0);
   const compareModeByPoseRef = useRef(new Map<string, 'reassembled' | 'source' | 'split'>());
+  const isPoseCacheFresh = (key: string): boolean => {
+    const cachedAt = poseCachedAtRef.current.get(key);
+    return cachedAt !== undefined && Date.now() - cachedAt < FLA_PART_PREVIEW_LIMITS.planLifetimeMs;
+  };
+  const clearPoseCache = (): void => {
+    poseCacheRef.current.clear();
+    poseCachedAtRef.current.clear();
+    posePlanGenerationRef.current.clear();
+  };
+  const evictPoseCacheKey = (key: string): void => {
+    poseCacheRef.current.delete(key);
+    poseCachedAtRef.current.delete(key);
+    posePlanGenerationRef.current.delete(key);
+  };
   const [inspectUnitId, setInspectUnitId] = useState<string>('');
   const [refetchingUnitId, setRefetchingUnitId] = useState<string | null>(null);
   const refetchGenerationRef = useRef(0);
@@ -404,14 +423,29 @@ export function FlaCharacterImportFlow({
     }).catch(() => undefined);
   }, []);
 
-  const releaseCurrentPlan = useCallback(async (): Promise<void> => {
+  const releaseCurrentPlan = useCallback(async (releaseAllSessionPlans = false): Promise<void> => {
     const ownedSessionId = sessionIdRef.current;
-    if (!ownedSessionId || previewGenerationRef.current < 1) return;
+    const generation = previewGenerationRef.current;
+    if (!ownedSessionId || generation < 1) return;
+    if (releaseAllSessionPlans) {
+      clearPoseCache();
+      await window.pandaStage.fla.partPreviewCancel({
+        format: 'fla-part-preview-cancel',
+        version: 1,
+        sessionId: ownedSessionId,
+      }).catch(() => undefined);
+      return;
+    }
+    for (const [key, cachedGen] of [...posePlanGenerationRef.current.entries()]) {
+      if (cachedGen === generation) {
+        evictPoseCacheKey(key);
+      }
+    }
     await window.pandaStage.fla.partPreviewCancel({
       format: 'fla-part-preview-cancel',
       version: 1,
       sessionId: ownedSessionId,
-      generation: previewGenerationRef.current,
+      generation,
     }).catch(() => undefined);
   }, []);
 
@@ -421,7 +455,7 @@ export function FlaCharacterImportFlow({
     await Promise.all([
       cancelActiveThumbnail(),
       cancelActivePartPreview(),
-      releaseCurrentPlan(),
+      releaseCurrentPlan(true),
       inspectionLifecycleRef.current.cancel(),
     ]);
     if (sessionIdRef.current === ownedSessionId) {
@@ -437,6 +471,7 @@ export function FlaCharacterImportFlow({
     frameIndex: number,
     ownedSessionId: string,
     pick?: { x: number; y: number },
+    options?: { bypassCache?: boolean },
   ): Promise<void> => {
     if (
       invalidatedRef.current ||
@@ -457,25 +492,31 @@ export function FlaCharacterImportFlow({
     }
 
     const poseKey = poseKeyOf(entry.target.renderTargetId, frameIndex);
-    const cached = !pick ? poseCacheRef.current.get(poseKey) : undefined;
+    if (options?.bypassCache || pick) {
+      evictPoseCacheKey(poseKey);
+    }
+    const cached = !pick && !options?.bypassCache ? poseCacheRef.current.get(poseKey) : undefined;
     if (cached && cached.ok && cached.status === 'PREVIEW_READY') {
-      const flowGeneration = ++flowGenerationRef.current;
-      setSelectedTargetId(entry.target.renderTargetId);
-      setSelectedFrameIndex(frameIndex);
-      selectedFrameIndexRef.current = frameIndex;
-      operationIdRef.current = null;
-      setOperationOutcome(null);
-      setPreview(cached);
-      setCompareModeState(compareModeByPoseRef.current.get(poseKey) ?? 'reassembled');
-      if (flowGenerationRef.current !== flowGeneration) return;
-      if (cached.capability === 'EDITABLE_PARTS_READY') {
-        setStatusMessage(`${cached.partPreviews.length} 个零件已沿用现有预览。`);
-        transition('preview-ready');
-      } else {
-        setStatusMessage('已沿用现有整图预览。');
-        transition('whole-image-only');
+      if (isPoseCacheFresh(poseKey)) {
+        const flowGeneration = ++flowGenerationRef.current;
+        setSelectedTargetId(entry.target.renderTargetId);
+        setSelectedFrameIndex(frameIndex);
+        selectedFrameIndexRef.current = frameIndex;
+        operationIdRef.current = null;
+        setOperationOutcome(null);
+        setPreview(cached);
+        setCompareModeState(compareModeByPoseRef.current.get(poseKey) ?? 'reassembled');
+        if (flowGenerationRef.current !== flowGeneration) return;
+        if (cached.capability === 'EDITABLE_PARTS_READY') {
+          setStatusMessage(`${cached.partPreviews.length} 个零件已沿用现有预览。`);
+          transition('preview-ready');
+        } else {
+          setStatusMessage('已沿用现有整图预览。');
+          transition('whole-image-only');
+        }
+        return;
       }
-      return;
+      evictPoseCacheKey(poseKey);
     }
 
     const flowGeneration = ++flowGenerationRef.current;
@@ -524,7 +565,15 @@ export function FlaCharacterImportFlow({
       ) return;
       activePartRequestRef.current = null;
       if (response.ok && response.status === 'PREVIEW_READY' && !pick) {
+        evictPoseCacheKey(poseKey);
+        while (poseCacheRef.current.size >= MAX_CACHED_POSE_PLANS) {
+          const oldest = poseCacheRef.current.keys().next().value;
+          if (oldest === undefined) break;
+          evictPoseCacheKey(oldest);
+        }
         poseCacheRef.current.set(poseKey, response);
+        poseCachedAtRef.current.set(poseKey, Date.now());
+        posePlanGenerationRef.current.set(poseKey, generation);
       }
       setPreview(response);
       if (response.ok && response.status === 'PREVIEW_READY') {
@@ -713,7 +762,7 @@ export function FlaCharacterImportFlow({
     setSelectedTargetId(null);
     setActiveGraphicTargetId(null);
     setCheckedPoseKeys(new Set());
-    poseCacheRef.current.clear();
+    clearPoseCache();
     compareModeByPoseRef.current.clear();
     sourceSha256Ref.current = null;
     setInspectUnitId('');
@@ -987,7 +1036,9 @@ export function FlaCharacterImportFlow({
     transition('preparing');
     setStatusMessage('正在准备角色…');
     void (async () => {
-      await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview(), releaseCurrentPlan()]);
+      clearPoseCache();
+      batchPrepTokenRef.current += 1;
+      await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview(), releaseCurrentPlan(true)]);
       if (!mountedRef.current || flowGenerationRef.current !== flowGeneration) return;
       const refreshed = await loadGraphicInstanceTargets(
         ownedSessionId,
@@ -1036,7 +1087,6 @@ export function FlaCharacterImportFlow({
     flowGenerationRef.current += 1;
     void cancelActivePartPreview();
     void cancelActiveThumbnail();
-    void releaseCurrentPlan();
     setPreview(null);
     operationIdRef.current = null;
     setOperationOutcome(null);
@@ -1586,7 +1636,7 @@ export function FlaCharacterImportFlow({
                 className="fla-character-import-change-file"
                 data-testid="fla-character-import-reprepare"
                 disabled={hasPendingOperation}
-                onClick={() => void prepareTarget(selectedTarget, selectedFrameIndex, sessionIdRef.current!)}
+                onClick={() => void prepareTarget(selectedTarget, selectedFrameIndex, sessionIdRef.current!, undefined, { bypassCache: true })}
                 type="button"
               >
                 重新准备
@@ -1625,6 +1675,33 @@ export function FlaCharacterImportFlow({
           {multipleTargets ? (
             <aside className="fla-character-import-targets" aria-label="角色对象">
               <h2>选择角色对象</h2>
+              {(() => {
+                const eligibleCheckedTargets = visibleTargets.filter(entry =>
+                  entry.previewSupported && !entry.isBlank &&
+                  checkedPoseKeys.has(poseKeyOf(entry.target.renderTargetId, entry.target.selectedFrameIndex ?? 0)),
+                );
+                if (eligibleCheckedTargets.length === 0 || !sessionIdRef.current || hasPendingOperation) return null;
+                return (
+                  <button
+                    className="fla-character-import-change-file"
+                    data-testid="fla-batch-prepare-checked"
+                    onClick={() => void (async () => {
+                      const ownedSessionId = sessionIdRef.current;
+                      if (!ownedSessionId) return;
+                      const token = ++batchPrepTokenRef.current;
+                      for (const entry of eligibleCheckedTargets) {
+                        const expectedFlowGen = flowGenerationRef.current;
+                        if (!mountedRef.current || sessionIdRef.current !== ownedSessionId || batchPrepTokenRef.current !== token) break;
+                        await prepareTarget(entry, entry.target.selectedFrameIndex ?? 0, ownedSessionId);
+                        if (flowGenerationRef.current > expectedFlowGen + 1) break;
+                      }
+                    })()}
+                    type="button"
+                  >
+                    批量准备已选（{eligibleCheckedTargets.length}）
+                  </button>
+                );
+              })()}
               {omittedCandidateCount > 0 ? (
                 <p className="fla-character-import-omitted" role="status">
                   候选目录还有 {omittedCandidateCount} 项未列出。
@@ -1666,8 +1743,21 @@ export function FlaCharacterImportFlow({
                   const selected = !activeGraphicTargetId && targetId === selectedTargetId && entryFrame === selectedFrameIndex;
                   const enabled = entry.previewSupported && !entry.isBlank;
                   const checked = checkedPoseKeys.has(entryPoseKey);
-                  const cachedReady = poseCacheRef.current.get(entryPoseKey)?.ok === true;
-                  const completedOnReopen = Boolean(
+                  const cachedEntry = poseCacheRef.current.get(entryPoseKey);
+                  const cachedReady = Boolean(
+                    cachedEntry?.ok &&
+                    cachedEntry.status === 'PREVIEW_READY' &&
+                    isPoseCacheFresh(entryPoseKey),
+                  );
+                  const persistedMatch = Boolean(
+                    sourceSha256Ref.current &&
+                    snapshot?.project.assets.some(asset =>
+                      asset.kind === 'image' &&
+                      asset.flaSnapshot?.sourceSha256 === sourceSha256Ref.current &&
+                      asset.flaSnapshot.renderTargetId === targetId &&
+                      asset.flaSnapshot.selectedFrameIndex === entryFrame),
+                  );
+                  const completedOnReopen = persistedMatch || Boolean(
                     sourceSha256Ref.current &&
                     currentOpenInstanceId !== null &&
                     completedPosesByInstanceSource.get(JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]))?.has(entryPoseKey),
@@ -1732,7 +1822,7 @@ export function FlaCharacterImportFlow({
             <div className="fla-character-import-preview-toolbar">
               {pickable && picked ? (
                 <button type="button" className="fla-character-import-change-file"
-                  onClick={() => void prepareTarget(selectedTarget, selectedFrameIndex, sessionIdRef.current!)}>
+                  onClick={() => void prepareTarget(selectedTarget, selectedFrameIndex, sessionIdRef.current!, undefined, { bypassCache: true })}>
                   恢复整图
                 </button>
               ) : null}
@@ -1943,11 +2033,20 @@ export function FlaCharacterImportFlow({
                                 part.unitId === result.unitId ? result.partPreview : part) as typeof current.partPreviews,
                               reassembledPreview: result.reassembledPreview ?? current.reassembledPreview,
                             };
-                            poseCacheRef.current.set(refetchTargetPoseKey, updated);
+                            const existing = poseCacheRef.current.get(refetchTargetPoseKey);
+                            if (existing?.ok && existing.status === 'PREVIEW_READY' && existing.planId === expectedPlanId) {
+                              poseCacheRef.current.set(refetchTargetPoseKey, updated);
+                            }
                             return updated;
                           });
                           setStatusMessage(`已单独补取零件并刷新受影响预览。`);
                         } else {
+                          if (result.error.code === 'PLAN_EXPIRED') {
+                            const existing = poseCacheRef.current.get(refetchTargetPoseKey);
+                            if (existing?.ok && existing.status === 'PREVIEW_READY' && existing.planId === expectedPlanId) {
+                              evictPoseCacheKey(refetchTargetPoseKey);
+                            }
+                          }
                           setStatusMessage(`补取失败：${result.error.message}`);
                         }
                       } finally {

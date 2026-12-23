@@ -1303,7 +1303,10 @@ export function TimelineDock({
         {shot && selectedLayerId && canMarkContact &&
           (shot.timelineMarkers ?? []).some(marker => marker.footContact?.layerId === selectedLayerId) && (() => {
             const fps = snapshot?.project.fps;
-            const frame = frameIndexForTimeMs(ui.currentTimeMs, fps);
+            const frame = frameIndexForTimeMs(
+              resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs, fps),
+              fps,
+            );
             const status = summarizeFootSupportTimeline(shot, selectedLayerId, fps).describeAtFrame(frame);
             const label = formatFootSupportLabel(status);
             return <span className="timeline-selection-chip" data-testid="timeline-foot-support-status"

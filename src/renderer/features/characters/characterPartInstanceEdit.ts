@@ -49,7 +49,7 @@ export function planCharacterPartReplacementPreview(input: {
 }) {
   const { snapshot, scope, partId } = input.target;
   try {
-    const visual = new CharacterPartInstanceService().planReplacement(snapshot.project, {
+    const planned = new CharacterPartInstanceService().planReplacementWithAnchors(snapshot.project, {
       shotId: scope.shotId,
       layerId: scope.layerId,
       partId,
@@ -59,7 +59,7 @@ export function planCharacterPartReplacementPreview(input: {
       ...(input.originalVisibleBounds ? { originalVisibleBounds: input.originalVisibleBounds } : {}),
       ...(input.anchors ? { anchors: input.anchors } : {}),
     });
-    return { ok: true as const, visual };
+    return { ok: true as const, visual: planned.visual, effectiveAnchors: planned.effectiveAnchors };
   } catch (error) {
     return { ok: false as const, message: error instanceof Error ? error.message : '无法预览握点对齐。' };
   }

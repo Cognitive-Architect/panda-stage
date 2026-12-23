@@ -14,6 +14,7 @@ import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { CharacterPartInstanceSourceControl } from '../../src/renderer/features/properties/CharacterPartInstanceSourceControl';
+import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 import { IDS, buildProject } from './domain/testProject';
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -129,9 +130,12 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
         await act(async () => {
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
           input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         });
       };
+      // Clearing NumericField must NOT overwrite anchor with 0!
+      await setNumber('原手型握点 X', '');
+      expect(document.body.querySelector<HTMLInputElement>('input[aria-label="原手型握点 X"]')!.value).not.toBe('0');
       await setNumber('原手型握点 X', '32');
       await setNumber('原手型握点 Y', '48');
       await setNumber('新手型握点 X', '210');
@@ -179,5 +183,60 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       await act(async () => root.unmount());
       host.remove();
     }
+  });
+
+  it('keeps preview and committed alignment identical for default visible-bounds centers (R4 #2118)', () => {
+    const base = buildProject();
+    const baseAsset = base.assets.find((a): a is ImageAsset => a.id === IDS.assetChar && a.kind === 'image')!;
+    const origAsset: ImageAsset = { ...baseAsset, width: 100, height: 100, sha256: undefined };
+    const nextAsset: ImageAsset = { ...origAsset, id: randomUUID(), name: 'Shifted hand', relativePath: 'assets/shifted.png' };
+    const handPart: CharacterPart = {
+      partId: randomUUID(),
+      assetId: origAsset.id,
+      source: { kind: 'manual', sourceId: 'hand:right' },
+      drawOrder: 0,
+      visible: true,
+      imageMapping: { sourceWidth: 100, sourceHeight: 100, crop: { x: 0, y: 0, width: 100, height: 100 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    };
+    const created = new CharacterService().createAdaptiveParts({
+      ...base,
+      assets: base.assets.map(a => a.id === origAsset.id ? origAsset : a).concat(nextAsset),
+    }, { name: 'R4 actor', parts: [handPart], sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } });
+    const placed = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, created.characters.at(-1)!.id, { x: 0, y: 0 });
+    const svc = new CharacterPartInstanceService();
+    const planned = svc.planReplacementWithAnchors(placed.project, {
+      shotId: IDS.shot,
+      layerId: placed.layer.id,
+      partId: handPart.partId,
+      source: {
+        kind: 'image',
+        assetId: nextAsset.id,
+        imageMapping: { sourceWidth: 100, sourceHeight: 100, crop: { x: 0, y: 0, width: 100, height: 100 }, exportScale: 1 },
+      },
+      sizeMode: 'fit',
+      originalVisibleBounds: { x: 0, y: 30, width: 40, height: 40 },
+      visibleBounds: { x: 60, y: 30, width: 40, height: 40 },
+    });
+    expect(planned.effectiveAnchors).toEqual({
+      original: { x: 20, y: 50 },
+      replacement: { x: 80, y: 50 },
+    });
+    expect(planned.visual.alignment.tx).toBe(-60);
+    expect(planned.visual.alignment.ty).toBe(0);
+    const committed = svc.replace(placed.project, {
+      shotId: IDS.shot,
+      layerId: placed.layer.id,
+      partId: handPart.partId,
+      source: {
+        kind: 'image',
+        assetId: nextAsset.id,
+        imageMapping: { sourceWidth: 100, sourceHeight: 100, crop: { x: 0, y: 0, width: 100, height: 100 }, exportScale: 1 },
+      },
+      sizeMode: 'fit',
+      originalVisibleBounds: { x: 0, y: 30, width: 40, height: 40 },
+      visibleBounds: { x: 60, y: 30, width: 40, height: 40 },
+    }).shots[0]!.layers.find(l => l.id === placed.layer.id)!.characterPartOverrides![handPart.partId]!.visual!;
+    expect(committed.alignment).toEqual(planned.visual.alignment);
   });
 });

@@ -1704,19 +1704,22 @@ export class FlaPartPreviewService {
         cancelledRequestId: active.request.requestId,
       });
     }
+    let cancelledRequestId: string | undefined;
     for (const [planId, held] of [...this.heldResultsByPlanId.entries()]) {
       if ((!request.requestId || held.plan.requestId === request.requestId) &&
           (!request.sessionId || held.plan.sessionId === request.sessionId) &&
           (request.generation === undefined || held.plan.generation === request.generation)) {
         if (this.isHeldResultValid(held)) {
-          this.deleteHeldPlan(planId);
-          return FlaPartPreviewCancelResponseSchema.parse({
-            accepted: true,
-            cancelledRequestId: held.plan.requestId,
-          });
+          cancelledRequestId ??= held.plan.requestId;
         }
         this.deleteHeldPlan(planId);
       }
+    }
+    if (cancelledRequestId) {
+      return FlaPartPreviewCancelResponseSchema.parse({
+        accepted: true,
+        cancelledRequestId,
+      });
     }
     return FlaPartPreviewCancelResponseSchema.parse({ accepted: false });
   }
@@ -2923,14 +2926,29 @@ export class FlaPartPreviewService {
         compatibility: ['degraded'],
       };
     } else {
-      const graphicMatch = prepared.source.graphicSymbols.find((symbol) =>
-        stableRenderTargetId(
+      const graphicMatch = prepared.source.graphicSymbols.find((symbol) => {
+        const baseId = stableRenderTargetId(
           sourceIdentity.bytes,
           `graphic-symbol\u0000${symbol.sourceLibraryItemName}\u0000${symbol.userLabel}`,
-        ) === active.request.target.renderTargetId,
-      );
-      if (!graphicMatch || selectedFrameIndex !== 0 ||
-          !isVisibleFrameZeroSceneGraphicReference(prepared.source, graphicMatch.sourceLibraryItemName)) {
+        );
+        if (baseId === active.request.target.renderTargetId) {
+          return selectedFrameIndex === 0 &&
+            isVisibleFrameZeroSceneGraphicReference(prepared.source, symbol.sourceLibraryItemName);
+        }
+        if (selectedFrameIndex > 0) {
+          const frameId = stableRenderTargetId(
+            sourceIdentity.bytes,
+            `graphic-symbol\u0000${symbol.sourceLibraryItemName}\u0000${symbol.userLabel}\u0000frame\u0000${selectedFrameIndex}`,
+          );
+          if (frameId !== active.request.target.renderTargetId) return false;
+          if (selectedFrameIndex >= Math.min(100_000, Math.max(1, symbol.frameCount))) return false;
+          return symbol.frameSpanIndex.layers.some(
+            (layer) => layer.visible && layer.spans.some((span) => span.index === selectedFrameIndex),
+          );
+        }
+        return false;
+      });
+      if (!graphicMatch) {
         return this.failure(
           'TARGET_NOT_FOUND',
           'The requested Graphic root is not visibly referenced at its initial frame in this FLA session',
@@ -3767,11 +3785,12 @@ export class FlaPartPreviewService {
       ...(refetchContext ? { refetchContext } : {}),
     });
     const planId = heldResult.plan.planId;
-    // Replace only an earlier plan for the exact same pose target/frame.
+    // Drop plans from a superseded session for isolation, and replace only an
+    // earlier plan for the exact same pose target/frame within the same session.
     for (const [existingId, existing] of [...this.heldResultsByPlanId.entries()]) {
-      if (existing.plan.sessionId === heldResult.plan.sessionId &&
+      if (existing.plan.sessionId !== heldResult.plan.sessionId || (
           existing.plan.target.renderTargetId === heldResult.plan.target.renderTargetId &&
-          existing.plan.target.selectedFrameIndex === heldResult.plan.target.selectedFrameIndex) {
+          existing.plan.target.selectedFrameIndex === heldResult.plan.target.selectedFrameIndex)) {
         this.deleteHeldPlan(existingId);
       }
     }

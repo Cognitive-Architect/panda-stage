@@ -343,6 +343,116 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
     expect(wholeSplit.frontOverlaysAfterPropId.size).toBe(0);
   });
 
+  it('never hoists the opposite hand thumb, splits both hands independently, and skips non-hand attachments (R3 #2118)', () => {
+    const base = buildProject();
+    const baseAsset = base.assets.find(a => a.id === IDS.assetChar);
+    if (baseAsset?.kind !== 'image') throw new Error('Missing fixture image');
+    const makePart = (sourceId: string, drawOrder: number): CharacterPart => ({
+      partId: randomUUID(),
+      assetId: baseAsset.id,
+      source: { kind: 'manual', sourceId },
+      drawOrder,
+      visible: true,
+      imageMapping: { sourceWidth: 640, sourceHeight: 640, crop: { x: 0, y: 0, width: 640, height: 640 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    });
+    const torso = makePart('body:torso', 0);
+    const palmL = makePart('hand:palm:left', 1);
+    const thumbL = makePart('hand.L.thumb', 2);
+    const palmR = makePart('hand:palm:right', 3);
+    const thumbR = makePart('thumb.right', 4);
+    const created = new CharacterService().createAdaptiveParts(base, {
+      name: 'Two-hand actor',
+      parts: [torso, palmL, thumbL, palmR, thumbR],
+      sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    });
+    const characterId = created.characters.at(-1)!.id;
+    const layers = new LayerService();
+    const placedChar = layers.createFromAdaptiveCharacter(created, IDS.shot, characterId, { x: 500, y: 400 });
+    const propL = randomUUID();
+    const propR = randomUUID();
+    const propTorso = randomUUID();
+    let project = ProjectSchema.parse({
+      ...placedChar.project,
+      shots: placedChar.project.shots.map(s => s.id !== IDS.shot ? s : {
+        ...s,
+        layers: [
+          ...s.layers,
+          ...[propL, propR, propTorso].map((id, i) => ({
+            id, name: `Prop-${i}`, source: { kind: 'asset' as const, assetId: baseAsset.id },
+            x: 500, y: 400, scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, locked: false,
+            anchor: 'center' as const, flipX: false, zIndex: 10 + i,
+          })),
+        ],
+      }),
+    });
+    const shotParts = [torso, palmL, thumbR, palmR, thumbL].map(p => ({ characterPartId: p.partId, drawOrder: p.drawOrder }));
+
+    // Case 1: Left palm holding propL ONLY while right thumb is higher drawOrder -> splits ONLY thumbL, NEVER thumbR!
+    let p1 = layers.setParentKey(project, IDS.shot, propL, 0, placedChar.layer.id, {
+      target: { kind: 'character-part', partId: palmL.partId }, depthMode: 'preserve',
+    });
+    const l1 = p1.shots[0]!.layers.find(l => l.id === propL)!;
+    const splitLeftOnly = resolveCharacterPropOcclusionSplits({
+      project: p1, shot: p1.shots[0]!, timeMs: 0,
+      layers: [
+        { id: placedChar.layer.id, layer: placedChar.layer, effectiveDepth: 0, visible: true, opacity: 1, parts: shotParts },
+        { id: propL, layer: l1, effectiveDepth: 0, visible: true, opacity: 1, parts: [] },
+      ],
+    });
+    expect([...splitLeftOnly.hiddenPartIdsByCharacterId.get(placedChar.layer.id) ?? []]).toEqual([thumbL.partId]);
+    expect(splitLeftOnly.frontOverlaysAfterPropId.get(propL)?.[0]?.characterPartIds.has(thumbR.partId)).toBe(false);
+
+    // Case 2: Non-hand attachment (torso) -> NO split!
+    p1 = layers.setParentKey(project, IDS.shot, propTorso, 0, placedChar.layer.id, {
+      target: { kind: 'character-part', partId: torso.partId }, depthMode: 'preserve',
+    });
+    const lt = p1.shots[0]!.layers.find(l => l.id === propTorso)!;
+    const splitTorso = resolveCharacterPropOcclusionSplits({
+      project: p1, shot: p1.shots[0]!, timeMs: 0,
+      layers: [
+        { id: placedChar.layer.id, layer: placedChar.layer, effectiveDepth: 0, visible: true, opacity: 1, parts: shotParts },
+        { id: propTorso, layer: lt, effectiveDepth: 0, visible: true, opacity: 1, parts: [] },
+      ],
+    });
+    expect(splitTorso.hiddenPartIdsByCharacterId.size).toBe(0);
+    expect(splitTorso.frontOverlaysAfterPropId.size).toBe(0);
+
+    // Case 3: Both hands hold separate props -> each prop splits ONLY its own thumb (no duplicate, no leak)!
+    project = layers.setParentKey(project, IDS.shot, propL, 0, placedChar.layer.id, {
+      target: { kind: 'character-part', partId: palmL.partId }, depthMode: 'preserve',
+    });
+    project = layers.setParentKey(project, IDS.shot, propR, 0, placedChar.layer.id, {
+      target: { kind: 'character-part', partId: palmR.partId }, depthMode: 'preserve',
+    });
+    const dualChar = project.shots[0]!.layers.find(l => l.id === placedChar.layer.id)!;
+    const dualLeft = project.shots[0]!.layers.find(l => l.id === propL)!;
+    const dualRight = project.shots[0]!.layers.find(l => l.id === propR)!;
+    const splitDual = resolveCharacterPropOcclusionSplits({
+      project, shot: project.shots[0]!, timeMs: 0,
+      layers: [
+        { id: dualChar.id, layer: dualChar, effectiveDepth: 0, visible: true, opacity: 1, parts: shotParts },
+        { id: dualLeft.id, layer: dualLeft, effectiveDepth: 0, visible: true, opacity: 1, parts: [] },
+        { id: dualRight.id, layer: dualRight, effectiveDepth: 0, visible: true, opacity: 1, parts: [] },
+      ],
+    });
+    expect([...splitDual.frontOverlaysAfterPropId.get(propL)?.[0]?.characterPartIds ?? []]).toEqual([thumbL.partId]);
+    expect([...splitDual.frontOverlaysAfterPropId.get(propR)?.[0]?.characterPartIds ?? []]).toEqual([thumbR.partId]);
+
+    // Case 4: Ambiguous non-part binding with both left & right palms -> whole-hand fallback (no guess)!
+    const pAmb = layers.setParentKey(project, IDS.shot, propL, 0, placedChar.layer.id, { depthMode: 'preserve' });
+    const lAmb = pAmb.shots[0]!.layers.find(l => l.id === propL)!;
+    const splitAmb = resolveCharacterPropOcclusionSplits({
+      project: pAmb, shot: pAmb.shots[0]!, timeMs: 0,
+      layers: [
+        { id: placedChar.layer.id, layer: placedChar.layer, effectiveDepth: 0, visible: true, opacity: 1, parts: shotParts },
+        { id: propL, layer: lAmb, effectiveDepth: 0, visible: true, opacity: 1, parts: [] },
+      ],
+    });
+    expect(splitAmb.hiddenPartIdsByCharacterId.size).toBe(0);
+    expect(splitAmb.frontOverlaysAfterPropId.size).toBe(0);
+  });
+
   it('tracks mouth contact mark with head/body motion, aligns prop at shell-open, and detaches cleanly on release', async () => {
     const base = buildProject();
     const baseAsset = base.assets.find(a => a.id === IDS.assetChar);
@@ -416,7 +526,7 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
     project = editLayerContactMark(project, IDS.shot, propLayerId, {
       kind: 'contact.mark',
       timeMs: 0,
-      mark: { name: '握点', kind: 'grip', start: { x: 540, y: 420 } },
+      mark: { name: '握点', kind: 'grip', start: { x: 554, y: 412 } },
     });
     const actorLayerBefore = project.shots[0]!.layers.find(l => l.id === placed.layer.id)!;
     const mouthMark = actorLayerBefore.contactMarks!.find(m => m.kind === 'mouth')!;

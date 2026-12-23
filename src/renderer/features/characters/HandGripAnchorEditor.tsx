@@ -1,6 +1,7 @@
 import type { MouseEvent } from 'react';
 import type { AffineMatrix2D } from '../../../shared/affine-matrix';
 import { Button } from '../../ui';
+import { NumericField } from '../../ui/NumericField';
 
 export interface HandGripAnchors {
   readonly original: { readonly x: number; readonly y: number };
@@ -67,32 +68,24 @@ function HandAnchorSurface({ label, prefix, width, height, src, point, onPoint }
         </div>
       </div>
       <div className="hand-grip-coords">
-        <label>
-          X
-          <input
-            aria-label={`${prefix} X`}
-            type="number"
-            step="0.5"
-            value={point.x}
-            onChange={(event) => {
-              const value = Number(event.currentTarget.value);
-              if (Number.isFinite(value)) onPoint({ x: value, y: point.y });
-            }}
-          />
-        </label>
-        <label>
-          Y
-          <input
-            aria-label={`${prefix} Y`}
-            type="number"
-            step="0.5"
-            value={point.y}
-            onChange={(event) => {
-              const value = Number(event.currentTarget.value);
-              if (Number.isFinite(value)) onPoint({ x: point.x, y: value });
-            }}
-          />
-        </label>
+        <NumericField
+          label={`${prefix} X`}
+          scrubLabel="X"
+          value={String(point.x)}
+          step={0.5}
+          scope={prefix}
+          onEmptyCommit={() => {}}
+          onCommit={(x) => onPoint({ x, y: point.y })}
+        />
+        <NumericField
+          label={`${prefix} Y`}
+          scrubLabel="Y"
+          value={String(point.y)}
+          step={0.5}
+          scope={prefix}
+          onEmptyCommit={() => {}}
+          onCommit={(y) => onPoint({ x: point.x, y })}
+        />
       </div>
     </div>
   );

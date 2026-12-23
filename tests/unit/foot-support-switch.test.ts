@@ -299,4 +299,41 @@ describe('Issue #1981 support-foot switching, finger preservation, and intention
     expect(clearedSummary.describeAtFrame(10)).toEqual({ frame: 10, support: 'airborne', intentionalAirborne: false });
     expect(clearedSummary.describeAtFrame(12)).toEqual({ frame: 12, support: 'right', intentionalAirborne: false });
   });
+
+  it('clears persisted intentionalAirborne when the other foot later plants and never resurrects it, and clamps 24fps 990ms consistently (#2061 #2118)', async () => {
+    const { resolveTimelineFrameTime, frameIndexForTimeMs } = await import('../../src/domain/timeline/frame-grid');
+    const { project: base, layer } = stepFixture();
+    const range = { first: 0, last: 20 };
+    const source = (frame: number) => ({ version: 'stale-air', frame, fps: base.fps });
+    // 24 fps, 990 ms shot duration: raw frameIndexForTimeMs(990, 24) rounds to illegal F24 (1000 ms > 990 ms),
+    // whereas resolveTimelineFrameTime clamps to legal F23 (958 ms). Canvas, Timeline, and effects.inspect all agree on F23.
+    const clamped = resolveTimelineFrameTime(990, 990, 24);
+    expect(frameIndexForTimeMs(990, 24)).toBe(24);
+    expect(clamped).toBe(958);
+    expect(frameIndexForTimeMs(clamped, 24)).toBe(23);
+
+    let project = setFootContactMarker(base, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 1, phase: 'lift-off', origin: 'manual',
+      frame: 4, range, intentionalAirborne: true, source: source(4),
+    }).project;
+    expect(project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'left')?.footContact?.intentionalAirborne).toBe(true);
+
+    // Later plant right foot at F4 -> left marker's stale intentionalAirborne must be cleared in persisted data!
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'right', occurrence: 1, phase: 'support', origin: 'manual',
+      frame: 4, range, heel: { x: 100, y: 100 }, forefoot: { x: 120, y: 100 }, source: source(4),
+    }).project;
+    const afterPlant = project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'left')!;
+    expect(afterPlant.footContact?.intentionalAirborne).toBeUndefined();
+
+    // Moving the right support off F4 must NOT resurrect the stale flag on left F4!
+    const rightMarker = project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'right')!;
+    project = setFootContactMarker(project, IDS.shot, {
+      markerId: rightMarker.id, layerId: layer.id, side: 'right', occurrence: 1, phase: 'support', origin: 'manual',
+      frame: 10, range, heel: { x: 100, y: 100 }, forefoot: { x: 120, y: 100 }, source: source(4),
+    }).project;
+    const reopened = await saveAndReopenProject(project);
+    expect(summarizeFootSupportTimeline(reopened.shots[0]!, layer.id, reopened.fps).describeAtFrame(4))
+      .toEqual({ frame: 4, support: 'airborne', intentionalAirborne: false });
+  });
 });

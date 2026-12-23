@@ -493,7 +493,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const shown = job.shown?.get(previewId);
       if (!shown || !isDeepStrictEqual(shown, snapshot)) return;
       const existing = findPreview(job, previewId);
-      if (existing && !existing.cancelled && existing.response?.ok && snapshots.getConfirmedPreview(previewId)) return previewId;
+      if (existing && !existing.cancelled && existing.response?.ok && snapshots.getConfirmedPreview(previewId)) {
+        ensureMetrics(job).reusedCount += 1;
+        return previewId;
+      }
       const selectedFrame = shown.target.selectedFrameIndex ?? 0;
       const sameTargetInFlight = [...(job.previews?.values() ?? [])].some(entry =>
         !entry.response && !entry.cancelled &&

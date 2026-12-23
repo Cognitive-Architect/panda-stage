@@ -1234,12 +1234,25 @@ export function StageRenderer({
               const charClip = coverageMaskClips.clips.get(charLayer.id) ?? null;
               const thumbParts = charLayer.parts.filter(part => Boolean(part.characterPartId && overlay.characterPartIds.has(part.characterPartId)));
               if (thumbParts.length === 0) return null;
+              const charPinWarpPlan = resolvePinWarpDrawPlan(charLayer, charLayer.visual, {
+                isBackground: charLayer.render.isBackground,
+              });
+              const charPinWarp = charPinWarpPlan.kind === 'pin-warp' ? charPinWarpPlan.mesh : null;
+              const charVisualBounds = charPinWarp
+                ? pinWarpMeshDrawBounds(charPinWarp)
+                : charLayer.visual.combinedLocalBounds;
               return (
                 <CoverageMaskClipGroup clip={charClip} key={`${charLayer.id}:thumb-front:${layer.id}`}>
                 <StageLayerSpace space={charLayer.parentSpace} projection={charProjection}>
                 <Group
                   listening={false}
                   name="stage-prop-front-thumb"
+                  {...(charLayer.visual.explicitCompositionCrop && charLayer.visual.compositionCrop ? {
+                    clipX: charLayer.visual.compositionCrop.x,
+                    clipY: charLayer.visual.compositionCrop.y,
+                    clipWidth: charLayer.visual.compositionCrop.width,
+                    clipHeight: charLayer.visual.compositionCrop.height,
+                  } : {})}
                   opacity={charLayer.render.opacity}
                   rotation={charLayer.render.rotationDeg}
                   scaleX={charLayer.render.scaleX}
@@ -1248,14 +1261,22 @@ export function StageRenderer({
                   y={charLayer.render.y}
                 >
                   <PersistentStageParts
-                    composite={false}
+                    composite={needsCompositeRaster(charLayer.visual.kind, charLayer.render.opacity, directOutput)}
+                    effects={layerEffectPreview?.shotId === displayModel!.shotId &&
+                      layerEffectPreview.layerId === charLayer.id ? layerEffectPreview.effects : charLayer.visualEffects}
+                    effectStack={charLayer.visual.adjustedEffects ?? charLayer.effectStack}
+                    sourceClip={charLayer.visual.compositionCrop}
+                    historyGroups={charLayer.historyGroups}
+                    evaluatedPinWarp={charLayer.pinWarp ?? null}
                     headGroup={charLayer.visual.headGroup}
                     images={imageState.images}
                     ownerLayerId={`${charLayer.id}:thumb-front:${layer.id}`}
                     parts={thumbParts}
+                    pinWarp={charPinWarp}
                     resources={charLayer.resources}
                     scheduleLayerDraw={drawMode === 'legacy-raf'}
-                    visualBounds={charLayer.visual.combinedLocalBounds}
+                    structuredVisual={charLayer.visual.flaGraphic}
+                    visualBounds={charVisualBounds}
                   />
                 </Group>
                 </StageLayerSpace>

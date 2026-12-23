@@ -4,8 +4,15 @@ import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 
+type HandSide = 'left' | 'right';
+
 const FRONT_THUMB_RE = /(thumb|拇指|前指|front[-_\s]?hand)/i;
 const PALM_LIKE_RE = /(hand|palm|wrist|手掌|手腕|手|腕)/i;
+const NON_HAND_LIMB_RE = /(sleeve|arm|手臂|胳膊|衣袖|袖子|袖)/i;
+const LEFT_SIDE_RE = /(?:^|[\s:_\-/.])(?:left|l)(?:$|[\s:_\-/.])|左/i;
+const RIGHT_SIDE_RE = /(?:^|[\s:_\-/.])(?:right|r)(?:$|[\s:_\-/.])|右/i;
+const LEFT_CAMEL_RE = /(?<=[a-z])(?:Left|L)(?=$|[^a-z])/;
+const RIGHT_CAMEL_RE = /(?<=[a-z])(?:Right|R)(?=$|[^a-z])/;
 
 export function isFrontThumbPart(partName: string | undefined, sourceId: string | undefined): boolean {
   return FRONT_THUMB_RE.test(partName ?? '') || FRONT_THUMB_RE.test(sourceId ?? '');
@@ -13,7 +20,30 @@ export function isFrontThumbPart(partName: string | undefined, sourceId: string 
 
 export function isPalmLikePart(partName: string | undefined, sourceId: string | undefined): boolean {
   if (isFrontThumbPart(partName, sourceId)) return false;
+  if (NON_HAND_LIMB_RE.test(partName ?? '') && !/(palm|wrist|手掌|手腕)/i.test(partName ?? '')) return false;
+  if (NON_HAND_LIMB_RE.test(sourceId ?? '') && !/(palm|wrist|手掌|手腕)/i.test(sourceId ?? '')) return false;
   return PALM_LIKE_RE.test(partName ?? '') || PALM_LIKE_RE.test(sourceId ?? '');
+}
+
+function inferHandSide(...values: readonly (string | undefined)[]): HandSide | 'ambiguous' | undefined {
+  let detected: HandSide | undefined;
+  for (const value of values) {
+    if (!value) continue;
+    const isLeft = LEFT_SIDE_RE.test(value) || LEFT_CAMEL_RE.test(value) || /\bleft/i.test(value);
+    const isRight = RIGHT_SIDE_RE.test(value) || RIGHT_CAMEL_RE.test(value) || /\bright/i.test(value);
+    if (isLeft && isRight) return 'ambiguous';
+    const side: HandSide | undefined = isLeft ? 'left' : isRight ? 'right' : undefined;
+    if (!side) continue;
+    if (detected && detected !== side) return 'ambiguous';
+    detected = side;
+  }
+  return detected;
+}
+
+function slotHandSide(semanticSlot: string | undefined): HandSide | undefined {
+  if (semanticSlot === 'hand.L') return 'left';
+  if (semanticSlot === 'hand.R') return 'right';
+  return undefined;
 }
 
 export interface PropOcclusionLayerInput {
@@ -38,9 +68,10 @@ export interface CharacterPropOcclusionSplit {
 
 /**
  * Splits a character's front-thumb part(s) after a held prop layer so rendering
- * shows palm behind, prop in the middle, and thumb in front. Whole-hand rigs
- * without a split thumb part (or thumbs ordered at/below the palm) yield an
- * empty split and continue rendering normally.
+ * shows palm behind, prop in the middle, and thumb in front. Filters strictly
+ * by the bound hand's side and/or bone branch so left-hand props never hoist a
+ * right-hand thumb and non-hand attachments never trigger a thumb split.
+ * Whole-hand rigs or ambiguous bindings yield an empty split (whole-hand fallback).
  */
 export function resolveCharacterPropOcclusionSplits(input: {
   readonly project: Pick<Project, 'characters' | 'assets'>;
@@ -54,9 +85,10 @@ export function resolveCharacterPropOcclusionSplits(input: {
   input.layers.forEach((entry, index) => indexById.set(entry.id, index));
   const assetNameById = new Map(input.project.assets.map((asset) => [asset.id, asset.name]));
 
-  // Track the topmost prop each character splits for so a single thumb part is
-  // never rendered twice even if a character holds multiple props simultaneously.
-  const latestThumbOverlayByChar = new Map<string, { propId: string; partIds: Set<string> }>();
+  // Assign each (characterLayerId, thumbPartId) to at most one prop (the topmost
+  // matching prop) so holding two props (one per hand) splits both thumbs cleanly
+  // without ever duplicating any single thumb part.
+  const propByCharThumb = new Map<string, { charLayerId: string; propId: string; thumbPartId: string }>();
 
   for (let propIndex = 0; propIndex < input.layers.length; propIndex++) {
     const prop = input.layers[propIndex]!;
@@ -78,56 +110,165 @@ export function resolveCharacterPropOcclusionSplits(input: {
     if (rawChar?.mode !== 'adaptive-parts') continue;
     const character = resolveEffectiveRig(rawChar, charEntry.layer);
     const partDefById = new Map(character.parts.map((part) => [part.partId, part]));
-    const boneNameByPartId = new Map<string, string>();
-    for (const bone of character.bones ?? []) {
-      if (bone.partId && bone.name) boneNameByPartId.set(bone.partId, bone.name);
+    const bones = character.bones ?? [];
+    const boneById = new Map(bones.map((bone) => [bone.id, bone]));
+    const boneByPartId = new Map<string, (typeof bones)[number]>();
+    const childBonesByParentId = new Map<string, string[]>();
+    for (const bone of bones) {
+      if (bone.partId) boneByPartId.set(bone.partId, bone);
+      if (bone.parentBoneId) {
+        const list = childBonesByParentId.get(bone.parentBoneId) ?? [];
+        list.push(bone.id);
+        childBonesByParentId.set(bone.parentBoneId, list);
+      }
     }
+    const collectSubtree = (rootBoneId: string): Set<string> => {
+      const result = new Set<string>();
+      const queue = [rootBoneId];
+      while (queue.length > 0) {
+        const current = queue.pop()!;
+        if (result.has(current)) continue;
+        result.add(current);
+        for (const childId of childBonesByParentId.get(current) ?? []) queue.push(childId);
+      }
+      return result;
+    };
+    const ancestorBonesOf = (boneId: string | null | undefined) => {
+      const chain: (typeof bones)[number][] = [];
+      let current = boneId ? boneById.get(boneId) : undefined;
+      const seen = new Set<string>();
+      while (current && !seen.has(current.id)) {
+        seen.add(current.id);
+        chain.push(current);
+        current = current.parentBoneId ? boneById.get(current.parentBoneId) : undefined;
+      }
+      return chain;
+    };
     const labelsOf = (partId: string) => {
       const def = partDefById.get(partId);
       if (!def) return null;
       const assetName = def.assetId ? assetNameById.get(def.assetId) : undefined;
+      const bone = boneByPartId.get(partId);
       return {
-        label: boneNameByPartId.get(partId) ?? assetName,
+        label: bone?.name ?? assetName,
         sourceId: def.source.sourceId,
         assetName,
+        bone,
       };
     };
+    const sideOfPart = (partId: string): HandSide | undefined => {
+      const labels = labelsOf(partId);
+      if (!labels) return undefined;
+      const slotSide = slotHandSide(labels.bone?.semanticSlot);
+      if (slotSide) return slotSide;
+      const ownSide = inferHandSide(labels.bone?.name, labels.sourceId, labels.assetName);
+      if (ownSide === 'ambiguous') return undefined;
+      if (ownSide) return ownSide;
+      for (const ancestor of ancestorBonesOf(labels.bone?.parentBoneId)) {
+        const ancSlot = slotHandSide(ancestor.semanticSlot);
+        if (ancSlot) return ancSlot;
+        const ancSide = inferHandSide(ancestor.name);
+        if (ancSide === 'ambiguous') return undefined;
+        if (ancSide) return ancSide;
+      }
+      return undefined;
+    };
 
-    const attachedPartId = binding.parentAttachment?.target.kind === 'character-part' ? binding.parentAttachment.target.partId : undefined;
-    const attachedOrder = attachedPartId
-      ? charEntry.parts.find((p) => p.characterPartId === attachedPartId)?.drawOrder
+    const attachedPartId = binding.parentAttachment?.target.kind === 'character-part'
+      ? binding.parentAttachment.target.partId
       : undefined;
-    let referenceOrder = attachedOrder;
-    if (referenceOrder === undefined) {
+
+    let referenceOrder: number | undefined;
+    let targetSide: HandSide | undefined;
+    let branchBoneIds: ReadonlySet<string> | null = null;
+
+    if (attachedPartId !== undefined) {
+      const attachedRenderPart = charEntry.parts.find((p) => p.characterPartId === attachedPartId);
+      const attachedLabels = labelsOf(attachedPartId);
+      if (!attachedRenderPart || !attachedLabels) continue;
+      const chain = ancestorBonesOf(attachedLabels.bone?.id);
+      const isHandAttachment =
+        isPalmLikePart(attachedLabels.label, attachedLabels.sourceId) ||
+        isPalmLikePart(attachedLabels.assetName, attachedLabels.sourceId) ||
+        chain.some((bone) => slotHandSide(bone.semanticSlot) !== undefined || isPalmLikePart(bone.name, undefined));
+      if (!isHandAttachment) continue;
+      referenceOrder = attachedRenderPart.drawOrder;
+      targetSide = sideOfPart(attachedPartId);
+      if (attachedLabels.bone) {
+        const handRoot = chain.find((bone) => slotHandSide(bone.semanticSlot) !== undefined || isPalmLikePart(bone.name, undefined))
+          ?? attachedLabels.bone;
+        branchBoneIds = collectSubtree(handRoot.id);
+      }
+    } else {
+      // Non-part attachment: only split when exactly one unambiguous hand side
+      // matches a palm-like part (otherwise fall back to whole-hand rendering).
+      const palms: Array<{ drawOrder: number; side: HandSide | undefined; boneId?: string }> = [];
       for (const part of charEntry.parts) {
         if (!part.characterPartId) continue;
         const labels = labelsOf(part.characterPartId);
         if (!labels) continue;
         if (isPalmLikePart(labels.label, labels.sourceId) || isPalmLikePart(labels.assetName, labels.sourceId)) {
-          referenceOrder = referenceOrder === undefined ? part.drawOrder : Math.min(referenceOrder, part.drawOrder);
+          palms.push({ drawOrder: part.drawOrder, side: sideOfPart(part.characterPartId), boneId: labels.bone?.id });
         }
+      }
+      if (palms.length === 0) continue;
+      const distinctSides = new Set(palms.map((p) => p.side).filter((s): s is HandSide => s !== undefined));
+      if (distinctSides.size > 1) continue;
+      if (distinctSides.size === 0 && palms.length > 1) continue;
+      if (distinctSides.size === 1 && palms.some((p) => p.side === undefined)) continue;
+      targetSide = distinctSides.size === 1 ? [...distinctSides][0] : undefined;
+      referenceOrder = Math.min(...palms.map((p) => p.drawOrder));
+      const rootBoneId = palms.find((p) => p.boneId)?.boneId;
+      if (palms.length === 1 && rootBoneId) {
+        branchBoneIds = collectSubtree(rootBoneId);
       }
     }
     if (referenceOrder === undefined) continue;
 
-    const thumbPartIds = new Set<string>();
     for (const part of charEntry.parts) {
       if (!part.characterPartId || part.drawOrder <= referenceOrder) continue;
       const labels = labelsOf(part.characterPartId);
       if (!labels) continue;
-      if (isFrontThumbPart(labels.label, labels.sourceId) || isFrontThumbPart(labels.assetName, labels.sourceId)) {
-        thumbPartIds.add(part.characterPartId);
-      }
+      if (!isFrontThumbPart(labels.label, labels.sourceId) && !isFrontThumbPart(labels.assetName, labels.sourceId)) continue;
+      const thumbSide = sideOfPart(part.characterPartId);
+      const inSameBranch = Boolean(branchBoneIds && labels.bone && branchBoneIds.has(labels.bone.id));
+      const sideMatches = targetSide !== undefined && thumbSide === targetSide;
+      const branchMatches = inSameBranch && (targetSide === undefined || thumbSide === undefined || thumbSide === targetSide);
+      if (!sideMatches && !branchMatches) continue;
+      propByCharThumb.set(`${charEntry.id}\u0000${part.characterPartId}`, {
+        charLayerId: charEntry.id,
+        propId: prop.id,
+        thumbPartId: part.characterPartId,
+      });
     }
-    if (thumbPartIds.size === 0) continue;
-
-    latestThumbOverlayByChar.set(charEntry.id, { propId: prop.id, partIds: thumbPartIds });
   }
 
-  for (const [charLayerId, { propId, partIds }] of latestThumbOverlayByChar) {
-    hiddenPartIdsByCharacterId.set(charLayerId, partIds);
-    const list = frontOverlaysAfterPropId.get(propId) ?? [];
-    list.push({ characterLayerId: charLayerId, characterPartIds: partIds });
+  const byPropAndChar = new Map<string, Map<string, Set<string>>>();
+  for (const { charLayerId, propId, thumbPartId } of propByCharThumb.values()) {
+    let hidden = hiddenPartIdsByCharacterId.get(charLayerId);
+    if (!hidden) {
+      hidden = new Set<string>();
+      hiddenPartIdsByCharacterId.set(charLayerId, hidden);
+    }
+    hidden.add(thumbPartId);
+
+    let charMap = byPropAndChar.get(propId);
+    if (!charMap) {
+      charMap = new Map<string, Set<string>>();
+      byPropAndChar.set(propId, charMap);
+    }
+    let partSet = charMap.get(charLayerId);
+    if (!partSet) {
+      partSet = new Set<string>();
+      charMap.set(charLayerId, partSet);
+    }
+    partSet.add(thumbPartId);
+  }
+  for (const [propId, charMap] of byPropAndChar) {
+    const list: PropOcclusionFrontOverlay[] = [];
+    for (const [characterLayerId, characterPartIds] of charMap) {
+      list.push({ characterLayerId, characterPartIds });
+    }
     frontOverlaysAfterPropId.set(propId, list);
   }
 

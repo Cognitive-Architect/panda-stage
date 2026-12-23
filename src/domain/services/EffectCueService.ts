@@ -160,11 +160,24 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
     refreshedEstimateCount++;
     return { ...row, footContact: { ...foot, ...updates } };
   });
+  let clearedAirborneCount = 0;
+  const postSupport = summarizeFootSupportTimeline({ ...shot, timelineMarkers: recomputed }, contact.layerId, project.fps);
+  const cleanedMarkers = recomputed.map(row => {
+    if (row.id === marker.id || !row.footContact?.intentionalAirborne || row.footContact.layerId !== contact.layerId) {
+      return row;
+    }
+    const rowFrame = frameIndexForTimeMs(row.timeMs, project.fps);
+    if (postSupport.supportAtFrame(rowFrame) === 'airborne') return row;
+    clearedAirborneCount++;
+    const cleaned: FootContact = { ...row.footContact };
+    delete cleaned.intentionalAirborne;
+    return { ...row, footContact: cleaned };
+  });
   return {
     marker, authoringFrame: frame, sourceAlignedFrame, range: { first, last, count: last - first + 1 },
     sourceTimeMs: (contact.source.frame / contact.source.fps) * 1000, refreshedEstimateCount,
-    project: old && JSON.stringify(old) === JSON.stringify(marker) && !refreshedEstimateCount
-      ? project : update(project, { ...shot, timelineMarkers: recomputed }),
+    project: old && JSON.stringify(old) === JSON.stringify(marker) && !refreshedEstimateCount && !clearedAirborneCount
+      ? project : update(project, { ...shot, timelineMarkers: cleanedMarkers }),
   };
 }
 
