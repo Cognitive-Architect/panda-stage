@@ -230,3 +230,64 @@ it('extracts and imports actual independent camera tail, previews without write 
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+it('saves and reopens independent camera and pause recipes through native automation on a single-actor source', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-single-actor-recipe-'));
+  const root = path.join(folder, 'single.pandastage');
+  try {
+    const service = new ProjectService();
+    const created = await service.create(root, { name: '单演员提取' });
+    const source = buildProject(), shot = source.shots[0]!;
+    const key = { timeMs: 0, centerX: 520, centerY: 300, zoom: 1.6, rotationDeg: 10, interpolationToNext: 'linear' as const };
+    const single = { ...shot, timelineEvents: [], dialogues: [], audioClips: [], camera: { mode: 'manual' as const, keys: [key] } };
+    expect(single.layers.filter(layer => layer.source.kind === 'character')).toHaveLength(1);
+    await service.save(root, { ...source, id: created.project.id, shots: [single] });
+    editor.open(root, (await service.openReadOnly(root)).project);
+    const sessionId = randomUUID();
+    const run = (command: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 10_000, sessionId,
+      command: { ...command, session: { sessionId, projectId: created.project.id, instanceId: editor.getProjectInstanceId() },
+        expectedRevision: editor.getSnapshot()!.revision },
+    }), () => false);
+    const before = editor.getSnapshot()!;
+    const base = { shotId: shot.id, startMs: 0, endMs: 250 };
+    const camera = { ...base, title: '独立机位', layerIds: [], kinds: ['camera'] };
+    const plan = run({ name: 'recipe.ensemble.extract.plan', ...camera });
+    if (!plan.ok) throw new Error(plan.message);
+    expect(plan.data.ensemble).toMatchObject({ roles: [], steps: [{ kind: 'camera-key' }] });
+    expect(editor.getSnapshot()).toBe(before);
+    const saved = run({ name: 'recipe.ensemble.extract.apply', ...camera });
+    if (!saved.ok) throw new Error(saved.message);
+    const pause = run({ name: 'recipe.ensemble.extract.apply', ...base, title: '单人停顿', layerIds: [IDS.layerChar], kinds: ['pause'] });
+    if (!pause.ok) throw new Error(pause.message);
+    expect(pause.data.ensemble).toMatchObject({ roles: [{ id: 'actor-1', kind: 'actor' }], steps: [{ kind: 'pause' }] });
+    expect(run({ name: 'recipe.ensemble.extract.plan', ...base, title: '不允许的交接', layerIds: [IDS.layerChar], kinds: ['prop'] }))
+      .toMatchObject({ ok: false });
+    expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+    const withRecipe = editor.getSnapshot()!.project;
+    const exported = packLibraryResource(withRecipe, { kind: 'action-recipe', id: saved.data.recipeId as string }, randomUUID(), new Date().toISOString());
+    expect(exported.assets).toEqual([]);
+    expect(exported.characters).toEqual([]);
+    const selections = [{ kind: 'action-recipe' as const, id: exported.actionRecipes![0]!.id }];
+    const closure = collectProjectResourceClosure(exported, selections);
+    expect(closure.issues).toEqual([]);
+    const imported = buildImportedProjectCandidate({ sourceProject: exported, targetProject: withRecipe, closure, selections,
+      plannedAssets: [], createId: randomUUID, updatedAtIso: new Date().toISOString() });
+    const installed = installNativeLibraryDefinition(withRecipe, imported, 'action-recipe', selections[0]!,
+      { entryId: randomUUID(), versionId: randomUUID(), mode: 'independent' }, exported);
+    editor.updateProject(installed, '导入独立机位');
+    const importedId = installed.libraryInstallations!.at(-1)!.targetId;
+    expect(run({ name: 'recipe.ensemble.apply', run: { shotId: shot.id, recipeId: importedId, startMs: 500, slotBindings: {} } }))
+      .toMatchObject({ ok: true, data: { applied: 1 } });
+    await service.save(root, editor.getSnapshot()!.project);
+    editor.clear();
+    const reopened = (await service.openReadOnly(root)).project;
+    expect(reopened.actionRecipes?.find(recipe => recipe.id === saved.data.recipeId)?.ensemble?.roles).toEqual([]);
+    expect(reopened.actionRecipes?.find(recipe => recipe.id === pause.data.recipeId)?.ensemble?.roles).toHaveLength(1);
+    expect(reopened.shots[0]!.camera?.keys).toEqual([key, { ...key, timeMs: 500 }]);
+    expect(reopened.shots[0]!.layers).toEqual(single.layers);
+  } finally {
+    editor.clear();
+    await rm(folder, { recursive: true, force: true });
+  }
+});

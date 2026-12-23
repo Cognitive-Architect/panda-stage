@@ -41,13 +41,25 @@ export interface ExtractEnsembleInput {
   expectedSourceHash?: string;
 }
 
+export function canExtractEnsembleSelection(shot: Project['shots'][number], layerIds: readonly string[],
+    kinds?: readonly ExtractionKind[], hasReference = false): boolean {
+  const actors = shot.layers.filter(layer => layer.source.kind === 'character');
+  const count = actors.filter(layer => layerIds.includes(layer.id)).length;
+  if (count >= 2 && count <= 8) return true;
+  if (hasReference || !kinds?.length || count > 1 || !actors.length) return false;
+  return kinds.every(kind => kind === 'camera' || count === 1 && (kind === 'pose' || kind === 'pause'));
+}
+
 export function planEnsembleExtraction(project: Project, input: ExtractEnsembleInput, createId = () => crypto.randomUUID()) {
   const shot = project.shots.find(row => row.id === input.shotId);
   if (!shot || !Number.isSafeInteger(input.startMs) || !Number.isSafeInteger(input.endMs) ||
       input.startMs < 0 || input.endMs <= input.startMs || input.endMs > shot.durationMs) throw new Error('请选择镜头内的有效表演区间。');
   const selected = new Set(input.layerIds);
-  const actors = shot.layers.filter(layer => layer.source.kind === 'character' && selected.has(layer.id));
-  if (actors.length < 2 || actors.length > 8) throw new Error('请选择两到八个演员图层。');
+  if (!canExtractEnsembleSelection(shot, input.layerIds, input.kinds, !!input.reference))
+    throw new Error('多人表演请选择两到八个演员图层；独立机位可不选演员，独立姿势或停顿请选择一个演员。');
+  const selectedActors = shot.layers.filter(layer => layer.source.kind === 'character' && selected.has(layer.id));
+  const independentCamera = selectedActors.length < 2 && input.kinds?.every(kind => kind === 'camera');
+  const actors = independentCamera ? [] : selectedActors;
   const within = (time: number) => time >= input.startMs && time < input.endMs;
   const overlaps = (start: number, end: number) => start === end ? within(start) : end > input.startMs && start < input.endMs;
   const omissions: Omission[] = [];
@@ -58,7 +70,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   const wants = (kind: ExtractionKind) => input.kinds?.includes(kind) ??
     (kind !== 'camera' && kind !== 'pose' && kind !== 'pause');
   const startPose = evaluateShotAtTime(shot, input.startMs, project);
-  const origin = applyPointForRole(startPose.layers, actors[0]!) ?? { x: 0, y: 0 };
+  const origin = actors[0] ? applyPointForRole(startPose.layers, actors[0]) : { x: 0, y: 0 };
   const actorSlot = new Map(actors.map((row, i) => [row.id, `actor-${i + 1}`]));
   const warnings: string[] = [];
   const propCandidates = shot.layers.filter(layer => layer.source.kind !== 'character' && layer.source.kind !== 'control' &&
@@ -144,7 +156,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
       if (!within(key.timeMs)) continue;
       const { timeMs, dialogueAnchorId, ...editable } = key;
       void dialogueAnchorId;
-      captured.push({ ...timeArgs(actorSlot.get(actors[0]!.id)!, timeMs, piece('camera-key', shot.id, timeMs)),
+      captured.push({ ...timeArgs(actors[0] ? actorSlot.get(actors[0].id)! : 'camera', timeMs, piece('camera-key', shot.id, timeMs)),
         kind: 'camera-key', key: editable, sourceWidth: project.width, sourceHeight: project.height });
     }
   }

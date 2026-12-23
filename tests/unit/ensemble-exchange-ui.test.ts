@@ -90,7 +90,8 @@ it('retains the saved partial receipt when cancelling an independent camera cont
   })));
   try {
     await render();
-    for (const actor of actors) await clickLabel(actor.name);
+    const disabled = [...host.querySelectorAll('button')].find(row => row.textContent === '预览提取')!;
+    expect(disabled.disabled).toBe(true);
     await clickLabel('只选可搬用的步骤类型');
     await clickLabel('独立机位键');
     await clickButton('预览提取');
@@ -119,6 +120,7 @@ it('retains the saved partial receipt when cancelling an independent camera cont
     await clickButton('保存为可发布配方');
     await render();
     const tail = editorProjectStore.getSnapshot()!.project.actionRecipes!.at(-1)!;
+    expect(tail.ensemble!.roles).toEqual([]);
     expect(tail.ensemble!.steps).toMatchObject([{ kind: 'camera-key' }]);
     await act(async () => { editorProjectStore.editProject(p => deleteActionRecipe(p, tail.id), '删除配方'); });
     await render();

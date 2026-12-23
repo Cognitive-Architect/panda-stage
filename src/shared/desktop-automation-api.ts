@@ -1031,7 +1031,7 @@ const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial
   ]) });
 const EnsembleExtractPage = z.strictObject({ offset: z.int().positive(), sourceHash: z.string().regex(/^[a-f0-9]{64}$/u) });
 const EnsembleExtractSelection = { ...Scene, expectedRevision: TimeMsSchema,
-    shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).min(2).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
+    shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
     startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional(), kinds: z.array(z.enum(['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop', 'pose', 'pause', 'camera'])).min(1).max(11)
       .refine(items => new Set(items).size === items.length, 'Use unique extraction kinds.').optional(),
     continuation: EnsembleExtractPage.optional(),

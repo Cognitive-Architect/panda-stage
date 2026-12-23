@@ -474,6 +474,12 @@ it('extracts the source body pose as independently editable native keys on a com
   const lockedSource = ProjectSchema.parse({ ...source, shots: source.shots.map(shot => ({ ...shot,
     layers: shot.layers.map(layer => layer.id === fixture.layerId ? { ...layer, locked: true } : layer),
   })) });
+  const single = extractEnsembleRecipe(lockedSource, { ...input, layerIds: [fixture.layerId] });
+  expect(single.ensemble.roles).toHaveLength(1);
+  expect(single.ensemble.steps).toMatchObject([{ kind: 'pose', slot: 'actor-1' }]);
+  const singleReplay = applyEnsembleRecipe(single.project, { shotId: fixture.shotId, recipeId: single.recipeId,
+    startMs: 1000, slotBindings: { 'actor-1': destination.layer.id } });
+  expect(singleReplay.applied).toBe(1);
   const extracted = extractEnsembleRecipe(lockedSource, input);
   expect(extracted.ensemble.steps.map(step => step.kind)).toEqual(['pose', 'pose']);
   expect(extracted.project.characters).toEqual(source.characters);
@@ -487,4 +493,40 @@ it('extracts the source body pose as independently editable native keys on a com
   const copied = trial.project.shots[0]!.layers.find(row => row.id === destination.layer.id)!;
   expect(copied.shotMotion!.tracks.some(track => track.target.kind === 'character-part' && track.target.partId === partId &&
     track.property === 'transform.rotationDeg' && track.keys.some(key => key.timeMs === 1000 && Math.abs(key.value - 24) < 1e-6))).toBe(true);
+});
+
+it('extracts independently authored camera and actor posture on a single-actor source without expanding interaction or empty recipes', () => {
+  const { registered } = setup();
+  const sample = registered.shots[0]!;
+  const camera = { mode: 'manual' as const, keys: [{ timeMs: 0, centerX: 520, centerY: 300, zoom: 1.8,
+    rotationDeg: 0, interpolationToNext: 'linear' as const }] };
+  const source = ProjectSchema.parse({ ...registered, shots: [{ ...sample, layers: sample.layers.filter(layer =>
+    layer.source.kind !== 'character' || layer.id === IDS.layerChar), camera, timelineEvents: [], dialogues: [], audioClips: [] }] });
+  const base = { name: '独立素材', shotId: sample.id, startMs: 0, endMs: 250 };
+  const extracted = extractEnsembleRecipe(source, { ...base, layerIds: [], kinds: ['camera'] });
+  expect(extracted.ensemble.roles).toEqual([]);
+  expect(extracted.ensemble.steps).toMatchObject([{ kind: 'camera-key', slot: 'camera' }]);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(extracted.project)));
+  const target = { ...reopened.shots[0]!, camera: undefined };
+  const replay = applyEnsembleRecipe({ ...reopened, shots: [target] }, { shotId: sample.id, recipeId: extracted.recipeId, startMs: 500, slotBindings: {} });
+  expect(replay.applied).toBe(1);
+  expect(replay.project.shots[0]!.camera?.keys).toEqual(camera.keys.map(key => ({ ...key, timeMs: 500 })));
+  expect(replay.project.shots[0]!.layers).toEqual(target.layers);
+  const pause = extractEnsembleRecipe(source, { ...base, layerIds: [IDS.layerChar], kinds: ['pause'] });
+  expect(pause.ensemble.roles).toMatchObject([{ id: 'actor-1', kind: 'actor' }]);
+  expect(pause.ensemble.steps).toMatchObject([{ kind: 'pause', slot: 'actor-1' }]);
+  expect(EnsembleRecipeSchema.safeParse({ ...pause.ensemble, steps: [{ id: randomUUID(), slot: 'actor-1',
+    offsetMs: 0, kind: 'preset', presetId: 'move-to', durationMs: 42, relativeTarget: { x: 0, y: 0 } }] }).success).toBe(false);
+  expect(EnsembleRecipeSchema.safeParse({ ...extracted.ensemble, steps: [] }).success).toBe(false);
+  expect(planEnsembleExtraction(source, { ...base, layerIds: [IDS.layerChar], kinds: ['camera'] }).ensemble.roles).toEqual([]);
+  expect(() => planEnsembleExtraction({ ...source, shots: [{ ...source.shots[0]!, layers: [] }] },
+    { ...base, layerIds: [], kinds: ['camera'] })).toThrow();
+
+  for (const layerIds of [[], [IDS.layerChar]]) {
+    expect(() => planEnsembleExtraction(source, { ...base, layerIds })).toThrow();
+    expect(() => planEnsembleExtraction(source, { ...base, layerIds, kinds: ['prop'] })).toThrow();
+  }
+  expect(() => planEnsembleExtraction(source, { ...base, layerIds: [], kinds: ['pause'] })).toThrow();
+  expect(() => planEnsembleExtraction({ ...source, shots: [{ ...source.shots[0]!, camera: undefined }] },
+    { ...base, layerIds: [], kinds: ['camera'] })).toThrow('没有可提取并保存的步骤');
 });

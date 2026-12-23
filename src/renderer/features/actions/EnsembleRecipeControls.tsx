@@ -3,7 +3,7 @@ import { EnsembleRhythmControl } from './EnsembleRhythmControl';
 import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
 import type { EnsembleExchangeRun } from '../../../domain/models/ensembleExchange';
 import { EnsembleReferenceEvidence, EnsembleReferencePanel, prepareEnsembleReferenceDraft, type EnsembleReferenceDraft } from './EnsembleReferencePanel';
-import { EnsembleExtractionKinds, extractEnsembleRecipe, planEnsembleExtraction, type ExtractEnsembleInput } from '../../../domain/actions/extract-ensemble-recipe';
+import { canExtractEnsembleSelection, EnsembleExtractionKinds, extractEnsembleRecipe, planEnsembleExtraction, type ExtractEnsembleInput } from '../../../domain/actions/extract-ensemble-recipe';
 import { useState } from 'react';
 import { actionRecipeBindingOptions, saveActionRecipe } from '../../../domain/actions/action-recipe';
 import { applyEnsembleRecipe } from '../../../domain/actions/ensemble-recipe';
@@ -113,7 +113,7 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
         }}/>{{ action: '角色动作', expression: '表情', preset: '位移与内建动作', mouth: '口型',
           dialogue: '对白文字', sound: '选中的声音', effect: '特效', prop: '道具交接',
           pose: '身体姿势（起点帧）', pause: '停顿（选中时段）', camera: '独立机位键' }[kind]}</label>)}
-      <Button type="submit" disabled={picked.length < 2 || !name.trim() || selectParts && !kinds.length}>预览提取</Button>
+      <Button type="submit" disabled={!canExtractEnsembleSelection(shot, picked, selectParts ? kinds : undefined, !!reference) || !name.trim() || selectParts && !kinds.length}>预览提取</Button>
       {report && <>
         <Button variant="secondary" type="button" onClick={cancelPreview}>取消预览</Button>
         <Button type="button" disabled={pageSaved} onClick={() => action(true)}>保存为可发布配方</Button>
