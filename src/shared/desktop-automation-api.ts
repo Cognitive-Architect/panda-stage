@@ -1178,10 +1178,16 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   effectAudioTimingStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('review.occlusion.check'), ...GuardedScene,
     occluderLayerId: z.uuid(),
+    subjectLayerId: z.uuid().optional(),
     eyeRegion: z.strictObject({ x: z.number().finite(), y: z.number().finite(), width: z.number().positive().finite(), height: z.number().positive().finite() }),
     firstFrame: z.number().int().nonnegative(), lastFrame: z.number().int().nonnegative(),
     compareTakeId: z.uuid().optional(),
-    ignoredFrames: z.array(z.number().int().nonnegative()).max(500).optional() }),
+    opaqueBoundsByAssetId: z.record(z.uuid(), z.strictObject({
+      x: z.number().min(0).max(1), y: z.number().min(0).max(1),
+      width: z.number().min(0).max(1), height: z.number().min(0).max(1),
+    })).optional(),
+    ignoredFrames: z.array(z.number().int().nonnegative()).max(500).optional() })
+    .refine(row => row.lastFrame >= row.firstFrame, '结束帧不能早于起始帧。'),
   z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape, preview: z.enum(['original','candidate']).optional() }),
   z.strictObject({ name: z.literal('editorial.cue-retime.apply'), ...EditorialCueRetimeShape }),
   z.strictObject({ name: z.literal('editorial.cue-retime.withdraw'), ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), confirm: z.literal(true) }),

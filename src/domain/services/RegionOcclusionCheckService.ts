@@ -1,4 +1,5 @@
 import { projectAffinePoint } from '../../shared/affine-matrix';
+import { resolveShotCoverageMasks } from '../coverage-mask';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { resolveVisualWorldMatrix } from '../layout/layerAlignDistribute';
 import type { Project } from '../models/project';
@@ -25,6 +26,8 @@ export interface NormalizedOpaqueBounds {
 export interface RegionOcclusionCheckInput {
   shotId: string;
   occluderLayerId: string;
+  /** Optional subject/character layer whose eyes are being checked; if provided, occluder behind subject is not flagged. */
+  subjectLayerId?: string;
   eyeRegion: StageRect;
   firstFrame: number;
   lastFrame: number;
@@ -91,27 +94,31 @@ function isMoreObvious(candidate: OcclusionFrameFinding, current: OcclusionFrame
 }
 
 function groupConsecutiveFrames(frames: readonly OcclusionFrameFinding[]): OcclusionRange[] {
-  const ranges: OcclusionRange[] = [];
+  const ranges: { range: OcclusionRange; peak: OcclusionFrameFinding }[] = [];
   for (const item of frames) {
     const prev = ranges.at(-1);
-    if (prev && item.frame === prev.lastFrame + 1) {
-      prev.lastFrame = item.frame;
-      if (item.overlapRatio > prev.peakOverlapRatio) {
-        prev.peakFrame = item.frame;
-        prev.peakTimeMs = item.timeMs;
-        prev.peakOverlapRatio = item.overlapRatio;
+    if (prev && item.frame === prev.range.lastFrame + 1) {
+      prev.range.lastFrame = item.frame;
+      if (isMoreObvious(item, prev.peak)) {
+        prev.peak = item;
+        prev.range.peakFrame = item.frame;
+        prev.range.peakTimeMs = item.timeMs;
+        prev.range.peakOverlapRatio = item.overlapRatio;
       }
     } else {
       ranges.push({
-        firstFrame: item.frame,
-        lastFrame: item.frame,
-        peakFrame: item.frame,
-        peakTimeMs: item.timeMs,
-        peakOverlapRatio: item.overlapRatio,
+        peak: item,
+        range: {
+          firstFrame: item.frame,
+          lastFrame: item.frame,
+          peakFrame: item.frame,
+          peakTimeMs: item.timeMs,
+          peakOverlapRatio: item.overlapRatio,
+        },
       });
     }
   }
-  return ranges;
+  return ranges.map(entry => entry.range);
 }
 
 function groupUnverified(entries: readonly { frame: number; reason: string }[]): UnverifiedRange[] {
@@ -132,23 +139,28 @@ function evaluateShotOcclusion(
   shot: Shot,
   input: RegionOcclusionCheckInput,
 ): SingleVersionOcclusionReport {
-  const { occluderLayerId, eyeRegion, firstFrame, lastFrame } = input;
+  const { occluderLayerId, subjectLayerId, eyeRegion, firstFrame, lastFrame } = input;
   const occluder = shot.layers.find(layer => layer.id === occluderLayerId);
+  const subject = subjectLayerId ? shot.layers.find(layer => layer.id === subjectLayerId) : undefined;
+  const masks = resolveShotCoverageMasks(shot);
   const checkDigest = stableReceiptJson({
+    fps: project.fps,
     shotId: shot.id,
     durationMs: shot.durationMs,
     camera: shot.camera,
-    occluder,
+    layers: shot.layers,
+    timelineEvents: shot.timelineEvents,
     eyeRegion,
     firstFrame,
     lastFrame,
+    opaqueBoundsByAssetId: input.opaqueBoundsByAssetId,
     ignoredFrames: [...(input.ignoredFrames ?? [])].sort((a, b) => a - b),
   });
 
   const ignoredSet = new Set(input.ignoredFrames ?? []);
   const eyeArea = eyeRegion.width * eyeRegion.height;
 
-  // Complex camera or unsupported deformers cannot be reliably judged from flat layer bounds;
+  // Complex camera, masks, depth, or unsupported deformers cannot be reliably judged from flat layer bounds;
   // mark the entire window unverified and return to the real rendered frame rather than reporting passed.
   const globalUnverifiedReason = !occluder
     ? '找不到指定的遮挡图层，请回到真实画面核对。'
@@ -156,8 +168,8 @@ function evaluateShotOcclusion(
       ? '镜头存在复杂机位变换，暂以真实画面为准，未自动判定通过。'
       : shot.sharedSceneLink
         ? '共享布景镜头需回到真实画面复核。'
-        : occluder.pinWarp
-          ? '遮挡物存在网格变形，需回到真实画面复核。'
+        : occluder.pinWarp || occluder.effectStack?.length || occluder.depth || masks.maskLayerIdByTarget.has(occluderLayerId)
+          ? '遮挡物存在网格变形、特效栈、景深或遮罩裁剪，需回到真实画面复核。'
           : undefined;
 
   if (globalUnverifiedReason) {
@@ -193,6 +205,7 @@ function evaluateShotOcclusion(
       continue;
     }
     if (!evaluated.visible || evaluated.opacity <= 0) continue;
+    if (subject && occluder && occluder.zIndex < subject.zIndex) continue;
 
     const visual = resolveLayerVisualParts(project, shot, evaluated, timeMs, undefined, { omitTemporalEffects: true });
     if (!visual.parts.length) {
