@@ -1739,3 +1739,52 @@ it('retains the actual selected whole-style A/B despite an unrelated scoped pref
   expect(primary.direction?.preferenceReceipt?.source.rhythm).toBe('current');
   expect(alternate.direction?.preferenceReceipt?.source.rhythm).toBe('current');
 });
+
+it('keeps both selected camera styles under a mode-only current patch and overrides only explicit camera fields', () => {
+  const baseline = buildWf04Project();
+  const project = ProjectSchema.parse({ ...baseline, directorPreferences: {
+    series: { rhythm: { pace: 0.8, reactionMs: 390 }, camera: { mode: 'style', cameraZoom: 1.05, composition: 'wide' } },
+  } });
+  const script = ['镜头：两版同层机位补丁', '时长：6000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你怎么把包裹送来了？', '小师妹：你自己刚才签收了。'].join('\n');
+  const run = (camera: NonNullable<import('../../src/domain/models/directorStyle').DirectorPreferencePatch['camera']>) => {
+    const plan = planScriptPerformance(project, script, { direction: { styleId: 'exaggerated', alternateStyleId: 'restrained',
+      keepTake: true, preferences: { baseStyle: 'selected', current: { camera } } }, bindSpeakerInstances: true });
+    const native = plan.candidateProject!, id = plan.createdShotIds[0]!;
+    return [native.shots.find(shot => shot.id === id)!, directorPreviewProject(native, id, 'alternate')!.shots.find(shot => shot.id === id)!];
+  };
+  const [primary, alternate] = run({ mode: 'style' });
+  expect(primary!.direction?.style).toMatchObject({ cameraZoom: 1.7, composition: 'offset' });
+  expect(alternate!.direction?.style).toMatchObject({ cameraZoom: 1.14, composition: 'wide' });
+  expect(primary!.camera?.keys.some(key => key.zoom === 1.7)).toBe(true);
+  expect(alternate!.camera?.keys.some(key => key.zoom === 1.14)).toBe(true);
+  expect(primary!.direction?.preferenceReceipt?.source.camera).toBe('current');
+  expect(alternate!.direction?.preferenceReceipt?.source.camera).toBe('current');
+  const zoom = run({ mode: 'style', cameraZoom: 1.3 });
+  expect(zoom.map(shot => [shot.direction?.style.cameraZoom, shot.direction?.style.composition])).toEqual([[1.3, 'offset'], [1.3, 'wide']]);
+  expect(zoom.every(shot => shot.camera?.keys.some(key => key.zoom === 1.3))).toBe(true);
+  const composition = run({ mode: 'style', composition: 'speaker' });
+  expect(composition.map(shot => [shot.direction?.style.cameraZoom, shot.direction?.style.composition])).toEqual([[1.7, 'speaker'], [1.14, 'speaker']]);
+});
+
+it('merges temporary episode camera fields with saved episode values before falling through the hierarchy', () => {
+  const baseline = buildWf04Project();
+  const project = ProjectSchema.parse({ ...baseline, directorPreferences: {
+    series: { rhythm: { pace: 0.8, reactionMs: 390 }, camera: { mode: 'style', cameraZoom: 1.05, composition: 'wide' } },
+    episode: { camera: { mode: 'keep-native', cameraZoom: 1.45, composition: 'reaction' } },
+  } });
+  const script = ['镜头：本集补丁', '时长：6000ms', '背景：背景', '出场：师兄、小师妹', '站位：双人对话',
+    '对白：', '师兄：你怎么把包裹送来了？', '小师妹：你自己刚才签收了。'].join('\n');
+  const run = (camera: NonNullable<import('../../src/domain/models/directorStyle').DirectorPreferencePatch['camera']>) => {
+    const plan = planScriptPerformance(project, script, { direction: { styleId: 'restrained',
+      preferences: { baseStyle: 'inherit', episode: { camera } } }, bindSpeakerInstances: true });
+    expect(plan.candidateProject!.shots.slice(0, baseline.shots.length)).toEqual(baseline.shots);
+    return plan.candidateProject!.shots.find(shot => shot.id === plan.createdShotIds[0])!;
+  };
+  const mode = run({ mode: 'style' });
+  expect(mode.direction).toMatchObject({ style: { cameraZoom: 1.45, composition: 'reaction', reactionMs: 390 },
+    preferenceReceipt: { mode: 'style', source: { camera: 'episode', rhythm: 'series' } } });
+  expect(mode.camera?.keys.some(key => key.zoom === 1.45)).toBe(true);
+  expect(run({ mode: 'style', cameraZoom: 1.6 }).direction?.style).toMatchObject({ cameraZoom: 1.6, composition: 'reaction' });
+  expect(run({ mode: 'style', composition: 'offset' }).direction?.style).toMatchObject({ cameraZoom: 1.45, composition: 'offset' });
+});

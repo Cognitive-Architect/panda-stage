@@ -10,6 +10,21 @@ const fromStyle = (style: DirectorStyle): DirectorPreferencePatch => ({
   soundFx: { mode: 'keep-native' }, editing: { tailMs: style.tailMs },
 });
 
+/** Camera is the only sparse preference family. Compose its defined
+ * fields within one priority tier before looking for inherited values. */
+function cameraInTier(...patches: DirectorPreferencePatch['camera'][]): DirectorPreferencePatch['camera'] {
+  let result: DirectorPreferencePatch['camera'];
+  for (const patch of patches) {
+    if (!patch) continue;
+    result = {
+      mode: patch.mode,
+      cameraZoom: patch.cameraZoom ?? result?.cameraZoom,
+      composition: patch.composition ?? result?.composition,
+    };
+  }
+  return result;
+}
+
 export function saveDirectorPreferences(project: Project, scope: 'personal' | 'series' | 'episode', values: DirectorPreferencePatch | null) {
   const saved = DirectorSavedPreferencesSchema.parse({
     ...project.directorPreferences, [scope]: values === null ? undefined : DirectorPreferencePatchSchema.parse(values),
@@ -46,11 +61,12 @@ export function resolveScopedDirectorPreferences(project: Project, direction: Sc
     shotPatch?.[family] !== undefined || patch?.episode?.[family] !== undefined ||
     family === 'camera' && (shotChoice || choices?.episode) ? [] :
       [[family, selectedBase[family]]])) as DirectorPreferencePatch;
-  const current = { ...selectedDefaults, ...patch?.current, ...(one && { camera: { ...selectedDefaults.camera, ...patch?.current?.camera, mode: one.mode } }) };
-  const shot = { ...shotPatch, ...(shotChoice && { camera: { ...shotPatch?.camera, mode: shotChoice.mode } }) };
+  const current = { ...selectedDefaults, ...patch?.current,
+    camera: cameraInTier(selectedDefaults.camera, patch?.current?.camera, one && { mode: one.mode }) };
+  const shot = { ...shotPatch, camera: cameraInTier(shotPatch?.camera, shotChoice && { mode: shotChoice.mode }) };
   const episode = { ...episodeStyle, ...stored?.episode, ...patch?.episode,
-    ...(choices?.episode && { camera: { ...episodeStyle?.camera, ...stored?.episode?.camera, ...patch?.episode?.camera, mode: choices.episode } }) };
-  const series = { ...seriesStyle, ...stored?.series };
+    camera: cameraInTier(episodeStyle?.camera, stored?.episode?.camera, patch?.episode?.camera, choices?.episode && { mode: choices.episode }) };
+  const series = { ...seriesStyle, ...stored?.series, camera: cameraInTier(seriesStyle?.camera, stored?.series?.camera) };
   const ignored = [...new Set(patch?.ignore?.find(row => row.block === block)?.families ?? [])];
   const tiers: [Scope, DirectorPreferencePatch][] = [
     ['current', current], ['shot', shot], ['episode', episode], ['series', series],
