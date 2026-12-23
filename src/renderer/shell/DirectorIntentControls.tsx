@@ -15,8 +15,8 @@ type InputRow = { actionId: string; purpose: string; concealment: string; delay:
 const blank: InputRow = { actionId: '', purpose: '', concealment: '', delay: 0, reveal: 0, intensity: 1,
   microKind: 'keep', microEvent: '', propLayerId: '', propAssetId: '' };
 
-export function DirectorIntentControls({ shot, characters, assets, revision, blocked, dispatch }: {
-  shot: Shot; characters: Project['characters']; assets: Project['assets']; revision: number; blocked: boolean;
+export function DirectorIntentControls({ shot, characters, assets, directorStyles, revision, blocked, dispatch }: {
+  shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; revision: number; blocked: boolean;
   dispatch: (task: (run: (action: Action) => Promise<Record<string, unknown>>) => Promise<void>) => void;
 }) {
   const [selectedEvent, setEvent] = useState('');
@@ -24,6 +24,7 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
   const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera'>('intent');
   const [cameraTime, setCameraTime] = useState('');
   const [inheritedZoom, setInheritedZoom] = useState('');
+  const [inheritedStyleId, setInheritedStyleId] = useState('');
   const [exceptionZoom, setExceptionZoom] = useState('');
   const [rows, setRows] = useState<Partial<Record<Reading, InputRow>>>({});
   const [start, setStart] = useState('');
@@ -58,7 +59,8 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
   const manualKeys = shot.camera?.mode === 'manual' && !shot.camera.overrides?.length && !shot.sharedSceneLink
     ? shot.camera.keys.filter(row => !row.dialogueAnchorId) : [];
   const pickedKey = manualKeys.find(row => String(row.timeMs) === cameraTime);
-  const zooms = [Number(inheritedZoom), Number(exceptionZoom)];
+  const inheritedStyle = directorStyles?.find(row => row.id === inheritedStyleId);
+  const zooms = [inheritedStyleId ? inheritedStyle?.cameraZoom ?? NaN : Number(inheritedZoom), Number(exceptionZoom)];
   const cameraReady = !!pickedKey && zooms.every(zoom => Number.isFinite(zoom) && zoom >= 0.01 && zoom <= 20 && zoom !== pickedKey.zoom)
     && zooms[0] !== zooms[1];
   return <details><summary>导演意图试演与盲看</summary>
@@ -71,12 +73,18 @@ export function DirectorIntentControls({ shot, characters, assets, revision, blo
           <option value="">选择不带对白锚点的关键帧</option>
           {manualKeys.map(key => <option key={key.timeMs} value={String(key.timeMs)}>{key.timeMs} ms · 原倍率 {key.zoom}</option>)}
         </select></label>
-        <label>继承倍率<input type="number" min="0.01" step="0.05" max="20" value={inheritedZoom} onChange={e => setInheritedZoom(e.target.value)} /></label>
+        <label>继承依据<select value={inheritedStyleId} onChange={e => setInheritedStyleId(e.target.value)}>
+          <option value="">本次手填倍率</option>
+          {directorStyles?.map(row => <option key={row.id} value={row.id}>{row.name} · 倍率 {row.cameraZoom}</option>)}
+        </select></label>
+        {inheritedStyleId ? <p>仅借已保存规则的倍率 {inheritedStyle?.cameraZoom ?? '已不可用'}，不推断其他风格或更改默认。</p> :
+          <label>继承倍率<input type="number" min="0.01" step="0.05" max="20" value={inheritedZoom} onChange={e => setInheritedZoom(e.target.value)} /></label>}
         <label>破例倍率<input type="number" min="0.01" step="0.05" max="20" value={exceptionZoom} onChange={e => setExceptionZoom(e.target.value)} /></label>
         <p>只试这一关键帧的倍率及其相邻插值。台词、声音和表演保持原样。</p>
         <Button disabled={blocked || !cameraReady} onClick={() => dispatch(async run => {
           const data = await run({ kind: 'style-camera-start', expectedRevision: revision, shotId: shot.id,
-            timeMs: Number(cameraTime), inheritedZoom: Number(inheritedZoom), exceptionZoom: Number(exceptionZoom) });
+            timeMs: Number(cameraTime), inheritedZoom: zooms[0]!, exceptionZoom: zooms[1]!,
+            ...(inheritedStyle && { inheritedStyleId: inheritedStyle.id }) });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0);
           setOpened(''); setRest();
         })}>生成机位盲比</Button>

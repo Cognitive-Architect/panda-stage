@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DirectorStyleId } from '../domain/models/directorStyle';
 
 const Id = z.uuid();
 const clock = z.int().nonnegative();
@@ -29,6 +30,9 @@ export const IntentRehearsalStart = z.strictObject({
 export const DirectorStyleCameraStart = z.strictObject({
   kind: z.literal('style-camera-start'), expectedRevision: clock, shotId: Id, timeMs: clock,
   inheritedZoom: z.number().finite().min(0.01).max(20), exceptionZoom: z.number().finite().min(0.01).max(20),
+  // An optional explicitly selected, locally authored rule. The claimed zoom
+  // is checked against its current native value rather than inferred from text.
+  inheritedStyleId: DirectorStyleId.optional(),
 }).refine(input => input.inheritedZoom !== input.exceptionZoom, 'Provide two distinct camera readings.');
 export const IntentRehearsalNote = z.strictObject({
   kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,

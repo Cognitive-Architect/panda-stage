@@ -1,3 +1,4 @@
+import { resolveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { z as Z } from 'zod';
@@ -828,6 +829,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const base = editor.current.project;
       const style = action.kind === 'style-camera-start';
       let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
+      let styleGoal = '机位风格盲比';
       if (style) {
         const shot = base.shots.find(row => row.id === action.shotId);
         const camera = shot?.camera;
@@ -836,6 +838,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             !key || key.dialogueAnchorId || key.zoom === action.inheritedZoom || key.zoom === action.exceptionZoom) {
           return { ok: false, code: 'INVALID_REQUEST', message: '请选择无覆盖及对白锚定的现有手动机位关键帧；原镜、继承和破例的倍率须不同。' };
         }
+        const saved = base.directorStyles?.find(row => row.id === action.inheritedStyleId);
+        const authored = saved && resolveDirectorStyle(base, saved.id) === saved ? saved : undefined;
+        if (action.inheritedStyleId && (!authored || authored.cameraZoom !== action.inheritedZoom)) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '已保存导演规则或原倍率已变化，请重新选定。' };
+        }
+        if (authored) styleGoal = `机位风格盲比 · 已保存规则 ${authored.id} / 倍率 ${authored.cameraZoom} · ${action.timeMs} ms`;
         const trial = (title: string, zoom: number) => {
           const project = editor.edit(base, { name: 'camera.edit', shotId: shot.id, edit: { kind: 'key.set', timeMs: key.timeMs, changes: { zoom } } });
           // Existing native planner can decline unsafe camera edits. Do not
@@ -848,10 +856,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               JSON.stringify(candidate?.camera) !== JSON.stringify(desired)) throw new Error('无法只改当前机位的一个倍率。');
           return { title, project };
         };
-        draft = { trials: [{ title: '自由 · 保留原镜', project: base }, trial('继承 · 本次指定倍率', action.inheritedZoom),
+        draft = { trials: [{ title: '自由 · 保留原镜', project: base }, trial(authored ? `继承 · 已保存规则：${authored.name}`.slice(0, 120) : '继承 · 本次指定倍率', authored?.cameraZoom ?? action.inheritedZoom),
           trial('破例 · 本次指定倍率', action.exceptionZoom)], skipped: [] };
       } else draft = planDirectorIntentTrials(base, action);
-      const set: Set = { id: crypto.randomUUID(), goal: style ? '机位风格盲比' : '导演意图排练', base, revision: editor.current.revision,
+      const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
           ...(style ? { mode: 'style-camera' as const } : {}), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };

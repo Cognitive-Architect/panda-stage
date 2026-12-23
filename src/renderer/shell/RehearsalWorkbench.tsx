@@ -637,7 +637,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   return <><dialog ref={dialog} className="rehearsal-workbench" aria-labelledby="rehearsal-workbench-title"
     onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
-    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets} revision={revision}
+    <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets}
+      directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
     <ComicBeatControls key={shot.id} shot={shot} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;
