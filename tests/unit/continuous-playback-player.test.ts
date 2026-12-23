@@ -13,6 +13,16 @@ type FakeAudio = HTMLAudioElement & {
   resolvePlay: () => void;
 };
 
+const waitMicrotasks = async (ready: () => boolean, maxTurns = 200) => {
+  for (let i = 0; i < maxTurns; i++) {
+    if (ready()) return;
+    await Promise.resolve();
+  }
+};
+const flushMicrotasks = async (turns = 64) => {
+  for (let i = 0; i < turns; i++) await Promise.resolve();
+};
+
 function mountPlayer(html: string, options?: { withTail?: boolean }) {
   let tailHandler: ((update: unknown) => void) | undefined;
   let rafId = 1;
@@ -195,6 +205,7 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
     currentTimeWrites,
     loadAllAssignedImages,
     stepRaf,
+    advanceNow: (deltaMs: number) => { nowMs += deltaMs; },
     readMetricsText,
     deliverTail: (update: unknown) => tailHandler?.(update),
     cleanup,
@@ -223,6 +234,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       document.getElementById('play-opening')!.click();
       expect(player.audio.getAttribute('src')).toBe('opening.wav');
       player.audio.triggerMetadata();
+      await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length > 0);
       player.audio.resolvePlay();
       await Promise.resolve();
       expect(player.readMetricsText()).toContain('首声 100 ms');
@@ -262,6 +274,8 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(player.audio.getAttribute('src')).toBe('full.wav');
       expect(player.images[0]?._src).toBe('f0.png');
       play.click();
+      player.loadAllAssignedImages();
+      await flushMicrotasks();
       expect(player.audio.getAttribute('src')).toBe('full.wav');
       player.audio.resolvePlay();
       await Promise.resolve();
@@ -288,6 +302,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       play.click();
       expect(player.audio.load).toHaveBeenCalledTimes(1);
       player.audio.triggerMetadata();
+      await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length > 0);
       player.audio.resolvePlay();
       await Promise.resolve();
       expect(player.readMetricsText()).toContain('首声 100 ms');
@@ -315,6 +330,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       listen.value = 'mute';
       listen.dispatchEvent(new Event('change'));
       expect(player.audio.hasAttribute('src')).toBe(false);
+      await flushMicrotasks();
       player.audio.resolvePlay();
       await Promise.resolve();
       expect(player.audio.dataset.playing).toBeUndefined();
@@ -357,6 +373,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       }
       expect(player.audio.getAttribute('src')).toBe('full.wav');
       player.audio.triggerMetadata();
+      await flushMicrotasks();
       player.audio.resolvePlay();
       await Promise.resolve();
       expect(player.audio.currentTime).toBe(0);
@@ -388,9 +405,11 @@ describe('comparisonHtml playback continuity and isolation', () => {
       const play = document.getElementById('play')!;
       play.click();
       player.audio.triggerMetadata();
+      await flushMicrotasks();
       player.audio.dispatchEvent(new Event('error'));
       player.stepRaf(1300);
       play.click();
+      await flushMicrotasks();
       player.audio.resolvePlay();
       await Promise.resolve();
       expect(player.readMetricsText()).toContain('首声 1400 ms · 尾段备齐 0 ms · 重播 —');
@@ -441,6 +460,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       streamed.loadAllAssignedImages();
       document.getElementById('play-opening')!.click();
       streamed.audio.triggerMetadata();
+      await flushMicrotasks();
       streamed.audio.resolvePlay();
       await Promise.resolve();
       streamed.audio._currentTime = 0.5;
@@ -512,18 +532,19 @@ describe('comparisonHtml playback continuity and isolation', () => {
       const play = document.getElementById('play') as HTMLButtonElement;
       play.click();
       failReplay.audio.triggerMetadata();
+      await flushMicrotasks();
       failReplay.audio.resolvePlay();
       await Promise.resolve();
       failReplay.stepRaf(100); // ends at F1 (2 displayed / 0 skipped)
       const originalPlay = failReplay.audio.play;
       failReplay.audio.play = vi.fn(() => Promise.reject(new Error('decode failed')));
       play.click(); // replay fails!
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
       expect(failReplay.readMetricsText()).toContain('重播 —');
       // Retry succeeds -> pass 1 stats stay preserved in 上轮.
       failReplay.audio.play = originalPlay;
       play.click();
+      await flushMicrotasks();
       failReplay.audio.resolvePlay();
       await Promise.resolve();
       expect(failReplay.readMetricsText()).toContain('上轮 实显 2 帧 · 跳 0 帧');
@@ -539,6 +560,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       const direction = document.getElementById('direction') as HTMLSelectElement;
       play.click();
       stalledDir.audio.triggerMetadata();
+      await flushMicrotasks();
       stalledDir.audio.resolvePlay();
       await Promise.resolve();
       stalledDir.audio._currentTime = 0.5;
@@ -636,22 +658,22 @@ describe('comparisonHtml playback continuity and isolation', () => {
       player.loadAllAssignedImages();
       const play = document.getElementById('play') as HTMLButtonElement;
       const drawsBefore = player.drawImage.mock.calls.length;
-      play.click(); // eagerly warms bounded window while audio metadata is pending!
+      play.click(); // serially queues bounded window and waits for opening decode before audio.play()
       const assignedOnPlay = player.images.filter(img => img._src !== null).length;
       expect(assignedOnPlay).toBeGreaterThan(5);
       expect(assignedOnPlay).toBeLessThanOrEqual(20);
-      expect(player.images.filter(img => img.decodeCalls > 0).length).toBeGreaterThan(5);
+      // Exactly 1 decode is in flight at a time (no concurrent head-of-line blocking).
+      expect(player.images.filter(img => img.decodeCalls > 0).length).toBe(1);
       // play.click() does not redraw the already-painted F0 on either lane,
       // and a background onload must not trigger a redundant redraw either.
       const afterStartDraws = player.drawImage.mock.calls.length;
       expect(afterStartDraws).toBe(drawsBefore);
       expect(drawsBefore).toBe(2);
+      player.loadAllAssignedImages();
+      await flushMicrotasks();
+      expect(player.images.filter(img => img.decodeCalls > 0).length).toBeGreaterThan(5);
       const prefetched = player.images.find(img => img._src === 'f6.png');
       expect(prefetched).toBeDefined();
-      prefetched!.complete = true;
-      prefetched!.naturalWidth = 4;
-      prefetched!.naturalHeight = 4;
-      prefetched!.onload?.();
       expect(player.drawImage.mock.calls.length).toBe(afterStartDraws);
       // Advancing playback releases frames behind the bounded sliding window.
       player.audio.triggerMetadata();
@@ -665,6 +687,262 @@ describe('comparisonHtml playback continuity and isolation', () => {
       expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(20);
     } finally {
       player.cleanup();
+    }
+  });
+
+  it('settles reverse loop wraps and attributes skipped frames to the exact pass', () => {
+    const frames = Array.from({ length: 5 }, (_, i) => ({
+      frameIndex: i, path: `/tmp/out/f${i}.png`, region: null,
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames }]));
+    try {
+      const direction = document.getElementById('direction') as HTMLSelectElement;
+      const loop = document.getElementById('loop') as HTMLInputElement;
+      const seek = document.getElementById('seek') as HTMLInputElement;
+      const play = document.getElementById('play') as HTMLButtonElement;
+      direction.value = 'reverse';
+      direction.dispatchEvent(new Event('change'));
+      loop.checked = true;
+      loop.dispatchEvent(new Event('change'));
+      seek.value = '4';
+      seek.dispatchEvent(new Event('change'));
+      player.loadAllAssignedImages();
+
+      play.click(); // F4 (pass 1)
+      player.loadAllAssignedImages();
+      const frameMs = 1000 / 24;
+      for (const mult of [1, 1, 1, 1, 1, 2, 1, 1]) {
+        player.stepRaf(mult * frameMs + 0.5);
+        player.loadAllAssignedImages();
+      }
+      // Pass 1: 4 -> 3 -> 2 -> 1 -> 0 (5 displayed / 0 skipped).
+      // Pass 2: 4 -> (skip 3) -> 2 -> 1 -> 0 (4 displayed / 1 skipped).
+      const text = player.readMetricsText();
+      expect(text).toContain('实显 4 帧 · 跳 1 帧');
+      expect(text).toContain('上轮 实显 5 帧 · 跳 0 帧');
+    } finally {
+      player.cleanup();
+    }
+  });
+
+  it('splits bounce and reverse slow-refresh skips across the actual loop boundary crossing', () => {
+    const frames = Array.from({ length: 5 }, (_, i) => ({
+      frameIndex: i, path: `/tmp/out/f${i}.png`, region: null,
+    }));
+    const frameMs = 1000 / 24;
+
+    // Bounce: start at F4 (travel = -1, scanOrigin = 4). Visit F4, F3, F2 (never F1/F0).
+    // Slow refresh jumps step 2 (F2 returning) -> step 6 (F2 outgoing in pass 2):
+    //   step 3 (F1): skipped in pass 1 -> pass 1 = 3 displayed / 1 skipped
+    //   step 4 (F0): boundary crossing -> pass 2 starts, F0 skipped in pass 2
+    //   step 5 (F1): skipped in pass 2
+    //   step 6 (F2): displayed in pass 2 -> pass 2 = 1 displayed / 2 skipped
+    const bounce = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames }]));
+    try {
+      const direction = document.getElementById('direction') as HTMLSelectElement;
+      const loop = document.getElementById('loop') as HTMLInputElement;
+      const seek = document.getElementById('seek') as HTMLInputElement;
+      const play = document.getElementById('play') as HTMLButtonElement;
+      direction.value = 'bounce';
+      direction.dispatchEvent(new Event('change'));
+      loop.checked = true;
+      loop.dispatchEvent(new Event('change'));
+      seek.value = '4';
+      seek.dispatchEvent(new Event('change'));
+      bounce.loadAllAssignedImages();
+
+      play.click(); // step 0: F4
+      bounce.loadAllAssignedImages();
+      bounce.stepRaf(frameMs + 0.5); // step 1: F3
+      bounce.loadAllAssignedImages();
+      bounce.stepRaf(frameMs + 0.5); // step 2: F2
+      bounce.loadAllAssignedImages();
+      bounce.stepRaf(4 * frameMs + 0.5); // step 6: F2 (pass 2)
+      bounce.loadAllAssignedImages();
+      const text = bounce.readMetricsText();
+      expect(document.getElementById('frame')!.textContent).toBe('F2');
+      expect(text).toContain('实显 1 帧 · 跳 2 帧');
+      expect(text).toContain('上轮 实显 3 帧 · 跳 1 帧');
+    } finally {
+      bounce.cleanup();
+    }
+
+    // Reverse: start at F4, visit F4, F3, F2 (never F1/F0).
+    // Slow refresh jumps step 2 (F2) -> step 7 (F2 in pass 2):
+    //   steps 3, 4 (F1, F0): skipped in pass 1 -> pass 1 = 3 displayed / 2 skipped
+    //   step 5 (F4): boundary crossing -> pass 2 starts, F4 skipped in pass 2
+    //   step 6 (F3): skipped in pass 2
+    //   step 7 (F2): displayed in pass 2 -> pass 2 = 1 displayed / 2 skipped
+    const rev = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames }]));
+    try {
+      const direction = document.getElementById('direction') as HTMLSelectElement;
+      const loop = document.getElementById('loop') as HTMLInputElement;
+      const seek = document.getElementById('seek') as HTMLInputElement;
+      const play = document.getElementById('play') as HTMLButtonElement;
+      direction.value = 'reverse';
+      direction.dispatchEvent(new Event('change'));
+      loop.checked = true;
+      loop.dispatchEvent(new Event('change'));
+      seek.value = '4';
+      seek.dispatchEvent(new Event('change'));
+      rev.loadAllAssignedImages();
+
+      play.click(); // step 0: F4
+      rev.loadAllAssignedImages();
+      rev.stepRaf(frameMs + 0.5); // step 1: F3
+      rev.loadAllAssignedImages();
+      rev.stepRaf(frameMs + 0.5); // step 2: F2
+      rev.loadAllAssignedImages();
+      rev.stepRaf(5 * frameMs + 0.5); // step 7: F2 (pass 2)
+      rev.loadAllAssignedImages();
+      const text = rev.readMetricsText();
+      expect(document.getElementById('frame')!.textContent).toBe('F2');
+      expect(text).toContain('实显 1 帧 · 跳 2 帧');
+      expect(text).toContain('上轮 实显 3 帧 · 跳 2 帧');
+    } finally {
+      rev.cleanup();
+    }
+  });
+
+  it('defers audio.play until opening pre-decode finishes, reports delayed firstAudibleStartMs, aborts cleanly on pause, retains only repeated-ahead frames while playing, and releases them on stop', async () => {
+    const laneA = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 1].map((asset, frameIndex) => ({
+      frameIndex, path: `/tmp/out/r${asset}.png`, region: null,
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', audioPath: '/tmp/out/a.wav', frames: laneA }]));
+    try {
+      player.loadAllAssignedImages();
+      const play = document.getElementById('play') as HTMLButtonElement;
+      play.click();
+      // Audio metadata loads immediately, while audio.play() waits for opening decode.
+      expect(player.audio.getAttribute('src')).toBe('a.wav');
+      expect(player.audio.play).not.toHaveBeenCalled();
+      expect(document.getElementById('audio-status')!.textContent).toBe('正在预解码开头画面…');
+      // Pausing during opening pre-decode cancels audio startup completely.
+      play.click();
+      await flushMicrotasks();
+      expect(player.audio.play).not.toHaveBeenCalled();
+
+      // Re-starting completes opening pre-decode after 250 ms, honestly delaying firstAudibleStartMs.
+      play.click();
+      player.loadAllAssignedImages();
+      player.advanceNow(250);
+      await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length === 1);
+      expect(player.audio.play).toHaveBeenCalledTimes(1);
+      player.audio.triggerMetadata();
+      player.audio.resolvePlay();
+      await Promise.resolve();
+      expect(player.readMetricsText()).toContain('首声 350 ms');
+      // Advance to F4 (WARM_AHEAD=12 -> window covers F3..F16). r0/r1 recur at F17/F18 (beyond window),
+      // so both stay retained while playing, whereas r2 has no future occurrence and is released.
+      for (let step = 1; step <= 4; step++) {
+        player.audio._currentTime = step / 24;
+        player.stepRaf(1000 / 24 + 1);
+      }
+      expect(player.images.some(img => img._src === 'r0.png')).toBe(true);
+      expect(player.images.some(img => img._src === 'r1.png')).toBe(true);
+      expect(player.images.some(img => img._src === 'r2.png')).toBe(false);
+      // Pausing immediately releases retained repeating frames down to PAUSED_RADIUS (2).
+      play.click();
+      expect(player.images.some(img => img._src === 'r0.png')).toBe(false);
+      expect(player.images.some(img => img._src === 'r1.png')).toBe(false);
+      expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+    } finally {
+      player.cleanup();
+    }
+  });
+
+  it('prioritizes dual-lane differing frames ahead of later shared frames while keeping current frame first, survives sync decode throws, enforces REPEAT_RETAIN_CAP, and falls back on opening pre-decode timeout', async () => {
+    // A) Dual-lane diffSrcs priority order: F0 first, then differing F5 (f5/b5), before shared F1..F4.
+    const laneA = Array.from({ length: 20 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/s${i}.png`, region: null }));
+    const laneB = Array.from({ length: 20 }, (_, i) => ({ frameIndex: i, path: i === 5 ? '/tmp/out/b5.png' : `/tmp/out/s${i}.png`, region: null }));
+    const diffOrder: string[] = [];
+    const dual = mountPlayer(comparisonHtml('/tmp/out', 24, [
+      { label: '原版', frames: laneA },
+      { label: '候选', frames: laneB },
+    ]));
+    try {
+      const proto = Object.getPrototypeOf(dual.images[0]!);
+      const origDecode = proto.decode;
+      proto.decode = function (this: { _src: string | null }) {
+        if (this._src) diffOrder.push(this._src);
+        return origDecode.call(this);
+      };
+      dual.loadAllAssignedImages();
+      document.getElementById('play')!.click();
+      dual.loadAllAssignedImages();
+      await flushMicrotasks();
+      expect(diffOrder[0]).toBe('s0.png');
+      const idxB5 = diffOrder.indexOf('b5.png');
+      const idxS5 = diffOrder.indexOf('s5.png');
+      const idxS1 = diffOrder.indexOf('s1.png');
+      expect(idxB5).toBeGreaterThan(0);
+      expect(idxS5).toBeGreaterThan(0);
+      expect(idxB5).toBeLessThan(idxS1);
+      expect(idxS5).toBeLessThan(idxS1);
+    } finally {
+      dual.cleanup();
+    }
+
+    // B) Sync decode() throw does not wedge the queue; next frame decodes cleanly.
+    const throwFrames = Array.from({ length: 4 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/t${i}.png`, region: null }));
+    const throwing = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames: throwFrames }]));
+    try {
+      let threw = false;
+      const proto = Object.getPrototypeOf(throwing.images[0]!);
+      const orig = proto.decode;
+      proto.decode = function (this: { _src: string | null }) {
+        if (this._src === 't0.png' && !threw) { threw = true; throw new Error('boom'); }
+        return orig.call(this);
+      };
+      throwing.loadAllAssignedImages();
+      document.getElementById('play')!.click();
+      throwing.loadAllAssignedImages();
+      await flushMicrotasks();
+      expect(threw).toBe(true);
+      expect(throwing.images.some(img => img._src === 't1.png' && img.decodeCalls > 0)).toBe(true);
+    } finally {
+      throwing.cleanup();
+    }
+
+    // C) Opening pre-decode timeout (1500 ms) falls back to starting audio instead of hanging forever.
+    vi.useFakeTimers();
+    try {
+      const stalledFrames = Array.from({ length: 4 }, (_, i) => ({ frameIndex: i, path: `/tmp/out/w${i}.png`, region: null }));
+      const stalled = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', audioPath: '/tmp/out/a.wav', frames: stalledFrames }]));
+      try {
+        const proto = Object.getPrototypeOf(stalled.images[0]!);
+        proto.decode = () => new Promise<void>(() => { /* intentionally stalled */ });
+        stalled.loadAllAssignedImages();
+        document.getElementById('play')!.click();
+        expect(stalled.audio.play).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(stalled.audio.play).toHaveBeenCalledTimes(1);
+      } finally {
+        stalled.cleanup();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // D) REPEAT_RETAIN_CAP (64) bounds retained repeating decoded images while playing.
+    const capFrames = Array.from({ length: 180 }, (_, i) => ({
+      frameIndex: i, path: `/tmp/out/c${i < 90 ? i : i - 90}.png`, region: null,
+    }));
+    const capped = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames: capFrames }]));
+    try {
+      capped.loadAllAssignedImages();
+      document.getElementById('play')!.click();
+      for (let step = 1; step <= 85; step++) {
+        capped.loadAllAssignedImages();
+        await flushMicrotasks(20);
+        capped.stepRaf(1000 / 24 + 1);
+      }
+      // 64 retained repeats + 14 sliding window (KEEP_BEHIND 1 + current 1 + WARM_AHEAD 12) = 78 max.
+      expect(capped.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(78);
+      document.getElementById('play')!.click(); // stop -> immediately shrinks to PAUSED_RADIUS (2)
+      expect(capped.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+    } finally {
+      capped.cleanup();
     }
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { ProjectSchema } from '../../src/domain';
 import {
+  editorialCaptionReuseKey,
   editorialShotPoseProof,
   flatMotionProof,
   flatShotProof,
@@ -278,5 +279,25 @@ describe('editorialShotPoseProof keeps flat proofs strict while isolating comple
       ...shot,
       layers: shot.layers.map(l => l.id === compositeLayerId ? { ...l, source: { kind: 'character', characterId: adaptiveCharId } as typeof l.source } : l),
     })).toBeUndefined();
+  });
+
+  it('distinguishes native subtitles (undefined), empty overrides ([]), and active captions with font session', () => {
+    const native = editorialCaptionReuseKey(undefined, 'font-a');
+    const empty = editorialCaptionReuseKey([], 'font-a');
+    const activeA = editorialCaptionReuseKey([{ id: 'c1', text: '甲', anchorY: 0.9, style: { fontSize: 32 } }], 'font-a');
+    const activeB = editorialCaptionReuseKey([{ id: 'c1', text: '乙', anchorY: 0.9, style: { fontSize: 32 } }], 'font-a');
+    const activeFontB = editorialCaptionReuseKey([{ id: 'c1', text: '甲', anchorY: 0.9, style: { fontSize: 32 } }], 'font-b');
+    const activeStyleB = editorialCaptionReuseKey([{ id: 'c1', text: '甲', anchorY: 0.9, style: { fontSize: 40 } }], 'font-a');
+    const activeAnchorB = editorialCaptionReuseKey([{ id: 'c1', text: '甲', anchorY: 0.5, style: { fontSize: 32 } }], 'font-a');
+
+    expect(native).not.toBe(empty);
+    expect(empty).toBe(editorialCaptionReuseKey([], 'font-b'));
+    expect(activeA).not.toBe(empty);
+    expect(activeA).not.toBe(native);
+    expect(activeA).not.toBe(activeB);
+    expect(activeA).not.toBe(activeFontB);
+    expect(activeA).not.toBe(activeStyleB);
+    expect(activeA).not.toBe(activeAnchorB);
+    expect(activeA).toBe(editorialCaptionReuseKey([{ id: 'c1', text: '甲', anchorY: 0.9, style: { fontSize: 32 } }], 'font-a'));
   });
 });

@@ -137,7 +137,9 @@ if(referenceSection){
   referenceSection.append(title,referenceCanvas,referenceStatus);lanes.append(referenceSection);
 }
 const imagePool=new Map(), activeSrcs=new Set(), boundarySrcs=new Set();
-const WARM_AHEAD=8, KEEP_BEHIND=1, PAUSED_RADIUS=2;
+const WARM_AHEAD=12, KEEP_BEHIND=1, PAUSED_RADIUS=2, REPEAT_RETAIN_CAP=64, OPENING_PREDECODE=12, OPENING_PREDECODE_TIMEOUT_MS=1500;
+let inflightDecodes=0, decodeQueue=[], openingWaiter=null;
+function notifyOpeningWaiter(){if(openingWaiter)openingWaiter();}
 function rowAtPosition(column,position){
   const mapped=alignedView()?column.alignment?.alignedFrames[position]:null;
   return mapped?column.frames.find(row=>row.frameIndex===mapped.frameIndex):column.frames[position];
@@ -150,14 +152,18 @@ function bindSharedImageHandlers(entry){
   const image=entry.image, gen=entry.gen;
   image.onload=()=>{
     if(entry.gen!==gen)return;
-    if(!image.naturalWidth||!image.naturalHeight){entry.failed=true;entry.warming=false;onSharedImageReady(entry.src);return;}
-    if(typeof image.decode!=='function'){entry.decoded=true;entry.warming=false;}
-    else if(playing&&!entry.decoded&&!entry.warming)warmSharedImage(entry);
+    if(!image.naturalWidth||!image.naturalHeight){entry.failed=true;entry.warming=false;notifyOpeningWaiter();onSharedImageReady(entry.src);return;}
+    if(typeof image.decode!=='function'){entry.decoded=true;entry.warming=false;notifyOpeningWaiter();}
+    else if(playing&&!entry.decoded&&!entry.warming&&!entry.failed&&!decodeQueue.includes(entry)){
+      const isCurrent=columns.some(col=>rowAtPosition(col,index)?.entry===entry);
+      if(isCurrent)decodeQueue.unshift(entry);else decodeQueue.push(entry);
+      pumpDecodeQueue();
+    }
     onSharedImageReady(entry.src);
   };
   image.onerror=()=>{
     if(entry.gen!==gen)return;
-    entry.failed=true;entry.decoded=false;entry.warming=false;onSharedImageReady(entry.src);
+    entry.failed=true;entry.decoded=false;entry.warming=false;notifyOpeningWaiter();onSharedImageReady(entry.src);
   };
 }
 function getSharedImage(src){
@@ -192,23 +198,110 @@ function adoptSharedImage(src,image){
   if(typeof image.decode!=='function'&&image.complete&&image.naturalWidth>0)entry.decoded=true;
   return entry;
 }
-function warmSharedImage(entry){
-  if(!entry||entry.decoded||entry.warming||entry.failed)return;
-  if(!entry.image.hasAttribute('src')){entry.gen++;bindSharedImageHandlers(entry);entry.image.src=entry.src;}
-  if(typeof entry.image.decode!=='function')return;
-  const gen=entry.gen;
-  entry.warming=true;
-  entry.image.decode().then(()=>{
-    if(entry.gen!==gen)return;
-    entry.warming=false;
-    if(entry.image.complete&&entry.image.naturalWidth>0){
-      entry.decoded=true;
-      onSharedImageReady(entry.src);
+function pumpDecodeQueue(){
+  if(!playing){decodeQueue.length=0;return;}
+  while(inflightDecodes<1&&decodeQueue.length>0){
+    const entry=decodeQueue.shift();
+    if(!entry||entry.decoded||entry.warming||entry.failed||!activeSrcs.has(entry.src))continue;
+    if(!entry.image.hasAttribute('src')){entry.gen++;bindSharedImageHandlers(entry);entry.image.src=entry.src;}
+    if(typeof entry.image.decode!=='function'){
+      if(entry.image.complete&&entry.image.naturalWidth>0)entry.decoded=true;
+      notifyOpeningWaiter();
+      continue;
     }
-  },()=>{
-    if(entry.gen!==gen)return;
-    entry.warming=false;
-    entry.failed=true;
+    const gen=entry.gen;
+    entry.warming=true;
+    inflightDecodes++;
+    let promise;
+    try{
+      promise=entry.image.decode();
+    }catch{
+      inflightDecodes--;
+      entry.warming=false;
+      entry.failed=true;
+      notifyOpeningWaiter();
+      continue;
+    }
+    promise.then(()=>{
+      inflightDecodes--;
+      if(entry.gen===gen){
+        entry.warming=false;
+        if(entry.image.complete){
+          if(entry.image.naturalWidth>0){
+            entry.decoded=true;
+            onSharedImageReady(entry.src);
+          }else{
+            entry.failed=true;
+          }
+        }
+        notifyOpeningWaiter();
+      }
+      pumpDecodeQueue();
+    },()=>{
+      inflightDecodes--;
+      if(entry.gen===gen){
+        entry.warming=false;
+        entry.failed=true;
+        notifyOpeningWaiter();
+      }
+      pumpDecodeQueue();
+    });
+  }
+}
+function retainRepeatingSrcs(colPositions,backwards){
+  if(!playing||alignedView())return;
+  const step=backwards?-1:1;
+  const maxFrames=Math.max(0,...columns.map(col=>col.frames.length));
+  let retained=0;
+  // Walk by distance across all lanes so column 0 cannot starve column 1 of slots.
+  for(let off=WARM_AHEAD+1;off<maxFrames;off++){
+    for(const [c,column] of columns.entries()){
+      const cur=colPositions[c];
+      if(cur<0)continue;
+      const minP=loop.checked?loopStart:0;
+      const maxP=loop.checked?Math.min(column.frames.length-1,loopEnd):column.frames.length-1;
+      const p=cur+off*step;
+      if(p<minP||p>maxP)continue;
+      const src=column.frames[p]?.entry?.src;
+      if(!src||activeSrcs.has(src))continue;
+      const entry=imagePool.get(src);
+      if(entry?.decoded&&entry.image.hasAttribute('src')){
+        activeSrcs.add(src);
+        if(++retained>=REPEAT_RETAIN_CAP)return;
+      }
+    }
+  }
+}
+function predecodeOpeningPromise(epoch){
+  const targets=[], seen=new Set();
+  const upper=loop.checked?Math.min(length-1,loopEnd):length-1;
+  for(let off=0;off<OPENING_PREDECODE;off++){
+    const pos=index+off;
+    if(pos>upper)break;
+    for(const col of columns){
+      const entry=rowAtPosition(col,pos)?.entry;
+      if(entry&&!entry.decoded&&!entry.failed&&typeof entry.image.decode==='function'&&!seen.has(entry.src)){
+        seen.add(entry.src);
+        targets.push(entry);
+      }
+    }
+  }
+  if(!targets.length)return null;
+  return new Promise(resolve=>{
+    let settled=false;
+    const finish=()=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timer);
+      if(openingWaiter===check)openingWaiter=null;
+      resolve();
+    };
+    const check=()=>{
+      if(epoch!==audioEpoch||!playing||targets.every(e=>e.decoded||e.failed))finish();
+    };
+    const timer=setTimeout(finish,OPENING_PREDECODE_TIMEOUT_MS);
+    openingWaiter=check;
+    check();
   });
 }
 function releaseSharedImage(entry){
@@ -462,8 +555,22 @@ function updateWindow(){
       for(let p=wrap.start;p<=wrap.end;p++)if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
     }
   }
+  retainRepeatingSrcs(colPositions,backwards);
   if(playing){
     const step=backwards?-1:1;
+    const diffSrcs=new Set();
+    if(columns.length>1){
+      for(let offset=1;offset<OPENING_PREDECODE;offset++){
+        if(!columns.every((col,c)=>colPositions[c]+offset*step>=0&&colPositions[c]+offset*step<col.frames.length))continue;
+        const firstSrc=columns[0].frames[colPositions[0]+offset*step]?.entry?.src;
+        if(columns.some((col,c)=>c>0&&col.frames[colPositions[c]+offset*step]?.entry?.src!==firstSrc)){
+          for(const [c,col] of columns.entries()){
+            const src=col.frames[colPositions[c]+offset*step]?.entry?.src;
+            if(src)diffSrcs.add(src);
+          }
+        }
+      }
+    }
     for(let offset=0;offset<=WARM_AHEAD;offset++){
       for(const [c,column] of columns.entries()){
         const p=colPositions[c]+offset*step;
@@ -473,6 +580,10 @@ function updateWindow(){
     if(wrap){
       for(let p=wrap.start;p<=wrap.end;p++)for(const column of columns)scheduleWarm(column.frames[p]?.entry);
     }
+    if(diffSrcs.size){
+      const curSrcs=new Set(columns.map((col,c)=>col.frames[colPositions[c]]?.entry?.src).filter(Boolean));
+      warmList.sort((a,b)=>(curSrcs.has(a.src)?0:diffSrcs.has(a.src)?1:2)-(curSrcs.has(b.src)?0:diffSrcs.has(b.src)?1:2));
+    }
   }
   for(const [src,entry] of imagePool){
     if(activeSrcs.has(src)){
@@ -481,7 +592,8 @@ function updateWindow(){
       releaseSharedImage(entry);
     }
   }
-  for(const entry of warmList)warmSharedImage(entry);
+  decodeQueue=warmList;
+  pumpDecodeQueue();
 }
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
@@ -534,6 +646,7 @@ function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
+  notifyOpeningWaiter();
   audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=audio.onloadedmetadata=null;
   audio.pause();
   return epoch;
@@ -574,40 +687,45 @@ function applyAudioPosition(targetTime,rate){
   audio.playbackRate=rate;
   try{audio.currentTime=targetTime;}catch{/* Clamped once metadata arrives. */}
 }
-function beginAudioPlayback(epoch){
+function beginAudioPlayback(epoch,openingReady){
   if(epoch!==audioEpoch||!playing)return;
   const failed=()=>audioFailed(epoch);
   audio.onerror=failed;
-  if(opening&&!preferFullAudio&&index<openingLength)audio.onended=()=>{
-    if(epoch!==audioEpoch||!playing||scheduled!==null)return;
-    startClock(epoch,audio.currentTime*fps);
-  };
-  audio.play().then(()=>{
+  const start=()=>{
     if(epoch!==audioEpoch||!playing)return;
-    const now=performance.now();
-    if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
-    let buffering=false;
-    audio.onwaiting=()=>{
-      if(epoch!==audioEpoch||!playing||buffering)return;
-      buffering=true;
-      beginStall();
-      if(scheduled!==null)cancelAnimationFrame(scheduled);
-      scheduled=null;
-      audioStatus.textContent=audioLoading;
-    };
-    audio.onplaying=()=>{
-      if(epoch!==audioEpoch||!playing||!buffering)return;
-      buffering=false;
-      audioStatus.textContent='';
+    if(opening&&!preferFullAudio&&index<openingLength)audio.onended=()=>{
+      if(epoch!==audioEpoch||!playing||scheduled!==null)return;
       startClock(epoch,audio.currentTime*fps);
-      renderMetrics();
     };
-    audioStatus.textContent='';
-    startClock(epoch);
-    renderMetrics();
-  },failed);
+    audio.play().then(()=>{
+      if(epoch!==audioEpoch||!playing)return;
+      const now=performance.now();
+      if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
+      let buffering=false;
+      audio.onwaiting=()=>{
+        if(epoch!==audioEpoch||!playing||buffering)return;
+        buffering=true;
+        beginStall();
+        if(scheduled!==null)cancelAnimationFrame(scheduled);
+        scheduled=null;
+        audioStatus.textContent=audioLoading;
+      };
+      audio.onplaying=()=>{
+        if(epoch!==audioEpoch||!playing||!buffering)return;
+        buffering=false;
+        audioStatus.textContent='';
+        startClock(epoch,audio.currentTime*fps);
+        renderMetrics();
+      };
+      audioStatus.textContent='';
+      startClock(epoch);
+      renderMetrics();
+    },failed);
+  };
+  if(openingReady)openingReady.then(start);
+  else start();
 }
-function syncAudio(){
+function syncAudio(waitForOpening){
   cancelQueuedPlay();
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
@@ -638,17 +756,19 @@ function syncAudio(){
     };
   }
   if(playing){
-    audioStatus.textContent=audioLoading;
-    beginAudioPlayback(epoch);
+    const openingReady=waitForOpening?predecodeOpeningPromise(epoch):null;
+    audioStatus.textContent=openingReady?'正在预解码开头画面…':audioLoading;
+    beginAudioPlayback(epoch,openingReady);
   }
 }
 function stop(){
   cancelQueuedPlay();
   playing=false;
   pendingReplay=false;
+  decodeQueue.length=0;
   finishStall();
-  if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
-  heldAtFrontier=false;invalidateClock();updatePlayControls();renderMetrics();
+  if(heldAtFrontier||audioStatus.textContent===audioLoading||audioStatus.textContent==='正在预解码开头画面…')audioStatus.textContent='';
+  heldAtFrontier=false;invalidateClock();updateWindow();updatePlayControls();renderMetrics();
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
@@ -683,28 +803,33 @@ function scan(epoch,steps){
   const prevSteps=scanSteps;
   const elapsedSteps=steps-prevSteps;
   scanSteps=steps;
+  const frames=span+1, end=2*span;
   const posAt=step=>{
     if(reverse){
       const raw=start-step;
       if(raw>=lower)return raw;
-      const frames=span+1;
       return upper-((lower-1-raw)%frames);
     }
-    const end=2*span, phase=(scanOrigin+step)%end;
+    const phase=(scanOrigin+step)%end;
     return phase<=span?lower+phase:upper-(phase-span);
   };
-  let next;
-  if(reverse){
-    next=posAt(steps);
-  }else{
-    const end=2*span, phase=(scanOrigin+steps)%end;
-    if(loop.checked&&Math.floor((scanOrigin+steps)/end)>Math.floor((scanOrigin+prevSteps)/end))beginRun();
-    travel=phase<span?1:-1;
-    next=phase<=span?lower+phase:upper-(phase-span);
-  }
+  const wrapsAt=step=>{
+    if(!loop.checked)return false;
+    if(reverse){
+      const raw=start-step;
+      return raw<lower&&((lower-1-raw)%frames)===0;
+    }
+    return (scanOrigin+step)%end===0;
+  };
   if(elapsedSteps>0){
-    if(elapsedSteps>1)for(let step=prevSteps+1;step<steps;step++)markSkippedPosition(posAt(step));
-    index=next;render();
+    const period=reverse?frames:end;
+    const startStep=loop.checked&&elapsedSteps>2*period?steps-2*period+1:prevSteps+1;
+    for(let step=startStep;step<=steps;step++){
+      if(wrapsAt(step))beginRun();
+      if(step<steps)markSkippedPosition(posAt(step));
+    }
+    if(!reverse)travel=((scanOrigin+steps)%end)<span?1:-1;
+    index=posAt(steps);render();
   }
   if(finished){move(lower);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
@@ -813,7 +938,7 @@ function startPlayback(previewOnly){
   }else if(!playedOnce){
     beginRun();
   }
-  playing=true;updatePlayControls();render();syncAudio();
+  playing=true;updatePlayControls();render();syncAudio(true);
 }
 play.onclick=()=>queuedFullPlay?cancelQueuedPlay():startPlayback(false);
 playOpening.onclick=()=>{cancelQueuedPlay();startPlayback(true);};

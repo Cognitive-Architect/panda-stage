@@ -6,7 +6,7 @@ import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/servi
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
 import { localFontSession } from '../services/export-visual-inputs';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
-import { editorialShotPoseProof, flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
+import { editorialCaptionReuseKey, editorialShotPoseProof, flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
@@ -1882,14 +1882,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         for (const index of frameIndexes!) {
           const time = exportFrameTimeMs(index, audition.fps);
           const { shot, transition, occurrenceId, shotLocalTimeMs } = mapProjectTime(audition, time);
-          // ExportRendererApp suppresses shot-level native subtitles whenever
-          // sequenceSubtitleCaptions(audition, time) is defined (including []).
-          if (!shot || transition || sequenceSubtitleCaptions(audition, time) !== undefined) continue;
+          if (!shot || transition) continue;
+          // Encode undefined ("native"), [] ("override-empty"), and active
+          // sequence captions distinctly so gaps reuse while differing subtitle
+          // states never borrow from each other or leak native shot subtitles.
+          const captionKey = editorialCaptionReuseKey(sequenceSubtitleCaptions(audition, time), localFontSession);
           // An isolated edit only installs a temporary take on the selected
           // occurrence. All other appearances retain the same frozen inputs,
           // including complex characters that have no flat motion proof.
           if (editorialOccurrenceId && occurrenceId && occurrenceId !== editorialOccurrenceId) {
-            keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, 'unchanged']));
+            keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, 'unchanged', captionKey]));
             continue;
           }
           if (occurrenceId && dialogueShiftedOccurrences.has(occurrenceId)) continue;
@@ -1918,7 +1920,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
           let key: string | undefined;
           try { key = poses.get(shot)?.(shotLocalTimeMs); } catch { poses.set(shot, undefined); }
-          if (key) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key]));
+          if (key) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key, captionKey]));
         }
         return keys;
       }

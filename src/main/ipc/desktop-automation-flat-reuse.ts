@@ -87,3 +87,17 @@ export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotPr
   ])).digest('hex');
   return { key, assets };
 }
+
+/**
+ * Distinguishes native shot subtitles (`undefined`), explicit empty overrides
+ * (`[]` or inter-cue gaps), and active sequence captions so reuse never
+ * equates `[]` with `undefined` or leaks native shot subtitles across lanes.
+ */
+export function editorialCaptionReuseKey(
+  captions: readonly { id: string; text: string; anchorY?: number; style: unknown }[] | undefined,
+  fontSession: string,
+): string {
+  if (captions === undefined) return 'native';
+  if (captions.length === 0) return 'override-empty';
+  return JSON.stringify(['override', fontSession, captions.map(cue => [cue.id, cue.text, cue.anchorY, cue.style])]);
+}

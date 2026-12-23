@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
-import { ProjectSchema } from '../../src/domain';
+import { evaluatedLayerWorldMatrix, ProjectSchema } from '../../src/domain';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
 import { editorialReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
+import { sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
@@ -886,7 +887,11 @@ it('isolates edits on a pre-pinned occurrence without affecting unpinned sibling
   }
 }, 30_000);
 
-it('reuses unchanged frames inside a complex character/control/camera editorial cut across prop tweak, repeat, undo, control edit, and SFX edit', async () => {
+async function setupComplexEditorialFixture(options?: {
+  propKeys?: readonly { timeMs: number; value: number; interpolationToNext: 'linear' }[];
+  subtitleCues?: readonly { id: string; text: string; startMs: number; endMs: number; styleId?: string; anchorY?: number }[];
+  encodeCaptionState?: boolean;
+}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-complex-'));
   const root = path.join(directory, 'complex.pandastage');
   const source = buildProject();
@@ -916,6 +921,12 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     width: 2, height: 2, sha256: sha(png), usage: 'uncategorized' as const, keywords: [],
   });
   const bgLayer = baseShot.layers.find(l => l.id === IDS.layerBg)!;
+  const propKeys = options?.propKeys ? [...options.propKeys] : [
+    { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+    { timeMs: 583, value: 341, interpolationToNext: 'linear' as const },
+    { timeMs: 833, value: 372, interpolationToNext: 'linear' as const },
+    { timeMs: 1167, value: 378, interpolationToNext: 'linear' as const },
+  ];
   const shot1 = {
     ...baseShot,
     name: '新门',
@@ -956,12 +967,7 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
         shotMotion: {
           tracks: [{
             target: { kind: 'layer' as const, layerId: propLayerId }, property: 'transform.offsetX' as const,
-            keys: [
-              { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
-              { timeMs: 583, value: 341, interpolationToNext: 'linear' as const },
-              { timeMs: 833, value: 372, interpolationToNext: 'linear' as const },
-              { timeMs: 1167, value: 378, interpolationToNext: 'linear' as const },
-            ],
+            keys: propKeys,
           }],
         },
       },
@@ -1006,6 +1012,7 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     shots: [shot1, shot2],
     editorialSequences: [{
       id: sequenceId, name: '复杂序列',
+      ...(options?.subtitleCues !== undefined ? { subtitleCues: [...options.subtitleCues] } : {}),
       occurrences: [
         { id: occ1, shotId: shot1.id, sourceInMs: 0, sourceOutMs: 2000 },
         { id: occ2, shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
@@ -1019,6 +1026,52 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     await writeFile(path.join(root, asset.relativePath), asset.kind === 'audio' ? wave : png);
   }
 
+  const ff = new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  });
+  const makeRenderer = (renderedTimes: number[]) => {
+    let frozen: ExportLoadFormalRequest;
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw new Error('Expected formal capture'); },
+      loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
+      renderFrame: async request => {
+        renderedTimes.push(request.timeMs);
+        const mapped = mapProjectTime(frozen.project, request.timeMs);
+        const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
+        const prop = evaluated.layers.find(l => l.id === propLayerId);
+        const actor = evaluated.layers.find(l => l.id === compositeLayerId);
+        const actorWorldX = actor ? evaluatedLayerWorldMatrix(actor).tx : 0;
+        let captionMode = 0;
+        let captionHash = 0;
+        if (options?.encodeCaptionState) {
+          const captions = sequenceSubtitleCaptions(frozen.project, request.timeMs);
+          if (captions !== undefined) {
+            captionMode = captions.length === 0 ? 1 : 2;
+            captionHash = captions.length === 0 ? 0 : createHash('sha256').update(JSON.stringify(captions)).digest()[0]!;
+          }
+        }
+        const data = new Uint8Array([
+          Math.round(prop?.x ?? 0) & 0xff,
+          Math.round(actorWorldX) & 0xff,
+          mapped.shotLocalTimeMs & 0xff,
+          255,
+          captionMode,
+          captionHash,
+          0,
+          255,
+          0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
+      },
+      cancelJob: () => true,
+    };
+    return renderer;
+  };
+  const readPixel = async (file: string) => decodeRgbaPng(await readFile(file)).data;
+
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 8 };
   const sender = { id: 24, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
@@ -1030,70 +1083,135 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     };
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
   } };
-  let frozen: ExportLoadFormalRequest;
-  let rendererEpoch = 'stable-epoch';
   const renderedTimes: number[] = [];
-  const renderer: FrameRenderer = {
-    loadProbe: async () => { throw new Error('Expected formal capture'); },
-    loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
-    renderFrame: async request => {
-      renderedTimes.push(request.timeMs);
-      const mapped = mapProjectTime(frozen.project, request.timeMs);
-      const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
-      const prop = evaluated.layers.find(l => l.id === propLayerId);
-      const actor = evaluated.layers.find(l => l.id === compositeLayerId);
-      const data = new Uint8Array([
-        Math.round((prop?.x ?? 0)) & 0xff,
-        Math.round((actor?.x ?? 0)) & 0xff,
-        mapped.shotLocalTimeMs & 0xff,
-        255,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      ]);
-      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
-    },
-    cancelJob: () => true,
-  };
-  const ff = new FFmpegAdapter({
-    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
-      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
-    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
-      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
-  });
-  const service = new ExportService(renderer, new FileSystemService(directory), ff);
-  editorProjectStore.open(root, project);
-  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
-    const current = editorProjectStore.getSnapshot();
-    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
-  }, directory, undefined, undefined, undefined, undefined, () => rendererEpoch);
-  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
-    userData: directory, appVersion: 'test', frameObservation: observation,
-    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  const service = new ExportService(makeRenderer(renderedTimes), new FileSystemService(directory), ff);
+  let observation: ReturnType<typeof createDesktopFrameObservationJobs> | undefined;
+  let close: (() => void) | undefined;
   try {
-    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
-    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
-    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
-    const start = (await run('rehearsal', {
+    editorProjectStore.open(root, project);
+    observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+      const current = editorProjectStore.getSnapshot();
+      return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+    }, directory, undefined, undefined, undefined, undefined, () => 'stable-epoch');
+    close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+      userData: directory, appVersion: 'test', frameObservation: observation,
+      getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  } catch (error) {
+    observation?.cancelActiveCapture();
+    close?.();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+  const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+  let session: unknown;
+  let revision: number;
+  let start: { setId: string; candidates: { id: string }[] };
+  try {
+    ({ session, revision } = (await run('query', { target: { kind: 'project' } })).data);
+    start = (await run('rehearsal', {
       session, action: {
         kind: 'start', goal: '复杂镜动作区间复用', expectedRevision: revision, shotIds: [shot1.id, secondId],
         variants: [{ label: '麻袋440', operations: [{ name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
           edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 440 } } }] }],
       },
     })).data;
-    const cand440 = start.candidates[0].id;
-    const observe = async (candidateId: string) => {
-      renderedTimes.length = 0;
+  } catch (error) {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  const observe = async (candidateId: string) => {
+    renderedTimes.length = 0;
+    const jobId = randomUUID();
+    await run('rehearsal', {
+      session, action: {
+        kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
+        candidateIds: [start.setId, candidateId],
+        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
+        output: { width: 2, height: 2 },
+      },
+    });
+    await observation!.whenSettled(jobId);
+    return (await run('job.status', { jobId })).data;
+  };
+  // Render a single variant inside a completely separate observation cache
+  // and rehearsal session with no visual epoch, disabling both cross-lane and history reuse.
+  const renderStandalone = async (operations: readonly unknown[] | null) => {
+    const freshDir = await mkdtemp(path.join(tmpdir(), 'panda-rehearsal-fresh-'));
+    const freshRendered: number[] = [];
+    const freshService = new ExportService(makeRenderer(freshRendered), new FileSystemService(freshDir), ff);
+    const freshObservation = createDesktopFrameObservationJobs(freshService, candidateRoot => {
+      const current = editorProjectStore.getSnapshot();
+      return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+    }, freshDir, undefined, undefined, undefined, undefined, () => undefined);
+    const freshIpc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const freshSender = { id: 25, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      freshIpc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender: freshSender, senderFrame }, { requestId: request.requestId, result });
+    } };
+    const freshClose = await startDesktopAutomation({ ipcMain: freshIpc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+      userData: freshDir, appVersion: 'test', frameObservation: freshObservation,
+      getWindow: () => ({ isDestroyed: () => false, webContents: freshSender }) as unknown as BrowserWindow });
+    try {
+      const freshSessionFile = (await readdir(freshDir)).find(name => name.startsWith('desktop-automation-'))!;
+      const freshRun = await desktopAutomationSocket(path.join(freshDir, freshSessionFile));
+      const { session: freshSession, revision: freshRev } = (await freshRun('query', { target: { kind: 'project' } })).data;
+      const freshStart = (await freshRun('rehearsal', {
+        session: freshSession, action: {
+          kind: 'start', goal: '独立完整重画对照', expectedRevision: freshRev, shotIds: [shot1.id, secondId],
+          variants: [{ label: '独立对照', operations: operations ?? [{ name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+            edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 440 } } }] }],
+        },
+      })).data;
+      const targetId = operations === null ? freshStart.setId : freshStart.candidates[0].id;
       const jobId = randomUUID();
-      await run('rehearsal', {
-        session, action: {
-          kind: 'observe', setId: start.setId, shotId: shot1.id, jobId, expectedRevision: revision,
-          candidateIds: [start.setId, candidateId],
+      await freshRun('rehearsal', {
+        session: freshSession, action: {
+          kind: 'observe', setId: freshStart.setId, shotId: shot1.id, jobId, expectedRevision: freshRev,
+          candidateIds: [targetId],
           continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
           output: { width: 2, height: 2 },
         },
       });
-      await observation.whenSettled(jobId);
-      return (await run('job.status', { jobId })).data;
-    };
+      await freshObservation.whenSettled(jobId);
+      const status = (await freshRun('job.status', { jobId })).data;
+      expect(status.status).toBe('completed');
+      expect(status.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+      expect(freshRendered).toHaveLength(120);
+      const bytes = await Promise.all(status.candidates[0].frames.map((frame: { path: string }) => readFile(frame.path)));
+      return { status, bytes, renderedTimes: freshRendered };
+    } finally {
+      freshObservation.cancelActiveCapture();
+      freshClose();
+      await rm(freshDir, { recursive: true, force: true });
+    }
+  };
+  const cleanup = async () => {
+    observation.cancelActiveCapture();
+    close();
+    editorProjectStore.clear();
+    await rm(directory, { recursive: true, force: true });
+  };
+  return {
+    root, project, shot1, secondId, sequenceId, occ1, occ2, occ3, propLayerId, controlId, sfxClipId,
+    run, session, start, cand440: start.candidates[0]!.id, renderedTimes, observe,
+    whenSettled: (jobId: string) => observation.whenSettled(jobId), renderStandalone, readPixel, cleanup,
+  };
+}
+
+it('reuses unchanged frames inside a complex character/control/camera editorial cut across prop tweak, repeat, undo, control edit, and SFX edit', async () => {
+  const ctx = await setupComplexEditorialFixture();
+  try {
+    const { run, session, start, cand440, shot1, propLayerId, controlId, sfxClipId, renderedTimes, observe, renderStandalone, readPixel } = ctx;
 
     // 1) Initial 341 -> 440: Original draws 120; Candidate borrows 115 and draws only F87–F91 (5 frames).
     const j1 = await observe(cand440);
@@ -1126,7 +1244,8 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     expect(j4.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
     expect(renderedTimes).toEqual([]);
 
-    // 5) Control-layer edit (linked composite character): redraws only affected interval F87–F91 (5 frames).
+    // 5) Control-layer edit (linked composite character): redraws only affected interval F87–F91 (5 frames)
+    // and updates the linked character position pixel on F89 without touching F17.
     const candCtrl = (await run('rehearsal', {
       session, action: { kind: 'derive', setId: start.setId, variant: { label: '控制层联动', operations: [{
         name: 'layer.keyframe', shotId: shot1.id, layerId: controlId,
@@ -1137,6 +1256,13 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     expect(j5.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
     expect(j5.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
     expect(renderedTimes.map(t => Math.round(t * 24 / 1000))).toEqual([87, 88, 89, 90, 91]);
+    const origF17 = await readPixel(j5.candidates[0].frames[17].path);
+    const origF89 = await readPixel(j5.candidates[0].frames[89].path);
+    const ctrlF17 = await readPixel(j5.candidates[1].frames[17].path);
+    const ctrlF89 = await readPixel(j5.candidates[1].frames[89].path);
+    expect(ctrlF17[1]).toBe(origF17[1]); // occ1 unchanged: 500 + 10 = 510 -> 254
+    expect(origF89[1]).toBe(510 & 0xff);
+    expect(ctrlF89[1]).toBe(580 & 0xff); // linked composite moved with control layer: 500 + 80 = 580 -> 68
 
     // 6) Sound-only SFX edit: 0 newly drawn frames, soundtrack bytes freshly changed for this batch.
     const candSfx = (await run('rehearsal', {
@@ -1151,18 +1277,168 @@ it('reuses unchanged frames inside a complex character/control/camera editorial 
     expect(j6.candidates[1].audioPath, JSON.stringify({ audioError: j6.candidates[1].audioError, j1Audio: j1.candidates[1].audioPath })).toBeTruthy();
     expect(await readFile(j6.candidates[1].audioPath)).not.toEqual(await readFile(j1.candidates[1].audioPath));
 
-    // 7) Renderer epoch change forces a fresh render and matches reused adjust_460 PNGs byte-for-byte.
-    rendererEpoch = 'fresh-recompute-epoch';
-    const j3Fresh = await observe(cand460);
-    expect(j3Fresh.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
-    expect(j3Fresh.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+    // 7) Standalone full render of candidate 460 in an isolated cache (reused: 0, freshlyCaptured: 120)
+    // matches incremental adjust_460 PNGs byte-for-byte.
+    const fresh460 = await renderStandalone([{
+      name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+      edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } },
+    }]);
     for (let i = 0; i < 120; i++) {
-      expect(await readFile(j3.candidates[1].frames[i].path)).toEqual(await readFile(j3Fresh.candidates[1].frames[i].path));
+      expect(await readFile(j3.candidates[1].frames[i].path)).toEqual(fresh460.bytes[i]);
     }
   } finally {
-    observation.cancelActiveCapture();
-    close();
-    editorProjectStore.clear();
-    await rm(directory, { recursive: true, force: true });
+    await ctx.cleanup();
   }
-}, 45_000);
+}, 60_000);
+
+it('matches an independent full recompute for the original #2022 375/708/958 ms linear keyframe interval and preserves cuts', async () => {
+  const ctx = await setupComplexEditorialFixture({
+    propKeys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+      { timeMs: 375, value: 341, interpolationToNext: 'linear' },
+      { timeMs: 708, value: 341, interpolationToNext: 'linear' },
+      { timeMs: 958, value: 378, interpolationToNext: 'linear' },
+    ],
+  });
+  try {
+    const { run, session, start, cand440, shot1, propLayerId, renderedTimes, observe, renderStandalone, readPixel } = ctx;
+    const ops460 = [{
+      name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+      edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } },
+    }];
+    const cand460 = (await run('rehearsal', {
+      session, action: { kind: 'derive', setId: start.setId, variant: { label: '麻袋460', operations: ops460 } },
+    })).data.candidate.id;
+
+    // 341 -> 440 -> repeat -> 460
+    const j1 = await observe(cand440);
+    const j1Rendered = [...renderedTimes];
+    expect(j1.status).toBe('completed');
+
+    const j2 = await observe(cand440);
+    expect(j2.status).toBe('completed');
+    expect(j2.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j2.candidates[1].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(renderedTimes).toEqual([]);
+
+    const j3 = await observe(cand460);
+    expect(j3.status).toBe('completed');
+    const j3Rendered = [...renderedTimes];
+
+    // Independent full renders of Original and Candidate 460 establish the exact changed frame set
+    // (run after session observes because module-scoped rehearsal sets reset on a new session).
+    const fullOrig = await renderStandalone(null);
+    const full460 = await renderStandalone(ops460);
+    const expectedChanged: number[] = [];
+    for (let i = 0; i < 120; i++) {
+      if (!fullOrig.bytes[i]!.equals(full460.bytes[i]!)) expectedChanged.push(i);
+    }
+    expect(expectedChanged.length).toBeGreaterThan(5);
+    expect(expectedChanged).toContain(89);
+    expect(expectedChanged).not.toContain(17);
+
+    expect(j1.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+    expect(j1.candidates[1].pictureFrames).toEqual({ reused: 120 - expectedChanged.length, freshlyCaptured: expectedChanged.length });
+    expect(j1Rendered.slice(120).map(t => Math.round(t * 24 / 1000))).toEqual(expectedChanged);
+    expect(j3.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+    expect(j3.candidates[1].pictureFrames).toEqual({ reused: 120 - expectedChanged.length, freshlyCaptured: expectedChanged.length });
+    expect(j3Rendered.map(t => Math.round(t * 24 / 1000))).toEqual(expectedChanged);
+
+    for (let i = 0; i < 120; i++) {
+      expect(await readFile(j3.candidates[1].frames[i].path)).toEqual(full460.bytes[i]);
+    }
+    // Check F17 (unchanged occ1), F89 (updated occ3), and cuts F47/48 and F71/72.
+    expect((await readPixel(j3.candidates[1].frames[17].path))[0]).toBe((800 + 341) & 0xff);
+    expect((await readPixel(j3.candidates[1].frames[89].path))[0]).toBe((800 + 460) & 0xff);
+    for (const cutFrame of [47, 48, 71, 72]) {
+      expect(await readFile(j3.candidates[0].frames[cutFrame].path)).toEqual(fullOrig.bytes[cutFrame]);
+      expect(await readFile(j3.candidates[1].frames[cutFrame].path)).toEqual(full460.bytes[cutFrame]);
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+}, 60_000);
+
+it('reuses unchanged occurrences under empty subtitleCues: [] and partial subtitle gaps without leaking native subtitles', async () => {
+  for (const scenario of [
+    { name: 'empty', cues: [], check: [{ frame: 0, mode: 1 }, { frame: 30, mode: 1 }, { frame: 60, mode: 1 }, { frame: 89, mode: 1 }] },
+    { name: 'partial', cues: [{ id: randomUUID(), text: '开场字幕', startMs: 0, endMs: 1000, styleId: IDS.subtitle }],
+      check: [{ frame: 0, mode: 2 }, { frame: 23, mode: 2 }, { frame: 24, mode: 1 }, { frame: 60, mode: 1 }, { frame: 89, mode: 1 }] },
+  ]) {
+    const ctx = await setupComplexEditorialFixture({ subtitleCues: scenario.cues, encodeCaptionState: true });
+    try {
+      const { run, session, start, cand440, shot1, propLayerId, renderedTimes, observe, renderStandalone, readPixel } = ctx;
+      const ops460 = [{
+        name: 'layer.keyframe', shotId: shot1.id, layerId: propLayerId,
+        edit: { kind: 'upsert', timeMs: 708, values: { 'transform.offsetX': 460 } },
+      }];
+      const cand460 = (await run('rehearsal', {
+        session, action: { kind: 'derive', setId: start.setId, variant: { label: `字幕${scenario.name}-460`, operations: ops460 } },
+      })).data.candidate.id;
+      const j1 = await observe(cand440);
+      expect(j1.status).toBe('completed');
+      expect(j1.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+      // occ1 (F0–47) and occ2 (F48–71) plus unchanged occ3 frames must reuse even with subtitleCues: [] or gaps!
+      expect(j1.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+
+      const j2 = await observe(cand460);
+      expect(j2.status).toBe('completed');
+      expect(j2.candidates[0].pictureFrames).toEqual({ reused: 120, freshlyCaptured: 0 });
+      expect(j2.candidates[1].pictureFrames).toEqual({ reused: 115, freshlyCaptured: 5 });
+      expect(renderedTimes.map(t => Math.round(t * 24 / 1000))).toEqual([87, 88, 89, 90, 91]);
+
+      const full460 = await renderStandalone(ops460);
+      for (let i = 0; i < 120; i++) {
+        expect(await readFile(j2.candidates[1].frames[i].path)).toEqual(full460.bytes[i]);
+      }
+      for (const item of scenario.check) {
+        const px = await readPixel(j2.candidates[1].frames[item.frame].path);
+        expect(px[4], `${scenario.name} F${item.frame}`).toBe(item.mode);
+      }
+
+      // Switching subtitleCues (empty -> undefined native, or cue A -> cue B) inside the same
+      // observation instance must never borrow frames across differing subtitle states.
+      const nextSequenceCues = scenario.name === 'empty'
+        ? undefined
+        : [{ id: scenario.cues[0]!.id, text: '修改后字幕', startMs: 0, endMs: 1000, styleId: IDS.subtitle }];
+      const switchedProject = {
+        ...ctx.project,
+        editorialSequences: ctx.project.editorialSequences?.map(seq => seq.id !== ctx.sequenceId
+          ? seq
+          : { ...seq, subtitleCues: nextSequenceCues }),
+      };
+      editorProjectStore.open(ctx.root, switchedProject);
+      const { session: nextSession, revision: nextRevision } = (await run('query', { target: { kind: 'project' } })).data;
+      const nextStart = (await run('rehearsal', {
+        session: nextSession, action: {
+          kind: 'start', goal: '字幕状态切换不借错帧', expectedRevision: nextRevision, shotIds: [shot1.id, ctx.secondId],
+          variants: [{ label: '麻袋460', operations: ops460 }],
+        },
+      })).data;
+      renderedTimes.length = 0;
+      const switchJobId = randomUUID();
+      await run('rehearsal', {
+        session: nextSession, action: {
+          kind: 'observe', setId: nextStart.setId, shotId: shot1.id, jobId: switchJobId, expectedRevision: nextRevision,
+          candidateIds: [nextStart.setId, nextStart.candidates[0].id],
+          continuous: { editorialSequenceId: ctx.sequenceId, editorialOccurrenceId: ctx.occ3, startFrame: 0, endFrame: 119, previewInitialPlayback: true },
+          output: { width: 2, height: 2 },
+        },
+      });
+      await ctx.whenSettled(switchJobId);
+      const jSwitch = (await run('job.status', { jobId: switchJobId })).data;
+      expect(jSwitch.status).toBe('completed');
+      expect(jSwitch.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
+      const switchedF0 = await readPixel(jSwitch.candidates[0].frames[0].path);
+      if (scenario.name === 'empty') {
+        expect(switchedF0[4]).toBe(0); // native shot subtitle state, never borrowed [] (1)
+      } else {
+        const oldF0 = await readPixel(j2.candidates[1].frames[0].path);
+        expect(switchedF0[4]).toBe(2);
+        expect(switchedF0[5]).not.toBe(oldF0[5]); // new cue hash, never borrowed old cue
+      }
+    } finally {
+      await ctx.cleanup();
+    }
+  }
+}, 60_000);
