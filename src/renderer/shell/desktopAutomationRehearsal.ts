@@ -2,6 +2,7 @@ import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../.
 import type { ContactPass } from '../../domain/models/layer';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { clearGeneratedContactPass } from '../../domain/services/GeneratedContactPass';
+import { planEnsemblePartnerReaction } from '../../domain/services/EnsemblePartnerReactionService';
 import { planCharacterReach } from '../../domain/services/CharacterReachService';
 import { characterEndEffectorLockActiveAt } from '../../domain/character-end-effector-lock';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -104,6 +105,7 @@ type SequencePlan = {
 type Set = {
   ensembleGrip?: true;
   ensembleFraming?: true;
+  ensemblePartner?: true;
   id: string; goal: string; shotIds: string[]; base: Project; revision: number;
   scopeOptions: RehearsalScopeOptions;
   retainedOrigin?: RehearsalDraft;
@@ -938,7 +940,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const layer = shot?.layers.find(row => row.id === event?.layerId);
       const actor = layer && resolveLayerCharacter(rhythmBase, layer);
       const source = event?.type === 'character-action' && actor?.mode === 'adaptive-parts' && actor.actions?.find(row => row.id === event.actionId);
-      const movedEvents = new Set([event?.id, ...moving?.eventIds ?? []].filter((id): id is string => !!id));
+      const movedEvents = new Set([event?.id, action.partner?.eventId, ...moving?.eventIds ?? []].filter((id): id is string => !!id));
       const touched = new Set([event?.layerId, ...moving?.layerIds ?? [], ...shot?.timelineEvents.filter(row => movedEvents.has(row.id)).map(row => row.layerId) ?? [],
         ...moving?.parentKeys?.map(row => row.layerId) ?? []].filter((id): id is string => !!id));
       const referencesLayer = (id: string | null | undefined) => !!id && touched.has(id);
@@ -992,9 +994,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (!lock) throw Error('请选择相邻原节拍。');
       const set: Set = { id: crypto.randomUUID(), goal: '只借原节奏 · 新演员已有动作', base, revision: editor.current.revision,
         shotIds: [shot.id], scopeOptions: action.grip ? { allowSharedDefinitions: true } : {}, candidates: new Map(),
-        ...((action.grip || seatTiming) && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }) };
-      const candidates: (ReturnType<typeof summary> & { cameraFraming?: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'> })[] =
-        [summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base)];
+        ...((action.grip || seatTiming) && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }),
+        ...(action.partner && { ensemblePartner: true as const }) };
+      const originalPartner = action.partner && planEnsemblePartnerReaction(base, base, shot.id, event.id, action.partner);
+      const candidates: (ReturnType<typeof summary> & { cameraFraming?: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'>;
+        partnerEvidence?: ReturnType<typeof planEnsemblePartnerReaction>['evidence'] })[] =
+        [{ ...summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base), ...(originalPartner && { partnerEvidence: originalPartner.evidence }) }];
       const limitations: string[] = [];
       const clocks = new Set<number>();
       for (const [label, lockedIntervals] of [['B · 按新对白适配', []], ['C · 保留原相邻帧距', [lock]]] as const) {
@@ -1052,6 +1057,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 [], undefined, [], retimed.retimeBaseline?.[0]);
             }
           }
+          const partner = action.partner && planEnsemblePartnerReaction(base, candidate.project, shot.id, event.id, action.partner);
+          if (partner) {
+            const retimed = candidate;
+            set.candidates.delete(retimed.id);
+            const bundle = crypto.randomUUID();
+            const changes = rehearsalChanges(base, partner.project, set.shotIds, set.scopeOptions).map(change => ({ ...change, retimeBundle: bundle }));
+            candidate = makeCandidate(set, label, partner.project, [], changes, false, pathKeys(retimed.followingPaths),
+              [], undefined, [], retimed.retimeBaseline?.[0]);
+          }
           if (action.grip || seatTiming) {
             // Check every affected native frame for unrelated pre-existing fixed
             // support, in addition to the formal reach/seat solver's own proof.
@@ -1087,7 +1101,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               [], undefined, [], prior.retimeBaseline?.[0]);
           }
           clocks.add(to.timeMs);
-          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }) });
+          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }), ...(partner && { partnerEvidence: partner.evidence }) });
         } catch (error) {
           if (candidate) set.candidates.delete(candidate.id);
           limitations.push(label + '：' + (error instanceof Error ? error.message : '无法试演。'));
@@ -2373,9 +2387,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         set.revision !== editor.current.revision && action.kind !== 'release'))
       return { ok: false, code: set.revision !== editor.current.revision ? 'REVISION_CONFLICT' : 'INVALID_REQUEST',
         message: '构图试演仅对当前版本的明确演员和机位帧有效；请整版核对，不拆分或跨版本留存。' };
-    if (set.ensembleGrip && !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
+    if ((set.ensembleGrip || set.ensemblePartner) && !['compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
       return { ok: false, code: 'INVALID_REQUEST', message: '接触与支撑试演请在当前工程整版核对采纳；不拆分或跨版本留存旧求解结果。' };
-    if (set.ensembleGrip && set.revision !== editor.current.revision && action.kind !== 'release')
+    if ((set.ensembleGrip || set.ensemblePartner) && set.revision !== editor.current.revision && action.kind !== 'release')
       return { ok: false, code: 'REVISION_CONFLICT', message: '接触与支撑试演的角色或道具可能已变，请重新试演。' };
     if (set.liveComicCue && (action.kind === 'combine' || action.kind === 'derive' || action.kind === 'retain' ||
         action.kind === 'confirm' && action.directorNote))
