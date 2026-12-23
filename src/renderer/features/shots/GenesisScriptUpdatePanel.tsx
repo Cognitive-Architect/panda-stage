@@ -169,7 +169,7 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
     {source && <ScriptLineRevisionControl key={`${source.id}:${instanceId}`} snapshot={snapshot} sourceId={source.id} disabled={disabled || busy} onPreview={actions.preview} />}
     {evidence && <details>
       <summary>原著依据 · {evidence.title}（{evidence.version}）</summary>
-      <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}，后文未知。</p>
+      <p>已读至 {evidence.readThrough.volume ? evidence.readThrough.volume + ' / ' : ''}{evidence.readThrough.chapter}{evidence.readThrough.scene && ' / ' + evidence.readThrough.scene}（位置 {evidence.readThrough.end}），后文未知。</p>
       <label>查原句或证词<input value={sourceText} maxLength={120}
         onChange={event => setSourceText(event.target.value)} /></label>
       <ul className="auto-scene-issues">
@@ -179,6 +179,11 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialS
           <ul>{evidence.claims.filter(claim => claim.sourceKeys.includes(row.key)).map(claim => <li key={claim.key}>
             {({ fact: '原著事实', testimony: '人物说法', inference: '推断', adaptation: '改编新增', alias: '别名' })[claim.kind]}
             {claim.speaker && ' · ' + claim.speaker}：{claim.text}
+            {claim.story ? <span> · 剧情时点 {claim.story.at} · 对象 {claim.subject && claim.subject !== claim.story.subjectId ? claim.subject + '（' + claim.story.subjectId + '）' : claim.story.subjectId}
+              {claim.story.speakerId && ' · 发言者身份 ' + claim.story.speakerId}
+              {claim.story.relatedIds?.length ? ' · 关联身份 ' + claim.story.relatedIds.join('、') : ''}
+              {claim.story.threadId && ' · 证据组 ' + claim.story.threadId + '（并列说法，未判定真伪）'}
+            </span> : <span> · 剧情时点未知</span>}
           </li>)}</ul>
           {evidence.bindings.filter(binding => binding.sourceKeys.includes(row.key)).map((binding, index) => {
             const shot = snapshot.project.shots.find(item => item.id === binding.shotId);

@@ -1528,3 +1528,68 @@ it('guards an authored hit or miss in all three adaptation modes, with no unanno
     expect(scripts.plan({ ...updating, adaptation: undefined })).toMatchObject({ ok: true });
   } finally { editorProjectStore.clear(); }
 });
+
+it('reopens authored cross-chapter testimony threads without resolving contradictory claims or widening a Shot scope', async () => {
+  const { root, projects, scripts, sync, capture } = await harness(undefined, false, editorProjectStore);
+  try {
+    const before = capture();
+    const at = (chapter: number) => ({ volume: '卷一', chapter: `第${chapter}章`, start: chapter, end: chapter });
+    const threadId = 'watch-mark-dispute';
+    const workId = randomUUID();
+    const adaptation = {
+      workId, version: 'v1', title: '短段验证', readThrough: at(35),
+      excerpts: [
+        { key: 'mark', at: at(1), text: '怀表背后有刻痕。' },
+        { key: 'claim', at: at(12), text: '不是他留下的。' },
+        { key: 'seen', at: at(35), text: '我亲见他留下刻痕。' },
+        { key: 'other', at: at(2), text: '今天下雨。' },
+      ],
+      claims: [
+        { key: 'mark-fact', kind: 'fact', text: '有刻痕', sourceKeys: ['mark'],
+          story: { at: 1, subjectId: 'watch', threadId } },
+        { key: 'denial', kind: 'testimony', speaker: '修表人', subject: '旧物', text: '不是他留下的', sourceKeys: ['claim'],
+          story: { at: 12, subjectId: 'watch', speakerId: 'repairer-a', relatedIds: ['father'], threadId } },
+        { key: 'affirmation', kind: 'testimony', speaker: '路人', subject: '旧物', text: '我亲见他留下刻痕', sourceKeys: ['seen'],
+          story: { at: 35, subjectId: 'watch', speakerId: 'witness-b', relatedIds: ['father'], threadId } },
+        { key: 'alias', kind: 'alias', text: '旧物是这块表的称呼', sourceKeys: ['claim'],
+          story: { at: 12, subjectId: 'watch', threadId } },
+        { key: 'other', kind: 'fact', text: '下雨', sourceKeys: ['other'] },
+      ],
+      links: [
+        { block: 1, action: 'keep', reason: '保留刻痕', sourceKeys: ['mark'] },
+        { block: 2, action: 'keep', reason: '保留两种说法', sourceKeys: ['claim', 'seen'] },
+      ],
+    };
+    // The original reading boundary cannot be extended by an authored story time.
+    expect(GenesisScriptPlanRequestSchema.safeParse({ ...before, script: TWO_SHOTS,
+      adaptation: { ...adaptation, readThrough: at(12) } }).success).toBe(false);
+    const plan = scripts.plan(GenesisScriptPlanRequestSchema.parse({ ...before, script: TWO_SHOTS, adaptation }));
+    if (!plan.ok) throw new Error(plan.message);
+    const controller = new GenesisActorCreationController(editorProjectStore);
+    const saved = await controller.startScript({ ...before, token: plan.token, allowPartialConfirm: true },
+      sync, command => scripts.commit(command), '证词来源', () => true);
+    if (!saved.ok) throw new Error(saved.message);
+    const reopened = (await projects.openReadOnly(root)).project;
+    const source = reopened.genesisScriptSources![0]!;
+    expect(source.adaptation!.claims).toEqual(adaptation.claims);
+    const { readMuseAdaptation } = await import('../../src/domain/scene/museAdaptation');
+    const query = { kind: 'script-source' as const, sourceId: source.id, text: '怀表' };
+    const report = readMuseAdaptation(reopened, query)!;
+    expect(report.excerpts.map(row => row.key)).toEqual(['mark', 'claim', 'seen']);
+    expect(report.claims).toEqual(adaptation.claims.slice(0, 4));
+    expect(report).toMatchObject({ workId, version: 'v1', readThrough: at(35), beyondReadThrough: 'unknown' });
+    expect(readMuseAdaptation(reopened, { ...query, text: 'witness-b' })?.excerpts.map(row => row.key))
+      .toEqual(['mark', 'claim', 'seen']);
+    const scoped = readMuseAdaptation(reopened, { ...query, shotId: reopened.shots[0]!.id })!;
+    expect(scoped.excerpts.map(row => row.key)).toEqual(['mark']);
+    expect(scoped.claims.map(row => row.key)).toEqual(['mark-fact']);
+    const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+    const current = editorProjectStore.getSnapshot()!;
+    const sessionId = randomUUID();
+    expect(queryDesktopProject(sessionId, query, { sessionId, projectId: current.project.id,
+      instanceId: editorProjectStore.getProjectInstanceId()!, revision: current.revision })).toMatchObject({
+      ok: true, data: { version: 'v1', excerpts: report.excerpts, claims: report.claims },
+    });
+    expect(editorProjectStore.getSnapshot()).toBe(current);
+  } finally { editorProjectStore.clear(); }
+});

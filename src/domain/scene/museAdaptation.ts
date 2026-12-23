@@ -154,10 +154,21 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
   const matchedKeys = query.shotId ? new Set(bindings.flatMap(row => row.sourceKeys)) : undefined;
   const search = query.text?.normalize('NFKC').toLowerCase();
   const has = (s: string) => !search || s.normalize('NFKC').toLowerCase().includes(search);
-  const excerpts = adaptation.excerpts.filter(row => (!matchedKeys || matchedKeys.has(row.key)) &&
-    (has([row.text, row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' ')) ||
-      adaptation.claims.some(claim => claim.sourceKeys.includes(row.key) &&
-        has([claim.text, claim.speaker, claim.subject].filter(Boolean).join(' ')))));
+  const available = adaptation.excerpts.filter(row => !matchedKeys || matchedKeys.has(row.key));
+  const matchesClaim = (claim: MuseRecordedAdaptation['claims'][number]) =>
+    has([claim.text, claim.speaker, claim.subject, claim.story?.subjectId, claim.story?.speakerId,
+      claim.story?.threadId, ...(claim.story?.relatedIds ?? [])].filter(Boolean).join(' '));
+  const direct = available.filter(row =>
+    has([row.text, row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' ')) ||
+      adaptation.claims.some(claim => claim.sourceKeys.includes(row.key) && matchesClaim(claim)));
+  // An explicitly authored evidence thread preserves incompatible statements
+  // together, without inferring which is true or widening a Shot's source scope.
+  const directKeys = new Set(direct.map(row => row.key));
+  const threads = new Set(adaptation.claims.flatMap(claim =>
+    claim.story?.threadId && claim.sourceKeys.some(id => directKeys.has(id)) ? [claim.story.threadId] : []));
+  const relatedKeys = new Set(adaptation.claims.flatMap(claim =>
+    claim.story?.threadId && threads.has(claim.story.threadId) ? claim.sourceKeys : []));
+  const excerpts = available.filter(row => directKeys.has(row.key) || relatedKeys.has(row.key));
   const visibleKeys = new Set(excerpts.map(row => row.key));
   const claims = adaptation.claims.filter(row => row.sourceKeys.some(key => visibleKeys.has(key)));
   const visibleClaims = new Set(claims.map(row => row.key));

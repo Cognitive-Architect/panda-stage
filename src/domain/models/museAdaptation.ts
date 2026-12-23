@@ -12,10 +12,20 @@ const unique = (items: readonly string[]) => new Set(items).size === items.lengt
 
 export const MuseExcerptSchema = excerpt;
 export const MuseChannelSchema = z.enum(['picture', 'dialogue', 'narration', 'subtitle', 'sound']);
+// Explicit authored story coordinates are independent of the reading/source
+// offsets. Stable IDs distinguish a person or item from a displayed alias.
+const storyClaim = z.strictObject({
+  at: ordinal, subjectId: key, speakerId: key.optional(),
+  relatedIds: z.array(key).max(8).refine(unique, 'Specify each related identity once.').optional(),
+  threadId: key.optional(),
+});
 const claim = z.strictObject({
   key, kind: z.enum(['fact', 'testimony', 'inference', 'adaptation', 'alias']), text: note,
   speaker: key.optional(), subject: key.optional(), sourceKeys: z.array(key).min(1).max(8),
-}).refine(row => row.kind !== 'testimony' || !!row.speaker, 'Record who gave the testimony.');
+  story: storyClaim.optional(),
+}).refine(row => row.kind !== 'testimony' || !!row.speaker, 'Record who gave the testimony.')
+  .refine(row => !row.story || row.kind !== 'testimony' || !!row.story.speakerId,
+    'A time-linked testimony needs an explicit speaker identity.');
 const beat = z.number().int().nonnegative().max(86_400_000);
 const clue = z.strictObject({
   key, text: note, claimKeys: z.array(key).min(1).max(12),
