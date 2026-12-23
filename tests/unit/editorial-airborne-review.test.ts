@@ -58,7 +58,7 @@ it('reports an authored airborne window only on the exact actor, event and occur
       technique: { kind: 'intentional-airborne', startOffsetMs: 0, endOffsetMs: 125 } });
     const recorded = saveIntentionalAirborne(editor.getSnapshot()!.project, sequenceId, IDS.shot, declaration, null);
     editor.editProject(() => recorded, '保存明确腾空意图');
-    const savedStatus = (frame: number, occurrenceId = opening, layerId = IDS.layerChar) =>
+    const savedStatus = (frame: number, occurrenceId = opening, layerId: string = IDS.layerChar) =>
       editorialReviewPosition(editorialView(editor.getSnapshot()!.project, sequenceId), IDS.shot,
         { ...declaration, occurrenceId, layerId, frame, technique: undefined });
     expect(savedStatus(12)?.technique).toMatchObject({ recorded: true, status: 'declared-in-window' });

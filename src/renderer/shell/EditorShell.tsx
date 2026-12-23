@@ -160,7 +160,7 @@ import { GenesisActorCreationFeedback } from '../features/characters/GenesisActo
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
 import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
-import { GenesisScriptContext, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
+import { GenesisScriptContext, type EditorialPreviewGeometry, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { ProductPreviewOverlay, type ProductPreviewMediaSource } from './ProductPreviewOverlay';
 import { createRetainedProductPreviewAudioSource } from './productPreviewAudio';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
@@ -1170,7 +1170,7 @@ export function EditorShell(): React.JSX.Element {
   const draftSceneCutEditor = useRef<ReturnType<typeof createPreviewSceneCutEditor> | undefined>(undefined);
   const draftPreviewPaused = useRef(false);
   const draftPreviewRange = useRef<'project' | 'shot'>('shot');
-  const draftPreviewGeometry = useRef<{ width: number; height: number; fit: 'contain' | 'cover'; cropPosition?: number; startTimeMs?: number } | undefined>(undefined);
+  const draftPreviewGeometry = useRef<Pick<EditorialPreviewGeometry, 'width' | 'height' | 'fit' | 'cropPosition' | 'startTimeMs' | 'takeAudition'> | undefined>(undefined);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
