@@ -4,8 +4,9 @@ import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
 import { flatSilhouetteProjection, planFlatSilhouette } from '../../domain/services/FlatSilhouetteObservation';
 import { prepareRepeatFrame } from '../services/export-repeat-frame';
+import { localFontSession } from '../services/export-visual-inputs';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
-import { flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
+import { editorialCaptionReuseKey, editorialShotPoseProof, flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
@@ -1548,11 +1549,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (verifyCutReuse && !previousId) {
         // Ordinary repeat clicks and the CLI share the same bounded receipts.
+        // Prefer a full-window match across every variant (e.g. undo/return), then
+        // any all-variants match, then a single-variant match.
         const epoch = readVisualEpoch?.();
-        if (epoch) previousBatch = [...batches.values()].reverse().find(source =>
-          source.status === 'completed' && source.reusableRenderScope === batch.reusableRenderScope &&
-          variants.some(variant => source.reusableVariants?.get(variant.id) === batch.reusableVariants!.get(variant.id) &&
-            matchingFrames(source, variant.id, epoch).size > 0));
+        if (epoch) {
+          const candidates = [...batches.values()].reverse().filter(source =>
+            source.status === 'completed' && source.reusableRenderScope === batch.reusableRenderScope);
+          const matchCount = (source: Batch, variantId: string) =>
+            source.reusableVariants?.get(variantId) === batch.reusableVariants!.get(variantId)
+              ? matchingFrames(source, variantId, epoch).size : 0;
+          const fullWindow = frameIndexes?.length ?? 0;
+          previousBatch = (fullWindow > 0 ? candidates.find(source => variants.every(variant => matchCount(source, variant.id) === fullWindow)) : undefined)
+            ?? candidates.find(source => variants.every(variant => matchCount(source, variant.id) > 0))
+            ?? candidates.find(source => variants.some(variant => matchCount(source, variant.id) > 0));
+        }
       }
       if (previousBatch) {
         sameWindow = previousBatch.continuousFrames?.[0] === frameIndexes?.[0] &&
@@ -1860,31 +1870,57 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if ((action.cameraMode ?? 'static') !== 'static') return keys;
         const { audition } = editorial ?? prepareVariant(variant).editorial!;
         const projection = { ...audition, activeEditorialSequenceId: undefined, editorialSequences: undefined, shotTakes: undefined };
-        // Limit v1 to the same ordinary native still-image motion already
-        // certified by cross-revision single-Shot reuse. Other visual paths
-        // still use exact-lane borrowing or the formal renderer.
+        const sequence = editorialSequenceId ? audition.editorialSequences?.find(row => row.id === editorialSequenceId) : undefined;
+        const dialogueShiftedOccurrences = new Set(sequence?.occurrences
+          .filter(occurrence => occurrence.dialogueOffsetMs)
+          .map(occurrence => occurrence.id) ?? []);
+        // Try the existing ordinary still-image proof first; when a shot uses
+        // composite characters, control parents, manual/hybrid cameras, dialogues,
+        // or discrete expression/flip events, fall back to the stricter editorial
+        // pose proof using the real Shot (including audioClips) and process-local fonts.
         const poses = new Map<Shot, ((time: number) => string | undefined) | undefined>();
         for (const index of frameIndexes!) {
           const time = exportFrameTimeMs(index, audition.fps);
           const { shot, transition, occurrenceId, shotLocalTimeMs } = mapProjectTime(audition, time);
-          if (!shot || transition || sequenceSubtitleCaptions(audition, time)?.length) continue;
+          if (!shot || transition) continue;
+          // Encode undefined ("native"), [] ("override-empty"), and active
+          // sequence captions distinctly so gaps reuse while differing subtitle
+          // states never borrow from each other or leak native shot subtitles.
+          const captionKey = editorialCaptionReuseKey(sequenceSubtitleCaptions(audition, time), localFontSession);
           // An isolated edit only installs a temporary take on the selected
           // occurrence. All other appearances retain the same frozen inputs,
           // including complex characters that have no flat motion proof.
           if (editorialOccurrenceId && occurrenceId && occurrenceId !== editorialOccurrenceId) {
-            keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, 'unchanged']));
+            keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, 'unchanged', captionKey]));
             continue;
           }
+          if (occurrenceId && dialogueShiftedOccurrences.has(occurrenceId)) continue;
           if (!poses.has(shot)) {
-            const proof = flatMotionProof(projection, { ...shot, audioClips: [] });
-            const pose = proof && prepareRepeatFrame({ project: projection, cameraMode: 'static' }, shot, imageDigestUrls(proof.assets));
-            poses.set(shot, pose && (local => {
-              const sample = pose(local);
-              return sample && JSON.stringify([proof.key, sample]);
-            }));
+            try {
+              const flatProof = flatMotionProof(projection, { ...shot, audioClips: [] });
+              const candidate = flatProof
+                ? { proof: flatProof, prefix: undefined, fontSession: undefined }
+                : (() => {
+                    const editorialProof = editorialShotPoseProof(projection, shot);
+                    return editorialProof ? { proof: editorialProof, prefix: 'editorial' as const, fontSession: localFontSession } : undefined;
+                  })();
+              const pose = candidate && prepareRepeatFrame(
+                { project: projection, cameraMode: 'static' }, shot, imageDigestUrls(candidate.proof.assets), candidate.fontSession);
+              poses.set(shot, pose && candidate && (local => {
+                const sample = pose(local);
+                if (!sample) return undefined;
+                return candidate.prefix
+                  ? JSON.stringify([candidate.prefix, candidate.proof.key, sample])
+                  : JSON.stringify([candidate.proof.key, sample]);
+              }));
+            } catch {
+              // Isolate unsupported or malformed shots without aborting other valid frames.
+              poses.set(shot, undefined);
+            }
           }
-          const key = poses.get(shot)?.(shotLocalTimeMs);
-          if (key) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key]));
+          let key: string | undefined;
+          try { key = poses.get(shot)?.(shotLocalTimeMs); } catch { poses.set(shot, undefined); }
+          if (key) keys.set(index, JSON.stringify([occurrenceId, shot.id, shotLocalTimeMs, key, captionKey]));
         }
         return keys;
       }
@@ -1893,6 +1929,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // must not invalidate a different shot, or either side of an unrelated cut.
       async function verifiedCutIndices(audition: Project, indices: Iterable<number>, source: Batch) {
         const checked = new Map<Shot, boolean>();
+        const checkedAssets = new Map<string, boolean>();
         const valid = new Set<number>();
         for (const index of indices) {
           const { shot, transition } = mapProjectTime(audition, exportFrameTimeMs(index, audition.fps));
@@ -1903,10 +1940,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             checked.set(item, false);
             try {
               const assets = collectExportPreparationMedia({ ...audition, shots: [item] }, undefined, undefined, []);
-              // Bound resident bytes as usual, but verify larger casts one asset at a time.
+              // Bound resident bytes as usual, but verify larger casts one asset at a time
+              // and cache shared assets across repeated occurrences within this pass.
               let healthy = true;
               for (const { asset } of assets) {
-                if (!await batch.frozenMedia.verifyFrozenImages(projectRoot, audition, [asset], source.frozenMedia)) {
+                const assetKey = JSON.stringify([asset.id, asset.relativePath, asset.sha256, asset.mimeType]);
+                let okAsset = checkedAssets.get(assetKey);
+                if (okAsset === undefined) {
+                  okAsset = await batch.frozenMedia.verifyFrozenImages(projectRoot, audition, [asset], source.frozenMedia);
+                  checkedAssets.set(assetKey, okAsset);
+                }
+                if (!okAsset) {
                   healthy = false;
                   break;
                 }

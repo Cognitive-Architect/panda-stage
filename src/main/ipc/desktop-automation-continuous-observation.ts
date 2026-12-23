@@ -136,6 +136,176 @@ if(referenceSection){
   const title=create('h2');title.textContent='参考原片';referenceCanvas.setAttribute('aria-label','参考原帧');
   referenceSection.append(title,referenceCanvas,referenceStatus);lanes.append(referenceSection);
 }
+const imagePool=new Map(), activeSrcs=new Set(), boundarySrcs=new Set();
+const WARM_AHEAD=12, KEEP_BEHIND=1, PAUSED_RADIUS=2, REPEAT_RETAIN_CAP=64, OPENING_PREDECODE=12, OPENING_PREDECODE_TIMEOUT_MS=1500;
+let inflightDecodes=0, decodeQueue=[], openingWaiter=null;
+function notifyOpeningWaiter(){if(openingWaiter)openingWaiter();}
+function rowAtPosition(column,position){
+  const mapped=alignedView()?column.alignment?.alignedFrames[position]:null;
+  return mapped?column.frames.find(row=>row.frameIndex===mapped.frameIndex):column.frames[position];
+}
+function onSharedImageReady(src){
+  if(!byId('frame'))return;
+  if(!playing||alignedView()||overlay.value||columns.some(col=>rowAtPosition(col,index)?.src===src))render();
+}
+function bindSharedImageHandlers(entry){
+  const image=entry.image, gen=entry.gen;
+  image.onload=()=>{
+    if(entry.gen!==gen)return;
+    if(!image.naturalWidth||!image.naturalHeight){entry.failed=true;entry.warming=false;notifyOpeningWaiter();onSharedImageReady(entry.src);return;}
+    if(typeof image.decode!=='function'){entry.decoded=true;entry.warming=false;notifyOpeningWaiter();}
+    else if(playing&&!entry.decoded&&!entry.warming&&!entry.failed&&!decodeQueue.includes(entry)){
+      const isCurrent=columns.some(col=>rowAtPosition(col,index)?.entry===entry);
+      if(isCurrent)decodeQueue.unshift(entry);else decodeQueue.push(entry);
+      pumpDecodeQueue();
+    }
+    onSharedImageReady(entry.src);
+  };
+  image.onerror=()=>{
+    if(entry.gen!==gen)return;
+    entry.failed=true;entry.decoded=false;entry.warming=false;notifyOpeningWaiter();onSharedImageReady(entry.src);
+  };
+}
+function getSharedImage(src){
+  if(!src)return null;
+  let entry=imagePool.get(src);
+  if(!entry){
+    entry={src,image:new Image(),gen:0,decoded:false,warming:false,failed:false};
+    bindSharedImageHandlers(entry);
+    imagePool.set(src,entry);
+  }
+  return entry;
+}
+function adoptSharedImage(src,image){
+  if(!src)return null;
+  let entry=imagePool.get(src);
+  if(entry&&entry.image.complete&&entry.image.naturalWidth>0){
+    image.onload=image.onerror=null;
+    image.removeAttribute('src');
+    return entry;
+  }
+  if(!entry){
+    entry={src,image,gen:1,decoded:false,warming:false,failed:false};
+    imagePool.set(src,entry);
+  }else{
+    entry.image.onload=entry.image.onerror=null;
+    entry.image.removeAttribute('src');
+    entry.image=image;
+    entry.gen++;
+    entry.decoded=false;entry.warming=false;entry.failed=false;
+  }
+  bindSharedImageHandlers(entry);
+  if(typeof image.decode!=='function'&&image.complete&&image.naturalWidth>0)entry.decoded=true;
+  return entry;
+}
+function pumpDecodeQueue(){
+  if(!playing){decodeQueue.length=0;return;}
+  while(inflightDecodes<1&&decodeQueue.length>0){
+    const entry=decodeQueue.shift();
+    if(!entry||entry.decoded||entry.warming||entry.failed||!activeSrcs.has(entry.src))continue;
+    if(!entry.image.hasAttribute('src')){entry.gen++;bindSharedImageHandlers(entry);entry.image.src=entry.src;}
+    if(typeof entry.image.decode!=='function'){
+      if(entry.image.complete&&entry.image.naturalWidth>0)entry.decoded=true;
+      notifyOpeningWaiter();
+      continue;
+    }
+    const gen=entry.gen;
+    entry.warming=true;
+    inflightDecodes++;
+    let promise;
+    try{
+      promise=entry.image.decode();
+    }catch{
+      inflightDecodes--;
+      entry.warming=false;
+      entry.failed=true;
+      notifyOpeningWaiter();
+      continue;
+    }
+    // A stalled image must not hold the only slot. Ignore late callbacks.
+    let settled=false;
+    const finish=ok=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timeout);
+      inflightDecodes--;
+      if(entry.gen===gen){
+        entry.warming=false;
+        if(!ok||(entry.image.complete&&!entry.image.naturalWidth))entry.failed=true;
+        else if(entry.image.complete){
+          entry.decoded=true;
+          onSharedImageReady(entry.src);
+        }
+        notifyOpeningWaiter();
+      }
+      pumpDecodeQueue();
+    };
+    const timeout=setTimeout(()=>finish(false),OPENING_PREDECODE_TIMEOUT_MS);
+    promise.then(()=>finish(true),()=>finish(false));
+  }
+}
+function retainRepeatingSrcs(colPositions,backwards){
+  if(!playing||alignedView())return;
+  const step=backwards?-1:1;
+  const maxFrames=Math.max(0,...columns.map(col=>col.frames.length));
+  let retained=0;
+  // Walk by distance across all lanes so column 0 cannot starve column 1 of slots.
+  for(let off=WARM_AHEAD+1;off<maxFrames;off++){
+    for(const [c,column] of columns.entries()){
+      const cur=colPositions[c];
+      if(cur<0)continue;
+      const minP=loop.checked?loopStart:0;
+      const maxP=loop.checked?Math.min(column.frames.length-1,loopEnd):column.frames.length-1;
+      const p=cur+off*step;
+      if(p<minP||p>maxP)continue;
+      const src=column.frames[p]?.entry?.src;
+      if(!src||activeSrcs.has(src))continue;
+      const entry=imagePool.get(src);
+      if(entry?.decoded&&entry.image.hasAttribute('src')){
+        activeSrcs.add(src);
+        if(++retained>=REPEAT_RETAIN_CAP)return;
+      }
+    }
+  }
+}
+function predecodeOpeningPromise(epoch){
+  const targets=[], seen=new Set();
+  const upper=loop.checked?Math.min(length-1,loopEnd):length-1;
+  for(let off=0;off<OPENING_PREDECODE;off++){
+    const pos=index+off;
+    if(pos>upper)break;
+    for(const col of columns){
+      const entry=rowAtPosition(col,pos)?.entry;
+      if(entry&&!entry.decoded&&!entry.failed&&typeof entry.image.decode==='function'&&!seen.has(entry.src)){
+        seen.add(entry.src);
+        targets.push(entry);
+      }
+    }
+  }
+  if(!targets.length)return null;
+  return new Promise(resolve=>{
+    let settled=false;
+    const finish=()=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timer);
+      if(openingWaiter===check)openingWaiter=null;
+      resolve();
+    };
+    const check=()=>{
+      if(epoch!==audioEpoch||!playing||targets.every(e=>e.decoded||e.failed))finish();
+    };
+    const timer=setTimeout(finish,OPENING_PREDECODE_TIMEOUT_MS);
+    openingWaiter=check;
+    check();
+  });
+}
+function releaseSharedImage(entry){
+  if(!entry.image.hasAttribute('src'))return;
+  entry.gen++;
+  entry.image.removeAttribute('src');
+  entry.decoded=false;entry.warming=false;entry.failed=false;
+}
 const columns=candidates.map(candidate=>{
   const section=create('section'), title=create('h2'), overall=create('canvas'), foot=create('canvas'), status=create('p');
   title.textContent=candidate.label; overall.setAttribute('aria-label','原景'); foot.setAttribute('aria-label','跟拍区域');
@@ -173,9 +343,9 @@ const columns=candidates.map(candidate=>{
     }
     section.append(audit);
   }
-  return {overall,foot,status,follow:candidate.follow,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
-    const image=row.src ? new Image() : null;
-    return {...row,image};
+  return {label:candidate.label,overall,foot,ctx:overall.getContext('2d'),footCtx:foot.getContext('2d'),drawnKey:null,status,follow:candidate.follow,alignment:candidate.alignment,frames:candidate.frames.map(row=>{
+    const entry=getSharedImage(row.src);
+    return {...row,entry,image:entry?.image??null};
   })};
 });
 let length=columns[0]?.frames.length??0;
@@ -195,13 +365,35 @@ function cancelQueuedPlay(){
   updatePlayControls();
 }
 let heldAtFrontier=false, tailAudio, preferFullAudio=false, playedOnce=false, pendingReplay=false;
-let run={number:0,displayed:new Set(),skipped:0,failed:false}, lastRun=null;
+function createLaneRun(){return {displayed:new Set(),undecoded:new Set(),skipped:new Set()};}
+function createRun(number){return {number,lanes:columns.map(createLaneRun),allDisplayed:new Set(),failed:false};}
+let run=createRun(0), lastRun=null;
 let stallCount=0, stallTotalMs=0, stallStartedAt=null;
 const metrics={firstFrameDisplayedMs:null,firstAudibleStartMs:null,fullReadyAtMs:(awaitingTail||opening)?null:0,replayStartedMs:null,maxAudioDriftMs:0};
 const metricsEl=byId('playback-metrics'), metricsBody=byId('playback-metrics-body');
 function beginRun(){
-  if(run.number>0&&!run.failed)lastRun={displayed:run.displayed.size,skipped:run.skipped};
-  run={number:run.number+1,displayed:new Set(),skipped:0,failed:false};
+  if(run.number>0&&!run.failed){
+    const primary=run.lanes[0];
+    lastRun={
+      displayed:primary?.displayed.size??0,
+      undecoded:primary?.undecoded.size??0,
+      skipped:primary?.skipped.size??0,
+      allDisplayed:run.allDisplayed.size,
+      lanes:run.lanes.map(lane=>({displayed:lane.displayed.size,undecoded:lane.undecoded.size,skipped:lane.skipped.size})),
+    };
+  }
+  run=createRun(run.number+1);
+}
+function markSkippedPosition(position){
+  for(const [i,column] of columns.entries()){
+    const lane=run.lanes[i];
+    const id=rowAtPosition(column,position)?.frameIndex;
+    if(id===undefined||!lane||lane.displayed.has(id)||lane.undecoded.has(id))continue;
+    lane.skipped.add(id);
+  }
+}
+function markSkippedRange(fromExclusive,toExclusive){
+  for(let position=fromExclusive+1;position<toExclusive;position++)markSkippedPosition(position);
 }
 function beginStall(){
   if(stallStartedAt!==null)return;
@@ -214,20 +406,33 @@ function finishStall(){
   stallStartedAt=null;
 }
 function snapshotMetrics(){
-  const primary=columns[0]?.frames??[];
-  const preparedCount=primary.filter(row=>row.image?.complete&&row.image.naturalWidth>0).length;
+  const laneStats=columns.map((column,i)=>{
+    const lane=run.lanes[i];
+    const preparedCount=column.frames.filter(row=>row.image?.complete&&row.image.naturalWidth>0).length;
+    return {label:column.label,preparedCount,displayedCount:lane?.displayed.size??0,
+      undecodedCount:lane?.undecoded.size??0,skippedCount:lane?.skipped.size??0};
+  });
+  const primary=laneStats[0]??{preparedCount:0,displayedCount:0,undecodedCount:0,skippedCount:0};
   const liveStallMs=stallStartedAt===null?0:Math.max(0,performance.now()-stallStartedAt);
   return {firstFrameDisplayedMs:metrics.firstFrameDisplayedMs,firstAudibleStartMs:metrics.firstAudibleStartMs,
     fullReadyAtMs:metrics.fullReadyAtMs,replayStartedMs:metrics.replayStartedMs,
-    preparedCount,displayedCount:run.displayed.size,skippedCount:run.skipped,lastRun,
+    preparedCount:primary.preparedCount,displayedCount:primary.displayedCount,
+    undecodedCount:primary.undecodedCount,skippedCount:primary.skippedCount,
+    bothDisplayedCount:run.allDisplayed.size,lanes:laneStats,lastRun,
     stallCount,stallMs:Math.round(stallTotalMs+liveStallMs),maxAudioDriftMs:metrics.maxAudioDriftMs};
 }
 function renderMetrics(){
   if(!metricsEl?.open||!metricsBody)return;
   const m=snapshotMetrics(), fmt=v=>v===null?'—':Math.round(v)+' ms';
-  const prev=m.lastRun?' · 上轮 实显 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧':'';
+  const prev=m.lastRun?' · 上轮 实显 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧'+
+    (m.lastRun.undecoded?'/未解 '+m.lastRun.undecoded:'')+
+    (m.lanes.length>1?'/双版同显 '+m.lastRun.allDisplayed:''):'';
+  const detail=m.lanes.length>1
+    ?' · 未解 '+m.undecodedCount+' 帧 · 双版同显 '+m.bothDisplayedCount+' 帧 · 各版 '+
+      m.lanes.map(l=>l.label+' 已备 '+l.preparedCount+'/'+length+' 实显 '+l.displayedCount+'/未解 '+l.undecodedCount+'/跳 '+l.skippedCount).join(' / ')
+    :m.undecodedCount?' · 未解 '+m.undecodedCount+' 帧':'';
   metricsBody.textContent='自打开页：首画面 '+fmt(m.firstFrameDisplayedMs)+' · 首声 '+fmt(m.firstAudibleStartMs)+' · 尾段备齐 '+fmt(m.fullReadyAtMs)+' · 重播 '+fmt(m.replayStartedMs)+
-    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 实显 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms';
+    ' · 已备 '+m.preparedCount+'/'+length+' 帧 · 实显 '+m.displayedCount+' 帧 · 跳 '+m.skippedCount+' 帧'+prev+' · 停顿 '+m.stallCount+' 次/'+m.stallMs+' ms · 最大音画差 '+m.maxAudioDriftMs+' ms'+detail;
 }
 if(metricsEl)metricsEl.ontoggle=renderMetrics;
 seek.max=String(Math.max(0,length-1));
@@ -238,13 +443,14 @@ function renderLoop(){
   if(!loopRange.hidden)loopFrames.textContent='F'+columns[0].frames[loopStart].frameIndex+'–F'+columns[0].frames[loopEnd].frameIndex;
 }
 let index=${Math.max(0, candidates[0]?.frames.findIndex(frame => frame.frameIndex === initialFrame) ?? 0)}, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
+const pictureLoading='正在准备画面…';
 const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
-function draw(canvas,img,box){
+function draw(canvas,img,box,cachedCtx){
   const region=box||{x:0,y:0,width:img.naturalWidth,height:img.naturalHeight};
   if(canvas.width!==region.width)canvas.width=region.width;
   if(canvas.height!==region.height)canvas.height=region.height;
-  const ctx=canvas.getContext('2d');
+  const ctx=cachedCtx||canvas.getContext('2d');
   ctx.globalCompositeOperation='copy';
   ctx.drawImage(img,region.x,region.y,region.width,region.height,0,0,region.width,region.height);
 }
@@ -308,43 +514,128 @@ function renderOverlay(){
   try{context.drawImage(second,0,0);}finally{context.globalAlpha=1;}
 }
 
+function loopWrapPositions(backwards){
+  if(alignedView()||!loop.checked)return null;
+  const span=playing?WARM_AHEAD:1;
+  if(!backwards&&index>=loopEnd-WARM_AHEAD&&index<=loopEnd){
+    return {start:loopStart,end:Math.min(loopEnd,loopStart+span)};
+  }
+  if(backwards&&index>=loopStart&&index<=loopStart+WARM_AHEAD){
+    return {start:Math.max(loopStart,loopEnd-span),end:loopEnd};
+  }
+  return null;
+}
+function updateWindow(){
+  activeSrcs.clear();
+  for(const src of boundarySrcs)activeSrcs.add(src);
+  const warmList=[], seenWarm=new Set();
+  const scheduleWarm=entry=>{
+    if(!entry||entry.decoded||entry.warming||entry.failed||seenWarm.has(entry.src))return;
+    seenWarm.add(entry.src);
+    warmList.push(entry);
+  };
+  const backwards=direction.value==='reverse'||(direction.value==='bounce'&&travel===-1);
+  const colPositions=columns.map(column=>{
+    const wanted=rowAtPosition(column,index);
+    return wanted?column.frames.indexOf(wanted):-1;
+  });
+  const wrap=loopWrapPositions(backwards);
+  for(const [c,column] of columns.entries()){
+    const {frames}=column, wantedPosition=colPositions[c];
+    const lo=wantedPosition<0?-1:playing?Math.max(0,wantedPosition-(backwards?WARM_AHEAD:KEEP_BEHIND)):Math.max(0,wantedPosition-PAUSED_RADIUS);
+    const hi=wantedPosition<0?-1:playing?Math.min(frames.length-1,wantedPosition+(backwards?KEEP_BEHIND:WARM_AHEAD)):Math.min(frames.length-1,wantedPosition+PAUSED_RADIUS);
+    if(opening&&awaitingTail){
+      for(let p=0;p<Math.min(openingLength,frames.length);p++)if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
+    }
+    for(let p=lo;p<=hi;p++)if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
+    if(wrap){
+      for(let p=wrap.start;p<=wrap.end;p++)if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
+    }
+  }
+  retainRepeatingSrcs(colPositions,backwards);
+  if(playing){
+    const step=backwards?-1:1;
+    const diffSrcs=new Set();
+    if(columns.length>1){
+      for(let offset=1;offset<OPENING_PREDECODE;offset++){
+        if(!columns.every((col,c)=>colPositions[c]+offset*step>=0&&colPositions[c]+offset*step<col.frames.length))continue;
+        const firstSrc=columns[0].frames[colPositions[0]+offset*step]?.entry?.src;
+        if(columns.some((col,c)=>c>0&&col.frames[colPositions[c]+offset*step]?.entry?.src!==firstSrc)){
+          for(const [c,col] of columns.entries()){
+            const src=col.frames[colPositions[c]+offset*step]?.entry?.src;
+            if(src)diffSrcs.add(src);
+          }
+        }
+      }
+    }
+    for(let offset=0;offset<=WARM_AHEAD;offset++){
+      for(const [c,column] of columns.entries()){
+        const p=colPositions[c]+offset*step;
+        if(p>=0&&p<column.frames.length)scheduleWarm(column.frames[p]?.entry);
+      }
+    }
+    if(wrap){
+      for(let p=wrap.start;p<=wrap.end;p++)for(const column of columns)scheduleWarm(column.frames[p]?.entry);
+    }
+    if(diffSrcs.size){
+      const curSrcs=new Set(columns.map((col,c)=>col.frames[colPositions[c]]?.entry?.src).filter(Boolean));
+      warmList.sort((a,b)=>(curSrcs.has(a.src)?0:diffSrcs.has(a.src)?1:2)-(curSrcs.has(b.src)?0:diffSrcs.has(b.src)?1:2));
+    }
+  }
+  for(const [src,entry] of imagePool){
+    if(activeSrcs.has(src)){
+      if(!entry.image.hasAttribute('src')){entry.gen++;bindSharedImageHandlers(entry);entry.image.src=src;}
+    }else{
+      releaseSharedImage(entry);
+    }
+  }
+  decodeQueue=warmList;
+  pumpDecodeQueue();
+}
 function render(){
   const frameIndex=columns[0]?.frames[index]?.frameIndex;
   renderReference();
   if(pendingSeek===null)seek.value=String(index);
   byId('frame').textContent=frameIndex===undefined?'—':'F'+frameIndex;
-  for(const column of columns){
-    const {overall,foot,status,frames,alignment,follow}=column;
+  updateWindow();
+  let drawnAll=columns.length>0, sharedFrameId;
+  for(const [columnIndex,column] of columns.entries()){
+    const {overall,foot,ctx,footCtx,status,alignment,follow}=column;
     const mapped=alignedView()?alignment?.alignedFrames[index]:null;
-    const wanted=mapped?frames.find(row=>row.frameIndex===mapped.frameIndex):frames[index];
-    const wantedPosition=frames.indexOf(wanted);
-    for(const [position,row] of frames.entries()){
-      if(!row.image)continue;
-      if(row.appended || (opening&&position<openingLength) || (wantedPosition>=0&&Math.abs(wantedPosition-position)<=2) || (!alignedView()&&loop.checked&&index>=loopEnd-1&&index<=loopEnd&&position>=loopStart&&position<=loopStart+1)){
-        if(!row.image.hasAttribute('src'))row.image.src=row.src;
-      }else if(row.image.hasAttribute('src')) row.image.removeAttribute('src');
-    }
-    // Image load completion does not imply the PNG is decoded for drawing.
-    if(playing&&!alignedView()&&direction.value==='forward'&&column.lastWarm!==index){
-      const firstAhead=column.lastWarm===index-1?2:1;
-      column.lastWarm=index;
-      for(let ahead=firstAhead;ahead<=2;ahead++)frames[index+ahead]?.image?.decode?.().catch(()=>{});
-    }
-    const row=wanted, img=row?.image, available=!!img?.complete&&img.naturalWidth>0;
+    const row=rowAtPosition(column,index);
+    const img=row?.image, available=!!img?.complete&&img.naturalWidth>0;
     overall.hidden=!available; foot.hidden=!available||!row.region||full.checked;
     status.textContent=available ? (!follow||row.region||full.checked?'':'未定位跟拍区域，保留原景') : row?.src?'正在读取画格或画格不可用':'画格缺失';
     if(alignedView()) status.textContent=mapped?
       'F'+mapped.frameIndex+' · '+(mapped.deltaMs>=0?'+':'')+mapped.deltaMs+' ms'+(status.textContent?' · '+status.textContent:''):
       '未配对'+(row?' · 真实 F'+row.frameIndex:'')+(status.textContent?' · '+status.textContent:'');
+    const laneRun=run.lanes[columnIndex];
     if(available){
-      draw(overall,img,null);
-      if(overall===columns[0]?.overall){
-        if(metrics.firstFrameDisplayedMs===null)metrics.firstFrameDisplayedMs=performance.now();
-        if(playing&&row)run.displayed.add(row.frameIndex);
+      const region=row.region;
+      const drawKey=row.frameIndex+':'+row.src+':'+(full.checked?'1':'0')+':'+(region?region.x+','+region.y+','+region.width+','+region.height:'');
+      if(column.drawnKey!==drawKey){
+        draw(overall,img,null,ctx);
+        column.drawnKey=drawKey;
+        if(!foot.hidden)draw(foot,img,region,footCtx);
       }
-      if(!foot.hidden)draw(foot,img,row.region);
+      if(overall===columns[0]?.overall&&metrics.firstFrameDisplayedMs===null)metrics.firstFrameDisplayedMs=performance.now();
+      if(playing&&row&&laneRun){
+        laneRun.displayed.add(row.frameIndex);
+        laneRun.undecoded.delete(row.frameIndex);
+        laneRun.skipped.delete(row.frameIndex);
+        if(columnIndex===0)sharedFrameId=row.frameIndex;
+        else if(sharedFrameId!==row.frameIndex)drawnAll=false;
+      }
+    }else{
+      column.drawnKey=null;
+      drawnAll=false;
+      if(playing&&row&&laneRun&&!laneRun.displayed.has(row.frameIndex)){
+        laneRun.undecoded.add(row.frameIndex);
+        laneRun.skipped.delete(row.frameIndex);
+      }
     }
   }
+  if(playing&&drawnAll&&sharedFrameId!==undefined)run.allDisplayed.add(sharedFrameId);
   renderOverlay();
 }
 function invalidateClock(){
@@ -352,6 +643,7 @@ function invalidateClock(){
   if(scheduled!==null)cancelAnimationFrame(scheduled);
   scheduled=null;
   const epoch=++audioEpoch;
+  notifyOpeningWaiter();
   audio.onwaiting=audio.onplaying=audio.onerror=audio.onended=audio.onloadedmetadata=null;
   audio.pause();
   return epoch;
@@ -392,40 +684,45 @@ function applyAudioPosition(targetTime,rate){
   audio.playbackRate=rate;
   try{audio.currentTime=targetTime;}catch{/* Clamped once metadata arrives. */}
 }
-function beginAudioPlayback(epoch){
+function beginAudioPlayback(epoch,openingReady){
   if(epoch!==audioEpoch||!playing)return;
   const failed=()=>audioFailed(epoch);
   audio.onerror=failed;
-  if(opening&&!preferFullAudio&&index<openingLength)audio.onended=()=>{
-    if(epoch!==audioEpoch||!playing||scheduled!==null)return;
-    startClock(epoch,audio.currentTime*fps);
-  };
-  audio.play().then(()=>{
+  const start=()=>{
     if(epoch!==audioEpoch||!playing)return;
-    const now=performance.now();
-    if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
-    let buffering=false;
-    audio.onwaiting=()=>{
-      if(epoch!==audioEpoch||!playing||buffering)return;
-      buffering=true;
-      beginStall();
-      if(scheduled!==null)cancelAnimationFrame(scheduled);
-      scheduled=null;
-      audioStatus.textContent=audioLoading;
-    };
-    audio.onplaying=()=>{
-      if(epoch!==audioEpoch||!playing||!buffering)return;
-      buffering=false;
-      audioStatus.textContent='';
+    if(opening&&!preferFullAudio&&index<openingLength)audio.onended=()=>{
+      if(epoch!==audioEpoch||!playing||scheduled!==null)return;
       startClock(epoch,audio.currentTime*fps);
-      renderMetrics();
     };
-    audioStatus.textContent='';
-    startClock(epoch);
-    renderMetrics();
-  },failed);
+    audio.play().then(()=>{
+      if(epoch!==audioEpoch||!playing)return;
+      const now=performance.now();
+      if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
+      let buffering=false;
+      audio.onwaiting=()=>{
+        if(epoch!==audioEpoch||!playing||buffering)return;
+        buffering=true;
+        beginStall();
+        if(scheduled!==null)cancelAnimationFrame(scheduled);
+        scheduled=null;
+        audioStatus.textContent=audioLoading;
+      };
+      audio.onplaying=()=>{
+        if(epoch!==audioEpoch||!playing||!buffering)return;
+        buffering=false;
+        audioStatus.textContent='';
+        startClock(epoch,audio.currentTime*fps);
+        renderMetrics();
+      };
+      audioStatus.textContent='';
+      startClock(epoch);
+      renderMetrics();
+    },failed);
+  };
+  if(openingReady)openingReady.then(start);
+  else start();
 }
-function syncAudio(){
+function syncAudio(waitForOpening){
   cancelQueuedPlay();
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
@@ -456,17 +753,19 @@ function syncAudio(){
     };
   }
   if(playing){
-    audioStatus.textContent=audioLoading;
-    beginAudioPlayback(epoch);
+    const openingReady=waitForOpening?predecodeOpeningPromise(epoch):null;
+    audioStatus.textContent=openingReady?pictureLoading:audioLoading;
+    beginAudioPlayback(epoch,openingReady);
   }
 }
 function stop(){
   cancelQueuedPlay();
   playing=false;
   pendingReplay=false;
+  decodeQueue.length=0;
   finishStall();
-  if(heldAtFrontier||audioStatus.textContent===audioLoading)audioStatus.textContent='';
-  heldAtFrontier=false;invalidateClock();updatePlayControls();renderMetrics();
+  if(heldAtFrontier||audioStatus.textContent===audioLoading||audioStatus.textContent===pictureLoading)audioStatus.textContent='';
+  heldAtFrontier=false;invalidateClock();updateWindow();updatePlayControls();renderMetrics();
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
@@ -484,7 +783,7 @@ function queueSeek(){
 }
 function holdFrontier(){
   if(!heldAtFrontier){
-    if(length-1>index)run.skipped+=length-1-index-1;
+    if(length-1>index)markSkippedRange(index,length-1);
     beginStall();
   }
   index=length-1;heldAtFrontier=true;invalidateClock();render();
@@ -498,24 +797,36 @@ function scan(epoch,steps){
   const limit=reverse?start-lower:2*span-scanOrigin;
   const finished=!loop.checked&&steps>limit;
   if(finished)steps=limit;
-  const elapsedSteps=steps-scanSteps;
+  const prevSteps=scanSteps;
+  const elapsedSteps=steps-prevSteps;
   scanSteps=steps;
-  let next;
-  if(reverse){
-    next=start-steps;
-    if(next<lower){
-      const frames=span+1;
-      next=upper-((lower-1-next)%frames);
+  const frames=span+1, end=2*span;
+  const posAt=step=>{
+    if(reverse){
+      const raw=start-step;
+      if(raw>=lower)return raw;
+      return upper-((lower-1-raw)%frames);
     }
-  }else{
-    const end=2*span, distance=scanOrigin+steps;
-    const phase=distance%end;
-    travel=phase<span?1:-1;
-    next=phase<=span?lower+phase:upper-(phase-span);
-  }
+    const phase=(scanOrigin+step)%end;
+    return phase<=span?lower+phase:upper-(phase-span);
+  };
+  const wrapsAt=step=>{
+    if(!loop.checked)return false;
+    if(reverse){
+      const raw=start-step;
+      return raw<lower&&((lower-1-raw)%frames)===0;
+    }
+    return (scanOrigin+step)%end===0;
+  };
   if(elapsedSteps>0){
-    run.skipped+=elapsedSteps-1;
-    index=next;render();
+    const period=reverse?frames:end;
+    const startStep=loop.checked&&elapsedSteps>2*period?steps-2*period+1:prevSteps+1;
+    for(let step=startStep;step<=steps;step++){
+      if(wrapsAt(step))beginRun();
+      if(step<steps)markSkippedPosition(posAt(step));
+    }
+    if(!reverse)travel=((scanOrigin+steps)%end)<span?1:-1;
+    index=posAt(steps);render();
   }
   if(finished){move(lower);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
@@ -554,7 +865,7 @@ function tick(now,epoch){
     if(!awaitingTail){
       const endIndex=length-1;
       if(endIndex>index){
-        run.skipped+=endIndex-index-1;
+        markSkippedRange(index,endIndex);
         index=endIndex;
         render();
       }
@@ -572,10 +883,10 @@ function tick(now,epoch){
     : offset;
   let changeSound=false;
   if(wrapped){
-    run.skipped+=Math.max(0,loopEnd-index);
+    markSkippedRange(index,loopEnd+1);
     activateFullAudio();
     beginRun();
-    run.skipped=next-loopStart;
+    markSkippedRange(loopStart-1,next);
   }
   if(next!==index||wrapped){
     // Keep the already playing WAV through the opening boundary. At the first
@@ -583,7 +894,7 @@ function tick(now,epoch){
     const crossesTail=!!tailAudio&&!preferFullAudio&&((index<openingLength)!==(next<openingLength));
     changeSound=crossesTail&&selectedSound(index)?.audioSrc!==selectedSound(next)?.audioSrc;
     const clampedNext=changeSound&&!wrapped&&next>=openingLength?openingLength:next;
-    if(!wrapped&&clampedNext>index+1)run.skipped+=clampedNext-index-1;
+    if(!wrapped&&clampedNext>index+1)markSkippedRange(index,clampedNext);
     index=clampedNext;
     if(changeSound&&index>=openingLength)activateFullAudio();
     render();
@@ -617,13 +928,14 @@ function startPlayback(previewOnly){
   if(direction.value==='forward'&&(index<lower||index>=upper))index=lower;
   if(index===lower||index===upper)travel=index===upper?-1:1;
   activateFullAudio();
-  if(playedOnce&&index===lower){
+  const replayEntry=direction.value==='reverse'?upper:lower;
+  if(playedOnce&&index===replayEntry){
     beginRun();
     pendingReplay=true;
   }else if(!playedOnce){
     beginRun();
   }
-  playing=true;updatePlayControls();render();syncAudio();
+  playing=true;updatePlayControls();render();syncAudio(true);
 }
 play.onclick=()=>queuedFullPlay?cancelQueuedPlay():startPlayback(false);
 playOpening.onclick=()=>{cancelQueuedPlay();startPlayback(true);};
@@ -657,28 +969,25 @@ byId('prev').onclick=()=>move((pendingSeek??index)-1);byId('next').onclick=()=>m
 seek.oninput=queueSeek;
 seek.onchange=()=>{activateFullAudio();move(Number(seek.value));syncAudio();};
 viewClock.onchange=()=>{stop();render();syncAudio();};
-full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;listen.onchange=()=>{activateFullAudio();syncAudio();};
+full.onchange=render;overlay.onchange=renderOverlay;comparisonMode.onchange=renderOverlay;
+listen.onchange=()=>{activateFullAudio();if(playing)beginRun();syncAudio();};
 direction.onchange=()=>{
   updatePlayControls();
   activateFullAudio();
   finishStall();
   heldAtFrontier=false;
   travel=index===lastFrame()?-1:1;
+  if(playing)beginRun();
   syncAudio();
 };
-speed.onchange=()=>{byId('custom-speed-control').hidden=speed.value!=='custom';syncAudio();};
+speed.onchange=()=>{byId('custom-speed-control').hidden=speed.value!=='custom';if(playing)beginRun();syncAudio();};
 customSpeed.onchange=()=>{
   const value=Number(customSpeed.value);
   if(!Number.isFinite(value)||value<.25||value>2){customSpeed.value=String(customRate);return;}
   customRate=value;
+  if(playing)beginRun();
   syncAudio();
 };
-for(const column of columns)for(const row of column.frames)if(row.image){
-  row.image.onload=row.image.onerror=()=>{
-    // A prefetched neighbour finishing its load need not redraw every lane.
-    if(!playing||alignedView()||overlay.value||column.frames[index]===row)render();
-  };
-}
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
 updatePlayControls();syncAudio();renderLoop();render();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
@@ -717,8 +1026,14 @@ function receiveTail(update){
     decodingTail=end<additional;
     awaitingTail=decodingTail||update.more===true;
     for(const [i,column] of columns.entries()){
-      const ready=rows[i].slice(published,end);
-      for(const row of ready)row.image.onload=row.image.onerror=render;
+      const ready=rows[i].slice(published,end).map(row=>{
+        const entry=adoptSharedImage(row.src,row.image);
+        if(!wholeTail){
+          boundarySrcs.add(row.src);
+          while(boundarySrcs.size>columns.length*2)boundarySrcs.delete(boundarySrcs.values().next().value);
+        }
+        return {...row,entry,image:entry?.image??null};
+      });
       column.frames.push(...ready);
     }
     if(!awaitingTail){

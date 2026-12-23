@@ -4,6 +4,26 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 
 export type FlatShotProof = { key: string; assets: Asset[] };
 
+const SHA256_HEX = /^[a-f0-9]{64}$/u;
+
+function verifiedShotImages(
+  project: Project,
+  shot: Shot,
+  requireHexSha: boolean,
+  maxAssets?: number,
+): Extract<Asset, { kind: 'image' }>[] | undefined {
+  const rawAssets = collectExportPreparationMedia({ ...project, shots: [shot] }, undefined, undefined, []).map(row => row.asset);
+  if (!rawAssets.length || (maxAssets !== undefined && rawAssets.length > maxAssets)) return;
+  const assets = rawAssets.filter((asset): asset is Extract<Asset, { kind: 'image' }> =>
+    asset.kind === 'image' &&
+    (asset.mimeType === 'image/png' || asset.mimeType === 'image/jpeg') &&
+    (requireHexSha ? SHA256_HEX.test(asset.sha256 ?? '') : Boolean(asset.sha256)));
+  if (assets.length !== rawAssets.length) return;
+  const assetIds = new Set(assets.map(asset => asset.id));
+  if (shot.layers.some(layer => layer.source.kind === 'asset' && !assetIds.has(layer.source.assetId))) return;
+  return assets;
+}
+
 /**
  * Only a standalone ordinary still-image Shot is supported here. Retain every
  * input except other Shots and the Project update timestamp; nothing is inferred
@@ -16,10 +36,8 @@ export function flatShotProof(project: Project, shot: Shot): FlatShotProof | und
       shot.layers.some(layer => layer.source.kind !== 'asset' || layer.parentLayerId || layer.parentKeys?.length ||
         layer.parentSpaceOffset || layer.parentAttachment || layer.pinWarp || layer.maskTargets ||
         layer.proceduralMotion || layer.effectStack || layer.visualEffects || layer.adjustment || layer.particleEmitter)) return;
-  const assets = collectExportPreparationMedia({ ...project, shots: [shot] }, undefined, undefined, []).map(row => row.asset);
-  if (!assets.length || assets.length > 12 || assets.some(asset => asset.kind !== 'image' ||
-      (asset.mimeType !== 'image/png' && asset.mimeType !== 'image/jpeg') || !asset.sha256) ||
-      shot.layers.some(({ source }) => source.kind !== 'asset' || !assets.some(asset => asset.id === source.assetId))) return;
+  const assets = verifiedShotImages(project, shot, false, 12);
+  if (!assets) return;
   const projected = { ...project, shots: [shot], updatedAt: undefined };
   return { key: createHash('sha256').update(JSON.stringify(projected)).digest('hex'), assets };
 }
@@ -31,4 +49,55 @@ export function flatMotionProof(project: Project, shot: Shot): FlatShotProof | u
     layer.visualPlaceholder || layer.startTimeMs || layer.animationPlayback || layer.animationTimeLink ||
     layer.depthKeys?.length || layer.endEffectorLocks?.length || layer.controllerTracks?.length)) return;
   return flatShotProof(project, { ...shot, layers: shot.layers.map(layer => ({ ...layer, shotMotion: undefined })) });
+}
+
+/**
+ * Reuse gate for editorial multi-shot cuts with composite/single-image characters,
+ * control parents, manual/hybrid cameras, dialogues, and discrete expression/flip
+ * events. Does not relax `flatShotProof` or `flatMotionProof`; callers must feed
+ * the returned image digests (and a process-local font session) into
+ * `prepareRepeatFrame` with the real Shot (including `audioClips`).
+ */
+export function editorialShotPoseProof(project: Project, shot: Shot): FlatShotProof | undefined {
+  if (shot.sharedSceneLink || shot.projectedCompositionId || shot.retainedBeyondDuration ||
+      shot.effectCues?.length || shot.camera?.autoFraming ||
+      (shot.camera && shot.camera.mode !== 'manual' && shot.camera.mode !== 'hybrid') ||
+      !shot.layers.length) return;
+  // collectExportPreparationMedia omits skin mouthOpen overrides and silent
+  // audioDurationMode talking-animation frames; stay conservative in those cases.
+  if (shot.dialogues.some(dialogue => !dialogue.audioClipId && Boolean(dialogue.audioDurationMode) && !dialogue.autoSpeechDisabled)) return;
+  const charactersById = new Map(project.characters.map(character => [character.id, character]));
+  if (shot.layers.some(layer => {
+    if (layer.visualPlaceholder || layer.pinWarp || layer.visualEffects || layer.maskTargets?.length ||
+        layer.effectStack?.length || layer.adjustment || layer.particleEmitter ||
+        layer.proceduralMotion?.some(controller => controller.enabled)) return true;
+    const { source } = layer;
+    if (source.kind === 'asset' || source.kind === 'control') return false;
+    if (source.kind !== 'character') return true;
+    const character = charactersById.get(source.characterId);
+    return !character || character.mode === 'adaptive-parts' || Boolean('skins' in character && character.skins?.length);
+  })) return;
+  const assets = verifiedShotImages(project, shot, true);
+  if (!assets) return;
+  const key = createHash('sha256').update(JSON.stringify([
+    project.width,
+    project.height,
+    shot.backgroundLayerId,
+    assets.map(asset => [asset.id, asset.sha256, asset.width, asset.height, asset.mimeType]),
+  ])).digest('hex');
+  return { key, assets };
+}
+
+/**
+ * Distinguishes native shot subtitles (`undefined`), explicit empty overrides
+ * (`[]` or inter-cue gaps), and active sequence captions so reuse never
+ * equates `[]` with `undefined` or leaks native shot subtitles across lanes.
+ */
+export function editorialCaptionReuseKey(
+  captions: readonly { id: string; text: string; anchorY?: number; style: unknown }[] | undefined,
+  fontSession: string,
+): string {
+  if (captions === undefined) return 'native';
+  if (captions.length === 0) return 'override-empty';
+  return JSON.stringify(['override', fontSession, captions.map(cue => [cue.id, cue.text, cue.anchorY, cue.style])]);
 }

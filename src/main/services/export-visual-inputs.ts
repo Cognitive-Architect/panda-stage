@@ -8,7 +8,7 @@ import type { FrozenExportInput } from './ExportPreparationService';
 import { isFrozenStill } from './export-still-shot';
 
 // Without a verified font environment, only trust subtitles in this process.
-const localFontSession = randomUUID();
+export const localFontSession = randomUUID();
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 /** The MP4 mix switch never reaches the painter. Keep the normal profile's
