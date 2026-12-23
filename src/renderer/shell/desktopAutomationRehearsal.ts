@@ -21,7 +21,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -1465,6 +1465,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请在新基线复核候选。' };
       }
       const { contactSound, ranking } = action;
+      if (ranking?.allPrepared && set.batch.rows.length > MAX_GRID_CANDIDATES)
+        return { ok: false, code: 'INVALID_REQUEST', message: '全组实测限已有百版网格规模；更大的显式计划请分组选查，不把截断当作全组。' };
       if (contactSound && !set.shotIds.includes(contactSound.shotId)) {
         return { ok: false, code: 'INVALID_REQUEST', message: '接触声音检查只适用于排练组中的镜头。' };
       }
@@ -1487,13 +1489,20 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const priority = (row: BatchRow) => row.direction ? preferred.get(row.direction) ?? preferred.size : preferred.size + 1;
       const ready = scoped.filter(row => row.status === 'ready').sort((first, second) => priority(first) - priority(second));
       const signatures = new Map<string, string>();
-      const ranked: { row: BatchRow; version: number; tier: number; error?: number }[] = [];
+      const ranked: { row: BatchRow; version: number; tier: number; error?: number; score?: ReturnType<typeof scoreRehearsalBatchCandidate> }[] = [];
       const timingEntries = [];
-      const evidence = [];
-      let duplicates = 0, unchanged = 0;
+      const evidence: ({ id: string; status: string; version?: number; duplicateOf?: string } &
+        Partial<ReturnType<typeof scoreRehearsalBatchCandidate>>)[] = [];
+      let duplicates = 0, unchanged = 0, unavailable = 0;
       for (const row of ready) {
         const candidate = set.candidates.get(row.id);
-        if (!candidate?.changes.length) {
+        if (!candidate) {
+          unavailable++;
+          if (contactSound) timingEntries.push({ id: row.id, status: 'candidate-unavailable' });
+          if (ranking) evidence.push({ id: row.id, status: 'candidate-unavailable' });
+          continue;
+        }
+        if (!candidate.changes.length) {
           unchanged++;
           if (contactSound) timingEntries.push({ id: row.id, status: 'unchanged' });
           if (ranking) evidence.push({ id: row.id, status: 'unchanged' });
@@ -1515,7 +1524,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const score = scoreRehearsalBatchCandidate(candidate.project, ranking);
           evidence.push({ id: row.id, version: candidate.version, ...score,
             status: score.error === undefined ? 'insufficient-evidence' : 'scored' });
-          if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error });
+          if (score.error !== undefined) ranked.push({ row, version: candidate.version, tier: 0, error: score.error, score });
           continue;
         }
         let tier = 0;
@@ -1536,25 +1545,69 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (ranking) ranked.sort((a, b) => (a.error ?? 0) - (b.error ?? 0));
       const directions = new Set<string>();
-      const recommendations = [];
-      const tiers = contactSound ? [0, 1, 2] : [0];
-      for (const tier of tiers) {
-        const distinct = [], overflow = [];
-        for (const { row, version, tier: entryTier, error } of ranked) {
-          if (entryTier !== tier) continue;
-          const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }),
-            ...(error !== undefined && { error }) };
-          if (!row.direction || directions.has(row.direction)) {
-            if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
-          } else {
-            directions.add(row.direction);
-            if (distinct.length < limit) distinct.push({ ...entry, reason:
-              preferred.has(row.direction) ? 'preferred-direction' : 'distinct-direction' });
+      const decisions = new Map<string, { status: string; against?: string; distancePx?: number; offsetDifferenceMs?: number }>();
+      const recommendations: { id: string; label: string; version: number; direction?: string; error?: number; reason: string }[] = [];
+      const diverse = ranking?.diversity;
+      if (diverse) {
+        // Retain only mutually separated measured directions. Never fill a
+        // requested slate with renamed or unmeasured alternatives.
+        const chosen: typeof ranked = [];
+        for (const entry of ranked) {
+          const { row, version, score, error } = entry;
+          if (!row.direction) { decisions.set(row.id, { status: 'direction-not-declared' }); continue; }
+          if (directions.has(row.direction)) {
+            decisions.set(row.id, { status: 'same-direction', against: chosen.find(item => item.row.direction === row.direction)?.row.id });
+            continue;
           }
+          if (score?.geometry.status !== 'checked') { decisions.set(row.id, { status: 'insufficient-evidence' }); continue; }
+          let near: { against: string; distancePx: number; offsetDifferenceMs?: number } | undefined;
+          for (const prior of chosen) {
+            const previous = prior.score!;
+            if (previous.geometry.status !== 'checked') continue;
+            const distancePx = Math.hypot(score.geometry.point.x - previous.geometry.point.x, score.geometry.point.y - previous.geometry.point.y);
+            const offsetDifferenceMs = score.sound?.status === 'checked' && previous.sound?.status === 'checked'
+              ? Math.abs(score.sound.actualOffsetMs - previous.sound.actualOffsetMs) : undefined;
+            if (distancePx < diverse.minimumDistancePx &&
+                !(diverse.minimumOffsetMs !== undefined && offsetDifferenceMs !== undefined && offsetDifferenceMs >= diverse.minimumOffsetMs)) {
+              near = { against: prior.row.id, distancePx, ...(offsetDifferenceMs !== undefined && { offsetDifferenceMs }) };
+              break;
+            }
+          }
+          if (near) { decisions.set(row.id, { status: 'near-measured-direction', ...near }); continue; }
+          if (chosen.length >= limit) { decisions.set(row.id, { status: 'slate-full' }); continue; }
+          directions.add(row.direction); chosen.push(entry);
+          decisions.set(row.id, { status: 'selected' });
+          recommendations.push({ id: row.id, label: row.label, version, direction: row.direction, error,
+            reason: 'measured-distinct-direction' });
         }
-        recommendations.push(...[...distinct, ...overflow].slice(0, limit - recommendations.length));
-        if (recommendations.length === limit) break;
+      } else {
+        const tiers = contactSound ? [0, 1, 2] : [0];
+        for (const tier of tiers) {
+          const distinct = [], overflow = [];
+          for (const { row, version, tier: entryTier, error } of ranked) {
+            if (entryTier !== tier) continue;
+            const entry = { id: row.id, label: row.label, version, ...(row.direction && { direction: row.direction }),
+              ...(error !== undefined && { error }) };
+            if (!row.direction || directions.has(row.direction)) {
+              if (overflow.length < limit) overflow.push({ ...entry, reason: 'remaining-unique' });
+            } else {
+              directions.add(row.direction);
+              if (distinct.length < limit) distinct.push({ ...entry, reason:
+                preferred.has(row.direction) ? 'preferred-direction' : 'distinct-direction' });
+            }
+          }
+          recommendations.push(...[...distinct, ...overflow].slice(0, limit - recommendations.length));
+          if (recommendations.length === limit) break;
+        }
       }
+      const screening = ranking && (ranking.allPrepared || diverse) ? scoped.map(row => {
+        const measured = evidence.find(item => item.id === row.id);
+        const decision = decisions.get(row.id);
+        const selected = recommendations.some(item => item.id === row.id);
+        return { ...batchRow(row), decision: row.status !== 'ready' ? 'not-ready' :
+          decision?.status ?? (selected ? 'selected' : measured?.status === 'scored' ? 'not-selected' : measured?.status ?? 'not-measured'),
+          ...(decision && { separation: decision }) };
+      }) : undefined;
       return result({ status: 'batch-shortlist', ...batchProgress(set),
         basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
           contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
@@ -1562,8 +1615,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(ranking && { ranking: { geometry: ranking.geometry,
           ...(ranking.sound && { sound: ranking.sound }),
           pixelCapture: false, soundReview: ranking.sound ? 'not-listened' : 'not-requested',
-          candidatesRequested: scoped.length, candidatesReady: ready.length, candidatesMeasured: evidence.length - duplicates - unchanged,
-          candidatesScored: ranked.length, rows: evidence, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }),
+          candidatesRequested: scoped.length, candidatesReady: ready.length, candidatesMeasured: evidence.length - duplicates - unchanged - unavailable,
+          candidatesScored: ranked.length, rows: evidence,
+          ...(screening && { screening, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
+            ...(diverse && { diversity: { ...diverse, selectedDirections: directions.size, requestedDirections: limit,
+              missingDirections: Math.max(0, limit - directions.size), basis: 'measured-point-and-optional-authored-clock', algorithm: 'greedy-target-error' } }) }),
+          notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }),
         ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });

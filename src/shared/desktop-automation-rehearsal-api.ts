@@ -135,7 +135,11 @@ const RehearsalAdoptionSchema = z.strictObject({
 
 const BatchRankWeight = z.number().min(0.01).max(100);
 export const RehearsalBatchRankingSchema = z.strictObject({
-  candidateIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length),
+  candidateIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length).optional(),
+  allPrepared: z.literal(true).optional(),
+  // A direction label alone cannot prove an actually different performance.
+  diversity: z.strictObject({ minimumDistancePx: z.number().positive().max(100_000),
+    minimumOffsetMs: z.number().positive().max(20_000).optional() }).optional(),
   geometry: z.strictObject({
     shotId: z.uuid(), layerId: z.uuid(), boneId: z.uuid().optional(), frameIndex: TimeMsSchema,
     target: z.strictObject({ x: z.number().min(-100_000).max(100_000), y: z.number().min(-100_000).max(100_000) }),
@@ -144,9 +148,10 @@ export const RehearsalBatchRankingSchema = z.strictObject({
   sound: RehearsalContactSoundSchema.extend({
     shotId: z.uuid(), scaleMs: z.number().min(0.01).max(20_000), weight: BatchRankWeight,
   }).optional(),
-});
+}).refine(row => Boolean(row.candidateIds) !== Boolean(row.allPrepared) &&
+  (!row.diversity?.minimumOffsetMs || !!row.sound), 'Choose a bounded explicit list or all prepared rows; sound separation requires a sound clock.');
 export type RehearsalBatchRanking = z.infer<typeof RehearsalBatchRankingSchema>;
-const MAX_GRID_CANDIDATES = 100;
+export const MAX_GRID_CANDIDATES = 100;
 const GridAxisFields = { label: z.string().trim().min(1).max(32), shotId: z.uuid() };
 const gridValues = <T extends z.ZodType<number | string>>(value: T) => z.array(value).min(2).max(MAX_GRID_CANDIDATES)
   .refine(values => new Set(values).size === values.length, 'Use distinct values on each variation axis.');
