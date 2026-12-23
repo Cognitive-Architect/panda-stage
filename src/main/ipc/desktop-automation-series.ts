@@ -562,7 +562,7 @@ export function createDesktopAutomationSeries(options: {
     return again?.occurrence?.token === allowed.occurrence?.token ? allowed.occurrence?.token : undefined;
   }
 
-  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false): Promise<ApprovedHistoryRange | null> {
+  async function searchApprovedRange(request: MuseHistorySelection, current: Project, currentRoot: string, wholeScene = false, usage: 'example' | 'counterexample' = 'example'): Promise<ApprovedHistoryRange | null> {
     const editorRoot = await canonicalEditorRoot(currentRoot);
     if (!editorRoot) return null;
     const series = await latestPerformanceSeries(request.seriesId);
@@ -570,7 +570,7 @@ export function createDesktopAutomationSeries(options: {
     const episode = series?.episodes.find(row => row.episodeId === resource?.episodeId);
     const work = series?.episodes.find(row => row.projectId === current.id && samePath(row.projectRoot, editorRoot));
     if (!series || !resource || !episode || !work || !resource.sourcePin) return null;
-    const approved = searchableApprovals(resource, work.episodeId).filter(({ approval, range }) =>
+    const approved = searchableApprovals(resource, work.episodeId, usage).filter(({ approval, range }) =>
       (!wholeScene || approval.sceneContextHash) && range.shotId === request.shotId &&
       range.layerId === request.layerId && range.eventId === request.eventId &&
       range.startMs <= request.startMs && range.endMs >= request.endMs);
@@ -588,7 +588,7 @@ export function createDesktopAutomationSeries(options: {
     const latest = await latestPerformanceSeries(request.seriesId,
       async () => checked.version === await projectFileVersion(checked.root).catch(() => undefined));
     if (!latest || !historicalScopeUnchanged(latest, work, episode, resource) ||
-        !searchableApprovals(latest.resources.find(row => row.id === resource.id)!, work.episodeId)
+        !searchableApprovals(latest.resources.find(row => row.id === resource.id)!, work.episodeId, usage)
           .some(row => fingerprint(row.approval) === fingerprint(confirmed.approval))) return null;
     const { shotId, layerId, eventId, startMs, endMs } = confirmed.range;
     return { root: checked.root, project: checked.project, episodeId: episode.episodeId,
@@ -1312,13 +1312,13 @@ export function createDesktopAutomationSeries(options: {
     return scope.kind === 'series' || scope.kind === 'work' && scope.episodeId === targetId;
   }
 
-  function searchableApprovals(resource: Resource, targetId?: string) {
+  function searchableApprovals(resource: Resource, targetId?: string, usage: 'example' | 'counterexample' = 'example') {
     if (!resource.sourcePin || resource.kind !== 'character-action' ||
         resource.recommendationExclusions?.some(scope => scopedApproval(scope, targetId))) return [];
     return approvalsOf(resource).flatMap(approval => {
       const range = approval.performance;
       const hash = approval.performanceHash;
-      return range?.usage === 'example' && hash && scopedApproval(approval.scope, targetId)
+      return range?.usage === usage && hash && scopedApproval(approval.scope, targetId)
         ? [{ approval, range, hash }] : [];
     });
   }
@@ -1382,7 +1382,7 @@ export function createDesktopAutomationSeries(options: {
     const byEpisode = new Map(inSeries.episodes.map(episode => [episode.episodeId, episode]));
     const authorized = inSeries.resources.flatMap(resource => {
       const episode = byEpisode.get(resource.episodeId);
-      const approvals = searchableApprovals(resource, target.episodeId);
+      const approvals = searchableApprovals(resource, target.episodeId, command.performanceUsage);
       return episode && approvals.length && (command.storyTime === undefined ||
         episode.story.start <= command.storyTime && command.storyTime < episode.story.end) ? [{ episode, resource, approvals }] : [];
     });
@@ -1412,7 +1412,8 @@ export function createDesktopAutomationSeries(options: {
         const { approval, range, hash } = approved;
         const baseRow = { sourceEpisodeId: episode.episodeId, episodeLabel: episode.label, projectId: episode.projectId,
           resourceRecordId: resource.id, sourceRecordedAt: resource.sourcePin!.projectUpdatedAt, story: episode.story,
-          scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const };
+          scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const,
+          ...(range.usage === 'counterexample' && { performanceUsage: 'counterexample' as const }) };
         const labels = [episode.label];
         let status: SeriesPerformanceSearchRow['status'] = verified.status;
         let source: SeriesPerformanceSearchRow['source'];
@@ -1432,15 +1433,24 @@ export function createDesktopAutomationSeries(options: {
             const { shotId, layerId, eventId, startMs, endMs } = range;
             source = { currentSavedAt: project.updatedAt, shotName: shot.name, layerName: layer.name, actorName: actor.name, characterId: actor.id,
               actionName: action.name, identities, startMs, endMs,
-              borrowOccurrence: { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
-                token: savedPerformanceToken(inSeries, target, episode, resource, approved, verified.version) },
+              ...((range.usage === 'example' || approval.allowCounterexampleBorrow) && { borrowOccurrence: {
+                sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+                ...(range.usage === 'counterexample' && { performanceUsage: 'counterexample' as const }),
+                token: savedPerformanceToken(inSeries, target, episode, resource, approved, verified.version) } }),
               expressionEventCount: shot.timelineEvents.filter(event => event.type === 'expression' && event.layerId === layer.id &&
                 event.startMs < endMs && event.endMs > startMs).length };
             if (approval.sceneContextHash && approval.sceneContextHash === approvedSceneEvidence(project, shot, verified.version)) {
+              // A partially overlapping line has no verified word-to-frame map.
+              // Do not disclose its whole text as if all words lay inside the approved interval.
+              const dialogueEvidence = shot.dialogues.filter(line => line.startMs >= startMs && line.endMs <= endMs)
+                .slice(0, 24).map(line => ({ text: line.text, startMs: line.startMs, endMs: line.endMs }));
+              source.dialogueEvidence = dialogueEvidence;
+              labels.push(...dialogueEvidence.map(line => line.text));
               source.context = { manualCameraAtStart: evaluateManualCamera(shot, startMs),
                 authoredAudio: shot.audioClips.filter(clip => clip.startMs < endMs && clip.endMs > startMs).slice(0, 12)
                   .map(clip => ({ clipId: clip.id, name: clip.name, role: clip.role, muted: !!clip.muted || clip.volume === 0 })),
                 occurrence: { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+                  ...(range.usage === 'counterexample' && { performanceUsage: 'counterexample' as const }),
                   token: savedPerformanceToken(inSeries, target, episode, resource, approved, verified.version) } };
             }
           }
@@ -1449,7 +1459,8 @@ export function createDesktopAutomationSeries(options: {
         // method text, never the old source's purpose, conditions or locators.
         const purpose = status === 'verified' ? range.purpose ?? '' : '';
         const conditions = status === 'verified' ? range.conditions : '';
-        const reason = (status === 'verified' ? approval.note : retainablePerformanceNote(approval)) ?? '';
+        const reason = (status === 'verified' ? approval.note :
+          range.usage === 'counterexample' && approval.retainCounterexampleEvidence ? approval.note : retainablePerformanceNote(approval)) ?? '';
         if (status !== 'verified' && !reason) continue;
         if (!matches([...labels, purpose, reason, conditions])) continue;
         if (found++ < offset) continue;
@@ -1479,11 +1490,12 @@ export function createDesktopAutomationSeries(options: {
     const check=async()=>{
       const physicalRoot=await canonicalEditorRoot(editorScopeRoot);
       if(!physicalRoot || !samePath(target.projectRoot,physicalRoot))return undefined;
-      const checked=await searchApprovedRange(range,editor.project,target.projectRoot);
+      const checked=await searchApprovedRange(range,editor.project,target.projectRoot,false,selected.performanceUsage);
       if(!checked || checked.episodeId!==source.episodeId || checked.project.id!==source.projectId || !checked.presentation.saved) return undefined;
       const current=await latestPerformanceSeries(inSeries.id);
       const record=current?.resources.find(row=>row.id===range.resourceRecordId && row.episodeId===source.episodeId);
-      const approved=current && record && historicalScopeUnchanged(current,target,source,checked.presentation.resource) && searchableApprovals(record,target.episodeId).find(row=>
+      const approved=current && record && historicalScopeUnchanged(current,target,source,checked.presentation.resource) && searchableApprovals(record,target.episodeId,selected.performanceUsage).find(row=>
+        (row.range.usage !== 'counterexample' || row.approval.allowCounterexampleBorrow && !!command.currentCharacterId && !!command.counterexampleIntent) &&
         row.range.shotId===range.shotId && row.range.layerId===range.layerId && row.range.eventId===range.eventId &&
         row.range.startMs===range.startMs && row.range.endMs===range.endMs &&
         savedPerformanceToken(current!,target,source,record,row,checked.presentation.saved!.version)===selected.token);
@@ -1519,7 +1531,7 @@ export function createDesktopAutomationSeries(options: {
       if(!result.ok || result.status!=='selected')return reject('回忆来源暂不可用。');
       return ok({sourceToken:result.sourceToken,selection,shotId:projection.shotId,sourceEpisode:source.label,
         sourceSkinName:projection.sourceSkinName,sourceRange:projection.sourceRange,durationMs:projection.durationMs,
-        note:command.currentCharacterId?'仅借获准的动作片段，当前造型和已有镜头不变；可将新动作用于新镜。':
+        note:selected.performanceUsage === 'counterexample' ? '仅为明确新用途“' + command.counterexampleIntent + '”借反例区间，原否决状态不变。' : command.currentCharacterId?'仅借获准的动作片段，当前造型和已有镜头不变；可将新动作用于新镜。':
           '从已认可片段独立复制旧造型和动作。原集机位、其他演员及声音不导入；在新镜录音、调整停顿。',items:result.items});
     }catch(error){return reject(error instanceof Error?error.message:'回忆来源暂不可用。');}
   }
@@ -1550,7 +1562,7 @@ export function createDesktopAutomationSeries(options: {
           !currentSource || currentSource.projectId !== episode.projectId || !samePath(currentSource.projectRoot, root) || !resource ||
           (workbench && !matchedEditor(workbench)) || resourceEvidence(project, resource).status !== 'verified') return false;
       const sceneContextHash = approvedSceneEvidence(project, shot, version);
-      return searchableApprovals(resource, currentTarget.episodeId).some(approved =>
+      return searchableApprovals(resource, currentTarget.episodeId, selected.performanceUsage).some(approved =>
         approved.approval.sceneContextHash === sceneContextHash && samePerformance(approved.range, selected) &&
         performanceEvidence(project, resource, approved.range) === approved.hash &&
         savedPerformanceToken(current, currentTarget, currentSource, resource, approved, version) === selected.token);

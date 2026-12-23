@@ -93,6 +93,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [comparisonId, setComparisonId] = useState('');
   const [shareScene, setShareScene] = useState(false);
   const [retainMethod, setRetainMethod] = useState(false);
+  const [retainCounterexample, setRetainCounterexample] = useState(false);
+  const [allowCounterexampleBorrow, setAllowCounterexampleBorrow] = useState(false);
   const [usage, setUsage] = useState<'example' | 'counterexample'>('example');
   const [scope, setScope] = useState<'series' | 'work' | 'style' | 'habit'>('series');
   const [habitKey, setHabitKey] = useState('');
@@ -228,7 +230,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     setRemoval(undefined);
     setReviewed(undefined);
     setShareScene(false);
-    setRetainMethod(false);
+    setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
     setRecords(undefined);
   }
 
@@ -276,14 +278,18 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           performanceHash: result.performanceHash as string,
           sceneContextHash: typeof result.sceneContextHash === 'string' ? result.sceneContextHash : undefined });
         setShareScene(false);
-        setRetainMethod(false);
+        setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
       }
       if (operation === 'approve' && reviewed && reviewCurrent) {
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
           expectedPerformanceHash: reviewed.performanceHash,
-          ...(shareScene && (scope === 'series' || scope === 'work') && usage === 'example' && reviewed.sceneContextHash
+          ...(shareScene && (scope === 'series' || scope === 'work') && reviewed.sceneContextHash
             ? { expectedSceneContextHash: reviewed.sceneContextHash } : {}),
           approval: { director: director.trim(), note: reason.trim(),
+            ...(usage === 'counterexample' && (scope === 'series' || scope === 'work') && {
+              ...(retainCounterexample && { retainCounterexampleEvidence: true as const }),
+              ...(allowCounterexampleBorrow && { allowCounterexampleBorrow: true as const }),
+            }),
             ...(retainMethod && scope !== 'habit' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint')
               ? { retainMethodText: true as const } : {}),
             scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : scope === 'style' ? { kind: 'style', label: styleTag } :
@@ -381,15 +387,15 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         <details>
           <summary>明确认可这段表演</summary>
           <div className="performance-note-row">
-            <label>理由<input maxLength={512} value={reason} onChange={e => { setReason(e.target.value); setRetainMethod(false); }}/></label>
+            <label>理由<input maxLength={512} value={reason} onChange={e => { setReason(e.target.value); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}/></label>
             <label>理由来源 <input maxLength={256} placeholder="留空为记录人" value={reasonAuthor} onChange={e => setReasonAuthor(e.target.value)}/></label>
             <label>对照引用备注（不保存画面）<input maxLength={128} value={comparisonId} onChange={e => setComparisonId(e.target.value)}/></label>
             {scope !== 'style' && <label>剧情用途（选填）<input maxLength={256} value={purpose} onChange={e => setPurpose(e.target.value)}/></label>}
-            <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); }}/></label>
-            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setShareScene(false); }}>
+            <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}/></label>
+            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>
             </select></label>
-            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setRetainMethod(false); setShareScene(false); }}>
+            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option><option value="habit">定时表演习惯</option>
             </select></label>
             {scope === 'habit' && <>
@@ -404,15 +410,19 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
               <label>故事时间止（不含）<input type="number" min={1} value={habitEnd} onChange={e => setHabitEnd(e.target.value)}/></label>
               <p>临时例外选“仅本镜”与“反例”；长期转变设置新的故事区间；并列变体使用不同习惯键。</p>
             </>}
-            {(scope === 'series' || scope === 'work') && usage === 'example' && reviewCurrent && !!reviewed?.sceneContextHash &&
+            {(scope === 'series' || scope === 'work') && reviewCurrent && !!reviewed?.sceneContextHash &&
               <label><input type="checkbox" checked={shareScene} onChange={e => setShareScene(e.target.checked)}/>
                 同时允许在该范围回看已核对整镜及机位、音轨线索</label>}
+            {(scope === 'series' || scope === 'work') && usage === 'counterexample' && reviewCurrent && <>
+              <label><input type="checkbox" checked={retainCounterexample} onChange={e => setRetainCounterexample(e.target.checked)}/>缺源时仍可查这条反例理由（仅文字）</label>
+              <label><input type="checkbox" checked={allowCounterexampleBorrow} onChange={e => setAllowCounterexampleBorrow(e.target.checked)}/>可为明确新用途只借本段动作，不改变原否决</label>
+            </>}
             {scope === 'style' && <>
-              <label>风格<input maxLength={256} value={style} onChange={e => { setStyle(e.target.value); setRetainMethod(false); }}/></label>
+              <label>风格<input maxLength={256} value={style} onChange={e => { setStyle(e.target.value); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}/></label>
               <label>本次选择<input maxLength={256} placeholder="这次要达到的目的（选填）" value={stylePurpose}
                 onChange={e => setStylePurpose(e.target.value)}/></label>
               <label>选择依据<select value={styleMotive} onChange={e => { setStyleMotive(e.target.value === 'intentional' ? 'intentional' :
-                e.target.value === 'constraint' ? 'constraint' : ''); setRetainMethod(false); }}>
+                e.target.value === 'constraint' ? 'constraint' : ''); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}>
                 <option value="">未分类</option><option value="intentional">有意采用</option><option value="constraint">受时间或素材限制</option>
               </select></label>
               {styleMotive && <label>例外<input maxLength={256} value={styleException} onChange={e => setStyleException(e.target.value)}/></label>}

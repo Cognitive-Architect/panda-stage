@@ -133,7 +133,8 @@ const reviewHash = z.string().regex(/^[0-9a-f]{64}$/u);
 const usage = z.enum(['example', 'counterexample']);
 const approval = z.strictObject({ director: label, scope: recommendationScope, note: z.string().trim().max(512).optional(), performance: performanceContext.optional(),
   performanceHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(), sceneContextHash: reviewHash.optional(),
-  retainMethodText: z.literal(true).optional() });
+  retainMethodText: z.literal(true).optional(),
+  retainCounterexampleEvidence: z.literal(true).optional(), allowCounterexampleBorrow: z.literal(true).optional() });
 export interface SeriesRetainedMethod {
   resourceRecordId: string;
   sourceEpisodeId: string;
@@ -196,9 +197,12 @@ const approve = z.strictObject({ ...base, action: z.literal('approve-resource'),
   'Only an explicitly endorsed example may retain its written method.')
   .refine(item => item.approval.scope.kind !== 'habit' || Boolean(item.approval.performance && !item.approval.retainMethodText),
     'Habit requires an exact selected performance and cannot grant detached text access.')
-  .refine(item => !item.expectedSceneContextHash || item.approval.performance?.usage === 'example' &&
+  .refine(item => !(item.approval.retainCounterexampleEvidence || item.approval.allowCounterexampleBorrow) ||
+    Boolean(item.approval.note && item.approval.performance?.usage === 'counterexample' &&
+      (item.approval.scope.kind === 'series' || item.approval.scope.kind === 'work')), 'Counterexample evidence/borrowing requires explicit scoped authorization.')
+  .refine(item => !item.expectedSceneContextHash || Boolean(item.approval.performance) &&
     (item.approval.scope.kind === 'series' || item.approval.scope.kind === 'work'),
-    'Only explicitly reusable series/work examples can expose the complete saved scene context.');
+    'Only explicitly authorized series/work evidence can expose the complete saved scene context.');
 const withdrawApproval = z.strictObject({ ...base, action: z.literal('withdraw-approval'), resourceRecordId: id,
   approvalScope: recommendationScope.optional(), performanceUsage: usage.optional(),
 }).refine(item => Boolean(item.approvalScope) === Boolean(item.performanceUsage), 'Specify scope and usage together.');
@@ -221,12 +225,14 @@ const observeHistory = z.strictObject({ ...base, action: z.literal('observe-hist
 // resource name is never a substitute for its saved occurrence/version.
 const performanceLookup = { ...base, episodeId: id };
 const searchPerformances = z.strictObject({ ...performanceLookup, action: z.literal('search-performances'),
-  terms: z.array(label).min(1).max(6), offset: clock.max(100_000).optional(), sourceOffset: clock.max(100_000).optional(), storyTime: clock.optional() });
+  terms: z.array(label).min(1).max(6), performanceUsage: usage.optional(), offset: clock.max(100_000).optional(), sourceOffset: clock.max(100_000).optional(), storyTime: clock.optional() });
 const performanceLocator = z.strictObject({ sourceEpisodeId: id, resourceRecordId: id,
-  shotId: id, layerId: id, eventId: id, startMs: clock, endMs: clock, token: reviewHash })
+  shotId: id, layerId: id, eventId: id, startMs: clock, endMs: clock, token: reviewHash, performanceUsage: usage.optional() })
   .refine(item => item.startMs < item.endMs, 'Expected a nonempty saved occurrence.');
 const prepareFlashback = z.strictObject({ ...performanceLookup, action: z.literal('prepare-flashback'),
-  occurrence: performanceLocator, currentCharacterId: z.uuid().optional() });
+  occurrence: performanceLocator, currentCharacterId: z.uuid().optional(), counterexampleIntent: label.optional() })
+  .refine(item => item.occurrence.performanceUsage !== 'counterexample' || Boolean(item.currentCharacterId && item.counterexampleIntent),
+    'Explicitly name the new intended use and receiving character for a counterexample.');
 const observePerformance = z.strictObject({ ...performanceLookup, action: z.literal('observe-performance'),
   occurrence: performanceLocator, timeMs: clock, jobId: z.uuid() });
 export type SeriesPerformanceSearchRow = {
@@ -234,10 +240,11 @@ export type SeriesPerformanceSearchRow = {
   purpose: string; reason: string; conditions: string; sourceRecordedAt: string;
   status: 'verified' | 'stale' | 'unavailable' | 'mismatched';
   scope: 'series' | 'work';
+  performanceUsage?: 'example' | 'counterexample';
   story?: { start: number; end: number };
   source?: { currentSavedAt: string; shotName: string; actorName: string; layerName: string; characterId: string; actionName: string;
     identities: { identityId: string; label: string }[];
-    expressionEventCount: number; startMs: number; endMs: number; borrowOccurrence?: z.infer<typeof performanceLocator>;
+    expressionEventCount: number; startMs: number; endMs: number; dialogueEvidence?: { text: string; startMs: number; endMs: number }[]; borrowOccurrence?: z.infer<typeof performanceLocator>;
     context?: { manualCameraAtStart: { centerX: number; centerY: number; zoom: number; rotationDeg?: number };
       authoredAudio: { clipId: string; name: string; role: string; muted: boolean }[];
       occurrence: z.infer<typeof performanceLocator> }; };

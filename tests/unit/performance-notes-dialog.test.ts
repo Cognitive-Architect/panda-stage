@@ -107,9 +107,16 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(share()?.checked).toBe(false);
     await act(async () => share()?.click());
     await select('用途', 'counterexample');
-    expect(share()).toBeUndefined();
+    expect(share()?.checked).toBe(false);
+    const permission = (text:string) => [...host.querySelectorAll('label')].find(label=>label.textContent?.includes(text))?.querySelector<HTMLInputElement>('input');
+    const retain=permission('缺源时仍可查这条反例理由');
+    const borrow=permission('可为明确新用途只借本段动作');
+    expect(retain?.checked).toBe(false); expect(borrow?.checked).toBe(false);
+    await act(async()=>{retain?.click();borrow?.click();share()?.click();});
     await select('用途', 'example');
     expect(share()?.checked).toBe(false);
+    expect(permission('缺源时仍可查这条反例理由')).toBeUndefined();
+    expect(permission('可为明确新用途只借本段动作')).toBeUndefined();
     await setText('剧情用途（选填）', '开门表演');
     await press('认可本段');
     const approved = calls.mock.calls.map(([request]) => request.command).find(command => command.action === 'approve-resource');

@@ -23,6 +23,8 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
     setReceiver(id);
     setFlashback(current=>current?.selection.kind==='character-action'?undefined:current);
   }
+  const [counterexamples,setCounterexamples]=useState(false);
+  const [newIntent,setNewIntent]=useState('');
   const [storyTime,setStoryTime]=useState('');
   const [flashback,setFlashback]=useState<Flashback & {receiverVersion?:number}>();
   const [input, setInput] = useState('');
@@ -39,7 +41,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   const base = { name: 'series.continuity', seriesId, episodeId } as const;
   const story=storyTime.trim() ? Number(storyTime) : undefined;
   const storyValid=story===undefined || Number.isSafeInteger(story) && story>=0;
-  const storyFilter=story===undefined?{}:{storyTime:story};
+  const storyFilter={...(story===undefined?{}:{storyTime:story}),...(counterexamples && { performanceUsage: 'counterexample' as const })};
 
   async function run(command: Extract<DesktopSeriesCommand, { action: 'search-performances' | 'observe-performance' | 'prepare-flashback' }>,
     label?: string) {
@@ -100,11 +102,12 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
 
   const availableReceivers=editorProjectStore.getSnapshot()?.project.characters.filter(row=>row.mode==='adaptive-parts')??[];
   return <details>
-    <summary>按剧情用途或角色找回已获准表演</summary>
+    <summary>按用途、台词或理由找回已登记表演</summary>
     <form onSubmit={event => { event.preventDefault(); if (!busy && storyValid && terms.length > 0 && terms.length <= 6)
       void run({ ...base, action: 'search-performances', terms, ...storyFilter }); }}>
-      <label>剧情用途或角色<input maxLength={256} placeholder="如：五湖，见蛇" disabled={busy} value={input}
+      <label>剧情用途、台词或理由<input maxLength={256} placeholder="如：五湖，见蛇" disabled={busy} value={input}
         onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined);setFlashback(undefined); }}/></label>
+      <label><input type="checkbox" checked={counterexamples} disabled={busy} onChange={event=>{setCounterexamples(event.target.checked);setResult(undefined);setStill(undefined);setFlashback(undefined);setNewIntent('');}}/>显式查反例（非推荐）</label>
       <label>剧情时点（可选）<input type="number" min={0} value={storyTime} disabled={busy}
         onChange={event=>{setStoryTime(event.target.value);setResult(undefined);setStill(undefined);setFlashback(undefined);}} /></label>
       <Button type="submit" disabled={busy || !storyValid || terms.length === 0 || terms.length > 6}>查找获准旧作</Button>
@@ -120,19 +123,22 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       const conditions = [heading, reason].includes(row.conditions.trim()) ? '' : row.conditions.trim();
       const label = source && source.actorName + ' · ' + source.layerName + ' · ' + source.shotName;
       return <li key={JSON.stringify([row.sourceEpisodeId, row.resourceRecordId, row.scope, context?.occurrence.token])}>
-        <p>{row.episodeLabel} {row.story && `（剧情 ${row.story.start}–${row.story.end}）`} · {heading || '已认可表演'} · {scopeLabels[row.scope]} · {statuses[row.status]}</p>
-        {row.status !== 'verified' ? <p>仅保留获准理由，例片不能借。</p> :
+        <p>{row.episodeLabel} {row.story && `（剧情 ${row.story.start}–${row.story.end}）`} · {heading || '已认可表演'} · {scopeLabels[row.scope]} · {row.performanceUsage === 'counterexample' ? '反例（原否决保留） · ' : ''}{statuses[row.status]}</p>
+        {row.status !== 'verified' ? <p>仅保留获准理由，片段不能借。</p> :
           (reason || conditions) && <p>{[reason, conditions && ('适用条件：' + conditions)].filter(Boolean).join(' · ')}</p>}
         {source && <><p>{label} · {source.actionName} · {source.startMs}–{source.endMs} ms
           {source.identities.length === 1 ? ` · 系列角色：${source.identities[0]!.label}` : ''}</p>
-          {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <Button variant="secondary" disabled={busy}
+          {source.borrowOccurrence && row.performanceUsage !== 'counterexample' && row.sourceEpisodeId!==episodeId && <Button variant="secondary" disabled={busy}
             onClick={()=>void run({...base,action:'prepare-flashback',occurrence:source.borrowOccurrence!})}>借这段旧造型和动作拍回忆</Button>}
           {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <div>
             <label>保留现时造型，仅借动作至<select value={receiver} disabled={busy} onChange={event=>chooseReceiver(event.target.value)}>
               <option value="">选择本集角色</option>{availableReceivers.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
-            <Button variant="secondary" disabled={busy || !receiver} onClick={()=>void run({...base,action:'prepare-flashback',
-              occurrence:source.borrowOccurrence!,currentCharacterId:receiver})}>仅借动作（保留现时衣服）</Button>
+            {row.performanceUsage === 'counterexample' && <label>本次借用的新用途<input maxLength={256} value={newIntent} disabled={busy} onChange={event=>{setNewIntent(event.target.value);setFlashback(undefined);}} /></label>}
+            <Button variant="secondary" disabled={busy || !receiver || row.performanceUsage === 'counterexample' && !newIntent.trim()} onClick={()=>void run({...base,action:'prepare-flashback',
+              occurrence:source.borrowOccurrence!,currentCharacterId:receiver,
+              ...(row.performanceUsage === 'counterexample' && { counterexampleIntent: newIntent.trim() })})}>仅借动作（保留现时衣服）</Button>
           </div>}
+          {source.dialogueEvidence?.map((line,index)=><p key={index}>台词 {line.startMs}–{line.endMs}ms：{line.text}</p>)}
           <p>区间内本角色有 {source.expressionEventCount} 个表情事件。</p>
           {context ? <>
             <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；
@@ -140,6 +146,8 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
               （未试听）。</p>
             <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',
               occurrence: context.occurrence, timeMs: context.occurrence.startMs, jobId: crypto.randomUUID() }, label)}>回看这次出镜首帧</Button>
+            {row.performanceUsage === 'counterexample' && <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',
+              occurrence: context.occurrence, timeMs: context.occurrence.endMs - 1, jobId: crypto.randomUUID() }, label)}>回看该段末帧</Button>}
           </> : <p>只有角色表演获准或整镜已变化，不能查看机位、音轨和整镜原帧。</p>}
         </>}
       </li>;

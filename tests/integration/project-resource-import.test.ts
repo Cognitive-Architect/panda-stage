@@ -4051,6 +4051,9 @@ it('finds approved story-time flashback, imports an independent old look and exa
     {shotId:source.shotId,characterId:oldActor.id,pointTimeMs:800,text:'旧台词'});
   oldProject=voices.setTiming(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,startMs:800,endMs:1000});
   oldProject=voices.bindAudio(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,assetId:oldVoice});
+  oldProject=voices.create(oldProject,{shotId:source.shotId,characterId:oldActor.id,pointTimeMs:600,text:'跨越范围的私下说法'});
+  const crossing=oldProject.shots[0]!.dialogues.find(line=>line.text==='跨越范围的私下说法')!;
+  oldProject=voices.setTiming(oldProject,{shotId:source.shotId,dialogueId:crossing.id,startMs:700,endMs:800});
 
   const event=oldProject.shots[0]!.timelineEvents.find(row=>row.type==='character-action')!;
   await projects.save(old.sourceRoot,oldProject);
@@ -4088,6 +4091,39 @@ it('finds approved story-time flashback, imports an independent old look and exa
   const rows=(await send({...search,terms:['见蛇'],storyTime:500})).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
   const occurrence=rows[0]?.source?.borrowOccurrence;
   if(!occurrence)throw Error('approved locator missing');
+  const negativeSearch={...search,terms:['旧台词','走得像机器人'],performanceUsage:'counterexample' as const};
+  const negativeApproval={director:'作者',scope:{kind:'series' as const},note:'走得像机器人',retainCounterexampleEvidence:true as const,
+    performance:{...range,usage:'counterexample' as const,purpose:'不适用自然戏',conditions:'只在特定戏再试',reasonAuthor:'作者'}};
+  await send({action:'approve-resource',resourceRecordId:'snake',expectedDefinitionHash:review.definitionHash as string,
+    expectedPerformanceHash:review.performanceHash as string,approval:negativeApproval});
+  // Neither private scene dialogue nor action borrowing is granted by a negative reason alone.
+  expect((await send(negativeSearch)).rows).toEqual([]);
+  const negativeReason=await send({...negativeSearch,terms:['走得像机器人']});
+  expect(negativeReason.rows).toMatchObject([{performanceUsage:'counterexample',reason:'走得像机器人',status:'verified'}]);
+  expect((negativeReason.rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[])[0]!.source!.borrowOccurrence).toBeUndefined();
+  await send({action:'approve-resource',resourceRecordId:'snake',expectedDefinitionHash:review.definitionHash as string,
+    expectedPerformanceHash:review.performanceHash as string,expectedSceneContextHash:review.sceneContextHash as string,
+    approval:{...negativeApproval,allowCounterexampleBorrow:true}});
+  const negativeRows=(await send(negativeSearch)).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
+  expect(negativeRows).toMatchObject([{performanceUsage:'counterexample',reason:'走得像机器人',source:{startMs:750,endMs:1250,
+    dialogueEvidence:[{text:'旧台词',startMs:800,endMs:1000}]}}]);
+  expect((await send({...negativeSearch,terms:['跨越范围的私下说法','走得像机器人']})).rows).toEqual([]);
+  const negativeOccurrence=negativeRows[0]!.source!.borrowOccurrence!;
+  expect(negativeOccurrence.performanceUsage).toBe('counterexample');
+  const negativeRequest={action:'prepare-flashback',episodeId:'new',occurrence:negativeOccurrence,currentCharacterId:secondReceiver.id,
+    counterexampleIntent:'机器人戏'} as const;
+  expect(await series({name:'series.continuity',seriesId:'series',...negativeRequest,counterexampleIntent:undefined})).toMatchObject({ok:false});
+  expect(await series({name:'series.continuity',seriesId:'series',...negativeRequest,currentCharacterId:undefined})).toMatchObject({ok:false});
+  expect(await series({name:'series.continuity',seriesId:'series',...negativeRequest,occurrence:{...negativeOccurrence,performanceUsage:undefined}})).toMatchObject({ok:false});
+  expect((await send({...search,terms:['走得像机器人']})).rows).toEqual([]);
+  const missingSource=old.sourceRoot+'.missing';
+  await rename(old.sourceRoot,missingSource);
+  try {
+    const unavailable=(await send({...negativeSearch,terms:['走得像机器人']})).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
+    expect(unavailable).toMatchObject([{status:'unavailable',reason:'走得像机器人'}]);
+    expect(unavailable[0]!.source).toBeUndefined();
+    expect((await send(negativeSearch)).rows).toEqual([]);
+  } finally { await rename(missingSource,old.sourceRoot); }
   const request={action:'prepare-flashback',episodeId:'new',occurrence} as const;
   const prepared=await send(request);
   expect(prepared).toMatchObject({sourceSkinName:'旧造型',sourceRange:{startMs:750,endMs:1250},items:[{supported:true}]});
@@ -4211,7 +4247,14 @@ it('finds approved story-time flashback, imports an independent old look and exa
     resources:[{...priorSelection,actionTarget:{...priorSelection.actionTarget!,characterId:secondReceiver.id}}],
     reuseIdenticalAssets:false})).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_UNSUPPORTED'});
   const firstReceiverBefore=live.project.characters.find(row=>row.id===nextActor.id);
-  const actionOnly=await prepareLocal(secondReceiver.id);
+  const negativeWorkbench=await series({name:'series.continuity',seriesId:'series',...negativeSearch}, {
+    projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+  expect(negativeWorkbench).toMatchObject({ok:true,data:{rows:[{reason:'走得像机器人',source:{borrowOccurrence:negativeOccurrence}}]}});
+  const negativePrepared=await series({name:'series.continuity',seriesId:'series',...negativeRequest},{
+    projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+  if(!negativePrepared.ok)throw Error(negativePrepared.message);
+  const actionOnly=negativePrepared.data;
+  expect(actionOnly.note).toContain('原否决状态不变');
   expect(actionOnly.items).toMatchObject([{supported:true}]);
   expect(ProjectResourceImportSelectionSchema.parse(actionOnly.selection).actionTarget?.characterId).toBe(secondReceiver.id);
   const actionApply={...scope(),sourceToken:actionOnly.sourceToken as string,
@@ -4259,6 +4302,15 @@ it('finds approved story-time flashback, imports an independent old look and exa
     .toMatchObject({target:{status:'placed',actions:[{actionId:borrowedId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}]}});
   expect(await send({action:'record-resource-use',resourceRecordId:'snake',use:{episodeId:'new',shotId:extraId,layerId:placed.layer.id,eventId:usedEvent.id}}))
     .toMatchObject({status:'recorded',use:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  const resourceAfter=await send({action:'query',resourceRecordId:'snake'});
+  expect(resourceAfter.resources).toMatchObject([{scopedApprovals:expect.arrayContaining([
+    expect.objectContaining({performance:{...negativeApproval.performance},note:'走得像机器人'}),
+    expect.objectContaining({performance:expect.objectContaining({usage:'example'})})
+  ])}]);
+  await send({action:'exclude-resource',resourceRecordId:'snake',scope:{kind:'series'},excluded:true});
+  expect((await send(negativeSearch)).rows).toEqual([]);
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  await send({action:'exclude-resource',resourceRecordId:'snake',scope:{kind:'series'},excluded:false});
   const pending=await prepareLocal(secondReceiver.id);
   await send({action:'withdraw-approval',resourceRecordId:'snake'});
   await expect(importer.importResources({...scope(),sourceToken:pending.sourceToken as string,
