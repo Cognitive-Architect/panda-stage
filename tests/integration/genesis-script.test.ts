@@ -1593,3 +1593,88 @@ it('reopens authored cross-chapter testimony threads without resolving contradic
     expect(editorProjectStore.getSnapshot()).toBe(current);
   } finally { editorProjectStore.clear(); }
 });
+
+it('selects exact saved reading evidence, checks production needs and applies a second native plan without changing the first; resolves exact line or omission', async () => {
+  const { root, scripts, projects, sync, editor } = await harness(undefined, false, editorProjectStore);
+  try {
+    const { queryDesktopProject } = await import('../../src/renderer/shell/desktopAutomationQuery');
+    const controller = new GenesisActorCreationController(editor);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview: () => true,
+    };
+    const sessionId = randomUUID(), session = { sessionId, projectId: editor.getSnapshot()!.project.id, instanceId: editor.getProjectInstanceId()! };
+    const run = (command: unknown) => executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 15_000, command,
+    }), actions);
+    const at = { chapter: '第301章', start: 1_200_000, end: 1_200_020 };
+    const workId = randomUUID();
+    const original = { workId, title: '原著长篇', version: 'V1', readThrough: at, mode: 'compressed',
+      excerpts: [{ key: 'line', at, text: '原文中的称呼和台词' }, { key: 'omit', at, text: '她迟疑，藏起怀表' }, { key: 'other', at, text: '不应选中的内容' }],
+      links: [{ block: 1, dialogueOrdinal: 1, sourceKeys: ['line'], action: 'keep', reason: '原版保留称呼' },
+        { block: 2, sourceKeys: ['omit'], action: 'omit', reason: '原版删去旁白' }] };
+    const seed = await run({ name: 'script.plan', session, script: TWO_SHOTS, adaptation: original });
+    if (!seed.ok) throw new Error(seed.message);
+    expect(await run({ name: 'script.apply', session, script: TWO_SHOTS, planToken: seed.data.planToken, allowPartialConfirm: true })).toMatchObject({ ok: true });
+    await sync();
+    const before = editor.getSnapshot()!, source = before.project.genesisScriptSources![0]!;
+    const guard = { ...session, revision: before.revision };
+    const target = { kind: 'script-source-selection' as const, sourceId: source.id, excerptKeys: ['line', 'omit'], mode: 'compressed' as const,
+      links: [{ block: 1, dialogueOrdinal: 1, sourceKeys: ['line'], action: 'keep' as const, reason: '第二分集称呼不改' },
+        { block: 2, sourceKeys: ['omit'], action: 'omit' as const, reason: '第二分集用画面取代旁白' },
+        { block: 2, dialogueOrdinal: 2, sourceKeys: ['omit'], action: 'keep' as const, reason: '第二句保持独立版本' }] };
+    expect(queryDesktopProject(sessionId, target)).toMatchObject({ ok: false });
+    expect(queryDesktopProject(sessionId, { ...target, excerptKeys: ['unread'] }, guard)).toMatchObject({ ok: false });
+    const selected = queryDesktopProject(sessionId, target, guard);
+    if (!selected.ok) throw Error(selected.message);
+    expect(selected.data).toMatchObject({ changed: false, adaptation: { workId, title: '原著长篇', version: 'V1', excerpts: [{ key: 'line' }, { key: 'omit' }] } });
+    expect(JSON.stringify(selected.data)).not.toContain('不应选中的内容');
+    const script = TWO_SHOTS.replace('排练开场','第二分集开场').replace('夜色告别','第二分集告别');
+    const needs = queryDesktopProject(sessionId, { kind: 'production-needs', script: script.replace('圆凳', '不存在的特殊道具') }, guard);
+    expect(needs).toMatchObject({ ok: true, data: { items: expect.arrayContaining([expect.objectContaining({ name: '不存在的特殊道具', status: 'missing' })]) } });
+    const incomplete = await run({ name: 'script.plan', session, script, adaptation: selected.data.adaptation, scene: { '2': { included: false } } });
+    if (!incomplete.ok) throw Error(incomplete.message);
+    expect(incomplete.data).toMatchObject({ adaptationPreview: { unboundLinks: [{ index: 1, block: 2 }, { index: 2, block: 2 }] } });
+    expect(await run({ name: 'script.apply', session, script, planToken: incomplete.data.planToken, allowPartialConfirm: false })).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(before);
+    const plan = await run({ name: 'script.plan', session, script, adaptation: selected.data.adaptation, previewCandidate: true });
+    if (!plan.ok) throw Error(plan.message);
+    expect(plan.data).toMatchObject({ changed: false, adaptationPreview: { unboundLinks: [], provisionalBindings: [{ index: 0 }, { index: 1 }, { index: 2 }] } });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(await run({ name: 'script.apply', session, script, planToken: plan.data.planToken, allowPartialConfirm: true })).toMatchObject({ ok: true });
+    const reopened = (await projects.openReadOnly(root)).project;
+    expect(reopened.genesisScriptSources![0]).toEqual(source);
+    expect(reopened.shots.slice(0, before.project.shots.length)).toEqual(before.project.shots);
+    const next = reopened.genesisScriptSources![1]!, [first, second, otherLine] = next.adaptationBindings!;
+    const latestGuard = { ...session, revision: editor.getSnapshot()!.revision };
+    const line = queryDesktopProject(sessionId, { kind: 'script-source', sourceId: next.id, shotId: first!.shotId, dialogueId: first!.dialogueId }, latestGuard);
+    expect(line).toMatchObject({ ok: true, data: { excerpts: [{ key: 'line' }], bindings: [{ bindingIndex: 0, reason: '第二分集称呼不改' }] } });
+    const omit = queryDesktopProject(sessionId, { kind: 'script-source', sourceId: next.id, shotId: second!.shotId, bindingIndex: 1 }, latestGuard);
+    expect(omit).toMatchObject({ ok: true, data: { excerpts: [{ key: 'omit' }], bindings: [{ bindingIndex: 1, action: 'omit', reason: '第二分集用画面取代旁白' }] } });
+    expect(queryDesktopProject(sessionId, { kind: 'script-source', sourceId: next.id, shotId: first!.shotId, bindingIndex: 1 }, latestGuard))
+      .toMatchObject({ ok: true, data: { excerpts: [], bindings: [] } });
+    await sync();
+    const replacement = { key: 'line', at, text: '新版原文保留更新后的称呼' };
+    const nextText = script.replace('来练习。', '新版称呼。');
+    const update = { sourceId: next.id, blocks: { '1': first!.shotId, '2': otherLine!.shotId },
+      dialogues: { '1': first!.dialogueId }, sourceRevision: { workId, version: 'V2', replacements: [replacement], removedKeys: [] } };
+    const revise = await run({ name: 'script.plan', session, script: nextText, update });
+    if (!revise.ok) throw Error(revise.message);
+    expect(await run({ name: 'script.apply', session, script: nextText, planToken: revise.data.planToken,
+      update: { sourceId: next.id }, allowPartialConfirm: true })).toMatchObject({ ok: true });
+    const revised = (await projects.openReadOnly(root)).project;
+    const revisedGuard = { ...session, revision: editor.getSnapshot()!.revision };
+    expect(queryDesktopProject(sessionId, { kind: 'script-source', sourceId: next.id, shotId: first!.shotId,
+      dialogueId: first!.dialogueId, text: '新版原文' }, revisedGuard)).toMatchObject({ ok: true, data: {
+      version: 'V1', excerpts: [{ key: 'line', text: '原文中的称呼和台词' }],
+      effectiveEvidence: [{ sourceVersion: 'V2', state: 'replacement', excerpt: replacement }],
+    } });
+    expect(queryDesktopProject(sessionId, { kind: 'script-source', sourceId: next.id, shotId: otherLine!.shotId,
+      dialogueId: otherLine!.dialogueId }, revisedGuard)).toMatchObject({ ok: true, data: {
+      effectiveEvidence: [{ sourceVersion: 'V1', state: 'retained', excerpt: { text: '她迟疑，藏起怀表' } }],
+    } });
+    expect(revised.shots.find(shot => shot.id === otherLine!.shotId)).toEqual(reopened.shots.find(shot => shot.id === otherLine!.shotId));
+  } finally { editorProjectStore.clear(); }
+}, 30_000);

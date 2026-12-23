@@ -9,7 +9,7 @@ import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domai
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema, EditorialTransitionReceiptSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
-import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseRuleUpgradeSchema } from '../domain/models/museAdaptation';
+import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema } from '../domain/models/museAdaptation';
 import { EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -256,7 +256,7 @@ const ProductionContextSections = z.strictObject({
 });
 const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
-  MuseAdaptationReportQuerySchema,
+  MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema,
   z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
     severity: z.enum(['error', 'review', 'pending']).optional(),
     expectedVisible: z.strictObject({ timeMs: TimeMsSchema, layerIds: z.array(z.uuid()).min(1).max(24) }).optional(),

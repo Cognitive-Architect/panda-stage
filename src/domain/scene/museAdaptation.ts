@@ -1,6 +1,6 @@
 import { stableReceiptJson } from './stable-receipt-json';
 import type { ScriptReworkScope } from '../models/scriptRework';
-import { MuseChannelSchema, MuseRuleUpgradeSchema, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
+import { MuseAdaptationSchema, MuseChannelSchema, MuseRuleUpgradeSchema, type MuseSourceSelectionQuery, type MuseAdaptation, type MuseAdaptationReportQuery, type MuseRecordedAdaptation, type MuseRuleUpgrade } from '../models/museAdaptation';
 import { ProjectSchema, type Project } from '../models/project';
 import type { GenesisScriptSource } from '../models/genesisScriptSource';
 import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
@@ -30,7 +30,8 @@ export function resolveMuseAdaptation(plan: ScriptPerformancePlan, adaptation: M
       blocksCommit: protectedOutcome && status !== 'kept', basis: 'authored-outcome-only' as const }];
   });
   // Read-only preview; only created and scheduled targets get saved bindings.
-  return { adaptation, bindings, outcomeChecks };
+  return { adaptation, bindings, outcomeChecks, unboundLinks: adaptation.links.flatMap((link, index) =>
+    bindings.some(binding => binding.index === index) ? [] : [{ index, ...link, reasonUnbound: '所选镜头或台词尚未生成' }]) };
 }
 
 /** The saved source-level mode remains the authored default, not a new authorization. */
@@ -143,23 +144,42 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
     if (!link) return [];
     const revision = source.shots.find(row => row.shotId === binding.shotId)?.dialogues
       .find(line => line.dialogueId === binding.dialogueId)?.sourceRevision;
-    return [{ ...link, shotId: binding.shotId, dialogueId: binding.dialogueId,
+    return [{ ...link, bindingIndex: binding.index, shotId: binding.shotId, dialogueId: binding.dialogueId,
       sourceVersion: revision?.version ?? adaptation.version, sourceRevision: revision,
       mode: effectiveMuseAdaptationMode(source, binding.shotId),
       status: !shot || binding.dialogueId && !shot.dialogues.some(row => row.id === binding.dialogueId)
         ? 'missing-target' as const : 'live' as const }];
   });
   const bindings = allBindings.filter(binding => (!query.shotId || query.shotId === binding.shotId) &&
-    (!query.dialogueId || query.dialogueId === binding.dialogueId));
+    (!query.dialogueId || query.dialogueId === binding.dialogueId) &&
+    (query.bindingIndex === undefined || query.bindingIndex === binding.bindingIndex));
   const matchedKeys = query.shotId ? new Set(bindings.flatMap(row => row.sourceKeys)) : undefined;
   const search = query.text?.normalize('NFKC').toLowerCase();
   const has = (s: string) => !search || s.normalize('NFKC').toLowerCase().includes(search);
   const available = adaptation.excerpts.filter(row => !matchedKeys || matchedKeys.has(row.key));
+  // The immutable initial excerpts remain available for historical trace, not
+  // a claim that every saved dialogue still uses their version. Exact reverse
+  // lookups add the line's cumulative replacement/withdrawal evidence.
+  const exactBindingLookup = Boolean(query.shotId && (query.dialogueId || query.bindingIndex !== undefined));
+  const effectiveEvidence = exactBindingLookup ? bindings.flatMap(binding => binding.sourceKeys.map(sourceKey => {
+    const base = adaptation.excerpts.find(row => row.key === sourceKey);
+    const revision = binding.sourceRevision;
+    const identity = { bindingIndex: binding.bindingIndex, shotId: binding.shotId,
+      dialogueId: binding.dialogueId, sourceKey, sourceVersion: binding.sourceVersion };
+    if (revision && revision.workId !== adaptation.workId) return { ...identity, state: 'unavailable' as const };
+    if (revision?.removedKeys.includes(sourceKey)) return { ...identity, state: 'removed' as const };
+    const replacement = revision?.replacements.find(row => row.key === sourceKey);
+    return replacement ? { ...identity, state: 'replacement' as const, excerpt: replacement }
+      : base ? { ...identity, state: 'retained' as const, excerpt: base }
+        : { ...identity, state: 'unavailable' as const };
+  })) : undefined;
   const matchesClaim = (claim: MuseRecordedAdaptation['claims'][number]) =>
     has([claim.text, claim.speaker, claim.subject, claim.story?.subjectId, claim.story?.speakerId,
       claim.story?.threadId, ...(claim.story?.relatedIds ?? [])].filter(Boolean).join(' '));
   const direct = available.filter(row =>
     has([row.text, row.at.volume, row.at.chapter, row.at.scene].filter(Boolean).join(' ')) ||
+      effectiveEvidence?.some(item => item.sourceKey === row.key && 'excerpt' in item &&
+        has([item.excerpt?.text, item.excerpt?.at.volume, item.excerpt?.at.chapter, item.excerpt?.at.scene].filter(Boolean).join(' '))) ||
       adaptation.claims.some(claim => claim.sourceKeys.includes(row.key) && matchesClaim(claim)));
   // An explicitly authored evidence thread preserves incompatible statements
   // together, without inferring which is true or widening a Shot's source scope.
@@ -233,7 +253,8 @@ export function readMuseAdaptation(project: Project, query: MuseAdaptationReport
       applied: false };
   }
   return { sourceId: source.id, workId: adaptation.workId, title: adaptation.title, version: adaptation.version,
-    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings, impact };
+    readThrough: adaptation.readThrough, beyondReadThrough: 'unknown', mode: query.shotId ? effectiveMuseAdaptationMode(source, query.shotId) : adaptation.mode, excerpts, claims, clues, bindings,
+    ...(effectiveEvidence && { effectiveEvidence: effectiveEvidence.filter(row => !search || visibleKeys.has(row.sourceKey)) }), impact };
 }
 
 /** Opt-in source updates may reach only previously linked native dialogue IDs.
@@ -250,4 +271,17 @@ export function museSourceDialogueScope(project: Project, sourceId: string,
   const targets = rows.map(row => ({ shotId: row.shotId, dialogueId: row.dialogueId,
     revision: advanceEvidence(evidenceKeys(adaptation!, row), row.sourceRevision, compare) }));
   return { scope, targets };
+}
+
+/** Selected source retains exact authored evidence and explicit new link decisions. */
+export function selectMuseSourceForNewScript(project: Project, query: MuseSourceSelectionQuery) {
+  const source = project.genesisScriptSources?.find(row => row.id === query.sourceId)?.adaptation;
+  if (!source) throw Error('找不到对应的已保存原著来源。');
+  const excerpts = query.excerptKeys.map(key => {
+    const row = source.excerpts.find(item => item.key === key);
+    if (!row) throw Error('所选摘录不属于这一版原著。');
+    return row;
+  });
+  return MuseAdaptationSchema.parse({ workId: source.workId, title: source.title, version: source.version, readThrough: source.readThrough,
+    mode: query.mode, excerpts, claims: [], clues: [], links: query.links });
 }

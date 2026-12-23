@@ -1,3 +1,4 @@
+import { selectMuseSourceForNewScript } from '../../domain/scene/museAdaptation';
 import { previewMuseRuleUpgrade, readMuseAdaptation } from '../../domain/scene/museAdaptation';
 import { gaitRhythmOptions } from '../../domain/services/CharacterGaitRhythm';
 import { previewCharacterDefinitionReplacement, previewCharacterReplacementMotion } from '../../domain/services/CharacterSkinAndMigrationService';
@@ -229,7 +230,7 @@ export function queryDesktopProject(sessionId: string, target: QueryTarget, guar
       return { ok: false, code: 'REVISION_CONFLICT', message: 'The selected Project snapshot has changed.' };
     }
   }
-  if (target.kind === 'script-source' && !guard) {
+  if (target.kind === 'script-source-selection' && guard?.revision === undefined || target.kind === 'script-source' && !guard) {
     return { ok: false, code: 'INVALID_REQUEST', message: 'Choose the active Project snapshot explicitly before reading source excerpts.' };
   }
   if (!snapshot || instanceId === null) {
@@ -244,6 +245,10 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
   const identity = { session: { sessionId, projectId: project.id, instanceId }, revision, dirty };
   const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data: { ...identity, ...data } });
   switch (target.kind) {
+    case 'script-source-selection': {
+      try { return ok({ adaptation: selectMuseSourceForNewScript(project, target), changed: false }); }
+      catch (error) { return { ok: false, code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : '无法选择原著依据。' }; }
+    }
     case 'script-source': {
       try {
         if (target.ruleUpgrade) {

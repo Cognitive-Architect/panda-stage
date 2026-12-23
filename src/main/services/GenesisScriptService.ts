@@ -265,6 +265,8 @@ export class GenesisScriptService {
       source.openInstanceId !== request.openInstanceId || !snapshotsEqual(source.project, request.project)) {
       return { ok: false, message: '当前工程与候选不符，请重新解析。' };
     }
+    if (!request.allowPartialConfirm && prepared.plan.adaptationPreview?.unboundLinks.length)
+      return { ok: false, message: '所选原著依据尚有未生成的镜头或台词；请查缺并重新规划。' };
     const outcomeConflict = prepared.plan.adaptationPreview?.outcomeChecks.find(row => row.blocksCommit);
     if (outcomeConflict) return { ok: false,
       message: `第 ${outcomeConflict.block} 镜“${outcomeConflict.label}”必须保留声明的原动作结果；请核对候选与原文后重新规划。` };

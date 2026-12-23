@@ -1,3 +1,6 @@
+import { MuseAdaptationDraftControl } from './MuseAdaptationDraftControl';
+import type { MuseAdaptation } from '../../../domain/models/museAdaptation';
+import { inspectProductionSceneNeeds } from '../../../domain/scene/productionSceneNeeds';
 import { DirectorStyleControls } from './DirectorStyleControls';
 import type { ScriptDirection } from '../../../domain/models/directorStyle';
 import { Button, useConfirmDialog } from '../../ui';
@@ -235,6 +238,8 @@ export function AutoScenePanel({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
+  const [sourceDraft, setSourceDraft] = useState<{ script: string; adaptation: MuseAdaptation; sessionKey: string }>();
+  const [needCheck, setNeedCheck] = useState<{ key: string; snapshot: EditorProjectSnapshot; result: ReturnType<typeof inspectProductionSceneNeeds> }>();
   const [directorDirection, setDirectorDirection] = useState<ScriptDirection>();
   const selectionAfterRebase = useRef<{ field: HTMLTextAreaElement; start: number; end: number } | null>(null);
   useLayoutEffect(() => {
@@ -305,12 +310,16 @@ export function AutoScenePanel({
     setErrorMessage('');
   }, [projectSessionKey]);
 
+  const currentSourceDraft = sourceDraft?.sessionKey === projectSessionKey ? sourceDraft : undefined;
+  const adaptationStale = Boolean(currentSourceDraft && currentSourceDraft.script !== rawInput);
+  const adaptation = adaptationStale ? undefined : currentSourceDraft?.adaptation;
   const activeSpeechOptions = speechOptions?.sessionKey === projectSessionKey ? speechOptions : null;
   const inputKey = useMemo(
     () =>
-      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}::${JSON.stringify(directorDirection)}`,
+      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}::${JSON.stringify(directorDirection)}::${JSON.stringify(currentSourceDraft)}`,
     [
       activeSpeechOptions,
+      currentSourceDraft,
       directorDirection,
       audioOverrides,
       excludedDirectiveIds,
@@ -412,7 +421,7 @@ export function AutoScenePanel({
   ]);
 
   useEffect(() => {
-    if (submitting || (quick && (!active || !panelVisible || playbackActive)) || updateMode || !genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || (pinnedEntry?.key === inputKey && (!quick || pinnedEntry.revision === snapshot.revision))) return;
+    if (adaptationStale || submitting || (quick && (!active || !panelVisible || playbackActive)) || updateMode || !genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || (pinnedEntry?.key === inputKey && (!quick || pinnedEntry.revision === snapshot.revision))) return;
     let live = true;
     const timer = window.setTimeout(() => {
       void genesis.plan({
@@ -422,7 +431,7 @@ export function AutoScenePanel({
         previousDialogueRows: [...previousDialogueRowsRef.current], previousDialogueRowsAreMapped: quick,
         audioByDraftRowId: { ...audioOverrides }, dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         speechPace: activeSpeechOptions?.pace, direction: directorDirection, extendShotForPerformance,
-        excludedDirectiveIds: [...excludedDirectiveIds],
+        excludedDirectiveIds: [...excludedDirectiveIds], adaptation,
       }).then(result => {
         if (!live) return;
         if (result.ok) {
@@ -433,7 +442,7 @@ export function AutoScenePanel({
       }).catch(() => { if (live) setErrorMessage('无法解析，检查工程是否仍然打开。'); });
     }, 120);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [activeSpeechOptions, directorDirection, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
+  }, [adaptation, adaptationStale, activeSpeechOptions, directorDirection, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
     pinnedEntry?.key, pinnedEntry?.revision, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode, quick, active, panelVisible, playbackActive, submitting]);
 
   const staleCheck = useMemo(() => {
@@ -747,7 +756,7 @@ export function AutoScenePanel({
     // a queued click or a programmatic invocation can never write while the
     // workspace is hidden, playback owns the canvas, or the plan is stale. The
     // visible suspend note / stale banner already owns the explanation.
-    if (workspaceSuspended || staleCheck.stale || submission.current) return;
+    if (adaptationStale || activePlan.adaptationPreview?.unboundLinks.length || workspaceSuspended || staleCheck.stale || submission.current) return;
     if (genesis) {
       if (!pinnedEntry?.token || projectInstanceId === null || currentSnapshot.revision !== pinnedEntry.revision) return;
       const token = pinnedEntry.token;
@@ -893,7 +902,7 @@ export function AutoScenePanel({
     snapshot &&
       activePlan &&
       activePlan.applicableBlockCount > 0 &&
-      !staleCheck.stale &&
+      !staleCheck.stale && !adaptationStale && !activePlan.adaptationPreview?.unboundLinks.length &&
       !workspaceSuspended && !submitting,
   );
 
@@ -964,6 +973,28 @@ export function AutoScenePanel({
         ) : null}
       </div>
 
+      {genesis && !quick && project && <MuseAdaptationDraftControl key={projectSessionKey} project={project} script={rawInput}
+        disabled={workspaceSuspended || submitting} current={currentSourceDraft?.adaptation} stale={adaptationStale}
+        change={value => { if (!submission.current) { setPinnedEntry(null); setNeedCheck(undefined);
+          setSourceDraft(value ? { script: rawInput, adaptation: value, sessionKey: projectSessionKey } : undefined); } }} />}
+      {genesis && !quick && adaptation && !!activePlan?.adaptationPreview?.unboundLinks.length && <ul className="auto-scene-issues">
+        {activePlan.adaptationPreview.unboundLinks.map(row => <li key={row.index}>第 {row.block} 镜{row.dialogueOrdinal ? ' / 台词 ' + row.dialogueOrdinal : ''}：{row.reasonUnbound}，请修改绑定或补齐缺件。</li>)}
+      </ul>}
+      {genesis && !quick && snapshot && adaptation && <details><summary>查当前改编缺件</summary>
+        <Button variant="secondary" disabled={workspaceSuspended || submitting || !activePlan} onClick={() => {
+          const byOrdinal = Object.fromEntries(activePlan?.dialogues.flatMap(row => audioOverrides[row.draftRowId] ?
+            [[String(row.ordinal), audioOverrides[row.draftRowId]!]] : []) ?? []);
+          setNeedCheck({ key: inputKey, snapshot, result: inspectProductionSceneNeeds(snapshot.project, rawInput, sceneOverrides, byOrdinal) });
+        }}>检查背景、演员、道具和录音</Button>
+        {needCheck?.key === inputKey && needCheck.snapshot === snapshot && <ul className="auto-scene-issues">
+          {needCheck.result.unresolvedTemplates.map(row => <li key={row.blockIndex}>镜头 {row.blockIndex} 模板待选择</li>)}
+          {needCheck.result.parseIssues.map((row, i) => <li key={i}>{row.message}</li>)}
+          {needCheck.result.needs.filter(row => ['missing', 'unusable', 'ambiguous', 'placeholder'].includes(row.status)).map(row =>
+            <li key={row.id}>{row.kind} · {row.name ?? '无名'} · {row.status}</li>)}
+          {!needCheck.result.unresolvedTemplates.length && !needCheck.result.parseIssues.length &&
+            needCheck.result.needs.every(row => !['missing', 'unusable', 'ambiguous', 'placeholder'].includes(row.status)) && <li>未发现待选择素材。</li>}
+        </ul>}
+      </details>}
       {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection}
         change={setDirectorDirection} plan={activePlan} disabled={workspaceSuspended || submitting} />}
       <textarea

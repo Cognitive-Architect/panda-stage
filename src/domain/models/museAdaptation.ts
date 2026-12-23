@@ -5,7 +5,7 @@ const note = z.string().trim().min(1).max(500);
 const ordinal = z.number().int().positive().max(1_000_000);
 const located = z.strictObject({
   volume: key.optional(), chapter: key, scene: key.optional(),
-  start: ordinal, end: ordinal,
+  start: z.int().positive().max(40_000_000), end: z.int().positive().max(40_000_000),
 }).refine(row => row.start <= row.end, 'Source location is reversed.');
 const excerpt = z.strictObject({ key, at: located, text: z.string().min(1).max(5_000) });
 const unique = (items: readonly string[]) => new Set(items).size === items.length;
@@ -89,9 +89,19 @@ export type MuseRuleUpgrade = z.infer<typeof MuseRuleUpgradeSchema>;
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
+  bindingIndex: z.int().nonnegative().max(39).optional(),
   compare: MuseSourceRevisionSchema.optional(),
   ruleUpgrade: MuseRuleUpgradeSchema.optional(),
-}).refine(row => !row.dialogueId || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue.')
-  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && !row.text),
+}).refine(row => !row.dialogueId && row.bindingIndex === undefined || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue or adaptation link.')
+  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
     'Compare proposed rules separately from excerpt revisions and text queries.');
 export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;
+
+/** A new adaptation explicitly selects saved excerpts and newly authored links.
+ * It never carries the old production's shot/dialogue mapping by inference. */
+export const MuseSourceSelectionQuerySchema = z.strictObject({
+  kind: z.literal('script-source-selection'), sourceId: z.uuid(),
+  excerptKeys: z.array(key).min(1).max(24).refine(unique),
+  mode: MuseAdaptationModeSchema, links: z.array(link).min(1).max(40),
+});
+export type MuseSourceSelectionQuery = z.infer<typeof MuseSourceSelectionQuerySchema>;
