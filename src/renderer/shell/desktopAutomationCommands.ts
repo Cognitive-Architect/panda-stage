@@ -71,6 +71,7 @@ import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { applyMotionBorrow, planMotionBorrow } from '../../domain/services/MotionBorrowService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1962,6 +1963,21 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'motion.borrow.plan') {
+      const plan = planMotionBorrow(current.project, command);
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, sourceLayerId: plan.sourceLayerId,
+        sourceKeyframeCount: plan.sourceKeyframeCount, canApply: plan.canApply,
+        appliedTargets: plan.appliedTargets, skippedTargets: plan.skippedTargets,
+      });
+    }
+    if (command.name === 'motion.borrow.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyMotionBorrow(project, command);
+        return { project: res.project, value: { appliedTargets: res.plan.appliedTargets, skippedTargets: res.plan.skippedTargets } };
+      }, '借用位置关键帧动作');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>
