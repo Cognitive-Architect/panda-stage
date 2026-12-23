@@ -148,17 +148,17 @@ interface ActiveRequest {
   poseKey?: string;
 }
 
-const completedPosesBySourceSha = new Map<string, Set<string>>();
+const completedPosesByInstanceSource = new Map<string, Set<string>>();
 
 function getOrCreateCompletedPoseSet(key: string): Set<string> {
-  let set = completedPosesBySourceSha.get(key);
+  let set = completedPosesByInstanceSource.get(key);
   if (!set) {
-    if (completedPosesBySourceSha.size >= 32) {
-      const oldest = completedPosesBySourceSha.keys().next().value;
-      if (oldest !== undefined) completedPosesBySourceSha.delete(oldest);
+    if (completedPosesByInstanceSource.size >= 32) {
+      const oldest = completedPosesByInstanceSource.keys().next().value;
+      if (oldest !== undefined) completedPosesByInstanceSource.delete(oldest);
     }
     set = new Set<string>();
-    completedPosesBySourceSha.set(key, set);
+    completedPosesByInstanceSource.set(key, set);
   }
   return set;
 }
@@ -317,6 +317,8 @@ export function FlaCharacterImportFlow({
   const nameTouchedRef = useRef(false);
   const [omittedCandidateCount, setOmittedCandidateCount] = useState(0);
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
+  const selectedTargetIdRef = useRef<string | null>(null);
+  selectedTargetIdRef.current = selectedTargetId;
   const [selectedFrameIndex, setSelectedFrameIndex] = useState(0);
   const selectedFrameIndexRef = useRef(0);
   const sourceSha256Ref = useRef<string | null>(null);
@@ -948,6 +950,8 @@ export function FlaCharacterImportFlow({
   }, [preview, pickedRequest]);
 
   const selectedTarget = candidateEntries.find(
+    (entry) => entry.target.renderTargetId === selectedTargetId && (entry.target.selectedFrameIndex ?? 0) === selectedFrameIndex,
+  ) ?? candidateEntries.find(
     (entry) => entry.target.renderTargetId === selectedTargetId,
   ) ?? null;
   const activeGraphicTarget = graphicTargets.find(
@@ -1666,7 +1670,7 @@ export function FlaCharacterImportFlow({
                   const completedOnReopen = Boolean(
                     sourceSha256Ref.current &&
                     currentOpenInstanceId !== null &&
-                    completedPosesBySourceSha.get(JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]))?.has(entryPoseKey),
+                    completedPosesByInstanceSource.get(JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]))?.has(entryPoseKey),
                   );
                   const image = selected && previewImages
                     ? previewImages.source
@@ -1906,13 +1910,13 @@ export function FlaCharacterImportFlow({
                     const refetchTargetPoseKey = activePoseKey;
                     const handleRefetch = async () => {
                       const ownedSessionId = sessionIdRef.current;
-                      const refetchFn = window.pandaStage?.fla?.partRefetch;
-                      if (!ownedSessionId || !refetchFn || refetchingUnitId) return;
+                      const expectedBaseline = baselineRef.current;
+                      if (!ownedSessionId || !expectedBaseline || refetchingUnitId) return;
                       const gen = ++refetchGenerationRef.current;
                       const expectedPlanId = preview.planId;
                       setRefetchingUnitId(selectedPart.unitId);
                       try {
-                        const result = await refetchFn({
+                        const result = await window.pandaStage.fla.partRefetch({
                           format: 'fla-part-refetch',
                           version: 1,
                           requestId: crypto.randomUUID(),
@@ -1925,18 +1929,24 @@ export function FlaCharacterImportFlow({
                           !mountedRef.current ||
                           refetchGenerationRef.current !== gen ||
                           sessionIdRef.current !== ownedSessionId ||
-                          (selectedTargetId ? poseKeyOf(selectedTargetId, selectedFrameIndexRef.current) : '') !== refetchTargetPoseKey
+                          !sameProjectIdentity(expectedBaseline, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId()) ||
+                          (selectedTargetIdRef.current ? poseKeyOf(selectedTargetIdRef.current, selectedFrameIndexRef.current) : '') !== refetchTargetPoseKey
                         ) return;
                         if (result.ok) {
-                          const updated: FlaPartPreviewResponse = {
-                            ...preview,
-                            partPreviews: preview.partPreviews.map(part =>
-                              part.unitId === result.unitId ? result.partPreview : part) as typeof preview.partPreviews,
-                            reassembledPreview: result.reassembledPreview ?? preview.reassembledPreview,
-                          };
-                          poseCacheRef.current.set(refetchTargetPoseKey, updated);
-                          setPreview(updated);
-                          setStatusMessage(`已单独补取 ${selectedPart.sourceSymbolId ?? selectedPart.unitId} 并刷新受影响预览。`);
+                          setPreview(current => {
+                            if (!current?.ok || current.status !== 'PREVIEW_READY' || current.capability !== 'EDITABLE_PARTS_READY' || current.planId !== expectedPlanId) {
+                              return current;
+                            }
+                            const updated: FlaPartPreviewResponse = {
+                              ...current,
+                              partPreviews: current.partPreviews.map(part =>
+                                part.unitId === result.unitId ? result.partPreview : part) as typeof current.partPreviews,
+                              reassembledPreview: result.reassembledPreview ?? current.reassembledPreview,
+                            };
+                            poseCacheRef.current.set(refetchTargetPoseKey, updated);
+                            return updated;
+                          });
+                          setStatusMessage(`已单独补取零件并刷新受影响预览。`);
                         } else {
                           setStatusMessage(`补取失败：${result.error.message}`);
                         }
@@ -1961,11 +1971,16 @@ export function FlaCharacterImportFlow({
                           type="button"
                           variant="secondary"
                           data-testid="fla-part-refetch-button"
-                          disabled={Boolean(refetchingUnitId) || hasPendingOperation || !window.pandaStage?.fla?.partRefetch}
+                          disabled={Boolean(refetchingUnitId) || hasPendingOperation}
                           onClick={() => void handleRefetch()}
                         >
                           {refetchingUnitId === selectedPart.unitId ? '正在补取…' : '补取此部件'}
                         </Button>
+                        {statusMessage ? (
+                          <span className="fla-part-refetch-status" role="status" aria-live="polite">
+                            {statusMessage}
+                          </span>
+                        ) : null}
                       </div>
                     );
                   })()}

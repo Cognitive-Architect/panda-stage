@@ -115,8 +115,14 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       await act(async () => assetBtn!.click());
 
       // Expand the grip anchor calibration section and adjust both anchors.
-      const anchorEditor = document.body.querySelector('[data-testid="hand-grip-anchor-editor"]');
+      const anchorEditor = document.body.querySelector('[data-testid="hand-grip-anchor-editor"]')!;
       expect(anchorEditor, 'hand-grip-anchor-editor').not.toBeNull();
+      await vi.waitFor(() => {
+        const imgs = anchorEditor.querySelectorAll<HTMLImageElement>('.hand-grip-image-frame img');
+        expect(imgs.length).toBeGreaterThanOrEqual(2);
+        expect(imgs[0]!.getAttribute('src')).toContain('data:image/png;base64,');
+        expect(imgs[1]!.getAttribute('src')).toContain('data:image/png;base64,');
+      });
       const setNumber = async (label: string, value: string) => {
         const input = document.body.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
         expect(input, label).not.toBeNull();

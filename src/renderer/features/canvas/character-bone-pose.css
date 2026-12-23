@@ -171,7 +171,7 @@
 }
 
 .canvas-foot-support-ring--supporting {
-  fill: rgba(84, 205, 243, 0.22);
+  fill: color-mix(in srgb, var(--ui-color-selected-border) 22%, transparent);
   stroke: var(--ui-color-selected-border);
   stroke-width: 2px;
 }
@@ -184,7 +184,7 @@
 }
 
 .canvas-foot-support-ring--intentional-airborne {
-  fill: rgba(163, 109, 25, 0.2);
+  fill: color-mix(in srgb, var(--ui-color-action-warning) 20%, transparent);
   stroke: var(--ui-color-action-warning);
   stroke-dasharray: 4 2;
   stroke-width: 2px;

@@ -57,7 +57,7 @@ const sampleLayers = (project: Project, shot: Shot, timeMs: number, outputFrame 
 
 const findVisible = (sample: readonly EvaluatedLayer[], layer: Layer) => {
   const row = sample.find(item => item.id === layer.id);
-  if (!row?.visible || row.opacity <= 0.01 || row.control || row.parentSpaceUnavailable || row.effectiveCameraSpace === 'screen') {
+  if (!row?.visible || row.opacity <= 0.01 || row.control || row.parentSpaceUnavailable || row.parentAttachmentFallback || row.effectiveCameraSpace === 'screen') {
     throw new Error(`${layer.name}在嘴边动作区间内没有可用的世界姿态。`);
   }
   return row;

@@ -20,7 +20,11 @@ interface HandSurfaceSpec {
 const round1 = (value: number) => Math.round(value * 10) / 10;
 
 function pickPixelPoint(event: MouseEvent<HTMLDivElement>, width: number, height: number) {
-  const rect = event.currentTarget.getBoundingClientRect();
+  const media = event.currentTarget.querySelector('.hand-grip-image-frame');
+  const mediaRect = media?.getBoundingClientRect();
+  const rect = mediaRect && mediaRect.width > 0 && mediaRect.height > 0
+    ? mediaRect
+    : event.currentTarget.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
   const x = Math.max(0, Math.min(width, ((event.clientX - rect.left) / rect.width) * width));
   const y = Math.max(0, Math.min(height, ((event.clientY - rect.top) / rect.height) * height));
@@ -47,18 +51,20 @@ function HandAnchorSurface({ label, prefix, width, height, src, point, onPoint }
           if (picked) onPoint(picked);
         }}
         onKeyDown={(event) => {
-          if (event.key === 'ArrowLeft') onPoint({ x: Math.max(0, round1(point.x - 1)), y: point.y });
-          if (event.key === 'ArrowRight') onPoint({ x: Math.min(width, round1(point.x + 1)), y: point.y });
-          if (event.key === 'ArrowUp') onPoint({ x: point.x, y: Math.max(0, round1(point.y - 1)) });
-          if (event.key === 'ArrowDown') onPoint({ x: point.x, y: Math.min(height, round1(point.y + 1)) });
+          if (event.key === 'ArrowLeft') { event.preventDefault(); onPoint({ x: Math.max(0, round1(point.x - 1)), y: point.y }); }
+          if (event.key === 'ArrowRight') { event.preventDefault(); onPoint({ x: Math.min(width, round1(point.x + 1)), y: point.y }); }
+          if (event.key === 'ArrowUp') { event.preventDefault(); onPoint({ x: point.x, y: Math.max(0, round1(point.y - 1)) }); }
+          if (event.key === 'ArrowDown') { event.preventDefault(); onPoint({ x: point.x, y: Math.min(height, round1(point.y + 1)) }); }
         }}
       >
-        {src ? <img alt={label} draggable={false} src={src} /> : <span className="hand-grip-empty">无缩略图</span>}
-        <span
-          className="hand-grip-crosshair"
-          style={{ left: `${pctX}%`, top: `${pctY}%` }}
-          aria-hidden="true"
-        />
+        <div className="hand-grip-image-frame">
+          {src ? <img alt={label} draggable={false} src={src} /> : <span className="hand-grip-empty">无缩略图</span>}
+          <span
+            className="hand-grip-crosshair"
+            style={{ left: `${pctX}%`, top: `${pctY}%` }}
+            aria-hidden="true"
+          />
+        </div>
       </div>
       <div className="hand-grip-coords">
         <label>

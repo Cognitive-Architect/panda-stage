@@ -54,6 +54,37 @@ export const footSupportStateLabel: Record<FootSupportState, string> = {
   airborne: '无支撑（腾空）',
   unknown: '未标定',
 };
+export function formatFootSupportLabel(status: Pick<FootSupportFrameStatus, 'support' | 'intentionalAirborne'>): string {
+  return status.intentionalAirborne
+    ? `${footSupportStateLabel[status.support]} · 有意离地`
+    : footSupportStateLabel[status.support];
+}
+export function canMarkIntentionalAirborneAtFrame(
+  shot: Shot,
+  layerId: string,
+  candidate: { readonly markerId?: string; readonly side: 'left' | 'right'; readonly occurrence: number; readonly phase: FootContact['phase'] },
+  frame: number,
+  fps: number = TIMELINE_FPS,
+): boolean {
+  if (!isAirborneFootContactPhase(candidate.phase)) return false;
+  const marker = {
+    id: candidate.markerId || '__draft__',
+    name: '__draft__',
+    timeMs: frameTimeMs(frame, fps),
+    footContact: {
+      layerId,
+      side: candidate.side,
+      occurrence: candidate.occurrence,
+      phase: candidate.phase,
+      origin: 'manual' as const,
+      source: { version: 'draft', frame, fps },
+    },
+  };
+  const nextMarkers = candidate.markerId
+    ? (shot.timelineMarkers ?? []).map(row => row.id === candidate.markerId ? marker : row)
+    : [...(shot.timelineMarkers ?? []), marker];
+  return summarizeFootSupportTimeline({ ...shot, timelineMarkers: nextMarkers }, layerId, fps).supportAtFrame(frame) === 'airborne';
+}
 export interface FootSupportIntentionalAirborneRange {
   readonly startFrame: number;
   readonly endFrame?: number;

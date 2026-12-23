@@ -40,21 +40,21 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
   if (!Number.isFinite(elapsedSourceMs) || (requestedFrame === undefined && elapsedSourceMs < 0)) {
     throw new Error('参考帧无法按已知时间对齐。');
   }
-  const aligned = (alignment?.shotStartFrame ?? 0) + frameIndexForTimeMs(elapsedSourceMs);
+  const aligned = (alignment?.shotStartFrame ?? 0) + frameIndexForTimeMs(elapsedSourceMs, project.fps);
   const sourceAlignedFrame = elapsedSourceMs >= 0 && Number.isSafeInteger(aligned) ? aligned : null;
   const frame = requestedFrame ?? sourceAlignedFrame;
   if (frame === null || !Number.isSafeInteger(frame)) throw new Error('参考帧超出可编辑时间范围。');
   const shot = findShot(project, shotId);
   const layer = shot.layers.find(row => row.id === requestedContact.layerId);
   if (!layer || layer.source.kind !== 'character' || layer.locked) throw new Error('请选择可编辑的角色图层。');
-  if (range.first > frame || frame > range.last || frameTimeMs(range.last) >= shot.durationMs) {
+  if (range.first > frame || frame > range.last || frameTimeMs(range.last, project.fps) >= shot.durationMs) {
     throw new Error('落脚帧不在所选镜头范围内。');
   }
   const markers = shot.timelineMarkers ?? [];
   const old = markers.find(row => row.id === markerId);
   if (markerId && (!old?.footContact || old.footContact.layerId !== requestedContact.layerId
       || old.footContact.occurrence !== requestedContact.occurrence)) throw new Error('所选落脚已失效。');
-  const oldFrame = old ? frameIndexForTimeMs(old.timeMs) : frame;
+  const oldFrame = old ? frameIndexForTimeMs(old.timeMs, project.fps) : frame;
   const priorPoints = oldFrame === frame ? old?.footContact : undefined;
   if (requestedContact.intentionalAirborne && !isAirborneFootContactPhase(requestedContact.phase)) {
     throw new Error('仅可在离地或经过阶段标记有意离地。');
@@ -75,14 +75,14 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
   if (markers.some(row => row.id !== markerId && row.footContact?.layerId === contact.layerId
       && row.footContact.side === contact.side && row.footContact.occurrence === contact.occurrence
       && row.footContact.phase === contact.phase)) throw new Error('此脚的该次动作阶段已有标记。');
-  const timeMs = frameTimeMs(frame);
+  const timeMs = frameTimeMs(frame, project.fps);
   if (oldFrame < range.first || oldFrame > range.last) throw new Error('原落脚帧不在所选范围内。');
   const candidateMarker = { id: markerId ?? crypto.randomUUID(),
     name: `${contact.side === 'left' ? '左' : '右'}脚 ${contact.occurrence} · ${footContactPhaseLabel[contact.phase]}`,
     timeMs, footContact: contact };
   const candidateMarkers = old ? markers.map(row => row.id === old.id ? candidateMarker : row) : [...markers, candidateMarker];
   if (intentionalAirborne) {
-    const resultingSupport = summarizeFootSupportTimeline({ ...shot, timelineMarkers: candidateMarkers }, contact.layerId).supportAtFrame(frame);
+    const resultingSupport = summarizeFootSupportTimeline({ ...shot, timelineMarkers: candidateMarkers }, contact.layerId, project.fps).supportAtFrame(frame);
     if (resultingSupport !== 'airborne') {
       if (requestedContact.intentionalAirborne) {
         throw new Error('当前帧另一只脚仍撑地，无法标记有意离地。');
@@ -90,9 +90,11 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
       intentionalAirborne = undefined;
     }
   }
-  const finalContact: FootContact = intentionalAirborne
-    ? contact
-    : (({ intentionalAirborne: _removed, ...rest }) => rest)(contact);
+  let finalContact: FootContact = contact;
+  if (!intentionalAirborne && 'intentionalAirborne' in contact) {
+    finalContact = { ...contact };
+    delete finalContact.intentionalAirborne;
+  }
   const marker = finalContact === contact ? candidateMarker : { ...candidateMarker, footContact: finalContact };
   const isSameCycle = (foot: FootContact) => foot.layerId === contact.layerId &&
     foot.occurrence === contact.occurrence && foot.source.version === contact.source.version;
@@ -103,7 +105,7 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
     for (const row of markers) {
       const foot = row.footContact;
       if (!foot?.[point] || row.id === markerId || foot.side !== side || !isSameCycle(foot) || !isReliable(foot)) continue;
-      const neighbor = frameIndexForTimeMs(row.timeMs);
+      const neighbor = frameIndexForTimeMs(row.timeMs, project.fps);
       if (neighbor < from) first = Math.max(first, neighbor);
       if (neighbor > to) last = Math.min(last, neighbor);
     }
@@ -132,8 +134,8 @@ export function setFootContactMarker(project: Project, shotId: string, input: Fo
     for (const { point, corrected, former } of pointWindows) {
       const window = foot.side === contact.side ? corrected : former;
       if (!foot[point] || !window) continue;
-      const start = frameTimeMs(window.first);
-      const end = frameTimeMs(window.last);
+      const start = frameTimeMs(window.first, project.fps);
+      const end = frameTimeMs(window.last, project.fps);
       if (row.timeMs <= start || row.timeMs >= end) continue;
       let from: { id: string; timeMs: number; value: NonNullable<FootContact[typeof point]> } | undefined;
       let to: typeof from;

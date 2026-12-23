@@ -8,7 +8,7 @@ import {
   type Shot,
 } from '../../../domain';
 import {
-  footSupportStateLabel,
+  formatFootSupportLabel,
   summarizeFootSupportTimeline,
 } from '../../../domain/services/FootContactAlignment';
 import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
@@ -104,9 +104,7 @@ export function FootSupportCanvasOverlay({
   if (!status || !anchors) return null;
 
   const inverseScale = scale > 0 ? 1 / scale : 1;
-  const label = status.intentionalAirborne
-    ? `${footSupportStateLabel[status.support]} · 有意离地`
-    : footSupportStateLabel[status.support];
+  const label = formatFootSupportLabel(status);
   const isSideSupporting = (side: 'left' | 'right') =>
     status.support === side || status.support === 'double';
 

@@ -1,6 +1,6 @@
 import { PartSourceEvidenceDetails } from '../assets/PartSourceEvidenceDetails';
 import './character-part-attachment.css';
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Replace, RotateCcw, Trash2 } from 'lucide-react';
 import {
   isFlaGraphicDefinition,
@@ -25,7 +25,10 @@ import {
   type CharacterPartInstanceEditTarget,
   type CharacterPartAttachmentWriteTarget,
 } from '../characters/characterPartInstanceEdit';
+import type { ThumbnailState } from '../assets/AssetCard';
 import { HandGripAnchorEditor, type HandGripAnchors } from '../characters/HandGripAnchorEditor';
+import { visibleImageRect } from '../characters/characterAssemblyPreview';
+import { measureImageVisibleBounds } from '../characters/measureImageVisibleBounds';
 
 type SizeMode = 'fit' | 'original';
 type PickRequest = {
@@ -43,12 +46,32 @@ function defaultAnchor(width: number, height: number) {
 }
 
 function sourceThumbnailUrl(
-  thumbnails: Readonly<Record<string, { status: string; url?: string }>>,
+  thumbnails: Readonly<Record<string, ThumbnailState>>,
   assetId: string | undefined,
 ): string | null {
   if (!assetId) return null;
   const entry = thumbnails[assetId];
-  return entry?.status === 'ready' && entry.url ? entry.url : null;
+  return entry?.status === 'ready' ? entry.dataUrl : null;
+}
+
+function useMeasuredVisibleBounds(src: string | null, width: number, height: number) {
+  const [measured, setMeasured] = useState<{ src: string; rect: ReturnType<typeof visibleImageRect> } | null>(null);
+  useEffect(() => {
+    if (!src || width <= 0 || height <= 0 || typeof Image === 'undefined') return;
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      const bounds = measureImageVisibleBounds(img);
+      setMeasured(bounds ? { src, rect: visibleImageRect({ x: 0, y: 0, width, height }, bounds) } : null);
+    };
+    img.onerror = () => {
+      if (!cancelled) setMeasured(null);
+    };
+    img.src = src;
+    return () => { cancelled = true; };
+  }, [src, width, height]);
+  return src && measured?.src === src ? measured.rect : undefined;
 }
 
 export function CharacterPartInstanceSourceControl({
@@ -148,17 +171,18 @@ export function CharacterPartInstanceSourceControl({
     }
   };
 
-  const baseImageAsset = baseSource.kind === 'image'
-    ? images.find(entry => entry.id === baseSource.assetId)
+  const originalSource = picker ? picker.currentSource : baseSource;
+  const baseImageAsset = originalSource.kind === 'image'
+    ? images.find(entry => entry.id === originalSource.assetId)
     : undefined;
   const activeSwapValue = pendingSwap ?? currentValue;
   const replacementImageAsset = activeSwapValue.kind === 'image' && activeSwapValue.assetId
     ? images.find(entry => entry.id === activeSwapValue.assetId)
     : undefined;
-  const originalAnchorDims = baseImageAsset && baseSource.kind === 'image'
+  const originalAnchorDims = baseImageAsset && originalSource.kind === 'image'
     ? {
-        width: baseSource.imageMapping?.sourceWidth ?? baseImageAsset.width,
-        height: baseSource.imageMapping?.sourceHeight ?? baseImageAsset.height,
+        width: originalSource.imageMapping?.sourceWidth ?? baseImageAsset.width,
+        height: originalSource.imageMapping?.sourceHeight ?? baseImageAsset.height,
       }
     : null;
   const resolvedAnchors: HandGripAnchors | null =
@@ -168,11 +192,25 @@ export function CharacterPartInstanceSourceControl({
           replacement: defaultAnchor(replacementImageAsset.width, replacementImageAsset.height),
         }
       : null;
+  const originalSrc = sourceThumbnailUrl(thumbnails, baseImageAsset?.id);
+  const replacementSrc = sourceThumbnailUrl(thumbnails, replacementImageAsset?.id);
+  const originalVisibleBounds = useMeasuredVisibleBounds(
+    picker ? originalSrc : null,
+    originalAnchorDims?.width ?? 0,
+    originalAnchorDims?.height ?? 0,
+  );
+  const replacementVisibleBounds = useMeasuredVisibleBounds(
+    picker ? replacementSrc : null,
+    replacementImageAsset?.width ?? 0,
+    replacementImageAsset?.height ?? 0,
+  );
   const anchorPreview = picker && resolvedAnchors && replacementImageAsset
     ? planCharacterPartReplacementPreview({
         target: picker.target,
         source: characterPartInstanceImageSource(replacementImageAsset),
         sizeMode: picker.sizeMode,
+        visibleBounds: replacementVisibleBounds,
+        originalVisibleBounds,
         anchors: resolvedAnchors,
       })
     : null;
@@ -258,11 +296,11 @@ export function CharacterPartInstanceSourceControl({
           context={resolvedAnchors && baseImageAsset && replacementImageAsset && originalAnchorDims ? (
             <HandGripAnchorEditor
               originalLabel={baseImageAsset.name}
-              originalSrc={sourceThumbnailUrl(thumbnails, baseImageAsset.id)}
+              originalSrc={originalSrc}
               originalWidth={originalAnchorDims.width}
               originalHeight={originalAnchorDims.height}
               replacementLabel={replacementImageAsset.name}
-              replacementSrc={sourceThumbnailUrl(thumbnails, replacementImageAsset.id)}
+              replacementSrc={replacementSrc}
               replacementWidth={replacementImageAsset.width}
               replacementHeight={replacementImageAsset.height}
               anchors={resolvedAnchors}

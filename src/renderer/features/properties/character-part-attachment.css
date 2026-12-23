@@ -73,10 +73,21 @@
   cursor: crosshair;
 }
 
+.hand-grip-image-frame {
+  position: relative;
+  display: grid;
+  place-items: center;
+  max-width: 100%;
+  max-height: 100%;
+  line-height: 0;
+}
+
 .hand-grip-canvas img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 110px;
   pointer-events: none;
 }
 

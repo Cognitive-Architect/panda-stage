@@ -1,7 +1,7 @@
 import { FootContactReference } from './FootContactReference';
 import { LayerContactControls } from './LayerContactControls';
 import { FootContactControls, type RequestFootContactPick } from './FootContactControls';
-import { footSupportStateLabel, summarizeFootSupportTimeline } from '../../../domain/services/FootContactAlignment';
+import { formatFootSupportLabel, summarizeFootSupportTimeline } from '../../../domain/services/FootContactAlignment';
 import { CreativeIntentEditor, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { TimelineLayerTracks } from './TimelineLayerTracks';
 import { TimelineGraphEditor } from './TimelineGraphEditor';
@@ -1305,9 +1305,7 @@ export function TimelineDock({
             const fps = snapshot?.project.fps;
             const frame = frameIndexForTimeMs(ui.currentTimeMs, fps);
             const status = summarizeFootSupportTimeline(shot, selectedLayerId, fps).describeAtFrame(frame);
-            const label = status.intentionalAirborne
-              ? `${footSupportStateLabel[status.support]} · 有意离地`
-              : footSupportStateLabel[status.support];
+            const label = formatFootSupportLabel(status);
             return <span className="timeline-selection-chip" data-testid="timeline-foot-support-status"
               data-layer-id={selectedLayerId} data-frame={frame} data-support={status.support}
               data-intentional-airborne={status.intentionalAirborne ? 'true' : 'false'}>{label}</span>;

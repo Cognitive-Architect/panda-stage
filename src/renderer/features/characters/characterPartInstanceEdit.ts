@@ -43,6 +43,8 @@ export function planCharacterPartReplacementPreview(input: {
   readonly target: CharacterPartInstanceEditTarget;
   readonly source: CharacterPartVisualSource;
   readonly sizeMode: 'fit' | 'original';
+  readonly visibleBounds?: VisualLocalRect;
+  readonly originalVisibleBounds?: VisualLocalRect;
   readonly anchors?: CharacterPartInstanceReplaceInput['anchors'];
 }) {
   const { snapshot, scope, partId } = input.target;
@@ -53,6 +55,8 @@ export function planCharacterPartReplacementPreview(input: {
       partId,
       source: input.source,
       sizeMode: input.sizeMode,
+      ...(input.visibleBounds ? { visibleBounds: input.visibleBounds } : {}),
+      ...(input.originalVisibleBounds ? { originalVisibleBounds: input.originalVisibleBounds } : {}),
       ...(input.anchors ? { anchors: input.anchors } : {}),
     });
     return { ok: true as const, visual };

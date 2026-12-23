@@ -3,6 +3,7 @@ import type { Shot } from '../../../domain';
 import { FootContactPhaseSchema, type FootContactEdit } from '../../../domain/models/effectCue';
 import { footContactPhaseLabel, setFootContactMarker } from '../../../domain/services/EffectCueService';
 import {
+  canMarkIntentionalAirborneAtFrame,
   isAirborneFootContactPhase,
   summarizeFootSupportTimeline,
 } from '../../../domain/services/FootContactAlignment';
@@ -66,27 +67,13 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
     range.first <= Math.min(selectedFrame, frame) && Math.max(selectedFrame, frame) <= range.last;
   const moveWithoutPoints = Boolean(currentDraft?.move && !points.heel && !points.forefoot && !points.clearPoints);
   const phaseIsAirborne = isAirborneFootContactPhase(phase);
-  const candidateAirborne = (() => {
-    if (!phaseIsAirborne) return false;
-    const candidateTimeMs = frameTimeMs(frame, fps);
-    const candidateMarker = {
-      id: markerId || '__draft__',
-      name: '__draft__',
-      timeMs: candidateTimeMs,
-      footContact: {
-        layerId,
-        side,
-        occurrence,
-        phase,
-        origin: 'manual' as const,
-        source: saved?.source ?? { version: 'draft', frame, fps: fps ?? 24 },
-      },
-    };
-    const nextMarkers = markerId
-      ? (shot.timelineMarkers ?? []).map(row => row.id === markerId ? candidateMarker : row)
-      : [...(shot.timelineMarkers ?? []), candidateMarker];
-    return summarizeFootSupportTimeline({ ...shot, timelineMarkers: nextMarkers }, layerId, fps).supportAtFrame(frame) === 'airborne';
-  })();
+  const candidateAirborne = canMarkIntentionalAirborneAtFrame(
+    shot,
+    layerId,
+    { markerId: markerId || undefined, side, occurrence, phase },
+    frame,
+    fps,
+  );
   const savedIntentionalAirborne = Boolean(saved?.intentionalAirborne && saved.phase === phase && phaseIsAirborne);
   const intentionalAirborne = currentDraft?.intentionalAirborne ?? savedIntentionalAirborne;
   const setPoints = (next: Points) =>

@@ -1734,66 +1734,59 @@ export class FlaPartPreviewService {
   }
 
   async refetchPart(rawRequest: unknown): Promise<FlaPartRefetchResponse> {
+    const refetchFailure = (
+      code: FlaPartPreviewErrorCode,
+      message: string,
+      req?: FlaPartRefetchRequest,
+    ): FlaPartRefetchResponse => FlaPartRefetchResponseSchema.parse({
+      ok: false,
+      ...(req ? {
+        requestId: req.requestId,
+        sessionId: req.sessionId,
+        planId: req.planId,
+        unitId: req.unitId,
+        generation: req.generation,
+      } : {}),
+      error: { code, message },
+    });
+
     let request: FlaPartRefetchRequest;
     try {
       request = FlaPartRefetchRequestSchema.parse(rawRequest);
     } catch {
-      return FlaPartRefetchResponseSchema.parse({
-        ok: false,
-        error: { code: 'INVALID_REQUEST', message: 'Invalid FLA part refetch request' },
-      });
+      return refetchFailure('INVALID_REQUEST', 'Invalid FLA part refetch request');
     }
     if (this.closed) {
-      return FlaPartRefetchResponseSchema.parse({
-        ok: false,
-        requestId: request.requestId,
-        sessionId: request.sessionId,
-        planId: request.planId,
-        unitId: request.unitId,
-        generation: request.generation,
-        error: { code: 'RENDER_FAILED', message: 'Part preview service is closed' },
-      });
+      return refetchFailure('RENDER_FAILED', 'Part preview service is closed', request);
     }
     const previousGen = this.latestRefetchGenerationByPlan.get(request.planId) ?? 0;
     if (request.generation <= previousGen) {
-      return FlaPartRefetchResponseSchema.parse({
-        ok: false,
-        requestId: request.requestId,
-        sessionId: request.sessionId,
-        planId: request.planId,
-        unitId: request.unitId,
-        generation: request.generation,
-        error: { code: 'STALE_GENERATION', message: 'A newer part refetch already exists for this plan' },
-      });
+      return refetchFailure('STALE_GENERATION', 'A newer part refetch already exists for this plan', request);
     }
     this.latestRefetchGenerationByPlan.set(request.planId, request.generation);
 
     const held = this.getValidHeldResult(request.planId);
     if (!held || held.plan.sessionId !== request.sessionId || !held.parts || !held.refetchContext) {
-      return FlaPartRefetchResponseSchema.parse({
-        ok: false,
-        requestId: request.requestId,
-        sessionId: request.sessionId,
-        planId: request.planId,
-        unitId: request.unitId,
-        generation: request.generation,
-        error: { code: 'PLAN_EXPIRED', message: 'The FLA Part plan is no longer available' },
-      });
+      return refetchFailure('PLAN_EXPIRED', 'The FLA Part plan is no longer available', request);
     }
     const ctx = held.refetchContext;
     const candidate = ctx.candidatesByUnitId.get(request.unitId);
     const partIndex = held.parts.findIndex((part) => part.unitId === request.unitId);
     if (!candidate || partIndex < 0) {
-      return FlaPartRefetchResponseSchema.parse({
-        ok: false,
-        requestId: request.requestId,
-        sessionId: request.sessionId,
-        planId: request.planId,
-        unitId: request.unitId,
-        generation: request.generation,
-        error: { code: 'TARGET_NOT_FOUND', message: 'Requested part unit was not found in this plan' },
-      });
+      return refetchFailure('TARGET_NOT_FOUND', 'Requested part unit was not found in this plan', request);
     }
+
+    const wrapImage = (raster: { pngBytes: Uint8Array; width: number; height: number; pixelCount: number }): FlaPartPreviewPng => {
+      const bytes = Uint8Array.from(raster.pngBytes);
+      return Object.freeze({
+        width: raster.width,
+        height: raster.height,
+        pixelCount: raster.pixelCount,
+        sha256: digestPng(bytes),
+        byteLength: bytes.byteLength,
+        bytes,
+      });
+    };
 
     try {
       const isolated = isolateOccurrence(
@@ -1810,17 +1803,7 @@ export class FlaPartPreviewService {
         root: { kind: 'scene', name: 'FLA single-part refetch', frameContext: isolatedFrameContext },
         symbols: isolated.symbols,
       });
-      if (!resolved.ok) {
-        return FlaPartRefetchResponseSchema.parse({
-          ok: false,
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          planId: request.planId,
-          unitId: request.unitId,
-          generation: request.generation,
-          error: { code: 'RENDER_FAILED', message: resolved.message },
-        });
-      }
+      if (!resolved.ok) return refetchFailure('RENDER_FAILED', resolved.message, request);
       const composition = buildSvgForResolvedDisplayList({
         displayList: resolved.displayList,
         renderTargetId: `${held.plan.target.renderTargetId}-${candidate.unit.unitId}`,
@@ -1830,17 +1813,7 @@ export class FlaPartPreviewService {
         staticTextBlocks: ctx.staticTextBlocks,
         resolveBitmapMedia: ctx.mediaLookup,
       });
-      if (!composition.ok) {
-        return FlaPartRefetchResponseSchema.parse({
-          ok: false,
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          planId: request.planId,
-          unitId: request.unitId,
-          generation: request.generation,
-          error: { code: 'RENDER_FAILED', message: composition.message },
-        });
-      }
+      if (!composition.ok) return refetchFailure('RENDER_FAILED', composition.message, request);
       const raster = await this.rasterizer.rasterize({
         requestId: crypto.randomUUID(),
         svg: composition.svg,
@@ -1850,43 +1823,17 @@ export class FlaPartPreviewService {
         ...(composition.staticTexts?.length ? { staticTexts: composition.staticTexts } : {}),
       });
       if (this.closed || (this.latestRefetchGenerationByPlan.get(request.planId) ?? 0) !== request.generation) {
-        return FlaPartRefetchResponseSchema.parse({
-          ok: false,
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          planId: request.planId,
-          unitId: request.unitId,
-          generation: request.generation,
-          error: { code: 'STALE_GENERATION', message: 'Superseded by a newer part refetch' },
-        });
+        return refetchFailure('STALE_GENERATION', 'Superseded by a newer part refetch', request);
       }
       const latestHeld = this.getValidHeldResult(request.planId);
       if (!latestHeld || latestHeld.plan.sessionId !== request.sessionId || !latestHeld.parts || !latestHeld.refetchContext) {
-        return FlaPartRefetchResponseSchema.parse({
-          ok: false,
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          planId: request.planId,
-          unitId: request.unitId,
-          generation: request.generation,
-          error: { code: 'PLAN_EXPIRED', message: 'Plan expired while refetching part' },
-        });
+        return refetchFailure('PLAN_EXPIRED', 'Plan expired while refetching part', request);
       }
-      const bytes = Uint8Array.from(raster.pngBytes);
-      const image: FlaPartPreviewPng = Object.freeze({
-        width: raster.width,
-        height: raster.height,
-        pixelCount: raster.pixelCount,
-        sha256: digestPng(bytes),
-        byteLength: bytes.byteLength,
-        bytes,
-      });
-      const existingPart = latestHeld.parts[partIndex]!;
       const updatedPart: FlaPartPreviewPart = Object.freeze({
-        ...existingPart,
+        ...latestHeld.parts[partIndex]!,
         partStatus: 'ready' as const,
         errorMessage: undefined,
-        image,
+        image: wrapImage(raster),
       });
       const nextParts = latestHeld.parts.map((part, idx) => idx === partIndex ? updatedPart : part);
       let rasterCount = 1;
@@ -1900,24 +1847,28 @@ export class FlaPartPreviewService {
           height: ctx.nativeFacts.height,
           pixelCount: ctx.nativeFacts.pixelCount,
         });
+        // Re-check service/generation/plan validity after the second async rasterization.
+        if (this.closed || (this.latestRefetchGenerationByPlan.get(request.planId) ?? 0) !== request.generation) {
+          return refetchFailure('STALE_GENERATION', 'Superseded by a newer part refetch', request);
+        }
+        const postReassemblyHeld = this.getValidHeldResult(request.planId);
+        if (!postReassemblyHeld || postReassemblyHeld.plan.sessionId !== request.sessionId || !postReassemblyHeld.parts || !postReassemblyHeld.refetchContext) {
+          return refetchFailure('PLAN_EXPIRED', 'Plan expired while reassembling part preview', request);
+        }
         rasterCount += 1;
-        const rBytes = Uint8Array.from(reassembled.pngBytes);
-        reassembledPreview = Object.freeze({
-          width: reassembled.width,
-          height: reassembled.height,
-          pixelCount: reassembled.pixelCount,
-          sha256: digestPng(rBytes),
-          byteLength: rBytes.byteLength,
-          bytes: rBytes,
-        });
+        reassembledPreview = wrapImage(reassembled);
       }
-      const nextRefetched = [...new Set([...latestHeld.refetchContext.refetchedUnitIds, request.unitId])];
+      const commitHeld = this.getValidHeldResult(request.planId);
+      if (!commitHeld || commitHeld.plan.sessionId !== request.sessionId || !commitHeld.parts || !commitHeld.refetchContext) {
+        return refetchFailure('PLAN_EXPIRED', 'Plan expired before updating part preview', request);
+      }
+      const nextRefetched = [...new Set([...commitHeld.refetchContext.refetchedUnitIds, request.unitId])];
       const partPngBytes = nextParts.reduce((sum, part) => sum + part.image.byteLength, 0);
       this.heldResultsByPlanId.set(request.planId, Object.freeze({
-        ...latestHeld,
+        ...commitHeld,
         parts: Object.freeze(nextParts),
         partPngBytes,
-        refetchContext: { ...latestHeld.refetchContext, refetchedUnitIds: nextRefetched },
+        refetchContext: { ...commitHeld.refetchContext, refetchedUnitIds: nextRefetched },
       }));
       return FlaPartRefetchResponseSchema.parse({
         ok: true,
@@ -1932,15 +1883,7 @@ export class FlaPartPreviewService {
         refetchedUnitIds: nextRefetched,
       });
     } catch (error) {
-      return FlaPartRefetchResponseSchema.parse({
-        ok: false,
-        requestId: request.requestId,
-        sessionId: request.sessionId,
-        planId: request.planId,
-        unitId: request.unitId,
-        generation: request.generation,
-        error: { code: 'RENDER_FAILED', message: error instanceof Error ? error.message : String(error) },
-      });
+      return refetchFailure('RENDER_FAILED', error instanceof Error ? error.message : String(error), request);
     }
   }
 

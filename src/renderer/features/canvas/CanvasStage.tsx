@@ -4028,7 +4028,7 @@ export function CanvasStage({
                   onStatus={setInteractionStatus}
                 />
               ) : null}
-              {!playbackActive && !activeScenePreview && snapshot && shot && selectedStageLayer &&
+              {!activeScenePreview && snapshot && shot && selectedStageLayer &&
                   selectedStageLayer.layer.source.kind === 'character' &&
                   (shot.timelineMarkers ?? []).some(marker => marker.footContact?.layerId === selectedStageLayer.layer.id) ? (
                 <FootSupportCanvasOverlay
