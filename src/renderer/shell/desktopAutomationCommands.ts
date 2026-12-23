@@ -1,3 +1,4 @@
+import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
@@ -1279,6 +1280,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (command.name === 'script.rework.withdraw' && applied > 0)
         editorProjectStore.editProject(() => project, '撤回局部剧本返工');
       return outcome(current.revision, { receiptId: command.receiptId, reversibleChanges: applied, conflicts });
+    }
+    if (command.name === 'rehearsal.follow-method') {
+      const updated = editFollowMethodLibrary(current.project, command.action);
+      if (updated.project !== current.project)
+        editorProjectStore.editProject(() => updated.project, '保存三版跟拍方法选择');
+      return outcome(current.revision, { library: updated.library ?? null, procedure: updated.procedure });
     }
     if (command.name === 'script.style.list')
       return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])],

@@ -1,7 +1,10 @@
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
+import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
 import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
 import { MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { RehearsalFollowMethodSchema, type ObserveRehearsalAction, type RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -273,6 +276,26 @@ export function RehearsalObservationControls({
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
   const [followMethodText, setFollowMethodText] = useState('');
+  const [methodCondition, setMethodCondition] = useState('');
+  const [methodOccludedAdvice, setMethodOccludedAdvice] = useState('');
+  const [methodNotice, setMethodNotice] = useState('');
+  const methodSnapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const methodWritable = methodSnapshot?.project.id === projectId && methodSnapshot.revision === revision &&
+    editorProjectStore.getProjectInstanceId() === instanceId;
+  const methodLibrary = methodWritable && methodSnapshot ? readFollowMethodLibrary(methodSnapshot.project) : undefined;
+  function saveMethodDecision(action: FollowMethodAction) {
+    if (!methodWritable || !methodSnapshot || editorProjectStore.getSnapshot() !== methodSnapshot ||
+        editorProjectStore.getProjectInstanceId() !== instanceId) {
+      setMethodNotice('工程已经变化，请重新打开排练再决定方法。'); return;
+    }
+    try {
+      const updated = editFollowMethodLibrary(methodSnapshot.project, action);
+      if (updated.project !== methodSnapshot.project)
+        editorProjectStore.editProject(() => updated.project, '保存三版跟拍方法选择');
+      setMethodNotice('方法选择已保存；未启动观察或修改任何演法。');
+    } catch (error) { setMethodNotice(error instanceof Error ? error.message : '无法保存方法。'); }
+  }
+
   const [occludedFrameText, setOccludedFrameText] = useState('');
   const [manualFollow, setManualFollow] = useState<{ scope: string; byCandidate: Record<string, string> }>();
 
@@ -836,6 +859,41 @@ export function RehearsalObservationControls({
       <Button variant="secondary" disabled={trialBlocked || !trialActor || manualInvalid} onClick={() => void trialFollowMethod(false)}>按新演员试用</Button>
       <Button variant="secondary" disabled={trialBlocked} onClick={() => void trialFollowMethod(true)}>跳过跟拍，试原景三版</Button>
       {receipt?.methodTrial && <p role="status">本次仅试用，收益未测。</p>}
+      {methodWritable && <details><summary>工程内方法选择与回退</summary>
+        <p>条件：{followMethodProcedure.inputs.join('、')}。{followMethodProcedure.expected}</p>
+        <p>步骤：{followMethodProcedure.steps.join('；')}。{followMethodProcedure.fallback}</p>
+        {methodLibrary?.active && <div>
+          <strong>已明确启用：{methodLibrary.active.condition}</strong>
+          <Button variant="secondary" disabled={busy} onClick={() => setFollowMethodText(JSON.stringify(methodLibrary.active!.method))}>载入启用方法</Button>
+          <Button variant="secondary" disabled={busy} onClick={() => saveMethodDecision({ kind: 'disable', activeId: methodLibrary.active!.id })}>停用并保留回退</Button>
+        </div>}
+        {methodLibrary?.paused && <Button variant="secondary" disabled={busy}
+          onClick={() => saveMethodDecision({ kind: 'resume', pausedId: methodLibrary.paused!.id })}>恢复停用方法</Button>}
+        {methodLibrary?.previous && <Button variant="secondary" disabled={busy}
+          onClick={() => saveMethodDecision({ kind: 'restore', previousId: methodLibrary.previous!.id })}>恢复上一认可方法</Button>}
+        {methodLibrary?.proposal ? <div>
+          <strong>{methodLibrary.proposal.trialApproved ? '已获准试用：' : '待确认猜想：'}{methodLibrary.proposal.condition}</strong>
+          {methodLibrary.proposal.trialApproved ? <>
+            <Button variant="secondary" disabled={busy} onClick={() => setFollowMethodText(JSON.stringify(methodLibrary.proposal!.method))}>载入获准试用方法</Button>
+            <Button disabled={busy} onClick={() => saveMethodDecision({ kind: 'activate', proposalId: methodLibrary.proposal!.id })}>明确启用此方法</Button>
+          </> : <Button variant="secondary" disabled={busy}
+            onClick={() => saveMethodDecision({ kind: 'approve-trial', proposalId: methodLibrary.proposal!.id })}>批准试用（不启用）</Button>}
+          <Button variant="secondary" disabled={busy} onClick={() => saveMethodDecision({ kind: 'discard', proposalId: methodLibrary.proposal!.id })}>放弃猜想</Button>
+        </div> : <>
+          <label>适用条件<input maxLength={200} value={methodCondition} onChange={e => setMethodCondition(e.target.value)} /></label>
+          <label>遇到遮挡时的提醒（可选）<input maxLength={200} value={methodOccludedAdvice} onChange={e => setMethodOccludedAdvice(e.target.value)} /></label>
+          <Button variant="secondary" disabled={busy || !parsedMethod?.success || !methodCondition.trim()} onClick={() => {
+            if (parsedMethod?.success) saveMethodDecision({ kind: 'propose', method: parsedMethod.data, condition: methodCondition,
+              ...(methodOccludedAdvice.trim() && { occludedAdvice: methodOccludedAdvice }) });
+          }}>仅保留方法猜想</Button>
+        </>}
+        {occludedFrames.length > 0 && parsedMethod?.success && [methodLibrary?.active, methodLibrary?.proposal?.trialApproved ? methodLibrary.proposal : undefined]
+          .filter(record => record?.occludedAdvice && JSON.stringify(record.method) === JSON.stringify(parsedMethod.data))
+          .map(record => <p key={record!.id} role="status">此轮已标遮挡：{record!.occludedAdvice}。可手标、跳过或保留原景。</p>)}
+        <p>保存方法会更新工程修订，旧候选不会自动执行或写入。</p>
+        {methodNotice && <p role="status">{methodNotice}</p>}
+      </details>}
+
     </details>
     {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
     {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>

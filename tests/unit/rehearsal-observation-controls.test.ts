@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement } from 'react';
+import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -9,6 +9,8 @@ import { collectExportPreparationMedia } from '../../src/domain/export-preparati
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialReviewOccurrences, editorialReviewPosition, editorialReviewTargets, inspectEditorialRangeSupport, rehearsalEditorialObservation } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject } from './domain/testProject';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { readFollowMethodLibrary } from '../../src/domain/services/FollowMethodLibrary';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
 
 const preload = vi.hoisted(() => ({
@@ -1201,4 +1203,51 @@ it('submits a bounded calibrated reach window and jumps to the measured candidat
     await render(2);
     expect([...host.querySelectorAll('button')].find(row => row.textContent === '定位峰值')).toBeUndefined();
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('keeps a method guess, trial approval and explicit activation distinct in the actual workbench', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const project = buildProject(), setId = crypto.randomUUID();
+  editorProjectStore.open('method-test.pandastage', project);
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const candidates = ['A', 'B'].map(label => ({ id: crypto.randomUUID(), label }));
+  const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 0, status: 'completed', playbackAvailable: false, candidates: [] } }));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(node => node.textContent === label)!;
+  const enter = (label: string, value: string) => act(async () => {
+    const node = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith(label))!.querySelector('input,textarea')!;
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  function Workspace() {
+    const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+    return createElement(RehearsalObservationControls, { setId, shotId: project.shots[0]!.id, revision: snapshot.revision, session, candidates,
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit });
+  }
+  try {
+    await act(async () => root.render(createElement(Workspace)));
+    const method = { version: 1, kind: 'three-view-foot-follow', widthRatio: 0.4, heightRatio: 0.5 };
+    await enter('方法文本', JSON.stringify(method));
+    await enter('适用条件', '三版同镜');
+    await enter('遇到遮挡时的提醒', '先手标');
+    await act(async () => button('仅保留方法猜想').click());
+    expect(button('明确启用此方法')).toBeUndefined();
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active).toBeUndefined();
+    await act(async () => button('批准试用（不启用）').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active).toBeUndefined();
+    expect(host.textContent).toContain('已获准试用');
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    await act(async () => button('明确启用此方法').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active?.method).toEqual(method);
+    await act(async () => button('载入启用方法').click());
+    await enter('我已确认遮挡的帧', '21');
+    expect(host.textContent).toContain('此轮已标遮挡：先手标');
+    expect(submit).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+    await act(async () => button('停用并保留回退').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active).toBeUndefined();
+    await act(async () => button('恢复停用方法').click());
+    expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active?.method).toEqual(method);
+  } finally { act(() => root.unmount()); editorProjectStore.clear(); host.remove(); vi.unstubAllGlobals(); }
 });

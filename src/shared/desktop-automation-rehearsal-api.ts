@@ -1,4 +1,5 @@
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
+import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { ArtworkCalibrationSchema } from '../domain/models/artworkRegistration';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
@@ -346,12 +347,7 @@ const FollowTracksSchema = z.array(z.strictObject({
     points: z.array(z.strictObject({ x: z.number().finite(), y: z.number().finite() })).min(1).max(4),
   })).max(24),
 })).max(5);
-/** The portable method deliberately excludes actor IDs, source poses and frame data. */
-export const RehearsalFollowMethodSchema = z.strictObject({
-  version: z.literal(1), kind: z.literal('three-view-foot-follow'),
-  widthRatio: z.number().positive().max(1), heightRatio: z.number().positive().max(1),
-});
-export type RehearsalFollowMethod = z.infer<typeof RehearsalFollowMethodSchema>;
+export { RehearsalFollowMethodSchema, type RehearsalFollowMethod } from '../domain/models/rehearsalFollowMethod';
 
 const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),

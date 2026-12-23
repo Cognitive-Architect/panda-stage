@@ -1,4 +1,5 @@
 import { MuseReadingActionSchema } from './muse-reading-archive';
+import { FollowMethodActionSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { CrowdReactionEditSchema } from '../domain/models/crowdReaction';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
@@ -1680,6 +1681,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('script.style.list'), ...Scene }),
   z.strictObject({ name: z.literal('script.style.preferences.save'), ...Scene, expectedRevision: TimeMsSchema,
     scope: z.enum(['personal', 'series', 'episode']), values: DirectorPreferencePatchSchema.nullable() }),
+  z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),
   z.strictObject({ name: z.literal('script.rule-upgrade.apply'), ...Scene, expectedRevision: TimeMsSchema,
     sourceId: z.uuid(), ruleUpgrade: MuseRuleUpgradeSchema }),
   z.strictObject({ name: z.literal('script.rework.list'), ...Scene, sourceId: z.uuid() }),
