@@ -82,11 +82,14 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: git diff --check $env:BASE_SHA $env:HEAD_SHA
       - name: Validate documentation links
-        if: steps.scope.outputs.docs_only == 'true'
+        if: steps.scope.outputs.docs_check == 'true'
         env:
           BASE_SHA: ${{ steps.scope.outputs.base }}
           HEAD_SHA: ${{ github.sha }}
         run: node scripts/ci-routing.cjs check-docs
+      - name: Confirm docs-only scope
+        if: steps.scope.outputs.docs_only == 'true'
+        run: echo "Only diff and changed Markdown links are applicable"
       - name: Plan complete verification
         id: plan
         env:

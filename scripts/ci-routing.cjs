@@ -49,7 +49,7 @@ function checkDocs(base, head) {
 
 function checkDocFiles(files) {
   const errors = [];
-  for (const file of files.filter(file => file.endsWith('.md') && existsSync(path.join(root, file)))) {
+  for (const file of files.filter(file => isDocsOnly([file]) && existsSync(path.join(root, file)))) {
     const text = readFileSync(path.join(root, file), 'utf8');
     for (const match of text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+['"][^'"]*['"])?\)/g)) {
       const target = match[1];
@@ -90,7 +90,7 @@ function validationPlan({ head, requested, event, draft, local, force, expectedH
   const full = force || event === 'workflow_dispatch' || event === 'push' || event === 'merge_group' || !base;
   const kind = full ? 'full' : feedbackKind(files);
   return { mode, base: diffBase, trustedDiff: Boolean(base), head, tree: git(['rev-parse', `${head}^{tree}`]),
-    docsOnly: !full && isDocsOnly(files), kind, files, local, reason: full ? (!base ? 'Unknown comparison; full verification required' : 'Full request or final main candidate') : 'Cumulative difference; no prior result reused' };
+    docsOnly: !full && isDocsOnly(files), docsCheck: Boolean(base) && files.some(file => isDocsOnly([file])), kind, files, local, reason: full ? (!base ? 'Unknown comparison; full verification required' : 'Full request or final main candidate') : 'Cumulative difference; no prior result reused' };
 }
 
 function runNodeTool(tool, args) {
@@ -116,10 +116,14 @@ function sourceInspectionTests(sources) {
   });
 }
 
+function checkPlanDocs(plan) {
+  if (plan.docsCheck) checkDocFiles(plan.files);
+}
+
 function runFeedback(plan) {
   if (plan.local) execFileSync('git', ['diff', '--check', plan.base], { cwd: root, stdio: 'inherit' });
   else execFileSync('git', ['diff', '--check', plan.base, plan.head], { cwd: root, stdio: 'inherit' });
-  if (plan.trustedDiff) checkDocFiles(plan.files.filter(file => isDocsOnly([file])));
+  checkPlanDocs(plan);
   if (plan.kind === 'docs') return;
   if (plan.kind === 'full') {
     console.log('No reduced selection claimed. Full CI required: pnpm ci:full');
@@ -154,7 +158,11 @@ function runCli() {
   const local = command === 'local';
   const head = git(['rev-parse', '--verify', '--end-of-options', `${process.env.HEAD_SHA || 'HEAD'}^{commit}`]);
   const requested = process.env.BASE_SHA || (local ? 'HEAD' : '');
-  if (command === 'check-docs') { checkDocs(comparisonBase(head, requested) || diagnosticBase(head), head); return; }
+  if (command === 'check-docs') {
+    const base = comparisonBase(head, requested);
+    if (!base) throw Error('Cannot claim documentation validation without a reliable comparison');
+    checkDocs(base, head); return;
+  }
   if (!['scope', 'feedback', 'local'].includes(command)) throw Error(`Unknown command: ${command}`);
   const plan = validationPlan({ head, requested, event: process.env.CI_EVENT, draft: process.env.PR_DRAFT === 'true',
     local, force: process.env.CI_FORCE_FULL === 'true', expectedHead: process.env.EXPECTED_PR_HEAD });
@@ -164,11 +172,11 @@ function runCli() {
     plan.docsOnly ? 'Docs only: diff check + relative links.' : 'Core: diff check, typecheck, lint, unit, integration, build.',
     ...plan.files.map(file => `- ${JSON.stringify(file)}`),
   ].join('\n') + '\n';
-  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `base=${plan.base}\ndocs_only=${plan.docsOnly}\nmode=${plan.mode}\nselection=${plan.kind}\n`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `base=${plan.base}\ndocs_only=${plan.docsOnly}\ndocs_check=${plan.docsCheck}\nmode=${plan.mode}\nselection=${plan.kind}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
   console.log(summary);
   if (command !== 'scope') runFeedback(plan);
 }
 
 if (require.main === module) runCli();
-module.exports = { isDocsOnly, comparisonBase, changedFiles, checkDocs, validationPlan, sourceInspectionTests };
+module.exports = { isDocsOnly, comparisonBase, changedFiles, checkDocs, checkPlanDocs, validationPlan, sourceInspectionTests };

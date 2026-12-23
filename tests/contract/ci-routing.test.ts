@@ -87,6 +87,7 @@ it('never drops cancelled source changes, even when the next commit is docs-only
       EXPECTED_PR_HEAD: head, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '',
     } });
     expect(readFileSync(output, 'utf8')).toContain('docs_only=false');
+    expect(readFileSync(output, 'utf8')).toContain('docs_check=true');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -94,4 +95,39 @@ it('includes native source-inspection tests beyond the import graph', () => {
   const tests = sourceInspectionTests(['src/renderer/features/shots/ShotManager.tsx', 'src/renderer/features/timeline/TimelineDock.tsx']);
   expect(tests).toContain('tests/unit/editor-issue341-portrait-shot-inspector.test.ts');
   expect(tests).toContain('tests/contract/issue197-timeline-collapse-space.test.ts');
+});
+
+it('checks the same changed Markdown for local, Draft and Ready mixed changes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-mixed-docs-'));
+  const git = (...args: string[]) => execFileSync('git', args, {cwd:dir,encoding:'utf8'}).trim();
+  try {
+    git('init'); mkdirSync(join(dir,'scripts')); mkdirSync(join(dir,'docs'));
+    copyFileSync('scripts/ci-routing.cjs',join(dir,'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir,'README.md'),'# baseline\n');
+    writeFileSync(join(dir,'package.json'),'{}');
+    writeFileSync(join(dir,'docs','deleted.md'),'[old](absent.md)');
+    writeFileSync(join(dir,'code.ts'),'[moved](../package.json)');
+    git('add','.'); git('-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','-m','base');
+    const base=git('rev-parse','HEAD');
+    writeFileSync(join(dir,'README.md'),'[bad](missing.md)');
+    writeFileSync(join(dir,'package.json'),'{"name":"fixture"}');
+    git('rm','docs/deleted.md'); mkdirSync(join(dir,'docs'),{recursive:true}); git('mv','code.ts','docs/moved.md'); git('add','.');
+    git('-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','-m','mixed');
+    const head=git('rev-parse','HEAD');
+    const {validationPlan,checkPlanDocs,checkDocs}=require(join(dir,'scripts/ci-routing.cjs'));
+    const draft=validationPlan({head,requested:base,event:'pull_request',draft:true,expectedHead:head});
+    const ready=validationPlan({head,requested:base,event:'pull_request',draft:false,expectedHead:head});
+    expect(draft).toMatchObject({mode:'L2',docsOnly:false,docsCheck:true});
+    expect(ready).toMatchObject({mode:'L3',docsOnly:false,docsCheck:true});
+    for(const plan of [draft,ready]) expect(()=>checkPlanDocs(plan)).toThrow(/README.md: invalid link missing.md/);
+    expect(()=>checkDocs(base,head)).toThrow(/README.md: invalid link missing.md/);
+    writeFileSync(join(dir,'README.md'),'[fixed](package.json)');
+    const local=validationPlan({head,requested:base,local:true});
+    expect(local).toMatchObject({mode:'L1',docsOnly:false,docsCheck:true});
+    expect(()=>checkPlanDocs(local)).not.toThrow();
+    git('-c','user.name=CI Fixture','-c','user.email=fixture@example.test','commit','-am','fix link');
+    expect(()=>checkDocs(base,git('rev-parse','HEAD'))).not.toThrow();
+    const step=workflow.jobs.route.steps.find((step:{name?:string})=>step.name==='Validate documentation links');
+    expect(step.if).toBe("steps.scope.outputs.docs_check == 'true'");
+  } finally {rmSync(dir,{recursive:true,force:true});}
 });
