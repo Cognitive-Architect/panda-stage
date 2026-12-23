@@ -71,6 +71,7 @@ import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
+import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1962,6 +1963,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'review.occlusion.check') {
+      const report = inspectRegionOcclusion(current.project, command);
+      return outcome(current.revision, { command: command.name, ...report });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>
