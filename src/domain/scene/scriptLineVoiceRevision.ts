@@ -299,6 +299,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
             startMs: borrowTail.rippleStartMs,
             durationMs: borrowTail.borrowMs,
             scope: { kind: 'tracks', includeDialogues: true },
+            alreadyMovedDialogueIds: new Set(shot.dialogues.filter(row => !borrowMovedDialogueIds.has(row.id)).map(row => row.id)),
           });
           const restored = resizeShotDurationNonDestructive(rippled.project, shotId, shot.durationMs);
           if (restored.retainedCount > 0) throw new Error('恢复原镜长时存在越界内容，保留原版。');
