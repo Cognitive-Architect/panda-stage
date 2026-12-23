@@ -276,9 +276,11 @@ export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId
   if (!captured.length) return project;
   const direction = plan.direction;
   const choices = direction?.cameraChoices;
-  const persistentDirection = direction && choices?.current ? {
-    ...direction, cameraChoices: choices.episode || choices.shots?.length
+  const preferences = direction?.preferences;
+  const persistentDirection = direction && (choices?.current || preferences) ? {
+    ...direction, cameraChoices: choices?.episode || choices?.shots?.length
       ? { episode: choices.episode, shots: choices.shots } : undefined,
+    ...(preferences && { preferences: { baseStyle: preferences.baseStyle, episode: preferences.episode, shots: preferences.shots } }),
   } : direction;
   const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, speechPace: plan.speechPace,
     ...(plan.directorBaselineApplied ? { directionBaseline: true as const } : persistentDirection ? { direction: persistentDirection } : {}),

@@ -91,7 +91,7 @@ it('discovers a live session and describes real commands without a project or re
     const scriptCommands = [...filtered.data.commands, ...remaining.data.commands];
     expect(scriptCommands.map(({ name }) => name).sort()).toEqual([
       'script.apply', 'script.plan', 'script.rework.list', 'script.rework.withdraw',
-      'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.save',
+      'script.rework.withdraw.preview', 'script.rule-upgrade.apply', 'script.style.list', 'script.style.preferences.save', 'script.style.save',
     ]);
     expect(scriptCommands.every(command => command.availability.status === 'blocked')).toBe(true);
     const planning = await run('capabilities', JSON.stringify({ prefix: 'script.', category: 'plan' }));

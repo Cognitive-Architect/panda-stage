@@ -47,6 +47,7 @@ import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSe
   sequencesReferencingShot, switchEditorialSequence } from '../../domain/services/EditorialSequenceService';
 import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
+import { saveDirectorPreferences } from '../../domain/scene/director-preferences';
 import { BUILTIN_DIRECTOR_STYLES, saveDirectorStyle } from '../../domain/scene/director-style-pass';
 import { extractEnsembleRecipe, planEnsembleExtraction } from '../../domain/actions/extract-ensemble-recipe';
 import { applyEnsembleRecipe } from '../../domain/actions/ensemble-recipe';
@@ -403,6 +404,8 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
       extendedForAudio: block.extendedForAudio,
       extendedForPerformance: block.extendedForPerformance,
       issues: block.scene.issues,
+      directorPreferences: plan.candidateProject?.shots.find(shot => shot.id === block.scene.createdShotId)?.direction?.preferenceReceipt,
+      effectiveDirectorStyle: plan.candidateProject?.shots.find(shot => shot.id === block.scene.createdShotId)?.direction?.style,
       ...(baseIds ? {
         bindings: {
           scope: 'plan',
@@ -1271,7 +1274,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { receiptId: command.receiptId, reversibleChanges: applied, conflicts });
     }
     if (command.name === 'script.style.list')
-      return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])] });
+      return outcome(current.revision, { styles: [...BUILTIN_DIRECTOR_STYLES, ...(current.project.directorStyles ?? [])],
+        preferences: current.project.directorPreferences });
+    if (command.name === 'script.style.preferences.save') {
+      editorProjectStore.editProject(project => saveDirectorPreferences(project, command.scope, command.values), '保存明确认可的范围偏好');
+      return outcome(current.revision, { scope: command.scope, preferences: editorProjectStore.getSnapshot()?.project.directorPreferences });
+    }
     if (command.name === 'script.style.save') {
       editorProjectStore.editProject(project => saveDirectorStyle(project, command.style), '保存导演规则');
       return outcome(current.revision, { styleId: command.style.id });

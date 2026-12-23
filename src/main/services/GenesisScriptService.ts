@@ -168,6 +168,7 @@ export class GenesisScriptService {
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         direction: request.direction ?? (genesisUsesDirectorBaseline(request.project, scriptSource) ? undefined : scriptSource?.direction),
+        inheritDirectorPreferences: !request.update,
         directorBaseline: request.directorBaseline,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,

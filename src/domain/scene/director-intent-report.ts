@@ -24,7 +24,8 @@ function summarizeCandidate(shot: Shot, project: Project, style: string, samples
         visible: layer.visible })) };
   });
   return { style, durationMs: shot.durationMs, timeline, poses: measured,
-    ...(shot.direction?.cameraDecision ? { cameraDecision: shot.direction.cameraDecision } : {}), cameraKeys: shot.camera?.keys.slice(0, 48) ?? [],
+    ...(shot.direction?.cameraDecision ? { cameraDecision: shot.direction.cameraDecision } : {}),
+    ...(shot.direction?.preferenceReceipt && { preferenceReceipt: shot.direction.preferenceReceipt, effectiveStyle: shot.direction.style }), cameraKeys: shot.camera?.keys.slice(0, 48) ?? [],
     audio: shot.audioClips.slice(0, 96).map(clip => ({ assetId: clip.assetId, startMs: clip.startMs, endMs: clip.endMs, sourceOffsetMs: clip.offsetMs })),
     dialogue: shot.dialogues.slice(0, 96).map(line => ({ id: line.id, layerId: line.speakerLayerId, startMs: line.startMs,
       endMs: line.endMs, voiced: !!line.audioClipId })) };
@@ -32,7 +33,7 @@ function summarizeCandidate(shot: Shot, project: Project, style: string, samples
 
 export function summarizeDirectorIntent(plan: ScriptPerformancePlan, shotIds: readonly string[], samples: readonly number[] = []) {
   const project = plan.candidateProject, intent = plan.direction?.intent;
-  if (!project || (!intent && !plan.direction?.cameraChoices)) return undefined;
+  if (!project || (!intent && !plan.direction?.cameraChoices && !plan.candidateProject?.shots.some(shot => shotIds.includes(shot.id) && shot.direction?.preferenceReceipt))) return undefined;
   const warnings: { reason: string; correction: string }[] = [];
   const matchingActors = new Set<string>();
   const affectedActors = new Set(plan.directorAffectedActorIds);

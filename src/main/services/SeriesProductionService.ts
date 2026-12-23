@@ -334,7 +334,9 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
   const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
   const baseDirection: Receipt['input']['direction'] = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
-    source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
+    source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId,
+      ...(project.directorPreferences && { preferences: { baseStyle: 'inherit' as const } }) } :
+      !input.update && project.directorPreferences ? { styleId: 'restrained', preferences: { baseStyle: 'inherit' as const } } : undefined));
   if (input.episodeCamera && (!baseDirection || input.update))
     throw new Error('本集机位选项需要一个既有导演风格，且仅用于新排镜头。');
   const direction = baseDirection && input.episodeCamera ? {

@@ -32,6 +32,8 @@ export function planSeriesTemplate(project: Project, raw: SeriesTemplateOptions)
     shotTemplates: retain.sets ? project.shotTemplates : undefined,
     actionRecipes: retain.recipes ? project.actionRecipes : undefined,
     directorStyles: retain.director ? project.directorStyles : undefined,
+    directorPreferences: retain.director && project.directorPreferences ?
+      { personal: project.directorPreferences.personal, series: project.directorPreferences.series } : undefined,
     editorialSequences: retain.delivery ? project.editorialSequences?.filter(row => row.presentations?.length)
       .map(row => ({ id: row.id, name: row.name, occurrences: [], presentations: row.presentations })) : undefined,
     activeEditorialSequenceId: undefined,
