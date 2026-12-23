@@ -374,14 +374,14 @@ describe('Issue #1529 P2-01: preview/Apply consistency', () => {
     expect(onImported).toHaveBeenCalledTimes(1);
   });
 
-  it('does not Apply or write the project while only previewing or cancelling', async () => {
+  it.each([false, true])('does not Apply or write on cancellation (reply late: %s)', async (late) => {
     const before = editorProjectStore.getSnapshot()!;
     renderDialog();
     await act(async () => {
       checkboxes()[0]!.click();
     });
     await flush();
-    await act(async () => {
+    if (!late) await act(async () => {
       pendingPreviews[0]!.resolve(okPreview(1));
       await Promise.resolve();
     });
@@ -395,6 +395,13 @@ describe('Issue #1529 P2-01: preview/Apply consistency', () => {
       await Promise.resolve();
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+    // The host removes the closed dialog before the pending read settles.
+    // A late reply cannot submit or change the target snapshot.
+    if (late) {
+      await act(async () => root.render(null));
+      await act(async () => pendingPreviews[0]!.resolve(okPreview(1)));
+    }
+    expect(onImported).not.toHaveBeenCalled();
     expect(apply).not.toHaveBeenCalled();
     const after = editorProjectStore.getSnapshot()!;
     expect(after.revision).toBe(before.revision);

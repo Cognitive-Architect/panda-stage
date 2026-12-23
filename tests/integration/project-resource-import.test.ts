@@ -3054,6 +3054,7 @@ describe('ProjectResourceImportService integration', () => {
     });
     expect(intactResult.reusedAssetIds).toEqual([existingBgId]);
     expect(intactResult.importedAssets).toHaveLength(0);
+    expect(intactResult.degradedAssetReuseCount).toBe(0);
     expect(await readdir(path.join(intactRoot, 'assets'))).toEqual(['existing-bg.png']);
 
     // Case 2: Target JSON claims matching sha256, but file on disk is MISSING -> falls back to copying source file
@@ -3097,6 +3098,7 @@ describe('ProjectResourceImportService integration', () => {
     });
     expect(missingResult.reusedAssetIds).toEqual([]);
     expect(missingResult.importedAssets).toHaveLength(1);
+    expect(missingResult.degradedAssetReuseCount).toBe(1);
     const copiedMissingAsset = missingResult.importedAssets[0]!;
     expect(copiedMissingAsset.id).not.toBe(missingAssetId);
     const copiedMissingBytes = await readFile(
@@ -3107,7 +3109,7 @@ describe('ProjectResourceImportService integration', () => {
     // Case 3: Target JSON claims matching sha256, but file on disk was REPLACED with different bytes -> safe copy without overwriting target file!
     const replacedRoot = path.join(tempDir, 'target-replaced.pandastage');
     const replacedDoc = await projectService.create(replacedRoot, { name: 'Replaced Target' });
-    await writeFile(path.join(replacedRoot, 'assets', 'bg.png'), TINY_PNG_A); // Replaced with PNG_A while JSON claims PNG_B!
+    await writeFile(path.join(replacedRoot, 'assets', 'bg.png'), TINY_PNG_B);
     const replacedAssetId = randomUUID();
     const replacedProject = ProjectSchema.parse({
       ...replacedDoc.project,
@@ -3136,16 +3138,24 @@ describe('ProjectResourceImportService integration', () => {
       source.sourceRoot,
     );
     if (!chosenReplaced.ok || chosenReplaced.status !== 'selected') throw new Error('expected selected');
-    const replacedResult = await replacedService.importResources({
+    const replacedRequest = {
       projectRoot: replacedRoot,
       project: replacedProject,
       baseRevision: 1,
       sourceToken: chosenReplaced.sourceToken,
-      resources: [{ kind: 'image', id: source.bgAssetId }],
+      resources: [{ kind: 'image' as const, id: source.bgAssetId }],
       reuseIdenticalAssets: true,
+    };
+    // A legitimate preview can become invalid on disk while its revision and
+    // selection stay identical. The actual commit receipt must explain the copy.
+    expect(replacedService.previewImport(replacedRequest)).toMatchObject({
+      ok: true, reusableAssetCount: 1, newFileCount: 0,
     });
+    await writeFile(path.join(replacedRoot, 'assets', 'bg.png'), TINY_PNG_A);
+    const replacedResult = await replacedService.importResources(replacedRequest);
     expect(replacedResult.reusedAssetIds).toEqual([]);
     expect(replacedResult.importedAssets).toHaveLength(1);
+    expect(replacedResult.degradedAssetReuseCount).toBe(1);
     const copiedReplacedAsset = replacedResult.importedAssets[0]!;
     expect(copiedReplacedAsset.relativePath).not.toBe('assets/bg.png');
     // Original target file on disk is untouched!
@@ -3158,6 +3168,63 @@ describe('ProjectResourceImportService integration', () => {
         TINY_PNG_B,
       ),
     ).toBe(true);
+  });
+
+  it.each([
+    { name: 'explicit copy', reuse: false, target: 'both', added: 2, reused: 0, degraded: 0 },
+    { name: 'no matching records', reuse: true, target: 'none', added: 2, reused: 0, degraded: 0 },
+    { name: 'all valid', reuse: true, target: 'both', added: 0, reused: 2, degraded: 0 },
+    { name: 'one new file', reuse: true, target: 'bg-only', added: 1, reused: 1, degraded: 0 },
+    { name: 'one asset with two failed candidates', reuse: true, target: 'failed-bg', added: 1, reused: 1, degraded: 1 },
+    { name: 'another candidate remains intact', reuse: true, target: 'alternate-bg', added: 0, reused: 2, degraded: 0 },
+  ])('reports actual per-asset copy and reuse counts: $name', async ({ reuse, target, added, reused, degraded }) => {
+    const dir = await makeTempDir('panda-import-reuse-receipt-');
+    const source = await createSourceFixture(dir);
+    const projectService = new ProjectService();
+    const projectRoot = path.join(dir, 'target.pandastage');
+    const doc = await projectService.create(projectRoot, { name: 'Target' });
+    const makeTarget = (sourceId: string, name: string) => {
+      const asset = source.sourceProject.assets.find((row) => row.id === sourceId)!;
+      if (asset.kind !== 'image') throw new Error('expected fixture image');
+      return { ...asset, id: randomUUID(), relativePath: `assets/${name}.png`,
+        importedImageOrigin: { projectId: source.sourceProject.id, assetId: sourceId, version: asset.sha256! } };
+    };
+    const bg = makeTarget(source.bgAssetId, 'bg-existing');
+    const alternate = makeTarget(source.bgAssetId, 'bg-alternate');
+    const prop = makeTarget(source.propAssetId, 'prop-existing');
+    const candidates = target === 'none' ? [] : target === 'bg-only' ? [bg] :
+      target === 'failed-bg' || target === 'alternate-bg' ? [bg, alternate, prop] : [bg, prop];
+    for (const asset of candidates) {
+      await writeFile(path.join(projectRoot, asset.relativePath), asset.id === prop.id ? TINY_PNG_A : TINY_PNG_B);
+    }
+    const project = ProjectSchema.parse({ ...doc.project, assets: candidates });
+    const service = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 1 }),
+    });
+    const context = { projectRoot, project, baseRevision: 1 };
+    const chosen = await service.selectSourceProject(context, source.sourceRoot);
+    if (!chosen.ok || chosen.status !== 'selected') throw new Error('expected selection');
+    const request = { ...context, sourceToken: chosen.sourceToken, reuseIdenticalAssets: reuse,
+      resources: [source.bgAssetId, source.propAssetId].map(id => ({ kind: 'image' as const, id })) };
+    expect(service.previewImport(request).ok).toBe(true);
+    if (target === 'failed-bg' || target === 'alternate-bg')
+      await writeFile(path.join(projectRoot, bg.relativePath), TINY_PNG_A);
+    if (target === 'failed-bg') await rm(path.join(projectRoot, alternate.relativePath));
+    const result = await service.importResources(request);
+    const response = ProjectResourceImportApplyResponseSchema.parse({ ok: true, status: 'completed', ...result });
+    if (!response.ok) throw new Error('expected successful receipt');
+    expect(response.degradedAssetReuseCount).toBe(degraded);
+    expect(response.importedAssets).toHaveLength(added);
+    expect(response.reusedAssetIds).toHaveLength(reused);
+    for (const asset of response.importedAssets) {
+      expect(await readFile(path.join(projectRoot, asset.relativePath)))
+        .toEqual(asset.kind === 'image' && asset.usage === 'background' ? TINY_PNG_B : TINY_PNG_A);
+    }
+    const existingCount = candidates.length - (target === 'failed-bg' ? 1 : 0);
+    expect(await readdir(path.join(projectRoot, 'assets'))).toHaveLength(existingCount + added);
+    if (target === 'failed-bg' || target === 'alternate-bg') {
+      expect(await readFile(path.join(projectRoot, bg.relativePath))).toEqual(TINY_PNG_A);
+    }
   });
 
   it('R5: rolls back previously copied batch files and aggregates all residual paths when a later copy throws AssetImportFileSystemCleanupError', async () => {

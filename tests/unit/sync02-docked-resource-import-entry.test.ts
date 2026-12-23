@@ -297,4 +297,78 @@ describe('SYNC-02 docked resource bar import entries', () => {
     );
     expect(document.body.textContent).not.toContain('复用未成立');
   });
+
+  it.each([
+    { name: 'pure copy', reuse: false, copied: 2, reused: 0, degraded: 0,
+      detail: '新增 2 个素材' },
+    { name: 'pure reuse', reuse: true, copied: 0, reused: 2, degraded: 0,
+      detail: '复用 2 个素材' },
+    { name: 'mixed', reuse: true, copied: 1, reused: 1, degraded: 0,
+      detail: '新增 1 个素材；复用 1 个素材' },
+    { name: 'verification fallback after reuse preview', reuse: true, copied: 1, reused: 1, degraded: 1,
+      detail: '新增 1 个素材；复用 1 个素材；有 1 项复用未成立，已按复制导入' },
+  ])('reports docked ordinary asset import actual result: $name', async ({ reuse, copied, reused, degraded, detail }) => {
+    const images = [
+      { id: '15290000-0000-4000-8000-0000000000d1', name: '背景甲', usage: 'background' as const },
+      { id: '15290000-0000-4000-8000-0000000000d2', name: '道具乙', usage: 'prop' as const },
+    ];
+    chooseSource.mockResolvedValueOnce({
+      ok: true, status: 'selected', sourceToken: SOURCE_TOKEN, sourceProjectName: '来源工程',
+      items: images.map(image => ({
+        ...image, kind: 'image', supported: true, hasNameConflict: false,
+        dependencyAssetCount: 1, dependencyAnimationCount: 0,
+      })),
+    });
+    const plan = {
+      ...previewResponse(), selectedCount: 2, assetCount: 2, characterCount: 0,
+      reusedCharacterCount: 0, reusableDefinitions: [], effectiveReusedDefinitions: [],
+    };
+    preview.mockImplementation(async () => plan);
+    apply.mockImplementationOnce(async () => {
+      const receipt = applyResponse();
+      if (!receipt.ok) throw new Error('expected successful response');
+      const existingAssets = receipt.project.assets.filter(asset => asset.kind === 'image').slice(0, 2);
+      const importedAssets = existingAssets.slice(0, copied).map((asset, index) => ({
+        ...asset, id: `15290000-0000-4000-8000-0000000001d${index}`,
+        relativePath: `assets/copied-${index}.png`,
+      }));
+      return {
+        ...receipt,
+        savedRevision: receipt.baseRevision + (copied > 0 ? 1 : 0),
+        project: { ...receipt.project, assets: [...receipt.project.assets, ...importedAssets] },
+        importedAssets, reusedAssetIds: existingAssets.slice(0, reused).map(asset => asset.id),
+        reusedCharacterIds: [], degradedAssetReuseCount: degraded,
+      };
+    });
+    try {
+      renderDocked();
+      const item = (await openImportMenu()).find(item => item.dataset.testid === 'resource-asset-import-project')!;
+      await act(async () => item.click());
+      await flush();
+      const checkboxes = Array.from(document.querySelectorAll<HTMLInputElement>(
+        '.project-resource-import-item input[type="checkbox"]',
+      ));
+      expect(checkboxes).toHaveLength(2);
+      await act(async () => { for (const checkbox of checkboxes) checkbox.click(); });
+      await flush();
+      const reuseCheckbox = document.querySelector<HTMLInputElement>('.project-resource-import-reuse-option input')!;
+      if (reuseCheckbox.checked !== reuse) {
+        await act(async () => reuseCheckbox.click());
+        await flush();
+      }
+      const confirm = document.querySelector<HTMLButtonElement>('[data-testid="project-resource-import-confirm"]')!;
+      expect(confirm.disabled).toBe(false);
+      expect(apply).not.toHaveBeenCalled();
+      await act(async () => confirm.click());
+      await flush();
+      expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        resources: images.map(({ id }) => ({ kind: 'image', id })), reuseIdenticalAssets: reuse,
+      }));
+      expect(document.body.textContent).toContain(`已从“来源工程”导入：${detail}。`);
+      if (!degraded) expect(document.body.textContent).not.toContain('复用未成立');
+    } finally {
+      preview.mockImplementation(async () => previewResponse());
+    }
+  });
+
 });

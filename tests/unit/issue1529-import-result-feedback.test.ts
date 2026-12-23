@@ -73,6 +73,12 @@ describe('Issue #1529 P3-01: actual cross-project import feedback', () => {
     ).not.toContain('复用未成立');
   });
 
+  it('preserves definition downgrade count and combines actual asset downgrade once', () => {
+    expect(describeCrossProjectImportResult(result({
+      importedAssetCount: 2, degradedReuseCount: 1, degradedAssetReuseCount: 1,
+    }))).toBe('已从“来源工程”导入：新增 2 个素材；有 2 项复用未成立，已按复制导入。');
+  });
+
   it('keeps the resource library and Shot workspace on the same result wording', () => {
     const library = source(
       'src/renderer/features/assets/AssetLibrary.tsx',
