@@ -953,4 +953,104 @@ describe('comparisonHtml playback continuity and isolation', () => {
       capped.cleanup();
     }
   });
+
+  it('idly pre-warms short comparisons without blocking mount, retains them on natural end for zero-decode replay, and releases on explicit pause', async () => {
+    vi.useFakeTimers();
+    try {
+      const frames = Array.from({ length: 12 }, (_, i) => ({
+        frameIndex: i, path: `/tmp/out/iw${i}.png`, region: null,
+      }));
+      const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames }]));
+      try {
+        // Synchronous mount stays bounded to PAUSED_RADIUS (2).
+        expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+        // Idle timer warms one image at a time without blocking UI.
+        for (let i = 0; i < 16; i++) {
+          await vi.advanceTimersByTimeAsync(1);
+          player.loadAllAssignedImages();
+          await flushMicrotasks(8);
+        }
+        expect(player.images.filter(img => img._src !== null && img.decodeCalls > 0).length).toBe(12);
+        const play = document.getElementById('play') as HTMLButtonElement;
+        for (const img of player.images) img.decodeCalls = 0;
+
+        // Play to natural end: zero additional decodes, frames retained for replay.
+        play.click();
+        for (let step = 1; step <= 12; step++) player.stepRaf(1000 / 24 + 1);
+        expect(play.textContent).toBe('播放');
+        expect(player.images.reduce((sum, img) => sum + img.decodeCalls, 0)).toBe(0);
+        expect(player.images.filter(img => img._src !== null).length).toBe(12);
+
+        // Replay also does zero decodes.
+        play.click();
+        for (let step = 1; step <= 4; step++) player.stepRaf(1000 / 24 + 1);
+        expect(player.images.reduce((sum, img) => sum + img.decodeCalls, 0)).toBe(0);
+
+        // Explicit pause releases back down to PAUSED_RADIUS (2).
+        play.click();
+        expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+        // Idle pre-warm stays paused after explicit Pause even when timers advance.
+        await vi.advanceTimersByTimeAsync(50);
+        expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+      } finally {
+        player.cleanup();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hands off an in-flight idle decode to active playback, ignores explicit-pause rewarm, and survives broken or throwing idle images', async () => {
+    vi.useFakeTimers();
+    try {
+      const frames = Array.from({ length: 6 }, (_, i) => ({
+        frameIndex: i, path: `/tmp/out/ih${i}.png`, region: null,
+      }));
+      const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', audioPath: '/tmp/out/a.wav', frames }]));
+      try {
+        const pending = new Map<string, () => void>();
+        let threwOnce = false;
+        const proto = Object.getPrototypeOf(player.images[0]!);
+        const origDecode = proto.decode;
+        proto.decode = function (this: { _src: string | null }) {
+          const src = this._src ?? '';
+          if (src === 'ih0.png' && !threwOnce) {
+            threwOnce = true;
+            throw new Error('sync idle fail');
+          }
+          if (src === 'ih1.png') {
+            return new Promise<void>(resolve => { pending.set(src, resolve); });
+          }
+          return origDecode.call(this);
+        };
+        player.loadAllAssignedImages();
+        // Trigger idle pre-warm: ih0 throws synchronously (must not leak in idlePrewarmed),
+        // then ih1 holds the single decode slot.
+        await vi.advanceTimersByTimeAsync(1);
+        await flushMicrotasks(8);
+        expect(threwOnce).toBe(true);
+        expect(pending.has('ih1.png')).toBe(true);
+
+        // User clicks Play while ih1 is still decoding on idle -> Play waits for ih1,
+        // and completing ih1 immediately hands the slot back to playback & starts audio.
+        const play = document.getElementById('play') as HTMLButtonElement;
+        play.click();
+        player.loadAllAssignedImages();
+        expect(player.audio.play).not.toHaveBeenCalled();
+        pending.get('ih1.png')!();
+        await waitMicrotasks(() => (player.audio.play as ReturnType<typeof vi.fn>).mock.calls.length === 1);
+        expect(player.audio.play).toHaveBeenCalledTimes(1);
+        expect(player.images.some(img => img._src === 'ih2.png' && img.decodeCalls > 0)).toBe(true);
+
+        // Explicit pause clears ih0 (never leaked from sync throw) and stays paused.
+        play.click();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(player.images.filter(img => img._src !== null).length).toBeLessThanOrEqual(5);
+      } finally {
+        player.cleanup();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

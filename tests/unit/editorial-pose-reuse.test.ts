@@ -300,4 +300,68 @@ describe('editorialShotPoseProof keeps flat proofs strict while isolating comple
     expect(activeA).not.toBe(activeAnchorB);
     expect(activeA).toBe(editorialCaptionReuseKey([{ id: 'c1', text: '甲', anchorY: 0.9, style: { fontSize: 32 } }], 'font-a'));
   });
+
+  it('accepts settled valid effectCues in editorialShotPoseProof while rejecting unsettled or dangling cues and keeping flat proofs strict', () => {
+    const { project, shot, propLayerId, controlId, sfxClipId } = buildComplexShotProject();
+    const markerId = randomUUID();
+    const cueId = randomUUID();
+    const withCue = {
+      ...shot,
+      timelineMarkers: [{ id: markerId, name: '麻袋砸门板', timeMs: 958 }],
+      effectCues: [{
+        id: cueId,
+        name: '麻袋砸门板',
+        driver: { kind: 'marker' as const, id: markerId },
+        lastDriverMs: 958,
+        sourceLayerId: propLayerId,
+        anchorLayerId: controlId,
+        layerIds: [propLayerId],
+        eventIds: [],
+        audioClipIds: [sfxClipId],
+      }],
+    };
+
+    expect(flatShotProof(project, withCue)).toBeUndefined();
+    expect(flatMotionProof(project, withCue)).toBeUndefined();
+    expect(editorialShotPoseProof(project, withCue)).toBeDefined();
+
+    // Unsettled driver time (marker moved without settling cue) stays conservative.
+    const unsettled = {
+      ...withCue,
+      timelineMarkers: [{ id: markerId, name: '麻袋砸门板', timeMs: 1083 }],
+    };
+    expect(editorialShotPoseProof(project, unsettled)).toBeUndefined();
+
+    // Dangling driver or target references stay conservative.
+    const missingDriver = {
+      ...withCue,
+      timelineMarkers: [],
+    };
+    expect(editorialShotPoseProof(project, missingDriver)).toBeUndefined();
+
+    const missingAudioTarget = {
+      ...withCue,
+      effectCues: [{ ...withCue.effectCues[0]!, audioClipIds: [randomUUID()] }],
+    };
+    expect(editorialShotPoseProof(project, missingAudioTarget)).toBeUndefined();
+
+    const missingSourceLayer = {
+      ...withCue,
+      effectCues: [{ ...withCue.effectCues[0]!, sourceLayerId: randomUUID() }],
+    };
+    expect(editorialShotPoseProof(project, missingSourceLayer)).toBeUndefined();
+
+    const missingAnchorLayer = {
+      ...withCue,
+      effectCues: [{ ...withCue.effectCues[0]!, anchorLayerId: randomUUID() }],
+    };
+    expect(editorialShotPoseProof(project, missingAnchorLayer)).toBeUndefined();
+
+    // Unsupported visual layer bound by the cue stays rejected.
+    const withParticleLayer = {
+      ...withCue,
+      layers: withCue.layers.map(l => l.id === propLayerId ? { ...l, particleEmitter: { enabled: true } as unknown as typeof l.particleEmitter } : l),
+    };
+    expect(editorialShotPoseProof(project, withParticleLayer)).toBeUndefined();
+  });
 });

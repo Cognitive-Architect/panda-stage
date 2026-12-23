@@ -137,8 +137,18 @@ if(referenceSection){
   referenceSection.append(title,referenceCanvas,referenceStatus);lanes.append(referenceSection);
 }
 const imagePool=new Map(), activeSrcs=new Set(), boundarySrcs=new Set();
-const WARM_AHEAD=12, KEEP_BEHIND=1, PAUSED_RADIUS=2, REPEAT_RETAIN_CAP=64, OPENING_PREDECODE=12, OPENING_PREDECODE_TIMEOUT_MS=1500;
-let inflightDecodes=0, decodeQueue=[], openingWaiter=null;
+const WARM_AHEAD=12, KEEP_BEHIND=1, PAUSED_RADIUS=2, REPEAT_RETAIN_CAP=64, IDLE_PREWARM_CAP=96, OPENING_PREDECODE=12, OPENING_PREDECODE_TIMEOUT_MS=1500;
+let inflightDecodes=0, decodeQueue=[], openingWaiter=null, idleTimer=null, idlePrewarmActive=null, idlePaused=false;
+const idlePrewarmed=new Set();
+function canIdlePrewarm(){return imagePool.size>0&&imagePool.size<=IDLE_PREWARM_CAP&&!alignedView();}
+function pauseIdlePrewarm(){
+  if(idleTimer!==null&&typeof clearTimeout==='function'){clearTimeout(idleTimer);idleTimer=null;}
+  idlePrewarmActive=null;
+}
+function clearIdlePrewarm(){
+  pauseIdlePrewarm();
+  idlePrewarmed.clear();
+}
 function notifyOpeningWaiter(){if(openingWaiter)openingWaiter();}
 function rowAtPosition(column,position){
   const mapped=alignedView()?column.alignment?.alignedFrames[position]:null;
@@ -150,20 +160,35 @@ function onSharedImageReady(src){
 }
 function bindSharedImageHandlers(entry){
   const image=entry.image, gen=entry.gen;
+  const finishIdleWait=loaded=>{
+    if(idlePrewarmActive!==entry)return;
+    idlePrewarmActive=null;
+    if(playing||idlePaused)return;
+    if(loaded)pumpIdlePrewarm();
+    else scheduleIdlePrewarm();
+  };
   image.onload=()=>{
     if(entry.gen!==gen)return;
-    if(!image.naturalWidth||!image.naturalHeight){entry.failed=true;entry.warming=false;notifyOpeningWaiter();onSharedImageReady(entry.src);return;}
-    if(typeof image.decode!=='function'){entry.decoded=true;entry.warming=false;notifyOpeningWaiter();}
-    else if(playing&&!entry.decoded&&!entry.warming&&!entry.failed&&!decodeQueue.includes(entry)){
+    if(!image.naturalWidth||!image.naturalHeight){
+      entry.failed=true;entry.warming=false;idlePrewarmed.delete(entry.src);
+      finishIdleWait(false);notifyOpeningWaiter();onSharedImageReady(entry.src);return;
+    }
+    if(typeof image.decode!=='function'){
+      entry.decoded=true;entry.warming=false;
+      finishIdleWait(true);notifyOpeningWaiter();
+    }else if(playing&&!entry.decoded&&!entry.warming&&!entry.failed&&!decodeQueue.includes(entry)){
       const isCurrent=columns.some(col=>rowAtPosition(col,index)?.entry===entry);
       if(isCurrent)decodeQueue.unshift(entry);else decodeQueue.push(entry);
       pumpDecodeQueue();
+    }else if(!playing){
+      finishIdleWait(true);
     }
     onSharedImageReady(entry.src);
   };
   image.onerror=()=>{
     if(entry.gen!==gen)return;
-    entry.failed=true;entry.decoded=false;entry.warming=false;notifyOpeningWaiter();onSharedImageReady(entry.src);
+    entry.failed=true;entry.decoded=false;entry.warming=false;idlePrewarmed.delete(entry.src);
+    finishIdleWait(false);notifyOpeningWaiter();onSharedImageReady(entry.src);
   };
 }
 function getSharedImage(src){
@@ -198,6 +223,48 @@ function adoptSharedImage(src,image){
   if(typeof image.decode!=='function'&&image.complete&&image.naturalWidth>0)entry.decoded=true;
   return entry;
 }
+// Single-slot serialized decode shared by active playback and idle pre-warm.
+// A stalled or throwing image never holds the only slot; late callbacks are ignored.
+function startEntryDecode(entry,forIdle){
+  const gen=entry.gen;
+  entry.warming=true;
+  inflightDecodes++;
+  let promise;
+  try{
+    promise=entry.image.decode();
+  }catch{
+    inflightDecodes--;
+    entry.warming=false;
+    entry.failed=true;
+    idlePrewarmed.delete(entry.src);
+    notifyOpeningWaiter();
+    return false;
+  }
+  let settled=false;
+  const finish=ok=>{
+    if(settled)return;
+    settled=true;
+    clearTimeout(timeout);
+    inflightDecodes--;
+    if(entry.gen===gen){
+      entry.warming=false;
+      if(!ok||(entry.image.complete&&!entry.image.naturalWidth)){
+        entry.failed=true;
+        idlePrewarmed.delete(entry.src);
+      }else if(entry.image.complete){
+        entry.decoded=true;
+        if(forIdle&&!idlePaused)idlePrewarmed.add(entry.src);
+        onSharedImageReady(entry.src);
+      }
+      notifyOpeningWaiter();
+    }
+    if(playing)pumpDecodeQueue();
+    else if(!idlePaused)scheduleIdlePrewarm();
+  };
+  const timeout=setTimeout(()=>finish(false),OPENING_PREDECODE_TIMEOUT_MS);
+  promise.then(()=>finish(true),()=>finish(false));
+  return true;
+}
 function pumpDecodeQueue(){
   if(!playing){decodeQueue.length=0;return;}
   while(inflightDecodes<1&&decodeQueue.length>0){
@@ -209,40 +276,41 @@ function pumpDecodeQueue(){
       notifyOpeningWaiter();
       continue;
     }
-    const gen=entry.gen;
-    entry.warming=true;
-    inflightDecodes++;
-    let promise;
-    try{
-      promise=entry.image.decode();
-    }catch{
-      inflightDecodes--;
-      entry.warming=false;
-      entry.failed=true;
-      notifyOpeningWaiter();
-      continue;
-    }
-    // A stalled image must not hold the only slot. Ignore late callbacks.
-    let settled=false;
-    const finish=ok=>{
-      if(settled)return;
-      settled=true;
-      clearTimeout(timeout);
-      inflightDecodes--;
-      if(entry.gen===gen){
-        entry.warming=false;
-        if(!ok||(entry.image.complete&&!entry.image.naturalWidth))entry.failed=true;
-        else if(entry.image.complete){
-          entry.decoded=true;
-          onSharedImageReady(entry.src);
-        }
-        notifyOpeningWaiter();
-      }
-      pumpDecodeQueue();
-    };
-    const timeout=setTimeout(()=>finish(false),OPENING_PREDECODE_TIMEOUT_MS);
-    promise.then(()=>finish(true),()=>finish(false));
+    if(startEntryDecode(entry,false))break;
   }
+}
+function nextIdleEntry(){
+  for(let p=0;p<length;p++){
+    for(const col of columns){
+      const entry=col.frames[p]?.entry;
+      if(entry&&!entry.decoded&&!entry.warming&&!entry.failed)return entry;
+    }
+  }
+  return null;
+}
+function scheduleIdlePrewarm(){
+  if(typeof setTimeout!=='function'||idlePaused||idleTimer!==null||playing||!byId('frame')||!canIdlePrewarm())return;
+  idleTimer=setTimeout(()=>{idleTimer=null;pumpIdlePrewarm();},0);
+}
+// Warm short comparisons (<= IDLE_PREWARM_CAP unique images) serially while idle
+// without blocking initial mount or delaying Play when clicked immediately.
+function pumpIdlePrewarm(){
+  if(idlePaused||playing||!byId('frame')||!canIdlePrewarm()||inflightDecodes>=1||idlePrewarmActive)return;
+  const entry=nextIdleEntry();
+  if(!entry)return;
+  if(!entry.image.hasAttribute('src')){
+    idlePrewarmActive=entry;
+    entry.gen++;bindSharedImageHandlers(entry);entry.image.src=entry.src;
+    if(!entry.image.complete)return;
+    idlePrewarmActive=null;
+  }else if(!entry.image.complete){
+    idlePrewarmActive=entry;
+    return;
+  }
+  if(!entry.image.naturalWidth||!entry.image.naturalHeight){entry.failed=true;idlePrewarmed.delete(entry.src);scheduleIdlePrewarm();return;}
+  if(typeof entry.image.decode!=='function'){entry.decoded=true;idlePrewarmed.add(entry.src);scheduleIdlePrewarm();return;}
+  idlePrewarmed.add(entry.src);
+  if(!startEntryDecode(entry,true))scheduleIdlePrewarm();
 }
 function retainRepeatingSrcs(colPositions,backwards){
   if(!playing||alignedView())return;
@@ -528,6 +596,12 @@ function loopWrapPositions(backwards){
 function updateWindow(){
   activeSrcs.clear();
   for(const src of boundarySrcs)activeSrcs.add(src);
+  if(canIdlePrewarm()){
+    for(const src of idlePrewarmed)if(imagePool.has(src))activeSrcs.add(src);
+    if(idlePrewarmActive)activeSrcs.add(idlePrewarmActive.src);
+  }else if(idlePrewarmed.size||idlePrewarmActive||idleTimer!==null){
+    clearIdlePrewarm();
+  }
   const warmList=[], seenWarm=new Set();
   const scheduleWarm=entry=>{
     if(!entry||entry.decoded||entry.warming||entry.failed||seenWarm.has(entry.src))return;
@@ -557,7 +631,7 @@ function updateWindow(){
     const step=backwards?-1:1;
     const diffSrcs=new Set();
     if(columns.length>1){
-      for(let offset=1;offset<OPENING_PREDECODE;offset++){
+      for(let offset=1;offset<=WARM_AHEAD;offset++){
         if(!columns.every((col,c)=>colPositions[c]+offset*step>=0&&colPositions[c]+offset*step<col.frames.length))continue;
         const firstSrc=columns[0].frames[colPositions[0]+offset*step]?.entry?.src;
         if(columns.some((col,c)=>c>0&&col.frames[colPositions[c]+offset*step]?.entry?.src!==firstSrc)){
@@ -758,18 +832,35 @@ function syncAudio(waitForOpening){
     beginAudioPlayback(epoch,openingReady);
   }
 }
-function stop(){
+function stop(preserveWarm=false){
   cancelQueuedPlay();
   playing=false;
   pendingReplay=false;
   decodeQueue.length=0;
+  if(preserveWarm&&canIdlePrewarm()){
+    idlePaused=false;
+    for(const [src,entry] of imagePool){
+      if(entry.decoded&&entry.image.hasAttribute('src'))idlePrewarmed.add(src);
+    }
+  }else{
+    idlePaused=true;
+    clearIdlePrewarm();
+  }
   finishStall();
   if(heldAtFrontier||audioStatus.textContent===audioLoading||audioStatus.textContent===pictureLoading)audioStatus.textContent='';
   heldAtFrontier=false;invalidateClock();updateWindow();updatePlayControls();renderMetrics();
+  if(preserveWarm&&canIdlePrewarm())scheduleIdlePrewarm();
 }
 function move(value){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
-  seekRedraw=null;pendingSeek=null;stop();
+  seekRedraw=null;pendingSeek=null;stop(false);
+  index=Math.max(0,Math.min(length-1,value));
+  travel=index===lastFrame()?-1:1;
+  render();
+}
+function finishPlaybackTo(value){
+  if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
+  seekRedraw=null;pendingSeek=null;stop(true);
   index=Math.max(0,Math.min(length-1,value));
   travel=index===lastFrame()?-1:1;
   render();
@@ -828,7 +919,7 @@ function scan(epoch,steps){
     if(!reverse)travel=((scanOrigin+steps)%end)<span?1:-1;
     index=posAt(steps);render();
   }
-  if(finished){move(lower);return;}
+  if(finished){finishPlaybackTo(lower);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 function tick(now,epoch){
@@ -869,7 +960,7 @@ function tick(now,epoch){
         index=endIndex;
         render();
       }
-      move(endIndex);return;
+      finishPlaybackTo(endIndex);return;
     }
     // Audio is physically limited to the verified opening. Preserve intent to
     // play, but keep the shared cursor inside the available frame intersection.
@@ -935,6 +1026,8 @@ function startPlayback(previewOnly){
   }else if(!playedOnce){
     beginRun();
   }
+  idlePaused=false;
+  pauseIdlePrewarm();
   playing=true;updatePlayControls();render();syncAudio(true);
 }
 play.onclick=()=>queuedFullPlay?cancelQueuedPlay():startPlayback(false);
@@ -989,7 +1082,7 @@ customSpeed.onchange=()=>{
   syncAudio();
 };
 if(referenceImage){referenceImage.onload=render;referenceImage.onerror=render;}
-updatePlayControls();syncAudio();renderLoop();render();
+updatePlayControls();syncAudio();renderLoop();render();scheduleIdlePrewarm();
 if(awaitingTail)opening.textContent='可先看已核验的开头。后续补齐时在本窗口继续。';
 let decodingTail=false, queuedTail;
 function receiveTail(update){
@@ -1058,6 +1151,7 @@ function receiveTail(update){
     }
     renderLoop();
     renderMetrics();
+    if(!playing&&!idlePaused)scheduleIdlePrewarm();
     if(decodingTail)return;
     const next=queuedTail;queuedTail=undefined;
     if(next&&awaitingTail)receiveTail(next.update);
