@@ -1522,10 +1522,10 @@ describe('F1-02 Main part preview service', () => {
   });
 
   it.each([
-    ['negative translation', { a: 1, b: 0, c: 0, d: 1, tx: -4, ty: 3 }],
-    ['mirror', { a: -1, b: 0, c: 0, d: 1, tx: 12, ty: 0 }],
-    ['skew', { a: 1, b: 0.25, c: 0.1, d: 1, tx: 2, ty: -1 }],
-  ] as const)('preserves %s in the full-stage PartPlan contract', async (_label, firstMatrix) => {
+    ['negative translation', { a: 1, b: 0, c: 0, d: 1, tx: -4, ty: 3 }, { x: -1, y: 8 }],
+    ['mirror', { a: -1, b: 0, c: 0, d: 1, tx: 12, ty: 0 }, { x: 9, y: 5 }],
+    ['skew', { a: 1, b: 0.25, c: 0.1, d: 1, tx: 2, ty: -1 }, { x: 5.5, y: 4.75 }],
+  ] as const)('preserves %s in the full-stage PartPlan contract', async (_label, firstMatrix, pivot) => {
     const data = await fixture(true, 'parts', false, [firstMatrix, DEFAULT_SCENE_MATRICES[1]!]);
     const { previewService } = rasterizerFor(data);
     const previewRequest = { ...request(1), target: { renderTargetId: data.targetId, selectedFrameIndex: 0 } };
@@ -1537,6 +1537,7 @@ describe('F1-02 Main part preview service', () => {
       throw new Error('Expected transformed occurrences to remain independently previewable');
     }
     const plan = previewService.getPlan(response.planId, SESSION_ID, 1);
+    expect(response.partPreviews[0]?.pivot).toEqual(pivot);
     expect(plan?.units[0]?.worldTransform).toEqual(firstMatrix);
     expect(plan?.units[0]?.drawOrder).toBe(0);
     expect(plan?.stage).toMatchObject({

@@ -14,7 +14,7 @@ import { CharacterPartInstanceService } from '../../src/domain/services/Characte
 import { editLayerContactMark, resolveLayerContactMarkStagePoint } from '../../src/domain/services/LayerContactMarkService';
 import { resolveCharacterPropOcclusionSplits } from '../../src/domain/selectors/propOcclusionSplit';
 import { planPropMouthAction } from '../../src/domain/services/PropMouthActionService';
-import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { buildStageRenderModel, buildStageNestedGroup, splitCharacterHistory } from '../../src/shared/stage/render-model';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { CharacterBoneService } from '../../src/domain/services/CharacterBoneService';
@@ -314,6 +314,20 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
     expect([...heldAuthoring.hiddenPartIdsByCharacterId.get(placedChar.layer.id) ?? []]).toEqual([thumbId]);
     expect(heldAuthoring.frontOverlaysAfterPropId.get(propLayerId)?.[0]?.characterPartIds.has(thumbId)).toBe(true);
     expect([...heldExport.hiddenPartIdsByCharacterId.get(placedChar.layer.id) ?? []]).toEqual([thumbId]);
+
+    const visual = buildStageRenderModel(reopened, evaluateShotAtTime(shot, frameTimeMs(2), reopened), assetUrls)
+      .layers.find(layer => layer.id === placedChar.layer.id)!.visual!;
+    const trail = buildStageNestedGroup(reopened, {
+      id: 'trail', sourceMs: 0, opacity: 0.4, visual, prefix: [],
+      matrix: { a: 1, b: 0, c: 0, d: 1, tx: 5, ty: 8 },
+    });
+    const thumbs = heldExport.hiddenPartIdsByCharacterId.get(placedChar.layer.id)!;
+    const front = splitCharacterHistory([trail], thumbs)[0]!;
+    const behind = splitCharacterHistory([trail], undefined, thumbs)[0]!;
+    expect(front.parts.map(part => part.characterPartId)).toEqual([thumbId]);
+    expect(behind.parts.map(part => part.characterPartId)).toContain(palmId);
+    expect(behind.parts.map(part => part.characterPartId)).not.toContain(thumbId);
+    expect(front.sample).toBe(behind.sample);
 
     // At F4 (thumb flipped to drawOrder 5 <= palm 10): no front-thumb overlay!
     const flipped = splitAt(frameTimeMs(4));

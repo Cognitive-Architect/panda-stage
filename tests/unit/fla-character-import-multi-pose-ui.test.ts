@@ -311,7 +311,10 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       expect(panel.textContent).toContain('待补取');
 
       const refetchBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-part-refetch-button"]')!;
+      const urls = vi.mocked(URL.createObjectURL);
+      const beforeRepair = urls.mock.calls.length;
       await act(async () => refetchBtn.click());
+      expect(urls.mock.calls.length - beforeRepair).toBe(2); // repaired part + composite
       await vi.waitFor(() => expect(refetchCalls).toHaveLength(1));
       expect(refetchCalls[0]).toEqual({
         planId: planIds.get(entries[0]!.target.renderTargetId)!,
@@ -332,6 +335,19 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!.textContent).toContain('待补取');
       });
       expect(document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]')!.disabled).toBe(true);
+      // A late repair belongs to its old plan, never to the pose currently displayed.
+      const refetch = vi.mocked(window.pandaStage.fla.partRefetch);
+      const repair = refetch.getMockImplementation()!;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      refetch.mockImplementationOnce(async req => { await gate; return repair(req); });
+      await act(async () => refetchBtn.click());
+      await act(async () => btnFor('转身').click());
+      await act(async () => release());
+      expect(btnFor('转身').getAttribute('aria-pressed')).toBe('true');
+      await act(async () => btnFor('站立').click());
+      expect(btnFor('站立').textContent).not.toContain('待补取');
+
       // Stale response guard: start 抬手 (deferred), switch to 侧身 (resolves immediately), then resolve stale 抬手.
       holdNextForTarget = entries[2]!.target.renderTargetId;
       await act(async () => btnFor('抬手').click());
@@ -667,6 +683,9 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       expect(createdNames).toEqual(expected);
       const saved = editorProjectStore.getSnapshot()!.project;
       if (scenario === 'normal') {
+        const row = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-target"]')!;
+        await act(async () => row.click());
+        expect(document.body.querySelector('[data-testid="fla-character-import-create"]')!.textContent).toBe('装到新出场');
         const before = editorProjectStore.history.getSnapshot().undoCount;
         const place = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-place-pose"]')!;
         expect(place.textContent).toBe('装到新出场');
