@@ -2,6 +2,7 @@ import type { CharacterPartVisualSource, ImageAsset, VisualLocalRect } from '../
 import {
   CharacterPartInstanceService,
   characterPartInstanceBaseVisualSource,
+  type CharacterPartInstanceReplaceInput,
 } from '../../../domain/services/CharacterPartInstanceService';
 import { CharacterPartAttachmentEventService } from '../../../domain/services/CharacterPartAttachmentEventService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -33,8 +34,35 @@ export interface CharacterPartInstanceReplaceOptions {
   readonly allowRigidFallback?: boolean;
   readonly visibleBounds?: VisualLocalRect;
   readonly originalVisibleBounds?: VisualLocalRect;
+  readonly anchors?: CharacterPartInstanceReplaceInput['anchors'];
   readonly isCurrent?: () => boolean;
   readonly writeTarget?: CharacterPartAttachmentWriteTarget;
+}
+
+export function planCharacterPartReplacementPreview(input: {
+  readonly target: CharacterPartInstanceEditTarget;
+  readonly source: CharacterPartVisualSource;
+  readonly sizeMode: 'fit' | 'original';
+  readonly visibleBounds?: VisualLocalRect;
+  readonly originalVisibleBounds?: VisualLocalRect;
+  readonly anchors?: CharacterPartInstanceReplaceInput['anchors'];
+}) {
+  const { snapshot, scope, partId } = input.target;
+  try {
+    const planned = new CharacterPartInstanceService().planReplacementWithAnchors(snapshot.project, {
+      shotId: scope.shotId,
+      layerId: scope.layerId,
+      partId,
+      source: input.source,
+      sizeMode: input.sizeMode,
+      ...(input.visibleBounds ? { visibleBounds: input.visibleBounds } : {}),
+      ...(input.originalVisibleBounds ? { originalVisibleBounds: input.originalVisibleBounds } : {}),
+      ...(input.anchors ? { anchors: input.anchors } : {}),
+    });
+    return { ok: true as const, visual: planned.visual, effectiveAnchors: planned.effectiveAnchors };
+  } catch (error) {
+    return { ok: false as const, message: error instanceof Error ? error.message : '无法预览握点对齐。' };
+  }
 }
 
 export function characterPartInstanceImageSource(asset: ImageAsset): CharacterPartVisualSource {
@@ -60,7 +88,7 @@ export function captureCharacterPartInstanceEditTarget(
   return { scope, snapshot, partId, timeMs: ui.currentTimeMs, autoKey: ui.characterMotionAutoKey };
 }
 
-function targetCurrent(target: CharacterPartInstanceEditTarget): boolean {
+export function isCharacterPartInstanceEditTargetCurrent(target: CharacterPartInstanceEditTarget): boolean {
   const { scope, snapshot, partId } = target;
   const ui = timelineUiStore.getSnapshot();
   return selectionStore.getCharacterInstanceEditScope() === scope &&
@@ -88,9 +116,9 @@ function pixelBounds(asset: ImageAsset, image: HTMLImageElement | undefined): Vi
 
 /** Both Inspector and an explicit Stage Part drop use the same guarded edit. */
 export async function replaceCharacterPartInstanceSource({
-  target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, isCurrent, writeTarget = 'auto',
+  target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, anchors, isCurrent, writeTarget = 'auto',
 }: CharacterPartInstanceReplaceOptions): Promise<boolean> {
-  const active = () => targetCurrent(target) && (isCurrent?.() ?? true);
+  const active = () => isCharacterPartInstanceEditTargetCurrent(target) && (isCurrent?.() ?? true);
   if (!active()) return false;
   const { snapshot, scope, partId } = target;
   const address = { shotId: scope.shotId, layerId: scope.layerId, partId };
@@ -134,7 +162,15 @@ export async function replaceCharacterPartInstanceSource({
   }
   if (!active()) return false;
   const key = writesAttachmentKey(target, writeTarget);
-  const input = { ...address, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds };
+  const input = {
+    ...address,
+    source,
+    sizeMode,
+    allowRigidFallback,
+    visibleBounds,
+    originalVisibleBounds,
+    ...(anchors ? { anchors } : {}),
+  };
   return editorProjectStore.editProjectWithResult((project) => ({
     project: key
       ? new CharacterPartAttachmentEventService().setSource(project, { ...input, timeMs: target.timeMs })
@@ -150,7 +186,7 @@ export function restoreCharacterPartInstanceSource(
   target: CharacterPartInstanceEditTarget,
   writeTarget: CharacterPartAttachmentWriteTarget = 'auto',
 ): boolean {
-  if (!targetCurrent(target)) return false;
+  if (!isCharacterPartInstanceEditTargetCurrent(target)) return false;
   const { snapshot, scope, partId } = target;
   const key = writesAttachmentKey(target, writeTarget);
   const address = { shotId: scope.shotId, layerId: scope.layerId, partId };
@@ -168,7 +204,7 @@ export function restoreCharacterPartInstanceSource(
 export function deleteCharacterPartAttachmentAtTarget(
   target: CharacterPartInstanceEditTarget, eventId: string,
 ): boolean {
-  if (!targetCurrent(target)) return false;
+  if (!isCharacterPartInstanceEditTargetCurrent(target)) return false;
   const { snapshot, scope, partId } = target;
   const stored = snapshot.project.shots.find(shot => shot.id === scope.shotId)?.timelineEvents.find(event =>
     event.id === eventId && event.type === 'character-part-attachment' && event.layerId === scope.layerId && event.partId === partId);

@@ -349,6 +349,66 @@
   border-radius: var(--ui-radius-medium);
   background: var(--ui-color-surface-panel);
   grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: var(--ui-space-1);
+}
+
+.fla-character-import-target-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.fla-character-import-pose-check {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--ui-color-action-primary);
+  cursor: pointer;
+}
+
+.fla-character-import-part-meta {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  color: var(--ui-color-text-secondary);
+  font-size: 10px;
+  line-height: 1.25;
+}
+
+.fla-character-import-part-meta strong {
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.fla-character-import-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+}
+
+.fla-character-import-part-refetch {
+  display: grid;
+  gap: var(--ui-space-1);
+  padding-top: var(--ui-space-2);
+  border-top: 1px solid var(--ui-color-separator);
+  font-size: 11px;
+}
+
+.fla-character-import-part-refetch select {
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+}
+
+.fla-character-import-pose-badge {
+  color: var(--ui-color-selected-border);
+  font-size: 10px;
 }
 
 .fla-character-import-parts-header {

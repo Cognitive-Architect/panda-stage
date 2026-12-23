@@ -22,6 +22,8 @@ import {
   FlaPartPreviewRequestSchema,
   FlaPartPreviewResponseSchema,
   FlaPartPreviewUnitSchema,
+  FlaPartRefetchRequestSchema,
+  FlaPartRefetchResponseSchema,
   FLA_PART_PREVIEW_LIMITS,
   FLA_NO_IMPORTABLE_GRAPHIC,
   type FlaPartPlan,
@@ -31,6 +33,8 @@ import {
   type FlaPartPreviewRequest,
   type FlaPartPreviewResponse,
   type FlaPartPreviewUnit,
+  type FlaPartRefetchRequest,
+  type FlaPartRefetchResponse,
 } from '../../shared/fla-part-preview-api';
 import {
   FLA_STATIC_SNAPSHOT_LIMITS,
@@ -118,6 +122,11 @@ interface FlaPartPreviewPart {
   readonly layerName: string;
   readonly drawOrder: number;
   readonly graphicInstanceImportable?: boolean;
+  readonly occurrencePath?: readonly string[];
+  readonly pivot?: { readonly x: number; readonly y: number };
+  readonly clipping?: { readonly masked: boolean; readonly maskCount: number };
+  readonly partStatus?: 'ready' | 'invalidated' | 'error';
+  readonly errorMessage?: string;
   readonly image: FlaPartPreviewPng;
 }
 
@@ -1577,23 +1586,40 @@ function collectBoundedAuthorPoseReferencesFromSource(input: {
   return scored.slice(0, MAX_AUTHOR_POSE_REFS).map((entry) => entry.reference);
 }
 
+interface HeldPartRefetchContext {
+  readonly frameContext: Parameters<typeof isolateOccurrence>[0];
+  readonly symbols: Parameters<typeof isolateOccurrence>[1];
+  readonly candidatesByUnitId: ReadonlyMap<string, PartCandidate>;
+  readonly shapeBlocks: Parameters<typeof buildSvgForResolvedDisplayList>[0]['shapeBlocks'];
+  readonly staticTextBlocks: Parameters<typeof buildSvgForResolvedDisplayList>[0]['staticTextBlocks'];
+  readonly mediaLookup: Parameters<typeof buildSvgForResolvedDisplayList>[0]['resolveBitmapMedia'];
+  readonly nativeFacts: NativeRenderFacts;
+  readonly stageWidth: number;
+  readonly stageHeight: number;
+  readonly graphicInstances: boolean;
+  readonly refetchedUnitIds: string[];
+}
+
 interface HeldPartPreviewResult {
   readonly plan: FlaPartPlan;
   readonly parts: readonly FlaPartPreviewPart[] | null;
   readonly wholeImage?: FlaPreparedPartBatchImage;
   readonly partPngBytes: number;
+  readonly refetchContext?: HeldPartRefetchContext;
 }
 
 export class FlaPartPreviewService {
+  private static readonly MAX_HELD_PLANS = 8;
   private readonly flaImportService: FlaImportService;
   private readonly renderSession: FlaStaticSnapshotRenderSession;
   private readonly rasterizer: FlaStaticSnapshotRasterizer;
   private readonly now: () => Date;
   private readonly wallTimeMs: number;
   private readonly latestGenerationBySession = new Map<string, number>();
+  private readonly latestRefetchGenerationByPlan = new Map<string, number>();
   private active: ActivePartPreview | null = null;
-  private heldResult: HeldPartPreviewResult | null = null;
-  private expiryTimer: NodeJS.Timeout | null = null;
+  private readonly heldResultsByPlanId = new Map<string, HeldPartPreviewResult>();
+  private readonly expiryTimersByPlanId = new Map<string, NodeJS.Timeout>();
   private closed = false;
 
   constructor(options: FlaPartPreviewServiceOptions) {
@@ -1620,7 +1646,8 @@ export class FlaPartPreviewService {
     if (this.active) {
       this.cancelActive(this.active, 'RENDER_CANCELLED', 'Superseded by a newer Part preview request');
     }
-    this.clearHeldResult();
+    // Retain sibling pose plans so authors can preview 4 poses simultaneously
+    // without wiping earlier ready plans.
 
     const inspection = this.flaImportService.getSession(request.sessionId);
     const staticSource = toSnapshotSource(inspection);
@@ -1650,7 +1677,7 @@ export class FlaPartPreviewService {
       .then((response) => this.settle(active, response))
       .catch((error: unknown) => {
         if (active.settled) return;
-        if (this.heldResult?.plan.requestId === active.request.requestId) this.clearHeldResult();
+        this.deleteHeldByRequestId(active.request.requestId);
         const code = active.cancelCode ?? 'RENDER_FAILED';
         this.settle(active, this.failure(code, error instanceof Error ? error.message : String(error), request));
       });
@@ -1669,33 +1696,205 @@ export class FlaPartPreviewService {
       (!request.requestId || active.request.requestId === request.requestId) &&
       (!request.sessionId || active.request.sessionId === request.sessionId) &&
       (request.generation === undefined || active.request.generation === request.generation));
+    let cancelledRequestId: string | undefined;
     if (matches && active) {
       this.cancelActive(active, 'RENDER_CANCELLED', 'Part preview was cancelled');
-      if (this.heldResult?.plan.requestId === active.request.requestId) this.clearHeldResult();
-      return FlaPartPreviewCancelResponseSchema.parse({
-        accepted: true,
-        cancelledRequestId: active.request.requestId,
-      });
+      this.deleteHeldByRequestId(active.request.requestId);
+      cancelledRequestId = active.request.requestId;
     }
-    const held = this.getValidHeldResult();
-    if (held &&
-        (!request.requestId || held.plan.requestId === request.requestId) &&
-        (!request.sessionId || held.plan.sessionId === request.sessionId) &&
-        (request.generation === undefined || held.plan.generation === request.generation)) {
-      this.clearHeldResult();
+    // Always continue sweeping held plans matching the cancel scope (e.g., sessionId-only cancel).
+    for (const [planId, held] of [...this.heldResultsByPlanId.entries()]) {
+      if ((!request.requestId || held.plan.requestId === request.requestId) &&
+          (!request.sessionId || held.plan.sessionId === request.sessionId) &&
+          (request.generation === undefined || held.plan.generation === request.generation)) {
+        if (this.isHeldResultValid(held)) {
+          cancelledRequestId ??= held.plan.requestId;
+        }
+        this.deleteHeldPlan(planId);
+      }
+    }
+    if (cancelledRequestId) {
       return FlaPartPreviewCancelResponseSchema.parse({
         accepted: true,
-        cancelledRequestId: held.plan.requestId,
+        cancelledRequestId,
       });
     }
     return FlaPartPreviewCancelResponseSchema.parse({ accepted: false });
+  }
+
+  invalidatePart(sessionId: string, planId: string, unitId: string, errorMessage?: string): boolean {
+    const held = this.getValidHeldResult(planId);
+    if (!held || held.plan.sessionId !== sessionId || !held.parts) return false;
+    const index = held.parts.findIndex((part) => part.unitId === unitId);
+    if (index < 0) return false;
+    const nextParts = held.parts.map((part, i) => i === index
+      ? Object.freeze({ ...part, partStatus: 'invalidated' as const, ...(errorMessage ? { errorMessage } : {}) })
+      : part);
+    this.heldResultsByPlanId.set(planId, Object.freeze({ ...held, parts: Object.freeze(nextParts) }));
+    return true;
+  }
+
+  async refetchPart(rawRequest: unknown): Promise<FlaPartRefetchResponse> {
+    const refetchFailure = (
+      code: FlaPartPreviewErrorCode,
+      message: string,
+      req?: FlaPartRefetchRequest,
+    ): FlaPartRefetchResponse => FlaPartRefetchResponseSchema.parse({
+      ok: false,
+      ...(req ? {
+        requestId: req.requestId,
+        sessionId: req.sessionId,
+        planId: req.planId,
+        unitId: req.unitId,
+        generation: req.generation,
+      } : {}),
+      error: { code, message },
+    });
+
+    let request: FlaPartRefetchRequest;
+    try {
+      request = FlaPartRefetchRequestSchema.parse(rawRequest);
+    } catch {
+      return refetchFailure('INVALID_REQUEST', 'Invalid FLA part refetch request');
+    }
+    if (this.closed) {
+      return refetchFailure('RENDER_FAILED', 'Part preview service is closed', request);
+    }
+    const previousGen = this.latestRefetchGenerationByPlan.get(request.planId) ?? 0;
+    if (request.generation <= previousGen) {
+      return refetchFailure('STALE_GENERATION', 'A newer part refetch already exists for this plan', request);
+    }
+    this.latestRefetchGenerationByPlan.set(request.planId, request.generation);
+
+    const held = this.getValidHeldResult(request.planId);
+    if (!held || held.plan.sessionId !== request.sessionId || !held.parts || !held.refetchContext) {
+      return refetchFailure('PLAN_EXPIRED', 'The FLA Part plan is no longer available', request);
+    }
+    const ctx = held.refetchContext;
+    const candidate = ctx.candidatesByUnitId.get(request.unitId);
+    const partIndex = held.parts.findIndex((part) => part.unitId === request.unitId);
+    if (!candidate || partIndex < 0) {
+      return refetchFailure('TARGET_NOT_FOUND', 'Requested part unit was not found in this plan', request);
+    }
+
+    const wrapImage = (raster: { pngBytes: Uint8Array; width: number; height: number; pixelCount: number }): FlaPartPreviewPng => {
+      const bytes = Uint8Array.from(raster.pngBytes);
+      return Object.freeze({
+        width: raster.width,
+        height: raster.height,
+        pixelCount: raster.pixelCount,
+        sha256: digestPng(bytes),
+        byteLength: bytes.byteLength,
+        bytes,
+      });
+    };
+
+    try {
+      const isolated = isolateOccurrence(
+        ctx.frameContext,
+        ctx.symbols,
+        candidate.isolatePath,
+        candidate.unit.occurrenceId,
+        ctx.graphicInstances,
+      );
+      const isolatedFrameContext = ctx.nativeFacts.targetKind === 'graphic-symbol'
+        ? applyRootTransformToFrameContext(isolated.frameContext, ctx.nativeFacts.rootTransform)
+        : isolated.frameContext;
+      const resolved = resolveFlaDisplayList({
+        root: { kind: 'scene', name: 'FLA single-part refetch', frameContext: isolatedFrameContext },
+        symbols: isolated.symbols,
+      });
+      if (!resolved.ok) return refetchFailure('RENDER_FAILED', resolved.message, request);
+      const composition = buildSvgForResolvedDisplayList({
+        displayList: resolved.displayList,
+        renderTargetId: `${held.plan.target.renderTargetId}-${candidate.unit.unitId}`,
+        stageWidth: ctx.stageWidth,
+        stageHeight: ctx.stageHeight,
+        shapeBlocks: ctx.shapeBlocks,
+        staticTextBlocks: ctx.staticTextBlocks,
+        resolveBitmapMedia: ctx.mediaLookup,
+      });
+      if (!composition.ok) return refetchFailure('RENDER_FAILED', composition.message, request);
+      const raster = await this.rasterizer.rasterize({
+        requestId: crypto.randomUUID(),
+        svg: composition.svg,
+        width: composition.width,
+        height: composition.height,
+        pixelCount: composition.pixelCount,
+        ...(composition.staticTexts?.length ? { staticTexts: composition.staticTexts } : {}),
+      });
+      if (this.closed || (this.latestRefetchGenerationByPlan.get(request.planId) ?? 0) !== request.generation) {
+        return refetchFailure('STALE_GENERATION', 'Superseded by a newer part refetch', request);
+      }
+      const latestHeld = this.getValidHeldResult(request.planId);
+      if (!latestHeld || latestHeld.plan.sessionId !== request.sessionId || !latestHeld.parts || !latestHeld.refetchContext) {
+        return refetchFailure('PLAN_EXPIRED', 'Plan expired while refetching part', request);
+      }
+      const updatedPart: FlaPartPreviewPart = Object.freeze({
+        ...latestHeld.parts[partIndex]!,
+        partStatus: 'ready' as const,
+        errorMessage: undefined,
+        image: wrapImage(raster),
+      });
+      const nextParts = latestHeld.parts.map((part, idx) => idx === partIndex ? updatedPart : part);
+      let rasterCount = 1;
+      let reassembledPreview: FlaPartPreviewPng | null = null;
+      if (!ctx.graphicInstances) {
+        const reassemblySvg = this.makeReassemblySvg(nextParts, ctx.nativeFacts.width, ctx.nativeFacts.height);
+        const reassembled = await this.rasterizer.rasterize({
+          requestId: crypto.randomUUID(),
+          svg: reassemblySvg,
+          width: ctx.nativeFacts.width,
+          height: ctx.nativeFacts.height,
+          pixelCount: ctx.nativeFacts.pixelCount,
+        });
+        // Re-check service/generation/plan validity after the second async rasterization.
+        if (this.closed || (this.latestRefetchGenerationByPlan.get(request.planId) ?? 0) !== request.generation) {
+          return refetchFailure('STALE_GENERATION', 'Superseded by a newer part refetch', request);
+        }
+        const postReassemblyHeld = this.getValidHeldResult(request.planId);
+        if (!postReassemblyHeld || postReassemblyHeld.plan.sessionId !== request.sessionId || !postReassemblyHeld.parts || !postReassemblyHeld.refetchContext) {
+          return refetchFailure('PLAN_EXPIRED', 'Plan expired while reassembling part preview', request);
+        }
+        rasterCount += 1;
+        reassembledPreview = wrapImage(reassembled);
+      }
+      const commitHeld = this.getValidHeldResult(request.planId);
+      if (!commitHeld || commitHeld.plan.sessionId !== request.sessionId || !commitHeld.parts || !commitHeld.refetchContext) {
+        return refetchFailure('PLAN_EXPIRED', 'Plan expired before updating part preview', request);
+      }
+      const nextRefetched = [...new Set([...commitHeld.refetchContext.refetchedUnitIds, request.unitId])];
+      const partPngBytes = nextParts.reduce((sum, part) => sum + part.image.byteLength, 0);
+      this.heldResultsByPlanId.set(request.planId, Object.freeze({
+        ...commitHeld,
+        parts: Object.freeze(nextParts),
+        partPngBytes,
+        refetchContext: { ...commitHeld.refetchContext, refetchedUnitIds: nextRefetched },
+      }));
+      return FlaPartRefetchResponseSchema.parse({
+        ok: true,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        planId: request.planId,
+        unitId: request.unitId,
+        generation: request.generation,
+        partPreview: updatedPart,
+        reassembledPreview,
+        rasterCount,
+        refetchedUnitIds: nextRefetched,
+      });
+    } catch (error) {
+      return refetchFailure('RENDER_FAILED', error instanceof Error ? error.message : String(error), request);
+    }
   }
 
   invalidateSession(sessionId: string): void {
     if (this.active?.request.sessionId === sessionId) {
       this.cancelActive(this.active, 'RENDER_CANCELLED', 'FLA inspection session was released');
     }
-    if (this.heldResult?.plan.sessionId === sessionId) this.clearHeldResult();
+    for (const [planId, held] of [...this.heldResultsByPlanId.entries()]) {
+      if (held.plan.sessionId === sessionId) this.deleteHeldPlan(planId);
+    }
     this.latestGenerationBySession.delete(sessionId);
   }
 
@@ -1707,10 +1906,11 @@ export class FlaPartPreviewService {
 
   /** Main-only future F1-03 read path; no IPC route exposes this in F1-02. */
   getPlan(planId: string, sessionId?: string, generation?: number): FlaPartPlan | null {
-    const held = this.getValidHeldResult();
+    const held = this.getValidHeldResult(planId);
     if (!held || held.plan.planId !== planId ||
         (sessionId && held.plan.sessionId !== sessionId) ||
-        (generation !== undefined && held.plan.generation !== generation)) return null;
+        (generation !== undefined && held.plan.generation !== generation) ||
+        held.parts?.some((part) => part.partStatus === 'invalidated')) return null;
     return structuredClone(held.plan);
   }
 
@@ -1722,7 +1922,7 @@ export class FlaPartPreviewService {
   async buildGraphicDefinitionFrameBatch(
     identity: FlaGraphicInstancePlanIdentity,
   ): Promise<FlaGraphicDefinitionFrameBatchResult> {
-    const held = this.getValidHeldResult();
+    const held = this.getValidHeldResult(identity.planId);
     if (
       !held ||
       held.plan.planId !== identity.planId ||
@@ -1753,7 +1953,7 @@ export class FlaPartPreviewService {
     const startedAt = Date.now();
     const execution: FlaStaticSnapshotDisplaySourceExecution = {
       shouldContinue: () => {
-        const current = this.getValidHeldResult();
+        const current = this.getValidHeldResult(identity.planId);
         return !this.closed &&
           Date.now() - startedAt < FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs &&
           current?.plan.planId === plan.planId &&
@@ -2564,7 +2764,7 @@ export class FlaPartPreviewService {
 
   /** Main-only, read-only handoff for the exact Parts emitted with a held plan. */
   getPreparedBatch(planId: string, sessionId: string, generation: number): FlaPreparedPartBatch | null {
-    const held = this.getValidHeldResult();
+    const held = this.getValidHeldResult(planId);
     if (!held || held.plan.planId !== planId || held.plan.sessionId !== sessionId ||
         held.plan.generation !== generation || (!held.parts && !held.wholeImage)) {
       return null;
@@ -2608,7 +2808,7 @@ export class FlaPartPreviewService {
     sessionId: string,
     generation: number,
   ): FlaPreparedPartBatchMetadata | null {
-    const held = this.getValidHeldResult();
+    const held = this.getValidHeldResult(planId);
     if (!held || held.plan.planId !== planId || held.plan.sessionId !== sessionId ||
         held.plan.generation !== generation || (!held.parts && !held.wholeImage)) {
       return null;
@@ -2725,14 +2925,29 @@ export class FlaPartPreviewService {
         compatibility: ['degraded'],
       };
     } else {
-      const graphicMatch = prepared.source.graphicSymbols.find((symbol) =>
-        stableRenderTargetId(
+      const graphicMatch = prepared.source.graphicSymbols.find((symbol) => {
+        const baseId = stableRenderTargetId(
           sourceIdentity.bytes,
           `graphic-symbol\u0000${symbol.sourceLibraryItemName}\u0000${symbol.userLabel}`,
-        ) === active.request.target.renderTargetId,
-      );
-      if (!graphicMatch || selectedFrameIndex !== 0 ||
-          !isVisibleFrameZeroSceneGraphicReference(prepared.source, graphicMatch.sourceLibraryItemName)) {
+        );
+        if (baseId === active.request.target.renderTargetId) {
+          return selectedFrameIndex === 0 &&
+            isVisibleFrameZeroSceneGraphicReference(prepared.source, symbol.sourceLibraryItemName);
+        }
+        if (selectedFrameIndex > 0) {
+          const frameId = stableRenderTargetId(
+            sourceIdentity.bytes,
+            `graphic-symbol\u0000${symbol.sourceLibraryItemName}\u0000${symbol.userLabel}\u0000frame\u0000${selectedFrameIndex}`,
+          );
+          if (frameId !== active.request.target.renderTargetId) return false;
+          if (selectedFrameIndex >= Math.min(100_000, Math.max(1, symbol.frameCount))) return false;
+          return symbol.frameSpanIndex.layers.some(
+            (layer) => layer.visible && layer.spans.some((span) => span.index === selectedFrameIndex),
+          );
+        }
+        return false;
+      });
+      if (!graphicMatch) {
         return this.failure(
           'TARGET_NOT_FOUND',
           'The requested Graphic root is not visibly referenced at its initial frame in this FLA session',
@@ -3157,6 +3372,13 @@ export class FlaPartPreviewService {
           layerName: candidate.unit.layer.name,
           drawOrder: candidate.unit.drawOrder,
           graphicInstanceImportable: canImportGraphicInstance(candidate.unit),
+          occurrencePath: candidate.unit.occurrencePath.map(step => step.sourceSymbolId ?? step.contextPath),
+          pivot: { x: candidate.unit.localTransform.tx, y: candidate.unit.localTransform.ty },
+          clipping: {
+            masked: candidate.unit.maskDependencies.length > 0 || candidate.unit.layer.maskedBy !== null,
+            maskCount: candidate.unit.maskDependencies.length,
+          },
+          partStatus: 'ready',
           image,
         });
       } catch (error) {
@@ -3268,7 +3490,25 @@ export class FlaPartPreviewService {
     if (!response.ok || response.capability !== capability) {
       throw new Error('Preview response did not match its validated capability');
     }
-    this.holdResult(plan, response.capability === 'EDITABLE_PARTS_READY' ? response.partPreviews : null);
+    const refetchContext: HeldPartRefetchContext = {
+      frameContext,
+      symbols,
+      candidatesByUnitId: new Map(collection.candidates.map((candidate) => [candidate.unit.unitId, candidate])),
+      shapeBlocks,
+      staticTextBlocks,
+      mediaLookup,
+      nativeFacts,
+      stageWidth: nativeFacts.targetKind === 'scene' ? prepared.source.stageWidth : nativeFacts.width,
+      stageHeight: nativeFacts.targetKind === 'scene' ? prepared.source.stageHeight : nativeFacts.height,
+      graphicInstances,
+      refetchedUnitIds: [],
+    };
+    this.holdResult(
+      plan,
+      response.capability === 'EDITABLE_PARTS_READY' ? response.partPreviews : null,
+      undefined,
+      response.capability === 'EDITABLE_PARTS_READY' ? refetchContext : undefined,
+    );
     return response;
   }
 
@@ -3478,6 +3718,7 @@ export class FlaPartPreviewService {
     plan: FlaPartPlan,
     partPreviews: readonly FlaPartPreviewPart[] | null,
     wholeImage?: FlaPreparedPartBatchImage,
+    refetchContext?: HeldPartRefetchContext,
   ): void {
     let parts: readonly FlaPartPreviewPart[] | null = null;
     let partPngBytes = 0;
@@ -3515,6 +3756,11 @@ export class FlaPartPreviewService {
           sourceDefinitionFrameCount: part.sourceDefinitionFrameCount,
           layerName: part.layerName,
           drawOrder: part.drawOrder,
+          ...(part.occurrencePath ? { occurrencePath: Object.freeze([...part.occurrencePath]) } : {}),
+          ...(part.pivot ? { pivot: Object.freeze({ ...part.pivot }) } : {}),
+          ...(part.clipping ? { clipping: Object.freeze({ ...part.clipping }) } : {}),
+          ...(part.partStatus ? { partStatus: part.partStatus } : {}),
+          ...(part.errorMessage ? { errorMessage: part.errorMessage } : {}),
           image: Object.freeze({
             width: image.width,
             height: image.height,
@@ -3535,35 +3781,75 @@ export class FlaPartPreviewService {
       parts,
       partPngBytes,
       ...(wholeImage ? { wholeImage: { ...wholeImage, bytes: Uint8Array.from(wholeImage.bytes) } } : {}),
+      ...(refetchContext ? { refetchContext } : {}),
     });
-    this.clearHeldResult();
-    this.heldResult = heldResult;
     const planId = heldResult.plan.planId;
-    this.expiryTimer = setTimeout(() => {
-      if (this.heldResult?.plan.planId === planId) this.clearHeldResult();
+    // Drop plans from a superseded session for isolation, and replace only an
+    // earlier plan for the exact same pose target/frame within the same session.
+    for (const [existingId, existing] of [...this.heldResultsByPlanId.entries()]) {
+      if (existing.plan.sessionId !== heldResult.plan.sessionId || (
+          existing.plan.target.renderTargetId === heldResult.plan.target.renderTargetId &&
+          existing.plan.target.selectedFrameIndex === heldResult.plan.target.selectedFrameIndex)) {
+        this.deleteHeldPlan(existingId);
+      }
+    }
+    while (this.heldResultsByPlanId.size >= FlaPartPreviewService.MAX_HELD_PLANS) {
+      const oldestId = this.heldResultsByPlanId.keys().next().value;
+      if (oldestId === undefined) break;
+      this.deleteHeldPlan(oldestId);
+    }
+    this.heldResultsByPlanId.set(planId, heldResult);
+    const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
+      if (this.expiryTimersByPlanId.get(planId) === timer) this.deleteHeldPlan(planId);
     }, FLA_PART_PREVIEW_LIMITS.planLifetimeMs);
+    this.expiryTimersByPlanId.set(planId, timer);
   }
 
-  private getValidHeldResult(): HeldPartPreviewResult | null {
-    const held = this.heldResult;
-    if (!held) return null;
-    if (Date.parse(held.plan.expiresAt) <= this.now().getTime()) {
-      this.clearHeldResult();
-      return null;
-    }
+  private isHeldResultValid(held: HeldPartPreviewResult): boolean {
+    if (Date.parse(held.plan.expiresAt) <= this.now().getTime()) return false;
     const source = toSnapshotSource(this.flaImportService.getSession(held.plan.sessionId));
-    if (!source || source.sha256.toLowerCase() !== held.plan.source.normalizedSha256 ||
-        (source.originalSourceSha256 ?? source.sha256).toLowerCase() !== held.plan.source.rawSha256) {
-      this.clearHeldResult();
-      return null;
+    return Boolean(source &&
+      source.sha256.toLowerCase() === held.plan.source.normalizedSha256 &&
+      (source.originalSourceSha256 ?? source.sha256).toLowerCase() === held.plan.source.rawSha256);
+  }
+
+  private getValidHeldResult(planId?: string): HeldPartPreviewResult | null {
+    if (planId) {
+      const held = this.heldResultsByPlanId.get(planId);
+      if (!held) return null;
+      if (!this.isHeldResultValid(held)) {
+        this.deleteHeldPlan(planId);
+        return null;
+      }
+      return held;
     }
-    return held;
+    const entries = [...this.heldResultsByPlanId.entries()].reverse();
+    for (const [id, held] of entries) {
+      if (this.isHeldResultValid(held)) return held;
+      this.deleteHeldPlan(id);
+    }
+    return null;
+  }
+
+  private deleteHeldByRequestId(requestId: string): void {
+    for (const [id, held] of [...this.heldResultsByPlanId.entries()]) {
+      if (held.plan.requestId === requestId) this.deleteHeldPlan(id);
+    }
+  }
+
+  private deleteHeldPlan(planId: string): void {
+    const timer = this.expiryTimersByPlanId.get(planId);
+    if (timer) clearTimeout(timer);
+    this.expiryTimersByPlanId.delete(planId);
+    this.heldResultsByPlanId.delete(planId);
+    this.latestRefetchGenerationByPlan.delete(planId);
   }
 
   private clearHeldResult(): void {
-    if (this.expiryTimer) clearTimeout(this.expiryTimer);
-    this.expiryTimer = null;
-    this.heldResult = null;
+    for (const timer of this.expiryTimersByPlanId.values()) clearTimeout(timer);
+    this.expiryTimersByPlanId.clear();
+    this.heldResultsByPlanId.clear();
+    this.latestRefetchGenerationByPlan.clear();
   }
 
   private failure(

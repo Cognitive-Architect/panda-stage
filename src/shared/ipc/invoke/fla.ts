@@ -36,10 +36,14 @@ import {
   FlaFrameSequenceResponseSchema,
 } from '../../fla-frame-sequence-api';
 import {
+  FlaPartInvalidateRequestSchema,
+  FlaPartInvalidateResponseSchema,
   FlaPartPreviewCancelRequestSchema,
   FlaPartPreviewCancelResponseSchema,
   FlaPartPreviewRequestSchema,
   FlaPartPreviewResponseSchema,
+  FlaPartRefetchRequestSchema,
+  FlaPartRefetchResponseSchema,
 } from '../../fla-part-preview-api';
 import {
   FlaCharacterCreateRequestSchema,
@@ -146,6 +150,16 @@ export const flaInvoke = {
     channel: IPC_CHANNELS.FLA_PART_PREVIEW_CANCEL,
     request: FlaPartPreviewCancelRequestSchema,
     response: FlaPartPreviewCancelResponseSchema,
+  },
+  partRefetch: {
+    channel: IPC_CHANNELS.FLA_PART_REFETCH,
+    request: FlaPartRefetchRequestSchema,
+    response: FlaPartRefetchResponseSchema,
+  },
+  partInvalidate: {
+    channel: IPC_CHANNELS.FLA_PART_INVALIDATE,
+    request: FlaPartInvalidateRequestSchema,
+    response: FlaPartInvalidateResponseSchema,
   },
   createCharacterFromParts: {
     channel: IPC_CHANNELS.FLA_CHARACTER_CREATE,

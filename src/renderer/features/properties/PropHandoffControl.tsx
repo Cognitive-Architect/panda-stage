@@ -6,6 +6,7 @@ import { editorialView } from '../../../domain/selectors/editorialClock';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { resolveLayerParentBindingAtTime } from '../../../domain/layer-parent-space';
 import { planAuthoredPropCatch, planPropHandoff, readHandoffTiming } from '../../../domain/services/PropHandoffService';
+import { planPropMouthAction } from '../../../domain/services/PropMouthActionService';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -70,6 +71,15 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   const [catchMark, setCatchMark] = useState('');
   const [catchPlan, setCatchPlan] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number;
     value: ReturnType<typeof planAuthoredPropCatch> }>();
+  const [mouthHand, setMouthHand] = useState('');
+  const [mouthMarkKey, setMouthMarkKey] = useState('');
+  const [mouthGripMark, setMouthGripMark] = useState('');
+  const [mouthDelay, setMouthDelay] = useState(4);
+  const [mouthOpenHold, setMouthOpenHold] = useState(2);
+  const [mouthReleaseGap, setMouthReleaseGap] = useState(2);
+  const [mouthFlightGap, setMouthFlightGap] = useState(4);
+  const [mouthPlan, setMouthPlan] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number;
+    value: ReturnType<typeof planPropMouthAction> }>();
   const [error, setError] = useState('');
   const assetId = layer.source.kind === 'asset' ? layer.source.assetId : undefined;
   const marks = layer.contactMarks?.filter(mark => mark.kind === 'grip') ?? [];
@@ -84,8 +94,24 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
   });
   if (!choices.length) return null;
   const handoffAvailable = marks.length >= 2 && new Set(choices.map(row => row.actorId)).size >= 2;
+  const mouthTargets = shot.layers.flatMap(actor => {
+    if (actor.locked || actor.source.kind !== 'character') return [];
+    const actorMouths = actor.contactMarks?.filter(mark => mark.kind === 'mouth') ?? [];
+    if (!actorMouths.length) return [];
+    return actorMouths.map(mark => ({
+      actorId: actor.id,
+      markId: mark.id,
+      key: actor.id + ':' + mark.id,
+      name: actor.name + ' · ' + mark.name,
+    }));
+  });
+  const mouthCapableChoices = choices.filter(c => mouthTargets.some(m => m.actorId === c.actorId));
+  const selectedMouthActorId = mouthCapableChoices.find(c => c.key === mouthHand)?.actorId;
+  const filteredMouthTargets = selectedMouthActorId
+    ? mouthTargets.filter(row => row.actorId === selectedMouthActorId)
+    : mouthTargets;
   const instance = editorProjectStore.getProjectInstanceId();
-  const atFrame = (time: number) => frameTimeMs(frameIndexForTimeMs(time));
+  const atFrame = (time: number) => frameTimeMs(frameIndexForTimeMs(time, snapshot.project.fps), snapshot.project.fps);
   const lockedCut = active.kind === 'linked' ? active.cut : undefined;
   const canPrepare = active.kind !== 'ambiguous' && active.kind !== 'counterpart' && (!old || !!saved);
   const exactFocus = () => {
@@ -151,6 +177,41 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
     } catch (cause) { setError(cause instanceof Error ? cause.message : '无法准备接住。'); }
   };
   const caught = catchPlan?.snapshot === snapshot && catchPlan.timeMs === atFrame(currentTimeMs) ? catchPlan.value : undefined;
+  const prepareMouth = () => {
+    const actorHand = mouthCapableChoices.find(row => row.key === mouthHand);
+    const mouthTarget = filteredMouthTargets.find(row => row.key === (mouthMarkKey || filteredMouthTargets[0]?.key));
+    if (!live() || old || !canPrepare || !actorHand || !mouthTarget) {
+      setError('请选择带有嘴边接触标记的角色及手骨。');
+      return;
+    }
+    const graspFrame = frameIndexForTimeMs(currentTimeMs, snapshot.project.fps);
+    const mouthFrame = graspFrame + mouthDelay;
+    const openEndFrame = mouthFrame + mouthOpenHold;
+    const releaseFrame = openEndFrame + mouthReleaseGap;
+    const flightEndFrame = releaseFrame + mouthFlightGap;
+    setPlan(undefined); setCatchPlan(undefined); setMouthPlan(undefined); setError('');
+    try {
+      setMouthPlan({
+        snapshot,
+        timeMs: atFrame(currentTimeMs),
+        value: planPropMouthAction(snapshot.project, shot.id, {
+          propId: layer.id,
+          actorId: actorHand.actorId,
+          handId: actorHand.handId,
+          gripMarkId: mouthGripMark || marks[0]!.id,
+          mouthMarkId: mouthTarget.markId,
+          graspFrame,
+          mouthFrame,
+          openEndFrame,
+          releaseFrame,
+          flightEndFrame,
+        }),
+      });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法准备嘴边开壳。');
+    }
+  };
+  const mouthed = mouthPlan?.snapshot === snapshot && mouthPlan.timeMs === atFrame(currentTimeMs) ? mouthPlan.value : undefined;
   const controlScope = [snapshot.project.id, editorProjectStore.getProjectInstanceId(), shot.id, layer.id].join(':');
   const result = plan?.snapshot === snapshot && plan.shotId === shot.id && plan.layerId === layer.id &&
     plan.instance === instance && plan.start === atFrame(currentTimeMs) && plan.target === targetKey(active) ? plan : undefined;
@@ -226,6 +287,39 @@ function HandoffDraft({ snapshot, shot, layer, suspended, onPreview, active, cur
             try { editorProjectStore.updateProject(caught.project, '采纳已对齐的道具接住'); setCatchPlan(undefined); }
             catch (cause) { setError(cause instanceof Error ? cause.message : '未采纳。'); }
           }}>采纳接住</Button>
+        </>}
+      </details>}
+      {!old && canPrepare && mouthCapableChoices.length > 0 && <details data-testid="prop-mouth-action-panel"><summary>拿到嘴边开壳并放开</summary>
+        <p>从播放头抓起，按实际道具握点送到角色嘴边开壳，放开后独立运动。</p>
+        <label>持物手骨<select value={mouthHand} onChange={event => { setMouthHand(event.target.value); setMouthMarkKey(''); setMouthPlan(undefined); }}>
+          <option value="">选择手</option>{mouthCapableChoices.map(row =>
+            <option key={row.key} value={row.key}>{row.name}</option>)}
+        </select></label>
+        <label>嘴边标记<select value={filteredMouthTargets.some(row => row.key === mouthMarkKey) ? mouthMarkKey : (filteredMouthTargets[0]?.key ?? '')} onChange={event => { setMouthMarkKey(event.target.value); setMouthPlan(undefined); }}>
+          {filteredMouthTargets.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}
+        </select></label>
+        <label>道具握点<select value={mouthGripMark || marks[0]!.id} onChange={event => { setMouthGripMark(event.target.value); setMouthPlan(undefined); }}>
+          {marks.map(mark => <option key={mark.id} value={mark.id}>{mark.name}</option>)}
+        </select></label>
+        <NumericField label="到嘴边间隔帧" scrubLabel="拖动调节到嘴边间隔帧" scope={controlScope + ':mouth-delay'}
+          value={String(mouthDelay)} min={1} max={60} step={1} onCommit={value => { setMouthDelay(Math.round(value)); setMouthPlan(undefined); }} />
+        <NumericField label="开壳停留帧" scrubLabel="拖动调节开壳停留帧" scope={controlScope + ':mouth-open'}
+          value={String(mouthOpenHold)} min={0} max={24} step={1} onCommit={value => { setMouthOpenHold(Math.round(value)); setMouthPlan(undefined); }} />
+        <NumericField label="放开间隔帧" scrubLabel="拖动调节放开间隔帧" scope={controlScope + ':mouth-release'}
+          value={String(mouthReleaseGap)} min={0} max={24} step={1} onCommit={value => { setMouthReleaseGap(Math.round(value)); setMouthPlan(undefined); }} />
+        <NumericField label="放开后飞行帧" scrubLabel="拖动调节放开后飞行帧" scope={controlScope + ':mouth-flight'}
+          value={String(mouthFlightGap)} min={1} max={24} step={1} onCommit={value => { setMouthFlightGap(Math.round(value)); setMouthPlan(undefined); }} />
+        <Button variant="secondary" disabled={!mouthHand} onClick={prepareMouth}>检查嘴边开壳</Button>
+        {mouthed && <>
+          <output>开壳 F{mouthed.shellOpenFrame} · 握点到嘴最大偏差 {mouthed.maxMouthGapPx.toFixed(2)} px</output>
+          {onPreview && <Button variant="secondary" onClick={() => {
+            if (live()) onPreview(mouthed.project, atFrame(currentTimeMs));
+          }}>预览开壳</Button>}
+          <Button onClick={() => {
+            if (!live()) return;
+            try { editorProjectStore.updateProject(mouthed.project, '采纳嘴边开壳动作'); setMouthPlan(undefined); }
+            catch (cause) { setError(cause instanceof Error ? cause.message : '未采纳。'); }
+          }}>采纳开壳</Button>
         </>}
       </details>}
       {error && <p role="alert">{error}</p>}

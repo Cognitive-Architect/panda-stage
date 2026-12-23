@@ -158,3 +158,74 @@
   outline: 2px solid var(--ui-color-focus-ring);
   outline-offset: 1px;
 }
+
+.canvas-foot-support-overlay,
+.canvas-foot-support-overlay svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.canvas-foot-support-overlay {
+  z-index: 1;
+}
+
+.canvas-foot-support-ring--supporting {
+  fill: color-mix(in srgb, var(--ui-color-selected-border) 22%, transparent);
+  stroke: var(--ui-color-selected-border);
+  stroke-width: 2px;
+}
+
+.canvas-foot-support-ring--lifted {
+  fill: none;
+  stroke: var(--ui-color-text-secondary);
+  stroke-dasharray: 3 3;
+  stroke-width: 1.5px;
+}
+
+.canvas-foot-support-ring--intentional-airborne {
+  fill: color-mix(in srgb, var(--ui-color-action-warning) 20%, transparent);
+  stroke: var(--ui-color-action-warning);
+  stroke-dasharray: 4 2;
+  stroke-width: 2px;
+}
+
+.canvas-foot-support-ring--unknown {
+  fill: none;
+  stroke: var(--ui-color-text-muted);
+  stroke-dasharray: 2 4;
+  stroke-width: 1.5px;
+}
+
+.canvas-foot-support-core {
+  fill: var(--ui-color-selected-border);
+  stroke: var(--ui-color-surface-app);
+  stroke-width: 1px;
+}
+
+.canvas-foot-support-badge {
+  position: absolute;
+  padding: 1px 6px;
+  border: 1px solid var(--ui-color-selected-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-overlay);
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  white-space: nowrap;
+  transform-origin: top center;
+}
+
+.canvas-foot-support-badge[data-support='airborne'] {
+  border-color: var(--ui-color-text-secondary);
+}
+
+.canvas-foot-support-badge[data-intentional-airborne='true'] {
+  border-color: var(--ui-color-action-warning);
+}
+
+.canvas-foot-support-badge[data-support='unknown'] {
+  border-color: var(--ui-color-separator);
+  color: var(--ui-color-text-secondary);
+}

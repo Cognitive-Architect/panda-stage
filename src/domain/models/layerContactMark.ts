@@ -6,6 +6,7 @@ export const LayerContactKindSchema = z.enum(['ground', 'seat', 'hinge', 'grip',
 export const LayerContactMarkSchema = z.strictObject({
   id: IdSchema, name: NameSchema, kind: LayerContactKindSchema,
   start: LayerContactPointSchema, end: LayerContactPointSchema.optional(),
+  anchorBoneId: IdSchema.optional(),
 }).refine(mark => mark.kind === 'ground' || mark.kind === 'seat'
   ? !!mark.end && Math.hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) >= 1
   : !mark.end || Math.hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) >= 1,

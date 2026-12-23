@@ -1011,6 +1011,21 @@ const EnsembleExtractSelection = { ...Scene, expectedRevision: TimeMsSchema,
     omissionContinuation: EnsembleExtractPage.optional(),
     expectedSourceHash: z.string().regex(/^[a-f0-9]{64}$/u).optional() };
 
+const PropMouthActionInputSchema = z.strictObject({
+  propId: z.uuid(),
+  actorId: z.uuid(),
+  handId: z.uuid(),
+  gripMarkId: z.uuid(),
+  mouthMarkId: z.uuid(),
+  graspFrame: z.number().int().nonnegative(),
+  mouthFrame: z.number().int().nonnegative(),
+  openEndFrame: z.number().int().nonnegative(),
+  releaseFrame: z.number().int().nonnegative(),
+  flightEndFrame: z.number().int().nonnegative(),
+  releasePush: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+  depthMode: z.enum(['preserve', 'inherit']).optional(),
+});
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopEditorialRevealSchema,
   DesktopCameraBorrowSchema,
@@ -1037,6 +1052,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('prop.handoff.catch.plan'), ...GuardedScene, input: AuthoredPropCatchSchema,
     previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('prop.handoff.catch.apply'), ...GuardedScene, input: AuthoredPropCatchSchema }),
+  z.strictObject({ name: z.literal('prop.mouth-action.plan'), ...GuardedScene, input: PropMouthActionInputSchema,
+    previewInEditor: z.literal(true).optional() }),
+  z.strictObject({ name: z.literal('prop.mouth-action.apply'), ...GuardedScene, input: PropMouthActionInputSchema }),
   z.strictObject({ name: z.literal('character.appearance-turn.plan'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), input: AppearanceTurnInputSchema, previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('character.appearance-turn.apply'), ...Scene, expectedRevision: TimeMsSchema,
@@ -1119,7 +1137,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.foot-contact.observe'), ...GuardedScene, layerId: z.uuid(),
     camera: z.enum(['external-background', 'native-shot']),
     input: FootContactObservationSchema }),
-  z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid() }),
+  z.strictObject({ name: z.literal('effects.inspect'), ...Scene, shotId: z.uuid(),
+    timeMs: TimeMsSchema.optional(), frame: z.number().int().nonnegative().safe().optional() }),
   effectMarkerStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),

@@ -9,7 +9,7 @@ import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../do
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
 import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
-import { frameTimeMs } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
 import { rehearseComicPerfCue } from '../../domain/services/ComicPerfCueService';
 import type { EditorialPreviewGeometry } from '../features/shots/GenesisScriptContext';
@@ -25,6 +25,7 @@ import { editSceneCut, loadSceneCutComparison, locateSceneCut, planSceneCuts, sc
 import { impactPreviewProject, planImpactRework } from '../../domain/services/ImpactReworkService';
 import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
+import { planPropMouthAction } from '../../domain/services/PropMouthActionService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
@@ -796,6 +797,17 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const project = new PropGroupService().switchMember(current.project, command.shotId, command.groupId, command.memberId, command.timeMs, command.action);
       editorProjectStore.updateProject(project, command.action === 'independent' ? '单独编辑道具' : '道具归组');
       return outcome(current.revision, { groupId: command.groupId, memberId: command.memberId, action: command.action });
+    }
+    if (command.name === 'prop.mouth-action.plan' || command.name === 'prop.mouth-action.apply') {
+      const { project, ...receipt } = planPropMouthAction(current.project, command.shotId, command.input);
+      if (command.name === 'prop.mouth-action.plan') {
+        const previewed = command.previewInEditor === true && previewDraft(project, command.shotId, 'shot', {
+          width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.graspFrame, project.fps),
+        });
+        return { ok: true, data: { ...receipt, status: 'planned', previewed, revision: current.revision } };
+      }
+      editorProjectStore.updateProject(project, '采纳嘴边开壳动作');
+      return outcome(current.revision, { ...receipt, status: 'applied' });
     }
     if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
       const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);
@@ -1705,10 +1717,27 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.inspect') {
       const shot = current.project.shots.find(row => row.id === command.shotId);
       if (!shot) return fail('NOT_FOUND', '找不到所选镜头。');
+      const fps = current.project.fps;
+      const queryTimeMs = command.frame !== undefined
+        ? frameTimeMs(command.frame, fps)
+        : command.timeMs ?? timelineUiStore.getSnapshot().currentTimeMs;
+      const frame = frameIndexForTimeMs(
+        resolveTimelineFrameTime(queryTimeMs, shot.durationMs, fps),
+        fps,
+      );
       const footLayers = [...new Set((shot.timelineMarkers ?? []).flatMap(m => m.footContact ? [m.footContact.layerId] : []))];
       const footSupport = footLayers.map(layerId => {
-        const summary = summarizeFootSupportTimeline(shot, layerId, current.project.fps);
-        return { layerId, intentionalAirborneFrames: summary.intentionalAirborneFrames, switches: summary.switches };
+        const summary = summarizeFootSupportTimeline(shot, layerId, fps);
+        const status = summary.describeAtFrame(frame);
+        return {
+          layerId,
+          frame: status.frame,
+          support: status.support,
+          intentionalAirborne: status.intentionalAirborne,
+          intentionalAirborneFrames: summary.intentionalAirborneFrames,
+          intentionalAirborneRanges: summary.intentionalAirborneRanges,
+          switches: summary.switches,
+        };
       });
       return outcome(current.revision, { command: command.name, drivers: effectDrivers(shot),
         markers: shot.timelineMarkers ?? [], cues: shot.effectCues ?? [], footSupport });

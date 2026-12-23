@@ -146,3 +146,87 @@ it.each(['side first', 'occurrence first'] as const)('saves a new right-foot con
     vi.unstubAllGlobals();
   }
 });
+
+it('toggles intentionalAirborne only when genuinely airborne, preserves points, and keeps undo/redo/reopen consistent', async () => {
+  const project = buildProject();
+  const duration = project.shots[0]!.durationMs;
+  editorProjectStore.open('foot-contact-intentional-airborne', project);
+  shotStore.select(IDS.shot);
+  timelineUiStore.setPlaybackLoopRange({ startMs: frameTimeMs(0), endMs: frameTimeMs(24), enabled: true }, duration);
+  timelineUiStore.seek(frameTimeMs(0), duration);
+  let accept: Parameters<RequestFootContactPick>[1] | undefined;
+  const onPick: RequestFootContactPick = (_layer, apply) => { accept = apply; };
+  function Editor() {
+    const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getEditingSnapshot);
+    return createElement(FootContactControls, { shot: snapshot!.project.shots[0]!, layerId: IDS.layerChar, onPick, onClose() {} });
+  }
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const select = (label: string, value: string) => act(() => {
+    const el = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+    el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const click = (label: string) => act(() => {
+    const btn = [...host.querySelectorAll('button')].find(el => el.textContent === label)!;
+    expect(btn, label).toBeDefined();
+    btn.click();
+  });
+  const markers = () => editorProjectStore.getSnapshot()!.project.shots[0]!.timelineMarkers ?? [];
+  const airborneBtn = () => [...host.querySelectorAll('button')].find(el => el.textContent === '有意离地')!;
+  try {
+    await act(() => root.render(createElement(Editor)));
+    // Plant left at F0 -> intentionalAirborne must be disabled on planted phase.
+    await select('左右脚', 'left');
+    await select('动作阶段', 'support');
+    expect(airborneBtn().disabled).toBe(true);
+    await click('保存标定');
+    expect(markers()).toHaveLength(1);
+
+    // At F4, right foot lift-off while left foot is still planted -> disabled!
+    await act(() => timelineUiStore.seek(frameTimeMs(4), duration));
+    await select('落脚标记', '');
+    await select('左右脚', 'right');
+    await select('动作阶段', 'lift-off');
+    expect(airborneBtn().disabled).toBe(true);
+
+    // Switch to left lift-off at F8 -> now both feet are off ground, intentionalAirborne allowed!
+    await act(() => timelineUiStore.seek(frameTimeMs(8), duration));
+    await select('左右脚', 'left');
+    await select('动作阶段', 'lift-off');
+    expect(airborneBtn().disabled).toBe(false);
+    await click('点鞋跟');
+    await act(() => accept?.({ point: { x: 140, y: 260 } }));
+    await click('有意离地');
+    expect(airborneBtn().getAttribute('aria-pressed')).toBe('true');
+    await click('保存标定');
+
+    const savedAirborne = markers().find(m => m.footContact?.phase === 'lift-off')!;
+    expect(savedAirborne.footContact?.intentionalAirborne).toBe(true);
+    expect(savedAirborne.footContact?.heel).toEqual({ x: 140, y: 260 });
+
+    // Cancel intentionalAirborne and verify points are preserved, then undo + redo + save/reopen.
+    await click('有意离地');
+    expect(airborneBtn().getAttribute('aria-pressed')).toBe('false');
+    await click('保存标定');
+    const cleared = markers().find(m => m.id === savedAirborne.id)!;
+    expect(cleared.footContact?.intentionalAirborne).toBeUndefined();
+    expect(cleared.footContact?.heel).toEqual({ x: 140, y: 260 });
+
+    await act(() => { editorProjectStore.undo(); });
+    expect(markers().find(m => m.id === savedAirborne.id)?.footContact?.intentionalAirborne).toBe(true);
+    await act(() => { editorProjectStore.redo(); });
+    expect(markers().find(m => m.id === savedAirborne.id)?.footContact?.intentionalAirborne).toBeUndefined();
+
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+    expect(reopened.shots[0]!.timelineMarkers!.find(m => m.id === savedAirborne.id)?.footContact?.intentionalAirborne).toBeUndefined();
+    expect(reopened.shots[0]!.timelineMarkers!.find(m => m.id === savedAirborne.id)?.footContact?.heel).toEqual({ x: 140, y: 260 });
+  } finally {
+    await act(() => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    timelineUiStore.setPlaybackLoopRange(null, duration);
+    vi.unstubAllGlobals();
+  }
+});
