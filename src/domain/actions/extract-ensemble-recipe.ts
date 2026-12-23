@@ -10,7 +10,8 @@ import type { Layer } from '../models/layer';
 import type { Project } from '../models/project';
 import { resolveExpressionVisualSource } from '../models/character';
 import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../services/ProjectResourceImportPlanner';
-import { snapToFrame } from '../timeline/frame-grid';
+import { captureCharacterBodyPoseSnapshot } from '../services/CharacterBodyPoseService';
+import { isValidFrameTime, snapToFrame } from '../timeline/frame-grid';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
 
 function applyPointForRole(rows: readonly EvaluatedLayer[], layer: Layer) {
@@ -22,7 +23,7 @@ function applyPointForRole(rows: readonly EvaluatedLayer[], layer: Layer) {
 
 export const ENSEMBLE_EXTRACTION_STEP_LIMIT = 48;
 const OMISSIONS_PAGE_LIMIT = 48;
-export const EnsembleExtractionKinds = ['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop'] as const;
+export const EnsembleExtractionKinds = ['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop', 'pose', 'pause', 'camera'] as const;
 type ExtractionKind = typeof EnsembleExtractionKinds[number];
 type Origin = { kind: string; objectId: string; fromMs: number; toMs: number; layerId?: string };
 type Omission = Origin & { reason: 'missing-source' | 'unportable-key' | 'unportable-event' | 'slot-limit' | 'cue-limit' | 'needs-target-source' | 'muted-source' | 'unportable-dialogue-audio' };
@@ -54,7 +55,8 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     ({ kind, objectId, fromMs, toMs, ...(layerId ? { layerId } : {}) });
   const eventPiece = (event: typeof shot.timelineEvents[number]) =>
     piece(event.type, event.id, event.startMs, event.endMs, event.layerId);
-  const wants = (kind: ExtractionKind) => input.kinds?.includes(kind) ?? true;
+  const wants = (kind: ExtractionKind) => input.kinds?.includes(kind) ??
+    (kind !== 'camera' && kind !== 'pose' && kind !== 'pause');
   const startPose = evaluateShotAtTime(shot, input.startMs, project);
   const origin = applyPointForRole(startPose.layers, actors[0]!) ?? { x: 0, y: 0 };
   const actorSlot = new Map(actors.map((row, i) => [row.id, `actor-${i + 1}`]));
@@ -62,8 +64,8 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   const propCandidates = shot.layers.filter(layer => layer.source.kind !== 'character' && layer.source.kind !== 'control' &&
     layer.id !== shot.backgroundLayerId && (selected.has(layer.id) ||
       !input.reference && layer.parentKeys?.some(key => key.parentLayerId && actorSlot.has(key.parentLayerId) && within(key.timeMs))));
-  const props = propCandidates.slice(0, 8 - actors.length);
-  if (props.length < propCandidates.length) {
+  const props = !input.kinds || input.reference || wants('prop') || wants('effect') ? propCandidates.slice(0, 8 - actors.length) : [];
+  if ((!input.kinds || input.reference || wants('prop') || wants('effect')) && props.length < propCandidates.length) {
     warnings.push('道具超出八槽上限，只提取能装入的选区道具。');
     omissions.push(...propCandidates.slice(props.length).map(prop =>
       ({ ...piece('prop', prop.id, input.startMs, input.endMs, prop.id), reason: 'slot-limit' as const })));
@@ -72,9 +74,11 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     omissions.push({ ...piece('layer', layerId, input.startMs, input.endMs, layerId), reason: 'missing-source' });
   for (const clipId of input.audioClipIds ?? []) if (!shot.audioClips.some(clip => clip.id === clipId))
     omissions.push({ ...piece('sound', clipId, input.startMs, input.endMs), reason: 'missing-source' });
-  for (const key of shot.camera?.keys ?? []) if (within(key.timeMs))
+  if (wants('camera') && !shot.camera?.keys.some(key => within(key.timeMs)))
+    omissions.push({ ...piece('camera-key', shot.id, input.startMs, input.endMs), reason: 'missing-source' });
+  for (const key of shot.camera?.keys ?? []) if (within(key.timeMs) && (!wants('camera') || shot.camera?.mode !== 'manual'))
     omissions.push({ ...piece('camera-key', shot.id, key.timeMs), reason: 'unportable-key' });
-  if (shot.camera?.keys.some(key => within(key.timeMs)))
+  if (shot.camera?.keys.some(key => within(key.timeMs)) && (!wants('camera') || shot.camera.mode !== 'manual'))
     warnings.push('整镜原生机位键未转换为配方预设；可按回执定位原镜头的时刻。');
   const propSlot = new Map(props.map((row, i) => [row.id, `prop-${i + 1}`]));
   const offset = (layer: Layer) => {
@@ -88,6 +92,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   const capturedActors = reference?.primarySlot ? actors.filter(actor => actorSlot.get(actor.id) === reference.primarySlot) : actors;
   if (reference) warnings.push('参考片记录保留原始取时和手标；动作仍来自选定镜头的可编辑表演，不把缺测当作动作。');
   const overlappingCues = (shot.effectCues ?? []).flatMap(cue => {
+    if (input.kinds && !input.kinds.some(kind => kind !== 'pause' && kind !== 'pose' && kind !== 'camera')) return [];
     const clock = effectDriverTime(shot, cue.driver);
     if (clock === undefined || !within(clock)) return [];
     const related = capturedActors.some(layer => cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id || cue.eventIds.some(id =>
@@ -128,12 +133,21 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     if (!nativeDefinitions.has(key)) nativeDefinitions.set(key, { definition, dependency });
   }
   const timeArgs = (slot: string, time: number, source: Origin, cue?: typeof cues[number]) => {
-    const marker = [...handoffs.values()].find(row => row.offsetMs === time - input.startMs) ?? (cue && groupFor(cue));
+    const marker = source.kind === 'camera-key' || source.kind === 'pose' || source.kind === 'pause' ? undefined : [...handoffs.values()].find(row => row.offsetMs === time - input.startMs) ?? (cue && groupFor(cue));
     const id = createId();
     origins.set(id, source);
     return { id, slot, offsetMs: time - input.startMs - (marker?.offsetMs ?? 0), ...(marker ? { syncId: marker.id } : {}) };
   };
   const captured: EnsembleRecipeStep[] = [];
+  if (wants('camera') && shot.camera?.mode === 'manual') {
+    for (const key of shot.camera.keys) {
+      if (!within(key.timeMs)) continue;
+      const { timeMs, dialogueAnchorId, ...editable } = key;
+      void dialogueAnchorId;
+      captured.push({ ...timeArgs(actorSlot.get(actors[0]!.id)!, timeMs, piece('camera-key', shot.id, timeMs)),
+        kind: 'camera-key', key: editable, sourceWidth: project.width, sourceHeight: project.height });
+    }
+  }
   const duration = (a: number, b: number) => Math.max(1, Math.min(b, input.endMs) - Math.max(a, input.startMs));
   const generatedLayers = new Set(cues.flatMap(row => row.cue.layerIds));
   for (const actor of capturedActors) {
@@ -141,10 +155,33 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     const actorId = actor.source.characterId;
     const character = project.characters.find(row => row.id === actorId);
     const slot = actorSlot.get(actor.id)!;
+    if (wants('pause')) {
+      const source = piece('pause', actor.id, input.startMs, input.endMs, actor.id);
+      if (!isValidFrameTime(input.startMs) || !isValidFrameTime(input.endMs))
+        omissions.push({ ...source, reason: 'unportable-event' });
+      else captured.push({ ...timeArgs(slot, input.startMs, source),
+        kind: 'pause', durationMs: input.endMs - input.startMs });
+    }
+    if (wants('pose')) {
+      const source = piece('pose', actor.id, input.startMs, input.startMs, actor.id);
+      const at = snapToFrame(input.startMs, project.fps);
+      try {
+        if (at !== input.startMs || !character) throw new Error('姿势取样需要有效帧和角色。');
+        // Use a stable source identity inside the detached data for repeatable continuation hashes.
+        const pose = captureCharacterBodyPoseSnapshot(project, { shotId: shot.id, layerId: actor.id, timeMs: at }, actor.id);
+        captured.push({ ...timeArgs(slot, at, source), kind: 'pose', pose });
+      } catch (error) {
+        omissions.push({ ...source, reason: character ? 'unportable-event' : 'missing-source' });
+        warnings.push(`${actor.name}：${error instanceof Error ? error.message : '无法提取姿势。'}`);
+      }
+    }
     // Store formation independently of any source character or layer IDs.
     captured.push({ ...timeArgs(slot, input.startMs, piece('formation', actor.id, input.startMs, input.startMs, actor.id)), kind: 'preset', presetId: 'move-to', durationMs: 42, relativeTarget: { x: 0, y: 0 } });
     for (const event of shot.timelineEvents) {
       if (event.layerId !== actor.id || !overlaps(event.startMs, event.endMs)) continue;
+      const eventKind = event.type === 'character-action' ? 'action' : event.type === 'expression' ? 'expression'
+        : event.type === 'mouth-cue' ? 'mouth' : 'preset';
+      if (!wants(eventKind)) continue;
       const matched = cues.find(row => row.cue.eventIds.includes(event.id) || row.cue.driver.kind === 'event' && row.cue.driver.id === event.id);
       const start = Math.max(input.startMs, event.startMs);
       const eventOrigin = eventPiece(event);
@@ -189,6 +226,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
       }
     }
     for (const line of shot.dialogues) {
+      if (!wants('dialogue')) continue;
       if (line.speakerLayerId !== actor.id || !overlaps(line.startMs, line.endMs)) continue;
       const matching = cues.find(row => row.cue.dialogueIds?.includes(line.id) || row.cue.driver.kind === 'dialogue' && row.cue.driver.id === line.id);
       const startMs = Math.max(input.startMs, line.startMs);
@@ -220,6 +258,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     }
   }
   for (const prop of props) {
+    if (!wants('prop')) continue;
     const initial = [...(prop.parentKeys ?? [])].reverse().find(row => row.timeMs <= input.startMs);
     const initialParent = initial ? initial.parentLayerId : prop.parentLayerId;
     if (initialParent && capturedActors.some(actor => actor.id === initialParent)) captured.push({ ...timeArgs(actorSlot.get(initialParent)!, input.startMs, piece('prop-start', prop.id, input.startMs, input.startMs, prop.id)), kind: 'prop', propSlot: propSlot.get(prop.id)! });
@@ -231,6 +270,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     }
   }
   for (const clip of shot.audioClips) {
+    if (!wants('sound')) continue;
     if (clip.role === 'dialogue' || !overlaps(clip.startMs, clip.endMs)) continue;
     const cue = cues.find(row => row.cue.audioClipIds.includes(clip.id));
     if ((input.kinds || !cue) && !input.audioClipIds?.includes(clip.id)) continue;
@@ -248,6 +288,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
       durationMs: duration(clip.startMs, clip.endMs), sourceOffsetMs: (clip.offsetMs ?? 0) + Math.max(0, input.startMs - clip.startMs), volume: clip.volume });
   }
   for (const cue of cues) {
+    if (!wants('effect')) continue;
     if (!cue.cue.layerIds.length) continue;
     const effect = shot.layers.find(row => generatedLayers.has(row.id) && cue.cue.layerIds.includes(row.id) && row.source.kind === 'asset');
     const assetId = effect?.source.kind === 'asset' ? effect.source.assetId : undefined;
@@ -269,17 +310,18 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     const dur = effectEvents.reduce((max, row) => Math.max(max, row.endMs - onset), 42);
     captured.push({ ...timeArgs(actor, onset, piece('effect', cue.cue.id, onset, onset + dur), cue), kind: 'effect', style, radius: Math.min(radius, 2048),
       count: Math.max(1, Math.min(32, cue.cue.layerIds.length)), durationMs: Math.min(dur, input.endMs - onset), templateSlot, templateAssetId: assetId });
-    if (cue.cue.cameraKeyTimes?.length) warnings.push(`${cue.cue.name}：独立运镜键留在来源工程，可在目标配方增加运镜步骤。`);
+    if (cue.cue.cameraKeyTimes?.length && !wants('camera')) warnings.push(`${cue.cue.name}：独立运镜键留在来源工程，可在目标配方增加运镜步骤。`);
   }
   const markers = [...handoffs.values(), ...markersByDriver.values()];
   const markerById = new Map(markers.map(marker => [marker.id, marker]));
   const at = (step: EnsembleRecipeStep) => step.offsetMs + (step.syncId ? markerById.get(step.syncId)!.offsetMs : 0);
-  const sorted = captured.filter(step => step.kind !== 'camera' && wants(step.kind))
+  const sorted = captured.filter(step => step.kind === 'camera-key' ? wants('camera') : step.kind !== 'camera' && wants(step.kind))
     .sort((a, b) => at(a) - at(b));
   const assetsFor = (steps: readonly EnsembleRecipeStep[]) => [...new Set(steps.flatMap(step =>
     step.kind === 'sound' ? [step.assetId] : step.kind === 'dialogue' && step.audioAssetId ? [step.audioAssetId] :
       step.kind === 'effect' && step.templateAssetId ? [step.templateAssetId] : []))];
-  if (!sorted.length) throw new Error('选区没有可提取并保存的步骤；未创建空配方。');
+  if (!sorted.length) throw new Error('选区没有可提取并保存的步骤；未创建空配方。' +
+    omissions.slice(0, OMISSIONS_PAGE_LIMIT).map(row => ` ${row.kind} · ${row.objectId} · ${row.fromMs}–${row.toMs} ms · ${row.reason}`).join('；'));
   // A portable preferredName is not the source identity. Bind the exact
   // selected native definitions and their referenced images/animations, once
   // per definition; recipe publication still does not include those sources.
@@ -314,8 +356,9 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
   const anchor = anchorFor(start);
   const next = endFor(start, anchor);
   const page = sorted.slice(start, next);
+  const referenceMotion = !input.kinds || page.some(step => step.kind === 'action' || step.kind === 'preset');
   const keepMarker = (marker: typeof markers[number]) => marker.offsetMs >= anchor &&
-    (start === 0 && next === sorted.length || page.some(step => step.syncId === marker.id));
+    ((!input.kinds || reference && referenceMotion) && start === 0 && next === sorted.length || page.some(step => step.syncId === marker.id));
   const usableMarkers = markers.filter(keepMarker);
   const usedMarkers = usableMarkers.slice(0, 24);
   if (usedMarkers.length < usableMarkers.length) warnings.push('同步点超出上限，后续步骤保留各自时刻。');
@@ -325,7 +368,7 @@ export function planEnsembleExtraction(project: Project, input: ExtractEnsembleI
     return keep ? step : { ...step, syncId: undefined, offsetMs: at(step) - anchor };
   });
   const ensemble = EnsembleRecipeSchema.parse({ roles,
-    markers: usedMarkers.map(marker => ({ ...marker, offsetMs: marker.offsetMs - anchor })), steps, ...(reference ? { reference } : {}) });
+    markers: usedMarkers.map(marker => ({ ...marker, offsetMs: marker.offsetMs - anchor })), steps, ...(reference ? { reference, ...(input.kinds && { referenceTargets: referenceMotion ? 'motion-only' : 'evidence-only' }) } : {}) });
   const provenance = page.map((step, index) => ({ ordinal: index + start, source: origins.get(step.id)!,
     atMs: input.startMs + at(step), stepKind: step.kind }));
   const omissionOffset = input.omissionContinuation?.offset ?? 0;

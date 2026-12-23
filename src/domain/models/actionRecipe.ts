@@ -1,3 +1,5 @@
+import { CharacterBodyPoseSchema } from './character';
+import { ShotCameraKeySchema } from './shotCamera';
 import { EnsembleExchangeRunSchema, EnsembleExchangeSchema } from './ensembleExchange';
 import { EnsembleReferenceSchema } from './ensembleReference';
 import { z } from 'zod';
@@ -55,6 +57,11 @@ export const EnsembleRecipeStepSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('effect'), style: z.enum(['burst', 'speed-lines', 'flash']),
     radius: z.number().positive().max(2048), count: z.number().int().min(1).max(32).optional(), templateSlot: EnsembleRoleId.optional(), templateAssetId: IdSchema.optional() }),
   z.strictObject({ ...EnsembleStepBase, kind: z.literal('prop'), propSlot: EnsembleRoleId }),
+  z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('pause') }),
+  z.strictObject({ ...EnsembleStepBase, kind: z.literal('pose'), pose: CharacterBodyPoseSchema }),
+  z.strictObject({ ...EnsembleStepBase, kind: z.literal('camera-key'),
+    key: ShotCameraKeySchema.omit({ timeMs: true, dialogueAnchorId: true }).strict(),
+    sourceWidth: z.number().positive(), sourceHeight: z.number().positive() }),
   z.strictObject({ ...EnsembleStepBase, ...Duration, kind: z.literal('camera'),
     preset: z.enum(['push-in', 'pull-out', 'pan-horizontal', 'pan-vertical', 'a-to-b', 'return-to-full-stage']),
     fromSlot: EnsembleRoleId.optional(), amplitude: z.number().finite().min(-2048).max(2048).optional() }),
@@ -65,8 +72,11 @@ export const EnsembleRecipeSchema = z.strictObject({
   steps: z.array(EnsembleRecipeStepSchema).max(48),
   exchange: EnsembleExchangeSchema.optional(),
   reference: EnsembleReferenceSchema.optional(),
+  /** Detached evidence can be reused without materializing any partner motion. */
+  referenceTargets: z.enum(['evidence-only', 'motion-only']).optional(),
 }).superRefine((recipe, context) => {
   if (!recipe.steps.length && !recipe.exchange) context.addIssue({ code: 'custom', message: '多人配方需要步骤或交接节拍。' });
+  if (recipe.referenceTargets && !recipe.reference) context.addIssue({ code: 'custom', message: '仅保留参考证据时需要实际参考。' });
   if (recipe.exchange && (recipe.reference || recipe.roles.length !== 3 || recipe.markers.length > 0 ||
     recipe.steps.some(step => step.slot === 'prop' || step.kind !== 'action' && step.kind !== 'preset') ||
     !recipe.roles.some(row => row.id === 'first' && row.kind === 'actor') ||

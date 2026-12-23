@@ -42,9 +42,22 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
   const [start, setStart] = useState(Math.min(shot.durationMs - 1, Math.max(0, Math.round(currentTimeMs))));
   const [end, setEnd] = useState(shot.durationMs);
   const [report, setReport] = useState<ReturnType<typeof planEnsembleExtraction>>();
+  const [savedPage, setSavedPage] = useState<{ recipeId: string; report: ReturnType<typeof planEnsembleExtraction>; continuation: ExtractEnsembleInput['continuation'] }>();
+  const storedRecipe = savedPage && project.actionRecipes?.find(recipe => recipe.id === savedPage.recipeId);
+  const liveSavedPage = storedRecipe && savedPage && JSON.stringify(storedRecipe.ensemble) === JSON.stringify(savedPage.report.ensemble)
+    ? savedPage : undefined;
+  const pageSaved = !!report && liveSavedPage?.report.receipt.sourceHash === report.receipt.sourceHash &&
+    liveSavedPage.report.receipt.pageStartOffset === report.receipt.pageStartOffset;
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
-  function clearPlan() { setReport(undefined); setContinuation(undefined); setStatus(''); }
+  function clearPlan() { setReport(undefined); setSavedPage(undefined); setContinuation(undefined); setStatus(''); setError(''); }
+  function cancelPreview() {
+    setReport(liveSavedPage?.report);
+    setContinuation(liveSavedPage?.continuation);
+    if (!liveSavedPage) setSavedPage(undefined);
+    setStatus(liveSavedPage ? '已保留上批已保存配方及剩余范围。' : '');
+    setError('');
+  }
   const action = (save: boolean, next = continuation, omissions?: ExtractEnsembleInput['omissionContinuation']) => {
     try {
       const live = editorProjectStore.getEditingSnapshot();
@@ -65,8 +78,10 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
           return { project: next, value: result };
         }, '提取可带到下一集的多人配方');
         setReport(change.value);
+        setSavedPage({ recipeId: change.value.recipeId, report: change.value, continuation: next });
         onSaved(change.value.recipeId);
-        setStatus('配方已存入工程；可在全局资源库选择「表演配方」发布。原表演未更改。');
+        setStatus(change.value.receipt.remaining ? '本批已存入工程，仍有剩余范围可续取。原表演未更改。'
+          : '本批配方已存入工程；可在全局资源库选择「表演配方」发布。原表演未更改。');
       }
       setError('');
     } catch (cause) { setError(cause instanceof Error ? cause.message : '无法提取表演。'); }
@@ -96,11 +111,12 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
         <input type="checkbox" checked={kinds.includes(kind)} onChange={event => {
           setKinds(event.target.checked ? [...kinds, kind] : kinds.filter(item => item !== kind)); clearPlan();
         }}/>{{ action: '角色动作', expression: '表情', preset: '位移与内建动作', mouth: '口型',
-          dialogue: '对白文字', sound: '选中的声音', effect: '特效', prop: '道具交接' }[kind]}</label>)}
+          dialogue: '对白文字', sound: '选中的声音', effect: '特效', prop: '道具交接',
+          pose: '身体姿势（起点帧）', pause: '停顿（选中时段）', camera: '独立机位键' }[kind]}</label>)}
       <Button type="submit" disabled={picked.length < 2 || !name.trim() || selectParts && !kinds.length}>预览提取</Button>
       {report && <>
-        <Button variant="secondary" type="button" onClick={clearPlan}>取消预览</Button>
-        <Button type="button" onClick={() => action(true)}>保存为可发布配方</Button>
+        <Button variant="secondary" type="button" onClick={cancelPreview}>取消预览</Button>
+        <Button type="button" disabled={pageSaved} onClick={() => action(true)}>保存为可发布配方</Button>
       </>}
     </form>
     {report && <>
@@ -111,12 +127,12 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
       {report.ensemble.reference && <small>原帧 {report.ensemble.reference.source.firstFrame + 1}–{report.ensemble.reference.source.lastFrame + 1}
         {report.ensemble.reference.handoffFrames.length > 0 && ` · 交接 ${report.ensemble.reference.handoffFrames.map(frame => frame + 1).join('、')}`}</small>}
       {report.dependencies.length > 0 && <small>素材依赖：{report.dependencies.map(asset => asset.name ?? asset.assetId).join('、')}</small>}
-      <p>本批从原片 {report.receipt.pageStartMs} ms 起保存 {report.receipt.provenance.length} 步（每批最多 {report.receipt.stepLimit} 步）。</p>
+      <p>本批从原片 {report.receipt.pageStartMs} ms 起{pageSaved ? '已保存' : '可保存'} {report.receipt.provenance.length} 步（每批最多 {report.receipt.stepLimit} 步）。</p>
       {report.receipt.remaining && <p>尚余 {report.receipt.remaining.steps} 步，原片 {report.receipt.remaining.fromMs}–{report.receipt.remaining.toMs} ms。
         <Button variant="secondary" type="button" onClick={() => action(false, report.receipt.remaining?.continuation)}>预览下一批</Button></p>}
       {report.receipt.omittedCount > 0 && <details><summary>不能原样搬用的对象（{report.receipt.omittedCount}）</summary>
         <ul>{report.receipt.omissions.map(row => <li key={JSON.stringify(row)}>{row.kind} · {row.objectId} · {row.fromMs}–{row.toMs} ms · {
-          { 'missing-source': '缺来源', 'unportable-key': '独立机位不是可搬用预设', 'unportable-event': '此原生事件不支持转换',
+          { 'missing-source': '缺来源', 'unportable-key': '未选独立机位或不是独立手动运镜', 'unportable-event': '此原生事件不支持转换',
             'slot-limit': '超出角色/道具槽', 'cue-limit': '超出同步提取范围', 'needs-target-source': '需在目标重新选动作区间', 'muted-source': '原音轨静音，未带走', 'unportable-dialogue-audio': '录音与句子范围或音量不兼容，只保留文字' }[row.reason]
         }</li>)}</ul>
         {report.receipt.omissionsPage.offset > 0 &&
@@ -127,7 +143,7 @@ function EnsembleExtractPanel({ project, shot, onSaved }: { project: Project; sh
       </details>}
       {report.warnings.map(warning => <p key={warning}>{warning}</p>)}
     </>}
-    {status && <p role="status">{status}</p>}
+    {status && liveSavedPage && <p role="status">{status}</p>}
     {error && <p role="alert">{error}</p>}
   </details>;
 }
@@ -165,7 +181,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
   return <details className="animation-key-selection">
     <summary>多人配方与角色槽</summary>
     <CrowdReactionControls project={project} shot={shot} onPreview={onPreview} />
-    <EnsembleExtractPanel project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
+    <EnsembleExtractPanel key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id])} project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
     <EnsembleExchangeCaptureControl project={project} shot={shot}
       onSaved={id => { setChoice(id); setSlots({}); setActions({}); setExchange(undefined); setReport(undefined); }} />
     <div className="animation-curve-fields">
