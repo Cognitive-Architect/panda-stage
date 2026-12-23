@@ -4,15 +4,17 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { DesktopSeriesCommand, SeriesPerformanceSearchRow, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import { Button } from '../ui';
+import type { DirectorStyleComparison } from '../../shared/director-intent-rehearsal-api';
 
 const statuses = { verified: '可核对', stale: '来源内容已变化', unavailable: '本机读不到原件', mismatched: '原工程身份不符' } as const;
 const scopeLabels = { series: '本系列', work: '仅本集' } as const;
 type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
 type Flashback = {sourceToken:string;shotId:string;selection:ProjectResourceImportSelection;sourceEpisode:string;sourceSkinName:string;sourceRange:{startMs:number;endMs:number};note:string;items:{supported:boolean;reason?:string}[]};
 
-export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch, onSourceInvalidated }: {
+export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch, onSourceInvalidated, onChooseReference }: {
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; permissionEpoch: number;
   onSourceInvalidated(): void;
+  onChooseReference?: (choice: { selection: DirectorStyleComparison['selection']; token: string; label: string }) => void;
 }) {
   const [receiver,setReceiver]=useState('');
   // A receiver change takes effect for pending callbacks before React renders the new selection.
@@ -107,7 +109,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       void run({ ...base, action: 'search-performances', terms, ...storyFilter }); }}>
       <label>剧情用途、台词或理由<input maxLength={256} placeholder="如：五湖，见蛇" disabled={busy} value={input}
         onChange={event => { setInput(event.target.value); setResult(undefined); setStill(undefined);setFlashback(undefined); }}/></label>
-      <label><input type="checkbox" checked={counterexamples} disabled={busy} onChange={event=>{setCounterexamples(event.target.checked);setResult(undefined);setStill(undefined);setFlashback(undefined);setNewIntent('');}}/>显式查反例（非推荐）</label>
+      {!onChooseReference && <label><input type="checkbox" checked={counterexamples} disabled={busy} onChange={event=>{setCounterexamples(event.target.checked);setResult(undefined);setStill(undefined);setFlashback(undefined);setNewIntent('');}}/>显式查反例（非推荐）</label>}
       <label>剧情时点（可选）<input type="number" min={0} value={storyTime} disabled={busy}
         onChange={event=>{setStoryTime(event.target.value);setResult(undefined);setStill(undefined);setFlashback(undefined);}} /></label>
       <Button type="submit" disabled={busy || !storyValid || terms.length === 0 || terms.length > 6}>查找获准旧作</Button>
@@ -123,14 +125,14 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       const conditions = [heading, reason].includes(row.conditions.trim()) ? '' : row.conditions.trim();
       const label = source && source.actorName + ' · ' + source.layerName + ' · ' + source.shotName;
       return <li key={JSON.stringify([row.sourceEpisodeId, row.resourceRecordId, row.scope, context?.occurrence.token])}>
-        <p>{row.episodeLabel} {row.story && `（剧情 ${row.story.start}–${row.story.end}）`} · {heading || '已认可表演'} · {scopeLabels[row.scope]} · {row.performanceUsage === 'counterexample' ? '反例（原否决保留） · ' : ''}{statuses[row.status]}</p>
+        <p>{row.episodeLabel} {row.story && `（剧情 ${row.story.start}–${row.story.end}）`} · {heading || '已认可表演'} · {scopeLabels[row.scope]} · {row.performanceUsage === 'counterexample' ? '反例（原否决保留） · ' : ''}{statuses[row.status]}{onChooseReference && ' · 保存记录 ' + row.sourceRecordedAt.slice(0,10)}</p>
         {row.status !== 'verified' ? <p>仅保留获准理由，片段不能借。</p> :
           (reason || conditions) && <p>{[reason, conditions && ('适用条件：' + conditions)].filter(Boolean).join(' · ')}</p>}
         {source && <><p>{label} · {source.actionName} · {source.startMs}–{source.endMs} ms
           {source.identities.length === 1 ? ` · 系列角色：${source.identities[0]!.label}` : ''}</p>
-          {source.borrowOccurrence && row.performanceUsage !== 'counterexample' && row.sourceEpisodeId!==episodeId && <Button variant="secondary" disabled={busy}
+          {!onChooseReference && source.borrowOccurrence && row.performanceUsage !== 'counterexample' && row.sourceEpisodeId!==episodeId && <Button variant="secondary" disabled={busy}
             onClick={()=>void run({...base,action:'prepare-flashback',occurrence:source.borrowOccurrence!})}>借这段旧造型和动作拍回忆</Button>}
-          {source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <div>
+          {!onChooseReference && source.borrowOccurrence && row.sourceEpisodeId!==episodeId && <div>
             <label>保留现时造型，仅借动作至<select value={receiver} disabled={busy} onChange={event=>chooseReceiver(event.target.value)}>
               <option value="">选择本集角色</option>{availableReceivers.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
             {row.performanceUsage === 'counterexample' && <label>本次借用的新用途<input maxLength={256} value={newIntent} disabled={busy} onChange={event=>{setNewIntent(event.target.value);setFlashback(undefined);}} /></label>}
@@ -145,6 +147,12 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
             <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；
               {context.authoredAudio.length ? '音轨 ' + context.authoredAudio.map(clip => clip.name + (clip.muted ? '（静音）' : '')).join('、') : '本区间无镜头音轨'}
               （未试听）。</p>
+            {onChooseReference && row.performanceUsage !== 'counterexample' && <Button variant="secondary" disabled={busy}
+              onClick={() => {
+                const { resourceRecordId, shotId, layerId, eventId, startMs, endMs, token } = context.occurrence;
+                onChooseReference({ selection: { seriesId, resourceRecordId, shotId, layerId, eventId, startMs, endMs }, token,
+                  label: row.episodeLabel + ' · ' + source.shotName + ' · ' + row.sourceRecordedAt.slice(0,10) });
+              }}>选为本段风格对照</Button>}
             <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',
               occurrence: context.occurrence, timeMs: context.occurrence.startMs, jobId: crypto.randomUUID() }, label)}>回看这次出镜首帧</Button>
             {row.performanceUsage === 'counterexample' && <Button variant="secondary" disabled={busy} onClick={() => void run({ ...base, action: 'observe-performance',

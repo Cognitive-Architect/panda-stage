@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { DirectorStyleId } from '../domain/models/directorStyle';
+import { MuseHistorySelectionSchema } from './muse-search-api';
 
 const Id = z.uuid();
 const clock = z.int().nonnegative();
@@ -34,6 +35,21 @@ export const DirectorStyleCameraStart = z.strictObject({
   // is checked against its current native value rather than inferred from text.
   inheritedStyleId: DirectorStyleId.optional(),
 }).refine(input => input.inheritedZoom !== input.exceptionZoom, 'Provide two distinct camera readings.');
+export const DirectorStyleComparisonSchema = z.strictObject({
+  selection: MuseHistorySelectionSchema, token: z.hash('sha256'),
+  relationship: z.enum(['callback', 'avoid-repeat']), note: z.string().trim().min(1).max(140),
+});
+const styleReactionFields = {
+  shotId: Id, dialogueId: Id, clipId: Id, segment: range,
+  inheritedStyleId: DirectorStyleId, inheritedReactionMs: clock.max(3000), exceptionDelayMs: clock.max(3000),
+  comparison: DirectorStyleComparisonSchema.optional(),
+};
+export const DirectorStyleSoundStart = z.strictObject({
+  kind: z.literal('style-sound-start'), expectedRevision: clock, ...styleReactionFields,
+}).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide two distinct reaction delays.');
+export const DirectorStyleReactionReceiptSchema = z.strictObject({ ...styleReactionFields, sourceExitMs: clock });
+export type DirectorStyleReactionReceipt = z.infer<typeof DirectorStyleReactionReceiptSchema>;
+export type DirectorStyleComparison = z.infer<typeof DirectorStyleComparisonSchema>;
 export const IntentRehearsalNote = z.strictObject({
   kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,
   saw: z.string().trim().min(1).max(240), unclear: z.string().trim().min(1).max(240),

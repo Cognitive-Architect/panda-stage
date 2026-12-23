@@ -8,7 +8,7 @@ import { EditorialReviewClueSchema, RehearsalAuditLocatorSchema, RehearsalContac
 import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { VoiceAuditionInputSchema, VoiceSampleSearchSchema } from '../domain/models/voiceAudition';
 import { CastingAuditionInputSchema } from '../domain/models/castingAudition';
-import { DirectorStyleCameraStart, IntentRehearsalStart, IntentRehearsalNote, IntentRehearsalReveal } from './director-intent-rehearsal-api';
+import { DirectorStyleCameraStart, DirectorStyleSoundStart, DirectorStyleReactionReceiptSchema, IntentRehearsalStart, IntentRehearsalNote, IntentRehearsalReveal } from './director-intent-rehearsal-api';
 import { RehearsalObservationAuditSchema } from './rehearsal-observation-audit';
 import { ReferencePhasePickSchema } from '../domain/models/referencePhase';
 import { z } from 'zod';
@@ -252,6 +252,7 @@ export const RehearsalDraftSchema = z.strictObject({
   comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   comicChoiceConfirmed: ComicChoiceConfirmedSchema.optional(),
   repairReadOnly: z.literal(true).optional(),
+  styleReaction: DirectorStyleReactionReceiptSchema.optional(),
   goal: z.string().trim().min(1).max(240), label: z.string().trim().min(1).max(120),
   shotIds: DraftShotIdsSchema,
   allowSharedDefinitions: z.boolean().optional(),
@@ -294,7 +295,15 @@ export const RehearsalDraftSchema = z.strictObject({
 .refine(draft => !draft.comicChoiceConfirmed || (draft.comicChoiceHistory &&
   draft.comicChoiceConfirmed.candidateId === draft.source.candidateId && draft.comicChoiceConfirmed.candidateVersion === draft.source.candidateVersion),
 'Comic acceptance can only belong to this exact retained candidate.')
-.refine(draft => !draft.adoptionGate || [
+.refine(draft => !draft.styleReaction || draft.repairReadOnly === true && draft.retainedForConfirmation === true &&
+  draft.shotIds.length === 1 && draft.shotIds[0] === draft.styleReaction.shotId &&
+  draft.changes.every(change => {
+    const collection = change.path[2], item = change.path[3];
+    return !!collection && 'field' in collection && collection.field === 'audioClips' &&
+      !!item && 'id' in item && item.id === draft.styleReaction!.clipId;
+  }),
+  'Style reaction evidence is only for a retained exact clip change in its original Shot.'
+).refine(draft => !draft.adoptionGate || [
   ...draft.adoptionGate.required?.map(row => row.shotId) ?? [], ...draft.adoptionGate.proof?.map(row => row.required.shotId) ?? [],
   ...draft.adoptionGate.deferred?.map(row => row.shotId) ?? [],
 ].every(shotId => draft.shotIds.includes(shotId)), 'Adoption requirements must match the retained Shot scope.')
@@ -558,7 +567,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('voice-sample-search'), expectedRevision: TimeMsSchema, search: VoiceSampleSearchSchema }),
     z.strictObject({ kind: z.literal('voice-audition'), expectedRevision: TimeMsSchema, input: VoiceAuditionInputSchema }),
     z.strictObject({ kind: z.literal('voice-audition-reveal'), setId: z.uuid(), candidateId: z.uuid() }),
-    IntentRehearsalStart, DirectorStyleCameraStart, IntentRehearsalNote, IntentRehearsalReveal,
+    IntentRehearsalStart, DirectorStyleCameraStart, DirectorStyleSoundStart, IntentRehearsalNote, IntentRehearsalReveal,
     z.strictObject({ kind: z.literal('casting-audition'), expectedRevision: TimeMsSchema, input: CastingAuditionInputSchema }),
     z.strictObject({ kind: z.literal('combine-reference-phases'), expectedRevision: TimeMsSchema, label: z.string().trim().min(1).max(120),
       picks: z.array(ReferencePhasePickSchema).min(1).max(6) }),

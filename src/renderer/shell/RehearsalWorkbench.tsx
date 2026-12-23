@@ -674,7 +674,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
       }} />}
     <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets}
-      directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined} revision={revision}
+      directorStyles={currentProject?.id === projectId ? currentProject.directorStyles : undefined}
+      comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
+        ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
     <ComicBeatControls key={shot.id} shot={shot} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;

@@ -21,8 +21,10 @@ import { RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalD
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
-import { gridCatalogDigest, gridMediaConflict, gridMediaReady, pinGridMedia, type GridMediaPin } from './desktop-automation-grid-media';
+import { gridCatalogDigest, gridMediaConflict, gridMediaReady, pinGridMedia, pinProjectMedia, type GridMediaPin } from './desktop-automation-grid-media';
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
+import type { DirectorStyleComparison, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
+import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -412,6 +414,47 @@ export async function startDesktopAutomation(options: {
     return { ...result, data: { ...result.data, mediaEvidence: gridMediaReady(proof.media) ? 'actual-file-digests' : 'unverified-media',
       mediaIssues: proof.media.rows.filter(row => row.health !== 'ready').map(({ assetId, health }) => ({ assetId, health })),
       unresolvedMediaDependencies: proof.media.unresolved, ...(proof.media.truncated && { mediaProofTruncated: true }) } };
+  }
+  type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
+    receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
+  const styleSoundProofs = new Map<string, StyleProof>();
+  async function pinStyleSound(root: string, session: ProductionReceipt['session'], revision: number,
+    input: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>): Promise<StyleProof | undefined> {
+    const live = () => {
+      const snapshot = options.readLiveProjectSnapshot?.(root);
+      return snapshot?.openInstanceId === session.instanceId && snapshot.project.id === session.projectId &&
+        snapshot.revision === revision ? snapshot.project : undefined;
+    };
+    const project = live();
+    const shot = project?.shots.find(row => row.id === input.shotId);
+    const line = shot?.dialogues.find(row => row.id === input.dialogueId);
+    const clip = shot?.audioClips.find(row => row.id === input.clipId);
+    if (!project || !shot || !line || clip?.role !== 'sfx' || clip.muted || !clip.volume) return;
+    const assets = new Map(project.assets.map(row => [row.id, row]));
+    const voices = resolveDialogueVoiceParts(shot, line, id => assets.get(id));
+    const expected = line.voiceSplice?.clips.length ?? (line.audioClipId ? 1 : 0);
+    if (!expected || voices.length !== expected || voices.some(row => row.clip.muted || !row.clip.volume || !row.asset.durationMs)) return;
+    const ids = new Set([clip.assetId, ...voices.map(row => row.asset.id)]);
+    // These are the selected, real audio sources we promise to compare and
+    // retain, not a request to hash an entire unrelated scene.
+    if ([...ids].some(id => { const asset = assets.get(id); return asset?.kind !== 'audio' || !asset.sha256; })) return;
+    const media = await pinProjectMedia(root, project, ids);
+    const current = live();
+    if (!gridMediaReady(media) || !current || gridCatalogDigest(current) !== gridCatalogDigest(project)) return;
+    return { root, session, revision, media, receipt: { ...input, sourceExitMs: Math.max(...voices.map(row => row.endMs)) } };
+  }
+
+  async function verifiedStyleComparison(comparison: DirectorStyleComparison, root: string,
+    session: ProductionReceipt['session'], revision: number) {
+    const live = () => {
+      const snapshot = options.readLiveProjectSnapshot?.(root);
+      return snapshot?.openInstanceId === session.instanceId && snapshot.project.id === session.projectId &&
+        snapshot.revision === revision ? snapshot.project : undefined;
+    };
+    const project = live();
+    if (!project) return false;
+    const token = await seriesContinuity.searchFrameProof(comparison.selection, project, root).catch(() => undefined);
+    return token === comparison.token && live() === project;
   }
   const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
     limit: number; revision: number; instanceId: number; candidates: Map<string, LocalRepairReservation> }>();
@@ -2736,6 +2779,44 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal') {
         const action = command.action;
+        if (action.kind === 'style-sound-start') {
+          const { kind: _kind, expectedRevision, ...input } = action;
+          void _kind;
+          if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新打开当前排练。')); return; }
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            void (async () => {
+              try {
+                if (input.comparison && !await verifiedStyleComparison(input.comparison, scope.root, command.session, expectedRevision)) {
+                  reply(failure('REVISION_CONFLICT', '对照的已认可原戏或授权已变化，请重新查找。')); return;
+                }
+                const proof = await pinStyleSound(scope.root, command.session, expectedRevision, input);
+                if (!proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
+                if (socket.destroyed) return;
+                dispatch(readyWindow, command, undefined, result => {
+                  if (!result.ok) return result;
+                  if (typeof result.data.setId !== 'string' || result.data.revision !== expectedRevision)
+                    return failure('REVISION_CONFLICT', '无法核对原反应声排练回执。');
+                  styleSoundProofs.set(result.data.setId, proof);
+                  if (styleSoundProofs.size > 128) styleSoundProofs.delete(styleSoundProofs.keys().next().value!);
+                  return { ...result, data: { ...result.data, soundMediaEvidence: 'actual-file-digests',
+                    ...(input.comparison && { comparisonStatus: 'approved-scene-checked' }) } };
+                });
+              } catch { reply(failure('COMMAND_FAILED', '无法安全核对反应声素材。')); }
+            })();
+          });
+          return;
+        }
+        if (action.kind === 'release' && !action.candidateId) {
+          const proof = styleSoundProofs.get(action.setId);
+          if (proof && sameProductionSession(proof.session, command.session)) {
+            dispatch(readyWindow, command, undefined, result => {
+              if (result.ok) styleSoundProofs.delete(action.setId);
+              return result;
+            });
+            return;
+          }
+        }
         const gridStart = action.kind === 'start-batch' && action.grid ? action : undefined;
         const gridRebuild = action.kind === 'batch-rebuild' ? action : undefined;
         if (gridStart || gridRebuild) {
@@ -3255,6 +3336,21 @@ export async function startDesktopAutomation(options: {
                 adoption && !isDeepStrictEqual(draft.data.adoptionGate?.deferred, adoption.deferred)) {
               return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal confirmation draft.');
             }
+            const reaction = draft.data.styleReaction;
+            const styleProof = styleSoundProofs.get(setId);
+            const currentStyleSound = async () => {
+              if (!reaction || !styleProof || !sameProductionSession(styleProof.session, command.session) ||
+                  styleProof.root !== scope.root || styleProof.revision !== beforeRevision || !isDeepStrictEqual(styleProof.receipt, reaction)) return false;
+              const { sourceExitMs: _exit, ...input } = reaction;
+              void _exit;
+              const checked = await pinStyleSound(scope.root, command.session, beforeRevision, input);
+              return !!checked && isDeepStrictEqual(checked.receipt, reaction) && isDeepStrictEqual(checked.media, styleProof.media);
+            };
+            if ((reaction || styleProof) && !await currentStyleSound())
+              return failure('REVISION_CONFLICT', '原声或反应音效的实际素材版本已变化，未采纳。');
+            const comparison = reaction?.comparison;
+            if (comparison && !await verifiedStyleComparison(comparison, scope.root, command.session, beforeRevision))
+              return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
             const sequenceMedia = z.array(SequenceMediaIdentitySchema).min(1).max(16).optional().safeParse(prepared.data.sequenceMedia);
             if (!sequenceMedia.success) return failure('COMMAND_FAILED', '无法验证混合续排素材。');
             const changedArtwork = draft.data.artworkVersions?.flatMap(version => [version.before, version.after]);
@@ -3333,6 +3429,12 @@ export async function startDesktopAutomation(options: {
             catch { release?.(); return failure('REVISION_CONFLICT', '混合续排素材已变化，未采纳。'); }
             if (comicLiveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, comicLiveArtwork); }
             catch { release?.(); return failure('REVISION_CONFLICT', '换梗现场所需画稿已变化，未采纳。'); }
+            if (comparison && !await verifiedStyleComparison(comparison, scope.root, command.session, beforeRevision)) {
+              release?.(); return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
+            }
+            if ((reaction || styleProof) && !await currentStyleSound()) {
+              release?.(); return failure('REVISION_CONFLICT', '原声或反应音效的实际素材版本已变化，未采纳。');
+            }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;

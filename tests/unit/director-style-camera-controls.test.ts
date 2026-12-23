@@ -4,7 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { DirectorIntentControls } from '../../src/renderer/shell/DirectorIntentControls';
 import { ProjectSchema } from '../../src/domain';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
+import { randomUUID } from 'node:crypto';
 
 it('uses the selected saved rule value rather than hand-entered inheritance, without exposing a candidate name before blind review', async () => {
   const base = buildProject(), shot = base.shots[0]!;
@@ -38,6 +39,65 @@ it('uses the selected saved rule value rather than hand-entered inheritance, wit
     await act(async () => { submit.click(); await pending; });
     expect(run).toHaveBeenCalledWith({ kind: 'style-camera-start', expectedRevision: 8, shotId: shot.id, timeMs: 500,
       inheritedZoom: 1.2, inheritedStyleId: 'author', exceptionZoom: 1.45 });
+    expect(host.textContent).toContain('盲看 1');
+    expect(host.textContent).not.toContain('作者规则');
+  } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('chooses a read-only approved scene reference and submits exact segment and authored reaction rule to the sound blind trial', async () => {
+  const base = buildProject(), shot = base.shots[0]!, lineId = randomUUID(), voiceId = randomUUID(), sfxId = randomUUID(), audioId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    directorStyles: [{ id: 'author', name: '作者规则', pace: 1, spacing: 1, cameraZoom: 1.2, reactionMs: 150,
+      intensity: 0.6, tailMs: 200, composition: 'wide' }],
+    assets: [...base.assets, { id: audioId, kind: 'audio', name: '反应声', relativePath: 'assets/sfx.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: [{ ...shot, dialogues: [{ id: lineId, speakerLayerId: IDS.layerChar, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+      subtitleStyleId: IDS.subtitle, text: '你先吃', startMs: 0, endMs: 1000, audioClipId: voiceId }],
+      audioClips: [{ id: voiceId, assetId: audioId, name: '原声', role: 'dialogue', startMs: 0, endMs: 800, offsetMs: 0, volume: 1 },
+        { id: sfxId, assetId: audioId, name: '咽口水', role: 'sfx', startMs: 1200, endMs: 1300, offsetMs: 0, volume: 1 }] }],
+  });
+  const locator = { sourceEpisodeId: 'previous', resourceRecordId: 'saved', shotId: randomUUID(), layerId: randomUUID(), eventId: randomUUID(),
+    startMs: 50, endMs: 350, token: 'a'.repeat(64) };
+  const scope = { projectRoot: '/episode.pandastage', projectId: project.id, openInstanceId: 7, revision: 8 };
+  const search = vi.fn(async ({ command }: { command: { action: string } }) => ({ ok: true, data: command.action === 'performance-context'
+    ? { links: [{ seriesId: 'series', episodeId: 'current', label: '本集' }] }
+    : { rows: [{ sourceEpisodeId: locator.sourceEpisodeId, projectId: randomUUID(), episodeLabel: '上一集', resourceRecordId: locator.resourceRecordId,
+      purpose: '礼让', reason: '保留宽镜', conditions: '先有对白', sourceRecordedAt: '2026-12-22T00:00:00Z', status: 'verified', scope: 'series',
+      source: { currentSavedAt: '2026-12-22T00:00:00Z', shotName: '饺子', actorName: '奶奶', layerName: '奶奶图层', characterId: IDS.character, actionName: '咽口水',
+        identities: [], expressionEventCount: 0, startMs: 50, endMs: 350, borrowOccurrence: locator,
+        context: { manualCameraAtStart: { zoom: 1, centerX: 960, centerY: 540 }, authoredAudio: [], occurrence: locator } } }],
+      nextOffset: null, sourceOffset: 0, nextSourceOffset: null } }));
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: search } });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  type Run = Parameters<Parameters<Parameters<typeof DirectorIntentControls>[0]['dispatch']>[0]>[0];
+  const run: Run = vi.fn(async () => ({ setId: 'group', candidates: [{ id: 'first', label: '盲看 1', changed: 0 }] }));
+  let pending: Promise<void> | undefined;
+  try {
+    await act(() => root.render(createElement(DirectorIntentControls, { shot: project.shots[0]!, characters: project.characters,
+      assets: project.assets, directorStyles: project.directorStyles, comparisonScope: scope, revision: 8, blocked: false,
+      dispatch: task => { pending = task(run); } })));
+    const label = (text: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!;
+    const select = async (name: string, value: string) => { const node = label(name).querySelector('select')!;
+      await act(async () => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
+    const fill = async (name: string, value: string) => { const node = label(name).querySelector('input')!;
+      await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
+    const click = async (text: string) => {
+      const node = [...host.querySelectorAll('button')].find(row => row.textContent === text)!;
+      await act(async () => { node.click(); await pending; });
+    };
+    await select('排练', 'style-sound');
+    await select('已保存反应节拍', 'author'); await select('反应所依据的对白录音', lineId); await select('局部反应声', sfxId);
+    await fill('局部戏段起点', '800'); await fill('局部戏段终点', '1600'); await fill('破例反应延迟', '500');
+    await fill('剧情用途、台词或理由', '礼让'); await click('查找获准旧作');
+    expect(host.textContent).toContain('保存记录 2026-12-22');
+    expect(host.textContent).not.toContain('借这段旧造型和动作拍回忆');
+    await click('选为本段风格对照');
+    await select('本次取舍', 'avoid-repeat'); await fill('本次与旧戏的区别', '延迟，不再突然特写');
+    await click('生成局部反应声盲比');
+    expect(run).toHaveBeenCalledWith({ kind: 'style-sound-start', expectedRevision: 8, shotId: shot.id, dialogueId: lineId, clipId: sfxId,
+      segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500,
+      comparison: { selection: { seriesId: 'series', resourceRecordId: locator.resourceRecordId, shotId: locator.shotId, layerId: locator.layerId,
+        eventId: locator.eventId, startMs: 50, endMs: 350 }, token: locator.token, relationship: 'avoid-repeat', note: '延迟，不再突然特写' } });
     expect(host.textContent).toContain('盲看 1');
     expect(host.textContent).not.toContain('作者规则');
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }

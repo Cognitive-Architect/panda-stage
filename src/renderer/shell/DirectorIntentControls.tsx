@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { z } from 'zod';
 import type { CharacterActionEvent, Project, Shot } from '../../domain/models';
-import { DirectorIntentLabels, type IntentInput } from '../../shared/director-intent-rehearsal-api';
+import { DirectorIntentLabels, type DirectorStyleComparison, type IntentInput } from '../../shared/director-intent-rehearsal-api';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { Button } from '../ui';
+import type { WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Variant = Extract<IntentInput['plan'], { kind: 'intent' }>['variants'][number];
@@ -15,17 +17,55 @@ type InputRow = { actionId: string; purpose: string; concealment: string; delay:
 const blank: InputRow = { actionId: '', purpose: '', concealment: '', delay: 0, reveal: 0, intensity: 1,
   microKind: 'keep', microEvent: '', propLayerId: '', propAssetId: '' };
 
-export function DirectorIntentControls({ shot, characters, assets, directorStyles, revision, blocked, dispatch }: {
-  shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; revision: number; blocked: boolean;
+type ReferenceChoice = { selection: DirectorStyleComparison['selection']; token: string; label: string };
+function DirectorStyleReference({ scope, choose }: { scope: WorkbenchPerformanceScope; choose(value?: ReferenceChoice): void }) {
+  const [links, setLinks] = useState<{ seriesId: string; episodeId: string; label: string }[]>();
+  const [index, setIndex] = useState(0);
+  const [error, setError] = useState('');
+  const { projectRoot, projectId, openInstanceId, revision } = scope;
+  useEffect(() => {
+    let active = true;
+    const command = { name: 'series.continuity', action: 'performance-context', seriesId: 'local', projectId } as const;
+    void window.pandaStage.project.seriesPerformance({ editor: { projectRoot, projectId, openInstanceId, revision }, command })
+      .then(response => {
+        if (!active) return;
+        if (response.ok) setLinks(response.data.links as NonNullable<typeof links>);
+        else setError(response.message);
+      }, failure => { if (active) setError(String(failure)); });
+    return () => { active = false; };
+  }, [projectRoot, projectId, openInstanceId, revision]);
+  const link = links?.[index];
+  return <>
+    {error && <p role="alert">{error}</p>}
+    {links?.length === 0 && <p>本工程未关联系列，只作本地风格试演。</p>}
+    {links && links.length > 1 && <label>对照系列<select value={index} onChange={event => { setIndex(Number(event.target.value)); choose(); }}>
+      {links.map((row, i) => <option key={row.seriesId} value={i}>{row.label}</option>)}</select></label>}
+    {link && <SeriesPerformanceSearchPanel key={link.seriesId + ':' + link.episodeId} editor={{ ...scope, episodeId: link.episodeId }}
+      seriesId={link.seriesId} episodeId={link.episodeId} permissionEpoch={0} onSourceInvalidated={() => choose()} onChooseReference={choose} />}
+  </>;
+}
+
+export function DirectorIntentControls({ shot, characters, assets, directorStyles, comparisonScope, revision, blocked, dispatch }: {
+  shot: Shot; characters: Project['characters']; assets: Project['assets']; directorStyles?: Project['directorStyles']; comparisonScope?: WorkbenchPerformanceScope; revision: number; blocked: boolean;
   dispatch: (task: (run: (action: Action) => Promise<Record<string, unknown>>) => Promise<void>) => void;
 }) {
   const [selectedEvent, setEvent] = useState('');
   const [dialogue, setDialogue] = useState('');
-  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera'>('intent');
+  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera' | 'style-sound'>('intent');
   const [cameraTime, setCameraTime] = useState('');
   const [inheritedZoom, setInheritedZoom] = useState('');
   const [inheritedStyleId, setInheritedStyleId] = useState('');
   const [exceptionZoom, setExceptionZoom] = useState('');
+  const [reactionClip, setReactionClip] = useState('');
+  const [reactionLine, setReactionLine] = useState('');
+  const [reactionStart, setReactionStart] = useState('');
+  const [reactionEnd, setReactionEnd] = useState('');
+  const [exceptionDelay, setExceptionDelay] = useState('');
+  const [reference, setReference] = useState<ReferenceChoice>();
+  const [relationship, setRelationship] = useState<'callback' | 'avoid-repeat'>('callback');
+  const [referenceNote, setReferenceNote] = useState('');
+  const [referenceChecked, setReferenceChecked] = useState(false);
+
   const [rows, setRows] = useState<Partial<Record<Reading, InputRow>>>({});
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
@@ -56,6 +96,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const isReady = !!event && !!actor && !!dialogue && (mode === 'wait' ? !!rowFor('suspicion').purpose.trim() :
     readings.every(reading => rowFor(reading).purpose.trim())) && (mode === 'intent' && !start && !end || !!start && !!end && Number(start) < Number(end));
   const styleCamera = mode === 'style-camera';
+  const styleSound = mode === 'style-sound', styleBlind = styleCamera || styleSound;
   const manualKeys = shot.camera?.mode === 'manual' && !shot.camera.overrides?.length && !shot.sharedSceneLink
     ? shot.camera.keys.filter(row => !row.dialogueAnchorId) : [];
   const pickedKey = manualKeys.find(row => String(row.timeMs) === cameraTime);
@@ -63,11 +104,17 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const zooms = [inheritedStyleId ? inheritedStyle?.cameraZoom ?? NaN : Number(inheritedZoom), Number(exceptionZoom)];
   const cameraReady = !!pickedKey && zooms.every(zoom => Number.isFinite(zoom) && zoom >= 0.01 && zoom <= 20 && zoom !== pickedKey.zoom)
     && zooms[0] !== zooms[1];
+  const soundReady = !!inheritedStyle && !!reactionLine && !!reactionClip && !!reactionStart.trim() && !!reactionEnd.trim() &&
+    Number.isSafeInteger(Number(reactionStart)) && Number.isSafeInteger(Number(reactionEnd)) &&
+    Number(reactionStart) >= 0 && Number(reactionStart) < Number(reactionEnd) && Number(reactionEnd) <= shot.durationMs &&
+    !!exceptionDelay.trim() && Number.isSafeInteger(Number(exceptionDelay)) && Number(exceptionDelay) >= 0 &&
+    Number(exceptionDelay) <= 3000 && Number(exceptionDelay) !== inheritedStyle.reactionMs && (!reference || !!referenceNote.trim());
+
   return <details><summary>导演意图试演与盲看</summary>
     {!choices ? <>
-      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : 'intent')}>
+      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : e.target.value === 'style-sound' ? 'style-sound' : 'intent')}>
         <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option>
-        <option value="style-camera">同一镜头：自由、继承、破例</option></select></label>
+        <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option></select></label>
       {styleCamera ? <>
         <label>手动机位关键帧<select value={cameraTime} onChange={e => setCameraTime(e.target.value)}>
           <option value="">选择不带对白锚点的关键帧</option>
@@ -88,6 +135,38 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0);
           setOpened(''); setRest();
         })}>生成机位盲比</Button>
+      </> : styleSound ? <>
+        <label>已保存反应节拍<select value={inheritedStyleId} onChange={event => setInheritedStyleId(event.target.value)}>
+          <option value="">选择本地导演规则</option>{directorStyles?.map(row => <option key={row.id} value={row.id}>{row.name} · {row.reactionMs} ms</option>)}
+        </select></label>
+        <label>反应所依据的对白录音<select value={reactionLine} onChange={event => setReactionLine(event.target.value)}>
+          <option value="">选择原声</option>{shot.dialogues.filter(row => row.audioClipId || row.voiceSplice).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
+        </select></label>
+        <label>局部反应声<select value={reactionClip} onChange={event => setReactionClip(event.target.value)}>
+          <option value="">选择已有独立音效</option>{shot.audioClips.filter(row => row.role === 'sfx' && !row.muted && row.volume > 0 &&
+            !shot.effectCues?.some(cue => cue.audioClipIds.includes(row.id) || cue.driver.kind === 'audio' && cue.driver.id === row.id))
+            .map(row => <option key={row.id} value={row.id}>{row.name} · {row.startMs} ms</option>)}
+        </select></label>
+        <label>局部戏段起点 (ms)<input type="number" min={0} value={reactionStart} onChange={event => setReactionStart(event.target.value)} /></label>
+        <label>局部戏段终点 (ms)<input type="number" min={0} max={shot.durationMs} value={reactionEnd} onChange={event => setReactionEnd(event.target.value)} /></label>
+        <label>破例反应延迟 (ms)<input type="number" min={0} max={3000} value={exceptionDelay} onChange={event => setExceptionDelay(event.target.value)} /></label>
+        {comparisonScope && <DirectorStyleReference scope={comparisonScope} choose={value => { setReference(value); setReferenceNote(''); }} />}
+        {reference ? <>
+          <p>选定原戏：{reference.label}</p><label>本次取舍<select value={relationship} onChange={event => setRelationship(event.target.value === 'avoid-repeat' ? 'avoid-repeat' : 'callback')}>
+            <option value="callback">有意回扣</option><option value="avoid-repeat">避免重复</option></select></label>
+          <label>本次与旧戏的区别<input maxLength={140} value={referenceNote} onChange={event => setReferenceNote(event.target.value)} /></label>
+          <Button variant="secondary" onClick={() => { setReference(undefined); setReferenceNote(''); }}>清除原戏对照</Button>
+        </> : <p>未选已认可原戏；只试本地明确规则，不认作近期相似戏核对。</p>}
+        <p>只借所选规则的反应延迟，从原声实际退出点移动一个已有音效，保持宽窄机位、原声和其他表演不动。</p>
+        <Button disabled={blocked || !soundReady} onClick={() => dispatch(async run => {
+          if (!inheritedStyle) return;
+          const data = await run({ kind: 'style-sound-start', expectedRevision: revision, shotId: shot.id, dialogueId: reactionLine, clipId: reactionClip,
+            segment: { startMs: Number(reactionStart), endMs: Number(reactionEnd) }, inheritedStyleId: inheritedStyle.id,
+            inheritedReactionMs: inheritedStyle.reactionMs, exceptionDelayMs: Number(exceptionDelay),
+            ...(reference && { comparison: { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() } }) });
+          setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0); setOpened(''); setRest();
+          setReferenceChecked(data.comparisonStatus === 'approved-scene-checked');
+        })}>生成局部反应声盲比</Button>
       </> : <>
       <label>固定录音<select value={dialogue} onChange={e => setDialogue(e.target.value)}>
         <option value="">选择已录制对白</option>{shot.dialogues.filter(row => row.audioClipId).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
@@ -147,8 +226,10 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
       })}>生成匿名候选</Button>
       </>}
     </> : <>
-      <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : styleCamera ?
+      <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : styleBlind ?
         '只隐藏版本名，保留原声和字幕。看完再写观察。' : '隐藏版本名、提示、字幕与声音。看完再写观察。'}</p>
+      {revealed && styleSound && <p>{referenceChecked && reference ? '已核对原戏 ' + reference.label + ' · ' +
+        (relationship === 'callback' ? '有意回扣' : '避免重复') + ' · ' + referenceNote : '本次只有本地反应节拍，未核对旧戏。'}</p>}
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}
       {choices.map(row => {
@@ -156,9 +237,9 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
         return <fieldset key={row.id}><legend>{revealed && row.blindLabel ? row.blindLabel + ' · ' + row.label : row.label}</legend>
           <Button disabled={blocked} onClick={() => dispatch(async run => {
             await run({ kind: 'preview', setId, candidateId: row.id, shotId: shot.id }); setOpened(row.id);
-          })}>{revealed ? '原速试听并复看' : styleCamera ? '原速盲看' : '原速静音盲看'}</Button>
+          })}>{revealed ? '原速试听并复看' : styleBlind ? '原速盲看' : '原速静音盲看'}</Button>
           {!revealed && opened === row.id && <>
-            <label>{styleCamera ? '观众先注意到了什么？' : '看出谁在装、何时露馅？'}<input maxLength={240} value={answer.saw}
+            <label>{styleBlind ? '观众先注意到了什么？' : '看出谁在装、何时露馅？'}<input maxLength={240} value={answer.saw}
               onChange={e => setNotes(old => ({ ...old, [row.id]: { ...answer, saw: e.target.value } }))} /></label>
             <label>哪里不清楚？<input maxLength={240} value={answer.unclear}
               onChange={e => setNotes(old => ({ ...old, [row.id]: { ...answer, unclear: e.target.value } }))} /></label>
@@ -181,7 +262,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
       {!revealed && <Button disabled={blocked || saved.length !== choices.length} onClick={() => dispatch(async run => {
         const data = await run({ kind: 'intent-reveal', setId, expectedRevision: revision });
         setChoices(data.candidates as Candidate[]); setUnavailable(data.unavailableWaitsMs as number[]); setRevealed(true);
-      })}>{styleCamera ? '揭示机位方案' : '揭示导演意图'}</Button>}
+      })}>{styleSound ? '揭示反应声方案' : styleCamera ? '揭示机位方案' : '揭示导演意图'}</Button>}
       {receipt && <p role="status">{receipt}</p>}
       <Button disabled={blocked} onClick={() => dispatch(async run => {
         await run({ kind: 'release', setId }); setChoices(undefined); setRest();

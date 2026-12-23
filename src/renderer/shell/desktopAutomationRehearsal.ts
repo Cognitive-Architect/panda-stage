@@ -21,7 +21,9 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { auditBoneLocation, matchesAuditNoteSource, readAuditAudioClock } from '../../domain/services/rehearsalObservationAudit';
 import { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
 import { planDirectorIntentTrials, silentIntentPreview } from '../../domain/services/DirectorIntentRehearsal';
-import type { IntentNote } from '../../shared/director-intent-rehearsal-api';
+import type { DirectorStyleReactionReceipt, IntentNote } from '../../shared/director-intent-rehearsal-api';
+import { assertShotEditable } from '../../domain/models/shotFinal';
+import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
 import type { MainRepairBudget, RepairScope } from '../../shared/rehearsal-repair-api';
@@ -117,7 +119,7 @@ type Set = {
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera'; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound'; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -1037,13 +1039,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return result({ setId: set.id, revision: set.revision, candidates, limitations });
     }
 
-    if (action.kind === 'intent-start' || action.kind === 'style-camera-start') {
+    if (action.kind === 'intent-start' || action.kind === 'style-camera-start' || action.kind === 'style-sound-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
       const base = editor.current.project;
-      const style = action.kind === 'style-camera-start';
+      const style = action.kind !== 'intent-start';
+      let styleReaction: DirectorStyleReactionReceipt | undefined;
       let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
       let styleGoal = '机位风格盲比';
-      if (style) {
+      if (action.kind === 'style-camera-start') {
         const shot = base.shots.find(row => row.id === action.shotId);
         const camera = shot?.camera;
         const key = camera?.keys.find(row => row.timeMs === action.timeMs);
@@ -1071,10 +1074,55 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         };
         draft = { trials: [{ title: '自由 · 保留原镜', project: base }, trial(authored ? `继承 · 已保存规则：${authored.name}`.slice(0, 120) : '继承 · 本次指定倍率', authored?.cameraZoom ?? action.inheritedZoom),
           trial('破例 · 本次指定倍率', action.exceptionZoom)], skipped: [] };
+      } else if (action.kind === 'style-sound-start') {
+        const shot = base.shots.find(row => row.id === action.shotId);
+        if (!shot || shot.sharedSceneLink) throw Error('请选择独立可编辑镜头。');
+        assertShotEditable(base, shot.id);
+        const line = shot.dialogues.find(row => row.id === action.dialogueId);
+        const clip = shot.audioClips.find(row => row.id === action.clipId);
+        const asset = base.assets.find(row => row.id === clip?.assetId);
+        const rule = base.directorStyles?.find(row => row.id === action.inheritedStyleId);
+        if (!rule || resolveDirectorStyle(base, rule.id) !== rule || rule.reactionMs !== action.inheritedReactionMs)
+          throw Error('已保存导演反应节拍已变化，请重新选定原规则。');
+        if (!line || !clip || clip.role !== 'sfx' || clip.muted || !clip.volume ||
+            asset?.kind !== 'audio' || asset.metadata?.status === 'error' || !asset.durationMs ||
+            clip.endMs <= clip.startMs || clip.offsetMs + clip.endMs - clip.startMs > asset.durationMs ||
+            shot.effectCues?.some(cue => cue.audioClipIds.includes(clip.id) || cue.driver.kind === 'audio' && cue.driver.id === clip.id) ||
+            shot.retainedBeyondDuration?.audioClips.some(row => row.id === clip.id) ||
+            shot.dialogues.some(row => row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id)))
+          throw Error('请选择允许独立移动的反应音效；原声、锁定关联和裁剪历史不改动。');
+        const voices = resolveDialogueVoiceParts(shot, line, id => base.assets.find(row => row.id === id));
+        const expected = line.voiceSplice?.clips.length ?? (line.audioClipId ? 1 : 0);
+        if (!expected || voices.length !== expected || voices.some(row => row.clip.muted || !row.clip.volume || !row.asset.durationMs))
+          throw Error('所选对白未完整绑定原声，不能推断录音结束点。');
+        const sourceExitMs = Math.max(...voices.map(row => row.endMs));
+        const segment = action.segment, duration = clip.endMs - clip.startMs;
+        const inherited = sourceExitMs + rule.reactionMs, exception = sourceExitMs + action.exceptionDelayMs;
+        const clocks = [clip.startMs, inherited, exception];
+        if (segment.endMs > shot.durationMs || sourceExitMs < segment.startMs || sourceExitMs >= segment.endMs ||
+            new Set(clocks).size !== 3 || clocks.some(time => time < segment.startMs || time + duration > segment.endMs))
+          throw Error('三版反应声必须各不相同且完整落在所选戏段内。');
+        const trial = (title: string, time: number) => {
+          const project = editor.edit(base, { name: 'audio.edit', shotId: shot.id, clipId: clip.id, edit: { kind: 'move', startMs: time } });
+          const desired = { ...shot, audioClips: shot.audioClips.map(row => row.id === clip.id ? { ...row, startMs: time, endMs: time + duration } : row) };
+          const changes = rehearsalChanges(base, project, [shot.id]);
+          if (!changes.length || stableReceiptJson(project.shots.find(row => row.id === shot.id)) !== stableReceiptJson(desired) ||
+              changes.some(row => stableReceiptJson(row.path.slice(0, 3)) !== stableReceiptJson([{ field: 'shots' }, { id: shot.id }, { field: 'audioClips' }])))
+            throw Error('无法只调整所选反应声，保留原版和其他声画。');
+          return { title, project };
+        };
+        styleReaction = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, sourceExitMs, segment,
+          inheritedStyleId: rule.id, inheritedReactionMs: rule.reactionMs, exceptionDelayMs: action.exceptionDelayMs,
+          ...(action.comparison && { comparison: action.comparison }) };
+        styleGoal = `局部反应声风格盲比 · 已保存规则 ${rule.id} / 反应 ${rule.reactionMs} ms · ${segment.startMs}–${segment.endMs} ms`;
+        draft = { trials: [{ title: '自由 · 保留原声', project: base },
+          trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), inherited),
+          trial('破例 · 本次指定反应节拍', exception)], skipped: [] };
       } else draft = planDirectorIntentTrials(base, action);
       const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
-          ...(style ? { mode: 'style-camera' as const } : {}), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
+          ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : 'style-camera' as const } : {}),
+          ...(styleReaction && { styleReaction }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
       const candidates = order.map(({ row }, index) => {
@@ -1082,7 +1130,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { id: item.id, label: '盲看 ' + String(index + 1), version: item.version, changed: 0 };
       });
       sets.set(set.id, set);
-      return result({ setId: set.id, revision: set.revision, candidates, blind: true, countUnavailable: draft.skipped.length });
+      return result({ setId: set.id, revision: set.revision, candidates, blind: true, countUnavailable: draft.skipped.length,
+        ...(styleReaction && { comparisonStatus: styleReaction.comparison ? 'requested-not-verified' : 'local-only' }) });
     }
 
     if (action.kind === 'casting-audition') {
@@ -2044,7 +2093,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (action.kind === 'intent-reveal') {
         if (action.expectedRevision !== set.revision || ![...set.candidates.values()].every(reviewed))
-          return { ok: false, code: 'INVALID_REQUEST', message: blind.mode === 'style-camera' ? '每个匿名候选都须先留下观察，再揭示。' : '每个匿名候选都须先记录看出谁在装、哪里不清楚，再揭示。' };
+          return { ok: false, code: 'INVALID_REQUEST', message: blind.mode ? '每个匿名候选都须先留下观察，再揭示。' : '每个匿名候选都须先记录看出谁在装、哪里不清楚，再揭示。' };
         blind.revealed = true;
         return result({ candidates: [...set.candidates.values()].map((row, index) => ({
           ...summary(row, set.base), blindLabel: '盲看 ' + String(index + 1), observation: blind.notes.get(row.id),
@@ -2054,15 +2103,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (action.auditLocation)
           return { ok: false, code: 'INVALID_REQUEST', message: '请先完成匿名盲看并揭示意图，再跳转到观察位置。' };
         const entry = set.candidates.get(action.candidateId);
-        const silent = blind.mode !== 'style-camera';
+        const silent = !blind.mode;
         if (!entry || action.shotId !== set.shotIds[0] || !editor.preview(silent ? silentIntentPreview(entry.project) : entry.project, action.shotId))
           return { ok: false, code: 'INVALID_REQUEST', message: '只可播放这个盲看集合内的候选。请先关闭其他预览。' };
         blind.viewed.set(entry.id, entry.version);
         return result({ status: 'previewed', candidateId: entry.id, version: entry.version, revision: set.revision,
           silent, subtitlesHidden: silent, artisticApproval: false });
       }
-      if (action.kind === 'retain' && blind.mode === 'style-camera')
-        return { ok: false, code: 'INVALID_REQUEST', message: '机位盲比不另存可绕过原评审的草稿；可直接写下理由后采纳。' };
+      if (action.kind === 'retain' && blind.mode)
+        return { ok: false, code: 'INVALID_REQUEST', message: '风格盲比不另存可绕过原评审的草稿；可直接写下理由后采纳。' };
       if (action.kind === 'confirm' || action.kind === 'retain') {
         const entry = set.candidates.get(action.candidateId);
         if (!entry || !reviewed(entry) || (action.kind === 'confirm' && !action.directorNote))
@@ -2221,7 +2270,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(set.liveComicCue ? { liveComicCue: true } : {}),
         ...(comic && { comicChoiceHistory: comic }),
         ...(beforeConfirmation && set.comicLiveArtwork?.has(candidate.id) && { comicLiveArtwork: set.comicLiveArtwork.get(candidate.id) }),
-        ...(set.repair || set.repairReadOnly || set.intent?.mode === 'style-camera' ? { repairReadOnly: true } : {}),
+        ...(set.intent?.styleReaction && { styleReaction: set.intent.styleReaction }),
+        ...(set.repair || set.repairReadOnly || set.intent?.mode ? { repairReadOnly: true } : {}),
       });
     };
     // A grip proof is tied to the exact native actor and prop geometry.

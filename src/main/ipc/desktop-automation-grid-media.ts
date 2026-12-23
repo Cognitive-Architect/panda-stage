@@ -28,6 +28,11 @@ export async function pinGridMedia(root: string, project: Project, shotIds: read
     ids.add(axis.originalAssetId);
     for (const id of axis.values) ids.add(id);
   }
+  return pinProjectMedia(root, project, ids, unresolved);
+}
+
+/** Shared exact managed-byte check for explicitly scoped rehearsal media. */
+export async function pinProjectMedia(root: string, project: Project, ids: ReadonlySet<string>, unresolved = 0): Promise<GridMediaPin> {
   // A very large/unknown closure may still be rehearsed, but does not get
   // an exact reconstruction claim. Do not silently certify a partial hash.
   if (ids.size > 256) return { rows: [], unresolved, truncated: true };

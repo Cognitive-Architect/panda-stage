@@ -1,11 +1,15 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { ProjectService } from '../../src/main/services/ProjectService';
 import { expect, it } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { saveDirectorStyle } from '../../src/domain/scene/director-style-pass';
-import { buildProject } from '../unit/domain/testProject';
+import { buildProject, IDS } from '../unit/domain/testProject';
 
 it.each([false, true])('blind compares a single native camera setting using authored rule=%s, then adopts or undoes it without changing the script', (authored) => {
   const fixture = buildProject();
@@ -95,4 +99,83 @@ it.each([false, true])('blind compares a single native camera setting using auth
   } finally {
     editor.clear();
   }
+});
+
+it('blind compares one reaction sound within an explicit segment without changing the camera or recorded dialogue', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-style-sound-'));
+  const root = path.join(folder, 'dining.pandastage'), projects = new ProjectService();
+  try {
+    const created = await projects.create(root, { name: '不突然特写' });
+    const fixture = buildProject(), shot = fixture.shots[0]!;
+    const voiceId = randomUUID(), sfxId = randomUUID(), voiceAsset = randomUUID(), soundAsset = randomUUID(), lineId = randomUUID();
+    const wave = Buffer.alloc(44 + 16000);
+    wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(8000, 24); wave.writeUInt32LE(16000, 28); wave.writeUInt16LE(2, 32);
+    wave.writeUInt16LE(16, 34); wave.write('data', 36); wave.writeUInt32LE(16000, 40); wave.writeInt16LE(1234, 44);
+    const hash = createHash('sha256').update(wave).digest('hex');
+    await writeFile(path.join(root, 'assets/voice.wav'), wave);
+    await writeFile(path.join(root, 'assets/swallow.wav'), wave);
+    const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+    const images = await Promise.all(fixture.assets.map(async asset => {
+      const relativePath = 'assets/' + asset.relativePath;
+      await writeFile(path.join(root, relativePath), png);
+      return { ...asset, relativePath, sha256: createHash('sha256').update(png).digest('hex') };
+    }));
+    const rule = { id: 'restraint-reaction', name: '克制的迟到反应', pace: 1, spacing: 1, cameraZoom: 1, reactionMs: 150, intensity: 0.6, tailMs: 200, composition: 'wide' };
+    const sound = { id: sfxId, assetId: soundAsset, name: '咽口水', role: 'sfx', startMs: 1200, endMs: 1300, offsetMs: 20, volume: 0.75 };
+    const camera = { mode: 'manual', keys: [{ timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }] };
+    const project = ProjectSchema.parse({ ...fixture, id: created.project.id, directorStyles: [rule],
+      assets: [...images, { id: voiceAsset, kind: 'audio', name: '录音', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000, sha256: hash },
+        { id: soundAsset, kind: 'audio', name: '反应声', relativePath: 'assets/swallow.wav', mimeType: 'audio/wav', durationMs: 1000, sha256: hash }],
+      shots: [{ ...shot, camera, dialogues: [{ id: lineId, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, text: '你先吃', startMs: 0, endMs: 1000, audioClipId: voiceId }],
+        audioClips: [{ id: voiceId, assetId: voiceAsset, name: '原声', role: 'dialogue', startMs: 0, endMs: 800, offsetMs: 0, volume: 1 }, sound] }],
+    });
+    await projects.save(root, project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const original = editor.getSnapshot()!, session = { sessionId: randomUUID(), projectId: project.id, instanceId: editor.getProjectInstanceId() };
+    let preview: Project | undefined;
+    const run = (action: object, context: Record<string, unknown> = {}) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      ...context, appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId: session.sessionId,
+      command: DesktopAutomationSocketCommandSchema.parse({ name: 'rehearsal', session, action }),
+    }), value => { preview = value; return true; });
+    const start = { kind: 'style-sound-start', expectedRevision: original.revision, shotId: shot.id, dialogueId: lineId, clipId: sfxId,
+      segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: rule.id, inheritedReactionMs: 150, exceptionDelayMs: 500 };
+    expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'rehearsal', session, action: start }).success).toBe(true);
+    expect(run({ ...start, inheritedReactionMs: 151 })).toMatchObject({ ok: false });
+    expect(run({ ...start, segment: { startMs: 1100, endMs: 1600 } })).toMatchObject({ ok: false });
+    expect(run({ ...start, clipId: voiceId })).toMatchObject({ ok: false });
+    const started = run(start);
+    if (!started.ok) throw Error(started.message);
+    const { setId } = started.data, candidates = started.data.candidates as { id: string; label: string }[];
+    expect(candidates.map(row => row.label)).toEqual(['盲看 1', '盲看 2', '盲看 3']);
+    expect(run({ kind: 'intent-reveal', setId, expectedRevision: original.revision })).toMatchObject({ ok: false });
+    const starts: number[] = [];
+    for (const { id } of candidates) {
+      expect(run({ kind: 'preview', setId, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true, data: { silent: false, artisticApproval: false } });
+      const viewed = preview!.shots[0]!, moved = viewed.audioClips.find(clip => clip.id === sfxId)!;
+      starts.push(moved.startMs);
+      expect({ ...moved, startMs: sound.startMs, endMs: sound.endMs }).toEqual(sound);
+      expect({ ...viewed, audioClips: original.project.shots[0]!.audioClips }).toEqual(original.project.shots[0]);
+      expect(run({ kind: 'intent-note', setId, candidateId: id, expectedRevision: original.revision, saw: '先听到咽口水', unclear: '是不是饿了' })).toMatchObject({ ok: true });
+    }
+    expect(starts.sort((a,b) => a-b)).toEqual([950, 1200, 1300]); // anchor is recording end=800, not subtitle end=1000
+    const reveal = run({ kind: 'intent-reveal', setId, expectedRevision: original.revision });
+    if (!reveal.ok) throw Error(reveal.message);
+    const selected = (reveal.data.candidates as typeof candidates).find(row => row.label.startsWith('继承'))!;
+    expect(run({ kind: 'confirm', setId, candidateId: selected.id, expectedRevision: original.revision })).toMatchObject({ ok: false });
+    const confirm = { kind: 'confirm', setId, candidateId: selected.id, expectedRevision: original.revision, directorNote: '保留宽机位，用局部反应声' };
+    const prepared = run(confirm, { prepareRehearsalConfirmation: true });
+    expect(prepared).toMatchObject({ ok: true, data: { status: 'confirmation-draft-ready', retainedDraft: { repairReadOnly: true,
+      styleReaction: { shotId: shot.id, dialogueId: lineId, clipId: sfxId, sourceExitMs: 800, segment: start.segment, inheritedStyleId: rule.id, inheritedReactionMs: 150, exceptionDelayMs: 500 } } } });
+    expect(run(confirm)).toMatchObject({ ok: true, data: { changed: true } });
+    const adopted = editor.getSnapshot()!.project;
+    expect(adopted.shots[0]!.audioClips.find(clip => clip.id === sfxId)).toMatchObject({ startMs: 950, endMs: 1050 });
+    expect(adopted.directorStyles).toEqual(original.project.directorStyles);
+    const saved = await projects.save(root, adopted);
+    expect((await projects.openReadOnly(root)).project).toEqual(saved.project);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(original.project);
+  } finally { editor.clear(); await rm(folder, { recursive: true, force: true }); }
 });

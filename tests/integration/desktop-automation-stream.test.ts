@@ -13,12 +13,15 @@ import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLay
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
-import { ProjectSchema, CharacterNodeMotionService, CharacterBoneService } from '../../src/domain';
+import { applyActionRecipe, ProjectSchema, saveActionRecipe, CharacterNodeMotionService, CharacterBoneService } from '../../src/domain';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
+import type { DesktopSeriesCommand, SeriesPerformanceSearchRow } from '../../src/shared/desktop-automation-series-api';
+import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { DESKTOP_AUTOMATION_PROTOCOL, DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -142,7 +145,8 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
 
 async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | Promise<DesktopAutomationResult> | undefined,
   exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true,
-  readLiveProjectSnapshot?: Parameters<typeof startDesktopAutomation>[0]['readLiveProjectSnapshot']) {
+  readLiveProjectSnapshot?: Parameters<typeof startDesktopAutomation>[0]['readLiveProjectSnapshot'],
+  seriesContinuity?: Parameters<typeof startDesktopAutomation>[0]['seriesContinuity']) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -153,7 +157,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
       { sender, senderFrame }, { requestId: request.requestId, result }));
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot,
+    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   const rehearsal = (command: unknown) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame }, command);
@@ -1572,4 +1576,121 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     await gui({ kind: 'release', setId });
     client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
   }
+}, 30000);
+
+it('checks a selected approved saved scene before audible style comparison and rechecks withdrawal before adoption', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-style-comparison-'));
+  const projects = new ProjectService(), sourceRoot = path.join(dir, 'old.pandastage'), root = path.join(dir, 'new.pandastage');
+  const old = await projects.create(sourceRoot, { name: '旧戏' }), created = await projects.create(root, { name: '新戏' });
+  const image = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>';
+  const sha256 = createHash('sha256').update(image).digest('hex');
+  const fixture = graphicFaceProject(), actor = fixture.characters[0]!;
+  if (actor.mode !== 'single-image') throw Error('Expected single-image fixture');
+  const actionId = randomUUID(), stepId = randomUUID();
+  const sourceModel = ProjectSchema.parse({ ...fixture, id: old.project.id,
+    characters: [{ ...actor, actions: [{ id: actionId, name: '指门', animationId: FACE_GRAPHIC_ID, placement: { offsetX: 0, offsetY: 0, scale: 1 } }] }, ...fixture.characters.slice(1)],
+    assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + path.basename(asset.relativePath), sha256 })),
+    animations: fixture.animations.map(animation => 'kind' in animation && animation.kind === 'fla-graphic'
+      ? { ...animation, frames: animation.frames.map(frame => ({ ...frame, sha256 })) } : animation) });
+  const recipe = saveActionRecipe(sourceModel, { name: '原戏动作', steps: [{ id: stepId, kind: 'action', offsetMs: 0, durationMs: 500 }] });
+  const originalScene = applyActionRecipe(recipe, recipe.actionRecipes![0]!.id,
+    { shotId: IDS.shot, layerId: IDS.layerChar, startMs: 0 }, { [stepId]: actionId });
+  const event = originalScene.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!;
+  await projects.save(sourceRoot, originalScene);
+  for (const asset of originalScene.assets) await writeFile(path.join(sourceRoot, asset.relativePath), image);
+  const oldBytes = await readFile(path.join(sourceRoot, 'project.json'));
+  const base = buildProject(), shot = base.shots[0]!, voiceId = randomUUID(), clipId = randomUUID(), lineId = randomUUID(), voiceAssetId = randomUUID(), assetId = randomUUID();
+  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(base.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), png);
+    return { ...asset, relativePath, sha256: createHash('sha256').update(png).digest('hex') };
+  }));
+  const wave = Buffer.alloc(44 + 16000);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(8000, 24); wave.writeUInt32LE(16000, 28); wave.writeUInt16LE(2, 32);
+  wave.writeUInt16LE(16, 34); wave.write('data', 36); wave.writeUInt32LE(16000, 40); wave.writeInt16LE(1234, 44);
+  const voiceFile = path.join(root, 'assets/voice.wav'), reactionFile = path.join(root, 'assets/reaction.wav');
+  await writeFile(voiceFile, wave); await writeFile(reactionFile, wave);
+  const project = ProjectSchema.parse({ ...base, id: created.project.id,
+    directorStyles: [{ id: 'author', name: '克制', pace: 1, spacing: 1, cameraZoom: 1, reactionMs: 150, intensity: 0.6, tailMs: 200, composition: 'wide' }],
+    assets: [...assets, { id: voiceAssetId, kind: 'audio', name: '固定原声', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav', durationMs: 1000, sha256: createHash('sha256').update(wave).digest('hex') },
+      { id: assetId, kind: 'audio', name: '独立反应测试', relativePath: 'assets/reaction.wav',
+      mimeType: 'audio/wav', durationMs: 1000, sha256: createHash('sha256').update(wave).digest('hex') }],
+    shots: [{ ...shot, dialogues: [{ id: lineId, speakerLayerId: IDS.layerChar, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+      subtitleStyleId: IDS.subtitle, text: '你先吃', startMs: 0, endMs: 1000, audioClipId: voiceId }],
+      audioClips: [{ id: voiceId, assetId: voiceAssetId, name: '对白', role: 'dialogue', startMs: 0, endMs: 800, offsetMs: 0, volume: 1 },
+        { id: clipId, assetId, name: '咽口水', role: 'sfx', startMs: 1200, endMs: 1300, offsetMs: 0, volume: 1 }] }],
+  });
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const before = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const series = createDesktopAutomationSeries({ userData: path.join(dir, 'series-app') });
+  type Spec = DesktopSeriesCommand extends infer C ? C extends DesktopSeriesCommand ? Omit<C, 'name' | 'seriesId'> : never : never;
+  const data = async (command: Spec) => {
+    const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+  const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+  await data({ action: 'link-episode', episode: { episodeId: 'old', projectRoot: sourceRoot, projectId: old.project.id, productionOrder: 1, label: '旧戏', story: { start: 0, end: 1000 } } });
+  await data({ action: 'link-episode', episode: { episodeId: 'new', projectRoot: root, projectId: project.id, productionOrder: 2, label: '新戏', story: { start: 1000, end: 2000 } } });
+  await data({ action: 'save-resource', resource: { id: 'approved-scene', episodeId: 'old', resourceId: actionId, kind: 'character-action',
+    status: 'unused-candidate', recordedBy: 'Editor', suitability: '礼让', selection } });
+  const proof = await data({ action: 'review-performance', resourceRecordId: 'approved-scene' });
+  await data({ action: 'approve-resource', resourceRecordId: 'approved-scene',
+    expectedDefinitionHash: String(proof.definitionHash), expectedPerformanceHash: String(proof.performanceHash),
+    expectedSceneContextHash: String(proof.sceneContextHash),
+    approval: { scope: { kind: 'series' }, director: 'Director', note: '不要突然特写', performance: { ...selection,
+      reasonAuthor: 'Director', conditions: '原声', purpose: '礼让', usage: 'example' } } });
+  const found = await data({ action: 'search-performances', episodeId: 'new', terms: ['礼让'] });
+  const occurrence = (found.rows as SeriesPerformanceSearchRow[])[0]?.source?.context?.occurrence;
+  expect(occurrence).toBeDefined();
+  const comparison = { selection: { seriesId: 'series', resourceRecordId: 'approved-scene', ...selection }, token: occurrence!.token,
+    relationship: 'avoid-repeat', note: '保持机位，不重复原动作' };
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, target => target === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null, series);
+  const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session: { sessionId: wire.sessionId, projectId: project.id, instanceId }, action });
+  const start = { kind: 'style-sound-start', expectedRevision: before.revision, shotId: shot.id, clipId, dialogueId: lineId,
+    segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500, comparison };
+  try {
+    expect(await gui({ ...start, comparison: { ...comparison, token: '0'.repeat(64) } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await rm(voiceFile);
+    const { comparison: _reference, ...localStart } = start;
+    void _reference;
+    expect(await gui(localStart)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('实际素材版本') });
+    await writeFile(voiceFile, wave);
+    const begun = await gui(start);
+    expect(begun).toMatchObject({ ok: true, data: { comparisonStatus: 'approved-scene-checked', soundMediaEvidence: 'actual-file-digests' } });
+    if (!begun.ok) throw Error(begun.message);
+    const candidates = begun.data.candidates as { id: string; label: string }[], setId = begun.data.setId;
+    for (const { id } of candidates) {
+      expect(await gui({ kind: 'preview', setId, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true, data: { silent: false } });
+      expect(await gui({ kind: 'intent-note', setId, candidateId: id, expectedRevision: before.revision, saw: '声画', unclear: '不清楚人物' })).toMatchObject({ ok: true });
+    }
+    const reveal = await gui({ kind: 'intent-reveal', setId, expectedRevision: before.revision });
+    if (!reveal.ok) throw Error(reveal.message);
+    const candidate = (reveal.data.candidates as typeof candidates).find(row => row.label.startsWith('继承'))!;
+    const confirm = { kind: 'confirm', setId, candidateId: candidate.id, expectedRevision: before.revision, directorNote: '不突然特写' };
+    const changedWave = Buffer.from(wave); changedWave.writeInt16LE(-1234, 44);
+    await writeFile(reactionFile, changedWave);
+    expect(await gui({ ...confirm, acceptPartialMedia: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('实际素材版本') });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await writeFile(reactionFile, wave);
+    await data({ action: 'withdraw-approval', resourceRecordId: 'approved-scene', approvalScope: { kind: 'series' }, performanceUsage: 'example' });
+    expect(await gui(confirm)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('对照的原戏') });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(await readFile(path.join(sourceRoot, 'project.json'))).toEqual(oldBytes);
+    await gui({ kind: 'release', setId });
+  } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 30000);
