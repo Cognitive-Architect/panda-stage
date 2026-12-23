@@ -1658,38 +1658,71 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const decisions = new Map<string, { status: string; against?: string; distancePx?: number; offsetDifferenceMs?: number }>();
       const recommendations: { id: string; label: string; version: number; direction?: string; error?: number; reason: string }[] = [];
       const diverse = ranking?.diversity;
+      let diversityStatus: 'full-slate' | 'measured-exhausted' | 'search-budget-exhausted' | 'incomplete-evidence' | undefined;
       if (diverse) {
-        // Retain only mutually separated measured directions. Never fill a
-        // requested slate with renamed or unmeasured alternatives.
-        const chosen: typeof ranked = [];
-        for (const entry of ranked) {
-          const { row, version, score, error } = entry;
-          if (!row.direction) { decisions.set(row.id, { status: 'direction-not-declared' }); continue; }
-          if (directions.has(row.direction)) {
-            decisions.set(row.id, { status: 'same-direction', against: chosen.find(item => item.row.direction === row.direction)?.row.id });
-            continue;
+        // Pairwise measured separation is a hard constraint, distinct labels
+        // alone are not evidence. Keep each candidate available for review.
+        type Entry = typeof ranked[number];
+        const near = (entry: Entry, prior: Entry) => {
+          const score = entry.score, previous = prior.score;
+          if (score?.geometry.status !== 'checked' || previous?.geometry.status !== 'checked') return;
+          const distancePx = Math.hypot(score.geometry.point.x - previous.geometry.point.x, score.geometry.point.y - previous.geometry.point.y);
+          const offsetDifferenceMs = score.sound?.status === 'checked' && previous.sound?.status === 'checked'
+            ? Math.abs(score.sound.actualOffsetMs - previous.sound.actualOffsetMs) : undefined;
+          return distancePx < diverse.minimumDistancePx &&
+            !(diverse.minimumOffsetMs !== undefined && offsetDifferenceMs !== undefined && offsetDifferenceMs >= diverse.minimumOffsetMs)
+            ? { against: prior.row.id, distancePx, ...(offsetDifferenceMs !== undefined && { offsetDifferenceMs }) } : undefined;
+        };
+        const eligible = ranked.filter(entry => entry.row.direction && entry.score?.geometry.status === 'checked');
+        const compatible = eligible.map((entry, i) => eligible.map((other, j) =>
+          i !== j && entry.row.direction !== other.row.direction && !near(entry, other)));
+        // Prefer a full legal slate over a locally better single candidate.
+        // Sorted indices preserve target-error order. Greedy is a cheap seed;
+        // bounded deterministic branch-and-bound repairs its near-neighbor trap.
+        let best: number[] = [];
+        for (let i = 0; i < eligible.length && best.length < limit; i++) {
+          if (best.every(j => compatible[j]![i])) best.push(i);
+        }
+        let searchNodes = 0, searchBudgetExhausted = false;
+        const search = (prefix: number[], remaining: number[]): void => {
+          if (best.length >= limit || searchBudgetExhausted) return;
+          if (++searchNodes > 20_000) { searchBudgetExhausted = true; return; }
+          if (prefix.length > best.length) best = prefix;
+          if (best.length >= limit) return;
+          // Distinct remaining direction count is an upper bound, not a
+          // claim that all those directions are mutually compatible.
+          if (prefix.length + new Set(remaining.map(i => eligible[i]!.row.direction)).size <= best.length) return;
+          for (let at = 0; at < remaining.length; at++) {
+            const next = remaining[at]!;
+            search([...prefix, next], remaining.slice(at + 1).filter(i => compatible[next]![i]));
+            if (best.length >= limit || searchBudgetExhausted) return;
           }
-          if (score?.geometry.status !== 'checked') { decisions.set(row.id, { status: 'insufficient-evidence' }); continue; }
-          let near: { against: string; distancePx: number; offsetDifferenceMs?: number } | undefined;
-          for (const prior of chosen) {
-            const previous = prior.score!;
-            if (previous.geometry.status !== 'checked') continue;
-            const distancePx = Math.hypot(score.geometry.point.x - previous.geometry.point.x, score.geometry.point.y - previous.geometry.point.y);
-            const offsetDifferenceMs = score.sound?.status === 'checked' && previous.sound?.status === 'checked'
-              ? Math.abs(score.sound.actualOffsetMs - previous.sound.actualOffsetMs) : undefined;
-            if (distancePx < diverse.minimumDistancePx &&
-                !(diverse.minimumOffsetMs !== undefined && offsetDifferenceMs !== undefined && offsetDifferenceMs >= diverse.minimumOffsetMs)) {
-              near = { against: prior.row.id, distancePx, ...(offsetDifferenceMs !== undefined && { offsetDifferenceMs }) };
-              break;
-            }
-          }
-          if (near) { decisions.set(row.id, { status: 'near-measured-direction', ...near }); continue; }
-          if (chosen.length >= limit) { decisions.set(row.id, { status: 'slate-full' }); continue; }
-          directions.add(row.direction); chosen.push(entry);
+        };
+        if (best.length < limit) search([], eligible.map((_, index) => index));
+        const chosen = best.map(i => eligible[i]!);
+        const selected = new Set(chosen.map(entry => entry.row.id));
+        for (const entry of chosen) {
+          const { row, version, error } = entry;
+          directions.add(row.direction!);
           decisions.set(row.id, { status: 'selected' });
           recommendations.push({ id: row.id, label: row.label, version, direction: row.direction, error,
             reason: 'measured-distinct-direction' });
         }
+        for (const entry of ranked) {
+          const { row, score } = entry;
+          if (selected.has(row.id)) continue;
+          if (!row.direction) { decisions.set(row.id, { status: 'direction-not-declared' }); continue; }
+          if (score?.geometry.status !== 'checked') { decisions.set(row.id, { status: 'insufficient-evidence' }); continue; }
+          const same = chosen.find(item => item.row.direction === row.direction);
+          if (same) { decisions.set(row.id, { status: 'same-direction', against: same.row.id }); continue; }
+          const similar = chosen.map(prior => near(entry, prior)).find(Boolean);
+          if (similar) { decisions.set(row.id, { status: 'near-measured-direction', ...similar }); continue; }
+          decisions.set(row.id, { status: chosen.length >= limit ? 'slate-full' : 'search-not-selected' });
+        }
+        const incomplete = remainingIds.length > 0 || unavailable > 0 ||
+          scoped.some(row => row.status === 'pending') || evidence.some(row => row.status === 'insufficient-evidence');
+        diversityStatus = chosen.length >= limit ? 'full-slate' : searchBudgetExhausted ? 'search-budget-exhausted' :
+          incomplete ? 'incomplete-evidence' : 'measured-exhausted';
       } else {
         const tiers = contactSound ? [0, 1, 2] : [0];
         for (const tier of tiers) {
@@ -1732,7 +1765,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             provisional: remainingIds.length > 0 || scoped.some(row => row.status === 'pending') } }),
           ...(screening && { screening, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
             ...(diverse && { diversity: { ...diverse, selectedDirections: directions.size, requestedDirections: limit,
-              missingDirections: Math.max(0, limit - directions.size), basis: 'measured-point-and-optional-authored-clock', algorithm: 'greedy-target-error' } }) }),
+              unfilledSlots: Math.max(0, limit - directions.size),
+              ...(diversityStatus === 'full-slate' || diversityStatus === 'measured-exhausted'
+                ? { missingDirections: Math.max(0, limit - directions.size) } : {}),
+              status: diversityStatus, basis: 'measured-point-and-optional-authored-clock', algorithm: 'bounded-target-error-combinations' } }) }),
           notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }),
         ...(contactSound && { timing: { basis: 'authored-clock', soundReview: 'not-listened', shotId: contactSound.shotId,
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
