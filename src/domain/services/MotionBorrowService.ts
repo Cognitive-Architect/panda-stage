@@ -1,6 +1,7 @@
 import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
-import type { AnimationTrack, NumericKeyframe } from '../models/animationCore';
+import type { AnimationTrack, AnimationKey as NumericKeyframe } from '../models/animationCore';
+import { evaluateAnimationTrackAtTime, insertAnimationTrackSample } from '../evaluate-animation-core';
 import type { Layer } from '../models';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../timeline/frame-grid';
 
@@ -56,21 +57,7 @@ function findLayerTrack(layer: Layer, property: PositionProperty): AnimationTrac
 
 function sampleNumericTrack(track: AnimationTrack | undefined, timeMs: number): number {
   if (!track || track.property === 'appearance.visible' || track.keys.length === 0) return 0;
-  const keys = track.keys as readonly NumericKeyframe[];
-  const first = keys[0]!;
-  if (timeMs <= first.timeMs) return first.value;
-  const last = keys[keys.length - 1]!;
-  if (timeMs >= last.timeMs) return last.value;
-  for (let i = 0; i < keys.length - 1; i++) {
-    const a = keys[i]!;
-    const b = keys[i + 1]!;
-    if (timeMs >= a.timeMs && timeMs <= b.timeMs) {
-      if (a.interpolationToNext === 'step' || b.timeMs === a.timeMs) return a.value;
-      const ratio = (timeMs - a.timeMs) / (b.timeMs - a.timeMs);
-      return a.value + (b.value - a.value) * ratio;
-    }
-  }
-  return last.value;
+  return evaluateAnimationTrackAtTime(track, timeMs);
 }
 
 function upsertPositionTrack(
@@ -117,8 +104,16 @@ function extractSourceMotionSamples(sourceLayer: Layer, range?: { startMs: numbe
   const originTimeMs = times[0]!;
   const originX = sampleNumericTrack(xTrack, originTimeMs);
   const originY = sampleNumericTrack(yTrack, originTimeMs);
-  const xKeys = (xTrack?.keys as readonly NumericKeyframe[] | undefined) ?? [];
-  const yKeys = (yTrack?.keys as readonly NumericKeyframe[] | undefined) ?? [];
+  const align = (track?: AnimationTrack) => {
+    let keys = [...(track?.keys ?? [])];
+    if (!keys.length) return keys;
+    for (const time of times) {
+      if (time >= keys[0]!.timeMs) keys = insertAnimationTrackSample(keys, time);
+    }
+    return keys;
+  };
+  const xKeys = align(xTrack);
+  const yKeys = align(yTrack);
   return times.map(timeMs => {
     const xk = xKeys.find(k => k.timeMs === timeMs);
     const yk = yKeys.find(k => k.timeMs === timeMs);
