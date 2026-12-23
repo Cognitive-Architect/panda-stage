@@ -636,7 +636,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const handRepair = variant.operations.find(op => op.name === 'character.part.instance.edit' && op.edit.kind === 'attachment-key' &&
       op.edit.mode === 'source' && op.edit.assemblyRepair);
     if (handRepair && !set.assemblyHandRepair) throw Error('场记回填只能使用独立候选，不能混入其他排练操作。');
-    if (!set.liveComicCue && variant.operations.some(operation => operation.name === 'shot.comic-cue'))
+    if (!set.liveComicCue && variant.operations.some(operation => operation.name === 'shot.comic-cue' ||
+      operation.name === 'shot.artwork-return' && operation.input.comicChoice))
       throw new Error('喜剧节拍请从当前镜头另开现场排练。');
     const explicitArtwork = set.batch || set.explicitBatchArtwork;
     if (explicitArtwork && variant.operations.some(operation => operation.name === 'shot.artwork-return' && !isExplicitBatchArtwork(operation))) {
@@ -949,9 +950,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (new Set(action.shotIds).size !== action.shotIds.length || action.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'Declare existing unique Shots.' };
       }
-      const comicCue = action.variants.some(variant => variant.operations.some(op => op.name === 'shot.comic-cue'));
+      const comicArtwork = (op: Variant['operations'][number]) => op.name === 'shot.artwork-return' && !!op.input.comicChoice;
+      const comicCue = action.variants.some(variant => variant.operations.some(op => op.name === 'shot.comic-cue' || comicArtwork(op)));
       if (comicCue && (action.shotIds.length !== 1 || action.variants.some(variant =>
-          variant.operations.length !== 1 || variant.operations[0]?.name !== 'shot.comic-cue')))
+          variant.operations.length !== 1 || !variant.operations[0] ||
+          variant.operations[0].name !== 'shot.comic-cue' && !comicArtwork(variant.operations[0]) ||
+          !('shotId' in variant.operations[0]) || variant.operations[0].shotId !== action.shotIds[0])))
         return { ok: false, code: 'INVALID_REQUEST', message: '同组喜剧节拍只比较同一镜头的独立完整演法。' };
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,

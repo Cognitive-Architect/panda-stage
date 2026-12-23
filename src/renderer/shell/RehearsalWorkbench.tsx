@@ -1,3 +1,4 @@
+import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
 import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
@@ -936,6 +937,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       </div>}
     </section>
     {impactEntry && <ImpactReworkControls entry={impactEntry} visible={visible} onPreview={onImpactPreview} />}
+    {session && currentProject?.id === projectId && <ComicArtworkChoiceControls key={shot.id} project={currentProject} shot={shot}
+      revision={revision} blocked={pending || !visible} dispatch={task => handle(task)} release={async setId => {
+        const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+        if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+      }} />}
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
