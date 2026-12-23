@@ -372,3 +372,59 @@ it('selects one offered saved audition without touching the sibling cut or submi
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('opens only the verified pending sample’s original saved occurrence and clears the locator on a changed or missing result', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const [{ DEFAULT_EXPORT_OUTPUT_CONFIGURATION }, { QueueReceiptSchema }] = await Promise.all([
+    import('../../src/shared/export-output-profile'), import('../../src/shared/export-queue'),
+  ]);
+  const batchId = crypto.randomUUID(), projectId = crypto.randomUUID(), sequenceId = crypto.randomUUID(),
+    occurrenceId = crypto.randomUUID(), shotId = crypto.randomUUID(), sampleTakeId = crypto.randomUUID();
+  const rootPath = 'D:/第一集.pandastage';
+  const savedAt = '2026-12-20T00:00:00.000Z';
+  const sample = { occurrenceId, takeId: sampleTakeId, shotId, takeName: '候选三', reason: '落点待定', status: 'unresolved' as const };
+  const row = QueueReceiptSchema.parse({
+    jobId: crypto.randomUUID(), projectName: '第一集', projectId, revision: 0, capturedAt: savedAt, dirty: false,
+    outputPath: 'D:/第一集-未决试映.mp4', state: 'completed', format: 'mp4', attempts: 1,
+    media: { width: 64, height: 36, fps: 24, durationMs: 1000, video: 'h264', audio: 'aac', frames: 24, warnings: [] },
+    series: { batchId, projectRoot: rootPath, sourceUpdatedAt: savedAt, sourceSignature: 'a'.repeat(64), requestFingerprint: 'b'.repeat(64),
+      sequenceId, sequenceName: '正片', temporaryTake: sample, presetId: crypto.randomUUID(), presetName: '横版',
+      output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, libraryVersions: [], productionOrder: 1, priority: 0, approval: { kind: 'rough-cut' } },
+  });
+  const originalAppearance = { projectRoot: rootPath, projectId, savedAt, savedModel: 'c'.repeat(64), episodeId: crypto.randomUUID(),
+    sequenceId, occurrenceId, shotId, takeId: crypto.randomUUID(), startMs: 500, endMs: 1000, sourceInMs: 0, sourceOutMs: 500 };
+  const temporaryDecision = { originalAppearance, sampleTakeId, sampleTakeName: sample.takeName, reason: sample.reason };
+  let state: 'verified' | 'dirty' | 'missing' | 'wrong' = 'verified';
+  const request = vi.fn(async (action: SeriesDeliveryAction) => {
+    if (action.kind === 'status') return { ok: true, value: { items: [row] } };
+    if (action.kind !== 'inspect-artifact') throw Error('Unexpected write');
+    return SeriesDeliveryResponseSchema.parse({ ok: true, value: { jobId: row.jobId, state: row.state, outputPath: row.outputPath,
+      series: row.series, verification: state === 'missing' ? 'changed-or-unavailable' : 'verified', media: row.media,
+      handback: { savedProject: { status: 'frozen-version', editorHasUnsavedChanges: state === 'dirty' }, disposition: 'rough-cut',
+        file: state === 'missing' ? 'missing' : 'original-verified', audioTrack: 'recorded-present', listening: 'unverified',
+        unresolvedAnchors: 'not-certified',
+        // Even an inconsistent stale caller receipt cannot offer a locator.
+        temporaryDecision: state === 'wrong' ? { ...temporaryDecision, originalAppearance: { ...originalAppearance, projectId: crypto.randomUUID() } } : temporaryDecision },
+    } });
+  });
+  vi.stubGlobal('pandaStage', { exportPreparation: { seriesDelivery: request } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host), onOpenScene = vi.fn();
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  const click = (label: string) => act(async () => { button(label)!.click(); });
+  try {
+    await act(async () => root.render(createElement(SeriesDeliveryPanel, { onOpenScene })));
+    await click('查看批次'); await click('核对本集交回');
+    expect(host.textContent).toContain('候选三 · 落点待定');
+    expect(host.textContent).toContain('保存剪辑 500–1000 ms');
+    await click('回到原出镜并暂停（不选版）');
+    expect(onOpenScene).toHaveBeenCalledExactlyOnceWith(originalAppearance);
+    expect(originalAppearance.takeId).not.toBe(sampleTakeId);
+    for (const next of ['dirty', 'missing', 'wrong'] as const) {
+      state = next;
+      await click('核对本集交回');
+      expect(button('回到原出镜并暂停（不选版）')).toBeUndefined();
+    }
+    expect(request.mock.calls.every(([command]) => command.kind === 'status' || command.kind === 'inspect-artifact')).toBe(true);
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

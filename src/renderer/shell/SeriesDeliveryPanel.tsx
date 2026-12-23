@@ -5,6 +5,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-
 import type { QueueReceipt } from '../../shared/export-queue';
 import type { SeriesDeliveryAction } from '../../shared/series-delivery-api';
 
+import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { SeriesArtifactInspection, SeriesDeliveryResultRow, SeriesDeliverySourceInfo } from '../../shared/series-delivery-response';
 
 type TemporaryTake = NonNullable<Extract<SeriesDeliveryAction, { kind: 'preview' }>['batch']['sources'][number]['temporaryTake']>;
@@ -34,8 +35,8 @@ function checkedAuditions(batch: Extract<SeriesDeliveryAction, { kind: 'preview'
   })));
 }
 
-export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
-  roots?: string[]; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
+export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
+  roots?: string[]; onOpenScene?: (scene: SavedSeriesScene) => void; renderTrace?: (inspection: SeriesArtifactInspection) => ReactNode;
 }) {
   const [paths, setPaths] = useState(starter(roots));
   const [targets, setTargets] = useState<Target[]>([]);
@@ -258,6 +259,15 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
       const handback = inspection?.handback;
       const error = receipt?.reason ?? ('error' in row ? row.error : undefined);
       const series = 'series' in row ? row.series : receipt?.series;
+      const pending = handback?.temporaryDecision;
+      const actual = pending?.originalAppearance;
+      const sample = series?.temporaryTake;
+      const located = inspection?.verification === 'verified' && handback?.savedProject.status === 'frozen-version' &&
+        handback.savedProject.editorHasUnsavedChanges === false && pending && actual && sample && receipt &&
+        inspection.series.batchId === series?.batchId && inspection.series.requestFingerprint === series?.requestFingerprint &&
+        actual.projectId === receipt.projectId && actual.projectRoot === series?.projectRoot &&
+        actual.sequenceId === series?.sequenceId && actual.occurrenceId === sample.occurrenceId && actual.shotId === sample.shotId &&
+        pending.sampleTakeId === sample.takeId && pending.sampleTakeName === sample.takeName && pending.reason === sample.reason ? pending : undefined;
       const failedSource = 'projectRoot' in row ? targets.find(target => target.root.root === row.projectRoot &&
         ('sequenceId' in row ? row.sequenceId ?? '' : '') === target.sequenceId) : undefined;
       const sequenceName = series?.sequenceName ?? ('sequenceName' in row ? row.sequenceName : undefined) ??
@@ -330,7 +340,14 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace }: {
           {handback.file === 'retargeted-verified' && <p>已核对调整目标后的文件；不将这次核对当作最初交付的文件证明。</p>}
           <p>声音：{handback.audioTrack === 'recorded-present' ? '交付时探测到音轨，未实听核对声道、内容或片尾。'
             : handback.audioTrack === 'recorded-absent' ? '交付时未探测到音轨。' : '没有可核对的音轨证据。'}
-            {' '}待决候选请回原工程核对；这份文件回执不证明候选已解决。</p>
+            {' '}待决候选仍未解决；回执不代表已经采纳。</p>
+          {located ? <div>
+            <p>已定位未决试映：{located.sampleTakeName} · {located.reason} ·
+              {' 保存剪辑 ' + located.originalAppearance.startMs + '–' + located.originalAppearance.endMs + ' ms'}</p>
+            {onOpenScene && <button type="button" disabled={busy} onClick={() => onOpenScene(located.originalAppearance)}>
+              回到原出镜并暂停（不选版）
+            </button>}
+          </div> : <p>待决项未获得可定位的确切保存版凭证；请回原工程核对。</p>}
         </div>}
         {inspection?.audioWindow && <p>影片 {inspection.audioWindow.startMs}–{inspection.audioWindow.endMs} ms：
           {{ signal: '解码检测到达到或超过阈值的声音', 'below-threshold': '完整实测样本低于静音阈值',

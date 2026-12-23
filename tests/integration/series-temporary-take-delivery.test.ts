@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -22,6 +22,8 @@ import type { z } from 'zod';
 import type { SeriesDeliverySourceSchema } from '../../src/shared/series-delivery-api';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { resolveSavedSeriesScene } from '../../src/shared/series-saved-scene';
+import { SeriesArtifactInspectionSchema } from '../../src/shared/series-delivery-response';
 import { QueuePageSchema, QueueReceiptSchema } from '../../src/shared/export-queue';
 
 const run = promisify(execFile);
@@ -75,8 +77,17 @@ it('decodes the alternate source only in the chosen temporary occurrence and kee
   }), adapter);
   const start = vi.spyOn(exporter, 'startFormalExport');
   let queue = new ExportQueue(store, exporter);
+  let liveDirty = false;
   try {
-    const seed = await projects.createAt(directory, '结尾试映', { name: '结尾试映' });
+    const pilot = await projects.createAt(directory, '试映样板来源', { name: '试映样板来源' });
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [] };
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: pilot.project, revision: 0,
+      templateName: '试映系列样板', parentDirectory: directory, series });
+    const episodeId = randomUUID();
+    const seed = await projects.createAt(directory, '结尾试映', { name: '结尾试映' }, template.projectRoot, {
+      episodeId, operationId: randomUUID(), templateVersionId: series.versionId, productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen',
+    });
     const withShot = new ShotService().create(seed.project, { name: '同源两次出镜', durationMs: 1000 });
     const base = withShot.shots.at(-1)!;
     const assets = await Promise.all([200, 370].map(async tone => {
@@ -105,7 +116,7 @@ it('decodes the alternate source only in the chosen temporary occurrence and kee
     });
     const projectFile = path.join(saved.projectRoot, 'project.json'), original = await readFile(projectFile);
     await queue.open();
-    const service = new SeriesDeliveryService(projects, queue);
+    const service = new SeriesDeliveryService(projects, queue, () => liveDirty);
     const normalSource: z.infer<typeof SeriesDeliverySourceSchema> = { projectRoot: saved.projectRoot, projectId: saved.project.id, expectedUpdatedAt: saved.project.updatedAt, sequenceId,
       expectedSourceSignature: createHash('sha256').update(original).digest('hex'), presets: [
         { id: randomUUID(), label: '试听', format: 'mp4' as const, output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height } },
@@ -144,7 +155,7 @@ it('decodes the alternate source only in the chosen temporary occurrence and kee
     queue.close();
     queue = new ExportQueue(store, exporter);
     await queue.open();
-    const reopened = new SeriesDeliveryService(projects, queue);
+    const reopened = new SeriesDeliveryService(projects, queue, () => liveDirty);
     const [sampleJob, originalJob, otherJob] = await Promise.all([batch, originalBatch, otherBatch].map(async item =>
       QueuePageSchema.parse(await reopened.command({ kind: 'status', batchId: item.batchId })).items[0]!));
     if (!sampleJob || !originalJob || !otherJob) throw new Error('Expected all three reopened queue receipts.');
@@ -232,6 +243,73 @@ it('decodes the alternate source only in the chosen temporary occurrence and kee
           savedProject: { status: 'frozen-version' }, audioTrack: 'recorded-present', listening: 'unverified' },
       });
     }
+    const inspect = async (jobId: string) => SeriesArtifactInspectionSchema.parse(await reopened.command({ kind: 'inspect-artifact', jobId }));
+    const delivered = await inspect(sampleJob.jobId);
+    expect(delivered.handback?.temporaryDecision).toMatchObject({
+      sampleTakeId: sampleTake, sampleTakeName: '候选新音效', reason: '结尾仍未决定',
+      originalAppearance: { episodeId, projectId: saved.project.id, occurrenceId, sequenceId, shotId: source.id,
+        takeId: currentTake, startMs: 0, endMs: 1000, sourceInMs: 0, sourceOutMs: 1000 },
+    });
+    const anchor = delivered.handback!.temporaryDecision!.originalAppearance;
+    expect(anchor.takeId).not.toBe(sampleTake);
+    const fromDisk = await projects.openReadOnly(saved.projectRoot);
+    expect(resolveSavedSeriesScene({ project: fromDisk.project, projectRoot: anchor.projectRoot, dirty: false }, anchor))
+      .toMatchObject({ projectTimeMs: 0 });
+    // Even the other paused audition for the same saved source is not a
+    // verified output, and the normal film carries no temporary decision.
+    expect((await inspect(otherJob.jobId)).handback?.temporaryDecision).toBeUndefined();
+    expect((await inspect(originalJob.jobId)).handback?.temporaryDecision).toBeUndefined();
+    liveDirty = true;
+    expect((await inspect(sampleJob.jobId)).handback).toMatchObject({ savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true } });
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision).toBeUndefined();
+    liveDirty = false;
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision?.originalAppearance).toEqual(anchor);
+    const file = deliveredSample.outputPath;
+    const beforeFilm = await readFile(file);
+    // Saving an explicit new selection changes the source hash. The old
+    // preview is still independently readable, but not a current locator.
+    const selected = { ...fromDisk.project, editorialSequences: fromDisk.project.editorialSequences!.map(row => ({
+      ...row, occurrences: row.occurrences.map(item => item.id !== occurrenceId ? item : { ...item, takeId: sampleTake }),
+    })) };
+    await projects.save(saved.projectRoot, selected);
+    const historical = await inspect(sampleJob.jobId);
+    expect(historical.handback).toMatchObject({ file: 'retargeted-verified', savedProject: { status: 'different-version' } });
+    expect(historical.handback?.temporaryDecision).toBeUndefined();
+    expect(resolveSavedSeriesScene({ project: (await projects.openReadOnly(saved.projectRoot)).project,
+      projectRoot: anchor.projectRoot, dirty: false }, anchor)).toBeUndefined();
+    expect(await readFile(file)).toEqual(beforeFilm);
+    // Restore exact original saved bytes for the fixture's final immutability assertion.
+    await writeFile(projectFile, original);
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision?.originalAppearance).toEqual(anchor);
+    await writeFile(projectFile, JSON.stringify({ ...JSON.parse(original.toString()), id: randomUUID() }));
+    expect((await inspect(sampleJob.jobId)).handback!.savedProject.status).toBe('wrong-project');
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision).toBeUndefined();
+    await writeFile(projectFile, original);
+    await rename(projectFile, projectFile + '.retained');
+    expect((await inspect(sampleJob.jobId)).handback!.savedProject.status).toBe('missing');
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision).toBeUndefined();
+    await rename(projectFile + '.retained', projectFile);
+    const readArtifact = queue.inspectSeriesArtifact.bind(queue);
+    let checks = 0;
+    const sourceRace = vi.spyOn(queue, 'inspectSeriesArtifact').mockImplementation(async (...args) => {
+      if (++checks === 2) await writeFile(projectFile, JSON.stringify({ ...JSON.parse(original.toString()), name: '核对期间保存的不同版本' }));
+      return readArtifact(...args);
+    });
+    expect((await inspect(sampleJob.jobId)).handback).toMatchObject({ savedProject: { status: 'changed-during-check' } });
+    sourceRace.mockRestore();
+    await writeFile(projectFile, original);
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision?.originalAppearance).toEqual(anchor);
+    const openReadOnly = projects.openReadOnly.bind(projects);
+    const fileRace = vi.spyOn(projects, 'openReadOnly').mockImplementationOnce(async (...args) => {
+      await rename(file, file + '.retained');
+      return openReadOnly(...args);
+    });
+    await expect(inspect(sampleJob.jobId)).rejects.toThrow('影片或交付任务已变化');
+    fileRace.mockRestore();
+    expect((await inspect(sampleJob.jobId)).handback).toMatchObject({ file: 'missing', savedProject: { status: 'frozen-version' } });
+    expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision).toBeUndefined();
+    expect((await inspect(originalJob.jobId)).handback?.file).toBe('retargeted-verified');
+    expect(await readFile(file + '.retained')).toEqual(beforeFilm);
     expect(await readFile(projectFile)).toEqual(original);
     for (const [index, tone] of [200, 370].entries())
       expect(await readFile(path.join(saved.projectRoot, assets[index]!.relativePath))).toEqual(pcmWave(tone));

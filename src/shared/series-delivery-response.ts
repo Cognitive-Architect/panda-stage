@@ -4,6 +4,7 @@ import { EditorialPresentationSchema } from '../domain/models/editorialPresentat
 import { EditorialRangeSchema } from '../domain/models/editorialSequence';
 import { QueuePageSchema, QueueReceiptSchema } from './export-queue';
 import { SeriesDeliveryTagSchema } from './series-delivery-api';
+import { SavedSeriesSceneSchema } from './series-saved-scene';
 import { SeriesAudioFileSchema } from './series-audio-delivery';
 
 const Id = z.uuid();
@@ -49,6 +50,11 @@ export const SeriesArtifactHandbackSchema = z.strictObject({
   audioTrack: z.enum(['recorded-present', 'recorded-absent', 'unknown']),
   listening: z.literal('unverified'),
   unresolvedAnchors: z.literal('not-certified'),
+  /** One exact pending sample, not certification of the episode's other gaps. */
+  temporaryDecision: z.strictObject({
+    originalAppearance: SavedSeriesSceneSchema,
+    sampleTakeId: Id, sampleTakeName: z.string(), reason: z.string(),
+  }).optional(),
 });
 export type SeriesArtifactHandback = z.infer<typeof SeriesArtifactHandbackSchema>;
 

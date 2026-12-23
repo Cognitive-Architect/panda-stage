@@ -2,7 +2,9 @@ import type { z } from 'zod';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
 import { ProjectSchema, type Project } from '../../domain/models/project';
-import { editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
+import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
+import { savedSeriesCutView, savedSeriesSceneModel, resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -112,6 +114,35 @@ function prepareTemporaryTake(project: Project, sequenceId: string | undefined,
     }),
   }) });
   return { project: copy, tag: { ...selection, shotId: occurrence.shotId, takeName: take.name, status: 'unresolved' as const } };
+}
+
+type DeliveryReceipt = ReturnType<typeof QueueReceiptSchema.parse>;
+type DeliveryTag = NonNullable<DeliveryReceipt['series']>;
+type EditableSourceCheck = { savedProject: SeriesArtifactHandback['savedProject'];
+  temporaryDecision?: NonNullable<SeriesArtifactHandback['temporaryDecision']> };
+
+/** A temporary output pins an alternate only in its frozen private movie.
+ * Locate its ORIGINAL saved occurrence, never turn the alternate into a
+ * selected Take or treat this single record as a complete episode gap list. */
+function locateTemporaryDecision(project: Project, root: string, series: DeliveryTag): EditableSourceCheck['temporaryDecision'] {
+  const sample = series.temporaryTake, episode = project.seriesTemplate?.episode;
+  if (!sample || !episode || !series.sequenceId || series.approval?.kind !== 'rough-cut' ||
+      project.updatedAt !== series.sourceUpdatedAt) return;
+  const view = savedSeriesCutView(project);
+  if (view.activeEditorialSequenceId !== series.sequenceId) return;
+  const span = editorialClock(view).spans.find(row => row.occurrence?.id === sample.occurrenceId);
+  const occurrence = span?.occurrence;
+  if (!span || !occurrence || span.shot.id !== sample.shotId || occurrence.shotId !== sample.shotId) return;
+  const take = availableTemporaryTakes(project, occurrence).find(row => row.id === sample.takeId);
+  if (!take || take.name !== sample.takeName || preventsTemporaryTake(project, occurrence)) return;
+  const originalAppearance: SavedSeriesScene = {
+    projectRoot: root, projectId: project.id, episodeId: episode.episodeId, savedAt: project.updatedAt,
+    savedModel: savedSeriesSceneModel(project), sequenceId: series.sequenceId, occurrenceId: occurrence.id, shotId: occurrence.shotId,
+    takeId: occurrence.takeId ?? project.shotTakes?.find(row => row.shotId === occurrence.shotId)?.activeId,
+    startMs: span.startMs, endMs: span.endMs, sourceInMs: span.sourceInMs, sourceOutMs: span.sourceOutMs,
+  };
+  if (!resolveSavedSeriesScene({ project, projectRoot: root, dirty: false }, originalAppearance)) return;
+  return { originalAppearance, sampleTakeId: take.id, sampleTakeName: take.name, reason: sample.reason };
 }
 
 export class SeriesDeliveryService {
@@ -246,24 +277,26 @@ export class SeriesDeliveryService {
       : updated('historical-version', 'unknown', 'verify-first', true);
   }
 
-  private async checkEditableSource(receipt: ReturnType<typeof QueueReceiptSchema.parse>,
-    series: NonNullable<typeof receipt.series>): Promise<SeriesArtifactHandback['savedProject']> {
+  private async checkEditableSource(receipt: DeliveryReceipt, series: DeliveryTag): Promise<EditableSourceCheck> {
     const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' as const : 'unreadable' as const;
     try {
       const root = await realpath(series.projectRoot);
-      if (pathService.comparisonKey(root) !== pathService.comparisonKey(series.projectRoot)) return { status: 'wrong-project' };
+      if (pathService.comparisonKey(root) !== pathService.comparisonKey(series.projectRoot)) return { savedProject: { status: 'wrong-project' } };
       const file = path.join(root, PROJECT_FILE_NAME);
       const linked = async () => (await lstat(file)).isFile() &&
         pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
-      if (!await linked()) return { status: 'unreadable' };
+      if (!await linked()) return { savedProject: { status: 'unreadable' } };
       const before = digest(await readFile(file));
       const { project } = await this.projects.openReadOnly(root);
-      if (!await linked() || before !== digest(await readFile(file))) return { status: 'changed-during-check' };
-      if (project.id !== receipt.projectId) return { status: 'wrong-project' };
-      return { status: before === series.sourceSignature ? 'frozen-version' : 'different-version',
-        savedAt: project.updatedAt, ...(this.hasUnsavedChanges && { editorHasUnsavedChanges: this.hasUnsavedChanges(root) }) };
+      if (!await linked() || before !== digest(await readFile(file))) return { savedProject: { status: 'changed-during-check' } };
+      if (project.id !== receipt.projectId) return { savedProject: { status: 'wrong-project' } };
+      const frozen = before === series.sourceSignature;
+      const dirty = this.hasUnsavedChanges?.(root);
+      const temporaryDecision = frozen && dirty === false ? locateTemporaryDecision(project, root, series) : undefined;
+      return { savedProject: { status: frozen ? 'frozen-version' : 'different-version',
+        savedAt: project.updatedAt, ...(dirty !== undefined && { editorHasUnsavedChanges: dirty }) }, temporaryDecision };
     } catch (error) {
-      return { status: absent(error) };
+      return { savedProject: { status: absent(error) } };
     }
   }
 
@@ -280,12 +313,14 @@ export class SeriesDeliveryService {
     const fileMissing = artifact.verification === 'changed-or-unavailable' &&
       await lstat(row.outputPath).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
     // Check the editable project after file inspection, which may take long enough for a save.
-    const savedProject = await this.checkEditableSource(row, series);
+    const checked = await this.checkEditableSource(row, series);
+    let { savedProject } = checked;
     const after = await receipt();
     const same = (tag: typeof series | undefined) => tag?.batchId === series.batchId &&
       tag.projectRoot === series.projectRoot && tag.requestFingerprint === series.requestFingerprint &&
       tag.sourceSignature === series.sourceSignature && tag.approval?.kind === series.approval?.kind &&
-      tag.sequenceId === series.sequenceId && tag.presetId === series.presetId;
+      tag.sequenceId === series.sequenceId && tag.presetId === series.presetId &&
+      tag.selectedRange === series.selectedRange && stableReceiptJson(tag.temporaryTake ?? null) === stableReceiptJson(series.temporaryTake ?? null);
     if (after.jobId !== jobId || after.projectId !== row.projectId || after.outputPath !== row.outputPath ||
       artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
       (window && artifact.attempts !== row.attempts) ||
@@ -297,6 +332,40 @@ export class SeriesDeliveryService {
         throw new Error('核对声音期间影片或交付任务已变化，请重新核对这一份。');
     }
     const retargeted = after.retargets?.some(change => change.state === 'applied');
+    let temporaryDecision = artifact.verification === 'verified' ? checked.temporaryDecision : undefined;
+    if (temporaryDecision) {
+      if (!window) {
+        // The file may disappear while the editable source is being opened.
+        // The actionable anchor cannot be issued from that stale artifact.
+        const rechecked = await this.queue.inspectSeriesArtifact(jobId);
+        if (rechecked.jobId !== jobId || rechecked.verification !== 'verified' ||
+            rechecked.outputPath !== artifact.outputPath || rechecked.state !== artifact.state || !same(rechecked.series))
+          throw Error('定位核对期间影片或交付任务已变化，请重新核对这一集。');
+      }
+      const current = await receipt();
+      if (current.jobId !== jobId || current.projectId !== row.projectId || current.outputPath !== row.outputPath ||
+          current.state !== row.state || current.attempts !== row.attempts || !same(current.series) ||
+          stableReceiptJson(current.retargets ?? []) !== stableReceiptJson(after.retargets ?? []))
+        throw Error('定位核对期间交付回执已变化，请重新核对这一集。');
+      const root = temporaryDecision.originalAppearance.projectRoot;
+      try {
+        const file = path.join(root, PROJECT_FILE_NAME);
+        const linked = async () => pathService.comparisonKey(await realpath(root)) === pathService.comparisonKey(root) &&
+          (await lstat(file)).isFile() && pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
+        // Queue identity was checked asynchronously after the saved model.
+        // A later save or dirty editor must remove the actionable locator.
+        if (!await linked() || await readSourceSignature(file) !== series.sourceSignature || !await linked()) {
+          temporaryDecision = undefined;
+          savedProject = { status: 'changed-during-check' };
+        } else if (this.hasUnsavedChanges?.(root) !== false) {
+          temporaryDecision = undefined;
+          savedProject = { ...savedProject, editorHasUnsavedChanges: true };
+        }
+      } catch {
+        temporaryDecision = undefined;
+        savedProject = { status: 'changed-during-check' };
+      }
+    }
     const handback: SeriesArtifactHandback = {
       savedProject,
       file: artifact.verification === 'verified' ? retargeted ? 'retargeted-verified' : 'original-verified'
@@ -304,7 +373,7 @@ export class SeriesDeliveryService {
       disposition: series.approval?.kind === 'master' ? 'local-master' : series.approval?.kind ?? 'unspecified',
       audioTrack: artifact.verification !== 'verified' ? 'unknown'
         : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
-      listening: 'unverified', unresolvedAnchors: 'not-certified',
+      listening: 'unverified', unresolvedAnchors: 'not-certified', ...(temporaryDecision && { temporaryDecision }),
     };
     return { ...artifact, handback };
   }

@@ -481,7 +481,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           }}>保存本次回填</button>
         </>}
       </fieldset>}
-      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel key={'delivery-' + receipt.batchId}
+      {receipt?.episodes.some(row => row.state === 'completed') && <SeriesDeliveryPanel key={'delivery-' + receipt.batchId} onOpenScene={onOpenScene}
         roots={receipt.episodes.flatMap(row => row.state === 'completed' && row.projectRoot ? [row.projectRoot] : [])} />}
       {(statusIssue || issue) && <p role="alert">{statusIssue || issue}</p>}
     </>}
