@@ -797,7 +797,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     return summarizeRehearsalPixelPairs(rule, batch.continuousFrames, batch.picturePairs,
       frame => Boolean(a?.has(frame) && b?.has(frame)));
   };
-  const auditContinuousLane = (batch: Batch, id: string, available: RetainedContinuousFrames, soundtrack: boolean) => {
+  const auditContinuousLane = (batch: Batch, id: string, available: RetainedContinuousFrames, soundtrack: boolean, retained: ReadonlyMap<string, RetainedContinuousFrames>) => {
     const continuous = batch.continuousRows?.get(id);
     if (!batch.audit || !batch.continuousFrames || continuous?.finalShotFrame === undefined) return;
     const samples: AuditSample[] = [...available].map(([frameIndex, { frame }]) => ({
@@ -806,11 +806,29 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       truncated: frame.state.truncated || frame.anomalies.length >= 24,
       support: frame.auditSupportPoint,
     }));
-    return rehearsalAuditReport({
+    const report = rehearsalAuditReport({
       shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames, finalShotFrame: continuous.finalShotFrame,
       samples, rules: { ...batch.audit.rules, notes: batch.audit.rules.notes?.filter(note => note.candidateId === id) },
       audioClock: continuous.auditAudio, soundtrack, noteSources: continuous.noteSources,
     });
+    const lane = batch.assessment.find(row => row.id === id)!;
+    const comparison = batch.audit.rules.pictureComparison;
+    const reference = comparison?.candidateId === id && batch.assessment.find(row => row.id === comparison.referenceId);
+    return { ...report, authoredNotes: report.authoredNotes.map(note => ({
+      ...note, evidence: {
+        candidateVersion: lane.version,
+        picture: available.has(note.frame) ? 'retained-not-inspected' as const : 'missing' as const,
+        // A verified WAV proves the whole lane's mix only, not that
+        // a particular authored clip contributed audible samples.
+        sound: soundtrack && available.has(note.frame) ? 'lane-retained-not-listened' as const : 'unavailable' as const,
+        ...(note.source?.kind === 'audio-clip' && { sourceSound: 'unverified' as const }),
+        ...(reference && { reference: {
+          candidateId: reference.id, candidateVersion: reference.version,
+          picture: retained.get(reference.id)?.has(note.frame) ? 'retained-not-inspected' as const : 'missing' as const,
+          timeMs: retained.get(reference.id)?.get(note.frame)?.frame.shotTimeMs,
+        } }),
+      },
+    })) };
   };
   const describeSilhouette = (batch: Batch, silhouette: FlatSilhouette) => {
     const { probe, times, samples } = silhouette;
@@ -922,7 +940,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           picture: continuous.editorialPosition && !missing.length ? 'retained' : 'incomplete',
           sound: audioPath ? 'retained-not-listened' : audioError ? 'unavailable' : 'not-captured',
         };
-        const audit = auditContinuousLane(batch, id, available, !!audioPath);
+        const audit = auditContinuousLane(batch, id, available, !!audioPath, retained);
         const verifiedMotionFrames = id === batch.motionCandidateId && motionEpoch
           ? [...available.values()].filter(({ frame, job }) =>
             job.flatRendererEpoch === motionEpoch && job.motionFrameKeys?.has(frame.shotTimeMs)).length : 0;
@@ -2644,19 +2662,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const limit = budget.level === 'custom' ? budget.maxImages :
         { minimal: 4, economy: 6, balanced: 8, detailed: 24 }[budget.level];
       const lanes = batch.assessment.map(row => ({ id: row.id, label: row.label, frames: retainedContinuousFrames(batch, row.id) }));
-      const picture = retainedAuditPicture(batch, new Map(lanes.map(lane => [lane.id, lane.frames])));
+      const retained = new Map(lanes.map(lane => [lane.id, lane.frames]));
+      const picture = retainedAuditPicture(batch, retained);
       const findingsPerLane = 6;
       const auditedLanes = batch.audit ? lanes.flatMap(lane => {
         const track = batch.continuousRows?.get(lane.id)?.soundtrack;
         const audit = auditContinuousLane(batch, lane.id, lane.frames,
-          Boolean(lane.frames.size === frames.length && !batch.invalidated && track && verifiedFrameReader(track.owner)(track.path)));
+          Boolean(lane.frames.size === frames.length && !batch.invalidated && track && verifiedFrameReader(track.owner)(track.path)), retained);
         if (!audit) return [];
         const findings = audit.findings.slice(0, findingsPerLane).map(finding => ({
           ...finding, retainedFrame: lane.frames.has(finding.frame),
         }));
         return [{ candidateId: lane.id, geometryIncomplete: audit.geometryIncomplete,
           supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
-          findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
+          authoredNotes: audit.authoredNotes, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
       type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'evaluation-signal' | 'boundary' | 'sample';

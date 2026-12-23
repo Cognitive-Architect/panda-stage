@@ -38,7 +38,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   sample.writeUInt16LE(16, 34); sample.write('data', 36); sample.writeUInt32LE(sample.length - 44, 40);
   for (let i = 44; i < sample.length; i += 2) sample.writeInt16LE(Math.round(2000 * Math.sin((i - 44) * Math.PI * 440 / 48_000)), i);
   const audioId = randomUUID(), cueId = randomUUID(), audioClipId = randomUUID();
-  const lateAudioId = randomUUID();
+  const lateAudioId = randomUUID(), missingNoteClipId = randomUUID();
   const seamMarkerId = randomUUID(), landingId = randomUUID(), referenceId = randomUUID(), referenceHash = 'a'.repeat(64);
   const timelineMarkers = [{ id: landingId, name: '左脚 1', timeMs: frameTimeMs(20), footContact: {
     layerId: IDS.layerChar, side: 'left', occurrence: 1, phase: 'landing', origin: 'observed',
@@ -315,7 +315,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         ...(testAudio && { contactSound: { cueId, clipId: audioClipId, expectedOffsetMs: 0 } }),
         notes: [{ category: 'seam', frame: 32, candidateId: candidateIds[0], text: '人工检查标注',
           source: { kind: 'marker', id: seamMarkerId }, possibleCause: '人工怀疑接缝',
-          region: { x: 0, y: 0, width: 2, height: 2 } }],
+          region: { x: 0, y: 0, width: 2, height: 2 } },
+          { category: 'sound', frame: 23, candidateId: candidateIds[0], text: '人工核对错拍',
+            ...(testAudio && { source: { kind: 'audio-clip', id: audioClipId } }) },
+          ...(testAudio ? [{ category: 'sound', frame: 24, candidateId: candidateIds[0], text: '另一个不存在的声音',
+            source: { kind: 'audio-clip', id: missingNoteClipId } }] : [])],
         pictureComparison: { referenceId: started.setId, candidateId: candidateIds[0], region: { x: 1, y: 1, width: 1, height: 1 },
           locationLayerId: IDS.layerChar },
       }, follow: { width: 2, height: 2,
@@ -339,7 +343,18 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(continuous.candidates[1].audit.authoredNotes).toMatchObject([{
       category: 'seam', frame: 32, retainedFrame: true, timeMs: frameTimeMs(32), sourceStatus: 'resolved',
       source: { kind: 'marker', id: seamMarkerId }, possibleCause: '人工怀疑接缝',
-    }]);
+      evidence: { candidateVersion: continuous.candidates[1].version, picture: 'retained-not-inspected',
+        sound: testAudio ? 'lane-retained-not-listened' : 'unavailable', reference: { candidateId: started.setId,
+          candidateVersion: continuous.candidates[0].version, picture: 'retained-not-inspected' } },
+    }, {
+      category: 'sound', frame: 23, retainedFrame: true,
+      evidence: { picture: 'retained-not-inspected', sound: testAudio ? 'lane-retained-not-listened' : 'unavailable',
+        reference: { candidateId: started.setId, picture: 'retained-not-inspected', timeMs: frameTimeMs(23) },
+        ...(testAudio && { sourceSound: 'unverified' }) },
+    }, ...(testAudio ? [{
+      category: 'sound', frame: 24, sourceStatus: 'unavailable', source: { kind: 'audio-clip', id: missingNoteClipId },
+      evidence: { picture: 'retained-not-inspected', sound: 'lane-retained-not-listened', sourceSound: 'unverified' },
+    }] : [])]);
     const changedFrame = { frame: 32, timeMs: frameTimeMs(32), changedPixels: 1, bounds: { x: 1, y: 1, width: 1, height: 1 } };
     expect(continuous.candidates[1].audit.pictureEvidence).toMatchObject({
       referenceId: started.setId, candidateId: candidateIds[0], compared: [{ startFrame: 20, endFrame: 38 }], unexamined: [],
@@ -362,6 +377,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       picture: { referenceId: started.setId, candidateId: candidateIds[0], compared: [{ startFrame: 20, endFrame: 38 }],
         unexamined: [], changes: [changedFrame], firstChangeCertainInRange: true },
     } });
+    expect(auditedSummary.auditEvidence.candidates[1].authoredNotes).toEqual(continuous.candidates[1].audit.authoredNotes);
     if (testAudio) expect(auditedSummary.auditEvidence.candidates[0]).toMatchObject({ soundClock: 'checked', findings: expect.arrayContaining([
       expect.objectContaining({ code: 'contact-sound-clock', evidence: 'authored-clock', frame: 20,
         layerIds: [IDS.layerChar], clipId: audioClipId, retainedFrame: true }),
@@ -426,6 +442,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(partial.candidates[1].audit.pictureEvidence).toMatchObject({
         unexamined: [{ startFrame: 23, endFrame: 23 }], changes: [changedFrame], firstChangeCertainInRange: false,
       });
+      expect(partial.candidates[1].audit.authoredNotes[1]).toMatchObject({ frame: 23, evidence: {
+        picture: 'retained-not-inspected', sound: 'unavailable', reference: { picture: 'missing' } } });
+      expect(partial.candidates[1].audit.authoredNotes[1].evidence.reference.timeMs).toBeUndefined();
       const partialSummary = (await summaryOf(partialId)).data;
       expect(partialSummary.auditEvidence).toMatchObject({
         candidates: expect.arrayContaining([expect.objectContaining({ candidateId: started.setId, geometryIncomplete: true,

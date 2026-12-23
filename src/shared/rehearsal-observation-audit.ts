@@ -89,6 +89,14 @@ export const RehearsalPictureEvidenceSchema = z.strictObject({
 });
 export type RehearsalPictureEvidence = z.infer<typeof RehearsalPictureEvidenceSchema>;
 
+const RetainedNoteEvidence = z.strictObject({
+  candidateVersion: z.int().positive(),
+  picture: z.enum(['retained-not-inspected', 'missing']),
+  sound: z.enum(['lane-retained-not-listened', 'unavailable']),
+  sourceSound: z.literal('unverified').optional(),
+  reference: z.strictObject({ candidateId: z.uuid(), candidateVersion: z.int().positive(),
+    picture: z.enum(['retained-not-inspected', 'missing']), timeMs: Frame.optional() }).optional(),
+});
 export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
@@ -100,7 +108,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   soundClock: z.enum(['not-requested', 'checked', 'unavailable', 'out-of-range']),
   findings: z.array(RehearsalAuditFindingSchema).max(32), omittedFindings: z.int().nonnegative(),
   authoredNotes: z.array(Note.extend({ retainedFrame: z.boolean(), sourceStatus: z.enum(['not-specified', 'resolved', 'unavailable']).optional(),
-    timeMs: z.int().nonnegative().optional() })).max(16),
+    timeMs: z.int().nonnegative().optional(), evidence: RetainedNoteEvidence.optional() })).max(16),
 });
 export type RehearsalAuditReport = z.infer<typeof RehearsalAuditReportSchema>;
 

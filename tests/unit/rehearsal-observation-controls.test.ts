@@ -124,8 +124,10 @@ it('shows a first retained audit hint and sends exact original and candidate ide
   };
   const submit = vi.fn(async () => ({
     ok: true as const, data: { revision: 5, status: 'completed', playbackAvailable: true,
-      candidates: [{ id: setId, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
-        { id: candidateId, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit }] },
+      candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
+        { id: candidateId, version: 3, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit: { ...audit,
+          pictureEvidence: { referenceId: setId, candidateId, region: { x: 0, y: 0, width: 2, height: 2 }, compared: [], unexamined: [], changes: [], firstChangeCertainInRange: false },
+          authoredNotes: [{ candidateId, category: 'seam', frame: 32, text: '人工露缝', retainedFrame: true, timeMs: location.timeMs, layerId, evidence: { candidateVersion: 3, picture: 'retained-not-inspected', sound: 'unavailable', reference: { candidateId: setId, candidateVersion: 1, picture: 'retained-not-inspected', timeMs: location.timeMs } } }] } }] },
   }));
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {
@@ -147,9 +149,17 @@ it('shows a first retained audit hint and sends exact original and candidate ide
     const jumps = [...host.querySelectorAll('button')].filter(row => row.textContent === '回跳');
     expect(jumps).toHaveLength(2);
     await act(async () => jumps[0]!.click());
-    expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(1, shotId, expect.objectContaining(location), 5, setId, 1);
     await act(async () => jumps[1]!.click());
-    expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(2, shotId, expect.objectContaining(location), 5, candidateId, 3);
+    expect(host.textContent).toContain('留有成像，未自动检查');
+    expect(host.textContent).toContain('无可核验同期声');
+    const noteJump = [...host.querySelectorAll('button')].find(row => row.textContent === '回到记录')!;
+    const referenceJump = [...host.querySelectorAll('button')].find(row => row.textContent === '回到记录原版同帧')!;
+    await act(async () => noteJump.click());
+    await act(async () => referenceJump.click());
+    expect(jumpToAudit).toHaveBeenNthCalledWith(3, shotId, expect.objectContaining({ timeMs: location.timeMs, layerIds: [layerId] }), 5, candidateId, 3);
+    expect(jumpToAudit).toHaveBeenNthCalledWith(4, shotId, { timeMs: location.timeMs, layerIds: [] }, 5, setId, 1);
     const [, locator, observedRevision, selected] = jumpToAudit.mock.calls[1]!;
     await expect(preload.api!.desktopAutomation.rehearsal({ name: 'rehearsal', session,
       action: { kind: 'preview', setId, candidateId: selected, shotId,

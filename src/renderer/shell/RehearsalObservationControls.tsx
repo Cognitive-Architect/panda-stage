@@ -117,12 +117,19 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
       人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
       {!note.retainedFrame && ' · 本次对应画格缺失'}
+      {note.evidence && <span> · {note.evidence.picture === 'retained-not-inspected' ? '留有成像，未自动检查' : '对应成像缺失'}
+        {note.evidence.sound === 'lane-retained-not-listened' ? ' · 同版混音留档，未自动试听' : ' · 无可核验同期声'}
+        {note.evidence.sourceSound === 'unverified' && ' · 未核验指定声音源'}
+        {note.evidence.reference && (note.evidence.reference.picture === 'retained-not-inspected' ? ' · 同帧原版留档' : ' · 原版同帧缺失')}
+      </span>}
       {note.region && ' · 原景区域 ' + note.region.x + ',' + note.region.y + ' / ' + note.region.width + '×' + note.region.height}
       {note.possibleCause && ' · 人工推测：' + note.possibleCause}
       {note.sourceStatus === 'unavailable' && ' · 未核到对应源对象，不跳转'}
       {jump && note.retainedFrame && note.timeMs !== undefined && (!note.source || note.sourceStatus === 'resolved') && <Button variant="secondary" onClick={() => jump({
         timeMs: note.timeMs!, layerIds: note.layerId ? [note.layerId] : [], source: note.source,
       })}>回到记录</Button>}
+      {referenceJump && note.evidence?.reference?.picture === 'retained-not-inspected' &&
+        note.evidence.reference.timeMs !== undefined && <Button variant="secondary" onClick={() => referenceJump({ timeMs: note.evidence!.reference!.timeMs!, layerIds: [] })}>回到记录原版同帧</Button>}
     </li>)}</ul>}
     {report.omittedFindings > 0 && <p>另有 {report.omittedFindings} 项超出本页。</p>}
   </details>;
@@ -901,7 +908,8 @@ export function RehearsalObservationControls({
           {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
               { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source,
-                ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId)}>{group.boneId ? '定位支撑帧' : '回跳'}</Button>}
+                ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId,
+                receipt.candidates.find(row => row.id === entry.candidateId)?.version)}>{group.boneId ? '定位支撑帧' : '回跳'}</Button>}
         </p>)}
       </details>)}
     </details> : null}
@@ -958,9 +966,10 @@ export function RehearsalObservationControls({
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}
         {!running && row.audit && <AuditReadout report={row.audit} jump={jumpToAudit ? finding =>
-          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id) : undefined}
+          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
           referenceJump={row.audit.pictureEvidence && jumpToAudit ? finding =>
-            jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId) : undefined} />}
+            jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,
+              receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined} />}
         {!running && row.alignment && <details><summary>落脚与关联位置</summary>
           <ul>{row.alignment.contacts.map(contact => <li key={contact.markerId}>
             {contact.side === 'left' ? '左脚' : '右脚'} {contact.occurrence} · {footContactPhaseLabel[contact.phase]} · {contact.timeMs} ms
