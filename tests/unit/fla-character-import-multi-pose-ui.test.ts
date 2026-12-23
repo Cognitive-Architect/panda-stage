@@ -490,10 +490,9 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
     if (scenario === 'invalid') entries.push(makePoseEntry(3, '举手'), makePoseEntry(4, '蹲下'));
     const expected = entries.filter((_, i) => scenario !== 'invalid' || i !== 1).map(e => e.target.userLabel);
     if (scenario === 'same-name') expected[1] = '站立 (2)';
-    let recoveredProject = buildProject();
-    let repaired = false;
-    const query = vi.fn(async () => ({ ok: true, status: 'IN_PROGRESS' }));
     const base = buildProject();
+    let repairedPart: unknown;
+    const query = vi.fn<() => Promise<unknown>>();
     const baseAsset = base.assets.find(a => a.kind === 'image')!;
     editorProjectStore.open('batch-import-2120', base);
     const sessionId = randomUUID();
@@ -539,10 +538,11 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         partPreviewCancel: vi.fn(async () => ({ accepted: true })),
         partPreview: vi.fn(async (req: { requestId: string; sessionId: string; generation: number; target: { renderTargetId: string; selectedFrameIndex: number } }) => {
           const idx = entries.findIndex(e => e.target.renderTargetId === req.target.renderTargetId);
-          const baseResp = makePartPreviewResponse(req, entries[idx]!.target.userLabel, randomUUID(), scenario === 'invalid' && !repaired && idx === 1 ? 'invalidated' : 'ready');
+          const baseResp = makePartPreviewResponse(req, entries[idx]!.target.userLabel, randomUUID(), scenario === 'invalid' && idx === 1 ? 'invalidated' : 'ready');
           if (!baseResp.ok || baseResp.status !== 'PREVIEW_READY' || baseResp.capability !== 'EDITABLE_PARTS_READY') return baseResp;
           const tag = 'ace1'.charAt(idx);
           const tag2 = 'bdf2'.charAt(idx);
+          if (idx === 1) repairedPart = { ...baseResp.partPreviews[1], occurrenceId: 'occ-' + tag2.repeat(24), partStatus: 'ready' };
           return {
             ...baseResp,
             partPreviews: [
@@ -552,6 +552,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
           };
         }),
         partInvalidate: vi.fn(async () => ({ ok: true })),
+        partRefetch: vi.fn(async (req) => ({ ...req, ok: true, partPreview: repairedPart })),
       },
     });
     const lifecycle = new FlaInspectionLifecycle({
@@ -597,14 +598,17 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
               });
               const newId = nextProject.characters.at(-1)!.id;
               const delayed = scenario === 'pending' && createdNames.length === 1;
-              if (delayed) recoveredProject = nextProject;
-              else editorProjectStore.updateProject(nextProject, '创建 ' + name);
-              return {
+              const receipt = {
                 characterId: newId, operationId, projectRoot: snap.projectRoot, projectId: live.id,
                 openInstanceId: editorProjectStore.getProjectInstanceId(), baseRevision: snap.revision,
                 savedRevision: snap.revision + 1, identity: { planId: preview.planId, poseIdentity: preview.poseIdentity },
-                ...(!delayed && { project: editorProjectStore.getSnapshot()!.project }),
-              } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+              };
+              const accept = () => {
+                editorProjectStore.updateProject(nextProject, '创建 ' + name);
+                return { ...receipt, project: editorProjectStore.getSnapshot()!.project };
+              };
+              if (delayed) query.mockImplementationOnce(async () => ({ ok: true, status: 'COMMITTED', result: accept() }));
+              return (delayed ? receipt : accept()) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
             } catch (err) {
               lastCreateError = err instanceof Error ? err.message : String(err);
               throw err;
@@ -644,16 +648,15 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         await act(async () => button.click());
         expect(query).toHaveBeenCalledOnce();
         expect(createdNames).toEqual(['站立']);
-        // Project Center clears the verified receipt after accepting the saved project.
-        storage.clear();
-        await reopen(recoveredProject);
+        expect(storage.size).toBe(0);
+        await reopen(editorProjectStore.getSnapshot()!.project);
         expect(createdNames).toEqual(['站立', '转身']);
         return;
       }
       await vi.waitFor(() => expect(createdNames, lastCreateError || (document.body.querySelector('[role="status"]')?.textContent ?? '')).toEqual(expected));
       expect(document.body.textContent).toContain('新建 ' + expected.length + ' 套');
 
-      if (scenario === 'invalid') expect(document.body.textContent).toContain('待补取：转身');
+      if (scenario === 'invalid') expect(document.body.textContent).toContain('待补取 1 套');
       // Repeat imports must skip all persisted targets.
       await renderWithLiveSnap();
       await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!.click());
@@ -668,8 +671,13 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         await reopen(new CharacterService().deleteCharacter({ ...saved, characters: renamed }, renamed.at(-1)!.id));
         expect(createdNames).toEqual([...expected, '站立']);
       } else if (scenario === 'invalid') {
-        repaired = true;
-        await reopen(saved);
+        const row = document.body.querySelectorAll<HTMLButtonElement>('.fla-character-import-target-row button')[1]!;
+        expect(row.textContent).toContain('待补取');
+        await act(async () => row.click());
+        await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-parts-toggle"]')?.click());
+        await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-part-refetch-button"]')!.click());
+        expect(window.pandaStage.fla.partRefetch).toHaveBeenCalledOnce();
+        await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!.click());
         expect(createdNames).toEqual([...expected, '转身']);
       }
     } finally {

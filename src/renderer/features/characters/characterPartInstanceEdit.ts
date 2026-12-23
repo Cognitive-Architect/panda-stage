@@ -88,7 +88,7 @@ export function captureCharacterPartInstanceEditTarget(
   return { scope, snapshot, partId, timeMs: ui.currentTimeMs, autoKey: ui.characterMotionAutoKey };
 }
 
-function targetCurrent(target: CharacterPartInstanceEditTarget): boolean {
+export function isCharacterPartInstanceEditTargetCurrent(target: CharacterPartInstanceEditTarget): boolean {
   const { scope, snapshot, partId } = target;
   const ui = timelineUiStore.getSnapshot();
   return selectionStore.getCharacterInstanceEditScope() === scope &&
@@ -118,7 +118,7 @@ function pixelBounds(asset: ImageAsset, image: HTMLImageElement | undefined): Vi
 export async function replaceCharacterPartInstanceSource({
   target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, anchors, isCurrent, writeTarget = 'auto',
 }: CharacterPartInstanceReplaceOptions): Promise<boolean> {
-  const active = () => targetCurrent(target) && (isCurrent?.() ?? true);
+  const active = () => isCharacterPartInstanceEditTargetCurrent(target) && (isCurrent?.() ?? true);
   if (!active()) return false;
   const { snapshot, scope, partId } = target;
   const address = { shotId: scope.shotId, layerId: scope.layerId, partId };
@@ -186,7 +186,7 @@ export function restoreCharacterPartInstanceSource(
   target: CharacterPartInstanceEditTarget,
   writeTarget: CharacterPartAttachmentWriteTarget = 'auto',
 ): boolean {
-  if (!targetCurrent(target)) return false;
+  if (!isCharacterPartInstanceEditTargetCurrent(target)) return false;
   const { snapshot, scope, partId } = target;
   const key = writesAttachmentKey(target, writeTarget);
   const address = { shotId: scope.shotId, layerId: scope.layerId, partId };
@@ -204,7 +204,7 @@ export function restoreCharacterPartInstanceSource(
 export function deleteCharacterPartAttachmentAtTarget(
   target: CharacterPartInstanceEditTarget, eventId: string,
 ): boolean {
-  if (!targetCurrent(target)) return false;
+  if (!isCharacterPartInstanceEditTargetCurrent(target)) return false;
   const { snapshot, scope, partId } = target;
   const stored = snapshot.project.shots.find(shot => shot.id === scope.shotId)?.timelineEvents.find(event =>
     event.id === eventId && event.type === 'character-part-attachment' && event.layerId === scope.layerId && event.partId === partId);

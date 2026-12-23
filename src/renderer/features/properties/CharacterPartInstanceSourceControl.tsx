@@ -18,6 +18,7 @@ import {
 import { useProjectImageThumbnails } from '../characters/CharacterIdentity';
 import {
   captureCharacterPartInstanceEditTarget,
+  isCharacterPartInstanceEditTargetCurrent,
   characterPartInstanceImageSource,
   deleteCharacterPartAttachmentAtTarget,
   planCharacterPartReplacementPreview,
@@ -180,7 +181,9 @@ export function CharacterPartInstanceSourceControl({
     try {
       const changed = await replaceCharacterPartInstanceSource({ ...request, allowRigidFallback, isCurrent });
       if (!isCurrent()) return false;
-      if (!changed) setError('编辑位置已变化，请重新打开替换窗口确认。');
+      if (!changed && !isCharacterPartInstanceEditTargetCurrent(request.target)) {
+        setError('编辑位置已变化，请重新打开替换窗口确认。');
+      }
       return changed;
     } catch (cause) {
       if (!isCurrent()) return false;

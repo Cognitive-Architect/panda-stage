@@ -1482,7 +1482,7 @@ export function FlaCharacterImportFlow({
     let imported = 0;
     let skipped = 0;
     let failed = 0;
-    const needsRepair: string[] = [];
+    let needsRepair = 0;
     const doneKey = JSON.stringify([currentOpenInstanceId, sha]);
     onCommittingChange?.(true);
     try {
@@ -1498,7 +1498,7 @@ export function FlaCharacterImportFlow({
         if (!mountedRef.current || sessionIdRef.current !== ownedSessionId || batchPrepTokenRef.current !== token) break;
         const editable = ready?.ok && ready.capability === 'EDITABLE_PARTS_READY';
         if (!canConfirmFlaCharacterPreview(ready)) {
-          if (editable) needsRepair.push(entry.target.userLabel);
+          if (editable) needsRepair += 1;
           else failed += 1;
           continue;
         }
@@ -1589,7 +1589,7 @@ export function FlaCharacterImportFlow({
       }
       if (mountedRef.current) {
         if (imported > 0) transition('preview-ready');
-        setStatusMessage(`批量导入完成：新建 ${imported} 套，跳过 ${skipped} 套已创建角色${needsRepair.length ? '，待补取：' + needsRepair.join('、') : ''}${failed > 0 ? `，未完成 ${failed} 套` : ''}。`);
+        setStatusMessage(`批量导入完成：新建 ${imported} 套，跳过 ${skipped} 套已创建角色${needsRepair ? '，待补取 ' + needsRepair + ' 套' : ''}${failed > 0 ? `，未完成 ${failed} 套` : ''}。`);
       }
     } finally {
       onCommittingChange?.(Boolean(pendingCreateOperationRef.current));
@@ -1997,6 +1997,8 @@ export function FlaCharacterImportFlow({
                     cachedEntry.status === 'PREVIEW_READY' &&
                     isPoseCacheFresh(entryPoseKey),
                   );
+                  const repairNeeded = cachedReady && cachedEntry?.ok &&
+                    cachedEntry.capability === 'EDITABLE_PARTS_READY' && !canConfirmFlaCharacterPreview(cachedEntry);
                   const snapshotMatch = Boolean(
                     sourceSha256Ref.current &&
                     snapshot?.project.assets.some(asset =>
@@ -2059,11 +2061,13 @@ export function FlaCharacterImportFlow({
                             : enabled ? `${entry.target.frameCount} 个整体姿势` : '暂不可用'}</small>
                           {completedCharacterOnReopen
                             ? <span className="fla-character-import-pose-badge">已导入</span>
-                            : snapshotMatch
-                              ? <span className="fla-character-import-pose-badge">已存快照</span>
-                              : cachedReady
-                                ? <span className="fla-character-import-pose-badge">已保留预览</span>
-                                : null}
+                            : repairNeeded
+                              ? <span className="fla-character-import-pose-badge">待补取</span>
+                              : snapshotMatch
+                                ? <span className="fla-character-import-pose-badge">已存快照</span>
+                                : cachedReady
+                                  ? <span className="fla-character-import-pose-badge">已保留预览</span>
+                                  : null}
                           {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
                         </span>
                       </button>
