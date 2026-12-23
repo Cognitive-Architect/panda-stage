@@ -1,6 +1,6 @@
 import type { CompositionClockDirection } from './composition-source-time';
 import { sampleLayerProceduralController, sampleLayerProceduralRoot, sampleLayerProceduralSurface } from './layer-procedural-motion';
-import { layerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
+import { prepareLayerAdjustmentPasses, type LayerAdjustmentPass } from './adjustment-layer-effects';
 import { evaluateLayerEffectStack } from './layer-effect-stack';
 import { resolveActiveSkinIdAtTime, resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting, resolveActiveLayerParentScope, resolvePreparedConstraintGroups, resolvePreparedParentScope } from './layer-parent-space';
@@ -1446,12 +1446,10 @@ function evaluatePreparedShot(
         : null;
 
     const effectStack = evaluateLayerEffectStack(layer.effectStack, timeMs);
-    const adjustments = shot.layers.some(row => row.adjustment?.enabled) ? layerAdjustmentPasses(shot, layer, timeMs) : undefined;
     const controllerRoot = layer.proceduralMotion?.length
       ? sampleLayerProceduralRoot(finalTransform, layer.proceduralMotion, timeMs) : undefined;
     const pose: EvaluatedLayer = {
       ...(effectStack ? { effectStack } : {}),
-      ...(adjustments?.length ? { adjustments } : {}),
       id: layer.id,
       ...(pinWarp ? { pinWarp } : {}),
       ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
@@ -1611,12 +1609,18 @@ function evaluatePreparedShot(
   } else {
     lockedLayers = solve(scopedLayers);
   }
+  // External adjustment stacks depend on the current Shot and clock, not
+  // just a held target or its parent group. Like masks, attach them after
+  // the retained pose solve so edits/seeks do not invalidate unrelated poses.
+  const adjustmentsFor = prepareLayerAdjustmentPasses(shot, timeMs);
   return {
     shotId: shot.id,
     timeMs,
     backgroundLayerId: shot.backgroundLayerId,
-    layers: applyResolvedCoverageMasks(lockedLayers.map(row => {
-      const authored = prepared.layersById.get(row.id);
+    layers: applyResolvedCoverageMasks(lockedLayers.map(cachedRow => {
+      const authored = prepared.layersById.get(cachedRow.id);
+      const adjustments = authored && adjustmentsFor?.(authored);
+      const row = adjustments?.length ? { ...cachedRow, adjustments } : cachedRow;
       const controllers = authored?.proceduralMotion;
       if (!controllers?.some(controller => controller.kind === 'squash' &&
         Boolean(sampleLayerProceduralController(controller, timeMs)?.amount))) return row;

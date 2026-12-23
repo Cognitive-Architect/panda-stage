@@ -13,6 +13,16 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
   const sampled = timeMs === undefined ? undefined : evaluateShotAtTime(shot, timeMs, project, { observeActionMix: true });
   const active = sampled?.layers.find(item => item.id === layer.id);
   const warp = active?.pinWarp;
+  const passes = active?.adjustments ?? [];
+  let remainingEffects = 32;
+  let adjustmentsTruncated = passes.length > 16;
+  const adjustments = passes.slice(0, 16).map(pass => {
+    const effects = pass.effects.slice(0, remainingEffects);
+    remainingEffects -= effects.length;
+    adjustmentsTruncated ||= effects.length !== pass.effects.length;
+    return { sourceLayerId: pass.id, ...(pass.maskLayerId && { maskLayerId: pass.maskLayerId }),
+      effectCount: pass.effects.length, effects };
+  });
   return {
     shotId: shot.id, layerId: layer.id,
     capabilities: new LayerService().inspectVisualEditCapabilities(project, shot.id, layer.id),
@@ -32,6 +42,7 @@ export function summarizeDesktopLayerVisual(project: Project, shot: Shot, layer:
         poseTimesMs: layer.pinWarp.poses.map(pose => pose.timeMs) } : null },
     ...(active ? { timeDomain: 'shot-local', timeMs: sampled?.timeMs,
       evaluated: { proceduralMotion: active.proceduralMotion ?? null, coverageMask: active.coverageMask ?? null, effects: active.visualEffects ?? null,
+        adjustmentCount: passes.length, adjustments, adjustmentsTruncated,
         depth: active.effectiveDepth ?? 0, cameraSpace: active.effectiveCameraSpace ?? 'world',
         ...(active.layeredCharacterAction?.mix ? {
           actionContributions: active.layeredCharacterAction.mix.map(({ action, eventId, weight, localTimeMs }) =>

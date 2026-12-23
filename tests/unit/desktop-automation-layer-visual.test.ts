@@ -18,7 +18,7 @@ function setup(project = buildProject()) {
     execute({ name: 'layer.visual.edit', session, expectedRevision, shotId: IDS.shot, layerId, edit });
   const query = (layerId: string, timeMs?: number) =>
     execute({ name: 'query', target: { kind: 'layer-visual', shotId: IDS.shot, layerId, timeMs } });
-  return { run, query };
+  return { run, query, execute, session };
 }
 
 it('uses the real coverage graph and formal effect/depth projection for an explicit layer', () => {
@@ -130,4 +130,35 @@ it('reports final-shot authoring restrictions without suggesting a preview is a 
   expect(run(IDS.layerAsset, { kind: 'warp.bind', timeMs: 0 })).toMatchObject({ ok: false });
   expect(run(IDS.layerAsset, { kind: 'coverage-mask', targetLayerIds: [IDS.layerChar] })).toMatchObject({ ok: false });
   expect(editorProjectStore.getSnapshot()).toBe(before);
+});
+
+it('reads the native ordered adjustment values immediately after keyed edit, undo and reopened project', () => {
+  const { execute, query, session } = setup();
+  const effectId = '72300000-0000-4000-8000-000000000006';
+  const create = execute({ name: 'effects.adjustment.set', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    shotId: IDS.shot, title: 'Prop grade', adjustment: { enabled: true, scope: { kind: 'objects', layerIds: [IDS.layerAsset] } },
+    effectStack: [{ id: effectId, enabled: true, settings: { kind: 'grade', hue: 0, brightness: 1, saturation: 1, contrast: 1 },
+      keys: [{ property: 'brightness', timeMs: 0, value: 1, interpolation: 'linear' },
+        { property: 'brightness', timeMs: 1000, value: 2, interpolation: 'linear' }] }],
+  });
+  if (!create.ok) throw Error(create.message);
+  const sourceLayerId = create.data.layerId;
+  const read = (timeMs: number, brightness: number) => expect(query(IDS.layerAsset, timeMs)).toMatchObject({
+    ok: true, data: { timeMs, evaluated: { adjustmentCount: 1, adjustmentsTruncated: false,
+      adjustments: [{ sourceLayerId, effectCount: 1, effects: [{ id: effectId, settings: { kind: 'grade', brightness } }] }] } },
+  });
+  read(0, 1); read(500, 1.5);
+  expect(query(IDS.layerChar, 500)).toMatchObject({ ok: true, data: { evaluated: { adjustmentCount: 0, adjustments: [] } } });
+  expect(execute({ name: 'effects.stack.edit', session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+    shotId: IDS.shot, layerIds: [sourceLayerId], edit: { kind: 'key.set', effectId,
+      key: { property: 'brightness', timeMs: 1000, value: 3, interpolation: 'linear' } },
+  })).toMatchObject({ ok: true });
+  read(500, 2);
+  expect(editorProjectStore.undo()).toBe(true);
+  read(500, 1.5);
+  expect(editorProjectStore.redo()).toBe(true);
+  read(500, 2);
+  const reopened = JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project));
+  editorProjectStore.open('C:/temp/reopened-adjustment.pandastage', reopened);
+  read(500, 2); read(0, 1);
 });

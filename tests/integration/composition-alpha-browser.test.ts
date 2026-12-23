@@ -86,6 +86,14 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     expect(pathGlow.sameSeek).toBe(true);
     expect(pathGlow.sameFormal).toBe(true);
 
+    const { adjustmentRevision } = JSON.parse(report!) as { adjustmentRevision: {
+      original: number[]; middle: number[]; changed: number[]; sameCold: boolean;
+      undo: boolean; redo: boolean; reopen: boolean; unrelated: boolean;
+    } };
+    expect(adjustmentRevision.middle[0]).toBeGreaterThan(adjustmentRevision.original[0]!);
+    expect(adjustmentRevision.changed[0]).toBeGreaterThan(adjustmentRevision.middle[0]!);
+    expect(adjustmentRevision).toMatchObject({ sameCold: true, undo: true, redo: true, reopen: true, unrelated: true });
+
     const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
     const { portraitCaptions } = JSON.parse(report!) as { portraitCaptions: Record<'horizontal' | 'portrait' | 'hidden', { count: number; minX: number; maxX: number; boxes: { y: number; height: number }[] }> };
     expect(portraitCaptions.horizontal.count).toBeGreaterThan(10);
