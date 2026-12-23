@@ -11,7 +11,9 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { directorSelections, prepareDirectorReview, recordDirectorSourceSelections, reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { directorReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject, IDS } from '../unit/domain/testProject';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
 it('previews and reverses only an explicit independent group from a persisted receipt on a reopened native Project', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-director-groups-'));
@@ -359,7 +361,15 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
     const projects = new ProjectService();
     const { project: created } = await projects.create(root, { name: '原生选键' });
     const project = { ...buildProject(), id: created.id };
-    const duplicate = new ShotService().duplicate(project, IDS.shot);
+    const initialDuplicate = new ShotService().duplicate(project, IDS.shot);
+    const sequenceId = randomUUID(), firstOccurrence = randomUUID(), repeatedOccurrence = randomUUID();
+    const eventId = randomUUID(), otherEvent = randomUUID();
+    const event = (id: string, startMs: number) => ({ id, type: 'opacity' as const, layerId: IDS.layerAsset,
+      startMs, endMs: startMs + 250, from: 1, to: 0.8, easing: 'linear' as const });
+    const duplicate = mode !== 'ordinary' ? initialDuplicate : ProjectSchema.parse({ ...initialDuplicate,
+      activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '回放两次', occurrences:
+        [firstOccurrence, repeatedOccurrence].map(id => ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 })) }],
+      shots: initialDuplicate.shots.map(shot => shot.id !== IDS.shot ? shot : { ...shot, timelineEvents: [event(eventId, 500), event(otherEvent, 1000)] }) });
     const second = duplicate.shots[1]!;
     const secondLayer = second.layers.find(l => l.source.kind === 'asset' && l.id !== second.backgroundLayerId)!;
     editor.open(root, duplicate);
@@ -385,8 +395,14 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
         key(second.id, secondLayer.id, 60), { name: 'camera.edit', shotId: IDS.shot,
           edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.2 } } }] }] });
     const candidateId = (started.candidates as Array<{ id: string }>)[0]!.id;
+    if (mode === 'ordinary') {
+      expect(rehearsal({ kind: 'confirm', setId: started.setId, candidateId, expectedRevision: original.revision,
+        reviewOccurrence: { shotId: IDS.shot, sequenceId, occurrenceId: randomUUID() } })).toMatchObject({ status: 'adoption-blocked' });
+      expect(editor.getSnapshot()).toBe(original);
+    }
     const adoption = rehearsal({ kind: 'confirm', setId: started.setId, candidateId,
-      expectedRevision: original.revision, directorNote: '缩脖子与收腿' });
+      expectedRevision: original.revision, directorNote: '缩脖子与收腿',
+      ...(mode === 'ordinary' && { reviewOccurrence: { shotId: IDS.shot, sequenceId, occurrenceId: repeatedOccurrence } }) });
     const receipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(adoption.directorReceipt)!;
     const reviewStore = createDirectorReviewStore(directory);
     await reviewStore.save(project.id, root, receipt);
@@ -411,6 +427,16 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
     const locate = (shotId: string) => selections.find(row => row.rootKeys?.some(loc => loc.shotId === shotId))!;
     expect(locate(IDS.shot).rootKeys).toMatchObject([{ shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500 }]);
     expect(locate(second.id).rootKeys).toMatchObject([{ shotId: second.id, layerId: secondLayer.id, timeMs: 500 }]);
+    if (mode === 'ordinary') {
+      expect(reopened.reviewLocations).toMatchObject([{ shotId: IDS.shot, occurrenceId: repeatedOccurrence,
+        sequenceId, frame: 60, contextEventIds: [eventId] }]);
+      const selectedRoot = locate(IDS.shot);
+      expect(selectedRoot.reviewLocations).toEqual(reopened.reviewLocations);
+      expect(locate(second.id).reviewLocations).toBeUndefined();
+      expect(directorReviewOccurrences(reopenSnapshot.project, selectedRoot.rootKeys![0]!, selectedRoot.reviewLocations![0]))
+        .toMatchObject([{ clue: { occurrenceId: repeatedOccurrence, frame: 60 },
+          entries: [{ kind: 'plot' }, { kind: 'event', source: { id: eventId } }, { kind: 'frame' }] }]);
+    }
     const { candidateId: sourceId, candidateVersion, selectionId } = locate(IDS.shot);
     const selection = { candidateId: sourceId, candidateVersion, selectionId };
     expect(directorReviewLocators(reopened)).toContainEqual(expect.objectContaining({
@@ -533,4 +559,80 @@ it.each(['ordinary', 'long', 'chain', 'overwrite-then-restore', 'derived', 'deri
     editor.clear();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it.each(['bone', 'part'] as const)('persists and withdraws one actual %s motion key, keeping later face edits and the exact repeated occurrence', async kind => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-director-articulation-'));
+  const root = path.join(dir, '五湖.pandastage'), sessionId = randomUUID();
+  const projects = new ProjectService();
+  try {
+    const created = await projects.create(root, { name: '五湖' });
+    const fixture = buildBoneFixture();
+    const boneId = randomUUID(), sequenceId = randomUUID(), first = randomUUID(), repeated = randomUUID();
+    const rigged = withBones(fixture.project, fixture.characterId, [{ id: boneId, name: '小腿', parentBoneId: null,
+      restLocal: { x: 0, y: 0, rotationDeg: 0 } }]);
+    const project = ProjectSchema.parse({ ...rigged, id: created.project.id, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '收腿两次', occurrences: [first, repeated].map(id =>
+        ({ id, shotId: fixture.shotId, sourceInMs: 0, sourceOutMs: 2000 })) }] });
+    editor.open(root, project);
+    const run = (command: object, directorReceipt?: unknown) => {
+      const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId, directorReceipt,
+        command: { ...command, session: { sessionId, projectId: project.id, instanceId: editor.getProjectInstanceId()! } },
+      }), () => false);
+      if (!result.ok) throw Error(result.message);
+      return result.data;
+    };
+    const key = (value: number) => ({ ...(kind === 'bone' ? { name: 'character.bone.keyframe', boneId } :
+      { name: 'character.part.keyframe', partId: fixture.partIds[0] }), shotId: fixture.shotId, layerId: fixture.layerId,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.rotationDeg': value } } });
+    const edit = (value: number) => run({ ...key(value), expectedRevision: editor.getSnapshot()!.revision });
+    const rehearsal = (action: object) => run({ name: 'rehearsal', action });
+    edit(10);
+    const initial = editor.getSnapshot()!;
+    const start = rehearsal({ kind: 'start', goal: '收腿', shotIds: [fixture.shotId], expectedRevision: initial.revision,
+      variants: [{ label: '收腿', operations: [key(40)] }] });
+    const adopted = rehearsal({ kind: 'confirm', setId: start.setId, candidateId: (start.candidates as { id: string }[])[0]!.id,
+      expectedRevision: initial.revision, reviewOccurrence: { shotId: fixture.shotId, sequenceId, occurrenceId: repeated } });
+    expect(adopted).toMatchObject({ status: 'confirmed', changed: true });
+    const receipt = DesktopAutomationRendererRequestSchema.shape.directorReceipt.parse(adopted.directorReceipt)!;
+    await createDirectorReviewStore(dir).save(project.id, root, receipt);
+    const adoptedProject = editor.getSnapshot()!.project;
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(initial.project);
+    expect(editor.redo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(adoptedProject);
+    editor.editProject(current => ProjectSchema.parse({ ...current, shots: current.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id !== IDS.layerChar || layer.source.kind !== 'character' ? layer :
+        { ...layer, source: { ...layer.source, expressionId: IDS.expressionAngry } }),
+    })) }), '后改表情');
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.clear(); editor.open(root, (await projects.openReadOnly(root)).project);
+    const reopened = await createDirectorReviewStore(dir).get(project.id, root, receipt.id);
+    const review = (action: object) => run({ name: 'director.review', expectedRevision: editor.getSnapshot()!.revision,
+      action: { kind: 'reverse', reviewId: reopened.id, ...action } }, reopened);
+    const options = review({ preview: true }).selections as ReturnType<typeof directorSelections>;
+    expect(options).toHaveLength(1);
+    const selection = options[0]!;
+    expect(selection.rootKeys).toBeUndefined();
+    expect(selection.motionKeys).toMatchObject([{ shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 500,
+      track: expect.stringContaining(kind === 'bone' ? boneId : fixture.partIds[0]) }]);
+    expect(selection.reviewLocations).toMatchObject([{ occurrenceId: repeated, frame: 60 }]);
+    expect(directorReviewOccurrences(editor.getSnapshot()!.project, selection.motionKeys![0]!, selection.reviewLocations![0]))
+      .toMatchObject([{ clue: { occurrenceId: repeated, frame: 60 }, entries: [{ kind: 'plot' }, { kind: 'character' }, { kind: 'frame' }] }]);
+    const { candidateId, candidateVersion, selectionId } = selection;
+    const pick = { candidateId, candidateVersion, selectionId };
+    edit(70);
+    expect(review({ preview: true, selection: pick })).toMatchObject({ keyConflicts: [
+      { current: 70, previouslyAdopted: 40, proposed: 10 },
+    ], wouldChange: false });
+    expect(editor.undo()).toBe(true);
+    expect(review({ selection: pick, operationId: randomUUID() })).toMatchObject({ changed: true });
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar))
+      .toMatchObject({ source: { expressionId: IDS.expressionAngry } });
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === fixture.layerId)?.shotMotion)
+      .toEqual(initial.project.shots[0]!.layers.find(layer => layer.id === fixture.layerId)?.shotMotion);
+    expect(review({ selection: pick, operationId: randomUUID() })).toMatchObject({ changed: false });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 });

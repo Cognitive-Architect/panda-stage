@@ -513,6 +513,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('confirm'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: z.number().int().nonnegative(),
       repairApproval: z.literal(true).optional(),
       directorNote: z.string().trim().min(1).max(160).optional(),
+      reviewOccurrence: EditorialCueLocation.extend({ shotId: z.uuid() }).optional(),
       authorizeSharedImpact: z.boolean().optional(),
       acceptPartialMedia: z.boolean().optional(),
       adoption: RehearsalAdoptionSchema.optional(),

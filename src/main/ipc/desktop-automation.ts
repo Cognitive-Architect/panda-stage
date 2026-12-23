@@ -2911,7 +2911,7 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
-        const { observeAfter, setId, candidateId, acceptPartialMedia, adoption } = command.action;
+        const { observeAfter, setId, candidateId, acceptPartialMedia, adoption, reviewOccurrence } = command.action;
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -3072,6 +3072,10 @@ export async function startDesktopAutomation(options: {
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success && data.candidateId === candidateId &&
+                  (reviewOccurrence ? verified.data.reviewLocations?.length &&
+                    verified.data.reviewLocations.every(location => location.shotId === reviewOccurrence?.shotId &&
+                      location.sequenceId === reviewOccurrence?.sequenceId &&
+                      location.occurrenceId === reviewOccurrence?.occurrenceId) : !verified.data.reviewLocations) &&
                   JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions) &&
                   JSON.stringify(verified.data.deferredRehearsalBeats) === JSON.stringify(stored.adoptionGate?.deferred)) {
                 try {

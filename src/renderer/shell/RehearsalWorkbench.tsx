@@ -2,7 +2,8 @@ import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchSe
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
@@ -42,7 +43,7 @@ import { footContactObservation } from '../../domain/services/FootContactAlignme
 type Command = z.infer<typeof DesktopRehearsalSchema>;
 type Action = Command['action'];
 type ImpactItem = { label: string; beforeMs?: number; afterMs?: number };
-type Candidate = { id: string; label: string; version: number; changed: number; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
+type Candidate = { id: string; label: string; version: number; changed: number; paths?: RehearsalSelector[][]; directEdits?: ImpactItem[]; followingEffects?: ImpactItem[]; fixedSoundTimings?: { label: string; atMs: number }[]; historicalOnly?: true; alreadyPresent?: true; castingOnly?: true; sharedImpact?: { affectedShotIds: string[] } };
 export type ActorStanceDraft = {
   shotId: string; setId: string; candidate: Candidate;
   basis: EditorProjectSnapshot; instanceId: number; previewed: boolean;
@@ -135,6 +136,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   const running = useRef(false);
   const [selectedPicks, setSelectedPicks] = useState<string[]>([]);
   const [partialCandidateId, setPartialCandidateId] = useState<string>();
+  const [reviewAppearance, setReviewAppearance] = useState<{ candidateId: string; version: number; revision: number; instanceId: number; sequenceId: string; occurrenceId: string; shotId: string }>();
   const currentScope = useRef({ revision, session, visible, visibilityEpoch: 0 });
   useLayoutEffect(() => {
     const previous = currentScope.current;
@@ -198,6 +200,12 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         editorialReviewTargets(currentProject, shot.id, occurrenceId, frame, takeId, layerId) }
     : undefined;
 
+  function selectedReviewOccurrence(candidate: Candidate) {
+    if (!reviewAppearance || reviewAppearance.candidateId !== candidate.id || reviewAppearance.version !== candidate.version ||
+        reviewAppearance.revision !== revision || reviewAppearance.instanceId !== instanceId || reviewAppearance.shotId !== shot.id ||
+        reviewAppearance.sequenceId !== editorialObservation?.id) return;
+    return { shotId: shot.id, sequenceId: reviewAppearance.sequenceId, occurrenceId: reviewAppearance.occurrenceId };
+  }
   const maximumContactFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
   const shotIndex = shots.findIndex(item => item.id === shot.id);
   const adjacentShot = (neighbor: Shot | undefined) => neighbor && ({
@@ -286,15 +294,17 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     setError('');
   }
 
-  function jumpToDirectorKey(key: Parameters<typeof liveDirectorKeyOccurrences>[1], appearance: LiveDirectorKeyOccurrence, observedRevision: number) {
+  function jumpToDirectorKey(key: Parameters<typeof liveDirectorKeyOccurrences>[1], appearance: LiveDirectorKeyOccurrence, observedRevision: number, recorded?: DirectorReviewLocation) {
     const current = editorProjectStore.getSnapshot();
-    const exact = current?.revision === observedRevision && liveDirectorKeyOccurrences(current.project, key).find(row =>
+    const exact = current?.revision === observedRevision && directorReviewOccurrences(current.project, key, recorded).find(row =>
       row.sequenceId === appearance.sequenceId && row.takeId === appearance.takeId &&
-      row.clue.occurrenceId === appearance.clue.occurrenceId && row.clue.frame === appearance.clue.frame);
+      row.clue.occurrenceId === appearance.clue.occurrenceId && row.clue.frame === appearance.clue.frame &&
+      (!appearance.clue.source || row.entries?.some(entry => entry.source?.kind === appearance.clue.source?.kind &&
+        entry.source?.id === appearance.clue.source?.id)));
     if (!exact) {
       setError('当前出镜已改动或不再包含该关键帧，未跳到其他出镜。'); return;
     }
-    jumpToEditorialClue(exact.sequenceId, exact.clue, observedRevision, exact.takeId);
+    jumpToEditorialClue(exact.sequenceId, { ...exact.clue, ...(appearance.clue.source && { source: appearance.clue.source }) }, observedRevision, exact.takeId);
   }
 
   function jumpToAudit(shotId: string, finding: RehearsalAuditLocator, observedRevision: number, candidateId: string) {
@@ -815,11 +825,20 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
             }}><option value="">未判定</option><option value="improved" disabled={repair.previewed?.get(candidate.id)?.version !== candidate.version ||
               repair.previewed?.get(candidate.id)?.revision !== revision}>有改善（须先预览）</option><option value="no-gain">无改善</option>
               <option value="worse">变差</option><option value="uncertain">难分</option></select></label>}
+        {candidate.paths?.some(path => directorMotionKeyLocator(path)?.shotId === shot.id) && !!editorialObservation?.reviewOccurrences.length && !candidate.historicalOnly &&
+          <label>采纳定位（可选）<select aria-label={candidate.label + ' 采纳出镜'} disabled={pending}
+            value={selectedReviewOccurrence(candidate)?.occurrenceId ?? ''} onChange={event =>
+              setReviewAppearance(event.target.value && instanceId !== null ? { candidateId: candidate.id, version: candidate.version, revision, instanceId,
+                shotId: shot.id, sequenceId: editorialObservation.id, occurrenceId: event.target.value } : undefined)}>
+            <option value="">只采纳源镜头，不指定出镜</option>
+            {editorialObservation.reviewOccurrences.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+          </select></label>}
         {partialCandidateId === candidate.id && <Button variant="secondary" disabled={pending}
           onClick={() => setPartialCandidateId(undefined)}>先不采纳</Button>}
         <Button disabled={pending || !candidate.changed || candidate.historicalOnly || candidate.alreadyPresent || repairReadOnly ||
           (!!repair && (repair.stopped || repair.reviewed !== candidate.id || !['local', 'continuous'].includes(repair.scope.tier)))} onClick={() => handle(async run => {
           const confirmed = await run({ kind: 'confirm', setId: setId!, candidateId: candidate.id, expectedRevision: revision,
+            ...(selectedReviewOccurrence(candidate) && { reviewOccurrence: selectedReviewOccurrence(candidate) }),
             ...(partialCandidateId === candidate.id ? { acceptPartialMedia: true } : {}),
             ...(repair && { repairApproval: true as const }),
             ...(candidate.sharedImpact ? { authorizeSharedImpact: true } : {}) });
@@ -920,7 +939,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     {session && <ShotArtworkReturnControls key={session.projectId + ':' + session.instanceId}
       assets={editorProjectStore.getSnapshot()?.project.assets ?? []} revision={revision} pending={pending || !visible} handle={handle} />}
     {session && <DirectorSelectionHistory session={session} revision={revision} shotId={shot.id} blocked={pending || !visible} receiptChecks={receiptChecks} locateDeferredBeat={jumpToDeferredBeat}
-      rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: key => liveDirectorKeyOccurrences(currentProject, key), jump: jumpToDirectorKey } : undefined} />}
+      rootNavigation={onEditorialPreview && currentProject?.id === projectId ? { options: (key, recorded) => directorReviewOccurrences(currentProject, key, recorded), jump: jumpToDirectorKey } : undefined} />}
     {error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null}
   </dialog>{confirmDialog}</>;
 }

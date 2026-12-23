@@ -1,7 +1,7 @@
 import { sequenceCheckpointContentDigest, sequencePrefixProof } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
-import { assertEditorialReviewRange, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, captureDirectorReviewLocations, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
 import { validRehearsalDeferredBeat, rehearsalRequiredCues } from '../../domain/services/RehearsalAdoption';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -19,7 +19,7 @@ import { ProjectSchema } from '../../domain';
 import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
-import { directorRootKeyLocator, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
+import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -2258,6 +2258,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             message: 'Confirming shared character, shared scene, or subtitle style changes requires authorizeSharedImpact: true.',
           });
         }
+        // A location is optional. Explicit selection is checked against the
+        // actual rebased picture, not inferred from a source name or playhead.
+        const requestedLocation = action.reviewOccurrence;
+        const candidateKeys = candidate.changes.flatMap(change => {
+          const key = directorMotionKeyLocator(change.path);
+          return key ? [key] : [];
+        });
+        if (requestedLocation && (set.liveComicCue || !set.shotIds.includes(requestedLocation.shotId) ||
+          !captureDirectorReviewLocations(rebased.project, candidateKeys, requestedLocation).length))
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '选中的出镜不包含此候选的有效原生关键帧；未采纳。' });
         const gate = candidate.adoptionGate;
         const retainedRequired = retainedAdoptionRequirements(gate);
         const adoption = action.adoption ?? (gate && retainedRequired
@@ -2321,13 +2332,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const preparedReceipt = prepareDirectorReview(current, rebased.project, set.shotIds, reviewTitle, set.scopeOptions);
           const exactRootMoves = completeRootMoveOrigins(preparedReceipt.changes, candidate.changes);
           const pickedRootMoves = candidate.combined ? completeRootMoveOrigins(candidate.changes, candidate.changes) : undefined;
-          const receipt = recordDirectorSourceSelections({ ...preparedReceipt,
+          let receipt = recordDirectorSourceSelections({ ...preparedReceipt,
             ...(deferred && { deferredRehearsalBeats: deferred }),
             ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
             changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {
               // A direct adoption has a known source too, but only promote actual,
-              // exact authored keys. Do not advertise unpicked or inseparable paths.
-              const key = directorRootKeyLocator(change.path);
+              // exact authored motion keys. Do not advertise unpicked or inseparable paths.
+              const key = directorMotionKeyLocator(change.path);
               const field = change.path.at(-1);
               const fullMove = !!change.retimeBundle && exactRootMoves.has(change.retimeBundle);
               if (!fullMove && change.retimeBundle && pickedRootMoves?.has(change.retimeBundle)) {
@@ -2337,7 +2348,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                   field.field !== 'value' || typeof change.before !== 'number' || typeof change.after !== 'number' ||
                   candidate.changes.some(source => {
                     if (source.before !== undefined && source.after !== undefined) return false;
-                    const sibling = directorRootKeyLocator(source.path);
+                    const sibling = directorMotionKeyLocator(source.path);
                     return sibling?.shotId === key.shotId && sibling.layerId === key.layerId && sibling.track === key.track;
                   }) ||
                   !candidate.changes.some(source => pathKey(source.path) === pathKey(change.path) &&
@@ -2345,6 +2356,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
                 label: candidate.label, path: change.path }] };
             }) }, current, rebased.project, candidate.followingPaths);
+          if (requestedLocation) {
+            const keys = receipt.changes.flatMap((change, index) => {
+              const key = directorMotionKeyLocator(change.path);
+              return key && receipt.sourceSelectionIds?.[index] && change.sources?.length ? [key] : [];
+            });
+            const locations = captureDirectorReviewLocations(rebased.project, keys, requestedLocation);
+            if (!locations.length || locations.length > 128) throw Error('不能保留此出镜的精确局部采纳记录。');
+            receipt = DirectorReceiptSchema.parse({ ...receipt, reviewLocations: locations });
+          }
           if (new TextEncoder().encode(serializeRehearsalRecord(receipt, MAX_DIRECTOR_RECEIPT_BYTES)).byteLength > MAX_DIRECTOR_RECEIPT_BYTES) {
             throw new Error('Split the combined review into smaller selections before confirming.');
           }
@@ -2355,7 +2375,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (title && rebased.project !== current) {
           try { directorReceipt = prepareReview(title); }
           catch (error) {
-            if (namedReview) throw error;
+            if (namedReview || requestedLocation) throw error;
             // Advisory automatic receipts cannot make a previously valid
             // confirmation fail. Do not catch or alter the native edit below.
             defaultReviewUnavailable = true;

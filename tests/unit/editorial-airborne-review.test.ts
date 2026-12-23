@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { animationTargetIdentity } from '../../src/domain/models/animationCore';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
@@ -8,8 +9,9 @@ import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeSe
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { EditorialReviewClueSchema } from '../../src/shared/rehearsal-observation-audit';
-import { editorialReviewPosition, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview } from '../../src/shared/rehearsal-editorial-observation';
+import { captureDirectorReviewLocations, directorReviewOccurrences, editorialReviewPosition, liveDirectorKeyOccurrences, locateLiveEditorialReview, matchesLiveEditorialPreview } from '../../src/shared/rehearsal-editorial-observation';
 import { buildProject, IDS } from './domain/testProject';
+import { adaptiveCharacterOf, buildBoneFixture } from '../helpers/boneTreeFixtures';
 
 it('reports an authored airborne window only on the exact actor, event and occurrence, following native retime', () => {
   const base = buildProject(), sequenceId = randomUUID(), opening = randomUUID(), repeated = randomUUID();
@@ -151,4 +153,68 @@ it('offers only a real current frame for the same authored key and explicitly di
   expect(liveDirectorKeyOccurrences({ ...authored, shotTakes: [] }, exact)).toMatchObject([
     { clue: { occurrenceId: first }, takeId: null },
   ]);
+});
+
+it('captures one expressly chosen appearance and joins plot/event/actor/frame without names or repeat inference', () => {
+  const base = buildProject();
+  const [sequenceId, first, repeated, eventId, sameNameEvent, sameActorId, overlappingEvent] = Array.from({ length: 7 }, () => randomUUID());
+  const key = { shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 500,
+    track: animationTargetIdentity({ kind: 'layer', layerId: IDS.layerChar }) + '/transform.offsetX' };
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '两次同镜头', occurrences: [first, repeated].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 })) }],
+    shots: base.shots.map(shot => ({ ...shot, layers: [...shot.layers.map(layer => layer.id !== IDS.layerChar ? layer : {
+      ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: IDS.layerChar }, property: 'transform.offsetX',
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 40, interpolationToNext: 'linear' }] }] },
+    }), { ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: sameActorId, zIndex: 9 }],
+      timelineEvents: [eventId, sameNameEvent, overlappingEvent].map((id, i) => ({ id, type: 'move', layerId: i === 1 ? sameActorId : IDS.layerChar,
+        startMs: 500, endMs: 750, from: { x: 400, y: 300 }, to: { x: 600, y: 400 }, easing: 'linear' })) })),
+  });
+  const recorded = captureDirectorReviewLocations(project, [key], { shotId: IDS.shot, sequenceId: sequenceId!, occurrenceId: repeated! });
+  expect(recorded).toMatchObject([{ occurrenceId: repeated, frame: 60, contextEventIds: [eventId, overlappingEvent] }]);
+  const actual = directorReviewOccurrences(project, key, recorded[0]!);
+  expect(actual).toMatchObject([{ clue: { occurrenceId: repeated, frame: 60 }, entries: [
+    { kind: 'plot' }, { kind: 'character' }, { kind: 'event', source: { id: eventId } }, { kind: 'event', source: { id: overlappingEvent } }, { kind: 'frame' },
+  ] }]);
+  expect(actual[0]!.entries!.filter(entry => entry.kind === 'event').map(entry => entry.label)).toEqual([expect.stringContaining(eventId!), expect.stringContaining(overlappingEvent!)]);
+  expect(directorReviewOccurrences(project, key)).toHaveLength(2); // legacy current-only choice
+  const removed = ProjectSchema.parse({ ...project, editorialSequences: [{ ...project.editorialSequences![0],
+    occurrences: project.editorialSequences![0]!.occurrences.filter(row => row.id !== repeated) }] });
+  expect(directorReviewOccurrences(removed, key, recorded[0]!)).toEqual([]);
+});
+
+it('qualifies an instance-private rig key and refuses the same parked key under a rigless effective appearance', () => {
+  const fixture = buildBoneFixture();
+  const actor = adaptiveCharacterOf(fixture.project, fixture.characterId);
+  const [sequenceId, occurrenceId, privatePart, privateBone] = Array.from({ length: 4 }, () => randomUUID());
+  const part = { ...actor.parts[0]!, partId: privatePart! };
+  const rig = { parts: [...actor.parts, part], bones: [{ id: privateBone!, partId: privatePart!,
+    name: '私有小腿', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } }],
+    sourceRootTransform: actor.sourceRootTransform };
+  const targets = [
+    { kind: 'character-bone' as const, layerId: fixture.layerId, boneId: privateBone! },
+    { kind: 'character-part' as const, layerId: fixture.layerId, partId: privatePart! },
+  ];
+  const property = 'transform.rotationDeg' as const;
+  const borrowed = ProjectSchema.parse({ ...fixture.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '私有补件', occurrences: [
+      { id: occurrenceId, shotId: fixture.shotId, sourceInMs: 0, sourceOutMs: 2000 },
+    ] }], shots: fixture.project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id !== fixture.layerId ? layer : {
+      ...layer, characterAppearance: { rig },
+    }) })) });
+  const clip = createCharacterPartAnimationClip(borrowed, fixture.shotId, fixture.layerId);
+  const project = ProjectSchema.parse({ ...borrowed, shots: borrowed.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+    layer.id !== fixture.layerId ? layer : { ...layer, shotMotion: { ...clip, tracks: targets.map(target => ({ target, property, keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 40, interpolationToNext: 'linear' },
+    ] })) } }) })) });
+  const keys = targets.map(target => ({ shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 500,
+    track: animationTargetIdentity(target) + '/' + property }));
+  expect(actor.parts.some(row => row.partId === privatePart)).toBe(false);
+  expect(actor.bones?.some(row => row.id === privateBone)).not.toBe(true);
+  for (const key of keys) expect(liveDirectorKeyOccurrences(project, key)).toMatchObject([{ clue: { occurrenceId, frame: 12 } }]);
+  const rigless = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+    layer.id !== fixture.layerId ? layer : { ...layer, characterAppearance: { ...layer.characterAppearance,
+      rigless: { assetId: IDS.assetChar, framing: { width: 640, height: 640, scale: 1, offsetX: 0, offsetY: 0 } } } }) })) });
+  expect(rigless.shots[0]!.layers.find(row => row.id === fixture.layerId)?.shotMotion?.tracks).toHaveLength(2);
+  for (const key of keys) expect(liveDirectorKeyOccurrences(rigless, key)).toEqual([]);
 });
