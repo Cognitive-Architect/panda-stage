@@ -180,10 +180,10 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     for (const ev of [...baseExprs, ...candExprs]) {
       if (seenEventIds.has(ev.id)) continue;
       seenEventIds.add(ev.id);
-      const layer = baseShot.layers.find(l => l.id === ev.layerId);
-      if (!layer?.locked) continue;
       const inBase = baseExprs.find(row => row.id === ev.id);
       const inCand = candExprs.find(row => row.id === ev.id);
+      const layer = baseShot.layers.find(l => l.locked && (l.id === inBase?.layerId || l.id === inCand?.layerId));
+      if (!layer) continue;
       if (stableReceiptJson(inBase) !== stableReceiptJson(inCand)) {
         exprConflicts.push({
           channel: 'expressions',
@@ -205,8 +205,31 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     }
   }
 
-  // 3. Non-dialogue audio channel (sfx / bgm)
-  const nextNonDialogueClips = splitShotAudioClips(resolvedMap.audio.shot).nonDialogueClips;
+  // 3. Non-dialogue audio channel (sfx / bgm), respecting effectCues.lockedAudioClipIds
+  let nextNonDialogueClips = baseAudio.nonDialogueClips;
+  if (requested.audio !== baseTakeId) {
+    const audioShotNonDialogue = splitShotAudioClips(resolvedMap.audio.shot).nonDialogueClips;
+    const lockedCueClipIds = new Set((baseShot.effectCues ?? []).flatMap(cue => cue.lockedAudioClipIds ?? []));
+    const audioConflicts: ShotTakeComposeConflict[] = [];
+    for (const clipId of lockedCueClipIds) {
+      const baseClip = baseAudio.nonDialogueClips.find(c => c.id === clipId);
+      const candClip = audioShotNonDialogue.find(c => c.id === clipId);
+      if (baseClip && stableReceiptJson(baseClip) !== stableReceiptJson(candClip)) {
+        audioConflicts.push({
+          channel: 'audio',
+          startMs: baseClip.startMs,
+          endMs: baseClip.endMs,
+          reason: `音效“${baseClip.name}”已锁定，不能替换其时点。`,
+        });
+      }
+    }
+    conflicts.push(...audioConflicts);
+    if (audioConflicts.length === 0) {
+      nextNonDialogueClips = audioShotNonDialogue;
+    } else if (fallback) {
+      sources.audio = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
+    }
+  }
 
   const hasBlockingConflict = conflicts.length > 0 && !fallback;
   if (hasBlockingConflict) {
