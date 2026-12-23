@@ -764,7 +764,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           motion: { heelLiftDeg: operation.heelLiftDeg, delayFrames: operation.delayFrames },
           attempts: Number(opened.attempts ?? 0), stopped: stopped.success });
         if (stopped.success) setNotice('本处已有明确停止依据：' + {
-          'no-gain': '导演判定无改善', worse: '导演判定变差', oscillation: '原生脚部轨迹重复',
+          'no-gain': '导演判定无改善', worse: '导演判定变差', uncertain: '导演判定难以确认改善，保留原版并停止自主试修', oscillation: '原生脚部轨迹重复',
         }[stopped.data] + '。原版未改动，可继续人工对照。');
         else if (Array.isArray(opened.hypotheses)) setNotice('可对照：' + opened.hypotheses.join('、'));
       })} />

@@ -2788,25 +2788,26 @@ export async function startDesktopAutomation(options: {
                   const status = await repairBudget.read(directory);
                   if (status.stopped) { reply(stop(status)); return; }
                   const verdict = follow.verdict;
+                  const terminal = verdict === 'no-gain' || verdict === 'worse' || verdict === 'uncertain' ? verdict : undefined;
                   const settled = tracked.candidates.get(follow.candidateId);
-                  if ((verdict === 'no-gain' || verdict === 'worse') && !settled) {
+                  if (terminal && !settled) {
                     reply(failure('UNAVAILABLE', '试修结果尚未得到本地确认；不能把它记作已知停止。'));
                     return;
                   }
                   if (socket.destroyed) return;
                   dispatched = true;
                   dispatch(readyWindow, command, undefined, async result => {
-                    if (!result.ok || !settled || (verdict !== 'no-gain' && verdict !== 'worse')) return result;
-                    if (result.data.status !== 'repair-stopped' || result.data.reason !== verdict ||
+                    if (!result.ok || !settled || !terminal) return result;
+                    if (result.data.status !== 'repair-stopped' || result.data.reason !== terminal ||
                         result.data.role !== 'director-judgment' || result.data.setId !== follow.setId ||
                         result.data.candidateId !== follow.candidateId) return result;
                     unconfirmedRepairStops.add(directory);
                     try {
-                      const status = await repairBudget.recordStop(directory, settled, follow.candidateId, verdict);
+                      const status = await repairBudget.recordStop(directory, settled, follow.candidateId, terminal);
                       if (!status.stopped) return unconfirmedRepairStop();
                       unconfirmedRepairStops.delete(directory);
                       const response = stop(status);
-                      return status.stopped === verdict ? { ...response, data: { ...result.data, ...response.data } } : response;
+                      return status.stopped === terminal ? { ...response, data: { ...result.data, ...response.data } } : response;
                     } catch {
                       return unconfirmedRepairStop();
                     }
