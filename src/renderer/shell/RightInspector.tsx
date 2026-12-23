@@ -1,3 +1,4 @@
+import { resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
 import { PropGroupControl } from '../features/properties/PropGroupControl';
 import { PathGlowControl } from '../features/properties/PathGlowControl';
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
@@ -442,9 +443,11 @@ export function RightInspector({
     : undefined;
   const instancePartOverride = selectedPartId && editingCharacterInstance
     ? selection.layer?.characterPartOverrides?.[selectedPartId]?.visual : undefined;
-  const instanceCharacter = snapshot && instanceEditScope
+  const declaredInstanceCharacter = snapshot && instanceEditScope
     ? snapshot.project.characters.find(character => character.id === instanceEditScope.characterId)
     : undefined;
+  const instanceCharacter = declaredInstanceCharacter?.mode === 'adaptive-parts' && selection.layer?.characterAppearance?.rig &&
+    selection.layer.characterAppearance.rig.supplementVisibility ? resolveEffectiveRig(declaredInstanceCharacter, selection.layer) : declaredInstanceCharacter;
   const protectedInstancePart = Boolean(selectedPartId && instanceCharacter?.mode === 'adaptive-parts' &&
     characterBoneProtectedPartIds(instanceCharacter).has(selectedPartId));
 

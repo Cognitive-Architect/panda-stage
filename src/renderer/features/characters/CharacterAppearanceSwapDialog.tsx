@@ -6,7 +6,7 @@ import {
   planCharacterAppearance, type CharacterAppearanceAdjustment, type CharacterAppearanceChoice,
   type CharacterAppearanceInput, type CharacterAppearanceScope,
 } from '../../../domain/services/CharacterAppearanceService';
-import { effectiveRigGeometry, activeRiglessAppearance, projectCharacterAppearance, resolveLayerCharacter } from '../../../domain/selectors/layerCharacterAppearance';
+import { effectiveRigGeometry, activeRiglessAppearance, projectCharacterAppearance, resolveEffectiveRig, resolveLayerCharacter } from '../../../domain/selectors/layerCharacterAppearance';
 import { isBundledGenesisFace } from '../../../domain/services/genesis-face-art';
 import { resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import { resolveCharacterPartVisualSource } from '../../../domain/models/character';
@@ -128,6 +128,7 @@ export function CharacterAppearanceSwapDialog({
   const project = snapshot.project;
   const [external, setExternal] = useState<ExternalProject>();
   const [rigDonor, setRigDonor] = useState<{ id: string; external: boolean }>();
+  const [rigSupplement, setRigSupplement] = useState<CharacterAppearanceInput['rigSupplement']>();
   const [choosing, setChoosing] = useState(false);
   const externalImages = useMemo(() => new Set(external?.appearanceImages?.map(({ id }) => id)), [external]);
   const allImages = useMemo(() => [...assets, ...(external?.appearanceImages ?? [])], [assets, external]);
@@ -214,8 +215,8 @@ export function CharacterAppearanceSwapDialog({
 
   const input: CharacterAppearanceInput = useMemo(() => ({
     characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment,
-    promote: scope.kind === 'project' && promote, legacyFaceChoices, scope, rigAppearance: structure, recoveryMapping: mappings, rigDonorId: rigDonor?.id,
-  }), [adjustment, character.id, choices, legacyFaceChoices, mappings, promote, scope, structure, rigDonor]);
+    promote: scope.kind === 'project' && promote, legacyFaceChoices, scope, rigAppearance: structure, recoveryMapping: mappings, rigDonorId: rigDonor?.id, rigSupplement,
+  }), [adjustment, character.id, choices, legacyFaceChoices, mappings, promote, scope, structure, rigDonor, rigSupplement]);
   const plan = useMemo(() => {
     if (!input.choices.length && input.rigAppearance !== 'restore' && !input.rigDonorId) return null;
     try { return planCharacterAppearance(sourceProject, input, undefined, rigDonor?.external ? external?.appearanceRoles?.find(role => role.id === rigDonor.id)?.rig : undefined); }
@@ -259,7 +260,7 @@ export function CharacterAppearanceSwapDialog({
   ];
   const chooseAsset = (assetId: string) => {
     if (busyRef.current) return;
-    setRigDonor(undefined);
+    setRigDonor(undefined); setRigSupplement(undefined);
     if (editsFace) {
       if (assetId !== (choices[targetKey]?.assetId ?? target.assetId)) setLegacyFaceChoices({});
     }
@@ -281,7 +282,7 @@ export function CharacterAppearanceSwapDialog({
       if (!selection.ok) throw new Error(selection.error.message);
       if (selection.status === 'selected') {
         setExternal(selection);
-        if (rigDonor?.external) setRigDonor(undefined);
+        if (rigDonor?.external) { setRigDonor(undefined); setRigSupplement(undefined); }
         setChoices(current => Object.fromEntries(Object.entries(current).filter(([, choice]) => !externalImages.has(choice.assetId))));
         setLegacyFaceChoices({});
       }
@@ -361,7 +362,7 @@ export function CharacterAppearanceSwapDialog({
           {occurrences.length ? <div className="character-appearance-controls">
             <label>替换范围 <select disabled={busy || wholeFallback} value={scopeKind} onChange={event => {
               const next = event.currentTarget.value as CharacterAppearanceScope['kind'];
-              setScopeKind(next); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
+              setScopeKind(next); if (rigSupplement) setRigDonor(undefined); setRigSupplement(undefined); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
               if (structure === 'restore') setStructure(undefined);
             }}>
               <option value="project">整个工程</option>
@@ -369,18 +370,19 @@ export function CharacterAppearanceSwapDialog({
               <option value="instance" disabled={!occurrences.some(layer => !layer.locked)}>单个出场</option>
             </select></label>
             {scopeKind === 'instance' ? <label>出场 <select disabled={busy || wholeFallback} value={instanceId} onChange={event => {
-              setInstanceId(event.currentTarget.value); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
+              setInstanceId(event.currentTarget.value); if (rigSupplement) setRigDonor(undefined); setRigSupplement(undefined); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
             }}>
               {occurrences.map((layer, index) => <option key={layer.id} value={layer.id} disabled={layer.locked}>
                 {index + 1}. {layer.name}
               </option>)}
             </select></label> : null}
           </div> : null}
-          {character.mode === 'adaptive-parts' && !wholeFallback ? <label>借用整套图片骨骼 <select disabled={busy}
+          {character.mode === 'adaptive-parts' && !wholeFallback ? <label>骨骼或补件来源 <select disabled={busy}
             value={rigDonor ? `${rigDonor.external ? 'external' : 'local'}:${rigDonor.id}` : ''}
             onChange={event => {
               const [origin, id] = event.currentTarget.value.split(':');
               setRigDonor(id ? { id, external: origin === 'external' } : undefined);
+              setRigSupplement(undefined);
               setStructure(undefined); setLegacyFaceChoices({}); setChoices({}); setAdjustment(undefined);
             }}>
             <option value="">不借用骨骼</option>
@@ -389,10 +391,41 @@ export function CharacterAppearanceSwapDialog({
             {external?.appearanceRoles?.filter(role => role.rig)
               .map(role => <option key={role.id} value={`external:${role.id}`}>{external.sourceProjectName} / {role.name}</option>)}
           </select></label> : null}
+          {scope.kind === 'instance' && rigDonor && !rigDonor.external && character.mode === 'adaptive-parts' &&
+            currentAppearance.mode === 'adaptive-parts' && !occurrence?.characterAppearance?.rig &&
+            !character.borrowedRig ? (() => {
+              const donor = project.characters.find(row => row.id === rigDonor.id);
+              if (donor?.mode !== 'adaptive-parts') return null;
+              const missing = resolveEffectiveRig(donor, {}).parts.filter(part => !currentAppearance.parts.some(old =>
+                old.source.kind === part.source.kind && old.source.sourceId === part.source.sourceId));
+              const toggle = (field: 'partIds' | 'hidePartIds', id: string, enabled: boolean) => {
+                setRigSupplement(current => current ? { ...current,
+                  [field]: enabled ? [...(current[field] ?? []), id] : (current[field] ?? []).filter(item => item !== id),
+                } : current);
+              };
+              return missing.length ? <details open={!!rigSupplement}>
+                <summary>仅给这个出场补件</summary>
+                <label><input type="checkbox" checked={!!rigSupplement} disabled={busy}
+                  onChange={event => setRigSupplement(event.currentTarget.checked ? { partIds: [], hidePartIds: [] } : undefined)} />保留原骨骼，只补所选部件</label>
+                {rigSupplement ? <>
+                  {missing.map(part => <label key={part.partId}>
+                    <input type="checkbox" checked={rigSupplement.partIds.includes(part.partId)} disabled={busy}
+                      onChange={event => toggle('partIds', part.partId, event.currentTarget.checked)} />{part.displayName ?? '来源部件'}
+                  </label>)}
+                  <small>隐藏原抱臂遮挡件（恢复骨骼时还原）</small>
+                  {currentAppearance.parts.filter(part => part.visible &&
+                    !currentAppearance.faceBinding?.replacePartIds.includes(part.partId) &&
+                    currentAppearance.faceBinding?.targetPartId !== part.partId).map(part => <label key={part.partId}>
+                    <input type="checkbox" checked={rigSupplement.hidePartIds?.includes(part.partId) ?? false} disabled={busy}
+                      onChange={event => toggle('hidePartIds', part.partId, event.currentTarget.checked)} />{part.displayName ?? '原部件'}
+                  </label>)}
+                </> : null}
+              </details> : null;
+            })() : null}
           {character.mode === 'adaptive-parts' ? <label>结构 <select disabled={busy || wholeFallback} value={structure ?? (inferredWhole ? 'whole' : 'compatible')}
             onChange={event => {
               const value = event.currentTarget.value;
-              setStructure(value === 'whole' || value === 'restore' ? value : undefined); setRigDonor(undefined);
+              setStructure(value === 'whole' || value === 'restore' ? value : undefined); setRigDonor(undefined); setRigSupplement(undefined);
               setChoices({}); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
               selectSlot(value === 'whole' ? 'whole' : '');
             }}>

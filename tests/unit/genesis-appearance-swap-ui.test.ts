@@ -270,3 +270,55 @@ it('refuses a whole-knee fallback if the captured target changes while media is 
     vi.unstubAllGlobals();
   }
 });
+
+it('offers selective supplemental parts on the chosen occurrence and applies exactly one edit', async () => {
+  const { CharacterService, LayerService } = await import('../../src/domain');
+  const { withBones } = await import('../helpers/boneTreeFixtures');
+  const base = buildBoneFixture(2);
+  let project = ProjectSchema.parse({ ...base.project, assets: base.project.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })) });
+  const owner = project.characters.find(row => row.id === base.characterId)!;
+  if (owner.mode !== 'adaptive-parts') throw new Error('Expected rig fixture');
+  const rootBone = { id: crypto.randomUUID(), parentBoneId: null, partId: owner.parts[0]!.partId, restLocal: { x: 0, y: 0, rotationDeg: 0 } };
+  project = withBones(project, owner.id, [rootBone]);
+  const sourceBody = { ...owner.parts[0]!, partId: crypto.randomUUID() };
+  const hand = { ...sourceBody, partId: crypto.randomUUID(), source: { kind: 'manual' as const, sourceId: 'trial-hand' }, displayName: '补手', drawOrder: 1 };
+  const donor = new CharacterService().createAdaptiveParts(project, { name: '现有补件来源', parts: [sourceBody, hand] });
+  const donorId = donor.characters.at(-1)!.id;
+  const donorRoot = { ...rootBone, id: crypto.randomUUID(), partId: sourceBody.partId };
+  project = withBones(donor, donorId, [donorRoot, { id: crypto.randomUUID(), partId: hand.partId, parentBoneId: donorRoot.id,
+    restLocal: { x: 150, y: 0, rotationDeg: 0 }, semanticSlot: 'hand.R' }]);
+  const second = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, owner.id, { x: 900, y: 500 });
+  project = second.project;
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const store = new EditorProjectStore();
+  store.open('D:/trial.pandastage', project);
+  const apply = vi.fn(async (input: CharacterAppearanceInput) => store.editProject(p => planCharacterAppearance(p, input).project, '试装'));
+  const env = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  env.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    act(() => root.render(createElement(CharacterAppearanceSwapDialog, { snapshot: store.getSnapshot()!,
+      character: store.getSnapshot()!.project.characters.find(row => row.id === owner.id)!, thumbnails: {},
+      assets: project.assets.filter((row): row is ImageAsset => row.kind === 'image'),
+      initialShotId: IDS.shot, initialLayerId: second.layer.id, preferInstance: true, returnFocusTo: null,
+      onThumbnailError: vi.fn(), onCancel: vi.fn(), onApply: async input => { await apply(input); } })));
+    const dialog = document.querySelector('[data-testid=character-resource-swap-dialog]')!;
+    const select = [...dialog.querySelectorAll('select')].find(row => [...row.options].some(opt => opt.value === 'local:' + donorId))!;
+    act(() => { select.value = 'local:' + donorId; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    const option = (label: string) => [...dialog.querySelectorAll('label')].find(node => node.textContent?.includes(label))?.querySelector<HTMLInputElement>('input[type=checkbox]');
+    act(() => option('保留原骨骼，只补所选部件')?.click());
+    act(() => option('补手')?.click());
+    expect(store.getSnapshot()!.project).toEqual(project);
+    expect(store.history.getSnapshot().undoCount).toBe(0);
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-testid=character-swap-confirm]')?.click());
+    expect(apply).toHaveBeenCalledOnce();
+    expect(store.getSnapshot()!.project.shots[0]!.layers.find(row => row.id === second.layer.id)?.characterAppearance?.rig).toMatchObject({
+      supplementVisibility: {}, parts: expect.arrayContaining([expect.objectContaining({ partId: hand.partId })]),
+    });
+    expect(store.getSnapshot()!.project.characters).toEqual(project.characters);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(project);
+  } finally {
+    act(() => root.unmount()); host.remove(); delete env.IS_REACT_ACT_ENVIRONMENT;
+  }
+});

@@ -1294,6 +1294,8 @@ export const BorrowedRigSchema = z.strictObject({
   parts: z.array(CharacterPartCurrentSchema).min(1),
   bones: CharacterBonesSchema,
   sourceRootTransform: CharacterPartTransformV22Schema,
+  /** Private additive trial: prior visibility of the explicitly hidden original Parts. */
+  supplementVisibility: z.record(IdSchema, z.boolean()).optional(),
 }).superRefine(validateCharacterBoneTree);
 export type BorrowedRig = z.infer<typeof BorrowedRigSchema>;
 

@@ -1,5 +1,5 @@
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
-import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
+import { resolveCharacterPartVisualSource, AdaptivePartsCharacterSchema, type CharacterBone, type AdaptivePartsCharacter, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
 import { animationTargetIdentity } from '../models/animationCore';
 import type { Layer, ParkedRigPerformance } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
@@ -8,9 +8,12 @@ import { captureCharacterPartAnimationBasis, resolveCharacterActionForLayer } fr
 import type { TimelineEvent } from '../models/timeline-event';
 import { activeRiglessAppearance, effectiveRigGeometry, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { adaptiveCharacterViewport } from '../selectors/visualParts';
+import { validateCharacterEndEffectorLock } from '../character-end-effector-lock';
+import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { assertShotEditable } from '../models/shotFinal';
 import type { CharacterAppearanceInput, CharacterAppearancePlan } from './CharacterAppearanceService';
 
-type Content = Pick<Shot, 'layers' | 'timelineEvents' | 'durationMs'>;
+type Content = Pick<Shot, 'layers' | 'timelineEvents' | 'durationMs' | 'retainedBeyondDuration'>;
 type Summary = NonNullable<CharacterAppearancePlan['performance']>;
 type RigEvent = ParkedRigPerformance['events'][number];
 const isRigEvent = (event: TimelineEvent): event is RigEvent =>
@@ -78,7 +81,7 @@ function suspendRig(character: AdaptivePartsCharacter, layer: Layer, events: Rig
 }
 
 function recoverRig(project: Project, character: AdaptivePartsCharacter, layer: Layer, content: Content, timelineEvents: TimelineEvent[],
-  summary: Summary, explicit: CharacterAppearanceInput['recoveryMapping'], resolvedParts: Map<string, string>): Layer {
+  summary: Summary, explicit: CharacterAppearanceInput['recoveryMapping'], resolvedParts: Map<string, string>, withdrawSupplement = false): Layer {
   const parked = layer.parkedRigPerformance;
   if (!parked) return layer;
   const parts = semantics(character), parents = boneParents(character), rest = captureRest(character);
@@ -235,7 +238,26 @@ function recoverRig(project: Project, character: AdaptivePartsCharacter, layer: 
     void applied; remaining.bonePose = rest;
   }
   if (remaining.bonePose && !Object.keys(remaining.bonePose).length) delete remaining.bonePose;
-  if (parked.locks && !layer.endEffectorLocks && Object.keys(parked.boneParents).every(id => boneMap.get(id) === id)) {
+  if (parked.locks && withdrawSupplement) {
+    const retained = [...(next.endEffectorLocks ?? [])];
+    const compatibleChain = (boneId: string): boolean => {
+      let id: string | null = boneId;
+      while (id !== null) {
+        if (boneMap.get(id) !== id || !Object.hasOwn(parked.boneParents, id)) return false;
+        id = parked.boneParents[id]!;
+      }
+      return true;
+    };
+    const unresolved = parked.locks.filter(lock => {
+      if (!compatibleChain(lock.boneId) || retained.length >= 16 || retained.some(row => row.id === lock.id) ||
+          validateCharacterEndEffectorLock({ character, lock, durationMs: content.durationMs, existingLocks: retained })) return true;
+      retained.push(lock);
+      return false;
+    });
+    if (retained.length) next.endEffectorLocks = retained;
+    if (unresolved.length) remaining.locks = unresolved;
+    else delete remaining.locks;
+  } else if (parked.locks && !layer.endEffectorLocks && Object.keys(parked.boneParents).every(id => boneMap.get(id) === id)) {
     next.endEffectorLocks = parked.locks;
     delete remaining.locks;
   }
@@ -249,11 +271,13 @@ function recoverRig(project: Project, character: AdaptivePartsCharacter, layer: 
 /** Adopt actual donor geometry while retaining established logical target IDs
  * where the source identity is unique. Rest compatibility is decided only
  * when the existing authored performance is reapplied. */
-function borrowRig(project: Project, owner: AdaptivePartsCharacter, donorId: string, staged?: BorrowedRig): BorrowedRig {
+function borrowRig(project: Project, owner: AdaptivePartsCharacter, donorId: string, staged?: BorrowedRig, selected?: ReadonlySet<string>): BorrowedRig {
   const donor = project.characters.find(entry => entry.id === donorId);
   if (!staged && (donor?.mode !== 'adaptive-parts' || donor.id === owner.id)) throw new Error('请选择另一个骨骼分件角色。');
   const source = staged ? { ...owner, ...staged, vectorSkins: undefined } : resolveEffectiveRig(donor as AdaptivePartsCharacter, {});
-  if (source.vectorSkins?.length || source.parts.some(part => {
+  if (source.vectorSkins?.some(skin => !selected || selected.has(skin.partId)) ||
+    selected && source.bitmapSkins?.some(skin => selected.has(skin.partId)) || source.parts.some(part => {
+    if (selected && !selected.has(part.partId)) return false;
     const visual = resolveCharacterPartVisualSource(part);
     return visual.kind !== 'image' || !project.assets.some(asset => asset.id === visual.assetId && asset.kind === 'image' && asset.sha256);
   })) throw new Error('此骨骼来源含未核验图片、Graphic 或向量蒙皮，请在专业装配中处理。');
@@ -292,6 +316,94 @@ function borrowRig(project: Project, owner: AdaptivePartsCharacter, donorId: str
     })) } : {}) };
 }
 
+/** Add only explicitly selected missing parts of a compatible local donor. Its
+ * unselected artwork and unmatched bone branches are not imported. */
+function borrowSupplementRig(project: Project, owner: AdaptivePartsCharacter, input: CharacterAppearanceInput): BorrowedRig {
+  const scope = input.scope;
+  if (scope?.kind !== 'instance' || !input.rigDonorId || !input.rigSupplement || input.rigAppearance)
+    throw new Error('补试装只适用于当前单个骨骼出场。');
+  assertShotEditable(project, scope.shotId);
+  const shot = project.shots.find(row => row.id === scope.shotId);
+  const layer = shot?.layers.find(row => row.id === scope.layerId);
+  if (!layer || layer.locked || layer.source.kind !== 'character' || layer.source.characterId !== owner.id ||
+    shot?.sharedSceneLink || effectiveRigGeometry(owner, layer) || activeRiglessAppearance(owner, layer))
+    throw new Error('请选择未锁定的原骨骼出场，先恢复已有试装后再补件。');
+  const rawDonor = project.characters.find(row => row.id === input.rigDonorId);
+  if (rawDonor?.mode !== 'adaptive-parts') throw new Error('请选择当前工程中已核验的分件来源。');
+  const donor = resolveEffectiveRig(rawDonor, {});
+  if (!equal(owner.sourceRootTransform, donor.sourceRootTransform))
+    throw new Error('补件来源与原角色注册空间不同，请先校准来源。');
+  const requested = new Set(input.rigSupplement.partIds);
+  const hidden = new Set(input.rigSupplement.hidePartIds ?? []);
+  const prior = new Set(owner.parts.map(part => part.partId));
+  if (layer.shotMotion?.adaptiveBasis && (layer.shotMotion.adaptiveBasis.parts.length !== prior.size ||
+      layer.shotMotion.adaptiveBasis.parts.some(part => !prior.has(part.target.partId))))
+    throw new Error('当前冻结造型与原部件身份不同，请先恢复可核对的装配。');
+  if (!requested.size || requested.size !== input.rigSupplement.partIds.length ||
+    [...hidden].some(id => !prior.has(id) || characterBoneProtectedPartIds(owner).has(id) ||
+      layer.characterPartOverrides?.[id]?.visible === true ||
+      layer.shotMotion?.tracks.some(track => track.target.kind === 'character-part' && track.target.partId === id && track.property === 'appearance.visible') ||
+      shot?.timelineEvents.some(event => {
+        if (event.type !== 'character-action' || event.layerId !== layer.id) return false;
+        const action = resolveCharacterActionForLayer(owner, event.actionId, layer.id);
+        return action && 'kind' in action && action.tracks.some(track => track.partId === id && track.property === 'appearance.visible');
+      })))
+    throw new Error('请选择待补部件，原画仅能隐藏非表情、未明确显示的部件。');
+
+  const mapped = borrowRig(project, owner, donor.id, undefined, requested);
+  const additions = mapped.parts.filter((_, index) => requested.has(donor.parts[index]!.partId));
+  if (additions.length !== requested.size || additions.some(part => prior.has(part.partId)))
+    throw new Error('仅补充原角色缺少的部件；已有部件请使用换件。');
+  const addedIds = new Set(additions.map(part => part.partId));
+  const originalBones = new Map((owner.bones ?? []).map(bone => [bone.id, bone]));
+  const donorBones = new Map((mapped.bones ?? []).map(bone => [bone.id, bone]));
+  const addedBones = new Map<string, CharacterBone>();
+  const collect = (id: string) => {
+    const bone = donorBones.get(id);
+    if (!bone) throw new Error('补件骨骼父级缺失。');
+    const original = originalBones.get(id);
+    if (original) {
+      if (!equal(original.restLocal, bone.restLocal) || original.parentBoneId !== bone.parentBoneId ||
+          (original.inheritRotation ?? true) !== (bone.inheritRotation ?? true))
+        throw new Error('补件连接点与原角色不兼容，请先校准。');
+      if (bone.parentBoneId) collect(bone.parentBoneId);
+      return;
+    }
+    if (bone.parentBoneId === null) {
+      // A native Part-only actor may gain its first root if the donor's
+      // registration of that same original body Part is exact.
+      const originalPart = owner.parts.find(part => part.partId === bone.partId);
+      const donorPart = mapped.parts.find(part => part.partId === bone.partId);
+      if (!originalBones.size && originalPart && donorPart &&
+          equal(originalPart.restTransform, donorPart.restTransform)) {
+        addedBones.set(id, bone);
+        return;
+      }
+      throw new Error('补件无法连接原骨架，请先补齐根关节。');
+    }
+    if (bone.partId && !addedIds.has(bone.partId))
+      throw new Error('补件依赖未选关节或无法连接原骨架，请补齐映射。');
+    collect(bone.parentBoneId);
+    addedBones.set(id, bone);
+  };
+  for (const part of additions) {
+    const bound = [...donorBones.values()].find(bone => bone.partId === part.partId);
+    if (!bound) throw new Error('补入部件没有正式骨骼绑定，请在来源先装配。');
+    collect(bound.id);
+  }
+
+  const supplementVisibility = Object.fromEntries([...hidden].map(id => [id,
+    layer.shotMotion?.adaptiveBasis?.parts.find(part => part.target.partId === id)?.visible ??
+      owner.parts.find(part => part.partId === id)!.visible]));
+  const rig: BorrowedRig = { sourceRootTransform: owner.sourceRootTransform, supplementVisibility,
+    parts: [...owner.parts.map(part => hidden.has(part.partId) ? { ...part, visible: false } : part),
+      ...additions.map((part, index) => ({ ...part, drawOrder: owner.parts.length + index }))],
+    bones: [...(owner.bones ?? []), ...addedBones.values()] };
+  // Prove the complete native rig before planning an edit.
+  AdaptivePartsCharacterSchema.parse({ ...owner, parts: rig.parts, bones: rig.bones });
+  return rig;
+}
+
 export function planRigAppearance(project: Project, input: CharacterAppearanceInput, now: () => Date, donorGeometry?: BorrowedRig): CharacterAppearancePlan {
   const character = project.characters.find(entry => entry.id === input.characterId);
   if (character?.mode !== 'adaptive-parts') throw new Error('仅骨骼分件角色支持此结构切换。');
@@ -299,7 +411,9 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
   const toWhole = input.rigAppearance === 'whole';
   const toDonor = !!input.rigDonorId;
   if (toDonor && input.rigAppearance) throw new Error('请在借用骨骼、换成整图和恢复之间选择一项。');
-  const donorRig = input.rigDonorId ? borrowRig(project, character, input.rigDonorId, donorGeometry) : undefined;
+  if (input.rigSupplement && donorGeometry) throw new Error('请先把获准补件装配到当前工程，再单独试装。');
+  const donorRig = input.rigSupplement ? borrowSupplementRig(project, character, input)
+    : input.rigDonorId ? borrowRig(project, character, input.rigDonorId, donorGeometry) : undefined;
   if (input.promote && scope.kind !== 'project') throw new Error('角色转正仅适用于整个工程。');
   if (Object.keys(input.legacyFaceChoices ?? {}).length) throw new Error('整图降级请使用新整图，旧脸部素材随原角色保留。');
   const summary: Summary = { pausedTracks: 0, pausedActions: 0, restoredTracks: 0, restoredActions: 0,
@@ -376,7 +490,50 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
       if (toWhole && originalArt && equal(originalArt, nextArt) ||
           !toWhole && !originalArt && !layer.parkedRigPerformance && !geometryChanges) return layer;
       let next: Layer = { ...layer };
+      if (nextGeometry?.supplementVisibility && input.rigSupplement) {
+        const before = layer.shotMotion?.adaptiveBasis ?? captureCharacterPartAnimationBasis(project, originalRig, layer.id).adaptiveBasis;
+        const targetRig = resolveEffectiveRig(character, { characterAppearance: { rig: nextGeometry } });
+        const live = captureCharacterPartAnimationBasis(project, targetRig, layer.id).adaptiveBasis;
+        const originals = new Map(before.parts.map(part => [part.target.partId, part]));
+        next = { ...next, characterAppearance: { ...next.characterAppearance, rig: nextGeometry },
+          shotMotion: { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [],
+            adaptiveBasis: { ...before, parts: live.parts.map(part => {
+              const id = part.target.partId;
+              const previous = originals.get(id);
+              return previous ? { ...previous, ...(Object.hasOwn(nextGeometry.supplementVisibility!, id) ? { visible: false } : {}) } : part;
+            }) } } };
+        changed = true;
+        if (shotId) layerIds.push(layer.id);
+        return next;
+      }
       if ((toWhole || geometryChanges) && !originalArt) {
+          if (originalGeometry?.supplementVisibility && !nextGeometry) {
+            // Withdraw order keys belonging only to the temporary additions.
+            // Order edits of original Parts remain active.
+            const originalPartIds = new Set(character.parts.map(part => part.partId));
+            const originalBoneIds = new Set(character.bones?.map(bone => bone.id) ?? []);
+            const retained = content.retainedBeyondDuration;
+            // Parked timeline rows must not become dangling references on
+            // re-extension. Ask the creator to restore the longer timeline
+            // before withdrawing a supplement with authored tail content.
+            if (retained?.timelineEvents.some(event => event.layerId === layer.id &&
+              (event.type === 'character-part-order' || event.type === 'character-part-attachment') && !originalPartIds.has(event.partId)) ||
+              retained?.motionKeys.some(entry => entry.layerId === layer.id &&
+                (entry.target.kind === 'character-part' && !originalPartIds.has(entry.target.partId) ||
+                 entry.target.kind === 'character-bone' && !originalBoneIds.has(entry.target.boneId))) ||
+              retained?.parentKeys?.some(({ key }) => key.parentLayerId === layer.id &&
+                key.parentAttachment?.target.kind === 'character-part' && !originalPartIds.has(key.parentAttachment.target.partId))) {
+              throw Error('请先恢复镜头原时长，再撤回含有保留尾部表演的补件。');
+            }
+            events = events.filter(event => event.type !== 'character-part-order' || event.layerId !== layer.id ||
+              originalPartIds.has(event.partId));
+            if (next.shotMotion?.adaptiveBasis) {
+              const prior = originalGeometry.supplementVisibility;
+              next.shotMotion = { ...next.shotMotion, adaptiveBasis: { ...next.shotMotion.adaptiveBasis,
+                parts: next.shotMotion.adaptiveBasis.parts.map(part => Object.hasOwn(prior, part.target.partId)
+                  ? { ...part, visible: prior[part.target.partId]! } : part) } };
+            }
+          }
           const relevant = events.filter((event): event is RigEvent => event.layerId === layer.id && isRigEvent(event));
           const paused = new Set(relevant.map(({ id }) => id));
           const suspended = suspendRig(originalRig, next, relevant, summary);
@@ -393,7 +550,7 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
         for (const record of [next.parkedRigPerformance, ...(next.parkedRigBacklog ?? [])]) {
           if (!record) continue;
           const resolved = new Map<string, string>();
-          next = recoverRig(project, targetRig, { ...next, parkedRigPerformance: record }, content, events, summary, input.recoveryMapping, resolved);
+          next = recoverRig(project, targetRig, { ...next, parkedRigPerformance: record }, content, events, summary, input.recoveryMapping, resolved, !!originalGeometry?.supplementVisibility && !nextGeometry);
           for (const [oldId, newId] of resolved) if (!parts.has(oldId)) parts.set(oldId, newId);
           if (next.parkedRigPerformance) unresolved.push(next.parkedRigPerformance);
         }

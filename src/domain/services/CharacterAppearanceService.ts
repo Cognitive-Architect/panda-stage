@@ -33,6 +33,8 @@ export interface CharacterAppearanceInput {
   scope?: CharacterAppearanceScope;
   rigAppearance?: 'whole' | 'restore';
   rigDonorId?: string;
+  /** Select missing donor parts for one occurrence, not replacement of the shared rig. */
+  rigSupplement?: { partIds: string[]; hidePartIds?: string[] };
   recoveryMapping?: { parts?: Readonly<Record<string, string>>; bones?: Readonly<Record<string, string>> };
   characterId: string;
   choices: readonly CharacterAppearanceChoice[];
@@ -504,6 +506,7 @@ export function planCharacterAppearance(
       layerIds: [...new Set([...restored.layerIds, ...art.layerIds])],
       affectedLayers: new Set([...restored.layerIds, ...art.layerIds]).size };
   }
+  if (input.rigSupplement && !input.rigDonorId) throw new Error('请先选择补装来源。');
   if (input.rigAppearance || input.rigDonorId) return planRigAppearance(project, input, now, donorGeometry);
   if (input.scope && input.scope.kind !== 'project') return planScopedAppearance(project, input, input.scope, now);
   const previous = project.characters.find(({ id }) => id === input.characterId);
