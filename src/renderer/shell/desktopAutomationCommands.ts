@@ -319,7 +319,7 @@ function buildScriptPlanFromCommand(
   command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.plan' | 'script.apply' }>,
 ): ScriptPerformancePlan {
   const baseOptions = {
-    direction: command.direction,
+    direction: command.direction, inheritDirectorPreferences: command.inheritDirectorPreferences,
     ...(command.defaultDurationMs !== undefined ? { defaultDurationMs: command.defaultDurationMs } : {}),
     ...(command.speechPace !== undefined ? { speechPace: command.speechPace } : {}),
     ...(command.extendShotForPerformance !== undefined ? { extendShotForPerformance: command.extendShotForPerformance } : {}),
@@ -1588,6 +1588,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
         ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
     }
+    if ((command.name === 'script.plan' || command.name === 'script.apply') && command.inheritDirectorPreferences === false &&
+        (command.direction || command.update || command.directorPreview?.variant === 'alternate' || command.name === 'script.apply' && command.planToken))
+      return fail('INVALID_REQUEST', '原稿排练须在不指定导演风格的新镜头计划中选择。');
     if ((command.name === 'script.plan' || command.name === 'script.apply') && (command.adaptation || command.update?.sourceRevision)) {
       return fail('UNAVAILABLE', 'Adaptation evidence requires the formal desktop Genesis transaction.');
     }

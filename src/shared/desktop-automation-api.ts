@@ -1690,8 +1690,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('script.rework.list'), ...Scene, sourceId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw.preview'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid(), expectedRevision: TimeMsSchema }),
-  z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
-  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, inheritDirectorPreferences: z.literal(false).optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, inheritDirectorPreferences: z.literal(false).optional(), planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...CompatEditScene, operations: z.array(z.union([EditSchema, UndoSchema, ProductionStep])).min(1).max(32) }).strict(),
 

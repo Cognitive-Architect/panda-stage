@@ -1691,3 +1691,37 @@ it('selects exact saved reading evidence, checks production needs and applies a 
     expect(revised.shots.find(shot => shot.id === otherLine!.shotId)).toEqual(reopened.shots.find(shot => shot.id === otherLine!.shotId));
   } finally { editorProjectStore.clear(); }
 }, 30_000);
+
+it('plans the raw script without inherited stored camera and rhythm through the real Genesis service', async () => {
+  const { editor, scripts, capture } = await harness(undefined, false, editorProjectStore);
+  try {
+    editor.editProject(project => ({ ...project, directorPreferences: { series: {
+      rhythm: { pace: 0.8, reactionMs: 390 }, camera: { mode: 'style', cameraZoom: 1.8, composition: 'offset' },
+    } } }), '明确认可偏好');
+    const initial = editor.getSnapshot()!;
+    const script = '镜头：原稿对照\n时长：6s\n出场：张三、李四\n对白：\n张三：来练习。\n李四：是。';
+    const normal = scripts.plan(GenesisScriptPlanRequestSchema.parse({ ...capture(), script }));
+    if (!normal.ok) throw Error(normal.message);
+    const styled = normal.plan.candidateProject!.shots.find(row => row.id === normal.plan.createdShotIds[0])!;
+    expect(styled.direction?.style).toMatchObject({ pace: 0.8, reactionMs: 390, cameraZoom: 1.8, composition: 'offset' });
+    expect(styled.camera?.keys.some(key => key.zoom === 1.8)).toBe(true);
+    const raw = scripts.plan(GenesisScriptPlanRequestSchema.parse({ ...capture(), script, inheritDirectorPreferences: false }));
+    if (!raw.ok) throw Error(raw.message);
+    const unstyled = raw.plan.candidateProject!.shots.find(row => row.id === raw.plan.createdShotIds[0])!;
+    expect(unstyled.direction).toBeUndefined();
+    expect(unstyled.camera?.keys.length ?? 0).toBe(0);
+    expect(raw.plan.candidateProject!.directorPreferences).toEqual(initial.project.directorPreferences);
+    const sessionId = randomUUID(), session = { sessionId, projectId: initial.project.id, instanceId: editor.getProjectInstanceId()! };
+    const nativePlan = vi.fn(async (input: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(input));
+    const agent = await executeGenesisScriptCommand(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: { name: 'script.plan', session, script, inheritDirectorPreferences: false },
+    }), { plan: nativePlan, commit: vi.fn(), preview: () => false });
+    expect(agent).toMatchObject({ ok: true });
+    expect(nativePlan).toHaveBeenCalledWith(expect.objectContaining({ inheritDirectorPreferences: false, direction: undefined }));
+    const agentPlan = await nativePlan.mock.results[0]!.value;
+    if (!agentPlan.ok) throw Error(agentPlan.message);
+    expect(agentPlan.plan.candidateProject!.shots.find(row => row.id === agentPlan.plan.createdShotIds[0])?.direction).toBeUndefined();
+    expect(editor.getSnapshot()).toBe(initial);
+  } finally { editorProjectStore.clear(); }
+});

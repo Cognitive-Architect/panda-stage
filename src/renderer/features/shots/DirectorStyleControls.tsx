@@ -8,8 +8,8 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 
 type Beat = NonNullable<ScriptDirection['beats']>[number];
-export function DirectorStyleControls({ project, direction, change, plan, disabled }: {
-  project: Project; direction: ScriptDirection | undefined; change: (direction: ScriptDirection | undefined) => void;
+export function DirectorStyleControls({ project, direction, raw = false, change, plan, disabled }: {
+  project: Project; direction: ScriptDirection | undefined; raw?: boolean; change: (direction: ScriptDirection | undefined, rawScript?: true) => void;
   plan: ScriptPerformancePlan | null; disabled: boolean;
 }) {
   const styles = [...BUILTIN_DIRECTOR_STYLES, ...project.directorStyles ?? []];
@@ -112,8 +112,10 @@ export function DirectorStyleControls({ project, direction, change, plan, disabl
       <Button type="button" variant="secondary" disabled={disabled} onClick={() => set(left)}>看 A</Button>
       <label>候选 B<select value={right} disabled={disabled} onChange={event => setRight(event.target.value)}>{options}</select></label>
       <Button type="button" variant="secondary" disabled={disabled} onClick={() => set(right)}>看 B</Button>
-      <Button type="button" variant="secondary" disabled={disabled || !direction} onClick={() => set('')}>还原原稿排练</Button>
+      <Button type="button" variant="secondary" disabled={disabled || raw} onClick={() => change(undefined, true)}>还原原稿排练</Button>
+      <Button type="button" variant="secondary" disabled={disabled || !raw && !direction} onClick={() => change(undefined)}>恢复默认继承</Button>
     </div>
+    {!selected && <p role="status">当前：{raw ? '原稿，不继承已保存偏好' : '默认继承已认可偏好'}</p>}
     {selected && <>
       <label><input type="checkbox" checked={direction?.keepTake ?? false} disabled={disabled}
         onChange={event => change({ ...direction, styleId: selected.id, keepTake: event.target.checked })} />确认时把另一版保留为镜头演法</label>
@@ -179,9 +181,10 @@ export function DirectorStyleControls({ project, direction, change, plan, disabl
       {preferenceFamily === 'soundFx' && <p>保留原有正式声音特效；不会生成新音效。</p>}
       <Button type="button" disabled={disabled} onClick={() => setStoredFamily(false)}>明确认可并保存此项</Button>
       <Button type="button" disabled={disabled} variant="secondary" onClick={() => setStoredFamily(true)}>取消此项认可</Button>
-      <label>本次基准<select disabled={disabled} value={direction?.preferences?.baseStyle ?? (direction ? 'selected' : 'inherit')} onChange={event => {
+      <label>本次基准<select disabled={disabled} value={raw ? 'raw' : direction?.preferences?.baseStyle ?? (direction ? 'selected' : 'inherit')} onChange={event => {
+        if (event.target.value === 'raw') { change(undefined, true); return; }
         const draft = currentTrial(); change({ ...draft, preferences: { ...draft.preferences, baseStyle: event.target.value as 'selected' | 'inherit' } });
-      }}><option value="inherit">按认可范围继承</option><option value="selected">当前选择的导演风格</option></select></label>
+      }}><option value="inherit">按认可范围继承</option><option value="selected">当前选择的导演风格</option><option value="raw">原稿，不继承偏好</option></select></label>
       <label>本次特殊安排<select value={trialScope} disabled={disabled} onChange={event => setTrialScope(event.target.value as typeof trialScope)}>
         <option value="shot">指定镜头</option><option value="current">当前明确要求</option></select></label>
       <label>镜头编号<input type="number" min={1} value={trialBlock} disabled={disabled} onChange={event => setTrialBlock(Number(event.target.value))}/></label>

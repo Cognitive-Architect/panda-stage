@@ -97,6 +97,8 @@ export class GenesisScriptService {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
     }
     try {
+      if (request.inheritDirectorPreferences === false && (request.direction || request.update || request.directorBaseline))
+        throw new Error('原稿排练只用于未指定导演风格的新镜头。');
       if (request.adaptation && request.update) throw new Error('改编证据只随新排演建立；已保存来源可先查版本影响，再按现有范围返工。');
       if (request.directorBaseline && (request.update || !request.direction?.keepTake ||
         request.direction.alternateStyleId && request.direction.alternateStyleId !== request.direction.styleId)) {
@@ -168,7 +170,7 @@ export class GenesisScriptService {
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         direction: request.direction ?? (genesisUsesDirectorBaseline(request.project, scriptSource) ? undefined : scriptSource?.direction),
-        inheritDirectorPreferences: !request.update,
+        inheritDirectorPreferences: request.inheritDirectorPreferences !== false && !request.update,
         directorBaseline: request.directorBaseline,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,

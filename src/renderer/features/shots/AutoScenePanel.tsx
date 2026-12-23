@@ -241,6 +241,7 @@ export function AutoScenePanel({
   const [sourceDraft, setSourceDraft] = useState<{ script: string; adaptation: MuseAdaptation; sessionKey: string }>();
   const [needCheck, setNeedCheck] = useState<{ key: string; snapshot: EditorProjectSnapshot; result: ReturnType<typeof inspectProductionSceneNeeds> }>();
   const [directorDirection, setDirectorDirection] = useState<ScriptDirection>();
+  const [rawDirector, setRawDirector] = useState(false);
   const selectionAfterRebase = useRef<{ field: HTMLTextAreaElement; start: number; end: number } | null>(null);
   useLayoutEffect(() => {
     const selection = selectionAfterRebase.current;
@@ -307,6 +308,7 @@ export function AutoScenePanel({
     setExcludedDirectiveIds([]);
     setPinnedEntry(null);
     setDirectorDirection(undefined);
+    setRawDirector(false);
     setErrorMessage('');
   }, [projectSessionKey]);
 
@@ -316,11 +318,12 @@ export function AutoScenePanel({
   const activeSpeechOptions = speechOptions?.sessionKey === projectSessionKey ? speechOptions : null;
   const inputKey = useMemo(
     () =>
-      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}::${JSON.stringify(directorDirection)}::${JSON.stringify(currentSourceDraft)}`,
+      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}::${JSON.stringify(directorDirection)}::${rawDirector}::${JSON.stringify(currentSourceDraft)}`,
     [
       activeSpeechOptions,
       currentSourceDraft,
       directorDirection,
+      rawDirector,
       audioOverrides,
       excludedDirectiveIds,
       extendShotForPerformance,
@@ -359,10 +362,12 @@ export function AutoScenePanel({
       extendShotForPerformance,
       speechPace: activeSpeechOptions?.pace,
       direction: directorDirection,
+      inheritDirectorPreferences: !rawDirector,
     });
   }, [
     activeSpeechOptions,
     directorDirection,
+    rawDirector,
     audioOverrides,
     excludedDirectiveIds,
     extendShotForPerformance,
@@ -430,7 +435,7 @@ export function AutoScenePanel({
         retainInvalidHeaderDrafts: quick,
         previousDialogueRows: [...previousDialogueRowsRef.current], previousDialogueRowsAreMapped: quick,
         audioByDraftRowId: { ...audioOverrides }, dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
-        speechPace: activeSpeechOptions?.pace, direction: directorDirection, extendShotForPerformance,
+        speechPace: activeSpeechOptions?.pace, direction: directorDirection, ...(rawDirector && { inheritDirectorPreferences: false as const }), extendShotForPerformance,
         excludedDirectiveIds: [...excludedDirectiveIds], adaptation,
       }).then(result => {
         if (!live) return;
@@ -442,7 +447,7 @@ export function AutoScenePanel({
       }).catch(() => { if (live) setErrorMessage('无法解析，检查工程是否仍然打开。'); });
     }, 120);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [adaptation, adaptationStale, activeSpeechOptions, directorDirection, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
+  }, [adaptation, adaptationStale, activeSpeechOptions, directorDirection, rawDirector, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
     pinnedEntry?.key, pinnedEntry?.revision, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode, quick, active, panelVisible, playbackActive, submitting]);
 
   const staleCheck = useMemo(() => {
@@ -995,8 +1000,8 @@ export function AutoScenePanel({
             needCheck.result.needs.every(row => !['missing', 'unusable', 'ambiguous', 'placeholder'].includes(row.status)) && <li>未发现待选择素材。</li>}
         </ul>}
       </details>}
-      {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection}
-        change={setDirectorDirection} plan={activePlan} disabled={workspaceSuspended || submitting} />}
+      {project && !updateMode && <DirectorStyleControls project={project} direction={directorDirection} raw={rawDirector}
+        change={(direction, rawScript) => { setDirectorDirection(direction); setRawDirector(rawScript === true); }} plan={activePlan} disabled={workspaceSuspended || submitting} />}
       <textarea
         aria-label="布景或剧本结构化文本"
         className="auto-scene-input"
