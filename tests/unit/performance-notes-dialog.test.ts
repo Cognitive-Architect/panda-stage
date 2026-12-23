@@ -371,8 +371,12 @@ it('uses the same guarded suggestion decision command for a held conjecture and 
   });
   vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
-  const input = (parent: ParentNode, label: string) => [...parent.querySelectorAll('label')].find(row =>
-    row.firstChild?.textContent === label)?.querySelector<HTMLInputElement>('input')!;
+  const input = (parent: ParentNode, label: string) => {
+    const node = [...parent.querySelectorAll('label')].find(row =>
+      row.firstChild?.textContent === label)?.querySelector<HTMLInputElement>('input');
+    if (!node) throw new Error(`Missing input: ${label}`);
+    return node;
+  };
   const fill = (parent: ParentNode, label: string, value: string) => act(async () => {
     const node = input(parent, label);
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value);

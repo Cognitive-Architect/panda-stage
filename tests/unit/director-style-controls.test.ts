@@ -51,10 +51,18 @@ it('reopens the exact saved camera fields, no-op saves, and never writes stale p
     project: editorProjectStore.getSnapshot()!.project, direction: undefined, change: vi.fn(), plan: null, disabled: false,
   })));
   const click = (label: string) => act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === label)!.click());
-  const input = (label: string) => [...host.querySelectorAll('label')].find(row =>
-    row.firstChild?.textContent === label)?.querySelector<HTMLInputElement>('input')!;
-  const select = (label: string) => [...host.querySelectorAll('label')].find(row =>
-    row.firstChild?.textContent === label)?.querySelector<HTMLSelectElement>('select')!;
+  const input = (label: string) => {
+    const node = [...host.querySelectorAll('label')].find(row =>
+      row.firstChild?.textContent === label)?.querySelector<HTMLInputElement>('input');
+    if (!node) throw new Error(`Missing input: ${label}`);
+    return node;
+  };
+  const select = (label: string) => {
+    const node = [...host.querySelectorAll('label')].find(row =>
+      row.firstChild?.textContent === label)?.querySelector<HTMLSelectElement>('select');
+    if (!node) throw new Error(`Missing select: ${label}`);
+    return node;
+  };
   const changeZoom = (zoom: string) => act(async () => {
     const node = input('景别倍率');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, zoom);
