@@ -1,3 +1,4 @@
+import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { ActorDeliverySegment } from '../../shared/actor-delivery';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import { ExportTimingDetails, RasterDecisionList, SegmentEvidenceList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
@@ -188,8 +189,8 @@ function SeriesFrozenSource({ jobId, durationMs, ...navigation }: { jobId: strin
   </div>;
 }
 
-export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, prepareActorRetry, openDraft, openImpact }: {
-  onClose: () => void; currentProjectRoot?: string;
+export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, prepareActorRetry, openDraft, openImpact, onOpenScene }: {
+  onClose: () => void; currentProjectRoot?: string; onOpenScene?: (scene: SavedSeriesScene) => void;
   prepareActorRetry?: (segment: ActorDeliverySegment) => Promise<{ revision: number; openInstanceId: number; dialogueSilence: DialogueSilence }>;
 } & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -261,7 +262,10 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
       <span title={previous.outputPath}>旧版 · {previous.outputPath.split(/[\\/]/u).pop()}</span>
       <IconButton variant="secondary" title="取消选定" aria-label="取消选定" icon={<X size={14} />} onClick={() => setPrevious(undefined)} />
     </div>}
-    <SeriesDeliveryPanel renderTrace={inspection => {
+    <SeriesDeliveryPanel onOpenScene={onOpenScene && (target => {
+      onClose();
+      onOpenScene(target);
+    })} renderTrace={inspection => {
       if (!inspection.media) return null;
       // Never navigate into a copied project just because it shares a UUID.
       const sameRoot = !!currentProjectRoot && inspection.series.projectRoot === currentProjectRoot;

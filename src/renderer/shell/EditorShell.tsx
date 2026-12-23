@@ -4651,6 +4651,7 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
+        onOpenScene={target => void openSavedRoughCutAppearance(target)}
         currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot}
         prepareActorRetry={async segment => {
           const captured = editorProjectStore.getSnapshot(), instance = editorProjectStore.getProjectInstanceId();
