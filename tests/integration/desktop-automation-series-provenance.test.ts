@@ -1237,13 +1237,13 @@ it('keeps historical style decisions retractable while revoked and excluded exam
     ] };
     expect(history).toMatchObject({ ...historical, method: '本人确认的手法', hadHabit: true, habitRecordStatus: 'withdrawn' });
     expect(history).not.toHaveProperty('habit');
-    expect(JSON.stringify(history)).not.toContain('\"resourceRecordId\":\"a\"');
+    expect(JSON.stringify(history)).not.toContain('"resourceRecordId":"a"');
     expect(history.examples[0]).toEqual({ evidenceStatus: 'withdrawn' });
     expect(history.examples[1]).toEqual({ evidenceStatus: 'excluded', reason: '例片私有理由-b' });
     const nested = (result.styleSuggestions as SeriesStyleSuggestion[])[0]?.disposition;
     expect(nested).toMatchObject({ ...historical, hadHabit: true });
     expect(nested).not.toHaveProperty('habit');
-    expect(JSON.stringify(nested)).not.toContain('\"resourceRecordId\":\"a\"');
+    expect(JSON.stringify(nested)).not.toContain('"resourceRecordId":"a"');
     expect(JSON.stringify(nested)).not.toContain('例片私有理由-a');
     expect(JSON.stringify(nested)).not.toContain('私人署名-b');
     // The new approval supersedes the previously retained text permission.
