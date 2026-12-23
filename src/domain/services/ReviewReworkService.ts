@@ -20,7 +20,7 @@ import {
 } from './StagePickService';
 
 export interface ReviewReworkItem {
-  readonly kind: 'layer' | 'event' | 'audio' | 'music' | 'locked-audio' | 'parent-key' | 'camera-key' | 'adjacent-shot' | 'manual-position';
+  readonly kind: 'layer' | 'event' | 'audio' | 'music' | 'locked-audio' | 'parent-key' | 'camera-key' | 'adjacent-shot' | 'manual-position' | 'contact';
   readonly id?: string;
   readonly label: string;
   readonly beforeMs?: number;
