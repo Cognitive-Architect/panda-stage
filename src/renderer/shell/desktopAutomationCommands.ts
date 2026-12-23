@@ -955,6 +955,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.updateProject(applyScriptLineRevision(current.project, plan), '采纳单句改稿文字');
       return outcome(current.revision, plan.impact);
     }
+    if (command.name === 'dialogue.recording-review.decide') return fail('UNAVAILABLE', '逐句录音校对需要正式桌面录音校验。');
     if (command.name === 'dialogue.recording-review') {
       editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
       return { ok: true, data: { revision: current.revision, ...reviewDialogueRecording(current.project, command) } };

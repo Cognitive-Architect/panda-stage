@@ -882,3 +882,5 @@ DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 
 三版跟拍方法生命周期（M65）：现有便携比例文本仍只供明确试用。工程内的 `rehearsal.follow-method` 传当前 session、expectedRevision 和 action（list、propose{method,condition,occludedAdvice?}、approve-trial{proposalId}、activate{proposalId}、discard{proposalId}、disable{activeId}、resume{pausedId}、restore{previousId}）。猜想不自动获准，获准试用不等于启用，启用仅保存方法供新排练显式载入，不替换演员动作或自动开始任务；更新需另提议并明确启用，保留上一认可方法；停用与历史回退分开。只在本工程身份内生效，副本不继承启用权限。遮挡反例仅在本轮已标遮挡且载入对应方法时提醒，可跳过或保留原景。原始原速观感及制作收益仍需真实导演回访。
 
 有意腾空声明：审片定位到当前出镜、角色与原生移动/角色动作事件后，用工作台「保存本次出镜故意腾空声明」，或在 `editorial.sequence` 调用 `airborne.declare`（当前 `expectedRevision`、`sequenceId`、`shotId`、`expectedTakeId`、含 `technique: {kind:"intentional-airborne"}` 的 `clue`）。声明随原生事件改时重算半开源时段，绑定当前工程/出镜/演法/角色来源与事件的非时钟内容（角色动作定义及烘焙动画源），普通撤销及工程保存重开保留；事件、对象或演法不再有效则未核验。此声明不是自动脚滑/遮挡/持物/声音通过，不改变其他检查或实际动作。
+
+- 实录逐句决策：`dialogue.recording-review.decide` 接收相同的剧本、镜头、原录音与整集起点及单个 `row`（必须是明确的对白 ID），`decision:preview|accept|decline|withdraw`。仅同说话人、明确不改意且不受保护的改编差异可进入正式单句换录；按实际录音片段和整集时间落轴。试听候选不写工程；采纳必须显式提交对应只读复核返回的 `auditionKey`，表示已经人工试听核对该句、录音内容版本和范围（并非自动证明人听过）。退回保留该条实录证据且不改对白；采纳使用正式字幕、录音和口型服务。撤回提交原采纳行与原录音身份，当前演法及本句范围仍需吻合，其他句不受影响。忠实或未决行保留原稿，不自动识别或改剧情。工作台“按实录逐句校对”也可对原录音裁切范围直接试听。

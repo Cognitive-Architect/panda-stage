@@ -1,5 +1,5 @@
 import { MuseAdaptationModeSchema, MuseRecordedAdaptationSchema, MuseSavedBindingsSchema, MuseSourceRevisionSchema } from './museAdaptation';
-import { ScriptReworkReceiptSchema } from './scriptRework';
+import { ScriptReworkReceiptSchema, ReworkPatchSchema } from './scriptRework';
 import { ScriptDirectionSchema } from './directorStyle';
 import { z } from 'zod';
 import { IdSchema } from './common';
@@ -60,12 +60,36 @@ const RoughCutPropFillSchema = z.strictObject({
 });
 export type RoughCutPropFill = z.infer<typeof RoughCutPropFillSchema>;
 
+export const RecordingReviewRowSchema = z.strictObject({ rowId: z.string().trim().min(1).max(80), dialogueId: IdSchema.optional(),
+  heard: z.strictObject({ text: z.string().trim().min(1).max(1000), sourceStartMs: TimeSchema, sourceEndMs: TimeSchema,
+    speaker: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('unknown') }),
+      z.strictObject({ kind: z.literal('narrator') }),
+      z.strictObject({ kind: z.literal('character'), characterId: IdSchema }),
+    ]), judgment: z.strictObject({ meaning: z.enum(['unchanged', 'changed', 'uncertain']),
+      basis: z.string().trim().min(1).max(300) }).optional(),
+  }).optional(),
+});
+export const RecordingReviewReceiptSchema = z.strictObject({
+  shotId: IdSchema, dialogueId: IdSchema, takeId: IdSchema.nullable(),
+  recordingAssetId: IdSchema, recordingHash: z.string().regex(/^[a-f0-9]{64}$/u),
+  originalAudio: z.strictObject({ assetId: IdSchema, sha256: z.string().regex(/^[a-f0-9]{64}$/u) }).optional(),
+  recordingEpisodeStartMs: TimeSchema, row: RecordingReviewRowSchema,
+  originalText: z.string(), originalSpeaker: z.strictObject({ characterId: IdSchema.nullable(), speakerType: z.enum(['character', 'narrator']).optional() }),
+  reviewStatus: z.string().min(1).max(80), decision: z.enum(['accepted', 'declined', 'withdrawn']),
+  changes: z.array(ReworkPatchSchema).max(512),
+  acceptedScope: z.string().optional(),
+  auditionKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+});
+export type RecordingReviewReceipt = z.infer<typeof RecordingReviewReceiptSchema>;
+
 export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),
   lastOperationId: IdSchema.optional(),
   direction: ScriptDirectionSchema.optional(),
   directionBaseline: z.literal(true).optional(),
+  recordingReviews: z.array(RecordingReviewReceiptSchema).optional(),
   reworkReceipts: z.array(ScriptReworkReceiptSchema).max(24).optional(),
   roughCutPropFills: z.array(RoughCutPropFillSchema).max(120).optional(),
   speechPace: z.number().min(0.5).max(2).optional(),

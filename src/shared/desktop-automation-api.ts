@@ -1,6 +1,7 @@
 import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
 import { MuseReadingActionSchema } from './muse-reading-archive';
 import { FollowMethodActionSchema } from '../domain/models/rehearsalFollowMethod';
+import { RecordingReviewRowSchema } from '../domain/models/genesisScriptSource';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { CrowdReactionEditSchema } from '../domain/models/crowdReaction';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
@@ -1315,16 +1316,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     expectedCurrentText: z.string().min(1).max(10_000), mode: z.enum(['keep', 'adjust']), subtitleOpening: z.enum(['keep', 'onset']) }),
   z.strictObject({ name: z.literal('dialogue.recording-review'), ...GuardedScene,
     scriptSourceId: z.uuid(), recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
-    rows: z.array(z.strictObject({ rowId: z.string().trim().min(1).max(80), dialogueId: z.uuid().optional(),
-      heard: z.strictObject({ text: z.string().trim().min(1).max(1000), sourceStartMs: TimeMsSchema, sourceEndMs: TimeMsSchema,
-        speaker: z.discriminatedUnion('kind', [
-          z.strictObject({ kind: z.literal('unknown') }),
-          z.strictObject({ kind: z.literal('narrator') }),
-          z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
-        ]), judgment: z.strictObject({ meaning: z.enum(['unchanged', 'changed', 'uncertain']),
-          basis: z.string().trim().min(1).max(300) }).optional(),
-      }).optional(),
-    })).min(1).max(100),
+    rows: z.array(RecordingReviewRowSchema).min(1).max(100),
+  }),
+  z.strictObject({ name: z.literal('dialogue.recording-review.decide'), ...GuardedScene,
+    scriptSourceId: z.uuid(), recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
+    row: RecordingReviewRowSchema, decision: z.enum(['accept', 'decline', 'preview', 'withdraw']),
+    auditionKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   }),
   z.strictObject({ name: z.literal('dialogue.alignment.inspect'), ...GuardedScene,
     recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
