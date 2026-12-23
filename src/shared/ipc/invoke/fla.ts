@@ -40,6 +40,8 @@ import {
   FlaPartPreviewCancelResponseSchema,
   FlaPartPreviewRequestSchema,
   FlaPartPreviewResponseSchema,
+  FlaPartRefetchRequestSchema,
+  FlaPartRefetchResponseSchema,
 } from '../../fla-part-preview-api';
 import {
   FlaCharacterCreateRequestSchema,
@@ -146,6 +148,11 @@ export const flaInvoke = {
     channel: IPC_CHANNELS.FLA_PART_PREVIEW_CANCEL,
     request: FlaPartPreviewCancelRequestSchema,
     response: FlaPartPreviewCancelResponseSchema,
+  },
+  partRefetch: {
+    channel: IPC_CHANNELS.FLA_PART_REFETCH,
+    request: FlaPartRefetchRequestSchema,
+    response: FlaPartRefetchResponseSchema,
   },
   createCharacterFromParts: {
     channel: IPC_CHANNELS.FLA_CHARACTER_CREATE,

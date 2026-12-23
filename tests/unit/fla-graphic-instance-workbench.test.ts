@@ -778,4 +778,31 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     }));
     expect(partPreview).toHaveBeenCalledTimes(1);
   });
+
+  it('reuses completed occurrence tracking when reopening the same FLA with a new sessionId (#1983 / #2032)', async () => {
+    const reopenSha = 'd'.repeat(64);
+    const reopenSource = { basename: 'reopen.fla', sha256: reopenSha };
+    const apply = vi.fn<(plan: EditableFlaGraphicInstancePreview, unitId: string) => Promise<void>>(async () => undefined);
+
+    await renderWorkbench({
+      sessionId: '00000000-0000-4000-8000-000000001101',
+      source: reopenSource,
+      onImportGraphicInstance: apply,
+    });
+    await act(async () => click('fla-c03-select-current-results'));
+    await act(async () => click('fla-unified-import'));
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[aria-label="元件导入回执"]')?.textContent).toContain('已导入');
+
+    // Reopen the exact same FLA with a brand-new sessionId in the same project.
+    await renderWorkbench({
+      sessionId: '00000000-0000-4000-8000-000000001102',
+      source: reopenSource,
+      onImportGraphicInstance: apply,
+    });
+    await act(async () => click('fla-c03-select-current-results'));
+    await act(async () => click('fla-unified-import'));
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[aria-label="元件导入回执"]')?.textContent).toContain('未尝试');
+  });
 });

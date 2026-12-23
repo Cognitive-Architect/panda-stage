@@ -204,7 +204,10 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
           <Include href="PoseA.xml"/>
           <Include href="PoseB.xml"/>
         </symbols>
-        <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="L1"><frames><DOMFrame index="0" duration="1"><elements/></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines>
+        <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="L1"><frames><DOMFrame index="0" duration="1"><elements>
+        <DOMSymbolInstance libraryItemName="PoseA" symbolType="graphic" loop="single frame"/>
+        <DOMSymbolInstance libraryItemName="PoseB" symbolType="graphic" loop="single frame"/>
+      </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines>
       </DOMDocument>`;
       const symXml = (name: string, color: string) => `<DOMSymbolItem name="${name}" symbolType="graphic" xmlns="http://ns.adobe.com/xfl/2008/">
         <timeline><DOMTimeline name="${name}"><layers><DOMLayer name="L1"><frames><DOMFrame index="0"><elements>
@@ -354,6 +357,134 @@ describe('Issue #1983 multi-pose FLA retention, single-item refresh, reuse looku
       session.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retains multiple FlaPartPreviewService pose plans, refetches only one invalidated part, and rejects stale refetch generations', async () => {
+    const { FlaPartPreviewService } = await import('../../src/main/services/FlaPartPreviewService');
+    const domXml = `<DOMDocument width="100" height="100" frameRate="24" currentTimeline="1" xmlns="http://ns.adobe.com/xfl/2008/">
+      <media/>
+      <symbols>
+        <Include href="PoseA.xml"/>
+        <Include href="PoseB.xml"/>
+      </symbols>
+      <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="L1"><frames><DOMFrame index="0" duration="1"><elements>
+        <DOMSymbolInstance libraryItemName="PoseA" symbolType="graphic" loop="single frame"/>
+        <DOMSymbolInstance libraryItemName="PoseB" symbolType="graphic" loop="single frame"/>
+      </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines>
+    </DOMDocument>`;
+    const twoPartSymbol = (name: string, c1: string, c2: string) => `<DOMSymbolItem name="${name}" symbolType="graphic" xmlns="http://ns.adobe.com/xfl/2008/">
+      <timeline><DOMTimeline name="${name}"><layers>
+        <DOMLayer name="Back"><frames><DOMFrame index="0"><elements>
+          <DOMShape><fills><FillStyle index="1"><SolidColor color="${c1}"/></FillStyle></fills>
+          <edges><Edge fillStyle1="1" edges="!0 0|400 0|400 400|0 400|0 0"/></edges></DOMShape>
+        </elements></DOMFrame></frames></DOMLayer>
+        <DOMLayer name="Front"><frames><DOMFrame index="0"><elements>
+          <DOMShape><fills><FillStyle index="1"><SolidColor color="${c2}"/></FillStyle></fills>
+          <edges><Edge fillStyle1="1" edges="!200 200|600 200|600 600|200 600|200 200"/></edges></DOMShape>
+        </elements></DOMFrame></frames></DOMLayer>
+      </layers></DOMTimeline></timeline>
+    </DOMSymbolItem>`;
+    const zip = new JSZip();
+    zip.file('DOMDocument.xml', domXml);
+    zip.file('LIBRARY/PoseA.xml', twoPartSymbol('PoseA', '#ff0000', '#0000ff'));
+    zip.file('LIBRARY/PoseB.xml', twoPartSymbol('PoseB', '#00ff00', '#ffff00'));
+    const flaBytes = await zip.generateAsync({ type: 'uint8array' });
+    const sessionId = randomUUID();
+    const sourceSha = 'e'.repeat(64);
+    const source = { bytes: flaBytes, basename: 'two-pose.fla', sha256: sourceSha };
+    const inspection = {
+      sessionId,
+      sourceBytes: flaBytes,
+      ir: {
+        source: { basename: 'two-pose.fla', sha256: sourceSha, sizeBytes: flaBytes.byteLength },
+        document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
+        summary: { sceneCount: 1, symbolCount: 2, layerCount: 2, frameCount: 1, elementCount: 2, mediaCount: 0, soundCount: 0, videoCount: 0 },
+        media: [],
+        compatibility: [],
+      },
+      diagnostics: [],
+    };
+    const renderSession = new FlaStaticSnapshotRenderSession({
+      sourceLookup: { getSource: (id) => (id === sessionId ? source : null) },
+      rasterizer: {
+        rasterize: async () => ({
+          pngBytes: Uint8Array.from(encodeRgbaPng({ width: 100, height: 100, data: new Uint8Array(100 * 100 * 4).fill(200) })),
+          width: 100,
+          height: 100,
+          pixelCount: 10_000,
+        }),
+        cancel: () => true,
+        close: () => undefined,
+      },
+    });
+    const catalog = await renderSession.catalog(sessionId);
+    if (!catalog.ok) throw new Error(catalog.message);
+    const symTargets = catalog.entries.map(e => e.target).filter(t => t.kind === 'graphic-symbol');
+    expect(symTargets.length).toBeGreaterThanOrEqual(2);
+    const [poseA, poseB] = [symTargets[0]!, symTargets[1]!];
+    let rasterCalls = 0;
+    const partService = new FlaPartPreviewService({
+      flaImportService: { getSession: (id: string) => (id === sessionId ? inspection : null) } as unknown as ConstructorParameters<typeof FlaPartPreviewService>[0]['flaImportService'],
+      renderSession,
+      rasterizer: {
+        rasterize: async (req) => {
+          rasterCalls += 1;
+          const bytes = Uint8Array.from(encodeRgbaPng({ width: req.width, height: req.height, data: new Uint8Array(req.width * req.height * 4).fill(rasterCalls % 250) }));
+          return { pngBytes: bytes, width: req.width, height: req.height, pixelCount: req.width * req.height };
+        },
+        cancel: () => true,
+        close: () => undefined,
+      },
+    });
+    try {
+      const rA = await partService.preview({
+        format: 'fla-part-preview', version: 1, requestId: randomUUID(), sessionId, generation: 1,
+        target: { renderTargetId: poseA.renderTargetId, selectedFrameIndex: 0 },
+      });
+      const rB = await partService.preview({
+        format: 'fla-part-preview', version: 1, requestId: randomUUID(), sessionId, generation: 2,
+        target: { renderTargetId: poseB.renderTargetId, selectedFrameIndex: 0 },
+      });
+      expect(rA.ok && rA.status === 'PREVIEW_READY' && rA.capability === 'EDITABLE_PARTS_READY', JSON.stringify(rA.ok && rA.status === 'PREVIEW_READY' ? { cap: rA.capability, reason: 'fallbackReason' in rA ? rA.fallbackReason : undefined } : rA)).toBe(true);
+      expect(rB.ok && rB.status === 'PREVIEW_READY' && rB.capability === 'EDITABLE_PARTS_READY', JSON.stringify(rB.ok && rB.status === 'PREVIEW_READY' ? { cap: rB.capability, reason: 'fallbackReason' in rB ? rB.fallbackReason : undefined } : rB)).toBe(true);
+      if (!rA.ok || rA.status !== 'PREVIEW_READY' || rA.capability !== 'EDITABLE_PARTS_READY') return;
+      if (!rB.ok || rB.status !== 'PREVIEW_READY' || rB.capability !== 'EDITABLE_PARTS_READY') return;
+
+      // Both plans stay valid simultaneously!
+      expect(partService.getPlan(rA.planId, sessionId, 1)?.planId).toBe(rA.planId);
+      expect(partService.getPlan(rB.planId, sessionId, 2)?.planId).toBe(rB.planId);
+      expect(rA.partPreviews[0]!.pivot).toBeDefined();
+      expect(rA.partPreviews[0]!.clipping).toEqual({ masked: false, maskCount: 0 });
+      expect(rA.partPreviews[0]!.partStatus).toBe('ready');
+
+      // Invalidate ONLY part 1 of PoseA and refetch it -> only 2 rasters (1 part + 1 reassembly), PoseB untouched!
+      const targetUnitId = rA.partPreviews[1]!.unitId;
+      expect(partService.invalidatePart(sessionId, rA.planId, targetUnitId, 'test invalid')).toBe(true);
+      rasterCalls = 0;
+      const refetched = await partService.refetchPart({
+        format: 'fla-part-refetch', version: 1, requestId: randomUUID(), sessionId,
+        planId: rA.planId, unitId: targetUnitId, generation: 2,
+      });
+      expect(refetched.ok).toBe(true);
+      if (!refetched.ok) return;
+      expect(refetched.rasterCount).toBe(2);
+      expect(rasterCalls).toBe(2);
+      expect(refetched.refetchedUnitIds).toEqual([targetUnitId]);
+      expect(refetched.partPreview.partStatus).toBe('ready');
+      // PoseB remains completely intact and installable!
+      expect(partService.getPlan(rB.planId, sessionId, 2)?.planId).toBe(rB.planId);
+
+      // Stale refetch generation must be rejected!
+      const stale = await partService.refetchPart({
+        format: 'fla-part-refetch', version: 1, requestId: randomUUID(), sessionId,
+        planId: rA.planId, unitId: targetUnitId, generation: 1,
+      });
+      expect(stale.ok).toBe(false);
+      if (!stale.ok) expect(stale.error.code).toBe('STALE_GENERATION');
+    } finally {
+      partService.invalidateAll();
+      renderSession.close();
     }
   });
 });

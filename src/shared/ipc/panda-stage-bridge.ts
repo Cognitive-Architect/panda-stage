@@ -192,6 +192,7 @@ export interface PandaStageBridge {
     staticSnapshotCancel: ContractInvoke<typeof flaInvoke.staticSnapshotCancel>;
     partPreview: ContractInvoke<typeof flaInvoke.partPreview>;
     partPreviewCancel: ContractInvoke<typeof flaInvoke.partPreviewCancel>;
+    partRefetch: ContractInvoke<typeof flaInvoke.partRefetch>;
     createCharacterFromParts: ContractInvoke<typeof flaInvoke.createCharacterFromParts>;
     getCharacterCreateStatus: ContractInvoke<typeof flaInvoke.getCharacterCreateStatus>;
     frameSequenceRender: ContractInvoke<typeof flaInvoke.frameSequenceRender>;

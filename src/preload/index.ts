@@ -292,6 +292,7 @@ const pandaStageApi = {
     staticSnapshotCancel: invokeContract(flaInvoke.staticSnapshotCancel),
     partPreview: invokeContract(flaInvoke.partPreview),
     partPreviewCancel: invokeContract(flaInvoke.partPreviewCancel),
+    partRefetch: invokeContract(flaInvoke.partRefetch),
     createCharacterFromParts: invokeContract(flaInvoke.createCharacterFromParts),
     getCharacterCreateStatus: invokeContract(flaInvoke.getCharacterCreateStatus),
     // V2-R2 Frame Sequence (Issue #294). Bounded contiguous frame range

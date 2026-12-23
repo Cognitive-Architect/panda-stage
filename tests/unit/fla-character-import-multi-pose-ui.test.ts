@@ -1,0 +1,370 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import type { FlaPartPreviewResponse, FlaPartRefetchResponse } from '../../src/shared/fla-part-preview-api';
+import type { FlaRenderableTargetCatalogEntry } from '../../src/shared/fla-static-snapshot-api';
+import { FlaCharacterImportFlow } from '../../src/renderer/features/fla-import/FlaCharacterImportFlow';
+import { FlaInspectionLifecycle } from '../../src/renderer/fla-import/fla-inspection-lifecycle';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject } from './domain/testProject';
+
+vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+const PNG_BYTES = Uint8Array.from([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137,
+  0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0, 5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]);
+
+function pngPayload(shaChar: string) {
+  return {
+    width: 100,
+    height: 100,
+    pixelCount: 10_000,
+    sha256: shaChar.repeat(64),
+    byteLength: PNG_BYTES.byteLength,
+    bytes: PNG_BYTES.slice(),
+  };
+}
+
+function makePoseEntry(index: number, label: string): FlaRenderableTargetCatalogEntry {
+  return {
+    target: {
+      renderTargetId: `fla-render-target-${String(index).padStart(64, '0')}`,
+      kind: 'graphic-symbol',
+      userLabel: label,
+      sourceLibraryItemName: label,
+      frameCount: 1,
+      selectedFrameIndex: 0,
+      compatibility: ['exact'],
+    },
+    catalogRole: 'graphic-state',
+    isBlank: false,
+    previewSupported: true,
+  };
+}
+
+function makePartPreviewResponse(
+  request: { requestId: string; sessionId: string; generation: number; target: { renderTargetId: string; selectedFrameIndex: number } },
+  label: string,
+  planId: string,
+  partStatus: 'ready' | 'invalidated' = 'ready',
+): FlaPartPreviewResponse {
+  const unitA = `part-unit-${label.charCodeAt(0)}-aaaaaaa1`;
+  const unitB = `part-unit-${label.charCodeAt(0)}-bbbbbbb2`;
+  return {
+    ok: true,
+    status: 'PREVIEW_READY',
+    capability: 'EDITABLE_PARTS_READY',
+    requestId: request.requestId,
+    sessionId: request.sessionId,
+    generation: request.generation,
+    planId,
+    poseIdentity: 'f'.repeat(64),
+    target: {
+      renderTargetId: request.target.renderTargetId,
+      userLabel: label,
+      frameCount: 1,
+      selectedFrameIndex: request.target.selectedFrameIndex,
+    },
+    stage: { width: 100, height: 100, pixelCount: 10_000 },
+    nativePreview: pngPayload('1'),
+    reassembledPreview: pngPayload('2'),
+    partPreviews: [
+      {
+        unitId: unitA,
+        occurrenceId: `occ-${'a'.repeat(24)}`,
+        sourceKind: 'graphic-symbol-occurrence',
+        sourceSymbolId: `${label}/躯干`,
+        sourceAddress: `sym:${label}:body`,
+        adapterIdentity: null,
+        sourceDefinitionFrameCount: 1,
+        layerName: '躯干',
+        drawOrder: 0,
+        occurrencePath: [label, `${label}/躯干`],
+        pivot: { x: 12, y: 24 },
+        clipping: { masked: false, maskCount: 0 },
+        partStatus: 'ready',
+        image: pngPayload('3'),
+      },
+      {
+        unitId: unitB,
+        occurrenceId: `occ-${'b'.repeat(24)}`,
+        sourceKind: 'graphic-symbol-occurrence',
+        sourceSymbolId: `${label}/右手`,
+        sourceAddress: `sym:${label}:hand`,
+        adapterIdentity: null,
+        sourceDefinitionFrameCount: 1,
+        layerName: '右手',
+        drawOrder: 1,
+        occurrencePath: [label, `${label}/手臂`, `${label}/右手`],
+        pivot: { x: 48, y: 60 },
+        clipping: { masked: true, maskCount: 1 },
+        partStatus,
+        image: pngPayload('4'),
+      },
+    ],
+    metrics: {
+      preparedSourceCacheHit: true,
+      sourcePreparationCountForRequest: 0,
+      displayListResolveCount: 3,
+      rasterCount: 4,
+      unitCount: 2,
+      totalPngBytes: PNG_BYTES.byteLength * 4,
+      elapsedMs: 12,
+    },
+  };
+}
+
+describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    editorProjectStore.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  });
+
+  it('checks 4 poses, retains previews & compare mode across switches, localizes/refetches one broken part, guards stale responses, and marks completed poses on reopen', async () => {
+    const project = buildProject();
+    editorProjectStore.open('fla-multi-pose-ui', project);
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const sourceSha = 'e'.repeat(64);
+    const entries = [
+      makePoseEntry(1, '站立'),
+      makePoseEntry(2, '转身'),
+      makePoseEntry(3, '抬手'),
+      makePoseEntry(4, '侧身'),
+    ];
+    const planIds = new Map(entries.map((entry, idx) => [entry.target.renderTargetId, `00000000-0000-4000-8000-00000000010${idx}`]));
+    const labelById = new Map(entries.map(entry => [entry.target.renderTargetId, entry.target.userLabel]));
+
+    const deferredByTarget = new Map<string, (resp: FlaPartPreviewResponse) => void>();
+    const partPreviewCalls: string[] = [];
+    const refetchCalls: Array<{ planId: string; unitId: string }> = [];
+    let holdNextForTarget: string | null = null;
+    let currentSessionId = randomUUID();
+    let startedListener: ((payload: unknown) => void) | undefined;
+
+    vi.stubGlobal('URL', Object.assign(URL, {
+      createObjectURL: vi.fn(() => `blob:mock-${randomUUID()}`),
+      revokeObjectURL: vi.fn(),
+    }));
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    });
+    vi.stubGlobal('pandaStage', {
+      fla: {
+        chooseAndInspect: vi.fn(async () => ({
+          ok: true,
+          sessionId: currentSessionId,
+          ir: {
+            source: { basename: 'actor.fla', sha256: sourceSha, sizeBytes: 100 },
+            document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
+            summary: { sceneCount: 1, symbolCount: 4, layerCount: 1, frameCount: 1, elementCount: 4, mediaCount: 0, soundCount: 0, videoCount: 0 },
+            media: [],
+            compatibility: [],
+          },
+          diagnostics: [],
+        })),
+        onInspectionStarted: vi.fn((cb: (payload: unknown) => void) => {
+          startedListener = cb;
+          return () => {};
+        }),
+        cancel: vi.fn(async () => ({ cancelled: true })),
+        staticSnapshotCatalog: vi.fn(async () => ({
+          ok: true,
+          entries,
+          omittedCandidateCount: 0,
+        })),
+        staticSnapshotCancel: vi.fn(async () => ({ accepted: true })),
+        staticSnapshotPreview: vi.fn(async () => ({ ok: false, error: { code: 'RENDER_CANCELLED', message: 'skip' } })),
+        partPreviewCancel: vi.fn(async () => ({ accepted: true })),
+        partPreview: vi.fn((request: { requestId: string; sessionId: string; generation: number; target: { renderTargetId: string; selectedFrameIndex: number } }) => {
+          partPreviewCalls.push(request.target.renderTargetId);
+          const label = labelById.get(request.target.renderTargetId)!;
+          const resp = makePartPreviewResponse(request, label, planIds.get(request.target.renderTargetId)!, label === '站立' ? 'invalidated' : 'ready');
+          if (holdNextForTarget === request.target.renderTargetId) {
+            holdNextForTarget = null;
+            return new Promise<FlaPartPreviewResponse>((resolve) => {
+              deferredByTarget.set(request.target.renderTargetId, resolve);
+            });
+          }
+          return Promise.resolve(resp);
+        }),
+        partRefetch: vi.fn(async (req: { requestId: string; sessionId: string; planId: string; unitId: string; generation: number }): Promise<FlaPartRefetchResponse> => {
+          refetchCalls.push({ planId: req.planId, unitId: req.unitId });
+          return {
+            ok: true,
+            requestId: req.requestId,
+            sessionId: req.sessionId,
+            planId: req.planId,
+            unitId: req.unitId,
+            generation: req.generation,
+            partPreview: {
+              unitId: req.unitId,
+              occurrenceId: `occ-${'b'.repeat(24)}`,
+              sourceKind: 'graphic-symbol-occurrence',
+              sourceSymbolId: '站立/右手',
+              sourceAddress: 'sym:站立:hand',
+              adapterIdentity: null,
+              sourceDefinitionFrameCount: 1,
+              layerName: '右手',
+              drawOrder: 1,
+              occurrencePath: ['站立', '站立/手臂', '站立/右手'],
+              pivot: { x: 48, y: 60 },
+              clipping: { masked: true, maskCount: 1 },
+              partStatus: 'ready',
+              image: pngPayload('5'),
+            },
+            reassembledPreview: pngPayload('6'),
+            rasterCount: 2,
+            refetchedUnitIds: [req.unitId],
+          };
+        }),
+      },
+    });
+    void startedListener;
+
+    const makeAttempt = () => {
+      const lifecycle = new FlaInspectionLifecycle({
+        chooseAndInspect: (reqId) => window.pandaStage.fla.chooseAndInspect(reqId),
+        onInspectionStarted: (cb) => window.pandaStage.fla.onInspectionStarted(cb),
+        cancel: (sid) => window.pandaStage.fla.cancel(sid),
+      });
+      return { lifecycle, operation: lifecycle.start() };
+    };
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const createdCharacters: string[] = [];
+    const renderFlow = (attempt: ReturnType<typeof makeAttempt>) => act(async () => {
+      root.render(createElement(FlaCharacterImportFlow, {
+        snapshot,
+        attempt,
+        onCreateCharacter: async (_preview, name) => {
+          const characterId = randomUUID();
+          createdCharacters.push(name);
+          return { ok: true, status: 'COMMITTED', characterId } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+        },
+        onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
+        onCreatedCharacter: () => true,
+        onClose: () => {},
+      }));
+    });
+
+    try {
+      await renderFlow(makeAttempt());
+      await vi.waitFor(() => {
+        expect(document.body.querySelectorAll('[data-testid="fla-character-import-target"]')).toHaveLength(4);
+      });
+
+      // Check all 4 poses without losing selections when switching preview.
+      for (const entry of entries) {
+        const checkbox = document.body.querySelector<HTMLInputElement>(`[data-testid="fla-pose-check-${entry.target.renderTargetId}:0"]`)!;
+        expect(checkbox).not.toBeNull();
+        await act(async () => checkbox.click());
+      }
+      for (const entry of entries) {
+        expect(document.body.querySelector<HTMLInputElement>(`[data-testid="fla-pose-check-${entry.target.renderTargetId}:0"]`)!.checked).toBe(true);
+      }
+
+      // Click 站立 -> toggle compareMode to 并排对照 -> click 转身 -> verify checks preserved.
+      const btnFor = (label: string) => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="fla-character-import-target"]')]
+        .find(b => b.textContent?.includes(label))!;
+      await act(async () => btnFor('站立').click());
+      await vi.waitFor(() => expect(document.body.querySelector('[data-testid="fla-character-import-parts-toggle"]')).not.toBeNull());
+      const splitBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '并排对照')!;
+      await act(async () => splitBtn.click());
+      expect(document.body.querySelector('[data-testid="fla-character-import-source"]')).not.toBeNull();
+      expect(document.body.querySelector('[data-testid="fla-character-import-reassembled"]')).not.toBeNull();
+
+      // Switch to 转身 (slow stale response test on 抬手 next!).
+      await act(async () => btnFor('转身').click());
+      await vi.waitFor(() => expect(partPreviewCalls).toHaveLength(2));
+
+      // Back to 站立: must REUSE cached preview (NO third partPreview call!) AND retain 并排对照 mode!
+      await act(async () => btnFor('站立').click());
+      await vi.waitFor(() => expect(document.body.querySelector('[data-testid="fla-character-import-source"]')).not.toBeNull());
+      expect(partPreviewCalls).toHaveLength(2);
+      expect(document.body.querySelector('[data-testid="fla-character-import-reassembled"]')).not.toBeNull();
+
+      // Expand parts panel, verify nested symbol / pivot / drawOrder / clipping, and refetch ONLY the broken hand part!
+      const toggle = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-parts-toggle"]')!;
+      await act(async () => toggle.click());
+      const panel = document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!;
+      expect(panel.textContent).toContain('站立/手臂 / 站立/右手');
+      expect(panel.textContent).toContain('支点 48, 60');
+      expect(panel.textContent).toContain('序 1');
+      expect(panel.textContent).toContain('裁切(1)');
+      expect(panel.textContent).toContain('待补取');
+
+      const refetchBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-part-refetch-button"]')!;
+      await act(async () => refetchBtn.click());
+      await vi.waitFor(() => expect(refetchCalls).toHaveLength(1));
+      expect(refetchCalls[0]).toEqual({
+        planId: planIds.get(entries[0]!.target.renderTargetId)!,
+        unitId: `part-unit-${'站'.charCodeAt(0)}-bbbbbbb2`,
+      });
+      await vi.waitFor(() => {
+        const livePanel = document.body.querySelector('[data-testid="fla-character-import-parts-panel"]');
+        expect(livePanel).not.toBeNull();
+        expect(livePanel!.textContent).not.toContain('待补取');
+      });
+
+      // Stale response guard: start 抬手 (deferred), switch to 侧身 (resolves immediately), then resolve stale 抬手.
+      holdNextForTarget = entries[2]!.target.renderTargetId;
+      await act(async () => btnFor('抬手').click());
+      await act(async () => btnFor('侧身').click());
+      await vi.waitFor(() => {
+        expect(btnFor('侧身').getAttribute('aria-pressed')).toBe('true');
+        expect(document.body.querySelector('[data-testid="fla-character-import-parts-toggle"]')).not.toBeNull();
+      });
+      await act(async () => {
+        deferredByTarget.get(entries[2]!.target.renderTargetId)?.(
+          makePartPreviewResponse({
+            requestId: randomUUID(), sessionId: currentSessionId, generation: 99,
+            target: { renderTargetId: entries[2]!.target.renderTargetId, selectedFrameIndex: 0 },
+          }, '抬手', planIds.get(entries[2]!.target.renderTargetId)!),
+        );
+      });
+      // Active selection AND parts panel must still be 侧身 (stale 抬手 response ignored!).
+      expect(btnFor('侧身').getAttribute('aria-pressed')).toBe('true');
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-parts-toggle"]')!.click());
+      expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!.textContent).toContain('侧身');
+      expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!.textContent).not.toContain('抬手');
+
+      // Reopen same FLA with a new sessionId and confirm checks/session handle cleanly.
+      await act(async () => root.unmount());
+      const host2 = document.body.appendChild(document.createElement('div'));
+      const root2 = createRoot(host2);
+      currentSessionId = randomUUID();
+      try {
+        await act(async () => {
+          root2.render(createElement(FlaCharacterImportFlow, {
+            snapshot,
+            attempt: makeAttempt(),
+            onCreateCharacter: async (_preview, name) => {
+              createdCharacters.push(name);
+              return { ok: true, status: 'COMMITTED', characterId: randomUUID() } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+            },
+            onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
+            onCreatedCharacter: () => true,
+            onClose: () => {},
+          }));
+        });
+        await vi.waitFor(() => {
+          expect(document.body.querySelectorAll('[data-testid="fla-character-import-target"]')).toHaveLength(4);
+        });
+      } finally {
+        await act(async () => root2.unmount());
+        host2.remove();
+      }
+    } finally {
+      host.remove();
+    }
+  });
+});

@@ -282,6 +282,11 @@ const FlaPartPreviewCandidateBatchSchema = FlaPartPreviewBaseResponseSchema.exte
     layerName: z.string().trim().min(1).max(500),
     drawOrder: z.number().int().nonnegative().max(FLA_PART_PREVIEW_LIMITS.maxParts),
     graphicInstanceImportable: z.boolean().optional(),
+    occurrencePath: z.array(z.string().min(1).max(500)).max(FLA_PART_PREVIEW_LIMITS.maxOccurrenceDepth).optional(),
+    pivot: z.object({ x: z.number().finite(), y: z.number().finite() }).strict().optional(),
+    clipping: z.object({ masked: z.boolean(), maskCount: z.number().int().nonnegative() }).strict().optional(),
+    partStatus: z.enum(['ready', 'invalidated', 'error']).optional(),
+    errorMessage: z.string().max(1_000).optional(),
     image: FlaPartPreviewPngSchema,
   }).strict()).max(FLA_PART_PREVIEW_LIMITS.maxParts),
   metrics: FlaPartPreviewMetricsSchema,
@@ -375,7 +380,43 @@ export const FlaPartPreviewCancelResponseSchema = z.object({
   cancelledRequestId: z.uuid().optional(),
 }).strict();
 
+export const FlaPartRefetchRequestSchema = z.object({
+  format: z.literal('fla-part-refetch'),
+  version: z.literal(1),
+  requestId: z.uuid(),
+  sessionId: z.uuid(),
+  planId: z.uuid(),
+  unitId: z.string().regex(/^part-[a-z0-9-]{8,160}$/u),
+  generation: z.number().int().positive().max(2_147_483_647),
+}).strict();
+
+export const FlaPartRefetchResponseSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    requestId: z.uuid(),
+    sessionId: z.uuid(),
+    planId: z.uuid(),
+    unitId: z.string().regex(/^part-[a-z0-9-]{8,160}$/u),
+    generation: z.number().int().positive(),
+    partPreview: FlaPartPreviewCandidateBatchSchema.shape.partPreviews.element,
+    reassembledPreview: FlaPartPreviewPngSchema.nullable(),
+    rasterCount: z.number().int().nonnegative(),
+    refetchedUnitIds: z.array(z.string().min(1).max(180)).max(FLA_PART_PREVIEW_LIMITS.maxParts),
+  }).strict(),
+  z.object({
+    ok: z.literal(false),
+    requestId: z.uuid().optional(),
+    sessionId: z.uuid().optional(),
+    planId: z.uuid().optional(),
+    unitId: z.string().min(1).max(180).optional(),
+    generation: z.number().int().positive().optional(),
+    error: FlaPartPreviewErrorSchema,
+  }).strict(),
+]);
+
 export type FlaPartPreviewRequest = z.infer<typeof FlaPartPreviewRequestSchema>;
+export type FlaPartRefetchRequest = z.infer<typeof FlaPartRefetchRequestSchema>;
+export type FlaPartRefetchResponse = z.infer<typeof FlaPartRefetchResponseSchema>;
 export type FlaPartPreviewErrorCode = z.infer<typeof FlaPartPreviewErrorCodeSchema>;
 export type FlaPartPreviewCancelRequest = z.infer<typeof FlaPartPreviewCancelRequestSchema>;
 export type FlaPartPreviewUnit = z.infer<typeof FlaPartPreviewUnitSchema>;

@@ -55,7 +55,7 @@ import {
   type PendingFlaCharacterCreateCredential,
 } from './fla-character-create-recovery';
 import {
-  getCharacterImportEntries,
+  getMultiPoseImportEntries,
   getSelectableCharacterImportCandidateCount,
   getUniqueCharacterImportCandidate,
 } from './fla-character-import-model';
@@ -127,13 +127,44 @@ interface ProjectIdentity {
 interface ImportPreviewImages {
   source: string;
   reassembled: string | null;
-  parts: readonly { src: string; sha256: string }[];
+  parts: readonly {
+    unitId: string;
+    src: string;
+    sha256: string;
+    sourceSymbolId: string | null;
+    occurrencePath?: readonly string[];
+    drawOrder: number;
+    pivot?: { readonly x: number; readonly y: number };
+    clipping?: { readonly masked: boolean; readonly maskCount: number };
+    partStatus?: 'ready' | 'invalidated' | 'error';
+    errorMessage?: string;
+  }[];
 }
 
 interface ActiveRequest {
   requestId: string;
   sessionId: string;
   generation: number;
+  poseKey?: string;
+}
+
+const completedPosesBySourceSha = new Map<string, Set<string>>();
+
+function getOrCreateCompletedPoseSet(key: string): Set<string> {
+  let set = completedPosesBySourceSha.get(key);
+  if (!set) {
+    if (completedPosesBySourceSha.size >= 32) {
+      const oldest = completedPosesBySourceSha.keys().next().value;
+      if (oldest !== undefined) completedPosesBySourceSha.delete(oldest);
+    }
+    set = new Set<string>();
+    completedPosesBySourceSha.set(key, set);
+  }
+  return set;
+}
+
+function poseKeyOf(renderTargetId: string, frameIndex: number): string {
+  return `${renderTargetId}:${frameIndex}`;
 }
 
 function createFlaInspectionAttempt(): FlaCharacterImportAttempt {
@@ -288,14 +319,31 @@ export function FlaCharacterImportFlow({
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
   const [selectedFrameIndex, setSelectedFrameIndex] = useState(0);
   const selectedFrameIndexRef = useRef(0);
+  const sourceSha256Ref = useRef<string | null>(null);
+  const [checkedPoseKeys, setCheckedPoseKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const poseCacheRef = useRef(new Map<string, FlaPartPreviewResponse>());
+  const compareModeByPoseRef = useRef(new Map<string, 'reassembled' | 'source' | 'split'>());
+  const [inspectUnitId, setInspectUnitId] = useState<string>('');
+  const [refetchingUnitId, setRefetchingUnitId] = useState<string | null>(null);
+  const refetchGenerationRef = useRef(0);
   const frameInteractionRef = useRef(false);
   const [preview, setPreview] = useState<FlaPartPreviewResponse | null>(null);
   const [previewImages, setPreviewImages] = useState<ImportPreviewImages | null>(null);
   const [partsExpanded, setPartsExpanded] = useState(false);
-  const [compareMode, setCompareMode] = useState<'reassembled' | 'source' | 'split'>('reassembled');
+  const lastPreviewRequestIdRef = useRef<string | null>(null);
+  const [compareMode, setCompareModeState] = useState<'reassembled' | 'source' | 'split'>('reassembled');
+  const activePoseKey = selectedTargetId ? poseKeyOf(selectedTargetId, selectedFrameIndex) : '';
+  const setCompareMode = useCallback((mode: 'reassembled' | 'source' | 'split') => {
+    if (activePoseKey) compareModeByPoseRef.current.set(activePoseKey, mode);
+    setCompareModeState(mode);
+  }, [activePoseKey]);
   useEffect(() => {
-    setCompareMode('reassembled');
-  }, [selectedTargetId, selectedFrameIndex]);
+    if (!activePoseKey) {
+      setCompareModeState('reassembled');
+      return;
+    }
+    setCompareModeState(compareModeByPoseRef.current.get(activePoseKey) ?? 'reassembled');
+  }, [activePoseKey]);
   const [pickedRequest, setPickedRequest] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [thumbnailUrls, setThumbnailUrls] = useState<Readonly<Record<string, string>>>({});
@@ -406,6 +454,28 @@ export function FlaCharacterImportFlow({
       return;
     }
 
+    const poseKey = poseKeyOf(entry.target.renderTargetId, frameIndex);
+    const cached = !pick ? poseCacheRef.current.get(poseKey) : undefined;
+    if (cached && cached.ok && cached.status === 'PREVIEW_READY') {
+      const flowGeneration = ++flowGenerationRef.current;
+      setSelectedTargetId(entry.target.renderTargetId);
+      setSelectedFrameIndex(frameIndex);
+      selectedFrameIndexRef.current = frameIndex;
+      operationIdRef.current = null;
+      setOperationOutcome(null);
+      setPreview(cached);
+      setCompareModeState(compareModeByPoseRef.current.get(poseKey) ?? 'reassembled');
+      if (flowGenerationRef.current !== flowGeneration) return;
+      if (cached.capability === 'EDITABLE_PARTS_READY') {
+        setStatusMessage(`${cached.partPreviews.length} 个零件已沿用现有预览。`);
+        transition('preview-ready');
+      } else {
+        setStatusMessage('已沿用现有整图预览。');
+        transition('whole-image-only');
+      }
+      return;
+    }
+
     const flowGeneration = ++flowGenerationRef.current;
     setPreview(null);
     setSelectedTargetId(entry.target.renderTargetId);
@@ -415,7 +485,9 @@ export function FlaCharacterImportFlow({
     setOperationOutcome(null);
     setStatusMessage('正在准备角色…');
     transition('preparing');
-    await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview(), releaseCurrentPlan()]);
+    // Keep sibling retained pose plans alive while switching preview; only cancel
+    // an active thumbnail or in-flight part preview request.
+    await Promise.all([cancelActiveThumbnail(), cancelActivePartPreview()]);
     if (flowGenerationRef.current !== flowGeneration || invalidatedRef.current) return;
 
     const generation = ++previewGenerationRef.current;
@@ -425,6 +497,7 @@ export function FlaCharacterImportFlow({
       requestId,
       sessionId: ownedSessionId,
       generation,
+      poseKey,
     };
     const request = {
       format: 'fla-part-preview' as const,
@@ -444,9 +517,13 @@ export function FlaCharacterImportFlow({
         !mountedRef.current ||
         flowGenerationRef.current !== flowGeneration ||
         sessionIdRef.current !== ownedSessionId ||
-        activePartRequestRef.current?.requestId !== requestId
+        activePartRequestRef.current?.requestId !== requestId ||
+        activePartRequestRef.current?.poseKey !== poseKey
       ) return;
       activePartRequestRef.current = null;
+      if (response.ok && response.status === 'PREVIEW_READY' && !pick) {
+        poseCacheRef.current.set(poseKey, response);
+      }
       setPreview(response);
       if (response.ok && response.status === 'PREVIEW_READY') {
         if (response.capability === 'EDITABLE_PARTS_READY') {
@@ -479,7 +556,7 @@ export function FlaCharacterImportFlow({
       setStatusMessage('无法准备这个整体姿势，请重试或选择其他对象。');
       transition('error');
     }
-  }, [cancelActivePartPreview, cancelActiveThumbnail, releaseCurrentPlan, transition]);
+  }, [cancelActivePartPreview, cancelActiveThumbnail, transition]);
 
   const loadCandidateThumbnail = useCallback((entry: FlaRenderableTargetCatalogEntry): void => {
     const ownedSessionId = sessionIdRef.current;
@@ -633,6 +710,12 @@ export function FlaCharacterImportFlow({
     setPreview(null);
     setSelectedTargetId(null);
     setActiveGraphicTargetId(null);
+    setCheckedPoseKeys(new Set());
+    poseCacheRef.current.clear();
+    compareModeByPoseRef.current.clear();
+    sourceSha256Ref.current = null;
+    setInspectUnitId('');
+    setRefetchingUnitId(null);
     setGraphicTargets([]);
     graphicPreviewRef.current = null;
     graphicPlanHeldRef.current = false;
@@ -714,6 +797,7 @@ export function FlaCharacterImportFlow({
           return;
         }
         sessionIdRef.current = response.sessionId;
+        sourceSha256Ref.current = response.ir.source.sha256;
         setSourceBasename(response.ir.source.basename);
         setName(getSuggestedName(response.ir.source.basename));
         void (async () => {
@@ -753,7 +837,7 @@ export function FlaCharacterImportFlow({
           }
           setGraphicTargets(loadedGraphics);
 
-          const candidates = getCharacterImportEntries(catalog.entries);
+          const candidates = getMultiPoseImportEntries(catalog.entries);
           setCandidateEntries(candidates);
           setOmittedCandidateCount(catalog.omittedCandidateCount);
 
@@ -832,15 +916,27 @@ export function FlaCharacterImportFlow({
       setPreviewImages(null);
       return undefined;
     }
-    setPartsExpanded(preview.capability === 'EDITABLE_PARTS_READY' && pickedRequest === preview.requestId);
+    const previewRequestChanged = lastPreviewRequestIdRef.current !== (preview.requestId ?? null);
+    lastPreviewRequestIdRef.current = preview.requestId ?? null;
+    if (previewRequestChanged) {
+      setPartsExpanded(preview.capability === 'EDITABLE_PARTS_READY' && pickedRequest === preview.requestId);
+    }
     const source = pngObjectUrl(preview.nativePreview.bytes);
     const reassembled = preview.capability === 'EDITABLE_PARTS_READY'
       ? pngObjectUrl(preview.reassembledPreview.bytes)
       : null;
     const parts = preview.capability === 'EDITABLE_PARTS_READY'
       ? preview.partPreviews.map((part) => ({
+          unitId: part.unitId,
           src: pngObjectUrl(part.image.bytes),
           sha256: part.image.sha256,
+          sourceSymbolId: part.sourceSymbolId,
+          occurrencePath: part.occurrencePath,
+          drawOrder: part.drawOrder,
+          pivot: part.pivot,
+          clipping: part.clipping,
+          partStatus: part.partStatus,
+          errorMessage: part.errorMessage,
         }))
       : [];
     setPreviewImages({ source, reassembled, parts });
@@ -1378,6 +1474,10 @@ export function FlaCharacterImportFlow({
     onCommittingChange?.(true);
     try {
       const result = await onCreateCharacter(preview, name.trim(), operationId);
+      if (sourceSha256Ref.current && selectedTargetId && currentOpenInstanceId !== null) {
+        const doneKey = JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]);
+        getOrCreateCompletedPoseSet(doneKey).add(poseKeyOf(selectedTargetId, selectedFrameIndex));
+      }
       completeCommittedOperation(result);
     } catch (error) {
       const operationError = error instanceof FlaCharacterCreateOperationError
@@ -1557,35 +1657,67 @@ export function FlaCharacterImportFlow({
                 })}
                 {visibleTargets.map((entry) => {
                   const targetId = entry.target.renderTargetId;
-                  const selected = !activeGraphicTargetId && targetId === selectedTargetId;
+                  const entryFrame = entry.target.selectedFrameIndex ?? 0;
+                  const entryPoseKey = poseKeyOf(targetId, entryFrame);
+                  const selected = !activeGraphicTargetId && targetId === selectedTargetId && entryFrame === selectedFrameIndex;
                   const enabled = entry.previewSupported && !entry.isBlank;
+                  const checked = checkedPoseKeys.has(entryPoseKey);
+                  const cachedReady = poseCacheRef.current.get(entryPoseKey)?.ok === true;
+                  const completedOnReopen = Boolean(
+                    sourceSha256Ref.current &&
+                    currentOpenInstanceId !== null &&
+                    completedPosesBySourceSha.get(JSON.stringify([currentOpenInstanceId, sourceSha256Ref.current]))?.has(entryPoseKey),
+                  );
                   const image = selected && previewImages
                     ? previewImages.source
                     : thumbnailUrls[targetId];
                   return (
-                    <button
-                      aria-pressed={selected}
-                      className="fla-character-import-target"
-                      data-candidate-mode="png"
-                      data-testid="fla-character-import-target"
-                      disabled={!enabled || phase === 'committing' || hasPendingOperation}
-                      key={targetId}
-                      onClick={() => chooseTarget(entry)}
-                      onFocus={() => loadCandidateThumbnail(entry)}
-                      onPointerEnter={() => loadCandidateThumbnail(entry)}
-                      type="button"
-                    >
-                      <span className="fla-character-import-target-thumb">
-                        {image ? <img alt="" loading="lazy" src={image} /> : <span aria-hidden="true">预览</span>}
-                      </span>
-                      <span className="fla-character-import-target-copy">
-                        <strong>{entry.target.userLabel}</strong>
-                        <small>{entry.target.kind === 'graphic-symbol'
-                          ? '独立 Graphic 姿势'
-                          : enabled ? `${entry.target.frameCount} 个整体姿势` : '暂不可用'}</small>
-                        {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
-                      </span>
-                    </button>
+                    <div className="fla-character-import-target-row" key={entryPoseKey}>
+                      <input
+                        aria-label={`勾选姿势 ${entry.target.userLabel}`}
+                        checked={checked}
+                        className="fla-character-import-pose-check"
+                        data-testid={`fla-pose-check-${entryPoseKey}`}
+                        disabled={!enabled || phase === 'committing' || hasPendingOperation}
+                        onChange={(event) => {
+                          const nextChecked = event.currentTarget.checked;
+                          setCheckedPoseKeys((prev) => {
+                            const next = new Set(prev);
+                            if (nextChecked) next.add(entryPoseKey);
+                            else next.delete(entryPoseKey);
+                            return next;
+                          });
+                        }}
+                        type="checkbox"
+                      />
+                      <button
+                        aria-pressed={selected}
+                        className="fla-character-import-target"
+                        data-candidate-mode="png"
+                        data-testid="fla-character-import-target"
+                        disabled={!enabled || phase === 'committing' || hasPendingOperation}
+                        onClick={() => chooseTarget(entry)}
+                        onFocus={() => loadCandidateThumbnail(entry)}
+                        onPointerEnter={() => loadCandidateThumbnail(entry)}
+                        type="button"
+                      >
+                        <span className="fla-character-import-target-thumb">
+                          {image ? <img alt="" loading="lazy" src={image} /> : <span aria-hidden="true">预览</span>}
+                        </span>
+                        <span className="fla-character-import-target-copy">
+                          <strong>{entry.target.userLabel}</strong>
+                          <small>{entry.target.kind === 'graphic-symbol'
+                            ? '独立 Graphic 姿势'
+                            : enabled ? `${entry.target.frameCount} 个整体姿势` : '暂不可用'}</small>
+                          {completedOnReopen
+                            ? <span className="fla-character-import-pose-badge">已导入</span>
+                            : cachedReady
+                              ? <span className="fla-character-import-pose-badge">已保留预览</span>
+                              : null}
+                          {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
+                        </span>
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -1741,9 +1873,14 @@ export function FlaCharacterImportFlow({
                   />
                   <ol className="fla-character-import-parts-list">
                     {previewImages.parts.map((part, index) => {
+                      const pathLabel = part.occurrencePath?.length ? part.occurrencePath.join(' / ') : part.sourceSymbolId ?? '—';
+                      const pivotLabel = part.pivot ? `${part.pivot.x.toFixed(0)}, ${part.pivot.y.toFixed(0)}` : '0, 0';
+                      const clipLabel = part.clipping?.masked ? `裁切(${part.clipping.maskCount})` : '无裁切';
                       return (
                       <li
-                        key={`${part.sha256}-${index}`}
+                        key={`${part.unitId}-${part.sha256}-${index}`}
+                        data-unit-id={part.unitId}
+                        data-part-status={part.partStatus ?? 'ready'}
                       >
                         <span className="fla-character-import-part-thumb">
                           <VisibleBoundsThumbnail
@@ -1752,11 +1889,86 @@ export function FlaCharacterImportFlow({
                             src={part.src}
                           />
                         </span>
-                        <span>零件 {index + 1}</span>
+                        <span className="fla-character-import-part-meta">
+                          <strong>零件 {index + 1}{part.partStatus === 'invalidated' ? '（待补取）' : part.partStatus === 'error' ? '（异常）' : ''}</strong>
+                          <span title={pathLabel}>{pathLabel}</span>
+                          <span>支点 {pivotLabel} · 序 {part.drawOrder} · {clipLabel}</span>
+                        </span>
                       </li>
                       );
                     })}
                   </ol>
+                  {preview?.ok && preview.status === 'PREVIEW_READY' && preview.capability === 'EDITABLE_PARTS_READY' && (() => {
+                    const selectedPart = previewImages.parts.find(p => p.unitId === inspectUnitId)
+                      ?? previewImages.parts.find(p => p.partStatus === 'invalidated' || p.partStatus === 'error')
+                      ?? previewImages.parts[0];
+                    if (!selectedPart) return null;
+                    const refetchTargetPoseKey = activePoseKey;
+                    const handleRefetch = async () => {
+                      const ownedSessionId = sessionIdRef.current;
+                      const refetchFn = window.pandaStage?.fla?.partRefetch;
+                      if (!ownedSessionId || !refetchFn || refetchingUnitId) return;
+                      const gen = ++refetchGenerationRef.current;
+                      const expectedPlanId = preview.planId;
+                      setRefetchingUnitId(selectedPart.unitId);
+                      try {
+                        const result = await refetchFn({
+                          format: 'fla-part-refetch',
+                          version: 1,
+                          requestId: crypto.randomUUID(),
+                          sessionId: ownedSessionId,
+                          planId: expectedPlanId,
+                          unitId: selectedPart.unitId,
+                          generation: gen,
+                        });
+                        if (
+                          !mountedRef.current ||
+                          refetchGenerationRef.current !== gen ||
+                          sessionIdRef.current !== ownedSessionId ||
+                          (selectedTargetId ? poseKeyOf(selectedTargetId, selectedFrameIndexRef.current) : '') !== refetchTargetPoseKey
+                        ) return;
+                        if (result.ok) {
+                          const updated: FlaPartPreviewResponse = {
+                            ...preview,
+                            partPreviews: preview.partPreviews.map(part =>
+                              part.unitId === result.unitId ? result.partPreview : part) as typeof preview.partPreviews,
+                            reassembledPreview: result.reassembledPreview ?? preview.reassembledPreview,
+                          };
+                          poseCacheRef.current.set(refetchTargetPoseKey, updated);
+                          setPreview(updated);
+                          setStatusMessage(`已单独补取 ${selectedPart.sourceSymbolId ?? selectedPart.unitId} 并刷新受影响预览。`);
+                        } else {
+                          setStatusMessage(`补取失败：${result.error.message}`);
+                        }
+                      } finally {
+                        if (refetchGenerationRef.current === gen) setRefetchingUnitId(null);
+                      }
+                    };
+                    return (
+                      <div className="fla-character-import-part-refetch" data-testid="fla-part-refetch-panel">
+                        <select
+                          aria-label="定位嵌套元件"
+                          value={selectedPart.unitId}
+                          onChange={(event) => setInspectUnitId(event.currentTarget.value)}
+                        >
+                          {previewImages.parts.map((part, idx) => (
+                            <option key={part.unitId} value={part.unitId}>
+                              零件 {idx + 1} · {part.sourceSymbolId ?? part.unitId}
+                            </option>
+                          ))}
+                        </select>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          data-testid="fla-part-refetch-button"
+                          disabled={Boolean(refetchingUnitId) || hasPendingOperation || !window.pandaStage?.fla?.partRefetch}
+                          onClick={() => void handleRefetch()}
+                        >
+                          {refetchingUnitId === selectedPart.unitId ? '正在补取…' : '补取此部件'}
+                        </Button>
+                      </div>
+                    );
+                  })()}
                 </aside>
               ) : null}
             </div>
