@@ -24,7 +24,7 @@ type Exporter = Pick<ExportService, 'getJob' | 'getActiveJobId' | 'startFormalEx
   'interruptIdle' | 'cancelJob'> & Partial<Pick<ExportService, 'renderSeriesAudio'>>;
 type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
   dialogueSilence?: FrozenExportInput['candidate']['dialogueSilence'] };
-type Current = { id: string; nativeId?: string; stop?: boolean; work?: AbortController; publishing?: boolean };
+type Current = { id: string; nativeId?: string; stop?: boolean; yielded?: boolean; work?: AbortController; publishing?: boolean };
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
 
@@ -59,12 +59,33 @@ function mediaFingerprint(manifest: FrozenExportInput['candidate']['mediaManifes
 
 // Urgency substitutes at the next slot already belonging to that batch. It
 // does not move the ordinary queue or jump an unrelated item at its head.
+function sameSeriesBatch(a: QueueItem, b: QueueItem) {
+  return Boolean(a.series && b.series && a.series.batchId === b.series.batchId &&
+    a.series.requestFingerprint === b.series.requestFingerprint);
+}
+
 function nextQueueItem(index: QueueIndex) {
-  const head = index.items.find(item => item.state === 'queued' || item.state === 'preparing');
-  const batch = head?.series;
-  const urgent = batch && index.items.find(item => item.state === 'queued' && item.snapshotId && item.seriesUrgentNext &&
-    item.series?.batchId === batch.batchId && item.series.requestFingerprint === batch.requestFingerprint);
-  return urgent || (head?.state === 'queued' ? head : undefined);
+  const waiting = index.items.filter(item => item.state === 'queued' || item.state === 'preparing');
+  const head = waiting[0];
+  if (!head) return undefined;
+  const urgent = waiting.find(item => item.state === 'queued' && item.snapshotId && item.seriesUrgentNext &&
+    sameSeriesBatch(head, item));
+  if (urgent || head.state === 'queued') return urgent || head;
+  // A missing/slow input may prepare independently of the media worker. Do
+  // not idle the latter when an adjacent episode from the same batch is frozen.
+  // Never cross an unrelated queue slot without an explicit urgency reservation.
+  for (const candidate of waiting.slice(1)) {
+    if (!sameSeriesBatch(head, candidate)) break;
+    if (candidate.state === 'queued' && candidate.snapshotId) return candidate;
+  }
+  return undefined;
+}
+
+function canYieldTo(index: QueueIndex, active: QueueItem, urgent: QueueItem) {
+  if (active.state !== 'running' || urgent.state !== 'queued' || !urgent.seriesUrgentNext ||
+      !sameSeriesBatch(active, urgent)) return false;
+  const candidateOrder = { ...index, items: index.items.map(item => item === active ? { ...item, state: 'queued' as const } : item) };
+  return nextQueueItem(candidateOrder)?.jobId === urgent.jobId;
 }
 
 export class ExportQueue {
@@ -501,10 +522,36 @@ export class ExportQueue {
         delete item.reason;
       } else if (!finished(item)) throw new QueueCommandError('INVALID_STATE');
     });
+    if (action.kind === 'series-urgency' && action.urgent) await this.yieldSeriesRender(action.jobId);
     if (action.kind === 'dismiss') await this.store.removeDeliveryProvenance?.(action.jobId).catch(() => undefined);
     if (action.kind === 'cancel' && this.current?.id !== action.jobId) await this.release(action.jobId);
     this.wake();
     return view();
+  }
+
+  private async yieldSeriesRender(urgentId: string, expected?: Current) {
+    if (!this.current?.nativeId) return;
+    // Persist the reservation before requesting cancellation. The native
+    // exporter drains checkpoint writes and settles cleanup before the queue
+    // releases its single worker. Do not interrupt encode/mux/publish tails.
+    await this.change(index => {
+      const current = this.current;
+      if (!current?.nativeId || (expected && current !== expected) || current.stop || index.paused) return;
+      const active = find(index, current.id), urgent = find(index, urgentId);
+      if (!active || !urgent || !canYieldTo(index, active, urgent)) return;
+      const native = this.exporter.getJob(current.nativeId);
+      if (native?.status !== 'running' || native.phase !== 'rendering' || native.completedFrames >= native.totalFrames) return;
+      try { this.interrupt(active.jobId); }
+      catch (error) {
+        if (error instanceof QueueCommandError && error.message === 'FINISHING') return;
+        throw error;
+      }
+      current.yielded = true;
+      active.state = 'queued';
+      // The next native attempt validates the retained frame/segment cache;
+      // this is not a completion receipt for an unfinished output.
+      delete active.seriesUrgentNext;
+    });
   }
 
   private interrupt(id: string) {
@@ -610,8 +657,18 @@ export class ExportQueue {
         return;
       }
       const check = () => assertFrozenOutputUnchanged(input.candidate);
+      // A reservation made while acquiring/preparing is checked at the
+      // native ordered frame boundary. No reservation means no async work.
+      const beforeFormalFrame = () => {
+        if (current.stop || this.stopped || this.storageError || this.current !== current || this.index.paused) return;
+        const active = find(this.index, current.id);
+        const urgent = this.index.items.find(row => row.state === 'queued' && row.snapshotId &&
+          row.seriesUrgentNext && sameSeriesBatch(item, row));
+        if (!active || !urgent || !canYieldTo(this.index, active, urgent)) return;
+        return this.yieldSeriesRender(urgent.jobId, current);
+      };
       const handle = input.candidate.pngSequence ? this.exporter.startPngSequenceExport(input, check) :
-        this.exporter.startFormalExport(input, check);
+        this.exporter.startFormalExport(input, check, item.series ? beforeFormalFrame : undefined);
       current.nativeId = handle.jobId;
       const result: { outputPath: string; probe?: import('../../shared/ffmpeg-types').VideoProbeResult } = await handle.completion;
       const { outputPath } = result;
@@ -642,6 +699,15 @@ export class ExportQueue {
       });
       if (!input.candidate.pngSequence) this.onCompleted?.(outputPath);
     } catch (error) {
+      if (current.yielded && !this.stopped && !this.storageError && current.nativeId &&
+          this.exporter.getJob(current.nativeId)?.status === 'failed') {
+        // Cancellation normally drains all staging. If cleanup did not
+        // succeed, leave this job actionable instead of silently reusing it.
+        await this.change(index => {
+          const entry = find(index, id);
+          if (entry?.state === 'queued') { entry.state = 'attention'; entry.reason = 'EXPORT_FAILED'; }
+        });
+      }
       if (current.stop || this.stopped || this.storageError) return;
       const { reason, attention, retry: temporary } = failure(error);
       await this.change(index => {

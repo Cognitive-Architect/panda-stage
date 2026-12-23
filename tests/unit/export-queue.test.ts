@@ -21,6 +21,7 @@ function queueHarness() {
   const inputs = new Map<string, FrozenExportInput>();
   const errors = new Map<string, Error>();
   const preparation = new Map<string, Promise<void>>();
+  const acquiring = new Map<string, Promise<void>>();
   const store = {
     batchReader: () => ({ read: vi.fn(), getByteLength: vi.fn() }),
     retain: vi.fn(async () => undefined),
@@ -35,6 +36,7 @@ function queueHarness() {
       return candidate;
     }),
     acquire: vi.fn(async (_id: string, job: string) => {
+      await acquiring.get(job);
       if (errors.has(job)) throw errors.get(job);
       return inputs.get(job)!;
     }),
@@ -44,10 +46,13 @@ function queueHarness() {
   let busy = false;
   let canCancel = true;
   let stats: ExportJobRecord['exportStats'];
+  let phase: ExportJobRecord['phase'] | undefined;
+  let beforeFrame: (() => Promise<void> | undefined) | undefined;
   let process: { done: () => void; cancel: () => void } | undefined;
-  const startFormalExport = ({ candidate }: FrozenExportInput) => {
+  const startFormalExport = ({ candidate }: FrozenExportInput, _check?: () => Promise<void>, boundary?: () => Promise<void> | undefined) => {
     if (process) throw new Error('Concurrent renderer');
     started.push(candidate.attemptId);
+    beforeFrame = boundary;
     return { jobId: randomUUID(), completion: new Promise<FullProbeExportResult>((resolve, reject) => {
       process = {
         done: () => { process = undefined; resolve({ outputPath: candidate.outputIntent.targetPath } as FullProbeExportResult); },
@@ -55,11 +60,20 @@ function queueHarness() {
       };
     }) };
   };
-  const exporter = { getJob: () => stats ? { exportStats: stats, totalFrames: 72, completedFrames: 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: startFormalExport,
+  const exporter = { getJob: () => stats || phase ? { exportStats: stats, status: 'running', phase, totalFrames: 72, completedFrames: phase ? 24 : 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: (input: FrozenExportInput) => startFormalExport(input),
     interruptIdle: async () => undefined, cancelJob: () => { if (canCancel) process?.cancel(); return canCancel; } };
   const make = () => new ExportQueue(store, exporter, () => busy);
   let queue = make();
   return { store, started, errors, snapshot, setStats: (value: ExportJobRecord['exportStats']) => { stats = value; }, setBusy: (value: boolean) => { busy = value; },
+    setPhase: (value: ExportJobRecord['phase']) => {
+      phase = value;
+      if (value === 'rendering') void beforeFrame?.();
+    },
+    holdAcquire: (id: string) => {
+      let finish!: () => void;
+      acquiring.set(id, new Promise(resolve => { finish = resolve; }));
+      return () => { acquiring.delete(id); finish(); };
+    },
     finishing: () => { canCancel = false; }, finish: () => process!.done(),
     holdPreparation: (id: string) => {
       let finish!: () => void;
@@ -270,15 +284,64 @@ it('honors one frozen urgent item at the next same-batch slot without interrupti
   q.finish(); await tick();
   expect(q.started).toEqual([active.jobId, other.jobId, urgent.jobId]);
   q.finish(); await tick();
-  expect(q.started).toEqual([active.jobId, other.jobId, urgent.jobId]); // only the explicit urgent item bypassed preparation
+  expect(q.started).toEqual([active.jobId, other.jobId, urgent.jobId, normal.jobId]); // ready same-batch work may bypass preparation
+  q.finish(); await tick();
   expect(await q.action({ kind: 'status', jobId: urgent.jobId })).not.toHaveProperty('seriesUrgentNext');
   completePreparation(); await tick();
-  for (const job of [waiting, normal, late]) {
+  for (const job of [waiting, late]) {
     expect(q.started.at(-1)).toBe(job.jobId);
     q.finish(); await tick();
   }
-  expect(q.started).toEqual([active, other, urgent, waiting, normal, late].map(job => job.jobId));
+  expect(q.started).toEqual([active, other, urgent, normal, waiting, late].map(job => job.jobId));
   expect((await q.page()).counts).toEqual({ completed: 6 });
+});
+
+it('hands a running same-batch render to urgent work, then continues the original frozen job', async () => {
+  const q = queueHarness(), batchId = randomUUID();
+  const first = seriesOrder(batchId, 0), urgent = seriesOrder(batchId, 1), last = seriesOrder(batchId, 2);
+  await q.submit(first); await q.submit(urgent); await q.submit(last); await tick();
+  q.setPhase('rendering');
+  await q.action({ kind: 'series-urgency', jobId: urgent.jobId, batchId, urgent: true });
+  await tick();
+  expect(q.started).toEqual([first.jobId, urgent.jobId]);
+  expect(await q.action({ kind: 'status', jobId: first.jobId })).toMatchObject({ state: 'queued', attempts: 0, hasStarted: true });
+  expect(q.store.release).not.toHaveBeenCalled();
+  q.finish(); await tick();
+  expect(q.started).toEqual([first.jobId, urgent.jobId, first.jobId]);
+  q.finish(); await tick();
+  expect(q.started).toEqual([first.jobId, urgent.jobId, first.jobId, last.jobId]);
+  q.finish(); await tick();
+  expect((await q.page()).counts).toEqual({ completed: 3 });
+  expect(q.store.freeze).toHaveBeenCalledTimes(3);
+});
+
+it.each(['acquire', 'prepare'])('rechecks an urgency reserved during %s at the first drawing progress', async (stage) => {
+  const q = queueHarness(), batchId = randomUUID();
+  const first = seriesOrder(batchId, 0), urgent = seriesOrder(batchId, 1);
+  q.setPhase('preparing');
+  const release = stage === 'acquire' ? q.holdAcquire(first.jobId) : undefined;
+  await q.submit(first); await q.submit(urgent); await tick();
+  expect(q.started).toEqual(stage === 'acquire' ? [] : [first.jobId]);
+  expect(await q.action({ kind: 'series-urgency', jobId: urgent.jobId, batchId, urgent: true })).toMatchObject({ seriesUrgentNext: true });
+  expect(await q.action({ kind: 'status', jobId: first.jobId })).toMatchObject({ state: 'running' });
+  release?.(); await tick();
+  expect(q.started).toEqual([first.jobId]);
+  q.setPhase('rendering'); await tick();
+  expect(q.started).toEqual([first.jobId, urgent.jobId]);
+  expect(await q.action({ kind: 'status', jobId: first.jobId })).toMatchObject({ state: 'queued', attempts: 0 });
+  q.finish(); await tick(); expect(q.started).toEqual([first.jobId, urgent.jobId, first.jobId]);
+  q.finish(); await tick(); expect((await q.page()).counts).toEqual({ completed: 2 });
+});
+
+it('lets a same-batch non-rendering tail finish before urgency', async () => {
+  const q = queueHarness(), batchId = randomUUID();
+  const first = seriesOrder(batchId, 0), urgent = seriesOrder(batchId, 1);
+  await q.submit(first); await q.submit(urgent); await tick();
+  q.setPhase('encoding');
+  await q.action({ kind: 'series-urgency', jobId: urgent.jobId, batchId, urgent: true });
+  await tick(); expect(q.started).toEqual([first.jobId]);
+  q.finish(); await tick(); expect(q.started).toEqual([first.jobId, urgent.jobId]);
+  q.finish(); await tick(); expect((await q.page()).counts).toEqual({ completed: 2 });
 });
 
 it('keeps a pending urgent reservation across restart behind the ordinary resume policy, and clears it on item pause or cancel', async () => {

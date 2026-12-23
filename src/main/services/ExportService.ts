@@ -278,6 +278,7 @@ interface ActiveJob {
   controller: AbortController;
   acceptsCancellation: boolean;
   frameRendererReleased?: true;
+  beforeFormalFrame?: () => Promise<void> | undefined;
   completion?: Promise<unknown>;
 }
 
@@ -699,6 +700,7 @@ export class ExportService {
   startFormalExport(
     input: FrozenExportInput,
     assertOutputTargetUnchanged: () => Promise<void>,
+    beforeFormalFrame?: () => Promise<void> | undefined,
   ): FullProbeExportHandle {
     if (input.candidate.mediaScope === 'audio-only') throw new Error('仅音频的冻结稿不能被用作正式画面导出。');
     if (!this.mediaAdapter) {
@@ -729,6 +731,7 @@ export class ExportService {
       attemptId: input.candidate.attemptId,
       snapshotId: input.candidate.snapshotId,
     });
+    active.beforeFormalFrame = beforeFormalFrame;
     const completion = this.executeFormalExport(
       active,
       input,
@@ -2800,6 +2803,10 @@ export class ExportService {
         }
         record.phase = 'rendering';
         frameUpdate();
+        // The queue may request a safe turn after preparation. Await only a
+        // real reservation at this ordered frame boundary, before new capture.
+        const handoff = active.beforeFormalFrame?.();
+        if (handoff) { await handoff; this.throwIfCancelled(active); }
         if (schedule?.skipFrame && await schedule.skipFrame(frame.frameIndex)) {
           record.completedFrames++;
           frameUpdate(record.completedFrames === 1 || record.completedFrames === record.totalFrames);

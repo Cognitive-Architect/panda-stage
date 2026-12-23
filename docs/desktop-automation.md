@@ -747,7 +747,7 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 `series.production` 的 `plan` 使用同一份分集表与 `brief`，只读取版本化模板，解析授权剧本、核对共用资源槽与本地录音，不创建项目、不写计划日志、不调用外部服务。可修改原输入重算，再显式 `submit` 并附同一 `brief`，把计划留在原批次。剧本仍由正式 Genesis 路径按原顺序落成可编辑工程，不自动改写必留剧情；必留内容是创作计划约束，由导演核对。默认先保存各集粗剪，指定集改变制作顺序，指定镜头改变首先检查或局部续作的目标，不把它挪到成片开头。录音不足会显示缺项，不以合成或占位音冒充录音。对已有批次，`plan-existing` 接受 `batchId` 和 `source: "saved-episodes"` 的新 brief，只重读确认过的原分集，给出可修改的续作计划；实际续作仍走原有的局部 `continue` 或打开工程编辑。
 制作预设：`series.production` 的 `save-preset` 传 `templateRoot` 和 `preset: {id, name, scope, choices}`。`scope` 为 `{kind:"personal"}` 或 `{kind:"series", seriesId}`，`choices` 仅含 `freedom`、`deliverables`、`productionPolicy`；预设保存在此设备用户资料，不修改系列模板或项目。`read-preset` 传 `templateRoot / presetId` 重读原选择。要修改预设另存新 UUID，原 ID 内容不变。单集或多集 `plan / submit` 附 `presetId` 和本次 `brief`；其中显式填写的 `freedom / deliverables` 和每集显式 `productionPolicy` 优先于预设，已有按集或镜头的优先级由本次指定。素材授权、预算、币种、期限、设备及服务授权不从预设中读取；生产计划仍明确标为外部调用暂停。交付物是制作计划，不会自动生成、上传或发布成片。
-`series.delivery` 的 `urgent-item {batchId,jobId,urgent}`（交付面板「优先此交付项」）为一份已冻结且正在等候的交付预约下一个同批安全机会。同批新预约替换旧预约，原队列顺序不改，不越过队首其他批次，不取消或中断在跑的任务及不可中断的文件发布。同批队首还在备料时，选中的冻结急件可先开始；其后按原队列继续。单项暂停或取消会清除该预约；全队暂停及正常重开沿用原恢复设置。这不是帧中抢占或跨设备调度。
+`series.delivery` 的 `urgent-item {batchId,jobId,urgent}`（交付面板「优先此交付项」）为一份已冻结且正在等候的交付预约下一个同批安全机会。同批新预约替换旧预约，原队列顺序不改，不越过队首其他批次，若同批正式交付仍在绘制且原生导出允许取消，先落盘预约，再请求现有导出器中断；备料或原生准备中的预约在下一次可中断绘制进度重新核对。等待帧检查点写入、暂存清理及原任务结算，保留冻结快照并将原任务放回原队列位置。编码、封装、发布等收尾不抢占；恢复时只复用已核实的缓存/片段，不保证未落盘的帧。队首仍在备料时，相邻已冻结的同批任务可以先做，显式急件沿用同批预约；其后按原队列继续。单项暂停或取消会清除该预约；全队暂停及正常重开沿用原恢复设置。这不是跨设备调度。
 
 每集可声明 `productionPolicy: "quality" | "balanced" | "deadline"`（质量优先、均衡、截止优先，未指定为均衡）。选定策略随批次回执保留；已有批次重排预览只更改优先顺序，不写回原批次或改画质。预算吃紧时，计划逐集解释延期保质量、先做关键表演或先检查剧情样片；未解决项仍有原状态，不把建议当成已制作或外部服务授权。
 
