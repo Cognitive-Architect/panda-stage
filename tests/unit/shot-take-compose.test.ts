@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { ProjectSchema } from '../../src/domain';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import {
-  applyOccurrenceTakeComposition,
   applyShotTakeComposition,
   planOccurrenceTakeComposition,
   planShotTakeComposition,
@@ -235,12 +237,23 @@ describe('cross-take partial composition (#2137)', () => {
     editorProjectStore.open('C:/synthetic-occ-compose.pandastage', project);
     try {
       const before = editorProjectStore.getSnapshot()!.project;
-      editorProjectStore.editProject(p => applyOccurrenceTakeComposition(p, {
-        sequenceId: seqId,
-        occurrenceId: occ2Id,
-        selections: { expressions: f.takeBId, audio: f.takeCId },
-        saveAsTakeName: '第二次出场独立合版',
-      }).project, '仅对第二次出场采纳合版');
+      const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+      const expectedRevision = editorProjectStore.getSnapshot()!.revision;
+      const run = (kind: 'plan' | 'apply') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+        sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+        command: {
+          name: 'editorial.occurrence.compose.' + kind, session, expectedRevision, sequenceId: seqId, occurrenceId: occ2Id,
+          selections: { expressions: f.takeBId, audio: f.takeCId }, saveAsTakeName: '第二次出场独立合版',
+          ...(kind === 'plan' ? { previewInEditor: true } : {}),
+        },
+      }), (view, shotId, range, geometry) => {
+        expect([shotId, range, geometry?.startTimeMs]).toEqual([f.shotId, 'project', 3000]);
+        expect(resolveEditorialAudioMix(view)!.clips.filter(c => c.name === '拳').map(c => c.startMs)).toEqual([1417, 4542]);
+        return true;
+      });
+      expect(run('plan')).toMatchObject({ ok: true, data: { canApply: true, previewed: true } });
+      expect(editorProjectStore.getSnapshot()!.project).toBe(before);
+      expect(run('apply')).toMatchObject({ ok: true, data: { takeId: expect.any(String), sources: { audio: { takeId: f.takeCId } } } });
 
       const adopted = editorProjectStore.getSnapshot()!.project;
       const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
@@ -268,4 +281,32 @@ describe('cross-take partial composition (#2137)', () => {
       editorProjectStore.clear();
     }
   });
+});
+
+it('combines recording and pause timing by dialogue ID (#2153 R4)', () => {
+  const f = buildShot9ThreeTakesFixture();
+  const plan = planShotTakeComposition(f.project, { shotId: f.shotId, baseTakeId: f.takeAId,
+    selections: { voice: f.takeBId, pauses: f.takeCId } });
+  const shot = plan.candidateProject!.shots[0]!;
+  const line = shot.dialogues.find(d => d.id === f.d2Id)!;
+  expect(line.startMs).toBe(2563);
+  expect(shot.audioClips.find(c => c.id === line.audioClipId)?.startMs).toBe(2563);
+});
+
+it.each(['missing', 'text', 'timing'])('keeps the locked second line when voice is %s (#2153 R5)', kind => {
+  const f = buildShot9ThreeTakesFixture();
+  const shot = f.project.shots[0]!;
+  const copy = structuredClone(shot);
+  const line = copy.dialogues.find(row => row.id === f.d2Id)!;
+  if (kind === 'missing') {
+    copy.dialogues = copy.dialogues.filter(row => row.id !== line.id);
+    copy.audioClips = copy.audioClips.filter(row => row.id !== line.audioClipId);
+  } else if (kind === 'text') line.text += '改';
+  else line.endMs += 125;
+  f.project.shotTakes![0]!.takes.find(row => row.id === f.takeBId)!.overrides = shotTakeOverrides(shot, copy);
+  const plan = planShotTakeComposition(f.project, { shotId: f.shotId, baseTakeId: f.takeAId,
+    selections: { voice: f.takeBId, expressions: f.takeCId }, lockedDialogueIds: [f.d2Id], fallbackConflictingChannels: true });
+  expect(plan.sources.voice.fellBackToBase).toBe(true);
+  expect(plan.sources.expressions.takeId).toBe(f.takeCId);
+  expect(plan.candidateProject!.shots[0]!.dialogues).toEqual(shot.dialogues);
 });

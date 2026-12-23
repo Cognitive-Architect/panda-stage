@@ -1992,7 +1992,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'editorial.occurrence.compose.plan') {
       const planned = planOccurrenceTakeComposition(current.project, command);
+      const view = command.previewInEditor && planned.candidateProject && editorialView(planned.candidateProject, planned.sequenceId);
+      const span = view && editorialClock(view).spans.find(row => row.occurrence?.id === planned.occurrenceId);
       return outcome(current.revision, {
+        ...(view && span ? { previewed: previewDraft(view, span.shot.id, 'project',
+          { width: view.width, height: view.height, fit: 'contain', startTimeMs: command.startTimeMs ?? span.startMs }) } : {}),
         command: command.name, sequenceId: planned.sequenceId, occurrenceId: planned.occurrenceId,
         shotId: planned.shotId, canApply: planned.plan.canApply, conflicts: planned.plan.conflicts, sources: planned.plan.sources,
       });
@@ -2004,7 +2008,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '仅对单次出场采纳合版');
       return outcome(current.revision, {
         command: command.name, sequenceId: command.sequenceId, occurrenceId: command.occurrenceId,
-        takeId: applied.takeId, sources: applied.sources,
+        takeId: applied.value.takeId, sources: applied.value.sources,
       });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
