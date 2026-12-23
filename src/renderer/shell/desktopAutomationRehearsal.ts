@@ -127,7 +127,7 @@ type Set = {
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze'; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -1111,7 +1111,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       return result({ setId: set.id, revision: set.revision, candidates, limitations });
     }
 
-    if (action.kind === 'intent-start' || action.kind === 'style-camera-start' || (action.kind === 'style-sound-start' || action.kind === 'style-gaze-start')) {
+    if (action.kind === 'intent-start' || action.kind === 'style-camera-start' || action.kind === 'style-sound-start' || action.kind === 'style-gaze-start' || action.kind === 'style-scene-start') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新选择导演节拍。' };
       const base = editor.current.project;
       const style = action.kind !== 'intent-start';
@@ -1119,35 +1119,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       let styleReaction: DirectorStyleReactionReceipt | undefined;
       let draft: { trials: { title: string; project: Project }[]; skipped: number[] };
       let styleGoal = '机位风格盲比';
-      if (action.kind === 'style-camera-start') {
-        const shot = base.shots.find(row => row.id === action.shotId);
-        const camera = shot?.camera;
-        const key = camera?.keys.find(row => row.timeMs === action.timeMs);
-        if (!shot || camera?.mode !== 'manual' || camera.overrides?.length || shot.sharedSceneLink ||
-            !key || key.dialogueAnchorId || key.zoom === action.inheritedZoom || key.zoom === action.exceptionZoom) {
-          return { ok: false, code: 'INVALID_REQUEST', message: '请选择无覆盖及对白锚定的现有手动机位关键帧；原镜、继承和破例的倍率须不同。' };
-        }
-        const saved = base.directorStyles?.find(row => row.id === action.inheritedStyleId);
-        const authored = saved && resolveDirectorStyle(base, saved.id) === saved ? saved : undefined;
-        if (action.inheritedStyleId && (!authored || authored.cameraZoom !== action.inheritedZoom)) {
-          return { ok: false, code: 'INVALID_REQUEST', message: '已保存导演规则或原倍率已变化，请重新选定。' };
-        }
-        if (authored) styleGoal = `机位风格盲比 · 已保存规则 ${authored.id} / 倍率 ${authored.cameraZoom} · ${action.timeMs} ms`;
-        const trial = (title: string, zoom: number) => {
-          const project = editor.edit(base, { name: 'camera.edit', shotId: shot.id, edit: { kind: 'key.set', timeMs: key.timeMs, changes: { zoom } } });
-          // Existing native planner can decline unsafe camera edits. Do not
-          // turn a no-op or a change to dialogue, timing or another key into a blind reading.
-          const changes = rehearsalChanges(base, project, [shot.id]);
-          const candidate = project.shots.find(row => row.id === shot.id);
-          const desired = { ...camera, keys: camera.keys.map(row => row === key ? { ...row, zoom } : row) };
-          if (!changes.length || changes.some(row => JSON.stringify(row.path.slice(0, 3)) !==
-              JSON.stringify([{ field: 'shots' }, { id: shot.id }, { field: 'camera' }])) ||
-              JSON.stringify(candidate?.camera) !== JSON.stringify(desired)) throw new Error('无法只改当前机位的一个倍率。');
-          return { title, project };
-        };
-        draft = { trials: [{ title: '自由 · 保留原镜', project: base }, trial(authored ? `继承 · 已保存规则：${authored.name}`.slice(0, 120) : '继承 · 本次指定倍率', authored?.cameraZoom ?? action.inheritedZoom),
-          trial('破例 · 本次指定倍率', action.exceptionZoom)], skipped: [] };
-      } else if (action.kind === 'style-sound-start') {
+      function soundTrial(action: Omit<DirectorStyleReactionReceipt, 'sourceExitMs'>) {
         const shot = base.shots.find(row => row.id === action.shotId);
         if (!shot || shot.sharedSceneLink) throw Error('请选择独立可编辑镜头。');
         assertShotEditable(base, shot.id);
@@ -1184,14 +1156,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             throw Error('无法只调整所选反应声，保留原版和其他声画。');
           return { title, project };
         };
-        styleReaction = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, sourceExitMs, segment,
+        const receipt: DirectorStyleReactionReceipt = { shotId: shot.id, dialogueId: line.id, clipId: clip.id, sourceExitMs, segment,
           inheritedStyleId: rule.id, inheritedReactionMs: rule.reactionMs, exceptionDelayMs: action.exceptionDelayMs,
           ...(action.comparison && { comparison: action.comparison }) };
-        styleGoal = `局部反应声风格盲比 · 已保存规则 ${rule.id} / 反应 ${rule.reactionMs} ms · ${segment.startMs}–${segment.endMs} ms`;
-        draft = { trials: [{ title: '自由 · 保留原声', project: base },
-          trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), inherited),
-          trial('破例 · 本次指定反应节拍', exception)], skipped: [] };
-      } else if (action.kind === 'style-gaze-start') {
+        const goal = `局部反应声风格盲比 · 已保存规则 ${rule.id} / 反应 ${rule.reactionMs} ms · ${segment.startMs}–${segment.endMs} ms`;
+        return { receipt, goal, original: { title: '自由 · 保留原声', project: base },
+          inherited: trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), inherited),
+          exception: trial('破例 · 本次指定反应节拍', exception) };
+      }
+
+      function gazeTrial(action: DirectorStyleGazeReceipt) {
         const shot = base.shots.find(row => row.id === action.shotId);
         const rule = base.directorStyles?.find(row => row.id === action.inheritedStyleId);
         if (!shot || !rule || resolveDirectorStyle(base, rule.id) !== rule || rule.reactionMs !== action.inheritedReactionMs)
@@ -1216,17 +1190,74 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             throw Error('无法仅调整所选角色的局部目光。');
           return { title, project: planned.project };
         };
-        const { kind: _kind, expectedRevision: _revision, ...receipt } = action;
+        const receipt = action;
+        const goal = '局部目光风格盲比 · 已保存规则 ' + rule.id + ' / ' + rule.reactionMs + ' ms';
+        return { receipt, goal, original: { title: '自由 · 保留原表演', project: base },
+          inherited: trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), frames[0]!),
+          exception: trial('破例 · 本次指定反应节拍', frames[1]!) };
+      }
+
+      if (action.kind === 'style-camera-start') {
+        const shot = base.shots.find(row => row.id === action.shotId);
+        const camera = shot?.camera;
+        const key = camera?.keys.find(row => row.timeMs === action.timeMs);
+        if (!shot || camera?.mode !== 'manual' || camera.overrides?.length || shot.sharedSceneLink ||
+            !key || key.dialogueAnchorId || key.zoom === action.inheritedZoom || key.zoom === action.exceptionZoom) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '请选择无覆盖及对白锚定的现有手动机位关键帧；原镜、继承和破例的倍率须不同。' };
+        }
+        const saved = base.directorStyles?.find(row => row.id === action.inheritedStyleId);
+        const authored = saved && resolveDirectorStyle(base, saved.id) === saved ? saved : undefined;
+        if (action.inheritedStyleId && (!authored || authored.cameraZoom !== action.inheritedZoom)) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '已保存导演规则或原倍率已变化，请重新选定。' };
+        }
+        if (authored) styleGoal = `机位风格盲比 · 已保存规则 ${authored.id} / 倍率 ${authored.cameraZoom} · ${action.timeMs} ms`;
+        const trial = (title: string, zoom: number) => {
+          const project = editor.edit(base, { name: 'camera.edit', shotId: shot.id, edit: { kind: 'key.set', timeMs: key.timeMs, changes: { zoom } } });
+          // Existing native planner can decline unsafe camera edits. Do not
+          // turn a no-op or a change to dialogue, timing or another key into a blind reading.
+          const changes = rehearsalChanges(base, project, [shot.id]);
+          const candidate = project.shots.find(row => row.id === shot.id);
+          const desired = { ...camera, keys: camera.keys.map(row => row === key ? { ...row, zoom } : row) };
+          if (!changes.length || changes.some(row => JSON.stringify(row.path.slice(0, 3)) !==
+              JSON.stringify([{ field: 'shots' }, { id: shot.id }, { field: 'camera' }])) ||
+              JSON.stringify(candidate?.camera) !== JSON.stringify(desired)) throw new Error('无法只改当前机位的一个倍率。');
+          return { title, project };
+        };
+        draft = { trials: [{ title: '自由 · 保留原镜', project: base }, trial(authored ? `继承 · 已保存规则：${authored.name}`.slice(0, 120) : '继承 · 本次指定倍率', authored?.cameraZoom ?? action.inheritedZoom),
+          trial('破例 · 本次指定倍率', action.exceptionZoom)], skipped: [] };
+      } else if (action.kind === 'style-sound-start') {
+        const row = soundTrial(action);
+        styleReaction = row.receipt; styleGoal = row.goal;
+        draft = { trials: [row.original, row.inherited, row.exception], skipped: [] };
+      } else if (action.kind === 'style-gaze-start') {
+        const { kind: _kind, expectedRevision: _revision, ...input } = action;
         void _kind; void _revision;
-        styleGaze = receipt;
-        styleGoal = '局部目光风格盲比 · 已保存规则 ' + rule.id + ' / ' + rule.reactionMs + ' ms';
-        draft = { trials: [{ title: '自由 · 保留原表演', project: base },
-          trial('继承 · 已保存反应节拍：' + rule.name.slice(0, 90), frames[0]!),
-          trial('破例 · 本次指定反应节拍', frames[1]!)], skipped: [] };
+        const row = gazeTrial(input);
+        styleGaze = row.receipt; styleGoal = row.goal;
+        draft = { trials: [row.original, row.inherited, row.exception], skipped: [] };
+      } else if (action.kind === 'style-scene-start') {
+        const sound = soundTrial(action.sound), gaze = gazeTrial(action.gaze);
+        styleReaction = sound.receipt; styleGaze = gaze.receipt;
+        styleGoal = '同段声画风格盲比 · 已保存规则 ' + sound.receipt.inheritedStyleId;
+        const both = (title: string, image: Project, audio: Project) => {
+          const changes = [...rehearsalChanges(base, image, [action.shotId]), ...rehearsalChanges(base, audio, [action.shotId])];
+          const combined = applyRehearsalChanges(base, changes, { requireSemanticBaseline: true });
+          const exact = (rows: RehearsalChange[]) => rows.map(row => stableReceiptJson({ path: row.path, before: row.before, after: row.after })).sort();
+          if (combined.conflicts.length || !combined.project || stableReceiptJson(exact(rehearsalChanges(base, combined.project, [action.shotId]))) !==
+              stableReceiptJson(exact(changes))) throw Error('声画变量不能安全合并，请分别试演。');
+          return { title, project: combined.project };
+        };
+        draft = { trials: [{ title: '自由 · 全不要，保留原表演', project: base },
+          both('继承 · 目光与反应声', gaze.inherited.project, sound.inherited.project),
+          both('破例 · 只改反应声节拍，保留继承目光', gaze.inherited.project, sound.exception.project),
+          { title: '局部采用 · 只留继承目光', project: gaze.inherited.project },
+          { title: '局部采用 · 只留继承反应声', project: sound.inherited.project },
+          both('破例 · 只改目光节拍，保留继承反应声', gaze.exception.project, sound.inherited.project),
+        ], skipped: [] };
       } else draft = planDirectorIntentTrials(base, action);
       const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
-          ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : 'style-camera' as const } : {}),
+          ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : action.kind === 'style-scene-start' ? 'style-scene' as const : 'style-camera' as const } : {}),
           ...(styleReaction && { styleReaction }), ...(styleGaze && { styleGaze }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
@@ -1236,7 +1267,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       });
       sets.set(set.id, set);
       return result({ setId: set.id, revision: set.revision, candidates, blind: true, countUnavailable: draft.skipped.length,
-        ...((styleReaction || styleGaze) && { comparisonStatus: (styleReaction ?? styleGaze)?.comparison ? 'requested-not-verified' : 'local-only' }) });
+        ...((styleReaction || styleGaze) && { comparisonStatus: (styleReaction?.comparison || styleGaze?.comparison) ? 'requested-not-verified' : 'local-only' }) });
     }
 
     if (action.kind === 'casting-audition') {

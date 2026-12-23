@@ -1657,8 +1657,9 @@ it('checks a selected approved saved scene before audible style comparison and r
   expect(occurrence).toBeDefined();
   const comparison = { selection: { seriesId: 'series', resourceRecordId: 'approved-scene', ...selection }, token: occurrence!.token,
     relationship: 'avoid-repeat', note: '保持机位，不重复原动作' };
+  let preview: typeof project | undefined;
   const wire = await openWire(dir, request => {
-    const result = executeDesktopAutomation(request, () => true);
+    const result = executeDesktopAutomation(request, candidate => { preview = candidate; return true; });
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
       hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
     };
@@ -1674,6 +1675,54 @@ it('checks a selected approved saved scene before audible style comparison and r
       layerId: bone.layerId, targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [eye],
       cueFrame: 3, segment: { startMs: 0, endMs: frameTimeMs(28) }, holdFrames: 5, headTravel: 5, eyeTravel: 10,
       inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500, comparison };
+    const { kind: _soundKind, expectedRevision: _soundRevision, comparison: _soundReference, ...sceneSound } = start;
+    const { kind: _gazeKind, expectedRevision: _gazeRevision, ...sceneGaze } = gazeStart;
+    void _soundKind; void _soundRevision; void _soundReference; void _gazeKind; void _gazeRevision;
+    const sceneStart = { kind: 'style-scene-start', expectedRevision: before.revision, shotId: shot.id,
+      sound: { ...sceneSound, segment: { startMs: 0, endMs: 1600 } },
+      gaze: { ...sceneGaze, segment: { startMs: 0, endMs: 1600 } } };
+    expect(await gui({ ...sceneStart, gaze: { ...sceneStart.gaze, comparison: { ...comparison, token: '0'.repeat(64) } } }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ ...sceneStart, sound: { ...sceneStart.sound, comparison: { ...comparison, token: '0'.repeat(64) } } }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const gazeMotion = (candidate: typeof project) => candidate.shots[0]!.layers.find(row => row.id === bone.layerId)?.shotMotion;
+    const clipTime = (candidate: typeof project) => candidate.shots[0]!.audioClips.find(row => row.id === clipId)?.startMs;
+    async function reviewedScene(action: object, revision: number) {
+      const scene = await gui(action);
+      if (!scene.ok) throw Error(scene.message);
+      const sceneSet = scene.data.setId;
+      const options = scene.data.candidates as { id: string; label: string }[];
+      expect(options.map(row => row.label)).toEqual(Array.from({ length: 6 }, (_, index) => '盲看 ' + String(index + 1)));
+      expect(await gui({ kind: 'intent-reveal', setId: sceneSet, expectedRevision: revision })).toMatchObject({ ok: false });
+      const values = new Map<string, { gaze: boolean; sound: number | undefined; project: typeof project }>();
+      for (const { id } of options) {
+        expect(await gui({ kind: 'preview', setId: sceneSet, candidateId: id, shotId: shot.id })).toMatchObject({ ok: true, data: { silent: false } });
+        const watched = preview!;
+        values.set(id, { gaze: JSON.stringify(gazeMotion(watched)) !== JSON.stringify(gazeMotion(before.project)), sound: clipTime(watched), project: watched });
+        expect({ ...watched.shots[0], layers: before.project.shots[0]!.layers, audioClips: before.project.shots[0]!.audioClips }).toEqual(before.project.shots[0]);
+        expect(watched.characters).toEqual(before.project.characters);
+        expect(watched.directorStyles).toEqual(before.project.directorStyles);
+        expect(await gui({ kind: 'intent-note', setId: sceneSet, candidateId: id, expectedRevision: revision, saw: '目光和声音', unclear: '导演决定太满' })).toMatchObject({ ok: true });
+      }
+      const reveal = await gui({ kind: 'intent-reveal', setId: sceneSet, expectedRevision: revision });
+      if (!reveal.ok) throw Error(reveal.message);
+      const rows = reveal.data.candidates as typeof options;
+      const find = (label: string) => rows.find(row => row.label === label)!;
+      const full = find('继承 · 目光与反应声'), gazeOnly = find('局部采用 · 只留继承目光'), soundOnly = find('局部采用 · 只留继承反应声');
+      const none = find('自由 · 全不要，保留原表演'), soundException = find('破例 · 只改反应声节拍，保留继承目光'),
+        gazeException = find('破例 · 只改目光节拍，保留继承反应声');
+      expect(values.get(full.id)).toMatchObject({ gaze: true, sound: 950 });
+      expect(values.get(gazeOnly.id)).toMatchObject({ gaze: true, sound: 1200 });
+      expect(values.get(soundOnly.id)).toMatchObject({ gaze: false, sound: 950 });
+      expect(values.get(none.id)).toMatchObject({ gaze: false, sound: 1200 });
+      expect(values.get(soundException.id)).toMatchObject({ gaze: true, sound: 1300 });
+      expect(gazeMotion(values.get(soundException.id)!.project)).toEqual(gazeMotion(values.get(full.id)!.project));
+      expect(values.get(gazeException.id)).toMatchObject({ gaze: true, sound: 950 });
+      expect(gazeMotion(values.get(gazeException.id)!.project)).not.toEqual(gazeMotion(values.get(full.id)!.project));
+      return { sceneSet, full, gazeOnly, soundOnly, none };
+    }
+    const approvedScene = await reviewedScene(sceneStart, before.revision);
+    const sceneConfirm = { kind: 'confirm', setId: approvedScene.sceneSet, candidateId: approvedScene.gazeOnly.id, expectedRevision: before.revision, directorNote: '太满，只留目光' };
     expect(await gui({ ...gazeStart, comparison: { ...comparison, token: '0'.repeat(64) } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     const glimpse = await gui(gazeStart);
     expect(glimpse).toMatchObject({ ok: true, data: { comparisonStatus: 'approved-scene-checked' } });
@@ -1709,9 +1758,12 @@ it('checks a selected approved saved scene before audible style comparison and r
     await writeFile(reactionFile, changedWave);
     expect(await gui({ ...confirm, acceptPartialMedia: true }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('实际素材版本') });
+    expect(await gui({ ...sceneConfirm, acceptPartialMedia: true })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('实际素材版本') });
     expect(editorProjectStore.getSnapshot()).toBe(before);
     await writeFile(reactionFile, wave);
     await data({ action: 'withdraw-approval', resourceRecordId: 'approved-scene', approvalScope: { kind: 'series' }, performanceUsage: 'example' });
+    expect(await gui(sceneConfirm)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('对照的原戏') });
+    await gui({ kind: 'release', setId: approvedScene.sceneSet });
     expect(await gui(gazeConfirm)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('对照的原戏') });
     await gui({ kind: 'release', setId: gazeSet });
     expect(await gui(confirm)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT', message: expect.stringContaining('对照的原戏') });
@@ -1741,5 +1793,25 @@ it('checks a selected approved saved scene before audible style comparison and r
     expect((await projects.openReadOnly(root)).project).toEqual(saved.project);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+    const { comparison: _sceneGazeReference, ...unreferencedGaze } = sceneStart.gaze;
+    void _sceneGazeReference;
+    for (const pick of ['none', 'gazeOnly', 'soundOnly', 'full'] as const) {
+      const current = editorProjectStore.getSnapshot()!;
+      const group = await reviewedScene({ ...sceneStart, gaze: unreferencedGaze, expectedRevision: current.revision }, current.revision);
+      expect(editorProjectStore.getSnapshot()).toBe(current);
+      expect(await gui({ kind: 'confirm', setId: group.sceneSet, candidateId: group[pick].id, expectedRevision: current.revision, directorNote: pick }))
+        .toMatchObject({ ok: true, data: { changed: pick !== 'none' } });
+      const result = editorProjectStore.getSnapshot()!.project;
+      if (pick === 'gazeOnly' || pick === 'full') expect(gazeMotion(result)).not.toEqual(gazeMotion(before.project));
+      else expect(gazeMotion(result)).toEqual(gazeMotion(before.project));
+      expect(clipTime(result)).toBe(pick === 'soundOnly' || pick === 'full' ? 950 : 1200);
+      if (pick !== 'none') {
+        const savedScene = await projects.save(root, result);
+        expect((await projects.openReadOnly(root)).project).toEqual(savedScene.project);
+        expect(editorProjectStore.undo()).toBe(true);
+      }
+      expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+      await gui({ kind: 'release', setId: group.sceneSet });
+    }
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 30000);

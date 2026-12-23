@@ -52,7 +52,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
 }) {
   const [selectedEvent, setEvent] = useState('');
   const [dialogue, setDialogue] = useState('');
-  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera' | 'style-sound' | 'style-gaze'>('intent');
+  const [mode, setMode] = useState<'intent' | 'wait' | 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'>('intent');
   const [cameraTime, setCameraTime] = useState('');
   const [inheritedZoom, setInheritedZoom] = useState('');
   const [inheritedStyleId, setInheritedStyleId] = useState('');
@@ -74,6 +74,9 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const [reference, setReference] = useState<ReferenceChoice>();
   const [relationship, setRelationship] = useState<'callback' | 'avoid-repeat'>('callback');
   const [referenceNote, setReferenceNote] = useState('');
+  const [gazeReference, setGazeReference] = useState<ReferenceChoice>();
+  const [gazeReferenceNote, setGazeReferenceNote] = useState('');
+  const [gazeRelationship, setGazeRelationship] = useState<'callback' | 'avoid-repeat'>('callback');
   const [referenceChecked, setReferenceChecked] = useState(false);
 
   const [rows, setRows] = useState<Partial<Record<Reading, InputRow>>>({});
@@ -106,7 +109,8 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
   const isReady = !!event && !!actor && !!dialogue && (mode === 'wait' ? !!rowFor('suspicion').purpose.trim() :
     readings.every(reading => rowFor(reading).purpose.trim())) && (mode === 'intent' && !start && !end || !!start && !!end && Number(start) < Number(end));
   const styleCamera = mode === 'style-camera';
-  const styleSound = mode === 'style-sound', styleGaze = mode === 'style-gaze', styleBlind = styleCamera || styleSound || styleGaze;
+  const styleScene = mode === 'style-scene';
+  const styleSound = mode === 'style-sound' || styleScene, styleGaze = mode === 'style-gaze' || styleScene, styleBlind = styleCamera || styleSound || styleGaze;
   const gazeActors = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'character' &&
     characters.some(character => character.id === (layer.source.kind === 'character' ? layer.source.characterId : '') &&
       character.mode === 'adaptive-parts' && !activeRiglessAppearance(character, layer)));
@@ -137,9 +141,9 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
     Number(gazeEyeTravel) >= 0 && Number(gazeEyeTravel) <= 200;
   return <details><summary>导演意图试演与盲看</summary>
     {!choices ? <>
-      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : e.target.value === 'style-sound' ? 'style-sound' : e.target.value === 'style-gaze' ? 'style-gaze' : 'intent')}>
+      <label>排练<select value={mode} onChange={e => setMode(e.target.value === 'wait' ? 'wait' : e.target.value === 'style-camera' ? 'style-camera' : e.target.value === 'style-sound' ? 'style-sound' : e.target.value === 'style-gaze' ? 'style-gaze' : e.target.value === 'style-scene' ? 'style-scene' : 'intent')}>
         <option value="intent">同句五种真实意图</option><option value="wait">只推迟一个动作，试五档对视</option>
-        <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option><option value="style-gaze">局部目光：自由、继承、破例</option></select></label>
+        <option value="style-camera">同一镜头：自由、继承、破例</option><option value="style-sound">局部反应声：自由、继承、破例</option><option value="style-gaze">局部目光：自由、继承、破例</option><option value="style-scene">同段声画：逐项取舍</option></select></label>
       {styleCamera ? <>
         <label>手动机位关键帧<select value={cameraTime} onChange={e => setCameraTime(e.target.value)}>
           <option value="">选择不带对白锚点的关键帧</option>
@@ -182,7 +186,7 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           </details>}
           <label>反应线索（帧）<input type="number" min={0} value={gazeCue} onChange={event => setGazeCue(event.target.value)} /></label>
           <label>目光停留帧数<input type="number" min={1} max={100} value={gazeHold} onChange={event => setGazeHold(event.target.value)} /></label>
-        </> : <><label>反应所依据的对白录音<select value={reactionLine} onChange={event => setReactionLine(event.target.value)}>
+        </> : null}{styleSound && <><label>反应所依据的对白录音<select value={reactionLine} onChange={event => setReactionLine(event.target.value)}>
           <option value="">选择原声</option>{shot.dialogues.filter(row => row.audioClipId || row.voiceSplice).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
         </select></label>
         <label>局部反应声<select value={reactionClip} onChange={event => setReactionClip(event.target.value)}>
@@ -201,23 +205,35 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
           <label>本次与旧戏的区别<input maxLength={140} value={referenceNote} onChange={event => setReferenceNote(event.target.value)} /></label>
           <Button variant="secondary" onClick={() => { setReference(undefined); setReferenceNote(''); }}>清除原戏对照</Button>
         </> : <p>未选已认可原戏；只试本地明确规则，不认作近期相似戏核对。</p>}
-        {styleGaze ? <p>只借所选规则的反应延迟，以选定线索帧安排局部目光，保持原机位、声音和其他表演不动。</p>
+        {styleScene && comparisonScope && <details><summary>另选目光对照（可选）</summary>
+          <DirectorStyleReference scope={comparisonScope} choose={value => { setGazeReference(value); setGazeReferenceNote(''); }} />
+          {gazeReference ? <>
+            <p>目光来源：{gazeReference.label}</p>
+            <label>目光取舍<select value={gazeRelationship} onChange={event => setGazeRelationship(event.target.value === 'avoid-repeat' ? 'avoid-repeat' : 'callback')}>
+              <option value="callback">有意回扣</option><option value="avoid-repeat">避免重复</option></select></label>
+            <label>目光与原戏区别<input value={gazeReferenceNote} maxLength={140} onChange={event => setGazeReferenceNote(event.target.value)} /></label>
+            <Button variant="secondary" onClick={() => { setGazeReference(undefined); setGazeReferenceNote(''); }}>清除目光单独来源</Button>
+          </> : <p>未另选时沿用上面同一对照（或均仅本地规则）。</p>}
+        </details>}
+        {styleScene ? <p>同段试演原版、完整继承、只改变一个节拍、只保留目光或只保留声音。选择已盲看的实际版本，不会改原机位、演员定义或长期规则。</p>
+          : styleGaze ? <p>只借所选规则的反应延迟，以选定线索帧安排局部目光，保持原机位、声音和其他表演不动。</p>
           : <p>只借所选规则的反应延迟，从原声实际退出点移动一个已有音效，保持宽窄机位、原声和其他表演不动。</p>}
-        <Button disabled={blocked || !(styleGaze ? gazeReady : soundReady)} onClick={() => dispatch(async run => {
+        <Button disabled={blocked || !(styleScene ? gazeReady && soundReady && (!gazeReference || !!gazeReferenceNote.trim()) : styleGaze ? gazeReady : soundReady)} onClick={() => dispatch(async run => {
           if (!inheritedStyle) return;
-          const data = await run(styleGaze ? { kind: 'style-gaze-start', expectedRevision: revision, shotId: shot.id,
-            layerId: gazeLayer, targetLayerId: gazeTarget, originPartId: gazeOrigin, headPartIds: [gazeOrigin, ...gazeHead], eyePartIds: gazeEyes,
+          const comparison = reference && { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() };
+          const gazeComparison = styleScene && gazeReference ? { selection: gazeReference.selection, token: gazeReference.token, relationship: gazeRelationship, note: gazeReferenceNote.trim() } : comparison;
+          const common = { shotId: shot.id, segment: { startMs: Number(reactionStart), endMs: Number(reactionEnd) },
+            inheritedStyleId: inheritedStyle.id, inheritedReactionMs: inheritedStyle.reactionMs, exceptionDelayMs: Number(exceptionDelay) };
+          const gaze = { ...common, layerId: gazeLayer, targetLayerId: gazeTarget, originPartId: gazeOrigin, headPartIds: [gazeOrigin, ...gazeHead], eyePartIds: gazeEyes,
             cueFrame: Number(gazeCue), holdFrames: Number(gazeHold), headTravel: Number(gazeTravel), eyeTravel: Number(gazeEyeTravel),
-            segment: { startMs: Number(reactionStart), endMs: Number(reactionEnd) }, inheritedStyleId: inheritedStyle.id,
-            inheritedReactionMs: inheritedStyle.reactionMs, exceptionDelayMs: Number(exceptionDelay),
-            ...(reference && { comparison: { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() } }) }
-            : { kind: 'style-sound-start', expectedRevision: revision, shotId: shot.id, dialogueId: reactionLine, clipId: reactionClip,
-            segment: { startMs: Number(reactionStart), endMs: Number(reactionEnd) }, inheritedStyleId: inheritedStyle.id,
-            inheritedReactionMs: inheritedStyle.reactionMs, exceptionDelayMs: Number(exceptionDelay),
-            ...(reference && { comparison: { selection: reference.selection, token: reference.token, relationship, note: referenceNote.trim() } }) });
+            ...(gazeComparison && { comparison: gazeComparison }) };
+          const sound = { ...common, dialogueId: reactionLine, clipId: reactionClip, ...(comparison && { comparison }) };
+          const data = await run(styleScene ? { kind: 'style-scene-start', expectedRevision: revision, shotId: shot.id, sound, gaze }
+            : styleGaze ? { kind: 'style-gaze-start', expectedRevision: revision, ...gaze }
+            : { kind: 'style-sound-start', expectedRevision: revision, ...sound });
           setGroup(String(data.setId)); setChoices(data.candidates as Candidate[]); setMissing(0); setOpened(''); setRest();
           setReferenceChecked(data.comparisonStatus === 'approved-scene-checked');
-        })}>{styleGaze ? '生成局部目光盲比' : '生成局部反应声盲比'}</Button>
+        })}>{styleScene ? '生成同段声画盲比' : styleGaze ? '生成局部目光盲比' : '生成局部反应声盲比'}</Button>
       </> : <>
       <label>固定录音<select value={dialogue} onChange={e => setDialogue(e.target.value)}>
         <option value="">选择已录制对白</option>{shot.dialogues.filter(row => row.audioClipId).map(row => <option key={row.id} value={row.id}>{row.text}</option>)}
@@ -279,8 +295,10 @@ export function DirectorIntentControls({ shot, characters, assets, directorStyle
     </> : <>
       <p>{revealed ? '导演原速复看后手动采纳；系统不打分。' : styleBlind ?
         '只隐藏版本名，保留原声和字幕。看完再写观察。' : '隐藏版本名、提示、字幕与声音。看完再写观察。'}</p>
-      {revealed && (styleSound || styleGaze) && <p>{referenceChecked && reference ? '已核对原戏 ' + reference.label + ' · ' +
-        (relationship === 'callback' ? '有意回扣' : '避免重复') + ' · ' + referenceNote : '本次只有本地反应节拍，未核对旧戏。'}</p>}
+      {revealed && styleScene && gazeReference && <p>{referenceChecked ? '已核对目光来源 ' + gazeReference.label + ' · ' + gazeReferenceNote : '目光来源未核对'}</p>}
+      {revealed && (styleSound || styleGaze) && <p>{referenceChecked && reference ? (styleScene && gazeReference ? '已核对声音来源 ' : '已核对原戏 ') + reference.label + ' · ' +
+        (relationship === 'callback' ? '有意回扣' : '避免重复') + ' · ' + referenceNote : styleScene && gazeReference ?
+          '声音仅使用本地反应节拍，未选声音旧戏。' : '本次只有本地反应节拍，未核对旧戏。'}</p>}
       {missing > 0 && <p>{revealed ? `无法在允许段安排 ${unavailable.map(delay => delay / 1000 + ' 秒').join('、')}，已保留可排的短版。` :
         `有 ${missing} 个等待时长排不进允许区间；不挪动其他人的表演。`}</p>}
       {choices.map(row => {

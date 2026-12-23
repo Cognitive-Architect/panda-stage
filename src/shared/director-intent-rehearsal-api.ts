@@ -63,6 +63,17 @@ export const DirectorStyleGazeStart = z.strictObject({
 }).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide distinct gaze timings.');
 export const DirectorStyleGazeReceiptSchema = z.strictObject(styleGazeFields);
 export type DirectorStyleGazeReceipt = z.infer<typeof DirectorStyleGazeReceiptSchema>;
+/** One explicitly scoped scene with two independent native variables. The
+ * director may keep either variable, both, or neither after blind review. */
+export const DirectorStyleSceneStart = z.strictObject({
+  kind: z.literal('style-scene-start'), expectedRevision: clock, shotId: Id,
+  sound: z.strictObject(styleReactionFields),
+  gaze: DirectorStyleGazeReceiptSchema,
+}).refine(input => input.sound.shotId === input.shotId && input.gaze.shotId === input.shotId &&
+  input.sound.segment.startMs === input.gaze.segment.startMs && input.sound.segment.endMs === input.gaze.segment.endMs &&
+  input.sound.inheritedStyleId === input.gaze.inheritedStyleId && input.sound.inheritedReactionMs === input.gaze.inheritedReactionMs &&
+  input.sound.inheritedReactionMs !== input.sound.exceptionDelayMs && input.gaze.inheritedReactionMs !== input.gaze.exceptionDelayMs,
+  'Use the same shot, segment and inherited rule, with explicit distinct exceptions.');
 export const IntentRehearsalNote = z.strictObject({
   kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,
   saw: z.string().trim().min(1).max(240), unclear: z.string().trim().min(1).max(240),

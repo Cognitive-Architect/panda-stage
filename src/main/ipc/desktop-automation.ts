@@ -2780,69 +2780,56 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal') {
         const action = command.action;
-        if (action.kind === 'style-gaze-start') {
-          const { kind: _kind, expectedRevision, ...receipt } = action;
-          void _kind;
-          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
-            if (!scope.ok) { reply(scope); return; }
-            void (async () => {
-              if (receipt.comparison && !await verifiedStyleComparison(receipt.comparison, scope.root, command.session, expectedRevision)) {
-                reply(failure('REVISION_CONFLICT', '对照的已认可原戏或授权已变化，请重新查找。')); return;
-              }
-              if (socket.destroyed) return;
-              dispatch(readyWindow, command, undefined, result => {
-                if (!result.ok) return result;
-                if (typeof result.data.setId !== 'string' || result.data.revision !== expectedRevision)
-                  return failure('REVISION_CONFLICT', '无法核对目光排练回执。');
-                styleGazeProofs.set(result.data.setId, { session: command.session, root: scope.root, revision: expectedRevision, receipt });
-                if (styleGazeProofs.size > 128) styleGazeProofs.delete(styleGazeProofs.keys().next().value!);
-                return { ...result, data: { ...result.data, ...(receipt.comparison && { comparisonStatus: 'approved-scene-checked' }) } };
-              });
-            })().catch(() => reply(failure('COMMAND_FAILED', '无法核对目光排练原戏。')));
-          });
-          return;
-        }
-        if (action.kind === 'style-sound-start') {
-          const { kind: _kind, expectedRevision, ...input } = action;
-          void _kind;
+        if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
+          const expectedRevision = action.expectedRevision;
+          const gaze = action.kind === 'style-scene-start' ? action.gaze : action.kind === 'style-gaze-start' ? (() => {
+            const { kind, expectedRevision, ...receipt } = action;
+            void kind; void expectedRevision; return receipt;
+          })() : undefined;
+          const sound = action.kind === 'style-scene-start' ? action.sound : action.kind === 'style-sound-start' ? (() => {
+            const { kind, expectedRevision, ...receipt } = action;
+            void kind; void expectedRevision; return receipt;
+          })() : undefined;
           if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新打开当前排练。')); return; }
           readObservationScope(readyWindow, command.session, expectedRevision, scope => {
             if (!scope.ok) { reply(scope); return; }
             void (async () => {
-              try {
-                if (input.comparison && !await verifiedStyleComparison(input.comparison, scope.root, command.session, expectedRevision)) {
+              const comparisons = [gaze?.comparison, sound?.comparison].filter(row => row !== undefined);
+              for (const comparison of comparisons) {
+                if (!await verifiedStyleComparison(comparison, scope.root, command.session, expectedRevision)) {
                   reply(failure('REVISION_CONFLICT', '对照的已认可原戏或授权已变化，请重新查找。')); return;
                 }
-                const proof = await pinStyleSound(scope.root, command.session, expectedRevision, input);
-                if (!proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
-                if (socket.destroyed) return;
-                dispatch(readyWindow, command, undefined, result => {
-                  if (!result.ok) return result;
-                  if (typeof result.data.setId !== 'string' || result.data.revision !== expectedRevision)
-                    return failure('REVISION_CONFLICT', '无法核对原反应声排练回执。');
+              }
+              const proof = sound ? await pinStyleSound(scope.root, command.session, expectedRevision, sound) : undefined;
+              if (sound && !proof) { reply(failure('REVISION_CONFLICT', '所选原声或反应音效的实际素材版本未核对，请检查原文件。')); return; }
+              if (socket.destroyed) return;
+              dispatch(readyWindow, command, undefined, result => {
+                if (!result.ok) return result;
+                if (typeof result.data.setId !== 'string' || result.data.revision !== expectedRevision)
+                  return failure('REVISION_CONFLICT', '无法核对原声画排练回执。');
+                if (gaze) {
+                  styleGazeProofs.set(result.data.setId, { session: command.session, root: scope.root, revision: expectedRevision, receipt: gaze });
+                  if (styleGazeProofs.size > 128) styleGazeProofs.delete(styleGazeProofs.keys().next().value!);
+                }
+                if (proof) {
                   styleSoundProofs.set(result.data.setId, proof);
                   if (styleSoundProofs.size > 128) styleSoundProofs.delete(styleSoundProofs.keys().next().value!);
-                  return { ...result, data: { ...result.data, soundMediaEvidence: 'actual-file-digests',
-                    ...(input.comparison && { comparisonStatus: 'approved-scene-checked' }) } };
-                });
-              } catch { reply(failure('COMMAND_FAILED', '无法安全核对反应声素材。')); }
-            })();
+                }
+                return { ...result, data: { ...result.data, ...(proof && { soundMediaEvidence: 'actual-file-digests' }),
+                  ...(comparisons.length && { comparisonStatus: 'approved-scene-checked' }) } };
+              });
+            })().catch(() => reply(failure('COMMAND_FAILED', '无法安全核对声画排练来源。')));
           });
           return;
         }
         if (action.kind === 'release' && !action.candidateId) {
-          const gaze = styleGazeProofs.get(action.setId);
-          if (gaze && sameProductionSession(gaze.session, command.session)) {
+          const gaze = styleGazeProofs.get(action.setId), sound = styleSoundProofs.get(action.setId);
+          if (gaze && sameProductionSession(gaze.session, command.session) || sound && sameProductionSession(sound.session, command.session)) {
             dispatch(readyWindow, command, undefined, result => {
-              if (result.ok) styleGazeProofs.delete(action.setId);
-              return result;
-            });
-            return;
-          }
-          const proof = styleSoundProofs.get(action.setId);
-          if (proof && sameProductionSession(proof.session, command.session)) {
-            dispatch(readyWindow, command, undefined, result => {
-              if (result.ok) styleSoundProofs.delete(action.setId);
+              if (result.ok) {
+                if (gaze && sameProductionSession(gaze.session, command.session)) styleGazeProofs.delete(action.setId);
+                if (sound && sameProductionSession(sound.session, command.session)) styleSoundProofs.delete(action.setId);
+              }
               return result;
             });
             return;
@@ -3384,8 +3371,12 @@ export async function startDesktopAutomation(options: {
               !sameProductionSession(gazeProof.session, command.session) || gazeProof.root !== scope.root ||
               gazeProof.revision !== beforeRevision || !isDeepStrictEqual(gazeProof.receipt, gaze)))
               return failure('REVISION_CONFLICT', '原目光排练依据已变化，未采纳。');
-            const comparison = reaction?.comparison ?? gaze?.comparison;
-            if (comparison && !await verifiedStyleComparison(comparison, scope.root, command.session, beforeRevision))
+            const comparisons = [reaction?.comparison, gaze?.comparison].filter(row => row !== undefined);
+            const currentComparisons = async () => {
+              for (const comparison of comparisons) if (!await verifiedStyleComparison(comparison, scope.root, command.session, beforeRevision)) return false;
+              return true;
+            };
+            if (!await currentComparisons())
               return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
             const sequenceMedia = z.array(SequenceMediaIdentitySchema).min(1).max(16).optional().safeParse(prepared.data.sequenceMedia);
             if (!sequenceMedia.success) return failure('COMMAND_FAILED', '无法验证混合续排素材。');
@@ -3465,7 +3456,7 @@ export async function startDesktopAutomation(options: {
             catch { release?.(); return failure('REVISION_CONFLICT', '混合续排素材已变化，未采纳。'); }
             if (comicLiveArtwork?.length) try { await rehearsalDrafts.assertLiveArtwork(command.session.projectId, scope.root, comicLiveArtwork); }
             catch { release?.(); return failure('REVISION_CONFLICT', '换梗现场所需画稿已变化，未采纳。'); }
-            if (comparison && !await verifiedStyleComparison(comparison, scope.root, command.session, beforeRevision)) {
+            if (!await currentComparisons()) {
               release?.(); return failure('REVISION_CONFLICT', '对照的原戏许可或保存来源已变化，未采纳新戏。');
             }
             if ((reaction || styleProof) && !await currentStyleSound()) {

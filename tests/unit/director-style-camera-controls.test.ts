@@ -103,12 +103,19 @@ it('chooses a read-only approved scene reference and submits exact segment and a
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
 
-it('selects native gaze actor, local scene segment and saved timing without revealing trial names', async () => {
+it.each([false, true])('selects native gaze actor, local scene segment and saved timing, with sound=%s, without revealing trial names', async (scene) => {
   const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
   const f = buildBoneFixture();
   const [, head] = f.partIds;
   if (!head) throw Error('fixture head missing');
-  const project = ProjectSchema.parse({ ...f.project, shots: f.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] } })), directorStyles: [{ id: 'author', name: '作者规则', pace: 1, spacing: 1, cameraZoom: 1.2,
+  const lineId = randomUUID(), voiceId = randomUUID(), clipId = randomUUID(), assetId = randomUUID();
+  const project = ProjectSchema.parse({ ...f.project, assets: [...f.project.assets, { id: assetId, kind: 'audio',
+    name: '声音', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: f.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+      dialogues: [{ id: lineId, speakerLayerId: IDS.layerChar, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+        subtitleStyleId: IDS.subtitle, text: '你先吃', startMs: 0, endMs: 1000, audioClipId: voiceId }],
+      audioClips: [{ id: voiceId, assetId, name: '原声', role: 'dialogue', startMs: 0, endMs: 800, offsetMs: 0, volume: 1 },
+        { id: clipId, assetId, name: '反应声', role: 'sfx', startMs: 1200, endMs: 1300, offsetMs: 0, volume: 1 }] })), directorStyles: [{ id: 'author', name: '作者规则', pace: 1, spacing: 1, cameraZoom: 1.2,
     reactionMs: 150, intensity: 0.6, tailMs: 200, composition: 'wide' }] });
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   type Run = Parameters<Parameters<Parameters<typeof DirectorIntentControls>[0]['dispatch']>[0]>[0];
@@ -123,15 +130,18 @@ it('selects native gaze actor, local scene segment and saved timing without reve
       act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
     const fill = (name: string, value: string) => { const node = label(name).querySelector('input')!;
       act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
-    select('排练', 'style-gaze'); select('已保存反应节拍', 'author');
+    select('排练', scene ? 'style-scene' : 'style-gaze'); select('已保存反应节拍', 'author');
+    if (scene) { select('反应所依据的对白录音', lineId); select('局部反应声', clipId); }
     select('目光演员', f.layerId); select('目光目标', IDS.layerAsset); select('头部参考', head);
     fill('反应线索', '4'); fill('目光停留', '6'); fill('局部戏段起点', '0'); fill('局部戏段终点', '1600'); fill('破例反应延迟', '500');
-    const submit = [...host.querySelectorAll('button')].find(row => row.textContent === '生成局部目光盲比')!;
+    const submit = [...host.querySelectorAll('button')].find(row => row.textContent === (scene ? '生成同段声画盲比' : '生成局部目光盲比'))!;
     expect(submit.disabled).toBe(false);
     await act(async () => { submit.click(); await pending; });
-    expect(run).toHaveBeenCalledWith({ kind: 'style-gaze-start', expectedRevision: 8, shotId: f.shotId, layerId: f.layerId,
-      targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [], cueFrame: 4, holdFrames: 6,
-      headTravel: 8, eyeTravel: 4, segment: { startMs: 0, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500 });
+    const common = { shotId: f.shotId, segment: { startMs: 0, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500 };
+    const gaze = { ...common, layerId: f.layerId, targetLayerId: IDS.layerAsset, originPartId: head, headPartIds: [head], eyePartIds: [],
+      cueFrame: 4, holdFrames: 6, headTravel: 8, eyeTravel: 4 };
+    expect(run).toHaveBeenCalledWith(scene ? { kind: 'style-scene-start', expectedRevision: 8, shotId: f.shotId,
+      sound: { ...common, dialogueId: lineId, clipId }, gaze } : { kind: 'style-gaze-start', expectedRevision: 8, ...gaze });
     expect(host.textContent).toContain('盲看 1');
     expect(host.textContent).not.toContain('作者规则');
   } finally { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
