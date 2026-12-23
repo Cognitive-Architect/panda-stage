@@ -49,7 +49,14 @@ export interface ShotTakeComposePlan {
 }
 
 const isExpressionEvent = (event: Shot['timelineEvents'][number]) =>
-  event.type === 'expression' || event.type === 'gaze';
+  event.type === 'expression';
+
+function splitShotAudioClips(shot: Shot) {
+  const boundIds = new Set(shot.dialogues.map(d => d.audioClipId).filter((id): id is string => Boolean(id)));
+  const dialogueClips = shot.audioClips.filter(c => c.role === 'dialogue' || boundIds.has(c.id));
+  const nonDialogueClips = shot.audioClips.filter(c => c.role !== 'dialogue' && !boundIds.has(c.id));
+  return { boundIds, dialogueClips, nonDialogueClips };
+}
 
 function resolveTakeShot(shot: Shot, set: ShotTakeSet, takeId: string) {
   const take = set.takes.find(row => row.id === takeId);
@@ -116,10 +123,10 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     audio: effectiveSource('audio'),
   };
 
-  // 1. Pauses channel (dialogue timings & bound dialogue audio clips)
+  // 1. Pauses channel (dialogue timing & bound dialogue clip timing only — keeps dialogue text/speaker/style from base)
+  const baseAudio = splitShotAudioClips(baseShot);
   let nextDialogues = baseShot.dialogues;
-  const baseDialogueClipIds = new Set(baseShot.dialogues.map(d => d.audioClipId).filter((id): id is string => Boolean(id)));
-  let nextDialogueClips = baseShot.audioClips.filter(c => c.role === 'dialogue' || baseDialogueClipIds.has(c.id));
+  let nextDialogueClips = baseAudio.dialogueClips;
 
   if (requested.pauses !== baseTakeId) {
     const pausesShot = resolvedMap.pauses.shot;
@@ -145,22 +152,34 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     }
     conflicts.push(...pauseConflicts);
     if (pauseConflicts.length === 0) {
-      const pausesClipIds = new Set(pausesShot.dialogues.map(d => d.audioClipId).filter((id): id is string => Boolean(id)));
-      nextDialogues = pausesShot.dialogues;
-      nextDialogueClips = pausesShot.audioClips.filter(c => c.role === 'dialogue' || pausesClipIds.has(c.id));
+      nextDialogues = baseShot.dialogues.map(baseLine => {
+        const candidateLine = pausesShot.dialogues.find(row => row.id === baseLine.id);
+        if (!candidateLine) return baseLine;
+        const nextLine = { ...baseLine, startMs: candidateLine.startMs, endMs: candidateLine.endMs };
+        if (candidateLine.subtitleWindow) nextLine.subtitleWindow = candidateLine.subtitleWindow;
+        else delete nextLine.subtitleWindow;
+        return nextLine;
+      });
+      nextDialogueClips = baseAudio.dialogueClips.map(baseClip => {
+        const candidateClip = pausesShot.audioClips.find(row => row.id === baseClip.id);
+        return candidateClip ? { ...baseClip, startMs: candidateClip.startMs, endMs: candidateClip.endMs } : baseClip;
+      });
     } else if (fallback) {
       sources.pauses = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
     }
   }
 
-  // 2. Expressions channel (expression & gaze events)
+  // 2. Expressions channel (expression events)
   let nextTimelineEvents = baseShot.timelineEvents;
   if (requested.expressions !== baseTakeId) {
     const exprShot = resolvedMap.expressions.shot;
     const exprConflicts: ShotTakeComposeConflict[] = [];
     const baseExprs = baseShot.timelineEvents.filter(isExpressionEvent);
     const candExprs = exprShot.timelineEvents.filter(isExpressionEvent);
+    const seenEventIds = new Set<string>();
     for (const ev of [...baseExprs, ...candExprs]) {
+      if (seenEventIds.has(ev.id)) continue;
+      seenEventIds.add(ev.id);
       const layer = baseShot.layers.find(l => l.id === ev.layerId);
       if (!layer?.locked) continue;
       const inBase = baseExprs.find(row => row.id === ev.id);
@@ -187,9 +206,7 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
   }
 
   // 3. Non-dialogue audio channel (sfx / bgm)
-  const audioShot = resolvedMap.audio.shot;
-  const audioDialogueClipIds = new Set(audioShot.dialogues.map(d => d.audioClipId).filter((id): id is string => Boolean(id)));
-  const nextNonDialogueClips = audioShot.audioClips.filter(c => c.role !== 'dialogue' && !audioDialogueClipIds.has(c.id));
+  const nextNonDialogueClips = splitShotAudioClips(resolvedMap.audio.shot).nonDialogueClips;
 
   const hasBlockingConflict = conflicts.length > 0 && !fallback;
   if (hasBlockingConflict) {

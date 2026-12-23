@@ -1968,7 +1968,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const plan = planShotTakeComposition(current.project, command);
       const previewed = command.previewInEditor && plan.candidateProject
         ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
-          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: 0,
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: command.startTimeMs ?? 0,
         })
         : undefined;
       return outcome(current.revision, {
