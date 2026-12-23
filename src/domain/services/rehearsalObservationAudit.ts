@@ -78,6 +78,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
   let peakChecked: RehearsalSupportEvidence['peakChecked'];
   const expectedOverlap = rules.stagedOverlap;
   const excludedOverlapFrames = new Set<number>();
+  let appliedSlide = false;
   for (const frame of requestedFrames) {
     const sample = received.get(frame);
     if (!sample || sample.truncated) geometryComplete = false;
@@ -95,7 +96,9 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     const rule = rules.fixedSupport;
     if (!rule || frame < rule.startFrame || frame > rule.endFrame) continue;
     const exception = rules.intentionalSlide;
-    const intentional = Boolean(exception && exception.layerId === rule.layerId && frame >= exception.startFrame && frame <= exception.endFrame);
+    const intentional = Boolean(exception?.boneId && exception.layerId === rule.layerId && exception.boneId === rule.boneId &&
+      frame >= exception.startFrame && frame <= exception.endFrame);
+    if (intentional) appliedSlide = true;
     // An intentional slide suppresses the fixed-support rule, not native
     // measurements. A subsequent plant starts from its own coordinate.
     if (intentional) anchor = undefined;
@@ -135,7 +138,8 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     supportUnchecked: rehearsalAuditRanges(uncheckedSupport),
     ...(rules.fixedSupport && { supportEvidence: { layerId: rules.fixedSupport.layerId, boneId: rules.fixedSupport.boneId,
       basis: 'stage-world-bone-origin' as const, tolerance: rules.fixedSupport.tolerance ?? 2, samples: supportSamples, peakChecked } }),
-    intentionalSlide: rules.intentionalSlide, pictureReview: 'not-inspected',
+    intentionalSlide: rules.intentionalSlide, ...(rules.intentionalSlide && { intentionalSlideStatus: appliedSlide ? 'applied' as const : 'not-applied' as const }),
+    pictureReview: 'not-inspected',
     ...(expectedOverlap && { stagedOverlap: { ...expectedOverlap, excluded: rehearsalAuditRanges([...excludedOverlapFrames]) } }),
     soundReview: soundtrack ? 'available-not-listened' : 'not-captured', soundClock,
     findings: all.slice(0, 32), omittedFindings: Math.max(0, all.length - 32),

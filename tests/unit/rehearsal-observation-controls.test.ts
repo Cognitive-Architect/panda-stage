@@ -139,17 +139,31 @@ it('shows a first retained audit hint and sends exact original and candidate ide
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {
       setId, shotId, revision: 5, session, candidates: [{ id: candidateId, label: '候选' }], currentFrame: 20,
-      frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId, boneId }], submit, jumpToAudit,
+      frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId, boneId }, { layerId, boneId: candidateId }], submit, jumpToAudit,
     })));
     const select = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('本段固定骨点'))!.querySelector('select')!;
     await act(async () => {
       select.value = layerId + ':' + boneId;
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
+    const slide = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('本段有意滑行'))!.querySelector('input')!;
+    await act(async () => slide.click());
+    expect(slide.checked).toBe(true);
+    await act(async () => {
+      select.value = layerId + ':' + candidateId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(slide.checked).toBe(false);
+    await act(async () => {
+      select.value = layerId + ':' + boneId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => slide.click());
     const button = [...host.querySelectorAll('button')].find(row => row.textContent === '取帧并查疑点')!;
     await act(async () => button.click());
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      continuous: expect.objectContaining({ audit: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 } } }),
+      continuous: expect.objectContaining({ audit: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 },
+        intentionalSlide: { layerId, boneId, startFrame: 20, endFrame: 38 } } }),
     }));
     expect(host.textContent).toContain('成像、遮挡和听感未自动检查');
     expect(host.textContent).toContain('窗口以外未查：F39–F70');

@@ -58,7 +58,9 @@ export const RehearsalObservationAuditSchema = z.strictObject({
     layerId: z.uuid(), boneId: z.uuid(), ...Range.shape,
     tolerance: z.number().finite().positive().max(100).optional(),
   }).optional(),
-  intentionalSlide: z.strictObject({ layerId: z.uuid(), ...Range.shape }).optional(),
+  // Historical layer-only declarations can still be read, but do not
+  // authorize suppressing a different (or unidentified) support bone.
+  intentionalSlide: z.strictObject({ layerId: z.uuid(), boneId: z.uuid().optional(), ...Range.shape }).optional(),
   stagedOverlap: StagedOverlap.refine(row => row.layerIds[0] !== row.layerIds[1] && row.startFrame <= row.endFrame).optional(),
   contactSound: RehearsalContactSoundSchema.optional(),
   notes: z.array(Note).max(16).optional(),
@@ -113,6 +115,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
   supportUnchecked: z.array(Range).max(24), supportEvidence: RehearsalSupportEvidenceSchema.optional(), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
+  intentionalSlideStatus: z.enum(['applied', 'not-applied']).optional(),
   stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
   pictureReview: z.literal('not-inspected'),
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),

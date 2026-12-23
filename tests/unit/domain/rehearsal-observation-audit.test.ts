@@ -23,7 +23,7 @@ it('reports the first exact retained hint across chunks without converting camer
   const audit = (input = samples, ignored = false) => RehearsalAuditReportSchema.parse(rehearsalAuditReport({
     shotId: IDS.shot, requestedFrames: frames, finalShotFrame: 99, samples: input,
     rules: { fixedSupport: { layerId, boneId, startFrame: 20, endFrame: 38 },
-      ...(ignored && { intentionalSlide: { layerId, startFrame: 32, endFrame: 33 } }) }, soundtrack: false,
+      ...(ignored && { intentionalSlide: { layerId, boneId, startFrame: 32, endFrame: 33 } }) }, soundtrack: false,
   }));
   // Chunk arrival / frame reuse isn't necessarily in presentation order.
   expect(audit([...samples].reverse())).toMatchObject({
@@ -38,7 +38,7 @@ it('reports the first exact retained hint across chunks without converting camer
     findings: [{ code: 'off-canvas', frame: 32 }],
   });
   expect(audit(samples, true)).toMatchObject({ findings: [{ code: 'off-canvas', frame: 32 }],
-    intentionalSlide: { layerId, startFrame: 32, endFrame: 33 },
+    intentionalSlide: { layerId, boneId, startFrame: 32, endFrame: 33 },
     supportEvidence: { layerId, boneId, basis: 'stage-world-bone-origin', samples: expect.arrayContaining([
       { frame: 32, timeMs: frameTimeMs(32), status: 'intentional', x: 350, y: 900 },
       { frame: 34, timeMs: frameTimeMs(34), status: 'checked', distance: 0, x: 350, y: 900 },
@@ -181,7 +181,7 @@ it('retains real adaptive rear-foot geometry through drift, an intentional slide
   const clipId = randomUUID();
   const report = RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: rig.shotId,
     requestedFrames: frames, finalShotFrame: 5, samples,
-    rules: { fixedSupport: rule, intentionalSlide: { layerId: rig.layerId, startFrame: 3, endFrame: 4 },
+    rules: { fixedSupport: rule, intentionalSlide: { layerId: rig.layerId, boneId, startFrame: 3, endFrame: 4 },
       contactSound: { cueId: randomUUID(), clipId, expectedOffsetMs: 0 } },
     soundtrack: false, audioClock: { kind: 'checked', frame: 3, timeMs: frameTimeMs(3), clipId,
       layerIds: [rig.layerId], actualOffsetMs: -100, expectedOffsetMs: 0, toleranceMs: 20 },
@@ -195,4 +195,57 @@ it('retains real adaptive rear-foot geometry through drift, an intentional slide
     { code: 'contact-sound-clock', frame: 3, actualOffsetMs: -100 }]);
   expect(report.pictureReview).toBe('not-inspected');
   expect(report.soundReview).toBe('not-captured');
+});
+
+it('does not use a left-foot intentional slide to reset the measured right-foot support or suppress its sound clock', () => {
+  const rig = buildLegPairFixture(), { leftFoot, rightFoot } = LEG_PAIR_BONE_IDS;
+  const frames = [0, 1, 2, 3, 4, 5, 6];
+  const shifts = [0, 0, 0, 30, 30, 30, 35];
+  const cueId = randomUUID(), markerId = randomUUID(), clipId = randomUUID();
+  const contactSound = { cueId, clipId, expectedOffsetMs: 0, toleranceMs: 20 };
+  const source = rig.project.shots.find(row => row.id === rig.shotId)!;
+  const clock = readAuditAudioClock({ ...source, timelineMarkers: [{ id: markerId, name: '落脚', timeMs: frameTimeMs(3) }],
+    audioClips: [{ id: clipId, assetId: IDS.assetBg, name: '脚步声', role: 'sfx', startMs: 25, endMs: 200, offsetMs: 0, volume: 1 }],
+    effectCues: [{ id: cueId, name: '脚步', driver: { kind: 'marker', id: markerId }, lastDriverMs: frameTimeMs(3),
+      layerIds: [], eventIds: [], audioClipIds: [clipId] }] }, rig.project.fps, contactSound);
+  expect(clock).toMatchObject({ kind: 'checked', frame: 3, actualOffsetMs: -100 });
+  const exactLeft = { layerId: rig.layerId, boneId: leftFoot, startFrame: 3, endFrame: 4 };
+  const inspect = (boneId: string, declaration: { layerId: string; boneId?: string; startFrame: number; endFrame: number }) => {
+    const rule = { layerId: rig.layerId, boneId, startFrame: 0, endFrame: 6 };
+    const samples = frames.map(frame => {
+      const project = structuredClone(rig.project);
+      const shot = project.shots.find(row => row.id === rig.shotId)!;
+      shot.layers.find(layer => layer.id === rig.layerId)!.x += shifts[frame]!;
+      const shotTimeMs = frameTimeMs(frame, project.fps);
+      const support = readAuditSupportPoint(project, shot, evaluateExportShotAtTime(project, shot, shotTimeMs).layers, rule);
+      expect(support).toBeDefined();
+      return { frameIndex: frame, shotTimeMs, layerIds: [rig.layerId], anomalies: [], truncated: false, support };
+    });
+    return RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: rig.shotId, requestedFrames: frames, finalShotFrame: 6, samples,
+      rules: { fixedSupport: rule, intentionalSlide: declaration, contactSound }, audioClock: clock, soundtrack: false }));
+  };
+  const right = inspect(rightFoot, exactLeft);
+  expect(right.intentionalSlideStatus).toBe('not-applied');
+  expect(right.findings).toMatchObject([
+    { code: 'support-drift', frame: 3, boneId: rightFoot, distance: expect.closeTo(30, 5) },
+    { code: 'contact-sound-clock', frame: 3, actualOffsetMs: -100 },
+  ]);
+  expect(right.supportEvidence?.samples[3]).toMatchObject({ status: 'checked', distance: expect.closeTo(30, 5) });
+  expect(right.supportEvidence?.peakChecked).toMatchObject({ frame: 6, distance: expect.closeTo(35, 5) });
+  const left = inspect(leftFoot, exactLeft);
+  expect(left.intentionalSlideStatus).toBe('applied');
+  expect(left.supportEvidence?.samples.map(row => row.status)).toEqual(['checked', 'checked', 'checked', 'intentional', 'intentional', 'checked', 'checked']);
+  expect(left.supportEvidence?.samples[5]).toMatchObject({ status: 'checked', distance: 0 });
+  expect(left.findings).toMatchObject([
+    { code: 'contact-sound-clock', frame: 3, actualOffsetMs: -100 },
+    { code: 'support-drift', frame: 6, boneId: leftFoot, distance: expect.closeTo(5, 5) },
+  ]);
+  // Historical layer-only declarations are readable but cannot authorize either foot.
+  const { boneId: _legacyBone, ...legacy } = exactLeft;
+  void _legacyBone;
+  const old = inspect(leftFoot, legacy);
+  expect(old.intentionalSlideStatus).toBe('not-applied');
+  expect(old.supportEvidence?.samples[3]).toMatchObject({ status: 'checked', distance: expect.closeTo(30, 5) });
+  expect(old.findings).toMatchObject([{ code: 'support-drift', frame: 3, boneId: leftFoot },
+    { code: 'contact-sound-clock', frame: 3, actualOffsetMs: -100 }]);
 });

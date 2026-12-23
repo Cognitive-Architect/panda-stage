@@ -86,6 +86,8 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void }) {
   const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
     startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
+  const slideApplied = report.intentionalSlideStatus === 'applied' && !!report.intentionalSlide?.boneId &&
+    report.intentionalSlide.boneId === report.supportEvidence?.boneId && report.intentionalSlide.layerId === report.supportEvidence?.layerId;
   return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length} 项</summary>
     <p>留有画格：{format(report.retainedFrames) || '无'}。成像、遮挡和听感未自动检查。</p>
     {report.pictureEvidence && (() => {
@@ -106,7 +108,9 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
     {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
       {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
-    {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，仅豁免固定支撑规则。</p>}
+    {report.intentionalSlide && <p>{format([report.intentionalSlide])} {slideApplied
+      ? '为所选骨点的有意滑行，仅豁免固定支撑规则。'
+      : '有意滑行声明未核对到本次支撑骨点或时段，不作为当前豁免。'}</p>}
     {report.supportEvidence && (() => {
       const evidence = report.supportEvidence, peak = evidence.peakChecked;
       return <section aria-label="支撑骨点测量">
@@ -118,7 +122,7 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
             layerIds: [evidence.layerId], boneId: evidence.boneId })}>定位支撑峰值</Button>}</p>}
         <details><summary>逐帧骨点坐标</summary><ul>{evidence.samples.map(row => <li key={row.frame}>F{row.frame}
           {row.status === 'missing' ? ' · 未核验：' + (row.reason === 'frame-missing' ? '画格缺失' : '骨点不可用') + (row.intentional ? '（有意段）' : '') :
-            ' · ' + (row.status === 'intentional' ? '有意滑行' : '固定支撑测量') + ' (' + row.x.toFixed(1) + ',' + row.y.toFixed(1) + ')'}</li>)}</ul></details>
+            ' · ' + (row.status === 'intentional' ? (report.intentionalSlide && !slideApplied ? '历史有意滑行记录，需重新核对' : '有意滑行') : '固定支撑测量') + ' (' + row.x.toFixed(1) + ',' + row.y.toFixed(1) + ')'}</li>)}</ul></details>
       </section>;
     })()}
     {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
@@ -569,7 +573,7 @@ export function RehearsalObservationControls({
       ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
         startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
       ...(support?.boneId ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
-        ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, startFrame: from, endFrame: to } } : {}) } : {}),
+        ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}) } : {}),
       ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
       ...(note.trim() ? { notes: [{ candidateId: noteCandidate || setId, frame: noteFrame, category: noteCategory, text: note.trim(),
         ...(pickedSource && { source: { kind: pickedSource.kind, id: pickedSource.id } }),
