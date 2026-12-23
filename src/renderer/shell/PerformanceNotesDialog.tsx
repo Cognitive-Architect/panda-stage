@@ -1,3 +1,4 @@
+import { MethodEvidenceControls } from './MethodEvidenceControls';
 import { commitCrossProjectResourceImport } from '../features/assets/projectResourceImportFlow';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { ProjectResourceImportSelectionSchema, type ProjectResourceImportSelection } from '../../shared/project-resource-import-api';
@@ -12,7 +13,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
-import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleDecision, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -284,7 +285,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     let live = true;
     const work = { projectRoot, projectId, revision, openInstanceId, episodeId };
     const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const,
-      recommendResources: true as const, retainedOffset,
+      recommendResources: true as const, retainedOffset, includeMethodReferences: true as const,
       ...(shotId && receivingHabit.trim() && habitTimeValid ? { habitKey: receivingHabit.trim(), storyTime: Number(storyTime), openingShotId: shotId } : {}), ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}) };
     const task = async () => {
       let data = await send(work, { ...base,
@@ -598,6 +599,15 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             mismatched: '原工程身份不符，例片不能借', stale: '旧例片已失效',
             excluded: '此范围已停荐例片', withdrawn: '已撤回例片认可', 'not-checked': '例片未核对',
           }[method.sourceEvidence]}
+          {method.methodRef && <MethodEvidenceControls key={recommendationContext + ':' + method.methodRef} method={method}
+            positives={retainedPage.recommendations} counters={retainedPage.counterexamples} disabled={busy || snapshot.dirty}
+            run={async command => {
+              if (!seriesId || !episodeId) throw Error('当前分集已变化，请刷新。');
+              setBusy(true); setIssue('');
+              try { return await send(editorScope, { ...command, name: 'series.continuity', seriesId, episodeId,
+                ...(receivingStyleTag && { recommendationStyle: receivingStyleTag }) }); }
+              finally { setBusy(false); }
+            }} />}
         </li>)}</ul>}
         {retainedPage?.retainedNextOffset != null && <Button variant="secondary" disabled={busy}
           onClick={() => setMethodPage({ context: recommendationContext, offset: retainedPage.retainedNextOffset! })}>下一页说明</Button>}

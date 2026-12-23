@@ -991,3 +991,87 @@ it('keeps suggestion conjectures inert, approves only reviewed local scope, expl
     for (const stage of stages.filter(stage => stage !== another)) expect(await readFile(path.join(stage.root, 'project.json'))).toEqual(stage.bytes);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('relinks retained approved prose to exact new positive and counter evidence without reviving borrowing or modifying saved projects', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-relink-method-'));
+  try {
+    const projects = new ProjectService(), userData = path.join(folder,'app');
+    const stages = await Promise.all(['old','positive','counter','alternate','target'].map(async (id, index) => {
+      const root=path.join(folder,id+'.pandastage'), stage=await stagePerformance(projects,root);
+      for(const asset of stage.staged.assets) await writeFile(path.join(root,asset.relativePath),stage.image);
+      return {...stage,id,root,order:index+1,bytes:await readFile(path.join(root,'project.json'))};
+    }));
+    const target=stages[4]!, live={project:target.staged,revision:3,openInstanceId:4,dirty:false};
+    const session=()=>createDesktopAutomationSeries({userData,readLiveOpeningSnapshot:()=>live});
+    let series=session();
+    const send=(command:Spec)=>series({name:'series.continuity',seriesId:'method',...command});
+    const data=async(command:Spec)=>{const result=await send(command);if(!result.ok)throw Error(result.message);return result.data;};
+    const scope={kind:'series' as const};
+    for(const stage of stages){await data({action:'link-episode',episode:{episodeId:stage.id,projectId:stage.staged.id,projectRoot:stage.root,label:stage.id,productionOrder:stage.order,story:{start:0,end:500}}});}
+    for(const stage of stages.slice(0,4)){
+      const selection={shotId:IDS.shot,layerId:IDS.layerChar,eventId:stage.event.id,startMs:100,endMs:300};
+      await data({action:'save-resource',resource:{id:stage.id,episodeId:stage.id,resourceId:stage.actionId,kind:'character-action',status:'unused-candidate',recordedBy:'导演',suitability:'停顿',selection}});
+      const proof=await data({action:'review-performance',resourceRecordId:stage.id});
+      await data({action:'approve-resource',resourceRecordId:stage.id,expectedDefinitionHash:proof.definitionHash as string,expectedPerformanceHash:proof.performanceHash as string,
+        approval:{director:'导演',scope,note:stage.id==='old'?'保留揭晓停顿':stage.id+'的独立原理由',performance:{...selection,reasonAuthor:'导演',conditions:stage.id==='counter'?'急事不适用':'普通戏',usage:stage.id==='counter'?'counterexample':'example'},
+          ...(stage.id==='old'&&{retainMethodText:true as const})}});
+    }
+    await rename(stages[0]!.root,path.join(folder,'missing-old.pandastage'));
+    const query=await data({action:'query',episodeId:'target',recommendResources:true,includeMethodReferences:true});
+    const method=(query.retainedMethods as {methodRef:string}[])[0]!;
+    expect(query.retainedMethods).toMatchObject([{text:'保留揭晓停顿',sourceEvidence:'unavailable',methodRef:expect.any(String)}]);
+    const base={episodeId:'target',resourceRecordId:'old',methodRef:method.methodRef};
+    const pick={...base,positiveId:'positive',counterexampleId:'counter'};
+    const inspect=()=>data({...base,action:'inspect-method-evidence'});
+    expect(await inspect()).toMatchObject({status:'unlinked'});
+    expect(await data({...pick,action:'preview-method-evidence',counterexampleId:'alternate'})).toMatchObject({status:'blocked'});
+    const preview=await data({...pick,action:'preview-method-evidence'});
+    expect(preview).toMatchObject({status:'review-ready',text:'保留揭晓停顿',evidence:[{status:'verified',conditions:'普通戏'},{status:'verified',conditions:'急事不适用'}]});
+    expect(await inspect()).toMatchObject({status:'unlinked'});
+    const confirm={...pick,action:'confirm-method-evidence' as const,expectedToken:preview.token as string,director:'作者亲自确认'};
+    const editorScope={projectRoot:target.root,projectId:target.staged.id,revision:live.revision,openInstanceId:live.openInstanceId,episodeId:'target'};
+    const workbench=WorkbenchPerformanceRequestSchema.parse({editor:editorScope,command:{name:'series.continuity',seriesId:'method',...confirm}});
+    const commitWorkbench=()=>series(workbench.command,workbench.editor);
+    expect(await series({name:'series.continuity',seriesId:'method',...confirm,episodeId:'old'},workbench.editor)).toMatchObject({ok:false});
+    const positive=stages[1]!, mediaFile=path.join(positive.root,positive.staged.assets.find(asset=>asset.id===IDS.assetChar)!.relativePath);
+    const originalMedia=await readFile(mediaFile);
+    await rm(mediaFile);
+    expect(await data(confirm)).toMatchObject({status:'blocked'});
+    expect(await inspect()).toMatchObject({status:'unlinked'});
+    await writeFile(mediaFile,originalMedia);
+    const continuity=path.join(userData,'creative-studio-continuity.json'), priorBytes=await readFile(continuity);
+    const handle=await open(continuity,'r'), prototype=Object.getPrototypeOf(handle) as {sync:(this:typeof handle)=>Promise<void>}, sync=prototype.sync;
+    await handle.close();
+    let gated=0;
+    const gate=vi.spyOn(prototype,'sync').mockImplementation(async function(this:typeof handle){
+      await sync.call(this);
+      const files=(await readdir(userData)).filter(name=>name.startsWith('.continuity-')&&name.endsWith('.tmp'));
+      if(files.length!==1)return;
+      const [pending,current]=await Promise.all([stat(path.join(userData,files[0]!),{bigint:true}),this.stat({bigint:true})]);
+      if(pending.dev===current.dev&&pending.ino===current.ino){gated++;await rm(mediaFile);}
+    });
+    try{expect(await commitWorkbench()).toMatchObject({ok:false});expect(gated).toBe(1);expect(await readFile(continuity)).toEqual(priorBytes);}finally{gate.mockRestore();await writeFile(mediaFile,originalMedia);}
+    expect(await commitWorkbench()).toMatchObject({ok:true,data:{status:'linked',affectsSavedProjects:false}});
+    series=session();
+    expect(await inspect()).toMatchObject({status:'linked',confirmedBy:'作者亲自确认',text:'保留揭晓停顿',evidence:[{status:'verified'},{status:'verified'}]});
+    const searched=await data({action:'search-performances',episodeId:'target',terms:['counter'],performanceUsage:'counterexample'});
+    expect(searched.rows).toHaveLength(1);
+    expect((searched.rows as SeriesPerformanceSearchRow[]).every(row=>!row.source?.borrowOccurrence)).toBe(true);
+    await data({action:'withdraw-approval',resourceRecordId:'positive',approvalScope:scope,performanceUsage:'example'});
+    const withdrawn=await inspect();
+    expect(withdrawn).toMatchObject({status:'linked',evidence:[{status:'withdrawn'}, {status:'verified'}]});
+    expect(JSON.stringify(withdrawn)).not.toContain('positive的独立原理由');
+    const alternate=await data({...pick,positiveId:'alternate',action:'preview-method-evidence'});
+    expect(alternate).toMatchObject({status:'review-ready',previous:['positive','counter']});
+    expect(await data({...confirm,positiveId:'alternate',expectedToken:alternate.token as string})).toMatchObject({status:'linked'});
+    await data({action:'withdraw-approval',resourceRecordId:'old',approvalScope:scope,performanceUsage:'example'});
+    expect(await inspect()).toMatchObject({status:'linked',text:'保留揭晓停顿'});
+    const removal=await data({action:'preview-performance-removal',resourceRecordId:'old'});
+    await data({action:'clear-performance-history',resourceRecordId:'old',expectedHistoryHash:removal.historyHash as string});
+    expect(await send({...base,action:'inspect-method-evidence'})).toMatchObject({ok:false});
+    expect(await data({action:'query',episodeId:'target',recommendResources:true})).toMatchObject({retainedMethods:[]});
+    expect((await readFile(continuity,'utf8')).includes(method.methodRef)).toBe(false);
+    for(const stage of stages.slice(1))expect(await readFile(path.join(stage.root,'project.json'))).toEqual(stage.bytes);
+    expect(await readFile(path.join(folder,'missing-old.pandastage','project.json'))).toEqual(stages[0]!.bytes);
+  }finally{await rm(folder,{recursive:true,force:true});}
+});

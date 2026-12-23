@@ -22,8 +22,8 @@ import { lastValidFrameTime, snapToFrame } from '../../domain/timeline/frame-gri
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../domain/layer-parent-space';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import {
-  DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
-  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesStyleDecision, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
+  DesktopSeriesCommandSchema, SeriesStyleDecisionSchema, SeriesMethodEvidenceLinkSchema, SeriesVoiceRecordSchema, WorkbenchVoiceAuditionSchema, SeriesBindingSchema, SeriesEpisodeSchema, SeriesEvidenceSchema, SeriesFactContextSchema, SeriesResourceSchema,
+  type DesktopSeriesCommand, type SeriesPerformanceHandoffRef, type SeriesPerformanceSearchRow, type SeriesRetainedMethod, type SeriesMethodEvidenceLink, type SeriesStyleDecision, type SeriesStyleSuggestion, type WorkbenchPerformanceScope,
 } from '../../shared/desktop-automation-series-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 import { PathService } from '../services/PathService';
@@ -61,6 +61,7 @@ const SeriesStoreSchema = z.strictObject({
     facts: z.array(FactSchema), resources: z.array(SeriesResourceSchema).default([]), voices: z.array(SeriesVoiceRecordSchema).max(100).default([]),
     assemblies: z.array(SeriesAssemblyRecordSchema).max(128).optional(),
     styleDecisions: z.array(SeriesStyleDecisionSchema).max(128).optional(),
+    methodEvidenceLinks: z.array(SeriesMethodEvidenceLinkSchema).max(128).optional(),
     styleRejections: z.array(z.strictObject({
       key: z.string().regex(/^[0-9a-f]{64}$/u), witnesses: z.array(z.string().regex(/^[0-9a-f]{64}$/u)),
     })).optional(),
@@ -382,6 +383,13 @@ function retainablePerformanceNote(approval: Approval): string | undefined {
   return approval.retainMethodText && approval.note && approval.performance?.usage === 'example' &&
     approval.performance.styleChoice?.motive !== 'constraint' ? approval.note : undefined;
 }
+function retainedMethodRows(resource: Resource) {
+  return [...approvalsOf(resource), ...(resource.approvalHistory ?? []).filter(row => row.outcome !== 'superseded').reverse()]
+    .flatMap(row => {
+      const text = retainablePerformanceNote(row);
+      return text && row.performance ? [{ row, text, methodRef: fingerprint([resource.id, row.scope, text]) }] : [];
+    });
+}
 function samePerformance(left: Resource['selection'], right: Resource['selection']) {
   return left?.shotId === right?.shotId && left?.layerId === right?.layerId && left?.eventId === right?.eventId &&
     left?.startMs === right?.startMs && left?.endMs === right?.endMs;
@@ -683,11 +691,12 @@ export function createDesktopAutomationSeries(options: {
         return reject('当前工程未绑定到所选分集。');
       }
       const styleDecision = command.action === 'decide-style-suggestion' || command.action === 'withdraw-style-decision';
-      const forTarget = styleDecision || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
-      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision) &&
+      const methodEvidence = command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence';
+      const forTarget = styleDecision || methodEvidence || command.action === 'query' || command.action === 'exclude-resource' || command.action === 'reject-style-suggestion';
+      const currentScope = ((command.action === 'query' || command.action === 'reject-style-suggestion' || styleDecision || methodEvidence) &&
         command.episodeId === activeEpisode.episodeId) ||
         (command.action === 'exclude-resource' && command.scope.kind === 'work' && command.scope.episodeId === activeEpisode.episodeId);
-      if (styleDecision && editor?.dirty) return reject('请先保存当前工程，再决定风格建议。');
+      if ((styleDecision || methodEvidence && command.action !== 'inspect-method-evidence') && editor?.dirty) return reject('请先保存当前工程，再决定风格建议。');
       if (forTarget && !currentScope) return reject('只能读取或更改本集推荐范围。');
       if (isVoiceOperation(command)) {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能从当前工程使用本集声音场记。');
@@ -1003,6 +1012,8 @@ export function createDesktopAutomationSeries(options: {
       } : command);
       return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
     }
+    if (command.action === 'inspect-method-evidence' || command.action === 'preview-method-evidence' || command.action === 'confirm-method-evidence')
+      return methodEvidence(store, series, command, workbench);
     if (command.action === 'withdraw-style-decision') {
       const decision = series.styleDecisions?.find(row => row.key === command.decisionKey &&
         row.episodeId === command.episodeId && row.reviewToken === command.expectedReviewToken && fingerprint(row) === command.expectedDispositionHash);
@@ -2195,7 +2206,7 @@ export function createDesktopAutomationSeries(options: {
           }
           remember(resource, episode);
           retainedMethods.push({ resourceRecordId: resource.id, sourceEpisodeId: resource.episodeId, scope: row.scope,
-            text, sourceEvidence });
+            text, sourceEvidence, ...(command.includeMethodReferences && { methodRef: methodKey }) });
         }
       }
     }
@@ -2527,8 +2538,90 @@ export function createDesktopAutomationSeries(options: {
     return ok({ binding: moved, impact, affectsSavedProjects: false });
   }
 
+  async function methodEvidence(store: Store, series: Series, command: Extract<DesktopSeriesCommand,
+    { action: 'inspect-method-evidence' | 'preview-method-evidence' | 'confirm-method-evidence' }>, workbench?: WorkbenchPerformanceScope) {
+    const resource = series.resources.find(row => row.id === command.resourceRecordId);
+    const target = series.episodes.find(row => row.episodeId === command.episodeId);
+    const context = { name: command.name, seriesId: series.id, action: 'query' as const, episodeId: command.episodeId,
+      recommendationStyle: command.recommendationStyle };
+    const method = resource && retainedMethodRows(resource).find(row => row.methodRef === command.methodRef && matchesRecommendationScope(row.row.scope, context));
+    if (!resource || !method || !target) return reject('文字手法或原认可范围已不可用。');
+    const targetSaved = await pinnedPerformanceEpisode(target);
+    if (targetSaved.status !== 'verified') return reject('接收分集已不可核对。');
+    const prior = series.methodEvidenceLinks?.find(row => row.methodRef === method.methodRef && row.resourceRecordId === resource.id);
+    type Proof = { episode: Episode; root: string; version: string; dependencies: Project['assets'] };
+    type Ref = SeriesMethodEvidenceLink['positive'];
+    type Usage = 'example' | 'counterexample';
+    async function check(id: string, usage: Usage, expected?: Ref) {
+      const record = series.resources.find(row => row.id === id);
+      const owner = record && series.episodes.find(row => row.episodeId === record.episodeId);
+      const base = { resourceRecordId: id, usage };
+      const invalid = (status: string) => ({ ...base, status });
+      if (!record || !owner || record.id === resource!.id || record.kind !== 'character-action') return { view: invalid('unavailable') };
+      if (record.recommendationExclusions?.some(scope => matchesRecommendationScope(scope, context))) return { view: invalid('excluded') };
+      const choices = approvalsOf(record).filter(row => sameScope(row.scope, method!.row.scope) && row.performance?.usage === usage &&
+        row.performanceHash && row.performance.styleChoice?.motive !== 'constraint');
+      if (choices.length !== 1 || !record.sourcePin) return { view: invalid('withdrawn') };
+      const approved = choices[0]!;
+      const range = approved.performance!;
+      const ref = { resourceRecordId: id, approvalHash: fingerprint([record.sourcePin, approvalContent(approved)]) };
+      if (expected && expected.approvalHash !== ref.approvalHash) return { view: invalid('stale') };
+      const source = await pinnedPerformanceEpisode(owner);
+      if (source.status !== 'verified') return { view: invalid(source.status) };
+      const dependencies = new Set<string>();
+      if (resourceEvidence(source.project, record).status !== 'verified' || performanceEvidence(source.project, record, range, dependencies) !== approved.performanceHash)
+        return { view: invalid('stale') };
+      const assets = source.project.assets.filter(asset => dependencies.has(asset.id));
+      if (assets.length !== dependencies.size || assets.some(asset => !asset.sha256)) return { view: invalid('unverified-media') };
+      const media: GenesisAssetHealth[] = [];
+      for (const asset of assets) media.push(await inspectGenesisAsset(source.root, asset));
+      if (media.some(value => value !== 'ready')) return { view: invalid(media.includes('missing') ? 'missing-media' : media.includes('damaged') ? 'damaged-media' : 'unverified-media') };
+      const proof: Proof = { episode: owner, root: source.root, version: source.version, dependencies: assets };
+      return { ref, proof, occurrence: fingerprint([owner.episodeId, range.shotId, range.layerId, range.eventId]),
+        view: { ...base, status: 'verified', sourceEpisodeId: owner.episodeId, episodeLabel: owner.label,
+          shotId: range.shotId, layerId: range.layerId, eventId: range.eventId, startMs: range.startMs, endMs: range.endMs,
+          reason: approved.note, reasonAuthor: range.reasonAuthor, conditions: range.conditions, scope: approved.scope } };
+    }
+    const checkCurrent = async (proofs: Proof[]) => {
+      for (const proof of proofs) for (const asset of proof.dependencies)
+        if (await inspectGenesisAsset(proof.root, asset) !== 'ready') return false;
+      const versions = await Promise.all([...proofs, { episode: target, root: targetSaved.root, version: targetSaved.version, dependencies: [] }].map(async proof =>
+        await realpath(proof.episode.projectRoot).catch(() => undefined) === proof.root && await projectFileVersion(proof.root).catch(() => undefined) === proof.version));
+      const live = workbench && matchedEditor(workbench);
+      return versions.every(Boolean) && (!workbench || !!live && !live.dirty);
+    };
+    if (command.action === 'inspect-method-evidence') {
+      if (!prior) return ok({ status: 'unlinked', methodRef: method.methodRef, text: method.text });
+      const pair = await Promise.all([check(prior.positive.resourceRecordId, 'example', prior.positive), check(prior.counterexample.resourceRecordId, 'counterexample', prior.counterexample)]);
+      const proofs = pair.flatMap(row => row.proof ? [row.proof] : []);
+      if (!await checkCurrent(proofs)) return reject('来源或当前分集在读取期间变化，请重新核对。');
+      return ok({ status: 'linked', methodRef: method.methodRef, text: method.text, confirmedBy: prior.confirmedBy, evidence: pair.map(row => row.view) });
+    }
+    if (command.positiveId === command.counterexampleId) return reject('正反例必须是两个独立原生出场。');
+    const [positive, counter] = await Promise.all([check(command.positiveId, 'example'), check(command.counterexampleId, 'counterexample')]);
+    if (!positive.ref || !counter.ref || !positive.proof || !counter.proof || positive.occurrence === counter.occurrence)
+      return ok({ status: 'blocked', methodRef: method.methodRef, text: method.text, evidence: [positive.view, counter.view] });
+    const proofs = [positive.proof, counter.proof];
+    if (!await checkCurrent(proofs)) return reject('来源或当前分集已变化，请重新核对。');
+    const token = fingerprint([series.id, target.episodeId, targetSaved.version, method.methodRef, prior ?? null,
+      positive.ref, counter.ref, ...proofs.map(proof => [proof.episode.episodeId, proof.root, proof.version])]);
+    if (command.action === 'preview-method-evidence') return ok({ status: 'review-ready', token, methodRef: method.methodRef, text: method.text,
+      previous: prior ? [prior.positive.resourceRecordId, prior.counterexample.resourceRecordId] : [], evidence: [positive.view, counter.view] });
+    if (command.expectedToken !== token || !prior && (series.methodEvidenceLinks?.length ?? 0) >= 128)
+      return reject('证据或原关联已变化，或关联容量已满，请重新核对。');
+    const link = SeriesMethodEvidenceLinkSchema.parse({ methodRef: method.methodRef, resourceRecordId: resource.id,
+      positive: positive.ref, counterexample: counter.ref, confirmedBy: command.director });
+    series.methodEvidenceLinks = [...(series.methodEvidenceLinks ?? []).filter(row => row !== prior), link];
+    await save(store, workbench, async () => { if (!await checkCurrent(proofs)) throw Error('例片或当前编辑器已变化。'); });
+    return ok({ status: 'linked', methodRef: method.methodRef, text: method.text, evidence: [positive.view, counter.view], affectsSavedProjects: false });
+  }
+
   async function save(store: Store, workbench?: WorkbenchPerformanceScope, beforePublish?: () => void | Promise<void>): Promise<void> {
     if (workbench && !matchedEditor(workbench)) throw new Error('The active editor scope changed before the continuity update.');
+    for (const series of store.series) if (series.methodEvidenceLinks) series.methodEvidenceLinks = series.methodEvidenceLinks.filter(link => {
+      const owner = series.resources.find(row => row.id === link.resourceRecordId);
+      return owner && retainedMethodRows(owner).some(row => row.methodRef === link.methodRef);
+    });
     await writeDurableJsonFile(store, {
       targetPath: filename, temporaryPath: path.join(options.userData, `.continuity-${randomUUID()}.tmp`),
       maxBytes: MAX_STORE_BYTES, label: 'Series continuity', afterSync: beforePublish,
