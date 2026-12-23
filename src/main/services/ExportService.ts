@@ -8,7 +8,7 @@ import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
-import { countExportCapture, summarizeExportDeliveryTiming, type ExportCaptureWork, type ExportDeliveryTiming, type ExportReuseEstimate, type RasterDecision, type RasterDecisions, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
+import { countExportCapture, summarizeExportDeliveryTiming, type ExportCaptureWork, type ExportDeliveryTiming, type ExportReuseEstimate, type RasterDecision, type RasterDecisions, type ExportSegmentEvidence, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
@@ -17,7 +17,7 @@ import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheck
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planMixedMp4Segments, planShotSegments,
-  runIndependentMp4, segmentSchedule, supportsIndependentMp4,
+  runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof,
 } from './export-independent-mp4';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
 import { ExportVisualCache, prepareFrozenVisualReuse } from './export-still-shot';
@@ -200,6 +200,7 @@ export interface ExportJobRecord {
     encodedSegmentsReused?: number;
     segmentRedrawReasons?: SegmentRedrawReasons;
     segmentRecoveryRanges?: SegmentRecoveryRange[];
+    segmentEvidence?: ExportSegmentEvidence;
     repeatedSegmentFrames: number;
     encoderInputFrames: number;
     encoderInputBytes: number;
@@ -221,6 +222,7 @@ interface FrameExportMetrics {
   encodedSegmentsReused?: number;
   segmentRedrawReasons?: SegmentRedrawReasons;
   segmentRecoveryRanges?: SegmentRecoveryRange[];
+  segmentEvidence?: ExportSegmentEvidence;
   encodedFramesReused?: number;
   repeatedSegmentFrames?: number;
   timing?: {
@@ -335,7 +337,8 @@ export class ExportService {
   private rangeFrames?: ExportVisualCache;
   private rangeIdle?: NodeJS.Timeout;
   private previousMp4?: PublishedMp4 & { expiresAt: number };
-  private readonly verifiedSegments = new Map<string, string>();
+  private readonly verifiedSegments = new Map<string, SegmentDecoderProof>();
+  private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
   private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
 
@@ -2104,6 +2107,7 @@ export class ExportService {
             const result = await runIndependentMp4({
               drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
               verifiedSegments: this.verifiedSegments,
+              ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
               profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw: shotPayload === 'rgba', rgb24 },
@@ -2121,6 +2125,10 @@ export class ExportService {
             const names = new Map(shots.map(shot => [shot.id, shot.name]));
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
               encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames,
+              segmentEvidence: { ...result.segmentEvidence, segments: result.segmentEvidence.segments.map(row => {
+                const shotName = row.shotId && names.get(row.shotId);
+                return shotName ? { ...row, shotName } : row;
+              }) },
               segmentRedrawReasons: result.segmentRedrawReasons, segmentRecoveryRanges: result.segmentRecoveryRanges.map(range => {
                 const shotName = range.shotId && names.get(range.shotId);
                 return shotName ? { ...range, shotName } : range;
@@ -2386,12 +2394,16 @@ export class ExportService {
       this.rememberRange(restoredVideo ? rangeFrames : segmented ? visualReuse?.rangeFrames() : undefined);
       const elapsedMs = Math.round(performance.now() - startedAt);
       const route = restoredEdition ? 'edition' : restoredVideo ? 'track' : segmented ? 'segments' : pipe ? 'pipe' : 'sequence';
+      const rawProbe = probe.raw as { streams?: Array<{ codec_type?: unknown; bit_rate?: unknown }> } | null | undefined;
+      const outputRate = Number(Array.isArray(rawProbe?.streams) ? rawProbe.streams.find(stream => stream?.codec_type === 'video')?.bit_rate : undefined) / 1000;
       record.exportStats = {
         ...(audioMixPlan && { soundtrack: reusedSoundtrack ? 'reused' as const : 'mixed' as const }),
         avMux: restoredEdition ? 'unchanged-edition' : audioMixPlan ? 'performed' : 'not-needed',
         ...(render.encodedSegmentsReused !== undefined && { encodedSegmentsReused: render.encodedSegmentsReused }),
         ...(render.segmentRedrawReasons && { segmentRedrawReasons: render.segmentRedrawReasons }),
         ...(render.segmentRecoveryRanges && { segmentRecoveryRanges: render.segmentRecoveryRanges }),
+        ...(render.segmentEvidence && { segmentEvidence: { ...render.segmentEvidence,
+          ...(Number.isFinite(outputRate) && outputRate > 0 && { outputAverageVideoBitrateKbps: outputRate }) } }),
         elapsedMs, intervals, publishedMs,
         deliveryTiming: summarizeExportDeliveryTiming(input.candidate.preparationTiming, publishedAt, new Date().toISOString()),
         ...(render.captureWork ? { captureWork: render.captureWork } : renderedFrames === 0 ? { captureWork: { acceptedCaptures: 0, stages: {} } } : {}), route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
@@ -2403,6 +2415,9 @@ export class ExportService {
         encodedReuseFrames: restoredVideo ? record.totalFrames : render.encodedFramesReused ?? 0,
         repeatedSegmentFrames: render.repeatedSegmentFrames ?? 0,
       };
+      if (record.exportStats.segmentEvidence && route === 'segments') {
+        this.previousSegmentReceipt = { owner, evidence: structuredClone(record.exportStats.segmentEvidence) };
+      }
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({
         jobId: active.jobId, attemptId: record.attemptId, snapshotId: record.snapshotId,
         framePayload: rgbaAttemptId ? 'rgba8' : 'png', hardwareEncoder: rgbaAttemptId ? h264Encoder : undefined,
@@ -3291,6 +3306,8 @@ export class ExportService {
         ...(record.exportStats.frameWork && { frameWork: record.exportStats.frameWork }),
         stageIntervals: record.exportStats.intervals,
       }),
+      ...(record.status === 'completed' && record.exportStats?.segmentEvidence
+        ? { segmentEvidence: record.exportStats.segmentEvidence } : {}),
       ...(record.status === 'completed' && record.exportStats?.segmentRecoveryRanges
         ? { segmentRecoveryRanges: record.exportStats.segmentRecoveryRanges } : {}),
       ...(record.status === 'completed' && record.deliveryWarnings?.length

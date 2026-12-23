@@ -239,10 +239,13 @@ it('persists actual segment recovery reasons through the formal queue receipt af
     { shotId: 'b', shotName: '中景', fromFrame: 12, endFrameExclusive: 60, outcome: 'reused' as const, source: 'retained' as const },
     { shotId: 'c', shotName: '结尾', fromFrame: 60, endFrameExclusive: 72, outcome: 'encoded' as const, reason: 'no-indexed-match' as const },
   ];
+  const segmentEvidence = { targetVideoBitrateKbps: 6500, outputAverageVideoBitrateKbps: 6200, segmentByteLimit: 2097152,
+    segments: [{ fromFrame: 0, endFrameExclusive: 12, estimated: 'retained' as const, outcome: 'encoded' as const,
+      redrawReason: 'checkpoint-unavailable' as const, retention: 'retained-written' as const, cacheIdentity: 'key', bytes: 1530 }] };
   q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames: 24, discardedCaptures: 0, visualReuseFrames: 0,
     checkpointFrames: 0, encodedReuseFrames: 48, encodedSegmentsReused: 2, repeatedSegmentFrames: 0,
     encoderInputFrames: 24, encoderInputBytes: 1024, route: 'segments', avMux: 'performed', checkpoint: 'track-only', fallbacks: [],
-    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges });
+    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges, segmentEvidence });
   await q.submit(request);
   await tick();
   q.finish();
@@ -250,7 +253,7 @@ it('persists actual segment recovery reasons through the formal queue receipt af
   await q.reopen();
   expect((await q.page()).items[0]).toMatchObject({ state: 'completed', stats: {
     encodedReuseFrames: 48, encoderInputFrames: 24,
-    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges,
+    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges, segmentEvidence,
   } });
 });
 

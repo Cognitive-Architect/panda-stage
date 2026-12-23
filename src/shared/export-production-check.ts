@@ -86,6 +86,40 @@ const SegmentRecoveryRangeSchema = z.discriminatedUnion('outcome', [
 export const SegmentRecoveryRangesSchema = z.array(SegmentRecoveryRangeSchema).min(1).max(MAX_EXPORT_SEGMENT_COUNT);
 export type SegmentRecoveryRange = z.infer<typeof SegmentRecoveryRangeSchema>;
 
+const SegmentRetentionSchema = z.enum(['retained-read', 'retained-written', 'same-job-only', 'slot-budget', 'write-budget',
+  'size-limit', 'cache-unavailable', 'write-failed', 'not-eligible']);
+const SegmentHistoryDifferenceSchema = z.enum(['output-specification', 'camera-declaration', 'output-cut-position',
+  'segment-boundary-clock', 'boundary-drawing', 'previous-not-retained', 'previous-retained-not-indexed']);
+const SegmentComparisonBasisSchema = z.strictObject({
+  shotId: z.uuid(), localStartMs: z.number().nonnegative(), sourceShotStartMs: z.number().nonnegative(), cameraKey: z.string().regex(/^[a-f0-9]{64}$/u),
+  clockKey: z.string().regex(/^[a-f0-9]{64}$/u), boundaryDrawingKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+});
+const SegmentEvidenceRowSchema = SegmentRangeBase.extend({
+  estimated: z.enum(['retained', 'same-job', 'no-indexed-match', 'slot-budget', 'unverified-mixed-media']),
+  outcome: z.enum(['encoded', 'retained', 'same-job']),
+  redrawReason: SegmentRedrawReasonSchema.optional(),
+  cacheIdentity: z.string().max(128), readCacheIdentity: z.string().max(128).optional(),
+  bytes: Count.positive().optional(),
+  averageVideoBitrateKbps: z.number().positive().optional(),
+  retention: SegmentRetentionSchema,
+  legacyMigration: z.enum(['write-budget', 'written', 'write-failed']).optional(),
+  comparisonBasis: SegmentComparisonBasisSchema.optional(),
+  history: z.strictObject({ previousCacheIdentity: z.string().max(128), previousRetention: SegmentRetentionSchema,
+    previousFromFrame: Count, previousEndFrameExclusive: Count,
+    differences: z.array(SegmentHistoryDifferenceSchema).max(7),
+    previousTargetVideoBitrateKbps: z.number().int().positive().optional(),
+  }).optional(),
+}).refine(row => row.endFrameExclusive > row.fromFrame);
+export const ExportSegmentEvidenceSchema = z.strictObject({
+  targetVideoBitrateKbps: z.number().int().positive().optional(),
+  outputAverageVideoBitrateKbps: z.number().positive().optional(),
+  segmentByteLimit: Count.positive(),
+  profileKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  segments: z.array(SegmentEvidenceRowSchema).min(1).max(MAX_EXPORT_SEGMENT_COUNT),
+});
+export type ExportSegmentEvidence = z.infer<typeof ExportSegmentEvidenceSchema>;
+export type SegmentEvidenceRow = z.infer<typeof SegmentEvidenceRowSchema>;
+
 
 export const ProductionCheckSchema = z.strictObject({
   shots: Count, assets: Count, audioAssets: Count, captions: Count,

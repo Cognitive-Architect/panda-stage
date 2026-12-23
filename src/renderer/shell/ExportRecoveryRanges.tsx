@@ -1,4 +1,4 @@
-import type { ExportCaptureWork, ExportDeliveryTiming, ExportFrameWork, RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
+import type { ExportSegmentEvidence, ExportCaptureWork, ExportDeliveryTiming, ExportFrameWork, RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
 
 export const segmentRedrawLabels: Record<string, string> = {
   'no-indexed-match': '没有匹配的留存片段', 'unverified-mixed-media': '混合媒体片段未证明可复用', 'slot-budget': '缓存额度不足',
@@ -19,12 +19,38 @@ export function SegmentRecoveryRangeList({ ranges }: { ranges: SegmentRecoveryRa
   </li>)}</ul>;
 }
 
-export function ExportRecoveryRanges({ ranges }: { ranges: SegmentRecoveryRange[] }) {
+const segmentRetentionLabels: Record<string, string> = {
+  'retained-read': '已读取留存', 'retained-written': '本次留存成功', 'same-job-only': '本次相同片段，不另占槽',
+  'slot-budget': '没有持久槽', 'write-budget': '写入预算不足', 'size-limit': '片段超出字节上限',
+  'cache-unavailable': '缓存目录不可用', 'write-failed': '留存写入失败', 'not-eligible': '未证明可留存',
+};
+const segmentDifferenceLabels: Record<string, string> = {
+  'output-specification': '输出编码或画幅规格变化', 'camera-declaration': '运镜声明变化', 'output-cut-position': '输出或源剪辑时钟位置变化',
+  'segment-boundary-clock': '片段边界时间槽变化', 'boundary-drawing': '边界画格求值依据变化',
+  'previous-not-retained': '前次已知未留存', 'previous-retained-not-indexed': '前次已留存，本次未找到索引',
+};
+export function SegmentEvidenceList({ evidence }: { evidence: ExportSegmentEvidence }) {
+  const target = evidence.targetVideoBitrateKbps === undefined ? '自动质量' : evidence.targetVideoBitrateKbps + ' kbps';
+  return <><p>编码目标：{target} · 成片探测视频流均值：{evidence.outputAverageVideoBitrateKbps?.toFixed(1) ?? '未知'} {evidence.outputAverageVideoBitrateKbps !== undefined && 'kbps'}</p>
+    <ul>{evidence.segments.map(row => <li key={row.fromFrame}>
+      {row.shotName ?? '输出区间'} · {exportFrameRange(row.fromFrame, row.endFrameExclusive)} ·
+      {' '}{row.estimated === 'retained' ? '预计复用留存' : row.estimated === 'same-job' ? '预计本次复用' : segmentRedrawLabels[row.estimated]} ·
+      {' '}{row.outcome === 'encoded' ? '实编：' + segmentRedrawLabels[row.redrawReason ?? 'no-indexed-match'] : row.outcome === 'retained' ? '实际读取复用' : '实际本次复用'} ·
+      {' '}{row.bytes?.toLocaleString() ?? '未知'} 字节 · 视频流均值 {row.averageVideoBitrateKbps?.toFixed(1) ?? '未知'} {row.averageVideoBitrateKbps !== undefined && 'kbps'} · {segmentRetentionLabels[row.retention]}
+      {row.legacyMigration && ' · 旧键迁移：' + ({ written: '成功', 'write-budget': '写入预算不足', 'write-failed': '写入失败' }[row.legacyMigration])}
+      {row.history && row.history.differences.length > 0 && <div>同范围前次实际回执：{row.history.differences.map(reason => segmentDifferenceLabels[reason]).join('、')}
+        {row.history.previousTargetVideoBitrateKbps !== undefined && row.history.previousTargetVideoBitrateKbps !== evidence.targetVideoBitrateKbps &&
+          '（前次目标 ' + row.history.previousTargetVideoBitrateKbps + ' kbps）'}</div>}
+    </li>)}</ul>
+    <p>前次已完成的同工程、同镜头起始源时刻回执才可提供已知变化，不把变化猜作唯一重算原因；未列出的历史原因仍未知。</p>
+  </>;
+}
+export function ExportRecoveryRanges({ ranges, evidence }: { ranges: SegmentRecoveryRange[]; evidence?: ExportSegmentEvidence }) {
   const reused = ranges.reduce((count, range) => count + (range.outcome === 'reused' ? range.endFrameExclusive - range.fromFrame : 0), 0);
   const encoded = ranges.reduce((count, range) => count + (range.outcome === 'encoded' ? range.endFrameExclusive - range.fromFrame : 0), 0);
   return <details className="export-task-message">
     <summary>实际复用 {reused.toLocaleString()} 帧 · 补编码 {encoded.toLocaleString()} 帧</summary>
-    <SegmentRecoveryRangeList ranges={ranges} />
+    {evidence ? <SegmentEvidenceList evidence={evidence} /> : <SegmentRecoveryRangeList ranges={ranges} />}
   </details>;
 }
 

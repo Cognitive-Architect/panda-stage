@@ -7,7 +7,7 @@ import { ExportOutputConfigurationSchema } from './export-output-profile';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { DeliveryCopySchema, DeliveryFormatSchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
-import { ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
+import { ExportSegmentEvidenceSchema, ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
 import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
@@ -62,7 +62,7 @@ export const QueueItemSchema = z.strictObject({
     visualReuseFrames: z.number().int().nonnegative().optional(),
     rasterDecisions: RasterDecisionsSchema.optional(), checkpointFrames: z.number().int().nonnegative().optional(),
     encodedSegmentsReused: z.number().int().nonnegative().optional(), segmentRedrawReasons: SegmentRedrawReasonsSchema.optional(),
-    segmentRecoveryRanges: SegmentRecoveryRangesSchema.optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
+    segmentEvidence: ExportSegmentEvidenceSchema.optional(), segmentRecoveryRanges: SegmentRecoveryRangesSchema.optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),
     discardedCaptures: z.number().int().nonnegative().optional(), encoderInputBytes: z.number().nonnegative().optional(),
     soundtrack: z.enum(['reused', 'mixed']).optional(),
     avMux: z.enum(['performed', 'unchanged-edition', 'not-needed']).optional(),

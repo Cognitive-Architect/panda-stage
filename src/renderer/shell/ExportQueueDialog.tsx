@@ -1,6 +1,6 @@
 import type { ActorDeliverySegment } from '../../shared/actor-delivery';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
-import { ExportTimingDetails, RasterDecisionList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
+import { ExportTimingDetails, RasterDecisionList, SegmentEvidenceList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
@@ -58,7 +58,7 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
     <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
     <div>复用已编码画面 {stats.encodedReuseFrames} 帧
       {stats.encodedSegmentsReused !== undefined && ` · 复用独立片段 ${stats.encodedSegmentsReused} 段`}</div>
-    {stats.segmentRecoveryRanges?.length ? <SegmentRecoveryRangeList ranges={stats.segmentRecoveryRanges} /> :
+    {stats.segmentEvidence ? <SegmentEvidenceList evidence={stats.segmentEvidence} /> : stats.segmentRecoveryRanges?.length ? <SegmentRecoveryRangeList ranges={stats.segmentRecoveryRanges} /> :
       !!Object.keys(stats.segmentRedrawReasons ?? {}).length && <ul>{
       Object.entries(stats.segmentRedrawReasons ?? {}).map(([reason, frames]) =>
         <li key={reason}>{segmentRedrawLabels[reason]} · 补编码 {frames} 帧</li>)

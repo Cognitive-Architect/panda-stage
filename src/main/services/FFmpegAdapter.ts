@@ -1838,6 +1838,7 @@ export class FFmpegAdapter {
   async inspectIndependentMp4(file: string, expected: {
     fps: number; width: number; height: number; frameCount: number; keyFrames: readonly number[];
     reordered?: boolean;
+    observeVideoBitrateKbps?: (kbps: number) => void;
   }, signal: AbortSignal): Promise<string> {
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
     const single = expected.keyFrames.length === 1;
@@ -1845,7 +1846,7 @@ export class FFmpegAdapter {
     // stream header. Keep long tracks on the bounded compact CSV path.
     const inlinePackets = single || expected.frameCount <= 512;
     const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
-      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range' +
+      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range,bit_rate' +
         (inlinePackets ? ':packet=pts,dts,duration,flags' : ''),
       '-of', 'json', file], { signal });
     signal.throwIfAborted();
@@ -1900,8 +1901,11 @@ export class FFmpegAdapter {
         throw new Error('Independent video segment did not begin with a verified H.264 IDR.');
       }
     }
+    const rate = Number(row.bit_rate) / 1000;
+    if (Number.isFinite(rate) && rate > 0) expected.observeVideoBitrateKbps?.(rate);
     const signature = { ...row };
     delete signature.duration_ts;
+    delete signature.bit_rate;
     return JSON.stringify(Object.entries(signature).sort(([left], [right]) => left.localeCompare(right)));
   }
 

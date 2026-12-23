@@ -96,8 +96,8 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
         const changedTexture = shot?.id === shots[1]!.id && loaded.media.some(item => item.assetId === exclusiveId &&
           !Buffer.from(item.bytes).equals(Buffer.from(keyImage)));
         return { ...request, width, height, pngBytes: pixelFrame(target === 'tail' ? shots.findIndex(row => row.id === shot?.id) * 48 : request.frameIndex,
-          (shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) ||
-          (shot?.id === shots[2]!.id && (shot.layers[1]!.x !== shots[2]!.layers[1]!.x || shot.dialogues.some(line => !line.subtitleHidden)))) };
+          Boolean((shot?.id === shots[1]!.id && shot.layers[1]!.x === changedX && !changedTexture) ||
+          (shot?.id === shots[2]!.id && (shot.layers[1]!.x !== shots[2]!.layers[1]!.x || shot.dialogues.some(line => !line.subtitleHidden)))) !== Boolean(shot?.camera?.keys.length)) };
       },
       cancelJob: () => true,
     };
@@ -249,10 +249,25 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
     expect(fallback.result.probe).toMatchObject({ hasAudio: true, frameCount: 108, fps });
     rejectedJoin = false;
     if (videoBitrateKbps !== undefined) {
-      const otherRate = await deliver('different-bitrate', edited, false, 5000);
+      const otherRate = await deliver('different-bitrate', edited, false, 5000, firstSession);
       expect(otherRate.result.render).toMatchObject({ encodedSegmentsReused: 0, encodedFramesReused: 0 });
       expect(otherRate.captures).toHaveLength(108);
       expect(segmentEncoder.mock.calls.slice(-3).map(([request]) => request.videoBitrateKbps)).toEqual([5000, 5000, 5000]);
+      expect(otherRate.result.exportStats?.segmentEvidence?.segments).toHaveLength(3);
+      for (const row of otherRate.result.exportStats!.segmentEvidence!.segments) expect(row.history).toMatchObject({
+        previousTargetVideoBitrateKbps: 6500, differences: expect.arrayContaining(['output-specification']),
+      });
+      const camera = ProjectSchema.parse({ ...edited, shots: edited.shots.map((shot, i) => i === 1 ? {
+        ...shot, camera: { mode: 'manual', keys: [{ timeMs: 0, centerX: 500, centerY: 250, zoom: 1.3,
+          rotationDeg: 0, interpolationToNext: 'linear' }] },
+      } : shot) });
+      const changedCamera = await deliver('different-camera', camera, false, 5000, firstSession);
+      expect(changedCamera.captures).toEqual(Array.from({ length: 48 }, (_, i) => i + 48));
+      expect(changedCamera.result.exportStats?.segmentEvidence?.segments.filter(row => row.outcome === 'encoded')).toMatchObject([
+        { comparisonBasis: { shotId: shots[1]!.id }, history: { differences: expect.arrayContaining(['camera-declaration']) } },
+      ]);
+      expect(await decoded(changedCamera.outputPath)).not.toEqual(await decoded(otherRate.outputPath));
+
     }
 
   } finally {
@@ -555,7 +570,29 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
     const cold = await deliver('cold', 0, 'reuse');
     expect(cold.estimate).toMatchObject({ status: 'estimated', totalFrames, encoderInputFrames: totalFrames, encodedReuseFrames: 0 });
     expect(cold.result.exportStats, cold.result.diagnostics?.join(' ')).toMatchObject({ route: 'segments', renderedFrames: totalFrames });
+    const initialEvidence = cold.result.exportStats?.segmentEvidence;
+    expect(initialEvidence).toMatchObject({ targetVideoBitrateKbps: 6500,
+      outputAverageVideoBitrateKbps: expect.any(Number), segmentByteLimit: 2097152 });
+    const beforeSlots = (await readSegmentSlots(path.join(root, 'reuse'))).filter(Boolean);
+    for (const row of initialEvidence!.segments) {
+      expect(row.history).toBeUndefined();
+      expect(row).toMatchObject({ outcome: 'encoded', estimated: 'no-indexed-match',
+        retention: 'retained-written', averageVideoBitrateKbps: expect.any(Number) });
+      expect(row.bytes).toBeGreaterThan(0);
+      expect(beforeSlots.find(slot => slot?.key === row.cacheIdentity)?.size).toBe(row.bytes);
+    }
     const changed = await deliver('changed', 90, 'reuse');
+    const changedEvidence = changed.result.exportStats?.segmentEvidence;
+    expect(changedEvidence).toMatchObject({ targetVideoBitrateKbps: 6500, outputAverageVideoBitrateKbps: expect.any(Number) });
+    expect(changedEvidence!.segments.filter(row => row.outcome === 'encoded')).toMatchObject([
+      { fromFrame: 121, endFrameExclusive: 127, estimated: 'no-indexed-match', redrawReason: 'no-indexed-match',
+        retention: 'retained-written', averageVideoBitrateKbps: expect.any(Number) },
+    ]);
+    for (const row of changedEvidence!.segments.filter(row => row.outcome === 'retained')) {
+      expect(row).toMatchObject({ estimated: 'retained', retention: 'retained-read' });
+      expect(initialEvidence!.segments.find(prior => prior.cacheIdentity === row.cacheIdentity)?.bytes).toBe(row.bytes);
+      expect(initialEvidence!.segments.find(prior => prior.cacheIdentity === row.cacheIdentity)?.averageVideoBitrateKbps).toBe(row.averageVideoBitrateKbps);
+    }
     expect(changed.estimate).toMatchObject({ status: 'estimated', encoderInputFrames: 6, encodedReuseFrames: totalFrames - 6,
       ranges: [{ shotId: secondId, fromFrame: 121, endFrameExclusive: 127, reason: 'no-indexed-match' }] });
     expect(changed.captures).toEqual([121, 122, 123, 124, 125, 126]);

@@ -131,6 +131,7 @@ export function applyExportJobUpdate(
     issues: completionIssues.length ? completionIssues : current.issues,
     ...(update.status === 'completed' && update.rasterDecisions ? { rasterDecisions: update.rasterDecisions } : {}),
     ...(update.status === 'completed' && { captureWork: update.captureWork, deliveryTiming: update.deliveryTiming, frameWork: update.frameWork, stageIntervals: update.stageIntervals }),
+    ...(update.status === 'completed' && update.segmentEvidence ? { segmentEvidence: update.segmentEvidence } : {}),
     ...(update.status === 'completed' && update.segmentRecoveryRanges ? { segmentRecoveryRanges: update.segmentRecoveryRanges } : {}),
     ...(update.status === 'failed' && update.recoveryPath ? { recoveryPath: update.recoveryPath } : {}),
     message:

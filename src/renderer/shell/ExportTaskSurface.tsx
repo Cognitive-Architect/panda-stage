@@ -37,6 +37,7 @@ export interface ExportTaskState {
   status: ExportTaskStatus;
   drawing?: ExportJobUpdate['drawing'];
   segmentRecoveryRanges?: ExportJobUpdate['segmentRecoveryRanges'];
+  segmentEvidence?: ExportJobUpdate['segmentEvidence'];
   rasterDecisions?: ExportJobUpdate['rasterDecisions'];
   captureWork?: ExportJobUpdate['captureWork'];
   deliveryTiming?: ExportJobUpdate['deliveryTiming'];
@@ -301,7 +302,7 @@ export function ExportTaskSurface({
         ) : null}
 
         {report && <ProductionSummary report={report} />}
-        {isCompleted && !!task.segmentRecoveryRanges?.length && <ExportRecoveryRanges ranges={task.segmentRecoveryRanges} />}
+        {isCompleted && !!task.segmentRecoveryRanges?.length && <ExportRecoveryRanges ranges={task.segmentRecoveryRanges} evidence={task.segmentEvidence} />}
         {isCompleted && task.rasterDecisions && <details className="export-task-message"><summary>画格复用与重绘原因</summary><RasterDecisionList decisions={task.rasterDecisions} /></details>}
         {isCompleted && (task.captureWork || task.deliveryTiming || task.frameWork || task.stageIntervals) && <details className="export-task-message"><summary>本次出片耗时</summary>
           <ExportTimingDetails captureWork={task.captureWork} deliveryTiming={task.deliveryTiming} frameWork={task.frameWork} intervals={task.stageIntervals} /></details>}
