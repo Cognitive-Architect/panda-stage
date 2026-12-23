@@ -41,7 +41,8 @@ const ObservationReceipt = z.object({
   methodTrial: z.literal('preview-only').optional(),
   priorityFrames: z.array(z.int().nonnegative()).optional(),
   priorityFramesReady: z.boolean().optional(),
-  flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']) }).optional(),
+  flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']),
+    reason: z.enum(['no-equivalent-frames', 'original-media-not-verified', 'renderer-epoch-not-verified']).optional() }).optional(),
   sheetError: z.string().optional(),
   editorialReview: EditorialReviewClueSchema.optional(),
   editorialSupport: EditorialRangeSupportSchema.optional(),
@@ -576,7 +577,7 @@ export function RehearsalObservationControls({
   }
 
   function retry() {
-    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.editorialSequenceId || acceptedAction.continuous.flatMotionReuse ||
+    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.editorialSequenceId ||
         acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
@@ -682,7 +683,7 @@ export function RehearsalObservationControls({
           : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
-      {receipt && !running && !priorRange?.editorialSequenceId && !priorRange?.flatMotionReuse &&
+      {receipt && !running && !priorRange?.editorialSequenceId &&
         (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
         <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {editorial && <details><summary>跨切对照 · {editorial.label}</summary>
@@ -916,7 +917,10 @@ export function RehearsalObservationControls({
     {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'invalidated' &&
       <p role="status">渲染环境已变化，旧画格不再作为依据。</p>}
     {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'fresh' &&
-      <p role="status">未能核验可沿用的画格，按当前版本重新取帧。</p>}
+      <p role="status">未能核验可沿用的画格，按当前版本尝试重新取帧。
+        {receipt.flatMotionReuse.reason && ({ 'no-equivalent-frames': '没有可证明等价的留存画格。',
+          'original-media-not-verified': '原素材未能重新核验。',
+          'renderer-epoch-not-verified': '渲染器环境已变化或不可核验。' })[receipt.flatMotionReuse.reason]}</p>}
     {!running && receipt?.status === 'completed' && motionEvidence && !motionEvidence.sourceCandidateId &&
       !receipt.candidates.some(row => row.id === motionEvidence.candidateId && row.verifiedMotionFrames) &&
       <p role="status">画格已取，但当前镜头或渲染环境不能留存动作复用依据。</p>}

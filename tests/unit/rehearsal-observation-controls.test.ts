@@ -311,7 +311,17 @@ it('records one candidate and only borrows after refreshing proof for the same r
     }
     expect(host.textContent).toContain('已沿用 8 帧');
     expect(host.textContent).toContain('缺 F38 帧');
-    expect(button('补取缺帧')).toBeUndefined();
+    expect(button('补取缺帧')).toBeDefined();
+    submit.mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt,
+      flatMotionReuse: { status: 'fresh', reason: 'renderer-epoch-not-verified' },
+      candidates: [{ ...b, completedFrames: 19, totalFrames: 19, missing: [] }] } });
+    await act(async () => button('补取缺帧')!.click());
+    const retry = submit.mock.calls[3]![0];
+    expect(retry).toMatchObject({ candidateIds: [b.id], continuous: { retryOf: reuse.jobId,
+      flatMotionReuse: { candidateId: b.id, sourceCandidateId: a.id } } });
+    expect(retry.continuous?.reuseOf).toBeUndefined();
+    expect(host.textContent).toContain('渲染器环境已变化或不可核验');
+    expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action: retry }).success).toBe(true);
     expect(button('连续对照')).toBeDefined();
 
     // The trusted status loses proof (files/renderer changed) after the old
@@ -322,7 +332,7 @@ it('records one candidate and only borrows after refreshing proof for the same r
     preload.invoke.mockResolvedValueOnce({ ok: true, data: { ...sourceReceipt, jobId: old.jobId,
       candidates: [{ ...a, completedFrames: 19, totalFrames: 19, missing: [] }] } });
     await act(async () => button('沿用相同画格')!.click());
-    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit).toHaveBeenCalledTimes(4);
     expect(button('沿用相同画格')).toBeUndefined();
     expect(button('留存此版画格依据')).toBeDefined();
     expect(host.textContent).toContain('旧版画格依据已失效，没有开始取帧');

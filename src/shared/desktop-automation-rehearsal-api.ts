@@ -373,8 +373,8 @@ const ObserveRehearsalActionSchema = z.strictObject({
     !(projectTimeline && editorialSequenceId) &&
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
     (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
-    (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || retryOf || replaceQueuedJobId) &&
-      Boolean(flatMotionReuse.sourceCandidateId) === Boolean(reuseOf)) &&
+    (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || replaceQueuedJobId) &&
+      (Boolean(retryOf) || Boolean(flatMotionReuse.sourceCandidateId) === Boolean(reuseOf))) &&
     endFrame >= startFrame && endFrame - startFrame < (projectTimeline || editorialSequenceId ? MAX_PROJECT_REHEARSAL_FRAMES : 2 * MAX_OBSERVATION_SAMPLES) &&
     (!priorityFrames || (new Set(priorityFrames).size === priorityFrames.length &&
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&

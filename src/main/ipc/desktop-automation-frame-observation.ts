@@ -1535,7 +1535,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     let sameWindow = false;
     const reuseUnchangedShot = continuous?.reuseUnchangedShot;
     const motion = continuous?.flatMotionReuse;
-    const reuseMotion = Boolean(motion?.sourceCandidateId);
+    // A retry is bound to the exact prior target receipt, not to its donor.
+    // Its already borrowed frames carry the same native per-frame keys.
+    const motionRetry = Boolean(motion && continuous?.retryOf);
+    const motionSourceId = motionRetry ? motion?.candidateId : motion?.sourceCandidateId;
+    const reuseMotion = Boolean(motionSourceId);
     const verifiedFlatReuse = reuseUnchangedShot || reuseMotion;
     const verifyCutReuse = Boolean(acrossShots && !editorialReview && !geometryOnly && !continuous?.retryOf);
     if (verifyCutReuse) batch.cutFrameKeys = new Map();
@@ -1605,7 +1609,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         return fail('INVALID_REQUEST', '普通图片动作复用要求无裁剪的单独动作候选和静态相机。');
       }
       if (reuseMotion && (!previousBatch || previousBatch.scope.setId !== action.setId ||
-          previousBatch.motionCandidateId !== motion?.sourceCandidateId)) {
+          previousBatch.motionCandidateId !== motionSourceId)) {
         return fail('INVALID_REQUEST', '原观察未登记同一排练组中的指定动作候选。');
       }
       if (action.continuous.reuseOf && (!previousBatch || previousBatch.status === 'running' ||
@@ -1830,7 +1834,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           return;
         }
         const images = new Map<string, Asset>();
-        const reserved = new Set<string>(motion?.sourceCandidateId ? [motion.sourceCandidateId] : []);
+        const reserved = new Set<string>(motionSourceId ? [motionSourceId] : []);
         let wrongEpoch = false;
         let matchingMotionFrames = false;
         for (const variant of variants) {
@@ -1840,8 +1844,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           if (reuseMotion && variant.id === motion?.candidateId) {
             const proof = flatMotionProof(prepared.preview, prepared.target);
             if (proof && proof.key === source.motionScope) {
-              const frames = matchingFrames(source, motion.sourceCandidateId!, admittedFlatEpoch);
-              if (!frames.size && matchingFrames(source, motion.sourceCandidateId!).size) wrongEpoch = true;
+              const frames = matchingFrames(source, motionSourceId!, admittedFlatEpoch);
+              if (!frames.size && matchingFrames(source, motionSourceId!).size) wrongEpoch = true;
               const keyFor = prepareRepeatFrame({ project: prepared.preview, cameraMode: 'static' }, prepared.target,
                 imageDigestUrls(proof.assets));
               for (const [frame, job] of frames) {
@@ -1852,7 +1856,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 if (!matches) frames.delete(frame);
               }
               if (frames.size) {
-                reusable.set(variant.id, { sourceId: motion.sourceCandidateId!, frames });
+                reusable.set(variant.id, { sourceId: motionSourceId!, frames });
                 for (const image of proof.assets) images.set(image.id, image);
                 matchingMotionFrames = true;
               }
