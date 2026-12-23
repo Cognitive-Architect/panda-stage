@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { bindEffectCue } from '../../src/domain/services/EffectCueService';
 import { ProjectSchema } from '../../src/domain';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import {
@@ -93,6 +94,23 @@ function buildShot9ThreeTakesFixture() {
   project = editShotTake(project, IDS.shot, { kind: 'switch', takeId: takeAId });
   return { project, shotId: IDS.shot, takeAId, takeBId, takeCId, exprId, punchClipId, twangClipId, d1Id, d2Id };
 }
+
+it('checks the destination expression layer and locked sound independently (#2153)', () => {
+  const f = buildShot9ThreeTakesFixture();
+  const shot = f.project.shots[0]!;
+  const target = crypto.randomUUID();
+  shot.layers.push({ ...shot.layers.find(l => l.id === IDS.layerChar)!, id: target, zIndex: 99, locked: true });
+  const copy = structuredClone(shot);
+  copy.timelineEvents.find(e => e.id === f.exprId)!.layerId = target;
+  f.project.shotTakes![0]!.takes.find(t => t.id === f.takeBId)!.overrides = shotTakeOverrides(shot, copy);
+  const expressions = planShotTakeComposition(f.project, { shotId: f.shotId, selections: { expressions: f.takeBId } });
+  expect(expressions.conflicts).toMatchObject([{ channel: 'expressions', eventId: f.exprId }]);
+  const locked = bindEffectCue(f.project, f.shotId, { name: '拳', driver: { kind: 'event', id: f.exprId, edge: 'start' },
+    audioClipIds: [f.punchClipId], lockedAudioClipIds: [f.punchClipId], eventIds: [], layerIds: [] });
+  const audio = planShotTakeComposition(locked.project, { shotId: f.shotId, selections: { audio: f.takeCId } });
+  expect(audio.conflicts).toMatchObject([{ channel: 'audio' }]);
+  expect(audio.canApply).toBe(false);
+});
 
 describe('cross-take partial composition (#2137)', () => {
   it('composes late expression from Take C with original sound from Take A (expr 1333ms, punch 1417ms, twang 1750ms) and preserves provenance', () => {
