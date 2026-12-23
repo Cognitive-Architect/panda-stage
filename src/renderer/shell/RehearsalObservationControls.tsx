@@ -191,12 +191,13 @@ export interface RehearsalObservationControlsProps {
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
   jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string, observedCandidateVersion?: number) => void;
   jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
+  declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -796,6 +797,9 @@ export function RehearsalObservationControls({
             onChange={event => setClueAirborne(event.target.checked)} disabled={busy} />该事件内是故意腾空</label>}
           <label>预期 <input value={clueExpectation} maxLength={180} onChange={event => setClueExpectation(event.target.value)} disabled={busy}/></label>
           <label>疑点记录 <input value={clueNote} maxLength={180} onChange={event => setClueNote(event.target.value)} disabled={busy}/></label>
+          {declareAirborne && clueAirborne && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
+            if (clue.success && clueValid && clueAppearance) declareAirborne(editorial.id, clue.data, revision, clueAppearance.takeId ?? null);
+          }}>保存本次出镜故意腾空声明</Button>}
           <Button disabled={busy || !chosen.length || !clueValid} onClick={() => {
             if (!clue.success || !clueValid) return;
             void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
@@ -1033,7 +1037,7 @@ export function RehearsalObservationControls({
           {row.editorialEvidence.position ? '核对位置：作品 ' + row.editorialEvidence.position.timeMs + ' ms / 源镜 ' +
             row.editorialEvidence.position.sourceTimeMs + ' ms' : '未定位到同一实际出镜'}
           {' · '}{({ matched: '原生定位已核对', unavailable: '缺同一对象或事件依据', 'not-requested': '未指定对象或事件' })[row.editorialEvidence.authored]}
-          {row.editorialEvidence.technique && (' · ' + ({
+          {row.editorialEvidence.technique && (' · ' + (row.editorialEvidence.technique.recorded ? '已保存声明 · ' : '') + ({
             'declared-in-window': '故意腾空（导演声明），其他疑点仍需核对',
             'outside-window': '不在故意腾空时段',
             unavailable: '无同一演员的明确腾空事件依据',

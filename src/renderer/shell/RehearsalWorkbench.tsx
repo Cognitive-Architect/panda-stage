@@ -3,7 +3,7 @@ import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchSe
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
 import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
-import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
+import { editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
@@ -277,6 +277,19 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       timelineUiStore.seek(target.timeMs, shot.durationMs);
       onClose();
     }
+  }
+
+  function declareAirborne(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId: string | null) {
+    const current = editorProjectStore.getEditingSnapshot();
+    if (!session || !visible || !current || current.project.id !== session.projectId || current.revision !== observedRevision ||
+        current.revision !== revision || editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) {
+      setError('工程或镜头已变更，请重新定位。'); return;
+    }
+    try {
+      const next = saveIntentionalAirborne(current.project, sequenceId, shot.id, clue, expectedTakeId);
+      editorProjectStore.editProject(() => next, '保存有意腾空声明');
+      setNotice('已保存有意腾空声明；其他疑点仍需核对。');
+    } catch (error) { setError(error instanceof Error ? error.message : '未保存声明。'); }
   }
 
   function jumpToEditorialClue(sequenceId: string, clue: EditorialReviewClue, observedRevision: number, expectedTakeId?: string | null) {
@@ -914,6 +927,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         ]}
         jumpToAudit={jumpToAudit}
         jumpToEditorialClue={onEditorialPreview ? jumpToEditorialClue : undefined}
+        declareAirborne={declareAirborne}
         jumpToContact={jumpToContact}
         adjacentShots={{ previous: adjacentShot(shots[shotIndex - 1]), next: adjacentShot(shots[shotIndex + 1]) }}
         submit={async action => {

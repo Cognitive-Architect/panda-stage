@@ -880,3 +880,5 @@ H09 正式调整层即时失效（#2089）：普通图片持有姿态与父子�
 DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 48 kHz 整数采样对齐时，「可先看开头」的有声候选从同一次冻结正式混音截取累计开头／中段 PCM；中段按全部候选的共同已核验画格发布，播放到前一段真实音频边界才切换同源 WAV，不从头重新播放。原有完整混音、背景音乐、效果音、手工时序不改动；音频或帧失效保留已核验范围，不能将未完成画格后的声音当作可播放。复杂序列、跟拍、未整齐对齐或无法核对完整 PCM 的范围继续走原先开头／完整段的安全路径；此切片不代表跨窗口协调、复杂剪辑时钟或原片 Windows 人工听看已验收。
 
 三版跟拍方法生命周期（M65）：现有便携比例文本仍只供明确试用。工程内的 `rehearsal.follow-method` 传当前 session、expectedRevision 和 action（list、propose{method,condition,occludedAdvice?}、approve-trial{proposalId}、activate{proposalId}、discard{proposalId}、disable{activeId}、resume{pausedId}、restore{previousId}）。猜想不自动获准，获准试用不等于启用，启用仅保存方法供新排练显式载入，不替换演员动作或自动开始任务；更新需另提议并明确启用，保留上一认可方法；停用与历史回退分开。只在本工程身份内生效，副本不继承启用权限。遮挡反例仅在本轮已标遮挡且载入对应方法时提醒，可跳过或保留原景。原始原速观感及制作收益仍需真实导演回访。
+
+有意腾空声明：审片定位到当前出镜、角色与原生移动/角色动作事件后，用工作台「保存本次出镜故意腾空声明」，或在 `editorial.sequence` 调用 `airborne.declare`（当前 `expectedRevision`、`sequenceId`、`shotId`、`expectedTakeId`、含 `technique: {kind:"intentional-airborne"}` 的 `clue`）。声明随原生事件改时重算半开源时段，绑定当前工程/出镜/演法/角色来源与事件的非时钟内容（角色动作定义及烘焙动画源），普通撤销及工程保存重开保留；事件、对象或演法不再有效则未核验。此声明不是自动脚滑/遮挡/持物/声音通过，不改变其他检查或实际动作。

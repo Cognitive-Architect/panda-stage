@@ -21,7 +21,7 @@ const EditorialTechnique = z.strictObject({
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
 const EditorialTechniqueEvidence = z.strictObject({
   kind: z.literal('intentional-airborne'), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
-  sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(),
+  sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(), recorded: z.literal(true).optional(),
 });
 export const EditorialReviewClueSchema = z.strictObject({
   occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),

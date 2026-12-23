@@ -13,6 +13,13 @@ import { IdSchema, NameSchema } from './common';
 const Time = z.number().int().nonnegative().safe();
 export const EditorialRangeSchema = z.strictObject({ startMs: Time, endMs: Time })
   .refine(range => range.endMs > range.startMs, '作品范围需要正时长。');
+export const IntentionalAirborneDeclarationSchema = z.strictObject({
+  projectId: IdSchema, sequenceId: IdSchema, occurrenceId: IdSchema, shotId: IdSchema,
+  takeId: IdSchema.nullable(), layerId: IdSchema, characterId: IdSchema, eventId: IdSchema, eventIdentity: z.hash('sha256'),
+  eventType: z.enum(['character-action', 'move']), startOffsetMs: Time.max(10_000).optional(),
+  endOffsetMs: Time.positive().max(10_000).optional(), reason: z.string().trim().min(1).max(180),
+}).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
+export type IntentionalAirborneDeclaration = z.infer<typeof IntentionalAirborneDeclarationSchema>;
 export const EditorialOccurrenceSchema = z.strictObject({
   id: IdSchema, shotId: IdSchema, takeId: IdSchema.optional(),
   sourceInMs: Time, sourceOutMs: Time,
@@ -27,6 +34,8 @@ export const EditorialOccurrenceSchema = z.strictObject({
     sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema, previousTakeId: IdSchema.optional(),
     activeTakeId: IdSchema, takeDigest: z.hash('sha256'), priorDigest: z.hash('sha256'),
   }).optional(),
+  intentionalAirborne: z.array(IntentionalAirborneDeclarationSchema).max(16)
+    .refine(rows => new Set(rows.map(row => row.eventId + '/' + row.layerId)).size === rows.length).optional(),
   rehearsalDraft: z.strictObject({ draftId: IdSchema, takeId: IdSchema }).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,

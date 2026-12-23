@@ -1,13 +1,18 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import type { Layer } from '../domain/models/layer';
+import type { TimelineEvent } from '../domain/models/timeline-event';
 import { z } from 'zod';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { applyRehearsalChanges, readRehearsalValue, readShotTake, shotTakeOverrides, type RehearsalChange, type RehearsalScopeOptions } from '../domain/services/RehearsalChanges';
 import { rehearsalSemanticContext } from '../domain/services/rehearsal-semantic-guards';
 import { reachableCompositionShots } from '../domain/composition-playback';
-import type { EditorialTransition } from '../domain/models/editorialSequence';
+import { IntentionalAirborneDeclarationSchema, type EditorialTransition } from '../domain/models/editorialSequence';
 import { ANY_EVENT_TYPE_LABEL } from '../domain/services/TimelineEventBatchService';
 import type { Project } from '../domain/models/project';
 import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../domain/selectors/editorialTiming';
+import { saveEditorialSequence } from '../domain/services/EditorialSequenceService';
 import { animationTargetIdentity } from '../domain/models/animationCore';
 import type { directorMotionKeyLocator, DirectorReviewLocation } from './desktop-automation-director-api';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
@@ -77,29 +82,84 @@ export function editorialReviewTargets(audition: Project, shotId: string, occurr
   return { layers, sources, sourceTimeMs };
 }
 
+/** Pin the exact non-clock event semantics and resolved action definition.
+ * Ordinary native shifts change only start/end. Same-ID content replacements
+ * and a changed action source require the director to declare intent again. */
+function airborneEventIdentity(project: Project, actor: Layer, event: TimelineEvent) {
+  if (actor.source.kind !== 'character' || (event.type !== 'move' && event.type !== 'character-action')) return;
+  const { startMs: _start, endMs: _end, ...content } = event;
+  void _start; void _end;
+  const character = resolveLayerCharacter(project, actor);
+  if (!character) return;
+  const action = event.type === 'character-action' && 'actions' in character
+    ? character.actions?.find(row => row.id === event.actionId) : undefined;
+  if (event.type === 'character-action' && !action) return;
+  const animation = action && 'animationId' in action ? project.animations.find(row => row.id === action.animationId) : undefined;
+  if (action && 'animationId' in action && !animation) return;
+  return bytesToHex(sha256(stableReceiptJson({ content, action, animation })));
+}
+
 export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {
   const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
   if (!sample) return;
   const { timeMs, sourceTimeMs, shot, span, transition } = sample;
   const hasTarget = (!clue.layerId || shot.layers.some(layer => layer.id === clue.layerId)) &&
     (!clue.source || matchesAuditNoteSource(shot, sourceTimeMs, clue.source, clue.layerId));
-  const declaration = clue.technique;
+  const saved = span?.occurrence?.intentionalAirborne?.find(row => row.layerId === clue.layerId &&
+    clue.source?.kind === 'timeline-event' && row.eventId === clue.source.id);
+  const declaration = saved ?? clue.technique;
   const technique = declaration && (() => {
-    const kind = declaration.kind;
-    const unavailable = { kind, status: 'unavailable' as const };
+    const kind = 'intentional-airborne' as const;
+    const recorded = saved ? { recorded: true as const } : {};
+    const unavailable = { kind, ...recorded, status: 'unavailable' as const };
+    const takeId = span?.occurrence?.takeId ?? audition.shotTakes?.find(row => row.shotId === shotId)?.activeId ?? null;
+    if (saved && (saved.projectId !== audition.id || saved.sequenceId !== audition.activeEditorialSequenceId ||
+      saved.occurrenceId !== clue.occurrenceId || saved.shotId !== shotId || saved.takeId !== takeId ||
+      takeId && !audition.shotTakes?.some(row => row.shotId === shotId && row.takes.some(take => take.id === takeId)))) return unavailable;
     const actor = shot.layers.find(row => row.id === clue.layerId && row.source.kind === 'character');
     const event = clue.source?.kind === 'timeline-event' && shot.timelineEvents.find(row =>
       row.id === clue.source?.id && row.layerId === actor?.id && (row.type === 'character-action' || row.type === 'move'));
-    if (!event || transition) return unavailable;
+    if (!event || transition || !actor || actor.source.kind !== 'character' || saved &&
+      (event.type !== saved.eventType || actor.source.characterId !== saved.characterId ||
+        airborneEventIdentity(audition, actor, event) !== saved.eventIdentity)) return unavailable;
     const sourceStartMs = event.startMs + (declaration.startOffsetMs ?? 0);
     const sourceEndMs = declaration.endOffsetMs === undefined ? event.endMs : event.startMs + declaration.endOffsetMs;
     if (sourceEndMs <= sourceStartMs || sourceEndMs > event.endMs) return unavailable;
-    return { kind, sourceStartMs, sourceEndMs,
+    return { kind, ...recorded, sourceStartMs, sourceEndMs,
       status: sourceTimeMs >= sourceStartMs && sourceTimeMs < sourceEndMs ? 'declared-in-window' as const : 'outside-window' as const };
   })();
   return { position: { occurrenceId: clue.occurrenceId, shotId, frame: clue.frame, timeMs, sourceTimeMs,
     ...(span?.occurrence?.takeId && { takeId: span.occurrence.takeId }) },
     ...(technique && { technique }), authored: clue.layerId || clue.source ? hasTarget ? 'matched' as const : 'unavailable' as const : 'not-requested' as const };
+}
+
+/** Explicit director declaration; re-evaluated against the current source event,
+ * never automatically suppresses another phenomenon or candidate. */
+export function saveIntentionalAirborne(project: Project, sequenceId: string, shotId: string, clue: EditorialReviewClue,
+  expectedTakeId: string | null): Project {
+  const sequence = editorialSequence(project, sequenceId);
+  const occurrence = sequence?.occurrences.find(row => row.id === clue.occurrenceId);
+  const audition = editorialView(project, sequenceId);
+  const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
+  const actor = sample?.shot.layers.find(row => row.id === clue.layerId && row.source.kind === 'character');
+  const event = clue.source?.kind === 'timeline-event' && sample?.shot.timelineEvents.find(row =>
+    row.id === clue.source?.id && row.layerId === actor?.id && (row.type === 'character-action' || row.type === 'move'));
+  const effectiveTake = occurrence?.takeId ?? project.shotTakes?.find(row => row.shotId === shotId)?.activeId ?? null;
+  if (!sequence || !occurrence || !sample || sample.transition || !actor || actor.source.kind !== 'character' || !event || !clue.technique || !auditSourceActiveAt(event, sample.sourceTimeMs) ||
+      (occurrence.takeId ?? null) !== expectedTakeId || effectiveTake &&
+      !project.shotTakes?.some(row => row.shotId === shotId && row.takes.some(take => take.id === effectiveTake)) ||
+      clue.technique.endOffsetMs !== undefined && event.startMs + clue.technique.endOffsetMs > event.endMs ||
+      event.startMs + (clue.technique.startOffsetMs ?? 0) >= event.endMs)
+    throw new Error('当前实际出镜、演法或事件无法核对，未保存声明。');
+  const eventIdentity = airborneEventIdentity(audition, actor, event);
+  if (!eventIdentity) throw new Error('原生角色动作定义未核验，未保存声明。');
+  const value = IntentionalAirborneDeclarationSchema.parse({ projectId: project.id, sequenceId, occurrenceId: occurrence.id,
+    shotId, takeId: effectiveTake, layerId: actor.id, characterId: actor.source.characterId, eventId: event.id, eventType: event.type, eventIdentity,
+    startOffsetMs: clue.technique.startOffsetMs, endOffsetMs: clue.technique.endOffsetMs, reason: clue.note });
+  return saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row => row.id !== occurrence.id ? row : {
+    ...row, intentionalAirborne: [...(row.intentionalAirborne ?? []).filter(entry =>
+      entry.layerId !== value.layerId || entry.eventId !== value.eventId), value],
+  }) });
 }
 
 // The live Player is distinct from the frozen candidate comparison. Preserve

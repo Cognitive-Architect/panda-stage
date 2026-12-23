@@ -1,4 +1,5 @@
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
+import { saveIntentionalAirborne } from '../../shared/rehearsal-editorial-observation';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
@@ -1165,6 +1166,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'airborne.declare') {
+        const next = saveIntentionalAirborne(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
+        editorProjectStore.editProject(() => next, '保存有意腾空声明');
+        return outcome(current.revision, { status: 'airborne-declared' });
+      }
       if (action.kind === 'pickup.inspect') return outcome(current.revision, inspectPropPickupContinuity(project, action.input));
       if (action.kind === 'pickup.apply' || action.kind === 'pickup.shorten') {
         const result = action.kind === 'pickup.apply' ? adoptPropPickup(project, action.input, action.expectedPlanDigest) :
