@@ -93,7 +93,6 @@ describe('F1-04 import transaction UI safeguards', () => {
     expect(footer).toContain('{hasPendingOperation ? null : (');
     expect(footer).not.toContain('data-testid="fla-character-import-status"');
     expect(flow).toContain('className="fla-character-import-preview-status"');
-    expect(flow).toContain("phase !== 'preview-ready' && Boolean(statusMessage)");
   });
 
   it('keeps the workbench resource panel and navigation locked during the commit', () => {

@@ -195,6 +195,17 @@ function getSuggestedName(basename: string): string {
   return basename.replace(/\.(?:fla|xfl)$/iu, '').trim().slice(0, 100);
 }
 
+function availablePoseName(label: string, snapshot: EditorProjectSnapshot): string {
+  const taken = new Set(snapshot.project.characters.map(c => c.name.trim().toLocaleLowerCase()));
+  const base = label.trim() || '角色';
+  let name = base.slice(0, 100).trimEnd();
+  for (let index = 2; taken.has(name.toLocaleLowerCase()); index++) {
+    const suffix = ' (' + index + ')';
+    name = base.slice(0, 100 - suffix.length).trimEnd() + suffix;
+  }
+  return name;
+}
+
 interface GraphicCharacterTarget {
   readonly unitId: string;
   readonly label: string;
@@ -1226,17 +1237,17 @@ export function FlaCharacterImportFlow({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [closeFlow]);
 
-  const completeCommittedOperation = (
+  const verifyCommittedOperation = (
     result: FlaCharacterCreateOutcome,
-  ): void => {
+  ) => {
     const pending = pendingCreateOperationRef.current;
-    if (!pending) {
+    if (!pending || pending.openInstanceId !== editorProjectStore.getProjectInstanceId()) {
       setOperationOutcome('OPERATION_ID_CONFLICT');
       setStatusMessage(safeCreateErrorMessage('OPERATION_ID_CONFLICT'));
       setOperationSafetyState('unknown');
       transition('error');
       onCommittingChange?.(true);
-      return;
+      return null;
     }
 
     const current = editorProjectStore.getSnapshot();
@@ -1257,7 +1268,7 @@ export function FlaCharacterImportFlow({
       setOperationSafetyState('unknown');
       transition('error');
       onCommittingChange?.(true);
-      return;
+      return null;
     }
     if (decision.kind === 'committed-project-not-current') {
       setOperationOutcome('COMMITTED');
@@ -1267,9 +1278,15 @@ export function FlaCharacterImportFlow({
         : 'Main 已确认保存，但当前工程快照尚未同步且本机核对信息无法验证。请复制编号并保持窗口打开。');
       transition('error');
       onCommittingChange?.(true);
-      return;
+      return null;
     }
 
+    return pending;
+  };
+
+  const completeCommittedOperation = (result: FlaCharacterCreateOutcome): void => {
+    const pending = verifyCommittedOperation(result);
+    if (!pending) return;
     const opened = onCreatedCharacter(result.characterId);
     if (!clearRecoveryCredential(pending.credential)) {
       setOperationOutcome('COMMITTED');
@@ -1431,21 +1448,15 @@ export function FlaCharacterImportFlow({
     const poseKey = poseKeyOf(entry.target.renderTargetId, frame);
     const createdId = doneKey ? completedPosesByInstanceSource.get(doneKey)?.get(poseKey) : undefined;
     if (createdId && liveSnap.project.characters.some(c => c.id === createdId)) return true;
-    const flaPrefix = `fla:${sha}:`;
-    return liveSnap.project.characters.some((character) => {
-      if (character.mode !== 'adaptive-parts') return false;
-      const matchingParts = character.parts.filter(
-        (part) =>
-          part.source.kind === 'source-instance' &&
-          part.source.sourceId.startsWith(flaPrefix) &&
-          part.source.sourcePoseFrame === frame,
-      );
-      if (matchingParts.length === 0) return false;
-      if (cachedEntry?.ok && cachedEntry.status === 'PREVIEW_READY' && cachedEntry.capability === 'EDITABLE_PARTS_READY') {
-        const expectedOccIds = new Set(cachedEntry.partPreviews.map(p => `${flaPrefix}${p.occurrenceId}`));
-        return matchingParts.length === expectedOccIds.size && matchingParts.every(p => expectedOccIds.has(p.source.sourceId));
-      }
-      return character.name === entry.target.userLabel;
+    // Occurrence IDs include the source, render target, frame and instance path. Labels are not unique.
+    if (!cachedEntry?.ok || cachedEntry.status !== 'PREVIEW_READY' ||
+        cachedEntry.capability !== 'EDITABLE_PARTS_READY' || !cachedEntry.partPreviews.length) return false;
+    const expected = cachedEntry.partPreviews.map(part => 'fla:' + sha + ':' + part.occurrenceId);
+    return liveSnap.project.characters.some(character => {
+      if (character.mode !== 'adaptive-parts' || character.parts.length !== expected.length) return false;
+      const remaining = new Set(expected);
+      return character.parts.every(({ source }) => source.kind === 'source-instance' &&
+        source.sourcePoseFrame === frame && remaining.delete(source.sourceId)) && remaining.size === 0;
     });
   };
 
@@ -1471,6 +1482,7 @@ export function FlaCharacterImportFlow({
     let imported = 0;
     let skipped = 0;
     let failed = 0;
+    const needsRepair: string[] = [];
     const doneKey = JSON.stringify([currentOpenInstanceId, sha]);
     onCommittingChange?.(true);
     try {
@@ -1484,8 +1496,10 @@ export function FlaCharacterImportFlow({
         }
         const ready = await prepareTarget(entry, frame, ownedSessionId);
         if (!mountedRef.current || sessionIdRef.current !== ownedSessionId || batchPrepTokenRef.current !== token) break;
+        const editable = ready?.ok && ready.capability === 'EDITABLE_PARTS_READY';
         if (!canConfirmFlaCharacterPreview(ready)) {
-          failed += 1;
+          if (editable) needsRepair.push(entry.target.userLabel);
+          else failed += 1;
           continue;
         }
         if (isPosePersistedInProject(entry, frame, editorProjectStore.getSnapshot(), sha, doneKey, ready)) {
@@ -1531,7 +1545,8 @@ export function FlaCharacterImportFlow({
         transition('committing');
         setStatusMessage(`正在批量保存角色「${entry.target.userLabel}」…`);
         try {
-          const created = await onCreateCharacter(ready, entry.target.userLabel, operationId);
+          const created = await onCreateCharacter(ready, availablePoseName(entry.target.userLabel, baseSnapshot), operationId);
+          if (!verifyCommittedOperation(created)) return;
           if (!clearRecoveryCredential(credential)) {
             setOperationOutcome('COMMITTED');
             setOperationSafetyState('unknown');
@@ -1574,7 +1589,7 @@ export function FlaCharacterImportFlow({
       }
       if (mountedRef.current) {
         if (imported > 0) transition('preview-ready');
-        setStatusMessage(`批量导入完成：新建 ${imported} 套，跳过 ${skipped} 套已创建角色${failed > 0 ? `，未完成 ${failed} 套` : ''}。`);
+        setStatusMessage(`批量导入完成：新建 ${imported} 套，跳过 ${skipped} 套已创建角色${needsRepair.length ? '，待补取：' + needsRepair.join('、') : ''}${failed > 0 ? `，未完成 ${failed} 套` : ''}。`);
       }
     } finally {
       onCommittingChange?.(Boolean(pendingCreateOperationRef.current));

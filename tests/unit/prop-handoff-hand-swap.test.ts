@@ -629,7 +629,7 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
     expect(Math.hypot(mouthAfter.x - mouthBefore.x, mouthAfter.y - mouthBefore.y)).toBeGreaterThan(1);
 
     // Plan mouth action: grasp F0 -> align mouth F4..F6 -> release F8 -> independent flight F8..F12.
-    const planned = planPropMouthAction(headRotated, IDS.shot, {
+    const action = {
       propId: propLayerId,
       actorId: placed.layer.id,
       handId: handBoneId,
@@ -641,7 +641,16 @@ describe('Issue #1982 hand swap grip preservation, mouth anchor, and occlusion c
       releaseFrame: 8,
       flightEndFrame: 12,
       releasePush: { x: 10, y: -2 },
-    });
+    };
+    const withRebind = (frame: number) => new LayerService().setParentKey(
+      headRotated, IDS.shot, propLayerId, frameTimeMs(frame, headRotated.fps), placed.layer.id, { depthMode: 'preserve' },
+    );
+    expect(() => planPropMouthAction(withRebind(9), IDS.shot, action)).toThrow(/第 9 帧/);
+    expect(() => planPropMouthAction(withRebind(7), IDS.shot, action)).toThrow(/第 7 帧/);
+    const later = planPropMouthAction(withRebind(13), IDS.shot, action);
+    expect(later.project.shots[0]!.layers.find(l => l.id === propLayerId)?.parentKeys)
+      .toContainEqual(expect.objectContaining({ timeMs: frameTimeMs(13, headRotated.fps), parentLayerId: placed.layer.id }));
+    const planned = planPropMouthAction(headRotated, IDS.shot, action);
     expect(planned.shellOpenFrame).toBe(4);
     expect(planned.maxMouthGapPx).toBeLessThanOrEqual(2);
 

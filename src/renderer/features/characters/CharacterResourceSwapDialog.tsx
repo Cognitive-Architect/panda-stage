@@ -35,6 +35,7 @@ export interface CharacterResourceSwapDialogProps {
   onSelectionChange?: (value: ResourceSwapValue) => void;
   graphicSelectionMode?: 'frame' | 'definition';
   currentValue: ResourceSwapValue;
+  initialValue?: ResourceSwapValue;
   /** A stage instance can recompute alignment on the same selected source. */
   allowSameValueConfirm?: boolean;
   returnFocusTo?: HTMLElement | null;
@@ -159,6 +160,7 @@ export function CharacterResourceSwapDialog({
   onSelectionChange,
   graphicSelectionMode = 'frame',
   currentValue,
+  initialValue = currentValue,
   allowSameValueConfirm = false,
   returnFocusTo,
   onCancel,
@@ -174,7 +176,7 @@ export function CharacterResourceSwapDialog({
   const hasGraphics = graphicDefinitions.length > 0;
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState<'image' | 'fla-graphic'>('image');
-  const [pending, setPending] = useState<ResourceSwapValue>(currentValue);
+  const [pending, setPending] = useState<ResourceSwapValue>(initialValue);
   const [imagePage, setImagePage] = useState(1);
   const [graphicPage, setGraphicPage] = useState(1);
   const [framePage, setFramePage] = useState(0);
@@ -183,18 +185,18 @@ export function CharacterResourceSwapDialog({
     if (open && !wasOpenRef.current) {
       triggerRef.current = returnFocusTo ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       setSearchQuery('');
-      setPending(currentValue);
-      setActiveTab(currentValue.kind === 'fla-graphic' && hasGraphics ? 'fla-graphic' : 'image');
-      if (currentValue.kind === 'image' && currentValue.assetId) {
-        const idx = imageAssets.findIndex((asset) => asset.id === currentValue.assetId);
+      setPending(initialValue);
+      setActiveTab(initialValue.kind === 'fla-graphic' && hasGraphics ? 'fla-graphic' : 'image');
+      if (initialValue.kind === 'image' && initialValue.assetId) {
+        const idx = imageAssets.findIndex((asset) => asset.id === initialValue.assetId);
         setImagePage(idx >= 0 ? Math.floor(idx / IMAGE_ASSET_PAGE_SIZE) + 1 : 1);
       } else {
         setImagePage(1);
       }
-      if (currentValue.kind === 'fla-graphic') {
-        const gIdx = graphicDefinitions.findIndex((def) => def.id === currentValue.animationId);
+      if (initialValue.kind === 'fla-graphic') {
+        const gIdx = graphicDefinitions.findIndex((def) => def.id === initialValue.animationId);
         setGraphicPage(gIdx >= 0 ? Math.floor(gIdx / IMAGE_ASSET_PAGE_SIZE) + 1 : 1);
-        setFramePage(Math.floor((currentValue.firstFrame ?? 0) / FRAME_PAGE_SIZE));
+        setFramePage(Math.floor((initialValue.firstFrame ?? 0) / FRAME_PAGE_SIZE));
       } else {
         setGraphicPage(1);
         setFramePage(0);
@@ -204,7 +206,7 @@ export function CharacterResourceSwapDialog({
       });
     }
     wasOpenRef.current = open;
-  }, [currentValue, graphicDefinitions, hasGraphics, imageAssets, open, returnFocusTo]);
+  }, [initialValue, graphicDefinitions, hasGraphics, imageAssets, open, returnFocusTo]);
 
   const restoreFocus = (): void => {
     const target = returnFocusTo ?? triggerRef.current;

@@ -303,10 +303,21 @@ export function planPropMouthAction(
 
   // Validate single prop continuity and actual prop grip-mark to mouth gap across the sequence.
   const finalShot = shotNow(next);
+  const finalProp = finalShot.layers.find(row => row.id === prop.id)!;
   const copies = propCopies(finalShot, prop);
   let maxMouthGapPx = 0;
   for (let frame = graspFrame; frame <= flightEndFrame; frame++) {
     const timeMs = frameTimeMs(frame, next.fps);
+    const binding = resolveLayerParentBindingAtTime(finalProp, timeMs);
+    const target = binding.parentAttachment?.target;
+    if (frame < releaseFrame) {
+      if (binding.parentLayerId !== actor.id ||
+          (handBone.partId && (target?.kind !== 'character-part' || target.partId !== handBone.partId))) {
+        throw new Error(`第 ${frame} 帧道具未绑定到指定手部，请检查父级关键帧。`);
+      }
+    } else if (binding.parentLayerId) {
+      throw new Error(`第 ${frame} 帧道具放开后又被绑定，请检查父级关键帧。`);
+    }
     const frameSample = sampleLayers(next, finalShot, timeMs);
     if (copies.size > 0) {
       assertSingleProp(frameSample, copies, prop.id, frame, { project: next, shot: finalShot, timeMs });
@@ -322,13 +333,6 @@ export function planPropMouthAction(
       }
       maxMouthGapPx = Math.max(maxMouthGapPx, gap);
     }
-  }
-  const boundAfterRelease = resolveLayerParentBindingAtTime(
-    finalShot.layers.find(row => row.id === prop.id)!,
-    releaseMs,
-  ).parentLayerId;
-  if (boundAfterRelease) {
-    throw new Error('放开后道具未能脱离手部独立运动。');
   }
 
   return {

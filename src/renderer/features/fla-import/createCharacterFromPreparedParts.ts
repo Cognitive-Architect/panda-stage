@@ -24,7 +24,8 @@ export type ConfirmableFlaCharacterPreview = Extract<
 export function canConfirmFlaCharacterPreview(
   preview: FlaPartPreviewResponse | null,
 ): preview is ConfirmableFlaCharacterPreview {
-  return Boolean(preview?.ok && (preview.capability === 'EDITABLE_PARTS_READY' ||
+  return Boolean(preview?.ok && ((preview.capability === 'EDITABLE_PARTS_READY' &&
+    preview.partPreviews.every(part => !part.partStatus || part.partStatus === 'ready')) ||
     (preview.capability === 'WHOLE_IMAGE_ONLY' && preview.canCreateWholeImageCharacter)));
 }
 

@@ -180,6 +180,7 @@ export function CharacterPartInstanceSourceControl({
     try {
       const changed = await replaceCharacterPartInstanceSource({ ...request, allowRigidFallback, isCurrent });
       if (!isCurrent()) return false;
+      if (!changed) setError('编辑位置已变化，请重新打开替换窗口确认。');
       return changed;
     } catch (cause) {
       if (!isCurrent()) return false;
@@ -376,7 +377,7 @@ export function CharacterPartInstanceSourceControl({
         </div>
       )}
       {picker && !disabled && picker.target.scope.projectInstanceId === projectInstanceId && picker.target.partId === partId && (
-        <CharacterResourceSwapDialog open currentValue={currentValue} confirmDisabled={busy}
+        <CharacterResourceSwapDialog open currentValue={currentValue} initialValue={activeSwapValue} confirmDisabled={busy}
           title={`替换素材 · ${partName}`} graphicDefinitions={graphics} graphicSelectionMode="definition"
           thumbnails={thumbnails} imageAssets={images} onThumbnailError={onThumbnailError}
           context={(resolvedAnchors && originalAnchorBounds && replacementAnchorBounds) || busy || error || fallback ? (

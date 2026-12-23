@@ -292,6 +292,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       await act(async () => btnFor('转身').click());
       await vi.waitFor(() => expect(partPreviewCalls).toHaveLength(2));
 
+      expect(document.body.querySelector('[data-testid="fla-character-import-status"]')).toBeNull();
       // Back to 站立: must REUSE cached preview (NO third partPreview call!) AND retain 并排对照 mode!
       await act(async () => btnFor('站立').click());
       await vi.waitFor(() => expect(document.body.querySelector('[data-testid="fla-character-import-source"]')).not.toBeNull());
@@ -329,7 +330,7 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         expect(window.pandaStage.fla.partInvalidate).toHaveBeenCalledTimes(1);
         expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')!.textContent).toContain('待补取');
       });
-
+      expect(document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]')!.disabled).toBe(true);
       // Stale response guard: start 抬手 (deferred), switch to 侧身 (resolves immediately), then resolve stale 抬手.
       holdNextForTarget = entries[2]!.target.renderTargetId;
       await act(async () => btnFor('抬手').click());
@@ -483,9 +484,15 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
     }
   });
 
-  it('batch imports 2 checked poses sequentially across revision bumps and skips them on repeat (C1/T4 #2120)', async () => {
+  it.each(['normal', 'same-name', 'pending', 'invalid'])('batch import: %s', async (scenario) => {
     const sourceSha = 'e'.repeat(64);
-    const entries = [makePoseEntry(1, '站立'), makePoseEntry(2, '转身')];
+    const entries = [makePoseEntry(1, '站立'), makePoseEntry(2, scenario === 'same-name' ? '站立' : '转身')];
+    if (scenario === 'invalid') entries.push(makePoseEntry(3, '举手'), makePoseEntry(4, '蹲下'));
+    const expected = entries.filter((_, i) => scenario !== 'invalid' || i !== 1).map(e => e.target.userLabel);
+    if (scenario === 'same-name') expected[1] = '站立 (2)';
+    let recoveredProject = buildProject();
+    let repaired = false;
+    const query = vi.fn(async () => ({ ok: true, status: 'IN_PROGRESS' }));
     const base = buildProject();
     const baseAsset = base.assets.find(a => a.kind === 'image')!;
     editorProjectStore.open('batch-import-2120', base);
@@ -532,10 +539,10 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
         partPreviewCancel: vi.fn(async () => ({ accepted: true })),
         partPreview: vi.fn(async (req: { requestId: string; sessionId: string; generation: number; target: { renderTargetId: string; selectedFrameIndex: number } }) => {
           const idx = entries.findIndex(e => e.target.renderTargetId === req.target.renderTargetId);
-          const baseResp = makePartPreviewResponse(req, entries[idx]!.target.userLabel, randomUUID());
+          const baseResp = makePartPreviewResponse(req, entries[idx]!.target.userLabel, randomUUID(), scenario === 'invalid' && !repaired && idx === 1 ? 'invalidated' : 'ready');
           if (!baseResp.ok || baseResp.status !== 'PREVIEW_READY' || baseResp.capability !== 'EDITABLE_PARTS_READY') return baseResp;
-          const tag = idx === 0 ? 'a' : 'c';
-          const tag2 = idx === 0 ? 'b' : 'd';
+          const tag = 'ace1'.charAt(idx);
+          const tag2 = 'bdf2'.charAt(idx);
           return {
             ...baseResp,
             partPreviews: [
@@ -552,18 +559,19 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
       onInspectionStarted: (cb) => window.pandaStage.fla.onInspectionStarted(cb),
       cancel: (sid) => window.pandaStage.fla.cancel(sid),
     });
-    const attempt = { lifecycle, operation: lifecycle.start() };
+    let attempt = { lifecycle, operation: lifecycle.start() };
     const host = document.body.appendChild(document.createElement('div'));
-    const root = createRoot(host);
+    let root = createRoot(host);
     const renderWithLiveSnap = async () => {
       await act(async () => {
         root.render(createElement(FlaCharacterImportFlow, {
           snapshot: editorProjectStore.getSnapshot()!,
           attempt,
-          onCreateCharacter: async (preview, name) => {
+          onCreateCharacter: async (preview, name, operationId) => {
             try {
               createdNames.push(name);
-              const live = editorProjectStore.getSnapshot()!.project;
+              const snap = editorProjectStore.getSnapshot()!;
+              const live = snap.project;
               const nextProject = new CharacterService().createAdaptiveParts(live, {
                 name,
                 sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
@@ -588,36 +596,82 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
                 })),
               });
               const newId = nextProject.characters.at(-1)!.id;
-              editorProjectStore.updateProject(nextProject, `创建 ${name}`);
-              return { characterId: newId } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
+              const delayed = scenario === 'pending' && createdNames.length === 1;
+              if (delayed) recoveredProject = nextProject;
+              else editorProjectStore.updateProject(nextProject, '创建 ' + name);
+              return {
+                characterId: newId, operationId, projectRoot: snap.projectRoot, projectId: live.id,
+                openInstanceId: editorProjectStore.getProjectInstanceId(), baseRevision: snap.revision,
+                savedRevision: snap.revision + 1, identity: { planId: preview.planId, poseIdentity: preview.poseIdentity },
+                ...(!delayed && { project: editorProjectStore.getSnapshot()!.project }),
+              } as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onCreateCharacter']>>;
             } catch (err) {
               lastCreateError = err instanceof Error ? err.message : String(err);
               throw err;
             }
           },
-          onQueryCharacterCreateStatus: async () => ({ ok: false, status: 'NOT_FOUND' }) as unknown as Awaited<ReturnType<Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus']>>,
+          onQueryCharacterCreateStatus: query as unknown as Parameters<typeof FlaCharacterImportFlow>[0]['onQueryCharacterCreateStatus'],
           onCreatedCharacter: () => true,
           onClose: () => {},
         }));
       });
     };
-    try {
+    const selectAll = async () => {
       await renderWithLiveSnap();
-      await vi.waitFor(() => expect(document.body.querySelectorAll('[data-testid="fla-character-import-target"]')).toHaveLength(2));
+      await vi.waitFor(() => expect(document.body.querySelectorAll('[data-testid="fla-character-import-target"]')).toHaveLength(entries.length));
       for (const entry of entries) {
         const cb = document.body.querySelector<HTMLInputElement>(`[data-testid="fla-pose-check-${entry.target.renderTargetId}:0"]`)!;
         await act(async () => cb.click());
       }
+    };
+    const reopen = async (project: typeof base) => {
+      await act(async () => root.unmount());
+      editorProjectStore.open('batch-import-2120', project);
+      root = createRoot(host);
+      attempt = { lifecycle, operation: lifecycle.start() };
+      await selectAll();
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!.click());
+    };
+    try {
+      await selectAll();
       const batchImportBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!;
       await act(async () => batchImportBtn.click());
-      await vi.waitFor(() => expect(createdNames, lastCreateError || (document.body.querySelector('[role="status"]')?.textContent ?? '')).toEqual(['站立', '转身']));
-      expect(document.body.textContent).toContain('新建 2 套');
+      if (scenario === 'pending') {
+        expect(createdNames).toEqual(['站立']);
+        expect(storage.size).toBeGreaterThan(0);
+        const button = document.body.querySelector<HTMLButtonElement>('[data-testid="fla-character-import-create"]')!;
+        expect(button.textContent).toContain('查询保存结果');
+        await act(async () => button.click());
+        expect(query).toHaveBeenCalledOnce();
+        expect(createdNames).toEqual(['站立']);
+        // Project Center clears the verified receipt after accepting the saved project.
+        storage.clear();
+        await reopen(recoveredProject);
+        expect(createdNames).toEqual(['站立', '转身']);
+        return;
+      }
+      await vi.waitFor(() => expect(createdNames, lastCreateError || (document.body.querySelector('[role="status"]')?.textContent ?? '')).toEqual(expected));
+      expect(document.body.textContent).toContain('新建 ' + expected.length + ' 套');
 
-      // Re-render with live snapshot & re-run batch import -> must skip both persisted characters!
+      if (scenario === 'invalid') expect(document.body.textContent).toContain('待补取：转身');
+      // Repeat imports must skip all persisted targets.
       await renderWithLiveSnap();
       await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="fla-batch-import-checked"]')!.click());
-      await vi.waitFor(() => expect(document.body.textContent).toContain('跳过 2 套已创建角色'));
-      expect(createdNames).toEqual(['站立', '转身']);
+      await vi.waitFor(() => expect(document.body.textContent).toContain('跳过 ' + expected.length + ' 套已创建角色'));
+      expect(createdNames).toEqual(expected);
+      const saved = editorProjectStore.getSnapshot()!.project;
+      if (scenario === 'same-name') {
+        const renamed = saved.characters.map((c, i) => ({ ...c, name: '改名' + i }));
+        await reopen({ ...saved, characters: renamed });
+        expect(createdNames).toEqual(expected);
+        expect(document.body.textContent).toContain('跳过 2 套');
+        await reopen(new CharacterService().deleteCharacter({ ...saved, characters: renamed }, renamed.at(-1)!.id));
+        expect(createdNames).toEqual([...expected, '站立']);
+      } else if (scenario === 'invalid') {
+        repaired = true;
+        await reopen(saved);
+        expect(createdNames).toEqual([...expected, '转身']);
+      }
     } finally {
       await act(async () => root.unmount());
       host.remove();

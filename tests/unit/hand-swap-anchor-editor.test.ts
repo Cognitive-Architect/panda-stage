@@ -90,7 +90,7 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       imageMapping: handPart.imageMapping!,
     };
 
-    const render = () => act(async () => {
+    const render = (disabled = false) => act(async () => {
       root.render(createElement(CharacterPartInstanceSourceControl, {
         snapshot: editorProjectStore.getSnapshot() ?? snapshot,
         partId: handPart.partId,
@@ -100,7 +100,7 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
         autoKey: false,
         legalKeyFrame: true,
         overridden: false,
-        disabled: false,
+        disabled,
       }));
     });
 
@@ -156,10 +156,12 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       const assetBtn2 = [...document.body.querySelectorAll('button')]
         .find(btn => btn.textContent?.includes(closeUpAsset.name))!;
       await act(async () => assetBtn2.click());
-      await setNumber('原手型握点 X', '32');
+      await setNumber('原手型握点 X', '44');
       await setNumber('原手型握点 Y', '48');
       await setNumber('新手型握点 X', '210');
       await setNumber('新手型握点 Y', '126');
+      await render(true);
+      await render();
       const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="character-swap-confirm"]')!;
       await act(async () => confirmBtn.click());
 
@@ -172,7 +174,8 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
         .find(l => l.id === layerId)!.characterPartOverrides![handPart.partId]!.visual!;
       const mappedX = visual.alignment.a * 210 + visual.alignment.c * 126 + visual.alignment.tx;
       const mappedY = visual.alignment.b * 210 + visual.alignment.d * 126 + visual.alignment.ty;
-      expect(mappedX).toBeCloseTo(32, 3);
+      expect(visual.source).toMatchObject({ kind: 'image', assetId: closeUpAsset.id });
+      expect(mappedX).toBeCloseTo(44, 3);
       expect(mappedY).toBeCloseTo(48, 3);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 
@@ -338,6 +341,8 @@ describe('CharacterPartInstanceSourceControl interactive grip anchors (#1982 / #
       });
       expect(document.body.querySelector('[data-testid="character-swap-confirm"]')).not.toBeNull();
       expect(document.body.querySelector<HTMLInputElement>('input[aria-label="原手型握点 X"]')!.value).toBe('44');
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-testid="character-swap-confirm"]')!.click());
+      expect(readCanvasImage).toHaveBeenCalledTimes(2);
     } finally {
       await act(async () => root.unmount());
       host.remove();
