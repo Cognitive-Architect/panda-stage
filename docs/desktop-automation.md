@@ -311,7 +311,7 @@ D03 的 `rehearsal.confirm` 可选 `reviewOccurrence:{shotId,sequenceId,occurren
 - `shot.from-template` 从工程已有模板建镜头；`shot.edit` 支持时长、顺序、复制（完整或只复制结构）。`edit: {kind: "delete", confirm: true}` 显式删除已指定镜头，素材和角色保留；删除当前镜头时走正式的相邻镜头选择。
 - `layer.place` 传正式 `shotId`，用 `source.kind` 选择已有图片、角色、动画或控制层。图片可以在同次提交中设为背景；动画需传镜头局部 `startTimeMs`。角色可指定已存在的表情。成功返回正式镜头、图层 ID，不跳转当前视图。 普通内容可在同一请求附 `position:{x,y}`、均匀绝对倍率 `initialScale`（0.05–20）和 `depth:{side:"behind"|"in-front-of",layerId}`，按同一镜头的正式内容图层 ID 相邻放置。指定倍率或层序时回执另给实际变换与 `zIndex`。控制层、背景及失效的层序参照不能套用这些选项；失败不会留下半个图层，成功只记一次撤销。省略选项沿用原放入行为。角色库「指定位置加入镜头」与此命令共用正式摆放路径：一次填写起点、大小百分比及相对图层前/后关系，代替分别放入、移动、缩放和排序；直接加入及拖入不变。确认前无写入，切换工程、镜头或基准后须重选。
 - 普通内容可用 `layer.place` 的 `cameraSpace: "world" | "screen"` 选择舞台内物件或固定画框角标。采用同一画幅像素坐标，固定角标不跟随镜头推拉；不传时沿用既有放置行为。已有图层用 `layer.edit { edit: { kind: "camera-space", scope: "base", space: "screen" } }` 切换（`"world"` 将基础附着恢复为舞台空间）；与属性面板「附着到相机」相同，不自动换算坐标、不解除父级绑定。回执的 `baseCameraSpace` 仅代表基础附着，`preservedCameraSpaceKeyCount` 统计保留的定时空间键；它们仍可能覆盖基础值。实际时点可查 `query object {shotId,layerId,timeMs}` 的 `data.object.evaluated.cameraSpace`，或 `query layer-visual {shotId,layerId,timeMs}` 的 `data.evaluated.cameraSpace`。此编辑可在普通排练中预览和丢弃。
-- 混合角色选演法：`query actor-performance {shotId,layerId,timeMs,grip?}` 读取这个实例当前实际表现类型、有效骨骼数、已有分件手链与原生入场选项。关键握持可传 `grip:{propLayerId,handBoneId,markId?}`，区分手未标定、骨链不完整、道具不可用或缺少明确握点。显示 `preview-required` 只表示可继续试演，不代表可达或已握住；整图仍可用原生入场预设，不会因查询补骨、换肤或改其他人。
+- 混合角色选演法：`query actor-performance {shotId,layerId,timeMs,grip?}` 读取这个实例当前实际表现类型、有效骨骼数、已有分件手链与原生入场选项。关键握持可传 `grip:{propLayerId,handBoneId,markId?}`，区分手未标定、骨链不完整、道具不可用或缺少明确握点。显示 `preview-required` 只表示可继续试演，不代表可达或已握住；整图仍可用原生入场预设，不会因查询补骨、换肤或改其他人。工作台「当前出场 · 选演法」读取同一能力并打开原生入场试演、已有姿势图、或限定当前实例的补件／恢复。已有整图姿势是单实例表情换图，不自动拆图或推断持握。
 - `layer.edit` 提供重命名、锁定、调整层序、安全删除；删除需要明确 `timeMs` 以计算依附物的有效位置，受保护的背景或锁定层不能直接删。以上写入需要当前 `session` 和 `expectedRevision`。`layer.edit` 的 `edit: {kind: "transform", scope: "base", mode: "relative", transform: {x: 30}}` 在原有坐标基础上加 30 像素。也可用 `absolute` 指定基值；旋转用度、缩放用倍率、透明度用 0–1，不把现有关键帧改成基础值。
 - `layer.edit` 的 `edit: {kind: "visibility", scope: "base", visible: false}` 只改基础显隐，不覆盖显隐事件；背景、控制层和锁定层不可修改。`edit: {kind: "parent", scope: "base", parentLayerId, timeMs}` 在指定镜头时点保姿绑定静态父级（`parentLayerId: null` 为解绑），后续父级关键帧不改。可选 `target` 指定可用的角色分件或 Graphic 节点；只允许同镜头且不会形成循环的关系。
 
@@ -569,7 +569,7 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 `character.appearance.plan` / `character.appearance.apply` 接受 `rigAppearance: "whole"`（指定一张 `whole` 图片）以停用并保存骨骼分件表演，保留整体运动和对白。`rigAppearance: "restore"` 可用空 `choices` 恢复；也可在同次确认选用兼容分件图片。可选 `recoveryMapping: { parts, bones }` 按旧 ID → 新 ID 明确对应，仍须匹配已保存的几何和骨骼约束。候选 `performance` 分开报告暂存、恢复和冲突；未安全匹配的记录不会丢失。
 
-使用 `rigDonorId` 和空 `choices` 可以借用另一角色的图片分件骨骼。项目内使用原角色 ID；跨工程先调用 `character.appearance.source`，在返回的 `roles` 中选择具有图片骨骼的角色并传入该次 `sourceToken`。原角色身份、对白和根运动不变；能核验基准的表演继承，其余记录暂存，不把向量蒙皮或 Graphic 骨骼当作图片骨骼处理。普通换源计划返回被保留出场的 `skippedLayers`。
+使用 `rigDonorId` 和空 `choices` 可以借用另一角色的图片分件骨骼。项目内使用原角色 ID；跨工程先调用 `character.appearance.source`，在返回的 `roles` 中选择具有图片骨骼的角色并传入该次 `sourceToken`。原角色身份、对白和根运动不变；能核验基准的表演继承，其余记录暂存，不把向量蒙皮或 Graphic 骨骼当作图片骨骼处理。普通换源计划返回被保留出场的 `skippedLayers`。只补空关节可在 `scope.kind:"instance"` 下使用本项目 `rigDonorId` 和 `rigSupplement:{partIds:[],jointIds:[关节ID]}`；要求原画、其余骨骼身份及静止世界矩阵完全匹配，且仅在原链上插入指定空关节，不能与换图或隐藏部件混用。正式计划仍须确认，恢复原骨架走 `rigAppearance:"restore"`。
 
 ### Genesis 视觉图层
 

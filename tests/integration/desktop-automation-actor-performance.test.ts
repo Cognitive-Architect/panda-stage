@@ -7,6 +7,7 @@ import { evaluateShotAtTime, LayerService, ProjectSchema, type Project } from '.
 import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { executeCharacterAppearanceAutomation } from '../../src/renderer/shell/characterAppearanceAutomation';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -31,7 +32,7 @@ it('keeps whole-image entry independent of an incomplete elbow and requires auth
     const voice = project.voiceProfiles.find(item => item.id === rig.defaultVoiceProfileId)!;
     const partialId = randomUUID(), partialVoiceId = randomUUID();
     const partial = { ...rig, id: partialId, defaultVoiceProfileId: partialVoiceId, name: '缺肘配角', bones: rig.bones!.filter(bone => bone !== elbow)
-      .map(bone => bone === hand ? { ...bone, parentBoneId: elbow.parentBoneId } : bone) };
+      .map(bone => bone === hand ? { ...bone, parentBoneId: elbow.parentBoneId, restLocal: { x: hand.restLocal.x + elbow.restLocal.x, y: hand.restLocal.y + elbow.restLocal.y, rotationDeg: 0 } } : bone) };
     const place = new LayerService().createFromAdaptiveCharacter(ProjectSchema.parse({
       ...project, id: created.id, characters: [...project.characters, partial],
       voiceProfiles: [...project.voiceProfiles, { ...voice, id: partialVoiceId, characterId: partialId }],
@@ -81,6 +82,36 @@ it('keeps whole-image entry independent of an incomplete elbow and requires auth
     expect(shot(saved).layers.find(item => item.id === rigLayer.id)).toEqual(rigLayer);
     expect(shot(saved).layers.find(item => item.id === place.layer.id)).toEqual(place.layer);
     expect(saved.characters).toEqual(place.project.characters);
+
+    // Explicit joint supplement, no borrowed art or shared definition mutation.
+    editor.open(root, saved);
+    const jointSelection = { characterId: partialId, rigDonorId: rigId, choices: [],
+      scope: { kind: 'instance', shotId, layerId: place.layer.id }, rigSupplement: { partIds: [], jointIds: [elbow.id] } };
+    const appearance = (name: 'character.appearance.plan' | 'character.appearance.apply', input: object) =>
+      executeCharacterAppearanceAutomation(DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(),
+        deadlineMs: Date.now() + 5000, sessionId, command: { name,
+          session: { sessionId, projectId: created.id, instanceId: editor.getProjectInstanceId() },
+          ...(name.endsWith('.apply') && { expectedRevision: editor.getSnapshot()!.revision }), ...input } }), () => true);
+    const initial = editor.getSnapshot();
+    expect(await appearance('character.appearance.plan', jointSelection)).toMatchObject({ ok: true, data: { changed: false, affectedLayers: 1 } });
+    expect(editor.getSnapshot()).toBe(initial);
+    expect(await appearance('character.appearance.apply', { ...jointSelection, rigSupplement: { partIds: [], jointIds: [hand.id] } })).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(initial);
+    expect(await appearance('character.appearance.apply', jointSelection)).toMatchObject({ ok: true, data: { changed: true } });
+    expect(query(place.layer.id)).toMatchObject({ ok: true, data: { structure: { boneCount: 4, hands: [{ chain: 'structurally-solvable' }] },
+      grip: { status: 'preview-required', contactVerified: false } } });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(query(place.layer.id)).toMatchObject({ ok: true, data: { structure: { boneCount: 3 } } });
+    expect(editor.redo()).toBe(true);
+    await service.save(root, current());
+    editor.clear(); editor.open(root, (await service.openReadOnly(root)).project);
+    expect(query(place.layer.id)).toMatchObject({ ok: true, data: { structure: { boneCount: 4 } } });
+    expect(await appearance('character.appearance.apply', { characterId: partialId, choices: [], scope: jointSelection.scope, rigAppearance: 'restore' })).toMatchObject({ ok: true });
+    expect(query(place.layer.id)).toMatchObject({ ok: true, data: { structure: { boneCount: 3 } } });
+    expect(current().characters).toEqual(saved.characters);
+    expect(shot(current()).layers.find(item => item.id === rigLayer.id)).toEqual(rigLayer);
+    expect(shot(current()).layers.find(item => item.id === IDS.layerChar)).toEqual(shot(saved).layers.find(item => item.id === IDS.layerChar));
 
     // The same authored rig behaves like a whole image only on the instance
     // whose formal appearance plan parked it. Its same-definition peer still has a viable hand.

@@ -95,6 +95,7 @@ import { BatchPropertyControls } from '../features/properties/BatchPropertyContr
 import { LayerEffectsPreviewControl } from '../features/properties/LayerEffectsPreviewControl';
 import { LayerCoverageMaskControl } from '../features/properties/LayerCoverageMaskControl';
 import { PinWarpControl } from '../features/properties/PinWarpControl';
+import { ActorPerformanceOptions } from '../features/properties/ActorPerformanceOptions';
 import { CharacterProfessionalTools } from '../features/properties/CharacterProfessionalTools';
 import { CharacterBoneControl } from '../features/properties/CharacterBoneControl';
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
@@ -1020,6 +1021,8 @@ export function RightInspector({
     : null;
   const characterPerformanceTools = snapshot && currentShot && selection.layer?.source.kind === 'character' ? (
     <>
+      <ActorPerformanceOptions key={`performance:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} shot={currentShot} layer={selection.layer} suspended={editingSuspended} />
       <CharacterActionAtTimeControl
         key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         project={snapshot.project} shot={currentShot} layer={selection.layer} docked={dockedCharacter}

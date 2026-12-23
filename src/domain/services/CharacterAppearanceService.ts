@@ -34,7 +34,7 @@ export interface CharacterAppearanceInput {
   rigAppearance?: 'whole' | 'restore';
   rigDonorId?: string;
   /** Select missing donor parts for one occurrence, not replacement of the shared rig. */
-  rigSupplement?: { partIds: string[]; hidePartIds?: string[] };
+  rigSupplement?: { partIds: string[]; hidePartIds?: string[]; jointIds?: string[] };
   recoveryMapping?: { parts?: Readonly<Record<string, string>>; bones?: Readonly<Record<string, string>> };
   characterId: string;
   choices: readonly CharacterAppearanceChoice[];

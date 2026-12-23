@@ -4,6 +4,7 @@ import { CharacterService, LayerService, ShotService, ProjectSchema, evaluateSho
 import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
 import { resolveEffectiveRig } from '../../src/domain/selectors/layerCharacterAppearance';
 import { CharacterEndEffectorLockService } from '../../src/domain/services/CharacterEndEffectorLockService';
+import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { CharacterBoneService } from '../../src/domain/services/CharacterBoneService';
 import { adaptiveCharacterOf, withBones } from '../helpers/boneTreeFixtures';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
@@ -179,4 +180,59 @@ it('refuses withdrawal while shortened timeline stores supplemental part referen
   expect(() => planCharacterAppearance(shortened, { characterId: f.originalId, rigAppearance: 'restore', choices: [], scope })).toThrow(/恢复镜头原时长/);
   const extended = new ShotService().setDuration(shortened, IDS.shot, 3000, { nonDestructive: true });
   expect(() => planCharacterAppearance(extended, { characterId: f.originalId, rigAppearance: 'restore', choices: [], scope })).not.toThrow();
+});
+
+it('inserts only the chosen empty joint, keeps unrelated original locks and guards hidden tail withdrawal', async () => {
+  const { handoffFixture } = await import('../helpers/propHandoffFixture');
+  const f = handoffFixture({ withSupportPart: true });
+  const donorLayer = f.project.shots.find(shot => shot.id === f.shotId)!.layers.find(row => row.id === f.input.first.actorId)!;
+  if (donorLayer.source.kind !== 'character') throw Error('Expected actor');
+  const donor = adaptiveCharacterOf(f.project, donorLayer.source.characterId);
+  const hand = donor.bones!.find(bone => bone.id === f.input.first.handId)!;
+  const elbow = donor.bones!.find(bone => bone.id === hand.parentBoneId)!;
+  const foot = donor.bones!.find(bone => bone.id === f.supportBone)!;
+  const spare = { id: randomUUID(), name: '未选择的独立空关节', parentBoneId: donor.bones![0]!.id, restLocal: { x: 0, y: 35, rotationDeg: 0 } };
+  const ownerId = randomUUID(), voiceId = randomUUID();
+  const handAction = randomUUID(), legAction = randomUUID();
+  const action = (id: string, boneId: string) => ({ id, name: boneId === hand.id ? '原手动作' : '独立脚动作', kind: 'layered' as const, tracks: [],
+    boneTracks: [{ boneId, property: 'transform.rotationDeg' as const, keys: [
+      { timeMs: 0, value: 0, interpolationToNext: 'linear' as const }, { timeMs: 250, value: 20, interpolationToNext: 'linear' as const },
+    ] }] });
+  const owner = { ...donor, id: ownerId, name: '缺肘演员', defaultVoiceProfileId: voiceId, actions: [action(handAction, hand.id), action(legAction, foot.id)], bones: donor.bones!.filter(bone => bone !== elbow)
+    .map(bone => bone === hand ? { ...bone, parentBoneId: elbow.parentBoneId, restLocal: { x: hand.restLocal.x + elbow.restLocal.x, y: hand.restLocal.y + elbow.restLocal.y, rotationDeg: 0 } } : bone) };
+  const project = ProjectSchema.parse({ ...f.project, characters: [...f.project.characters.map(row => row.id === donor.id ? { ...donor, bones: [...donor.bones!, spare] } : row), owner],
+    voiceProfiles: [...f.project.voiceProfiles, { ...f.project.voiceProfiles.find(row => row.id === donor.defaultVoiceProfileId)!, id: voiceId, characterId: ownerId }] });
+  const placed = new LayerService().createFromAdaptiveCharacter(project, f.shotId, ownerId, { x: 1100, y: 500 });
+  const layerId = placed.layer.id, scope = { kind: 'instance' as const, shotId: f.shotId, layerId };
+  const locks = new CharacterEndEffectorLockService();
+  const originalEvent = randomUUID(), independentEvent = randomUUID(), trialEvent = randomUUID();
+  let before = locks.addLock(placed.project, scope, { boneId: foot.id, space: 'character', target: { x: 540, y: 440 } });
+  before = upsertCharacterActionEvent(before, f.shotId, layerId, { actionId: handAction, startMs: 0, endMs: 300 }, () => originalEvent);
+  before = upsertCharacterActionEvent(before, f.shotId, layerId, { actionId: legAction, startMs: 400, endMs: 700 }, () => independentEvent);
+  const originalLock = layer(before, layerId).endEffectorLocks;
+  const supplemented = planCharacterAppearance(before, { characterId: ownerId, rigDonorId: donor.id, choices: [], scope,
+    rigSupplement: { partIds: [], jointIds: [elbow.id] } }).project;
+  const effective = resolveEffectiveRig(adaptiveCharacterOf(supplemented, ownerId), layer(supplemented, layerId));
+  expect(effective.bones?.some(bone => bone.id === elbow.id)).toBe(true);
+  expect(effective.bones?.some(bone => bone.id === spare.id)).toBe(false);
+  expect(layer(supplemented, layerId).endEffectorLocks).toEqual(originalLock);
+  const currentEvents = (p: typeof before) => p.shots.find(shot => shot.id === f.shotId)!.timelineEvents.map(event => event.id);
+  expect(currentEvents(supplemented)).not.toContain(originalEvent);
+  expect(currentEvents(supplemented)).toContain(independentEvent);
+  expect(layer(supplemented, layerId).parkedRigPerformance?.events.map(event => event.id)).toContain(originalEvent);
+  const trial = upsertCharacterActionEvent(supplemented, f.shotId, layerId, { actionId: handAction, startMs: 900, endMs: 1200 }, () => trialEvent);
+  const authored = new CharacterBoneService().applyBonePose(trial, { ...scope, boneId: elbow.id, timeMs: 2500, autoKey: true }, { 'transform.rotationDeg': 10 });
+  const shortened = new ShotService().setDuration(authored, f.shotId, 1500, { nonDestructive: true });
+  expect(shortened.shots.find(shot => shot.id === f.shotId)!.retainedBeyondDuration?.motionKeys.some(key => key.layerId === layerId && key.target.kind === 'character-bone' && key.target.boneId === elbow.id)).toBe(true);
+  const restore = (p: typeof shortened) => planCharacterAppearance(p, { characterId: ownerId, choices: [], scope, rigAppearance: 'restore' }).project;
+  expect(() => restore(shortened)).toThrow(/恢复镜头原时长/);
+  const extended = new ShotService().setDuration(shortened, f.shotId, 3000, { nonDestructive: true });
+  const restored = restore(extended);
+  expect(layer(restored, layerId).endEffectorLocks).toEqual(originalLock);
+  expect(currentEvents(restored)).toContain(originalEvent);
+  expect(currentEvents(restored)).toContain(independentEvent);
+  expect(currentEvents(restored)).not.toContain(trialEvent);
+  expect(layer(restored, layerId).parkedRigPerformance?.events.map(event => event.id)).toContain(trialEvent);
+  expect(layer(restored, layerId).parkedRigPerformance?.motion?.tracks.some(track => track.target.kind === 'character-bone' && track.target.boneId === elbow.id)).toBe(true);
+  expect(restored.characters).toEqual(before.characters);
 });

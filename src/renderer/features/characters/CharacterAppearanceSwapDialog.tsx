@@ -396,18 +396,27 @@ export function CharacterAppearanceSwapDialog({
             !character.borrowedRig ? (() => {
               const donor = project.characters.find(row => row.id === rigDonor.id);
               if (donor?.mode !== 'adaptive-parts') return null;
-              const missing = resolveEffectiveRig(donor, {}).parts.filter(part => !currentAppearance.parts.some(old =>
+              const donorRig = resolveEffectiveRig(donor, {});
+              const missingJoints = (donorRig.bones ?? []).filter(bone => !bone.partId && bone.parentBoneId && !currentAppearance.bones?.some(old => old.id === bone.id));
+              const missing = donorRig.parts.filter(part => !currentAppearance.parts.some(old =>
                 old.source.kind === part.source.kind && old.source.sourceId === part.source.sourceId));
-              const toggle = (field: 'partIds' | 'hidePartIds', id: string, enabled: boolean) => {
+              const toggle = (field: 'partIds' | 'hidePartIds' | 'jointIds', id: string, enabled: boolean) => {
                 setRigSupplement(current => current ? { ...current,
                   [field]: enabled ? [...(current[field] ?? []), id] : (current[field] ?? []).filter(item => item !== id),
                 } : current);
               };
-              return missing.length ? <details open={!!rigSupplement}>
+              return missing.length || missingJoints.length ? <details open={!!rigSupplement}>
                 <summary>仅给这个出场补件</summary>
                 <label><input type="checkbox" checked={!!rigSupplement} disabled={busy}
                   onChange={event => setRigSupplement(event.currentTarget.checked ? { partIds: [], hidePartIds: [] } : undefined)} />保留原骨骼，只补所选部件</label>
                 {rigSupplement ? <>
+                  {missingJoints.length ? <><label><input type="checkbox" checked={rigSupplement.jointIds !== undefined} disabled={busy}
+                    onChange={event => setRigSupplement(event.currentTarget.checked ? { partIds: [], jointIds: [] } : { partIds: [], hidePartIds: [] })} />只补空关节（精确兼容来源）</label>
+                    {rigSupplement.jointIds !== undefined && missingJoints.map(bone => <label key={bone.id}>
+                      <input type="checkbox" checked={rigSupplement.jointIds?.includes(bone.id)} disabled={busy}
+                        onChange={event => toggle('jointIds', bone.id, event.currentTarget.checked)} />{bone.name ?? '来源关节'}
+                    </label>)}</> : null}
+                  {rigSupplement.jointIds === undefined && <>
                   {missing.map(part => <label key={part.partId}>
                     <input type="checkbox" checked={rigSupplement.partIds.includes(part.partId)} disabled={busy}
                       onChange={event => toggle('partIds', part.partId, event.currentTarget.checked)} />{part.displayName ?? '来源部件'}
@@ -419,6 +428,7 @@ export function CharacterAppearanceSwapDialog({
                     <input type="checkbox" checked={rigSupplement.hidePartIds?.includes(part.partId) ?? false} disabled={busy}
                       onChange={event => toggle('hidePartIds', part.partId, event.currentTarget.checked)} />{part.displayName ?? '原部件'}
                   </label>)}
+                  </>}
                 </> : null}
               </details> : null;
             })() : null}
