@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
-import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
+import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
 import { prepareScriptLineVoiceCandidate, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
 import { editShotTake, preserveShotTakes } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -21,6 +21,8 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const [cropStart, setCropStart] = useState('0');
   const [cropEnd, setCropEnd] = useState('');
   const [subtitleOpening, setSubtitleOpening] = useState<ScriptLineSubtitleOpening>('keep');
+  const [reservedTailSilence, setReservedTailSilence] = useState('0');
+  const [manualPerformancePolicy, setManualPerformancePolicy] = useState<BorrowTailManualPolicy>('keep-in-place');
   const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; result: ScriptLineVoiceRevisionPlan }>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string>();
@@ -38,7 +40,9 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const selectedAsset = assets.find(row => row.id === assetId);
   const input = { sourceId, shotId, dialogueId, text, assetId,
     sourceStartMs: cropStart.trim() ? Math.round(Number(cropStart) * 1000) : undefined,
-    sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined };
+    sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined,
+    reservedTailSilenceMs: reservedTailSilence.trim() ? Math.max(0, Math.round(Number(reservedTailSilence) * 1000)) : undefined,
+    manualPerformancePolicy };
   function compare() {
     if (disabled || busy || editorProjectStore.getSnapshot() !== snapshot) return;
     try { setPlan({ snapshot, result: planScriptLineVoiceRevision(snapshot.project, input) }); setError(''); }
@@ -93,6 +97,12 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     <label>字幕开头<select value={subtitleOpening} disabled={disabled || busy} onChange={event => setSubtitleOpening(event.target.value === 'onset' ? 'onset' : 'keep')}>
       <option value="keep">保留原时点</option><option value="onset">新录音开口时</option>
     </select></label>
+    <label>镜尾保护留白（秒）<input type="number" min={0} step="0.001" value={reservedTailSilence} disabled={disabled || busy}
+      onChange={event => { setReservedTailSilence(event.target.value); setPlan(undefined); }} /></label>
+    <label>后句手调口型与表情<select value={manualPerformancePolicy} disabled={disabled || busy}
+      onChange={event => { setManualPerformancePolicy(event.target.value === 'follow-dialogue' ? 'follow-dialogue' : 'keep-in-place'); setPlan(undefined); }}>
+      <option value="keep-in-place">原位保留手调</option><option value="follow-dialogue">授权随句移动</option>
+    </select></label>
     <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较时段方案</button>
     {ready && <ul className="auto-scene-issues">
       <li>原对白 {span(ready.oldTiming)} · 原录音 {ready.oldAssetId ? span(ready.oldRecording) : '未录音'}
@@ -114,6 +124,9 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
             {choice.borrowTail.shortfallMs > 0
               ? ` · 差额 ${seconds(choice.borrowTail.shortfallMs)}`
               : ` · 顺延 ${choice.borrowTail.movedDialogueIds.length} 句 · 镜尾余 ${seconds(choice.borrowTail.remainingTailMs)}`}
+            {choice.borrowTail.conflicts.map(item => <div key={`${item.kind}:${item.dialogueId ?? ''}:${item.eventId ?? ''}:${item.startMs}`}>
+              {item.label}（{span(item)}）
+            </div>)}
           </div>}
           {choice.blockers.map(message => <div key={message}>{message}</div>)}
           {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
