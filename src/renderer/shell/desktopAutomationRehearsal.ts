@@ -1,4 +1,5 @@
 import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
+import { assertEnsembleRhythmFootSelection, replanEnsembleRhythmFoot } from '../../domain/services/EnsembleRhythmFootService';
 import type { ContactPass } from '../../domain/models/layer';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { clearGeneratedContactPass } from '../../domain/services/GeneratedContactPass';
@@ -947,9 +948,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // Existing actor locks are preserved and re-evaluated against the
       // shifted native pose only in the explicitly selected grip workflow.
       const supportedOwner = shot?.layers.some(owner => touched.has(owner.id) && ((owner.endEffectorLocks?.length &&
-        !((action.grip || seatTiming) && owner.id === layer?.id && owner.endEffectorLocks.every(lock => lock.space === 'stage' && (lock.weight ?? 1) === 1))) ||
+        !((action.grip || seatTiming || action.foot) && owner.id === layer?.id && owner.endEffectorLocks.every(lock => lock.space === 'stage' && (lock.weight ?? 1) === 1))) ||
         owner.contactPasses?.length || owner.doorGrip ||
-        owner.parentLayerId || owner.parentKeys?.length || shot.timelineMarkers?.some(row => row.footContact?.layerId === owner.id)));
+        owner.parentLayerId || owner.parentKeys?.length ||
+        (!(action.foot && owner.id === layer?.id) && shot.timelineMarkers?.some(row => row.footContact?.layerId === owner.id))));
       // Contact receipts live on the prop/door, not necessarily on the actor.
       // An independently attached or previously solved object must not be
       // silently dragged out of its proved contact interval by this timing-only slice.
@@ -975,7 +977,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           source.boneTracks?.some(track => !actor.bones?.some(bone => bone.id === track.boneId))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '新演员的动作部件或关节未匹配，保留原节奏并先校准动作。' };
       }
-      if ((action.grip || seatTiming) && layer.endEffectorLocks?.length &&
+      if ((action.grip || seatTiming || action.foot) && layer.endEffectorLocks?.length &&
           (moving.layerIds.includes(layer.id) || shot.timelineEvents.some(row => row.id !== event.id &&
             row.layerId === layer.id && movedEvents.has(row.id)))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '关联会移动本演员选中动作以外的动作或图层键，无法保证固定手脚支撑；请先拆开关联。' };
@@ -989,12 +991,19 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             owner.contactMarks?.some(mark => mark.id === action.grip!.gripMarkId && mark.kind === 'grip')))) {
         return { ok: false, code: 'INVALID_REQUEST', message: '请选择独立道具的明确握点及新演员动作起点；不移动道具或猜测接触对象。' };
       }
+      if (action.foot) {
+        if (moving.driver.edge !== 'start' || touched.has(action.foot.supportLayerId) || moving.layerIds.includes(layer.id) ||
+            shot.timelineEvents.some(row => row.id !== event.id && row.layerId === layer.id && movedEvents.has(row.id))) {
+          return { ok: false, code: 'INVALID_REQUEST', message: '足部重算须从当前动作起点移拍；不同时移动独立地面或本演员其他动作及根键。' };
+        }
+        assertEnsembleRhythmFootSelection(base, shot.id, event.id, action.foot);
+      }
       if (action.cameraFraming) assertEnsembleRhythmCameraKey(base, shot.id, action.cameraFraming);
       const [lock] = action.selection.lockedIntervals;
       if (!lock) throw Error('请选择相邻原节拍。');
       const set: Set = { id: crypto.randomUUID(), goal: '只借原节奏 · 新演员已有动作', base, revision: editor.current.revision,
-        shotIds: [shot.id], scopeOptions: action.grip ? { allowSharedDefinitions: true } : {}, candidates: new Map(),
-        ...((action.grip || seatTiming) && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }),
+        shotIds: [shot.id], scopeOptions: action.grip || action.foot ? { allowSharedDefinitions: true } : {}, candidates: new Map(),
+        ...((action.grip || seatTiming || action.foot) && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }),
         ...(action.partner && { ensemblePartner: true as const }) };
       const originalPartner = action.partner && planEnsemblePartnerReaction(base, base, shot.id, event.id, action.partner);
       const candidates: (ReturnType<typeof summary> & { cameraFraming?: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'>;
@@ -1057,6 +1066,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 [], undefined, [], retimed.retimeBaseline?.[0]);
             }
           }
+          if (action.foot) {
+            const prior = candidate;
+            const replanned = replanEnsembleRhythmFoot(base, prior.project, shot.id, event.id, action.foot);
+            set.candidates.delete(prior.id);
+            candidate = makeCandidate(set, label, replanned, [], prior.changes, false, pathKeys(prior.followingPaths),
+              [], undefined, [], prior.retimeBaseline?.[0]);
+          }
           const partner = action.partner && planEnsemblePartnerReaction(base, candidate.project, shot.id, event.id, action.partner);
           if (partner) {
             const retimed = candidate;
@@ -1066,7 +1082,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             candidate = makeCandidate(set, label, partner.project, [], changes, false, pathKeys(retimed.followingPaths),
               [], undefined, [], retimed.retimeBaseline?.[0]);
           }
-          if (action.grip || seatTiming) {
+          if (action.grip || seatTiming || action.foot) {
             // Check every affected native frame for unrelated pre-existing fixed
             // support, in addition to the formal reach/seat solver's own proof.
             const locks = layer.endEffectorLocks ?? [];
