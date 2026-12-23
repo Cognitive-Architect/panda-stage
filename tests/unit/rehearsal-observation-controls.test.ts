@@ -1227,6 +1227,13 @@ it('keeps a method guess, trial approval and explicit activation distinct in the
   editorProjectStore.open('method-test.pandastage', project);
   const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const candidates = ['A', 'B'].map(label => ({ id: crypto.randomUUID(), label }));
+  const walking = { layerId: crypto.randomUUID(), boneId: crypto.randomUUID() };
+  const seated = { layerId: crypto.randomUUID(), boneId: crypto.randomUUID() };
+  const selectActor = (id: string) => act(async () => {
+    const control = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith('落脚对齐'))!.querySelector('select')!;
+    control.value = id;
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 0, status: 'completed', playbackAvailable: false, candidates: [] } }));
   const button = (label: string) => [...host.querySelectorAll('button')].find(node => node.textContent === label)!;
   const enter = (label: string, value: string) => act(async () => {
@@ -1237,13 +1244,14 @@ it('keeps a method guess, trial approval and explicit activation distinct in the
   function Workspace() {
     const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
     return createElement(RehearsalObservationControls, { setId, shotId: project.shots[0]!.id, revision: snapshot.revision, session, candidates,
-      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit });
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 },
+      followTargets: [walking, seated], contactLayers: [{ id: walking.layerId, label: '走路演员' }, { id: seated.layerId, label: '坐姿演员' }], submit });
   }
   try {
     await act(async () => root.render(createElement(Workspace)));
     const method = { version: 1, kind: 'three-view-foot-follow', widthRatio: 0.4, heightRatio: 0.5 };
     await enter('方法文本', JSON.stringify(method));
-    await enter('适用条件', '三版同镜');
+    await enter('适用条件', '走路且侧身遮挡');
     await enter('遇到遮挡时的提醒', '先手标');
     await act(async () => button('仅保留方法猜想').click());
     expect(button('明确启用此方法')).toBeUndefined();
@@ -1256,7 +1264,25 @@ it('keeps a method guess, trial approval and explicit activation distinct in the
     expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active?.method).toEqual(method);
     await act(async () => button('载入启用方法').click());
     await enter('我已确认遮挡的帧', '21');
+    await selectActor(walking.layerId);
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    expect(host.textContent).toContain('走路且侧身遮挡');
+    const confirmation = () => [...host.querySelectorAll('label')].find(item =>
+      item.textContent?.startsWith('确认本轮符合条件'))!.querySelector<HTMLInputElement>('input')!;
+    const beforeConsent = editorProjectStore.getSnapshot();
+    await act(async () => confirmation().click());
     expect(host.textContent).toContain('此轮已标遮挡：先手标');
+    expect(editorProjectStore.getSnapshot()).toBe(beforeConsent);
+    await selectActor(seated.layerId);
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    expect(confirmation().checked).toBe(false);
+    await selectActor(walking.layerId);
+    expect(confirmation().checked).toBe(false);
+    await act(async () => confirmation().click());
+    expect(host.textContent).toContain('此轮已标遮挡：先手标');
+    await enter('我已确认遮挡的帧', '22');
+    expect(host.textContent).not.toContain('此轮已标遮挡：先手标');
+    expect(confirmation().checked).toBe(false);
     expect(submit).not.toHaveBeenCalled();
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
     await act(async () => button('停用并保留回退').click());

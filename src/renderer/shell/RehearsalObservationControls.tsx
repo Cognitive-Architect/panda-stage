@@ -200,6 +200,18 @@ export interface RehearsalObservationControlsProps {
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
+/** The director, not the shared crop ratios, decides whether a saved counterexample applies. */
+function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: string; advice: string; disabled: boolean }) {
+  const [confirmed, setConfirmed] = useState(false);
+  return <div>
+    <label><input type="checkbox" checked={confirmed} disabled={disabled}
+      onChange={event => setConfirmed(event.currentTarget.checked)} />确认本轮符合条件：{condition}</label>
+    {confirmed
+      ? <p role="status">此轮已标遮挡：{advice}。可手标、跳过或保留原景。</p>
+      : <p>适用情境待核；可不采用此提醒。</p>}
+  </div>;
+}
+
 export function RehearsalObservationControls({
   setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
@@ -451,6 +463,7 @@ export function RehearsalObservationControls({
     new Set(occludedFrames).size !== occludedFrames.length;
   // These are output pixels for this exact actor, revision and comparison, not reusable method inputs.
   const manualScope = JSON.stringify([scope, shotId, output.width, output.height, selectedCandidates, trialActor]);
+  const adviceScope = JSON.stringify([scope, first, last, output, chosen.map(row => [row.id, row.version]), trialActor, occludedFrames]);
   const manualText = manualFollow?.scope === manualScope ? manualFollow.byCandidate : {};
   const tracks: NonNullable<NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['methodTrial']>['tracks']> = [];
   let manualInvalid = false;
@@ -897,7 +910,8 @@ export function RehearsalObservationControls({
         </>}
         {occludedFrames.length > 0 && parsedMethod?.success && [methodLibrary?.active, methodLibrary?.proposal?.trialApproved ? methodLibrary.proposal : undefined]
           .filter(record => record?.occludedAdvice && JSON.stringify(record.method) === JSON.stringify(parsedMethod.data))
-          .map(record => <p key={record!.id} role="status">此轮已标遮挡：{record!.occludedAdvice}。可手标、跳过或保留原景。</p>)}
+          .map(record => <FollowAdviceConfirmation key={JSON.stringify([adviceScope, record!.id, record!.condition, record!.occludedAdvice])}
+            condition={record!.condition} advice={record!.occludedAdvice!} disabled={trialBlocked || !trialActor} />)}
         <p>保存方法会更新工程修订，旧候选不会自动执行或写入。</p>
         {methodNotice && <p role="status">{methodNotice}</p>}
       </details>}
