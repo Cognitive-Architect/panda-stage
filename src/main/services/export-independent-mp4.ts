@@ -7,6 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 import { writeEncoderFrame } from './export-encoder-write';
 import { evaluateAnimationTrackAtTime } from '../../domain/evaluate-animation-core';
 import { normalizeShotTimeMs } from '../../domain/evaluate-shot-at-time';
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { approvedShotIds } from '../../domain/services/ShotFinalService';
 import type { Shot } from '../../domain/models';
 import type { IdleShotHints } from '../../shared/export-idle';
@@ -26,7 +27,7 @@ import { frozenVisualInputs, pictureSettings, shotVisualCommon, visualManifest }
 import { prepareRepeatFrame } from './export-repeat-frame';
 
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
@@ -68,7 +69,7 @@ function shotSegmentInputs(shot: Shot) {
 
 export async function planShotSegments(candidate: FrozenExportInput['candidate'], visual: ReturnType<typeof visualManifest>,
   frames: Iterable<ProjectFrameScheduleEntry>, frameCount: number, route: string, encoder: string,
-  raw: boolean, signal?: AbortSignal, onPose?: (shotId: string, time: number, key: string) => void): Promise<Layout[] | undefined> {
+  raw: boolean, signal?: AbortSignal, onPose?: (shotId: string, time: number, key: string) => void, mixedMedia = false): Promise<Layout[] | undefined> {
   const { project } = candidate;
   const renderSettings = pictureSettings(candidate.renderSettings);
   if (visual.reason) return undefined;
@@ -84,6 +85,7 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
   let emitted = 0;
   let current: Shot | undefined;
   let currentCommon = '';
+  let cacheable = true;
   let currentBucket: number | undefined;
   let keyFor: ReturnType<typeof shotSegmentInputs> | undefined;
   let drawingAt: ReturnType<typeof prepareRepeatFrame>;
@@ -109,20 +111,24 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
       let drawings: (string | undefined)[] | undefined;
       try { if (drawingAt) drawings = group.map(drawingAt); }
       catch { drawingAt = undefined; }
-      // Complex content retains the conservative authored-input signature.
-      const cacheKey = drawings?.every(Boolean)
-        ? hash([projection, drawings])
-        : hash([currentCommon, keyFor(group)]);
+      // The ordinary route retains its conservative authored-input signature
+      // for complex content. Mixed media only persists an actual per-frame
+      // draw proof; unknown transforms or dependencies stay attempt-private.
+      const exact = drawings?.every(Boolean);
+      const proven = cacheable && (!mixedMedia || exact);
+      const cacheKey = !proven ? hash(['unverified-mixed', current.id, emitted, group.length])
+        : exact ? hash([projection, drawings]) : hash([currentCommon, keyFor(group)]);
       // The writer can reuse these exact, media-qualified draw keys
       // instead of evaluating every pose again in the ordered writer.
-      if (onPose && drawings) {
+      if (proven && onPose && drawings) {
         const shotId = current.id;
         drawings.forEach((key, i) => {
           if (key) onPose(shotId, group[i]!, 'local:pose:' + hash([currentCommon, shotId, key]));
         });
       }
       layout.push({ from: emitted, count: group.length, cacheKey, shotId: current.id, localStartMs: group[0]!,
-        ...(approved.has(current.id) && { priority: true }),
+        ...(proven && approved.has(current.id) && { priority: true }),
+        ...(!proven && { cacheable: false as const }),
         name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
       emitted += group.length;
       await setImmediate();
@@ -133,18 +139,19 @@ export async function planShotSegments(candidate: FrozenExportInput['candidate']
     return true;
   }
   for (const frame of frames) {
-    const shot = sources.get(frame.shotId);
+    const shot = sources.get(frame.shotId) ?? (mixedMedia ? originals.get(frame.shotId) : undefined);
     if (!shot || index !== frame.frameIndex) return undefined;
     if (shot !== current) {
       if (!await flushShot()) return undefined;
       current = shot;
       const original = originals.get(shot.id)!;
       let scopedCommon: string | undefined;
-      try { scopedCommon = shotVisualCommon(candidate, visual, original); }
+      try { if (!mixedMedia || sources.has(shot.id)) scopedCommon = shotVisualCommon(candidate, visual, original); }
       catch { scopedCommon = undefined; }
+      cacheable = !mixedMedia || Boolean(scopedCommon);
       currentCommon = hash(['shot-segments-v3', scopedCommon ?? visual.common, route, encoder, renderSettings, raw]);
       keyFor = shotSegmentInputs(shot);
-      try { drawingAt = prepareRepeatFrame(candidate, original, images, visual.fontSession); }
+      try { drawingAt = cacheable ? prepareRepeatFrame(candidate, original, images, visual.fontSession) : undefined; }
       catch { drawingAt = undefined; }
     }
     const bucket = Math.floor(frameIndexForTimeMs(frame.shotLocalTimeMs, renderSettings.fps) / segmentSize);
@@ -167,6 +174,30 @@ export function supportsIndependentMp4(candidate: FrozenExportInput['candidate']
     'format' in settings && settings.format === 'mp4' &&
     candidate.cameraMode === 'static' && !(settings.width % 2 || settings.height % 2) &&
     frameCount <= settings.fps * 2 * maximumSegments;
+}
+
+/** Mixed video is intentionally non-reusable. Prove image-only shots with
+ * the same frozen visual contract and leave every other shot private to this
+ * attempt. The ordered PNG encoder still publishes a single complete track. */
+export async function planMixedMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
+  frameCount: number, route: string, encoder: string, scopedShots: Shot[], signal?: AbortSignal, fontEnvironment?: string) {
+  const { candidate } = input;
+  if (!supportsIndependentMp4(candidate, frameCount) || candidate.actorDelivery || candidate.composition ||
+      !input.media.some(item => item.kind === 'video')) return undefined;
+  const eligible = scopedShots.filter(shot => {
+    if (shot.sharedSceneLink || shot.layers.some(layer => layer.visualPlaceholder ||
+        !['asset', 'character', 'control'].includes(layer.source.kind))) return false;
+    try {
+      const dependencies = collectExportPreparationMedia({ ...candidate.project, shots: [shot] }, undefined, undefined, []);
+      return dependencies.every(({ asset }) => asset.kind === 'image' || asset.kind === 'audio');
+    } catch { return false; }
+  });
+  if (!eligible.length || eligible.length === scopedShots.length) return undefined;
+  const visual = frozenVisualInputs({ ...input, media: input.media.filter(row => row.kind !== 'video'),
+    candidate: { ...candidate, mediaManifest: candidate.mediaManifest.filter(row => row.kind !== 'video') } },
+  eligible, fontEnvironment);
+  const plan = await planShotSegments(candidate, visual, frames, frameCount, route, encoder, false, signal, undefined, true);
+  return plan?.some(chunk => chunk.cacheable !== false) && plan.some(chunk => chunk.cacheable === false) ? plan : undefined;
 }
 
 export async function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
@@ -298,6 +329,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
+    if (chunk.cacheable === false) return { key, hit: false, slot: -1, miss: 'unverified-mixed-media' as const };
     const repeatOf = chunk.shotId ? seen.get(key) : undefined;
     if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
     seen.set(key, index);
@@ -314,8 +346,8 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   });
   // Retain previous versions when space permits, evict oldest entries first.
   const unused = [...free].sort(compareSlots);
-  const priorityKeys = new Set(layout.flatMap((chunk, i) => chunk.priority ? [matches[i]!.key] : []));
-  const misses = matches.filter(match => !match.hit)
+  const priorityKeys = new Set(layout.flatMap((chunk, i) => chunk.priority && chunk.cacheable !== false ? [matches[i]!.key] : []));
+  const misses = matches.filter(match => !match.hit && match.miss !== 'unverified-mixed-media')
     .sort((a, b) => Number(priorityKeys.has(b.key)) - Number(priorityKeys.has(a.key)));
   for (const match of misses) match.slot = unused.shift() ?? -1;
   return { reordered, matches, priorityKeys };

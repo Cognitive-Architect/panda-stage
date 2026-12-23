@@ -16,7 +16,7 @@ import type { ExportCacheAction } from '../../shared/export-cache';
 import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
-  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planShotSegments,
+  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planMixedMp4Segments, planShotSegments,
   runIndependentMp4, segmentSchedule, supportsIndependentMp4,
 } from './export-independent-mp4';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
@@ -2067,11 +2067,13 @@ export class ExportService {
       );
       let segmented: FrameExportMetrics | undefined;
       let firstSegment: IdleRenderResult['firstSegment'];
+      const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
+        'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const shotPayload = checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
-      if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && !videoSupply && !h264Encoder && !this.renderer.directTargetOutput &&
-          this.visualIntermediate?.active && (shotPayload || segmentPreference === '1') &&
+      if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
+          this.visualIntermediate?.active && (shotPayload || mixedSegments || segmentPreference === '1') &&
           process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
           adapter.getResumeEncoderIdentity && adapter.encodeIndependentMp4Segment &&
           adapter.inspectIndependentMp4 && adapter.joinIndependentMp4Segments) {
@@ -2079,9 +2081,13 @@ export class ExportService {
         const rendererPath = this.renderer.visualCacheIdentity;
         const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
-        const plan = encoder ? await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames,
-          JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]), encoder, shotPayload, shots, signal,
-          this.visualIntermediate.subtitleEnvironment, shortRange && shotPayload === 'rgba' ? reuse?.planPose : undefined) : undefined;
+        const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
+        const plan = encoder ? mixedSegments
+          ? await planMixedMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
+            this.visualIntermediate.subtitleEnvironment)
+          : await planIndependentMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shotPayload, shots, signal,
+            this.visualIntermediate.subtitleEnvironment, shortRange && shotPayload === 'rgba' ? reuse?.planPose : undefined)
+          : undefined;
         if (plan) {
           const ordinaryAttempt = rgbaAttemptId;
           if (shotPayload !== 'rgba') rgbaAttemptId = undefined;

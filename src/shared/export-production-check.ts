@@ -7,7 +7,7 @@ export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
     status: z.literal('estimated'), route: z.enum(['track', 'segments']),
     totalFrames: Count, encodedReuseFrames: Count, encoderInputFrames: Count,
     ranges: z.array(z.strictObject({ shotId: z.string(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
-      reason: z.enum(['slot-budget', 'no-indexed-match']).optional() })),
+      reason: z.enum(['slot-budget', 'no-indexed-match', 'unverified-mixed-media']).optional() })),
   }),
 ]);
 export type ExportReuseEstimate = z.infer<typeof ExportReuseEstimateSchema>;
@@ -22,7 +22,7 @@ export type RasterDecision = z.infer<typeof RasterDecisionSchema>;
 export type RasterDecisions = z.infer<typeof RasterDecisionsSchema>;
 
 export const SegmentRedrawReasonSchema = z.enum([
-  'slot-budget', 'no-indexed-match', 'checkpoint-unavailable', 'checkpoint-verification', 'repeat-link-unavailable',
+  'slot-budget', 'no-indexed-match', 'unverified-mixed-media', 'checkpoint-unavailable', 'checkpoint-verification', 'repeat-link-unavailable',
 ]);
 export const SegmentRedrawReasonsSchema = z.partialRecord(SegmentRedrawReasonSchema, Count);
 export type SegmentRedrawReasons = z.infer<typeof SegmentRedrawReasonsSchema>;
