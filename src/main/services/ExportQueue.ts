@@ -17,6 +17,7 @@ import { QueuePreparationError, type ExportQueueStore } from './ExportQueueStore
 import type { ExportService } from './ExportService';
 import { withPresentationViewport } from '../../shared/export-output-profile';
 import { resolveExportScope } from '../../shared/export-types';
+import { summarizeExportDeliveryTiming } from '../../shared/export-production-check';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 
 type Store = Pick<ExportQueueStore, 'load' | 'save' | 'batchReader' | 'freeze' | 'retain' | 'acquire' | 'release'>
@@ -274,6 +275,7 @@ export class ExportQueue {
         if (find(index, jobId)) throw new QueueCommandError('JOB_ID_CONFLICT');
         const entry: QueueItem = { jobId, snapshotId, projectId: project.id, projectName: project.name, dirty,
           signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
+          submittedAt: input.candidate.preparationTiming?.submittedAt ?? new Date().toISOString(),
           outputPath: outputIntent.targetPath, attempts: 0, hasStarted: false, state: 'queued' };
         index.items.push(entry);
         return entry;
@@ -328,7 +330,7 @@ export class ExportQueue {
         throw new QueueCommandError('JOB_ID_CONFLICT');
       const item: QueueItem = { jobId, signature, state: 'preparing', attempts: 0, hasStarted: false,
         projectId: snapshot.project.id, projectName: snapshot.project.name, revision: snapshot.revision,
-        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
+        dirty: snapshot.dirty, capturedAt: new Date().toISOString(), submittedAt: new Date().toISOString(), outputPath: request.outputPath, format: request.series?.audioStem ? 'wav' : target.format,
         ...(request.series ? { series: request.series } : {}), ...(request.actorDelivery ? { actorDelivery: request.actorDelivery, actorProjectRoot: root, actorOutput: request.target.output } : {}) };
       draft.items.push(item);
       return { item, created: true };
@@ -712,7 +714,10 @@ export class ExportQueue {
         if (record?.exportStats) {
           const { renderedByShot, ...summary } = record.exportStats;
           void renderedByShot;
-          entry.stats = summary;
+          entry.stats = { ...summary, ...(summary.deliveryTiming && {
+            deliveryTiming: summarizeExportDeliveryTiming(summary.deliveryTiming.preparation, summary.deliveryTiming.publishedAt,
+              entry.completedAt, entry.submittedAt ?? summary.deliveryTiming.submittedAt),
+          }) };
         }
       });
       if (!input.candidate.pngSequence) this.onCompleted?.(outputPath);

@@ -509,6 +509,7 @@ it('prepares more than 512 workbench sources without materializing all audio at 
       output: { width: 320, height: 240, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false },
     });
     if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
+    expect(prepared.candidate.preparationTiming).toMatchObject({ submittedAt: expect.any(String), preflightMs: expect.any(Number), freezeMs: expect.any(Number) });
     expect(prepared.candidate.mediaManifest.filter(entry => entry.kind === 'audio')).toHaveLength(513);
     const storeReads = vi.spyOn(fixture.fileStore, 'readAsset');
     const input = await fixture.service.acquireCandidateForExport(prepared.candidate.snapshotId);

@@ -206,7 +206,12 @@ it('keeps a changed target for review, bounds temporary failures and delivers th
 it('keeps distinct picture reuse, mux and fallback measurements in the reopened formal queue', async () => {
   const q = queueHarness(), request = order();
   await q.reopen();
+  const submitted = new Date().toISOString(), published = new Date(Date.now() + 5).toISOString();
   q.setStats({ elapsedMs: 812, publishedMs: 810, intervals: { muxMs: 155 }, renderedFrames: 0, discardedCaptures: 2,
+    captureWork: { acceptedCaptures: 0, stages: {} }, deliveryTiming: {
+      preparation: { submittedAt: submitted, preflightMs: 40, freezeMs: 50 }, publishedAt: published,
+      completedAt: published, playback: 'unobserved',
+    },
     visualReuseFrames: 0, checkpointFrames: 0, encodedReuseFrames: 72, repeatedSegmentFrames: 0, encoderInputFrames: 0,
     encoderInputBytes: 0, route: 'track', soundtrack: 'mixed', avMux: 'performed', checkpoint: 'available', fallbacks: ['edition-verification'] });
   await q.submit(request);
@@ -219,6 +224,9 @@ it('keeps distinct picture reuse, mux and fallback measurements in the reopened 
     renderedFrames: 0, visualReuseFrames: 0, checkpointFrames: 0, encoderInputFrames: 0,
     encodedReuseFrames: 72, soundtrack: 'mixed', avMux: 'performed', fallbacks: ['edition-verification'],
     elapsedMs: 812, publishedMs: 810, intervals: { muxMs: 155 },
+    captureWork: { acceptedCaptures: 0, stages: {} },
+    deliveryTiming: { submittedAt: submitted, publishedAt: published, submittedToPublishedMs: 5, playback: 'unobserved',
+      preparation: { preflightMs: 40, freezeMs: 50 }, submittedToCompletedMs: expect.any(Number) },
   } });
   expect((await q.page()).items[0]?.stats).not.toHaveProperty('frameWork');
 });

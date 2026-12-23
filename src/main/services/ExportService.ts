@@ -8,7 +8,7 @@ import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
-import type { ExportReuseEstimate, RasterDecision, RasterDecisions, SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
+import { countExportCapture, summarizeExportDeliveryTiming, type ExportCaptureWork, type ExportDeliveryTiming, type ExportReuseEstimate, type RasterDecision, type RasterDecisions, type SegmentRecoveryRange, type SegmentRedrawReasons } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
@@ -186,6 +186,8 @@ export interface ExportJobRecord {
     intervals: Record<string, number>;
     publishedMs?: number;
     frameWork?: FrameExportMetrics['timing'];
+    captureWork?: ExportCaptureWork;
+    deliveryTiming?: ExportDeliveryTiming;
     renderedFrames: number;
     renderedByShot?: Record<string, number>;
     discardedCaptures: number;
@@ -209,6 +211,7 @@ export interface ExportJobRecord {
 
 interface FrameExportMetrics {
   peakPendingWrites: number;
+  captureWork?: ExportCaptureWork;
   reusedVisualFrames?: number;
   rasterDecisions?: RasterDecisions;
   resumedFrames?: number;
@@ -845,7 +848,7 @@ export class ExportService {
         renderedFrames: record.totalFrames - (render.reusedVisualFrames ?? 0) - (render.resumedFrames ?? 0),
         discardedCaptures: 0, visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
         encodedReuseFrames: 0, repeatedSegmentFrames: 0, encoderInputFrames: 0, encoderInputBytes: 0, avMux: 'not-needed',
-        rasterDecisions: render.rasterDecisions,
+        rasterDecisions: render.rasterDecisions, captureWork: render.captureWork,
       };
       record.outputPath = outputPath;
       record.incomplete = false;
@@ -2055,7 +2058,7 @@ export class ExportService {
           checkpoint: () => !segments && cachePlan?.writable !== false && !checkpoint?.trackOnly && this.visualIntermediate?.active &&
             checkpointPath === this.renderer.visualCacheIdentity ? checkpoint : undefined,
           idleFrameResume,
-          trace,
+          trace: true,
           write: (fileName, bytes, frameIndex) => {
             encoderInputFrames++;
             return segments ? segments.write(frameIndex, bytes) : pipe
@@ -2368,6 +2371,7 @@ export class ExportService {
       }
       mark('cleanupAndPublishMs');
       const publishedMs = Math.round(performance.now() - startedAt);
+      const publishedAt = new Date().toISOString();
       await visualReuse?.publish();
       this.rememberRange(restoredVideo ? rangeFrames : segmented ? visualReuse?.rangeFrames() : undefined);
       const elapsedMs = Math.round(performance.now() - startedAt);
@@ -2378,7 +2382,9 @@ export class ExportService {
         ...(render.encodedSegmentsReused !== undefined && { encodedSegmentsReused: render.encodedSegmentsReused }),
         ...(render.segmentRedrawReasons && { segmentRedrawReasons: render.segmentRedrawReasons }),
         ...(render.segmentRecoveryRanges && { segmentRecoveryRanges: render.segmentRecoveryRanges }),
-        elapsedMs, intervals, publishedMs, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
+        elapsedMs, intervals, publishedMs,
+        deliveryTiming: summarizeExportDeliveryTiming(input.candidate.preparationTiming, publishedAt, new Date().toISOString()),
+        ...(render.captureWork ? { captureWork: render.captureWork } : renderedFrames === 0 ? { captureWork: { acceptedCaptures: 0, stages: {} } } : {}), route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         ...(render.timing && { frameWork: render.timing }),
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
         ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
@@ -2726,6 +2732,7 @@ export class ExportService {
     let totalBytes = 0;
     let reusedVisualFrames = 0;
     const rasterDecisions: RasterDecisions = {};
+    const captureWork: ExportCaptureWork = { acceptedCaptures: 0, stages: {} };
     const decide = (reason: RasterDecision) => { rasterDecisions[reason] = (rasterDecisions[reason] ?? 0) + 1; };
     let resumedFrames = 0;
     const idleJournalFrames = schedule?.idleFrameResume ?? 0;
@@ -3009,6 +3016,7 @@ export class ExportService {
             }
             frameBytes = rendered.pngBytes;
           }
+          countExportCapture(captureWork, rendered.captureTiming);
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
           if (heldKey && heldKey === schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) {
             previousStill = { key: heldKey, bytes: frameBytes };
@@ -3084,6 +3092,7 @@ export class ExportService {
     const endMemory = process.memoryUsage();
     return {
       peakPendingWrites,
+      captureWork,
       totalBytes,
       ...(timing ? { timing } : {}),
       ...(reusedVisualFrames ? { reusedVisualFrames } : {}),
@@ -3266,6 +3275,12 @@ export class ExportService {
         : {}),
       ...(record.status === 'failed' && record.recoveryPath ? { recoveryPath: record.recoveryPath } : {}),
       ...(record.status === 'completed' && record.exportStats?.rasterDecisions ? { rasterDecisions: record.exportStats.rasterDecisions } : {}),
+      ...(record.status === 'completed' && record.exportStats && {
+        ...(record.exportStats.captureWork && { captureWork: record.exportStats.captureWork }),
+        ...(record.exportStats.deliveryTiming && { deliveryTiming: record.exportStats.deliveryTiming }),
+        ...(record.exportStats.frameWork && { frameWork: record.exportStats.frameWork }),
+        stageIntervals: record.exportStats.intervals,
+      }),
       ...(record.status === 'completed' && record.exportStats?.segmentRecoveryRanges
         ? { segmentRecoveryRanges: record.exportStats.segmentRecoveryRanges } : {}),
       ...(record.status === 'completed' && record.deliveryWarnings?.length

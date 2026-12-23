@@ -77,7 +77,10 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
         capture(request.frameIndex, request.shotId);
         const { width, height } = dimensions;
         const data = Uint8Array.from({ length: width * height * 4 }, (_, i) => i % 4 === 3 ? 255 : (i + 7 * request.frameIndex) % 256);
-        return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data })) };
+        return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data })),
+          // Synthetic duration seam only; FFmpeg below is real. Deliberately
+          // omit readback and some draw observations instead of inventing zero.
+          captureTiming: { evaluationMs: 1, pngCaptureEncodeMs: 2, ...(capture.mock.calls.length > 1 && { primaryDrawMs: 3 }) } };
       },
       cancelJob: () => false,
     };
@@ -90,7 +93,8 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       const media: FrozenExportInput['media'] = sound ? [...pictures, { assetId: selectedSound, kind: 'audio', mimeType: 'audio/wav', bytes: sound }] : pictures;
       const service = kind === 'shot' && !vertical ? sameSession : createService();
       const result = await service.startFormalExport({ media, candidate: {
-        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
+        project: edit, projectRoot: root, projectId: edit.id, openInstanceId: 1, dirtyAtCapture: false,
+        preparationTiming: { submittedAt: new Date().toISOString(), preflightMs: 5, freezeMs: 7 }, cameraMode: 'static', scope, dialogueSilence, mutedRoles,
         mediaManifest: media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType, sha256: sha(asset.bytes!) })),
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
           width: vertical ? 16 : 24, height: vertical ? 24 : 16, fps: 24, audio: true }, 'mp4'),
@@ -151,6 +155,18 @@ it.each(['shot', 'sequence', 'voice'] as const)('reuses exactly the encoded pict
       expect(coldStats.intervals.muxMs).toBeLessThan(probeDelayMs);
     }
     expect(coldStats.renderedFrames).toBeGreaterThan(0);
+    expect(coldStats.captureWork).toMatchObject({ acceptedCaptures: coldStats.renderedFrames, stages: {
+      evaluationMs: { measured: coldStats.renderedFrames, elapsedMs: coldStats.renderedFrames },
+      pngCaptureEncodeMs: { measured: coldStats.renderedFrames, elapsedMs: 2 * coldStats.renderedFrames },
+    } });
+    if (coldStats.renderedFrames > 1) expect(coldStats.captureWork!.stages.primaryDrawMs).toEqual({
+      measured: coldStats.renderedFrames - 1, elapsedMs: 3 * (coldStats.renderedFrames - 1),
+    });
+    else expect(coldStats.captureWork!.stages).not.toHaveProperty('primaryDrawMs');
+    expect(coldStats.captureWork!.stages).not.toHaveProperty('pixelReadbackMs');
+    expect(coldStats.deliveryTiming).toMatchObject({ preparation: { preflightMs: 5, freezeMs: 7 },
+      submittedToPublishedMs: expect.any(Number), submittedToCompletedMs: expect.any(Number), playback: 'unobserved' });
+    expect(coldStats.deliveryTiming!.submittedToCompletedMs).toBeGreaterThanOrEqual(coldStats.deliveryTiming!.submittedToPublishedMs!);
     expect(coldStats.frameWork!.renderedPayloadBytes).toBeGreaterThan(0);
     expect(coldStats.intervals.encoderTailMs).toBeGreaterThanOrEqual(0);
     expect(coldStats.publishedMs).toBeGreaterThanOrEqual(0);

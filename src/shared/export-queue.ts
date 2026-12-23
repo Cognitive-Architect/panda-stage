@@ -7,7 +7,7 @@ import { ExportOutputConfigurationSchema } from './export-output-profile';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { DeliveryCopySchema, DeliveryFormatSchema, DeliveryOptionsSchema } from './export-delivery';
 import { ExportTargetSchema } from './desktop-export-target';
-import { RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
+import { ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema, SegmentRedrawReasonsSchema } from './export-production-check';
 import { DeliveryMediaSchema, ReviewResultSchema, ReviewTargetSchema, ReviewWorkSchema } from './export-review';
 import { ExportPreparationCameraModeSchema, ExportOutputTargetIdentitySchema, ExportPreparationIssueSchema } from './export-preparation-types';
 import { DesktopLocalProjectPathSchema } from './structured-script-input';
@@ -39,7 +39,7 @@ export type QueueAction = z.infer<typeof QueueActionSchema>;
 export const QueueItemSchema = z.strictObject({
   jobId: z.uuid(), signature: z.string().regex(/^[a-f0-9]{64}$/u), snapshotId: z.uuid().optional(),
   projectId: z.uuid(), projectName: z.string(), revision: z.number().int().nonnegative(),
-  capturedAt: z.string().datetime(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
+  capturedAt: z.string().datetime(), submittedAt: z.string().datetime().optional(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
   state: z.enum(['preparing', 'queued', 'paused', 'running', 'failed', 'completed', 'cancelled', 'attention']),
   series: SeriesDeliveryTagSchema.optional(),
   actorDelivery: ActorDeliverySegmentSchema.optional(),
@@ -69,11 +69,8 @@ export const QueueItemSchema = z.strictObject({
     checkpoint: z.string().optional(), fallbacks: z.array(z.string()).optional(),
     intervals: z.record(z.string(), z.number().nonnegative()).optional(),
     publishedMs: z.number().nonnegative().optional(),
-    frameWork: z.strictObject({
-      loadMs: z.number().nonnegative(), mediaSupplyMs: z.number().nonnegative(),
-      renderRoundTripMs: z.number().nonnegative(), sinkBackpressureMs: z.number().nonnegative(),
-      finalDrainMs: z.number().nonnegative(), renderedPayloadBytes: z.number().int().nonnegative(),
-    }).optional(),
+    captureWork: ExportCaptureWorkSchema.optional(), deliveryTiming: ExportDeliveryTimingSchema.optional(),
+    frameWork: ExportFrameWorkSchema.optional(),
   }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;

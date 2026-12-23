@@ -546,7 +546,8 @@ export class ExportPreparationService {
     { audioBus, mutedRoles }: { audioBus?: SeriesAudioBus; mutedRoles?: ExportPreparationCandidate['mutedRoles'] } = {},
   ): Promise<ExportPreparationResponse> {
     const audioOnly = audioBus !== undefined;
-    const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
+    const startedAt = performance.now();
+    const submittedAt = this.now().toISOString();
     const request = ExportPreparationRequestSchema.parse(
       rawRequest,
     ) as ExportPreparationRequest;
@@ -897,6 +898,7 @@ export class ExportPreparationService {
         return this.block(request.attemptId, issues, diagnosticDetails.join('\n'), preflight);
       }
 
+      const freezeStartedAt = performance.now();
       await this.fileStore.create(snapshotId);
       snapshotDirectoryCreated = true;
       const mediaManifest: ExportPreparationMediaManifestEntry[] = [];
@@ -1025,6 +1027,8 @@ export class ExportPreparationService {
         dirtyAtCapture: request.dirty,
         ...(pngSequence ? { pngSequence: pngSequence } : {}),
         capturedAt: this.now().toISOString(),
+        preparationTiming: { submittedAt, preflightMs: Math.round(freezeStartedAt - startedAt),
+          freezeMs: Math.round(performance.now() - freezeStartedAt) },
         project,
         ...(requestedScope ? { scope: requestedScope } : {}),
         ...(presentation ? { presentationId: presentation.profile.id } : {}),
@@ -1061,7 +1065,7 @@ export class ExportPreparationService {
       });
       this.scheduleCandidateExpiry(snapshotId);
       await this.pruneCandidateLimit();
-      if (startedAt !== null) console.info('PANDA_STAGE_O1_FREEZE ' + JSON.stringify({
+      if (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1') console.info('PANDA_STAGE_O1_FREEZE ' + JSON.stringify({
         attemptId: request.attemptId, snapshotId, mediaCount: mediaManifest.length,
         frozenBytes: candidate.totalMediaBytes, elapsedMs: Math.round(performance.now() - startedAt),
       }));

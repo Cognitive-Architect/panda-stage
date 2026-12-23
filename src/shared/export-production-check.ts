@@ -12,6 +12,53 @@ export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
 ]);
 export type ExportReuseEstimate = z.infer<typeof ExportReuseEstimateSchema>;
 
+/** Per-frame durations are nested observations, not additive wall time.
+ * Omitted is unknown (legacy RAF / inseparable PNG readback / older clients). */
+export const ExportCaptureStageSchema = z.enum(['evaluationMs', 'primaryDrawMs', 'outgoingDrawMs', 'stageCaptureMs',
+  'outputCompositionMs', 'pixelReadbackMs', 'rgbPackMs', 'rgbReadbackAndPackMs', 'pngCaptureEncodeMs']);
+export const ExportCaptureTimingSchema = z.partialRecord(ExportCaptureStageSchema, z.number().finite().nonnegative().max(3_600_000));
+export type ExportCaptureTiming = z.infer<typeof ExportCaptureTimingSchema>;
+export const ExportCaptureWorkSchema = z.strictObject({ acceptedCaptures: Count, stages: z.partialRecord(ExportCaptureStageSchema,
+  z.strictObject({ measured: Count, elapsedMs: z.number().finite().nonnegative() })) });
+export type ExportCaptureWork = z.infer<typeof ExportCaptureWorkSchema>;
+export const ExportFrameWorkSchema = z.strictObject({
+  loadMs: z.number().nonnegative(), mediaSupplyMs: z.number().nonnegative(),
+  renderRoundTripMs: z.number().nonnegative(), sinkBackpressureMs: z.number().nonnegative(),
+  finalDrainMs: z.number().nonnegative(), renderedPayloadBytes: Count,
+});
+export type ExportFrameWork = z.infer<typeof ExportFrameWorkSchema>;
+
+
+export const ExportPreparationTimingSchema = z.strictObject({ submittedAt: z.string().datetime(), preflightMs: z.number().nonnegative(),
+  freezeMs: z.number().nonnegative() });
+export type ExportPreparationTiming = z.infer<typeof ExportPreparationTimingSchema>;
+export const ExportDeliveryTimingSchema = z.strictObject({ submittedAt: z.string().datetime().optional(),
+  preparation: ExportPreparationTimingSchema.optional(), publishedAt: z.string().datetime(), completedAt: z.string().datetime(),
+  submittedToPublishedMs: z.number().nonnegative().optional(), submittedToCompletedMs: z.number().nonnegative().optional(),
+  playback: z.literal('unobserved') });
+export type ExportDeliveryTiming = z.infer<typeof ExportDeliveryTimingSchema>;
+/** Wall-clock span intentionally includes queue/retry wait; negative spans
+ * caused by a clock correction are unknown rather than clipped to zero. */
+export function exportWallSpan(start: string | undefined, end: string): number | undefined {
+  if (!start) return;
+  const elapsed = Date.parse(end) - Date.parse(start);
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined;
+}
+export function summarizeExportDeliveryTiming(preparation: ExportPreparationTiming | undefined,
+  publishedAt: string, completedAt: string, submittedAt = preparation?.submittedAt): ExportDeliveryTiming {
+  return { submittedAt, preparation, publishedAt, completedAt, playback: 'unobserved',
+    submittedToPublishedMs: exportWallSpan(submittedAt, publishedAt),
+    submittedToCompletedMs: exportWallSpan(submittedAt, completedAt) };
+}
+export function countExportCapture(work: ExportCaptureWork, timing?: ExportCaptureTiming): void {
+  work.acceptedCaptures++;
+  for (const [stage, elapsedMs] of Object.entries(timing ?? {}) as [keyof ExportCaptureTiming, number | undefined][]) {
+    if (elapsedMs === undefined) continue;
+    const total = work.stages[stage] ?? (work.stages[stage] = { measured: 0, elapsedMs: 0 });
+    total.measured++; total.elapsedMs += elapsedMs;
+  }
+}
+
 export const RasterDecisionSchema = z.enum([
   'same-job-held', 'matching-raster', 'checkpoint-raster', 'cache-miss', 'scope-unverified',
   'dimensions', 'precision', 'source', 'framing', 'clock-pose', 'color-or-alpha',

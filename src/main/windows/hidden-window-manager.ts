@@ -574,7 +574,8 @@ export class HiddenWindowManager {
         rgbaBytes.set(rgbaPatch.bytes.subarray(row * rowBytes, (row + 1) * rowBytes),
           ((rgbaPatch.y + row) * identity.width + rgbaPatch.x) * 4);
       }
-      const complete = { jobId, frameIndex, timeMs, shotId, shotLocalTimeMs, width, height, rgbaAttemptId, rgbaBytes };
+      const complete = { jobId, frameIndex, timeMs, shotId, shotLocalTimeMs, width, height, rgbaAttemptId, rgbaBytes,
+        ...(identity.captureTiming && { captureTiming: identity.captureTiming }) };
       this.rawFrameBase = complete;
       pending.resolve(complete);
       return;

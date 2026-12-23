@@ -1,4 +1,4 @@
-import type { RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
+import type { ExportCaptureWork, ExportDeliveryTiming, ExportFrameWork, RasterDecisions, SegmentRecoveryRange } from '../../shared/export-production-check';
 
 export const segmentRedrawLabels: Record<string, string> = {
   'no-indexed-match': '没有匹配的留存片段', 'unverified-mixed-media': '混合媒体片段未证明可复用', 'slot-budget': '缓存额度不足',
@@ -42,4 +42,41 @@ const rasterLabels: Record<string, string> = {
 export function RasterDecisionList({ decisions }: { decisions: RasterDecisions }) {
   return <ul>{Object.entries(decisions).map(([reason, frames]) =>
     <li key={reason}>{rasterLabels[reason]} · {frames} 帧</li>)}</ul>;
+}
+
+const captureStageLabels: Record<keyof ExportCaptureWork['stages'], string> = {
+  evaluationMs: '正式姿态求值', primaryDrawMs: '主画面同步绘制', outgoingDrawMs: '过渡前镜同步绘制',
+  stageCaptureMs: '舞台画面合成读取', outputCompositionMs: '输出画幅合成', pixelReadbackMs: '像素读回',
+  rgbPackMs: 'RGB 打包', rgbReadbackAndPackMs: '原生 RGB 读回及打包（合计）',
+  pngCaptureEncodeMs: 'PNG 取图及编码（合计）',
+};
+const intervalLabels: Record<string, string> = {
+  prepareMs: '开始输出准备', mediaPreparationMs: '音视频素材准备', renderAndStreamMs: '绘制与流式送编',
+  independentSegmentsMs: '独立片段处理', encoderTailMs: '编码收尾等待', encodeMs: '帧序列编码',
+  mixSoundtrackMs: '混音', muxMs: '音画封装', probeMs: '成片探测',
+  cleanupAndPublishMs: '收尾与发布',
+};
+const durationLabel = (ms: number) => (ms / 1000).toFixed(2) + ' 秒';
+export function ExportTimingDetails({ captureWork, deliveryTiming, frameWork, intervals }: {
+  captureWork?: ExportCaptureWork; deliveryTiming?: ExportDeliveryTiming; frameWork?: ExportFrameWork;
+  intervals?: Record<string, number>;
+}) {
+  if (!captureWork && !deliveryTiming && !frameWork && !Object.keys(intervals ?? {}).length) return null;
+  return <div>
+    {deliveryTiming?.preparation && <div>预检 {durationLabel(deliveryTiming.preparation.preflightMs)} · 冻结 {durationLabel(deliveryTiming.preparation.freezeMs)}</div>}
+    {deliveryTiming && <p>提交到已探测并发布：{deliveryTiming.submittedToPublishedMs === undefined ? '未知' : durationLabel(deliveryTiming.submittedToPublishedMs)}
+      {' · '}提交到完成：{deliveryTiming.submittedToCompletedMs === undefined ? '未知' : durationLabel(deliveryTiming.submittedToCompletedMs)}
+      {' · '}实际播放器打开未验证</p>}
+    {captureWork?.acceptedCaptures === 0 && <div>本次没有接受的新绘制帧；复用情况见画格与编码回执。</div>}
+    {!!captureWork?.acceptedCaptures && <ul>{(Object.keys(captureStageLabels) as (keyof ExportCaptureWork['stages'])[]).map(key => {
+      const row = captureWork.stages[key];
+      return <li key={key}>{captureStageLabels[key]}：{row ? durationLabel(row.elapsedMs) + '（' + row.measured + '/' + captureWork.acceptedCaptures + ' 帧实测）' : '未单独测得'}</li>;
+    })}</ul>}
+    {frameWork && <div>帧往返 {durationLabel(frameWork.renderRoundTripMs)} · 写入等待 {durationLabel(frameWork.sinkBackpressureMs)}
+      {' · '}帧流收尾 {durationLabel(frameWork.finalDrainMs)} · 渲染装载 {durationLabel(frameWork.loadMs)}
+      {' · '}媒体供帧 {durationLabel(frameWork.mediaSupplyMs)}</div>}
+    {intervals && <ul>{Object.entries(intervalLabels).filter(([key]) => intervals[key] !== undefined).map(([key, label]) =>
+      <li key={key}>{label}：{durationLabel(intervals[key]!)}</li>)}</ul>}
+    <p>阶段可能并行或嵌套，不能相加；帧往返包含多个阶段，不是单独传输时间。未单独测得的时间不算零。</p>
+  </div>;
 }

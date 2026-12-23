@@ -1,6 +1,6 @@
 import type { ActorDeliverySegment } from '../../shared/actor-delivery';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
-import { RasterDecisionList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
+import { ExportTimingDetails, RasterDecisionList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
@@ -68,6 +68,7 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
       {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
     </div>}
     {stats.rasterDecisions && <RasterDecisionList decisions={stats.rasterDecisions} />}
+    <ExportTimingDetails captureWork={stats.captureWork} deliveryTiming={stats.deliveryTiming} frameWork={stats.frameWork} intervals={stats.intervals} />
     {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
     {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
       stats.avMux === 'unchanged-edition' ? '沿用原成片' : '无需合并独立声轨'}</div>}
