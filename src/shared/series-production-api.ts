@@ -117,6 +117,28 @@ const PortableEpisodeCheckSchema = z.strictObject({
   })).max(32),
   wroteProject: z.literal(false),
 });
+const SeriesTemplateUpgrade = z.strictObject({
+  batchId: z.uuid(), templateRoot: Location, expectedVersionId: z.uuid(),
+  scope: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('all-unstarted') }),
+    z.strictObject({ kind: z.literal('selected'), episodeIds: z.array(z.uuid()).min(1).max(12)
+      .refine(ids => new Set(ids).size === ids.length) }),
+  ]),
+});
+const SlotVersionEvidence = z.strictObject({
+  resourceId: z.string(), name: z.string(), libraryVersionId: z.uuid().optional(),
+  definitionDigest: ManifestDigest, mediaDigest: ManifestDigest.optional(),
+  media: z.enum(['verified', 'unknown', 'not-required']),
+});
+const SeriesTemplateUpgradePreview = z.strictObject({
+  token: ManifestDigest, targetSignature: ManifestDigest, targetVersionId: z.uuid(),
+  rows: z.array(z.strictObject({ episodeId: z.uuid(), fromVersionId: z.uuid(), disposition: z.enum(['eligible', 'read-only', 'blocked']),
+    oldBindings: z.record(z.uuid(), z.string()).optional(), proposedBindings: z.record(z.uuid(), z.string()).optional(),
+    notices: z.array(z.string()), slotComparisons: z.array(z.strictObject({
+      slotId: z.uuid(), label: z.string(), status: z.enum(['changed', 'unchanged', 'unknown']),
+      original: SlotVersionEvidence.optional(), proposed: SlotVersionEvidence.optional(),
+    })).max(128) })).max(12),
+});
 export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   SeriesQuotaBatchActionSchema,
   z.strictObject({ kind: z.literal('plan'), value: SeriesBatchSubmissionSchema.safeExtend({
@@ -128,6 +150,8 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('plan-existing'), batchId: z.uuid(), brief: SeriesProductionBriefSchema }),
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('preview-template-upgrade'), ...SeriesTemplateUpgrade.shape }),
+  z.strictObject({ kind: z.literal('apply-template-upgrade'), ...SeriesTemplateUpgrade.shape, token: ManifestDigest }),
   z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), ...EpisodeLocation }),
@@ -150,7 +174,7 @@ export const SeriesPinnedMediaUnverifiedSchema = z.strictObject({
 });
 const EpisodeResult = z.strictObject({
   name: z.string(), episodeId: z.uuid(), productionOrder: z.number().int(), storyStart: z.number().int(), storyEnd: z.number().int(),
-  operationId: z.uuid(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
+  operationId: z.uuid(), templateVersionId: z.uuid().optional(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   productionPolicy: SeriesEpisodeProductionPolicySchema.optional(),
   pinnedMediaUnverified: SeriesPinnedMediaUnverifiedSchema.optional(),
   projectRoot: z.string().optional(), projectId: z.uuid().optional(), projectUpdatedAt: z.string().optional(),
@@ -237,7 +261,7 @@ const EpisodeTakeover = z.strictObject({
 export type SeriesEpisodeTakeover = z.infer<typeof EpisodeTakeover>;
 export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), quota: SeriesQuotaReceiptSchema.optional(),
   episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional(), takeover: EpisodeTakeover.optional(),
-  portablePacket: PortableEpisodeCheckPacketSchema.optional(), portableCheck: PortableEpisodeCheckSchema.optional(),
+  templateUpgrade: SeriesTemplateUpgradePreview.optional(), portablePacket: PortableEpisodeCheckPacketSchema.optional(), portableCheck: PortableEpisodeCheckSchema.optional(),
 });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: SeriesBatchReceiptSchema }),
