@@ -150,13 +150,9 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     const voiceConflicts: ShotTakeComposeConflict[] = [];
     for (const baseLine of baseShot.dialogues) {
       const candidateLine = voiceShot.dialogues.find(row => row.id === baseLine.id);
-      if (!candidateLine) continue;
       const baseClip = baseShot.audioClips.find(c => c.id === baseLine.audioClipId);
-      const candClip = voiceShot.audioClips.find(c => c.id === candidateLine.audioClipId);
-      const changed = candidateLine.startMs !== baseLine.startMs ||
-        candidateLine.endMs !== baseLine.endMs ||
-        candidateLine.audioClipId !== baseLine.audioClipId ||
-        stableReceiptJson(candidateLine.subtitleWindow) !== stableReceiptJson(baseLine.subtitleWindow) ||
+      const candClip = voiceShot.audioClips.find(c => c.id === candidateLine?.audioClipId);
+      const changed = stableReceiptJson(candidateLine) !== stableReceiptJson(baseLine) ||
         stableReceiptJson(candClip) !== stableReceiptJson(baseClip);
       if (!changed) continue;
       const speakerLayer = resolveDialogueSpeakerLayer(baseShot, baseLine);
@@ -178,13 +174,22 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     } else if (fallback) {
       sources.voice = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
     }
-  } else if (requested.pauses !== baseTakeId) {
+  }
+  if (requested.pauses !== baseTakeId) {
     const pausesShot = resolvedMap.pauses.shot;
     const pauseConflicts: ShotTakeComposeConflict[] = [];
     for (const baseLine of baseShot.dialogues) {
       const candidateLine = pausesShot.dialogues.find(row => row.id === baseLine.id);
-      if (!candidateLine) continue;
-      const timingChanged =
+      const selected = nextDialogues.find(row => row.id === baseLine.id);
+      const recording = nextDialogueClips.find(c => c.id === selected?.audioClipId);
+      const timing = pausesShot.audioClips.find(c => c.id === candidateLine?.audioClipId);
+      if (!candidateLine || !selected || (recording && (!timing ||
+          recording.endMs - recording.startMs !== timing.endMs - timing.startMs))) {
+        pauseConflicts.push({ channel: 'pauses', dialogueId: baseLine.id, startMs: baseLine.startMs,
+          endMs: baseLine.endMs, reason: '对白或录音长度与所选停顿不匹配，请保留原时点。' });
+        continue;
+      }
+      const timingChanged = recording?.startMs !== timing?.startMs || recording?.endMs !== timing?.endMs ||
         candidateLine.startMs !== baseLine.startMs ||
         candidateLine.endMs !== baseLine.endMs ||
         stableReceiptJson(candidateLine.subtitleWindow) !== stableReceiptJson(baseLine.subtitleWindow);
@@ -203,7 +208,7 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     }
     conflicts.push(...pauseConflicts);
     if (pauseConflicts.length === 0) {
-      nextDialogues = baseShot.dialogues.map(baseLine => {
+      nextDialogues = nextDialogues.map(baseLine => {
         const candidateLine = pausesShot.dialogues.find(row => row.id === baseLine.id);
         if (!candidateLine) return baseLine;
         const nextLine = { ...baseLine, startMs: candidateLine.startMs, endMs: candidateLine.endMs };
@@ -211,8 +216,10 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
         else delete nextLine.subtitleWindow;
         return nextLine;
       });
-      nextDialogueClips = baseAudio.dialogueClips.map(baseClip => {
-        const candidateClip = pausesShot.audioClips.find(row => row.id === baseClip.id);
+      nextDialogueClips = nextDialogueClips.map(baseClip => {
+        const line = nextDialogues.find(row => row.audioClipId === baseClip.id);
+        const timing = pausesShot.dialogues.find(row => row.id === line?.id);
+        const candidateClip = pausesShot.audioClips.find(row => row.id === timing?.audioClipId);
         return candidateClip ? { ...baseClip, startMs: candidateClip.startMs, endMs: candidateClip.endMs } : baseClip;
       });
     } else if (fallback) {
@@ -231,10 +238,10 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
     for (const ev of [...baseExprs, ...candExprs]) {
       if (seenEventIds.has(ev.id)) continue;
       seenEventIds.add(ev.id);
-      const layer = baseShot.layers.find(l => l.id === ev.layerId);
-      if (!layer?.locked) continue;
       const inBase = baseExprs.find(row => row.id === ev.id);
       const inCand = candExprs.find(row => row.id === ev.id);
+      const layer = baseShot.layers.find(l => l.locked && (l.id === inBase?.layerId || l.id === inCand?.layerId));
+      if (!layer) continue;
       if (stableReceiptJson(inBase) !== stableReceiptJson(inCand)) {
         exprConflicts.push({
           channel: 'expressions',
