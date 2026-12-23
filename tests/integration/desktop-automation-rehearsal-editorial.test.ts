@@ -8,6 +8,7 @@ import { expect, it, vi } from 'vitest';
 import { evaluatedLayerWorldMatrix, ProjectSchema, type Project } from '../../src/domain';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialView } from '../../src/domain/selectors/editorialClock';
+import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import { editorialReviewOccurrences } from '../../src/shared/rehearsal-editorial-observation';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
 import { sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
@@ -1535,12 +1536,24 @@ it('reuses unchanged frames while retaining a settled effectCue, updates sound o
     const jRetime = await observe(candRetime);
     expect(jRetime.status).toBe('completed');
     const jRetimeRendered = [...renderedTimes];
-    expect(await readFile(jRetime.candidates[1].audioPath)).not.toEqual(await readFile(j1.candidates[1].audioPath));
+    // The second appearance starts at 3 s. The 500 ms thud moves 708 → 833 ms
+    // within it. Compare actual samples, excluding WAV header metadata.
+    const original = await readFile(j1.candidates[0].audioPath);
+    const shifted = await readFile(jRetime.candidates[1].audioPath);
+    const wave = readWaveMetadata(original)!;
+    expect(readWaveMetadata(shifted)).toEqual(wave);
+    const at = (ms: number) => wave.dataOffset! + Math.round(ms * wave.sampleRate / 1000) * wave.blockAlign;
+    const sameAudio = (from: number, to: number) =>
+      original.subarray(at(from), at(to)).equals(shifted.subarray(at(from), at(to)));
+    expect(sameAudio(0, 3708)).toBe(true);
+    expect(sameAudio(3708, 3709)).toBe(false);
+    expect(sameAudio(4332, 4333)).toBe(false);
+    expect(sameAudio(4333, 5000)).toBe(true);
 
     // Undo back to 958 ms restores both picture and sound equivalence with Original.
     const opsUndo = [{ name: 'effects.retime', shotId: shot1.id, cueId, targetTimeMs: 958 }];
     const candUndo = (await run('rehearsal', {
-      session, action: { kind: 'derive', setId: start.setId, variant: { label: '撤回958', operations: opsUndo } },
+      session, action: { kind: 'derive', setId: start.setId, candidateId: candRetime, variant: { label: '撤回958', operations: opsUndo } },
     })).data.candidate.id;
     const jUndo = await observe(candUndo);
     expect(jUndo.status).toBe('completed');

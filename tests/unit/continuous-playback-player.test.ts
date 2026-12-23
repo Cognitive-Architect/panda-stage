@@ -954,6 +954,57 @@ describe('comparisonHtml playback continuity and isolation', () => {
     }
   });
 
+  it('releases a stalled idle decode on seek and ignores its late completion', async () => {
+    vi.useFakeTimers();
+    const frames = Array.from({ length: 35 }, (_, frameIndex) => ({
+      frameIndex, path: '/tmp/out/seek' + frameIndex + '.png', region: null,
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', audioPath: '/tmp/out/a.wav', frames }]));
+    try {
+      const pending: Array<() => void> = [];
+      for (const image of player.images) image.decode = () => new Promise<void>(resolve => pending.push(resolve));
+      player.loadAllAssignedImages();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(pending).toHaveLength(1);
+      const seek = document.getElementById('seek') as HTMLInputElement;
+      seek.value = '20';
+      seek.dispatchEvent(new Event('change'));
+      document.getElementById('play')!.click();
+      player.loadAllAssignedImages();
+      expect(pending).toHaveLength(2);
+      pending[0]!();
+      await flushMicrotasks();
+      expect(pending).toHaveLength(2);
+      for (let i = 1; i <= 12; i++) {
+        pending[i]!();
+        await flushMicrotasks();
+      }
+      expect(player.audio.play).toHaveBeenCalledTimes(1);
+    } finally {
+      player.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains asynchronously loaded idle frames when Image.decode is unavailable', async () => {
+    vi.useFakeTimers();
+    const frames = Array.from({ length: 5 }, (_, frameIndex) => ({
+      frameIndex, path: '/tmp/out/load' + frameIndex + '.png', region: null,
+    }));
+    const player = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', frames }]));
+    try {
+      for (const image of player.images) Object.defineProperty(image, 'decode', { value: undefined });
+      for (let i = 0; i < 6; i++) {
+        await vi.advanceTimersByTimeAsync(1);
+        player.loadAllAssignedImages();
+      }
+      expect(player.images.filter(image => image.complete)).toHaveLength(5);
+    } finally {
+      player.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it('idly pre-warms short comparisons without blocking mount, retains them on natural end for zero-decode replay, and releases on explicit pause', async () => {
     vi.useFakeTimers();
     try {

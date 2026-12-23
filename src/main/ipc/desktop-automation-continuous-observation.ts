@@ -175,6 +175,7 @@ function bindSharedImageHandlers(entry){
     }
     if(typeof image.decode!=='function'){
       entry.decoded=true;entry.warming=false;
+      if(idlePrewarmActive===entry)idlePrewarmed.add(entry.src);
       finishIdleWait(true);notifyOpeningWaiter();
     }else if(playing&&!entry.decoded&&!entry.warming&&!entry.failed&&!decodeQueue.includes(entry)){
       const isCurrent=columns.some(col=>rowAtPosition(col,index)?.entry===entry);
@@ -244,6 +245,7 @@ function startEntryDecode(entry,forIdle){
   const finish=ok=>{
     if(settled)return;
     settled=true;
+    entry.cancelDecode=null;
     clearTimeout(timeout);
     inflightDecodes--;
     if(entry.gen===gen){
@@ -258,10 +260,13 @@ function startEntryDecode(entry,forIdle){
       }
       notifyOpeningWaiter();
     }
+    // A released frame belongs to the old window. updateWindow pumps the new queue.
+    if(entry.gen!==gen)return;
     if(playing)pumpDecodeQueue();
     else if(!idlePaused)scheduleIdlePrewarm();
   };
   const timeout=setTimeout(()=>finish(false),OPENING_PREDECODE_TIMEOUT_MS);
+  entry.cancelDecode=()=>finish(false);
   promise.then(()=>finish(true),()=>finish(false));
   return true;
 }
@@ -371,6 +376,7 @@ function predecodeOpeningPromise(epoch){
 function releaseSharedImage(entry){
   if(!entry.image.hasAttribute('src'))return;
   entry.gen++;
+  entry.cancelDecode?.();
   entry.image.removeAttribute('src');
   entry.decoded=false;entry.warming=false;entry.failed=false;
 }
@@ -851,16 +857,9 @@ function stop(preserveWarm=false){
   heldAtFrontier=false;invalidateClock();updateWindow();updatePlayControls();renderMetrics();
   if(preserveWarm&&canIdlePrewarm())scheduleIdlePrewarm();
 }
-function move(value){
+function move(value,preserveWarm=false){
   if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
-  seekRedraw=null;pendingSeek=null;stop(false);
-  index=Math.max(0,Math.min(length-1,value));
-  travel=index===lastFrame()?-1:1;
-  render();
-}
-function finishPlaybackTo(value){
-  if(seekRedraw!==null)cancelAnimationFrame(seekRedraw);
-  seekRedraw=null;pendingSeek=null;stop(true);
+  seekRedraw=null;pendingSeek=null;stop(preserveWarm);
   index=Math.max(0,Math.min(length-1,value));
   travel=index===lastFrame()?-1:1;
   render();
@@ -919,7 +918,7 @@ function scan(epoch,steps){
     if(!reverse)travel=((scanOrigin+steps)%end)<span?1:-1;
     index=posAt(steps);render();
   }
-  if(finished){finishPlaybackTo(lower);return;}
+  if(finished){move(lower,true);return;}
   scheduled=requestAnimationFrame(nextNow=>tick(nextNow,epoch));
 }
 function tick(now,epoch){
@@ -960,7 +959,7 @@ function tick(now,epoch){
         index=endIndex;
         render();
       }
-      finishPlaybackTo(endIndex);return;
+      move(endIndex,true);return;
     }
     // Audio is physically limited to the verified opening. Preserve intent to
     // play, but keep the shared cursor inside the available frame intersection.
