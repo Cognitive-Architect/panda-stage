@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import type { Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
@@ -17,6 +19,8 @@ export interface GripSlipCheckInput {
   candidateTakeId?: string;
   /** Tolerance in stage pixels above the baseline relative offset (default 2px). */
   slipThresholdPx?: number;
+  /** Frames where the grip point is known to be visually occluded and should be marked unverifiable. */
+  occludedFrames?: readonly number[];
 }
 
 export interface Point2D {
@@ -46,7 +50,7 @@ export interface GripSlipCheckReport {
   gripStartFrame: number;
   releaseFrame: number;
   slipThresholdPx: number;
-  status: 'clear' | 'slip-detected' | 'unverifiable';
+  status: 'clear' | 'slip-detected' | 'partial-unverifiable' | 'unverifiable';
   checkDigest: string;
   worstSlipFrame: GripFrameSample | null;
   slipFrames: GripFrameSample[];
@@ -113,7 +117,7 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
   const baselineShot = resolveVersionShot(project, shot, input.baselineTakeId);
   const candidateShot = resolveVersionShot(project, shot, input.candidateTakeId);
 
-  const checkDigest = stableReceiptJson({
+  const checkDigest = bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson({
     fps: project.fps,
     shotId: shot.id,
     handPoint: input.handPoint,
@@ -121,10 +125,12 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
     gripStartFrame: input.gripStartFrame,
     releaseFrame: input.releaseFrame,
     slipThresholdPx,
+    occludedFrames: [...(input.occludedFrames ?? [])].sort((a, b) => a - b),
     baselineLayers: baselineShot.layers.filter(l => l.id === input.handPoint.layerId || l.id === input.propPoint.layerId),
     candidateLayers: candidateShot.layers.filter(l => l.id === input.handPoint.layerId || l.id === input.propPoint.layerId),
-  });
+  }))));
 
+  const occludedSet = new Set(input.occludedFrames ?? []);
   const samples: GripFrameSample[] = [];
   const slipFrames: GripFrameSample[] = [];
   const verifiableFrameNumbers: number[] = [];
@@ -135,6 +141,10 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
     const timeMs = frameTimeMs(frame, project.fps);
     if (timeMs >= baselineShot.durationMs || timeMs >= candidateShot.durationMs) {
       unverifiableEntries.push({ frame, reason: '画格超出镜头时长，无法核对握点。' });
+      continue;
+    }
+    if (occludedSet.has(frame)) {
+      unverifiableEntries.push({ frame, reason: '握点被遮挡，请回到真实画面查看。' });
       continue;
     }
     const baseHand = sampleGripPoint(project, baselineShot, input.handPoint, timeMs);
@@ -172,8 +182,8 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
   const unverifiableRanges = groupUnverifiable(unverifiableEntries);
   const status = slipFrames.length > 0
     ? 'slip-detected'
-    : unverifiableRanges.length > 0 && verifiableRanges.length === 0
-      ? 'unverifiable'
+    : unverifiableRanges.length > 0
+      ? verifiableRanges.length === 0 ? 'unverifiable' : 'partial-unverifiable'
       : 'clear';
 
   return {
