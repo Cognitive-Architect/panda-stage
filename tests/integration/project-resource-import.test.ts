@@ -35,7 +35,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
   CharacterMotionService,
@@ -1351,7 +1351,7 @@ describe('ProjectResourceImportService integration', () => {
     expect(await readdir(outside)).toEqual([]);
   });
 
-  it('syncs a following actor in place and keeps frozen and independent projects offline-safe', async () => {
+  async function prepareLibraryTargets() {
     const dir = await makeTempDir('panda-library-follow-');
     const { sourceRoot, sourceProject, characterId, bgAssetId, propAssetId } = await createSourceFixture(dir);
     const catalog = path.join(dir, 'library');
@@ -1401,6 +1401,23 @@ describe('ProjectResourceImportService integration', () => {
     const independent = await openTarget('独立');
     await frozen.replace(setResourceLibraryCharacterMode(frozen.scope().project, frozen.installed.id, issued.entry.id, issued.version.id, 'frozen'));
     await independent.replace(setResourceLibraryCharacterMode(independent.scope().project, independent.installed.id, issued.entry.id, issued.version.id, 'independent'));
+    return { dir, sourceRoot, sourceProject, characterId, bgAssetId, propAssetId, catalog, first, second,
+      part, sourceAt, projects, library, issued, follower, frozen, independent };
+  }
+
+  describe('published actor with three installed library modes', () => {
+    let targets: Awaited<ReturnType<typeof prepareLibraryTargets>>;
+    // Bound real project creation/import separately from the sync and retirement lifecycle.
+    beforeEach(async () => { targets = await prepareLibraryTargets(); }, 5000);
+
+    it('syncs a following actor in place and keeps frozen and independent projects offline-safe', async () => {
+      await verifyLibrarySync(targets);
+    });
+  });
+
+  async function verifyLibrarySync(targets: Awaited<ReturnType<typeof prepareLibraryTargets>>) {
+    const { dir, sourceRoot, sourceProject, characterId, bgAssetId, propAssetId, catalog, first, second,
+      part, sourceAt, projects, library, issued, follower, frozen, independent } = targets;
     const known = follower.scope().project;
     const hatId = follower.installed.parts[0]!.partId, coatId = follower.installed.parts[1]!.partId;
     const originalHat = follower.installed.parts[0]!.visualSource;
@@ -1585,9 +1602,7 @@ describe('ProjectResourceImportService integration', () => {
     const oldHatMedia = oldExport.media.find(item => item.assetId === oldHatId);
     expect(oldHatMedia).toBeDefined();
     expect(sha256(Buffer.from(await readFrozenMediaBytes(oldHatMedia!)))).toBe(sha256(TINY_PNG_B));
-
-
-  });
+  }
 
   it('imports a mixed ordered template batch and preserves audio referenced only by hidden tails', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'template-retained-audio-'));
