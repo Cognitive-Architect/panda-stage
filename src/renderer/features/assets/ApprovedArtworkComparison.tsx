@@ -9,9 +9,10 @@ export type ApprovedArtworkComparisonScope = {
   title: string;
 };
 
-export function ApprovedArtworkComparison({ scope, onClose, onPreviewShot, busy }: {
+export function ApprovedArtworkComparison({ scope, onClose, onPreviewShot, onAdopt, busy }: {
   scope: ApprovedArtworkComparisonScope; onClose(): void; busy?: boolean;
   onPreviewShot?(candidate: boolean, bitmaps: readonly ApprovedArtworkBitmap[]): void;
+  onAdopt?(): void;
 }) {
   const [images, setImages] = useState<{ scope: ApprovedArtworkComparisonScope; urls: string[]; bitmaps: ApprovedArtworkBitmap[] }>();
   const [error, setError] = useState<ApprovedArtworkComparisonScope>();
@@ -49,6 +50,7 @@ export function ApprovedArtworkComparison({ scope, onClose, onPreviewShot, busy 
       type="button" variant="secondary" disabled={busy} onClick={() => onPreviewShot(candidate, images!.bitmaps)}>
       {candidate ? '试看旧镜换稿' : '查看旧镜原版'}
     </Button>)}
+    {onAdopt && shown && error !== scope && <Button type="button" disabled={busy} onClick={onAdopt}>采用此镜此部件</Button>}
     <Button type="button" variant="secondary" onClick={onClose}>关闭画稿对照</Button>
   </section>;
 }

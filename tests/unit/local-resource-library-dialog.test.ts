@@ -325,7 +325,9 @@ it('shows only both exact approved local bitmap reads for one selected old-shot 
     expect(images.map(image => [image.alt, image.getAttribute('src')])).toEqual([['旧镜原画', 'blob:old'], ['认可版新画', 'blob:new']]);
     expect(editorProjectStore.getSnapshot()).toBe(initial);
     expect(onSelect).not.toHaveBeenCalled();
+    expect([...document.querySelectorAll('button')].some(button => button.textContent?.trim() === '采用此镜此部件')).toBe(false);
     await click('试看旧镜换稿');
+    expect([...document.querySelectorAll('button')].some(button => button.textContent?.trim() === '采用此镜此部件')).toBe(true);
     expect(preview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       source: initial, shotId: IDS.shot, draft: expect.objectContaining({ shots: [{ ...initial.project.shots[0]!, layers:
         initial.project.shots[0]!.layers.map(layer => layer.id !== fixture.layerId ? layer :

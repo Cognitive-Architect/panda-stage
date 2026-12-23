@@ -97,6 +97,10 @@ export class LocalResourceLibraryService {
     return KnownProjectsSchema.parse(JSON.parse(await this.fileSystem.readProjectFile(root)));
   }
 
+  async knownProjectRoots(entryId: string) {
+    return this.projectRegistry(entryId, false).then(root => root ? this.registryRead(root) : null).catch(() => null);
+  }
+
   async rememberProject(entryId: string, projectRoot: string) {
     const root = await this.projectRegistry(entryId, true);
     if (!root) return;
@@ -257,7 +261,19 @@ export class LocalResourceLibraryService {
           if (reviewedLibraryProjectDigest(saved) !== intendedDigest || saved.assets.some(asset => !asset.sha256))
             throw new Error('写入后的试装结构与本次发布不符；未登记版本。');
           await sealReviewedLibraryMedia(versionRoot, saved);
-          version = VersionSchema.parse({ ...version, reviewedDigest: intendedDigest });
+          // Project-specific notes deliberately are not copied into a
+          // portable Project. Preserve only current exact source denials in
+          // the reviewed release, never make an allowed note portable.
+          const declarations = new Map((project.partSourceEvidence ?? []).filter(note => note.projectId === project.id)
+            .map(note => [note.assetId + '/' + note.version + '/' + note.declaration.use, note.declaration.decision]));
+          const restrictedArtworkUses = saved.assets.flatMap(asset => {
+            if (asset.kind !== 'image' || !asset.sha256) return [];
+            return (['project-use', 'adaptation'] as const).flatMap(use =>
+              declarations.get(asset.id + '/' + asset.sha256 + '/' + use) === 'restricted'
+                ? [{ assetId: asset.id, sha256: asset.sha256!, use }] : []);
+          });
+          version = VersionSchema.parse({ ...version, reviewedDigest: intendedDigest,
+            ...(restrictedArtworkUses.length && { restrictedArtworkUses }) });
           entry = EntrySchema.parse({ ...entry, versions: [...requested?.versions ?? [], version] });
         }
         await this.write(root, [...catalog.entries.filter(row => row.id !== entry.id), entry]);
@@ -317,7 +333,7 @@ export class LocalResourceLibraryService {
 
   private async inspectPurge(entry: Entry, versionId: string, isInUse = () => false): Promise<PurgePlan> {
     if (!entry.versions.some(version => version.id === versionId)) throw new Error('找不到指定的资源版本。');
-    const projects = await this.projectRegistry(entry.id, false).then(root => root ? this.registryRead(root) : null).catch(() => null);
+    const projects = await this.knownProjectRoots(entry.id);
     const references: PurgePlan['references'] = [];
     let unavailableProjectCount = 0;
     for (const root of projects ?? []) {
