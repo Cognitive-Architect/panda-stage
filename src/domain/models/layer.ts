@@ -1,3 +1,4 @@
+import { ArtworkRegistrationSchema } from './artworkRegistration';
 import { DoorGripReceiptSchema } from './doorGrip';
 import { LocalPropProvenanceSchema } from './localProp';
 import { LayerContactMarksSchema } from './layerContactMark';
@@ -41,6 +42,7 @@ export const AssetLayerSourceSchema = z
   .object({
     kind: z.literal('asset'),
     assetId: IdSchema,
+    artworkRegistration: ArtworkRegistrationSchema.optional(),
   })
   .strict();
 
@@ -534,6 +536,10 @@ export const LayerSchema = z
     pinWarp: PinWarpSchema.optional(),
   })
   .superRefine((layer, context) => {
+    if (layer.effectStack?.some(effect => effect.settings.kind === 'path-glow') &&
+        !supportsLayerPathGlow(layer)) {
+      context.addIssue({ code: 'custom', path: ['effectStack'], message: '局部路径光效需要未注册校准、未变形的普通图片图层。' });
+    }
     if (layer.particleEmitter && ((layer.source.kind !== 'asset' && layer.source.kind !== 'particle') || layer.pinWarp || layer.maskTargets?.length)) {
       context.addIssue({ code: 'custom', path: ['particleEmitter'], message: '粒子发射器不能兼作网格蒙皮或遮罩来源。' });
     }
@@ -605,3 +611,12 @@ export const LayerSchema = z
 export type LayerSource = z.infer<typeof LayerSourceSchema>;
 export type AnimationPlayback = z.infer<typeof AnimationPlaybackSchema>;
 export type Layer = z.infer<typeof LayerSchema>;
+
+/** The path editor uses original bitmap UVs. Registered artwork may rotate the
+ * bitmap inside the layer AABB; until that local projection is supported, fail
+ * closed rather than silently painting along a different path. */
+export function supportsLayerPathGlow(layer: Pick<Layer, 'source' | 'particleEmitter' | 'pinWarp' | 'maskTargets'>): boolean {
+  return layer.source.kind === 'asset' &&
+    !('artworkRegistration' in layer.source && layer.source.artworkRegistration !== undefined) &&
+    !layer.particleEmitter && !layer.pinWarp && !layer.maskTargets;
+}

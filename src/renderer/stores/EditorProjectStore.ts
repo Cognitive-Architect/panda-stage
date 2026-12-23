@@ -135,6 +135,7 @@ export class EditorProjectStore {
   private readonly compositionScopes: CompositionEditorScope[] = [];
   private compositionViewCache: { snapshot: EditorProjectSnapshot; scope: CompositionEditorScope; view: EditorProjectSnapshot } | null = null;
   private savedProjectJson: string | null = null;
+  private lastSavedRevision = 0;
   private cachedSavedProjectJson: string | null = null;
   private cachedSavedProject: Project | null = null;
   /** Runtime-only identity for one open Project instance. */
@@ -253,6 +254,7 @@ export class EditorProjectStore {
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
     this.savedProjectJson = JSON.stringify(project);
+    this.lastSavedRevision = 0;
     this.snapshot = {
       projectRoot,
       project,
@@ -518,6 +520,7 @@ export class EditorProjectStore {
       throw new Error('The saved character result no longer matches the leased Project revision.');
     }
     this.savedProjectJson = savedProjectJson;
+    this.lastSavedRevision = savedRevision;
     this.snapshot = {
       ...current,
       project,
@@ -573,6 +576,7 @@ export class EditorProjectStore {
     this.history.clear();
     if (current.revision === baseRevision) {
       this.savedProjectJson = JSON.stringify(savedProject);
+      this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
         project: savedProject,
@@ -633,6 +637,7 @@ export class EditorProjectStore {
     this.history.clear();
     if (current.revision === baseRevision) {
       this.savedProjectJson = JSON.stringify(savedProject);
+      this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
         project: savedProject,
@@ -707,6 +712,7 @@ export class EditorProjectStore {
     if (current.revision === baseRevision) {
       this.history.clear();
       this.savedProjectJson = JSON.stringify(savedProject);
+      this.lastSavedRevision = savedRevision;
       this.snapshot = {
         ...current,
         project: savedProject,
@@ -759,6 +765,10 @@ export class EditorProjectStore {
         `Saved revision ${savedRevision} is ahead of current editor revision ${current.revision}.`,
       );
     }
+    // A native history warning can delay acknowledgement beyond a newer save.
+    // Keep the newer disk baseline even if the editor has since changed again.
+    if (savedRevision < this.lastSavedRevision) return 'stale';
+    this.lastSavedRevision = savedRevision;
     if (savedRevision < current.revision) {
       this.savedProjectJson = JSON.stringify(project);
       this.snapshot = {
@@ -785,6 +795,7 @@ export class EditorProjectStore {
     this.assertNoProjectOperation();
     this.history.clear();
     this.savedProjectJson = null;
+    this.lastSavedRevision = 0;
     this.cachedSavedProjectJson = null;
     this.cachedSavedProject = null;
     this.compositionScopes.length = 0;

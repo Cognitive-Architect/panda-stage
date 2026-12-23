@@ -5,6 +5,7 @@ import type { FlaSoundTimelineDiagnostic, FlaSoundTimelineImportResponse } from 
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { Button } from '../ui/Button';
+import { useExportForegroundPlayback } from '../shell/exportForegroundPlayback';
 import { FlaMediaBrowser } from './FlaMediaBrowser';
 import { describeFlaSeriesStatus, runFlaWorkbenchSeries, type FlaSeriesResult } from './fla-workbench-series';
 
@@ -41,6 +42,8 @@ export function FlaSoundReview({
   const [durations, setDurations] = useState<Record<string, number>>({});
   const [url, setUrl] = useState<string>();
   const [loading, setLoading] = useState(false);
+  const [audioActive, setAudioActive] = useState(false);
+  useExportForegroundPlayback(enabled && (loading || audioActive));
   const [error, setError] = useState('');
   const [receipt, setReceipt] = useState<FlaSeriesResult[]>([]);
   const [imported, setImported] = useState<Set<string>>(() => new Set());
@@ -77,6 +80,7 @@ export function FlaSoundReview({
 
   const releasePreview = useCallback(() => {
     const request = active.current;
+    setAudioActive(false);
     if (!request) return;
     active.current = null;
     request.audio?.pause();
@@ -91,6 +95,20 @@ export function FlaSoundReview({
     setUrl(undefined);
     setLoading(false);
   }, [enabled, releasePreview]);
+
+  // Explicitly observe the autoplay attempt. If native controls reject it,
+  // release the hold instead of waiting forever for an absent play event.
+  useEffect(() => {
+    const request = active.current;
+    const audio = request?.audio;
+    if (!enabled || !url || !request || request.url !== url || !audio) return;
+    const isCurrent = () => active.current === request && request.audio === audio;
+    void audio.play().then(() => {
+      if (isCurrent()) setAudioActive(!audio.paused && !audio.ended);
+    }, () => {
+      if (isCurrent()) setAudioActive(false);
+    });
+  }, [enabled, url]);
 
   async function preview(soundId = selectedId): Promise<void> {
     if (!soundId || !enabled) return;
@@ -107,6 +125,7 @@ export function FlaSoundReview({
       setDurations((current) => ({ ...current, [soundId]: response.durationMs }));
       const objectUrl = createPreviewUrl(response.bytes, response.mimeType);
       active.current.url = objectUrl;
+      setAudioActive(true);
       setUrl(objectUrl);
     } catch (cause) {
       if (active.current?.requestId === requestId) {
@@ -228,7 +247,15 @@ export function FlaSoundReview({
     >
       <h2>{selected?.name ?? '声音'}</h2>
       <div>
-        {url ? <audio ref={(node) => { if (node && active.current) active.current.audio = node; }} autoPlay controls src={url} onError={() => setError('无法播放所选声音。')} /> : (
+        {url ? <audio key={url} ref={(node) => { if (node && active.current?.url === url) active.current.audio = node; }}
+          controls src={url}
+          onPlay={event => { if (active.current?.audio === event.currentTarget) setAudioActive(true); }}
+          onPause={event => { if (active.current?.audio === event.currentTarget) setAudioActive(false); }}
+          onEnded={event => { if (active.current?.audio === event.currentTarget) setAudioActive(false); }}
+          onError={event => { if (active.current?.audio === event.currentTarget) {
+            setAudioActive(false);
+            setError('无法播放所选声音。');
+          } }} /> : (
           <Button type="button" variant="secondary" disabled={!selected || importing} onClick={() => {
             if (loading) {
               releasePreview();

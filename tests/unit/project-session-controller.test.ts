@@ -174,7 +174,7 @@ function createHarness(): Harness {
     });
   const confirmSwitch = vi.fn(async (request) => {
     const outcome = guardOutcomes.shift() ?? 'saved';
-    if (outcome === 'saved') {
+    if (outcome === 'saved' || outcome === 'saved-cancelled') {
       autosave.markFormalSaved(
         request.projectRoot,
         request.project,
@@ -390,6 +390,15 @@ describe('ProjectSessionController transactional switching', () => {
     expect(harness.track).toHaveBeenCalledTimes(1);
     expect(harness.confirmSwitch).not.toHaveBeenCalled();
     expect(harness.stop).not.toHaveBeenCalled();
+  });
+
+  it('keeps the saved baseline when the following history warning cancels a switch', async () => {
+    await openDirtyProjectA(harness);
+    harness.guardOutcomes.push('saved-cancelled');
+    await expect(harness.controller.switchProject(PROJECT_B_ROOT)).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+    expect(harness.store.getSnapshot()).toMatchObject({ projectRoot: PROJECT_A_ROOT, dirty: false });
+    expect(harness.store.undo()).toBe(true);
+    expect(harness.store.getSnapshot()).toMatchObject({ project: PROJECT_A, dirty: true });
   });
 
   it('keeps Dirty A unchanged when a recent-project switch is cancelled', async () => {

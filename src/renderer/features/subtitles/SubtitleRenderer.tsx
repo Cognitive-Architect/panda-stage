@@ -12,12 +12,14 @@ import {
   layoutSubtitleStack,
   subtitleStyleOrDefault,
   subtitleY,
+  type CaptionArea,
 } from '../../../shared/preview/subtitle-layout';
 
 export interface SubtitleRendererProps {
   text: string | null;
   style?: SubtitleStyle;
   placement?: { y: number; height: number };
+  area?: CaptionArea;
 }
 
 /** Shared, non-listening Konva subtitle projection for editor and preview. */
@@ -25,15 +27,16 @@ export function SubtitleRenderer({
   text,
   style,
   placement,
+  area = STAGE_CAPTION_SAFE_AREA,
 }: SubtitleRendererProps): React.JSX.Element | null {
   if (!text?.trim()) return null;
   const resolvedStyle = subtitleStyleOrDefault(style);
-  const layout = layoutSubtitleText(text, resolvedStyle);
+  const layout = layoutSubtitleText(text, resolvedStyle, area);
   if (!layout.text) return null;
   const y = placement?.y ?? subtitleY(resolvedStyle.position);
-  const x = STAGE_CAPTION_SAFE_AREA.x;
+  const x = area.x;
   const textWidth = layout.width;
-  const backgroundHeight = placement?.height ?? STAGE_CAPTION_SAFE_AREA.height;
+  const backgroundHeight = placement?.height ?? area.height;
 
   return (
     <Group
@@ -46,7 +49,7 @@ export function SubtitleRenderer({
         fill={resolvedStyle.backgroundColor ?? DEFAULT_SUBTITLE_STYLE.backgroundColor}
         height={backgroundHeight}
         listening={false}
-        width={STAGE_CAPTION_SAFE_AREA.width}
+        width={area.width}
         x={x}
         y={y}
       />
@@ -56,7 +59,7 @@ export function SubtitleRenderer({
         fontFamily={resolvedStyle.fontFamily ?? DEFAULT_SUBTITLE_STYLE.fontFamily}
         fontSize={layout.fontSize}
         fillAfterStrokeEnabled
-        height={backgroundHeight - STAGE_CAPTION_SAFE_AREA.verticalPadding * 2}
+        height={backgroundHeight - area.verticalPadding * 2}
         listening={false}
         lineHeight={1.25}
         name={layout.truncated ? 'subtitle-text-warning' : 'subtitle-text'}
@@ -66,23 +69,23 @@ export function SubtitleRenderer({
         text={layout.text}
         verticalAlign="middle"
         width={textWidth}
-        x={x + (STAGE_CAPTION_SAFE_AREA.width - textWidth) / 2}
-        y={y + STAGE_CAPTION_SAFE_AREA.verticalPadding}
+        x={x + (area.width - textWidth) / 2}
+        y={y + area.verticalPadding}
       />
     </Group>
   );
 }
 
-export function SubtitleStack({ captions }: { captions: readonly ActiveSubtitleCaption[] }): React.JSX.Element | null {
-  if (captions.length < 2 && captions[0]?.anchorY === undefined) {
+export function SubtitleStack({ captions, area, stageHeight = PROJECT_HEIGHT, defaultAnchorY }: { captions: readonly ActiveSubtitleCaption[]; area?: CaptionArea; stageHeight?: number; defaultAnchorY?: number }): React.JSX.Element | null {
+  if (!area && captions.length < 2 && captions[0]?.anchorY === undefined) {
     const caption = captions[0];
     return caption ? <SubtitleRenderer text={caption.text} style={caption.style} /> : null;
   }
-  const positioned = layoutSubtitleStack(captions, PROJECT_HEIGHT);
+  const positioned = layoutSubtitleStack(captions, stageHeight, area, defaultAnchorY);
   return (
     <Group listening={false} name={positioned.some(({ overcrowded }) => overcrowded) ? 'subtitle-stack-overcrowded' : 'subtitle-stack'}>
       {positioned.map(({ id, text, style, y, height }) => (
-        <SubtitleRenderer key={id} text={text} style={style} placement={{ y, height }} />
+        <SubtitleRenderer key={id} text={text} style={style} placement={{ y, height }} area={area} />
       ))}
     </Group>
   );

@@ -2980,6 +2980,8 @@ export function CanvasStage({
               snapshot={snapshot} instanceId={projectInstanceId} shot={shot} timeMs={timelineUi.currentTimeMs}
               transform={toolbarTransform} camera={cameraViewActive} hit={stageHitLayerId}
               hitStack={stageHitLayerStack}
+              imageForAsset={imageForAssetId => currentReadyImages.get(imageForAssetId)} dialogueSilence={dialogueSilence}
+              onionAvailable={effectivePreviewProject === snapshot.project && effectivePreviewTimeMs === timelineUi.currentTimeMs && !positionAuthoringSession}
               onPreviewRework={(draft, startMs, fullProject) => onPreviewDraft?.(draft, startMs, fullProject)}
               onCamera={setShowCameraView} onClose={() => setReviewScope(null)} />}
             {showToolbar || shot || selectedFlaGraphicTarget ? (

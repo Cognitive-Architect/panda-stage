@@ -1462,3 +1462,61 @@ it('seeks into a reversed composition voice using the same source and rate as pl
     expect(context.sources.at(-1)?.start).toHaveBeenCalledWith(10, 0, 0.3);
   } finally { transport.dispose(); }
 });
+
+it('schedules a candidate clap on its proposed clock, keeping the trimmed 200ms silence and cancelling queued playback', async () => {
+  const project = buildAudioProject();
+  const original = { ...project.shots[0]!.audioClips[0]!, role: 'sfx' as const, name: '掌声',
+    startMs: 2000, endMs: 3200, offsetMs: 100 };
+  const context = new FakeContext();
+  const waveform = new Float32Array(3000); waveform[300] = .8;
+  context.decodeAudioData.mockImplementation(async () => ({ duration: 3, length: 3000, numberOfChannels: 1, sampleRate: 1000,
+    getChannelData: () => waveform } as unknown as AudioBuffer));
+  const readAudio = vi.fn(async (request: AssetPreviewAudioReadRequest) => readyResponse(request));
+  const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio });
+  const lease = new AbortController();
+  const sample = await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project }, original, lease.signal);
+  expect(sample).not.toBeNull();
+  // The recording has a 200ms lead-in from its trimmed source offset, so
+  // playback from .100 must include source .300 rather than a 120ms truncation.
+  const candidate = { ...original, startMs: 2125, endMs: 3325 };
+  const gesture = new AbortController();
+  await transport.auditionEditorWindow([{ samples: sample!, clip: candidate }], { startMs: 1250, endMs: 3050 }, gesture.signal);
+  expect(context.sources).toHaveLength(1);
+  expect(context.sources[0]!.start).toHaveBeenCalledWith(10.895, 0.1, 0.925);
+  // The recorded source contains an impulse at 300ms. With 100ms source
+  // trim this is a real 200ms lead-in; both audition timed windows reach it.
+  const audibleAt = (source: typeof context.sources[number]) => {
+    const [when, offset, duration] = source.start.mock.calls[0] as [number, number, number];
+    const from = Math.round(offset * 1000), to = Math.round((offset + duration) * 1000);
+    const onset = source.buffer!.getChannelData(0).slice(from, to).findIndex(value => value !== 0);
+    expect(onset).toBe(200);
+    return when + onset / 1000;
+  };
+  expect(audibleAt(context.sources[0]!)).toBeCloseTo(11.095);
+
+  gesture.abort();
+  expect(context.sources[0]!.stop).toHaveBeenCalledOnce();
+  const next = new AbortController();
+  const earlier = { ...candidate, startMs: 1750, endMs: 2950 };
+  await transport.auditionEditorWindow([{ samples: sample!, clip: earlier }], { startMs: 1250, endMs: 3050 }, next.signal);
+  expect(context.sources[1]!.start).toHaveBeenCalledWith(10.52, 0.1, 1.2);
+  expect(audibleAt(context.sources[1]!)).toBeCloseTo(10.72);
+  next.abort(); lease.abort(); transport.dispose();
+});
+
+
+it('does not start a delayed candidate sound when the gesture is cancelled while the AudioContext resumes', async () => {
+  const project = buildAudioProject(), original = project.shots[0]!.audioClips[0]!;
+  const context = new FakeContext(), resumed = deferred<void>();
+  context.state = 'suspended';
+  context.resume.mockImplementation(async () => { await resumed.promise; context.state = 'running'; });
+  const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio: async request => readyResponse(request) });
+  const lease = new AbortController(), samples = await transport.readEditorClip({ projectRoot: PROJECT_ROOT, project }, original, lease.signal);
+  const gesture = new AbortController();
+  const pending = transport.auditionEditorWindow([{ samples: samples!, clip: { ...original, startMs: 700, endMs: 1200 } }],
+    { startMs: 500, endMs: 1500 }, gesture.signal);
+  gesture.abort(); resumed.resolve();
+  expect(await pending).toBe(false);
+  expect(context.sources).toHaveLength(0);
+  lease.abort(); transport.dispose();
+});

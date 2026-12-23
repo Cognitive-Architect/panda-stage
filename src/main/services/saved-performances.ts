@@ -10,9 +10,10 @@ function pose(layer: Layer) {
 }
 
 /** Keep only addressable differences on surviving local layers. Never copy media, sound or entire shots. */
-export function savedPerformances(before: Project, after: Project, savedAt: number): DirectorReceipt[] {
+export function collectSavedPerformances(before: Project, after: Project, savedAt: number) {
   const receipts: DirectorReceipt[] = [];
-  if (before.id !== after.id) return receipts;
+  const omitted: string[] = [];
+  if (before.id !== after.id) return { receipts, omitted };
   const previous = new Map(before.shots.map(row => [row.id, row]));
   for (const shot of after.shots) {
     const old = previous.get(shot.id);
@@ -24,14 +25,18 @@ export function savedPerformances(before: Project, after: Project, savedAt: numb
           prior.parentLayerId !== layer.parentLayerId || !isDeepStrictEqual(prior.parentKeys, layer.parentKeys)) continue;
       const path = [{ field: 'shots' }, { id: shot.id }];
       const record = (kind: 'motion' | 'expression', changes: RehearsalChange[], timeMs?: number) => {
-        if (!changes.length || changes.length > 512) return;
-        const candidate = DirectorReceiptSchema.safeParse({
-          id: crypto.randomUUID(), shotIds: [shot.id],
-          title: layer.name.slice(0, 148) + (kind === 'expression' ? ' · 表情' : ' · 动作'),
-          savedPerformance: { savedAt, layerId: layer.id, kind, timeMs },
-          changes: JSON.parse(JSON.stringify(withRehearsalSemantics(before, after, changes))),
-        });
-        if (candidate.success) receipts.push(candidate.data);
+        if (!changes.length) return;
+        if (changes.length > 512) { omitted.push(shot.id); return; }
+        try {
+          const candidate = DirectorReceiptSchema.safeParse({
+            id: crypto.randomUUID(), shotIds: [shot.id],
+            title: layer.name.slice(0, 148) + (kind === 'expression' ? ' · 表情' : ' · 动作'),
+            savedPerformance: { savedAt, layerId: layer.id, kind, timeMs },
+            changes: JSON.parse(JSON.stringify(withRehearsalSemantics(before, after, changes))),
+          });
+          if (candidate.success) receipts.push(candidate.data);
+          else omitted.push(shot.id);
+        } catch { omitted.push(shot.id); }
       };
       if (layer !== prior) {
         const changes = structuralChanges(pose(prior), pose(layer), [...path, { field: 'layers' }, { id: layer.id }]);
@@ -48,5 +53,9 @@ export function savedPerformances(before: Project, after: Project, savedAt: numb
       }
     }
   }
-  return receipts;
+  return { receipts, omitted };
+}
+
+export function savedPerformances(before: Project, after: Project, savedAt: number): DirectorReceipt[] {
+  return collectSavedPerformances(before, after, savedAt).receipts;
 }

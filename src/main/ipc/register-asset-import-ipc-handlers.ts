@@ -20,6 +20,8 @@ export interface AssetImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetImportService: AssetImportService;
   createGenesisActor?: (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
+  folderRelink?: import('../services/AssetFolderRelinkService').AssetFolderRelinkService;
+  chooseRelinkFolder?: (window: BrowserWindow) => Promise<string | null>;
   genesisCompletion?: Pick<GenesisCompletionService, 'health' | 'restore'>;
   genesisVisual?: Pick<GenesisVisualService, 'plan' | 'commit'>;
   genesisScript?: Pick<GenesisScriptService, 'plan' | 'commit'>;
@@ -85,6 +87,29 @@ export function registerAssetImportIpcHandlers(
       } catch {
         return { ok: false, uncertain: true, message: '暂时不能确认素材是否恢复，请查询同一操作。' };
       }
+    });
+  }
+
+  const folderRelink = dependencies.folderRelink;
+  const chooseRelinkFolder = dependencies.chooseRelinkFolder;
+  if (folderRelink && chooseRelinkFolder) {
+    const plan = assetsInvoke.assetFolderRelinkPlan;
+    ipc.handle(plan, async (event, raw: unknown) => {
+      const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), plan.channel);
+      const request = plan.request.safeParse(raw);
+      if (!request.success) return { ok: false, message: '重连请求无效。' };
+      try {
+        const source = await chooseRelinkFolder(window);
+        return plan.response.parse(source ? await folderRelink.plan(request.data, source) : { ok: false, message: '已取消，工程未修改。' });
+      } catch { return { ok: false, message: '不能检查该素材目录，请检查权限后重试。' }; }
+    });
+    const apply = assetsInvoke.assetFolderRelinkApply;
+    ipc.handle(apply, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), apply.channel);
+      const request = apply.request.safeParse(raw);
+      if (!request.success) return { ok: false, message: '确认请求无效。' };
+      try { return apply.response.parse(await folderRelink.apply(request.data)); }
+      catch { return { ok: false, message: '不能确认重连结果，请重新检查文件。' }; }
     });
   }
 

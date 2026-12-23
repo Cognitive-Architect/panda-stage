@@ -1,3 +1,5 @@
+import { separateArtworkOccurrence } from '../../../src/domain/services/EditorialArtworkOccurrenceService';
+import { saveEditorialSequence } from '../../../src/domain/services/EditorialSequenceService';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { characterEndEffectorLayerStageMatrix } from '../../../src/domain/character-end-effector-lock';
@@ -231,4 +233,22 @@ it('does not interpret an unrelated source event as the generated pass owner', (
   const before = structuredClone(altered);
   expect(() => apply(altered, { ...input, releaseFrame: 15 })).toThrow('保留现有键');
   expect(altered).toEqual(before);
+});
+
+it('refuses to separate a repeated door-grip occurrence even without an active generated timeline event', () => {
+  const { base, apply, input, door } = fixture();
+  const planned = apply(base).project;
+  const source = planned.shots.find(shot => shot.id === input.shotId)!;
+  const receipt = door(planned).doorGrip!;
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const before = saveEditorialSequence(ProjectSchema.parse({ ...planned, shots: planned.shots.map(shot =>
+    shot.id !== input.shotId ? shot : { ...shot, timelineEvents: shot.timelineEvents.filter(event => event.id !== receipt.eventId) }) }),
+  { id: sequenceId, name: '开门出场重用', occurrences: [
+    { id: randomUUID(), shotId: source.id, sourceInMs: 0, sourceOutMs: source.durationMs },
+    { id: occurrenceId, shotId: source.id, sourceInMs: 0, sourceOutMs: source.durationMs },
+  ] });
+  expect(door(before).doorGrip).toEqual(receipt);
+  const snapshot = JSON.stringify(before);
+  expect(() => separateArtworkOccurrence(before, sequenceId, occurrenceId)).toThrow(/门把手/);
+  expect(JSON.stringify(before)).toBe(snapshot);
 });

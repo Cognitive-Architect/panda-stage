@@ -1,3 +1,6 @@
+import { frameTimeMs } from '../timeline/frame-grid';
+import { readHandoffTiming } from './PropHandoffService';
+import { ArtworkCalibrationSchema, ArtworkRegistrationSchema, type ArtworkCalibration, type ArtworkRegistration } from '../models/artworkRegistration';
 import { resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type CharacterPart } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
@@ -9,6 +12,7 @@ import { assertCharacterAppearanceConfirmed, characterAppearanceCandidateProblem
 export interface ShotArtworkReturnInput {
   originalAssetId: string;
   replacementAssetId: string;
+  calibration?: ArtworkCalibration;
   targets?: readonly { layerId: string; partId?: string }[];
 }
 
@@ -16,6 +20,26 @@ function artwork(project: Project, id: string) {
   const asset = project.assets.find(asset => asset.id === id && asset.kind === 'image');
   if (asset?.kind !== 'image' || !asset.sha256) throw new Error('请选择项目中有来源校验的原画和新画稿。');
   return asset;
+}
+
+/** Fit the new image pixels into the old layer-local basis, including any previous fit. */
+export function registerArtwork(original: { width: number; height: number }, replacement: { width: number; height: number },
+  input: ArtworkCalibration, previous?: ArtworkRegistration): ArtworkRegistration {
+  const { original: [a, b], replacement: [c, d] } = ArtworkCalibrationSchema.parse(input);
+  if ([a, b].some(p => p.x > original.width || p.y > original.height) || [c, d].some(p => p.x > replacement.width || p.y > replacement.height)) {
+    throw Error('校准点必须位于各自原图的像素范围内。');
+  }
+  const ax = b.x - a.x, ay = b.y - a.y, bx = d.x - c.x, by = d.y - c.y;
+  const oldLength = Math.hypot(ax, ay), newLength = Math.hypot(bx, by);
+  if (oldLength < 1 || newLength < 1) throw Error('握点与朝向点至少相隔一个像素，请手调。');
+  const oldScale = previous?.scale ?? 1, oldAngle = (previous?.rotationDeg ?? 0) * Math.PI / 180;
+  const scale = oldScale * oldLength / newLength;
+  const angle = oldAngle + Math.atan2(ay, ax) - Math.atan2(by, bx);
+  const localX = (previous?.x ?? -original.width / 2) + oldScale * (a.x * Math.cos(oldAngle) - a.y * Math.sin(oldAngle));
+  const localY = (previous?.y ?? -original.height / 2) + oldScale * (a.x * Math.sin(oldAngle) + a.y * Math.cos(oldAngle));
+  return ArtworkRegistrationSchema.parse({ scale, rotationDeg: angle * 180 / Math.PI,
+    x: localX - scale * (c.x * Math.cos(angle) - c.y * Math.sin(angle)),
+    y: localY - scale * (c.x * Math.sin(angle) + c.y * Math.cos(angle)) });
 }
 
 export function artworkReturnShotBlock(project: Project, shot: Project['shots'][number]): string | undefined {
@@ -61,22 +85,39 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
   if (input.targets && selected?.size !== input.targets.length) throw new Error('画稿换源项不能重复。');
   const selectedForEdit = (layerId: string, partId?: string) => shotId && (!selected || selected.has(key(layerId, partId)));
   const references = shotId ? undefined : scanAssetReferences(project, original.id);
-  const rows: { shotId: string; shotName: string; layerId: string; label: string; partId?: string; blocked?: string }[] = [];
+  const rows: { shotId: string; shotName: string; layerId: string; label: string; partId?: string; blocked?: string; reviewFrames?: { label: string; timeMs: number }[] }[] = [];
   let candidate = project;
   for (const shot of project.shots) {
     if (shotId && shot.id !== shotId) continue;
-    const shotBlock = artworkReturnShotBlock(project, shot);
+    const shotBlock = artworkReturnShotBlock(project, shot) ?? (input.calibration &&
+      ((project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shot.id)).length > 1 ||
+        project.shotTakes?.some(set => set.shotId === shot.id)) ? '此源镜头有多次出场或独立演法；请先在作品序列为此出场独立复制，再校准新画稿' : undefined);
     for (const layer of shot.layers) {
       const owner = { shotId: shot.id, shotName: shot.name, layerId: layer.id };
       const layerBlock = shotBlock ?? (layer.locked ? '已锁定' : undefined);
       if (layer.source.kind === 'asset' && layer.source.assetId === original.id) {
-        const blocked = layerBlock ?? (layer.id === shot.backgroundLayerId || layer.localProp || layer.visualPlaceholder || layer.pinWarp
+        let registration = layer.source.artworkRegistration;
+        let calibrationError: string | undefined;
+        if (input.calibration) {
+          try { registration = registerArtwork(original, replacement, input.calibration, registration); }
+          catch (error) { calibrationError = error instanceof Error ? error.message : '校准不可用'; }
+        }
+        const blocked = layerBlock ?? (layer.id === shot.backgroundLayerId || layer.localProp || layer.visualPlaceholder || layer.pinWarp || layer.particleEmitter
+          || (input.calibration && (layer.visualEffects || layer.effectStack?.length || layer.maskTargets?.length || shot.layers.some(row => row.maskTargets?.includes(layer.id))))
           ? '有独立图像约束，请在原编辑入口换源'
-          : original.width !== replacement.width || original.height !== replacement.height ? '新图尺寸不同；可单独导入等尺寸替代图' : undefined);
-        rows.push({ ...owner, label: layer.name, blocked });
+          : calibrationError ?? (!input.calibration && (original.width !== replacement.width || original.height !== replacement.height) ? '新图尺寸不同；请校准握点与朝向' : undefined));
+        const handoff = layer.contactPasses?.flatMap(pass => {
+          const timing = readHandoffTiming(project, shot, layer, pass);
+          if (!timing) return [];
+          return [{ label: '握住', timeMs: frameTimeMs(timing.first.graspFrame) },
+            { label: '转交/旋转', timeMs: frameTimeMs(timing.leadSwitchFrame ?? timing.second.graspFrame) },
+            { label: '放开', timeMs: frameTimeMs(Math.max(timing.first.releaseFrame, timing.second.releaseFrame)) },
+            { label: '飞行终点', timeMs: frameTimeMs(timing.flightEndFrame) }].filter(frame => frame.timeMs < shot.durationMs);
+        });
+        rows.push({ ...owner, label: layer.name, blocked, ...(handoff?.length && { reviewFrames: handoff }) });
         if (!blocked && selectedForEdit(layer.id)) candidate = ProjectSchema.parse({ ...candidate,
           shots: candidate.shots.map(s => s.id !== shot.id ? s : { ...s, layers: s.layers.map(l =>
-            l.id !== layer.id ? l : { ...l, source: { kind: 'asset', assetId: replacement.id } }) }) });
+            l.id !== layer.id ? l : { ...l, source: { kind: 'asset', assetId: replacement.id, ...(registration && { artworkRegistration: registration }) } }) }) });
         continue;
       }
       if (layer.source.kind !== 'character') continue;
@@ -87,7 +128,8 @@ export function planShotArtworkReturn(project: Project, input: ShotArtworkReturn
       for (const part of character.parts) {
         const source = resolveCharacterPartVisualSource(part);
         if (source.kind !== 'image' || source.assetId !== original.id) continue;
-        const { blocked, effect } = inspectShotCharacterArtworkSlot(project, shot, layer, character, part, replacement.id, layerBlock);
+        const { blocked, effect } = inspectShotCharacterArtworkSlot(project, shot, layer, character, part, replacement.id,
+          layerBlock ?? (input.calibration ? '此校准仅适用于普通图层；请在角色部件入口配准' : undefined));
         if (effect && selectedForEdit(layer.id, part.partId)) {
           changed.push(part.partId);
           proposal.set(part.partId, effect);

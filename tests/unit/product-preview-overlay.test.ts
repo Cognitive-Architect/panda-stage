@@ -561,7 +561,8 @@ describe('product preview overlay contract', () => {
 
     expect(overlay).toContain('const audioInput = useMemo(');
     expect(overlay.match(/useProductPreviewAudio\(/gu)).toHaveLength(1);
-    expect(overlay).toContain('const audioController = useProductPreviewAudio(outputLayerId ? null : audioInput, mediaSource?.audio);');
+    expect(overlay).toContain('const intentionallySilent = Boolean(outputLayerId || suppressAudio);');
+    expect(overlay).toContain('const audioController = useProductPreviewAudio(intentionallySilent ? null : audioInput, mediaSource?.audio, intentionallySilent);');
     const audio = readSource(AUDIO_PATH);
     expect(audio).toContain('private planFor(');
     expect(audio).toContain('const position = this.masterPosition(snapshot, input);');

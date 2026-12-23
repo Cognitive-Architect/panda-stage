@@ -1,10 +1,12 @@
+import { presentationCaptionArea, layoutSubtitleStack, layoutSubtitleText, subtitleStyleOrDefault } from '../../src/shared/preview/subtitle-layout';
+import { fitExportRectangle } from '../../src/shared/export-output-profile';
 import { describe, expect, it } from 'vitest';
 import { DialogueService, evaluateShotAtTime, ProjectSchema, type Project, ShotService, mapProjectTime, scanAssetReferences } from '../../src/domain';
 import { editorialSequence } from '../../src/domain/selectors/editorialClock';
 import { editorialAudioForSpan } from '../../src/domain/selectors/editorialAudio';
 import { resolveCompositionDialogues } from '../../src/domain/composition-playback';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
-import { editorialSubtitles, inspectSrt, projectEditorialPresentation, saveSequencePresentation,
+import { editorialSubtitles, inspectSrt, inspectPresentationCaptionLayout, projectEditorialPresentation, saveSequencePresentation,
   saveSequenceSubtitles, sequenceSubtitleCaptions, writeSrt } from '../../src/domain/services/EditorialPresentationService';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
@@ -203,4 +205,84 @@ describe('editorial subtitle interchange and packaging', () => {
     expect(result.issues).toMatchObject([{ block: 1, message: expect.stringContaining('样式') },
       { block: 2, message: expect.stringContaining('超出') }]);
   });
+});
+
+
+it('uses the same authored cut, dialogue and mix in horizontal and portrait; only delivery framing and captions change', () => {
+  const project = seed();
+  const pure = { id: profile, name: '竖版', width: 1080, height: 1920, fit: 'cover' as const, cropPosition: .8, subtitleFit: 'viewport' as const, subtitleAnchorY: .85 };
+  const withShared = saveSequenceSubtitles(saveSequencePresentation(project, seq, pure), seq, inspectSrt(sample, 3000, IDS.subtitle).cues);
+  const source = editorialSequence(withShared, seq)!;
+  const snapshot = JSON.stringify(withShared);
+  const output = projectEditorialPresentation(withShared, seq, profile).project;
+  const view = editorialSequence(output)!;
+  expect(view.occurrences).toEqual(source.occurrences);
+  expect(view.audioMix).toEqual(source.audioMix);
+  expect(output.shots).toEqual(withShared.shots);
+  expect(editorialClock(output).durationMs).toBe(3000);
+  expect(view.subtitleViewport).toMatchObject({ cropPosition: .8, subtitleAnchorY: .85 });
+  expect(inspectPresentationCaptionLayout(output)?.findings.map(row => row.truncated)).toEqual([false, false]);
+  const area = presentationCaptionArea(output.width, output.height, view.subtitleViewport!);
+  const crop = fitExportRectangle(output.width, output.height, pure.width, pure.height, 'crop', .8);
+  expect(crop.x + area.x * crop.scale).toBeCloseTo(64.8);
+  expect(crop.x + (area.x + area.width) * crop.scale).toBeCloseTo(1015.2);
+  const caption = visibleCaptions(output, 500)[0]!;
+  const box = layoutSubtitleStack([{...caption, anchorY: .85}], output.height, area)[0]!;
+  const two = layoutSubtitleStack([caption, { ...caption, id: 'other', text: '另一条' }], output.height, area, .85);
+  expect(two.every(row => !row.overcrowded)).toBe(true);
+  expect(two[0]!.y >= two[1]!.y + two[1]!.height || two[1]!.y >= two[0]!.y + two[0]!.height).toBe(true);
+  const pinned = layoutSubtitleStack([{ ...caption, anchorY: .1 }, { ...caption, id: 'automatic' }], output.height, area, .85);
+  expect(pinned[0]!.y).toBeLessThan(pinned[1]!.y);
+
+  expect(crop.y + box.y * crop.scale).toBeGreaterThan(0);
+  expect(crop.y + (box.y + box.height) * crop.scale).toBeLessThan(1920);
+  expect(layoutSubtitleText(caption.text, subtitleStyleOrDefault(caption.style), area).width).toBeLessThan(area.width);
+  const hidden = saveSequencePresentation(withShared, seq, { ...pure, hideSubtitles: true });
+  expect(sequenceSubtitleCaptions(projectEditorialPresentation(hidden, seq, profile).project, 500)).toEqual([]);
+  expect(editorialSubtitles(hidden, seq)).toEqual(editorialSubtitles(withShared, seq));
+  const sharedEdit = saveSequenceSubtitles(ProjectSchema.parse({ ...withShared,
+    shots: withShared.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === IDS.layerAsset ? { ...layer, x: layer.x + 25 } : layer) })),
+  }), seq, editorialSubtitles(withShared, seq).map(cue => ({ ...cue, text: cue.text + '!' })));
+  const updatedPortrait = projectEditorialPresentation(sharedEdit, seq, profile).project;
+  expect(updatedPortrait.shots).toEqual(sharedEdit.shots);
+  expect(updatedPortrait.shots).not.toEqual(output.shots);
+  expect(sequenceSubtitleCaptions(updatedPortrait, 500)?.[0]?.text).toBe(editorialSubtitles(sharedEdit, seq)[0]!.text);
+  expect(sequenceSubtitleCaptions(output, 500)?.[0]?.text).not.toBe(editorialSubtitles(sharedEdit, seq)[0]!.text);
+  expect(JSON.stringify(withShared)).toBe(snapshot);
+  expect(ProjectSchema.parse(output).editorialSequences?.find(row => row.id === seq)?.subtitleViewport).toEqual(view.subtitleViewport);
+});
+
+it('anchors the delivery watermark inside each actual crop with unchanged margins and source', () => {
+  const project = seed();
+  const before = JSON.stringify(project);
+  // Independently worked bounds: portrait source covers 607.5×1080;
+  // the 1920×600 profile instead crops the vertical axis.
+  const cases = [
+    { width: 1080, height: 1920, cropPosition: 0, x: 540.675, y: 998.1140625 },
+    { width: 1080, height: 1920, cropPosition: .5, x: 1196.925, y: 998.1140625 },
+    { width: 1080, height: 1920, cropPosition: 1, x: 1853.175, y: 998.1140625 },
+    { width: 1920, height: 600, cropPosition: 0, x: 1708.8, y: 510 },
+    { width: 1920, height: 600, cropPosition: .5, x: 1708.8, y: 750 },
+    { width: 1920, height: 600, cropPosition: 1, x: 1708.8, y: 990 },
+    { width: 1920, height: 1080, cropPosition: 0, x: 1708.8, y: 961.2 },
+  ];
+  for (const { width, height, cropPosition, x, y } of cases) {
+    const saved = saveSequencePresentation(project, seq, { id: profile, name: '交付', width, height, fit: 'cover', cropPosition,
+      watermark: { assetId: IDS.assetBg, scale: .1, opacity: 1 } });
+    const { project: packaged } = projectEditorialPresentation(saved, seq, profile);
+    const shot = packaged.shots.find(shot => shot.id === IDS.shot)!;
+    const mark = shot.layers.find(layer => layer.name === '交付水印')!;
+    expect(mark.cameraSpace).toBe('screen');
+    expect(mark.x).toBeCloseTo(x);
+    expect(mark.y).toBeCloseTo(y);
+    const preview = evaluateShotAtTime(shot, 0, packaged);
+    const rendered = evaluateExportShotAtTime(packaged, shot, 0);
+    for (const evaluated of [preview, rendered]) {
+      const layer = evaluated.layers.find(layer => layer.id === mark.id)!;
+      expect(layer.x).toBeCloseTo(x);
+      expect(layer.y).toBeCloseTo(y);
+    }
+  }
+  expect(JSON.stringify(project)).toBe(before);
 });

@@ -1,3 +1,4 @@
+import { separateArtworkOccurrence } from '../../../domain/services/EditorialArtworkOccurrenceService';
 import { VerticalCutPanel } from './VerticalCutPanel';
 import { EditorialCameraCutPanel } from './EditorialCameraCutPanel';
 import { EditorialRevealPanel } from './EditorialRevealPanel';
@@ -11,7 +12,7 @@ import { EditorialMixerPanel } from './EditorialMixerPanel';
 import { useContext, useState } from 'react';
 import { mapProjectTime } from '../../../domain/selectors/projectTime';
 import { editorialClock, editorialSequence, editorialView } from '../../../domain/selectors/editorialClock';
-import { replaceEditorialOccurrences, rebindEditorialOccurrence, saveEditorialSequence, switchEditorialSequence } from '../../../domain/services/EditorialSequenceService';
+import { replaceEditorialOccurrences, rebindEditorialOccurrence, saveEditorialSequence, switchEditorialSequence, sequencesReferencingShot } from '../../../domain/services/EditorialSequenceService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
@@ -90,6 +91,9 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
             }}>
               {project.shots.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select></label>
+            {shot && sequencesReferencingShot(project, shot.id).flatMap(item => item.occurrenceIds).length > 1 &&
+              <button type="button" onClick={() => void recut(model => separateArtworkOccurrence(model, active.id, row.id),
+                '为此出场独立复制画稿镜头')}>为此出场独立复制（用于新画稿校准）</button>}
             <label>源入点<input key={row.sourceInMs} type="number" defaultValue={row.sourceInMs} min={0}
               onBlur={event => {
                 const sourceInMs = Number(event.currentTarget.value);

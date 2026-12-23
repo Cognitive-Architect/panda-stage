@@ -1,6 +1,8 @@
+import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { matchesLiveEditorialPreview, type LiveEditorialPreviewSource } from '../../shared/rehearsal-editorial-observation';
 import { createPreviewSceneCutEditor } from './previewSceneCutEditor';
+import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import { PerformanceNotesDialog } from './PerformanceNotesDialog';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
@@ -78,6 +80,7 @@ import {
 } from '../features/recovery/recoveryErrorMessages';
 import {
   saveCurrentProject,
+  formatProjectSaveFeedback,
   type EditorProjectSaveResult,
   type ProjectSaveApi,
 } from '../features/recovery/saveCurrentProject';
@@ -110,6 +113,8 @@ import {
   clearPendingFlaCharacterCreateCredential,
   decideCommittedSettlementForOpenProject,
   decideFlaCharacterNativeClose,
+  resolveFlaCharacterNativeCloseArm,
+  type FlaCharacterNativeCloseProbeAuthorization,
   isFlaCharacterOperationLocked,
   queryPendingFlaCharacterCreateStatus,
   readPendingFlaCharacterCreateRecord,
@@ -164,6 +169,7 @@ import type { WorkbenchPanel } from './editorWorkbenchLayout';
 import { EditorWorkbench, type WorkbenchControls } from './EditorWorkbench';
 import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
 import { useEditorPlayback } from './useEditorPlayback';
+import { ExportForegroundPlaybackProvider } from './exportForegroundPlayback';
 import { TimelineDock } from '../features/timeline/TimelineDock';
 import { DockedAnimationCurve } from '../features/timeline/DockedAnimationCurve';
 import { CharacterFloatHost, type FloatingCharacterMode } from '../features/characters/characterFloatHost';
@@ -505,6 +511,13 @@ export class EditorShellSession {
     return update;
   }
 
+  acknowledgeNativeSave(saved: NonNullable<NativeCloseSyncRequest['saved']>): void {
+    const current = this.store.getSnapshot();
+    if (saved.openInstanceId !== this.store.getProjectInstanceId() ||
+        current?.projectRoot !== saved.projectRoot || current.project.id !== saved.project.id) return;
+    this.store.markSaved(saved.project, saved.revision);
+  }
+
   async prepareForNativeClose(
     getSnapshot: () => EditorProjectSnapshot | null,
     options: {
@@ -838,11 +851,19 @@ export class EditorShellSession {
   private async runControllerTransition<T>(
     operation: () => Promise<T>,
   ): Promise<T> {
+    const before = this.store.getSnapshot();
+    const instance = this.store.getProjectInstanceId();
     this.controllerTransitionDepth += 1;
     try {
       return await operation();
     } finally {
       this.controllerTransitionDepth -= 1;
+      // A cancelled switch can skip the autosave effect while the temporary
+      // project is unwinding. Catch up only the original, still-open editor.
+      const current = this.store.getSnapshot();
+      if (current?.dirty && current !== before && instance === this.store.getProjectInstanceId()) {
+        await this.registerCurrentOpenInstance();
+      }
     }
   }
 }
@@ -1284,6 +1305,7 @@ export function EditorShell(): React.JSX.Element {
     flaCharacterRecoveryRecord.kind === 'none' ? 'terminal' : 'unknown',
   );
   const safeFlaCharacterCloseArmedRef = useRef<string | null>(null);
+  const safeFlaCharacterCloseProbeRef = useRef<FlaCharacterNativeCloseProbeAuthorization | null>(null);
   const flaCharacterCommitActiveRef = useRef(
     flaCharacterRecoveryRecord.kind !== 'none',
   );
@@ -2100,10 +2122,13 @@ export function EditorShell(): React.JSX.Element {
   }, [openInstanceId, projectSnapshot?.projectRoot, recoveryCandidate, session]);
 
   useEffect(() => {
-    return window.pandaStage.nativeClose.onSyncRequest(({ requestId }) => {
+    return window.pandaStage.nativeClose.onSyncRequest(({ requestId, recheckOf, saved }) => {
+      if (saved) session.acknowledgeNativeSave(saved);
       const pendingRecord = flaCharacterRecoveryRecordRef.current;
       const persistedRecord = readPendingFlaCharacterCreateRecord();
-      const armedOperationId = safeFlaCharacterCloseArmedRef.current;
+      const previousProbe = safeFlaCharacterCloseProbeRef.current;
+      safeFlaCharacterCloseProbeRef.current = null;
+      const armedOperationId = resolveFlaCharacterNativeCloseArm(safeFlaCharacterCloseArmedRef.current, previousProbe, pendingRecord, recheckOf);
       const currentSnapshot = editorProjectStore.getSnapshot();
       const closeDecision = decideFlaCharacterNativeClose({
         operationLocked: flaCharacterCommitActiveRef.current,
@@ -2168,7 +2193,7 @@ export function EditorShell(): React.JSX.Element {
               operationLocked: flaCharacterCommitActiveRef.current,
               pendingRecord: latestPendingRecord,
               persistedRecord: latestPersistedRecord,
-              armedOperationId: safeFlaCharacterCloseArmedRef.current,
+              armedOperationId: resolveFlaCharacterNativeCloseArm(safeFlaCharacterCloseArmedRef.current, previousProbe, latestPendingRecord, recheckOf),
               operationState: flaCharacterOperationStateRef.current,
               currentProject: snapshot
                 ? {
@@ -2189,6 +2214,9 @@ export function EditorShell(): React.JSX.Element {
         })
         .then(() => {
           safeFlaCharacterCloseArmedRef.current = null;
+          if (allowPersistedFlaRecoveryClose && pendingRecord.kind === 'valid' && pendingRecord.credential.operationId === armedOperationId) {
+            safeFlaCharacterCloseProbeRef.current = { requestId, credential: pendingRecord.credential };
+          }
           window.pandaStage.nativeClose.respondSync({
             ok: true,
             requestId,
@@ -2717,7 +2745,7 @@ export function EditorShell(): React.JSX.Element {
     draftPreviewTime.current = geometry?.startTimeMs ?? 0;
     draftSceneCutEditor.current = geometry?.sceneCutEdits === 'saved-version'
       ? createPreviewSceneCutEditor(editorProjectStore, draft) : undefined;
-    draftPreviewPaused.current = false;
+    draftPreviewPaused.current = geometry?.startPaused === true;
     draftPreviewRange.current = range;
     draftPreviewGeometry.current = geometry;
     genesisPreviewShotRef.current = shotId;
@@ -2827,6 +2855,26 @@ export function EditorShell(): React.JSX.Element {
           if (response && !response.ok) throw new Error(response.error.message);
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.projectResourceImport.applyAppearance(payload));
+      },
+      async planFolderRelink(request) {
+        session.assertNoControllerTransition();
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot || snapshot.projectRoot !== request.projectRoot || snapshot.revision !== request.revision ||
+            editorProjectStore.getProjectInstanceId() !== request.openInstanceId) throw Error('工程已变化，请重新检查。');
+        const response = await session.syncAutosave(snapshot);
+        if (response && !response.ok) throw Error(response.error.message);
+        session.assertNoControllerTransition();
+        return window.pandaStage.assets.assetFolderRelinkPlan(request);
+      },
+      async applyFolderRelink(request) {
+        session.assertNoControllerTransition();
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot || snapshot.projectRoot !== request.projectRoot || snapshot.revision !== request.revision ||
+            editorProjectStore.getProjectInstanceId() !== request.openInstanceId) throw Error('工程已变化，请重新检查。');
+        const response = await session.syncAutosave(snapshot);
+        if (response && !response.ok) throw Error(response.error.message);
+        session.assertNoControllerTransition();
+        return window.pandaStage.assets.assetFolderRelinkApply(request);
       },
       async restoreAsset(request) {
         session.assertNoControllerTransition();
@@ -3283,6 +3331,20 @@ export function EditorShell(): React.JSX.Element {
           message: projectChangedIssue.problem,
           issues: [projectChangedIssue],
         });
+        return;
+      }
+      if (enqueue?.actorBatch && output) {
+        const reply = await window.pandaStage.exportPreparation.queue({ kind: 'actor-batch', selectionId: selection.selectionId,
+          revision: captured.revision, batch: enqueue.actorBatch, output, dialogueSilence: silenceAtCapture });
+        if (!reply.ok) {
+          await window.pandaStage.exportPreparation.discard({ selectionId: selection.selectionId }).catch(() => undefined);
+          setExportTaskState({ ...exportTaskRef.current, status: 'failed', message: queueProblem(reply.problem) });
+          setExportQueueOpen(true);
+          return;
+        }
+        setExportTaskState({ status: 'idle', completedFrames: 0, totalFrames: 0, issues: [] });
+        setExportSurfaceOpen(false);
+        setExportQueueOpen(true);
         return;
       }
       const result = await window.pandaStage.exportPreparation.prepare({
@@ -3772,10 +3834,16 @@ export function EditorShell(): React.JSX.Element {
         }
         if (result.acknowledgement === 'stale') {
           setSaveActivity({ phase: 'idle', revision: null });
-          setCloseConfirmStatus(CLOSE_PROJECT_STALE_SAVE_MESSAGE);
+          setCloseConfirmStatus(result.value.savedPerformanceIssues?.length
+            ? formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '请先保存最新修改再关闭。'
+            : CLOSE_PROJECT_STALE_SAVE_MESSAGE);
           return;
         }
         setSaveActivity({ phase: 'idle', revision: null });
+        if (result.value.savedPerformanceIssues?.length) {
+          setCloseConfirmStatus(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '取消关闭可继续处理，也可继续关闭。');
+          return;
+        }
       }
       await finishCloseProject(choice, dirtyBeforeClose);
     } catch (error) {
@@ -3997,6 +4065,7 @@ export function EditorShell(): React.JSX.Element {
       const result = await session.saveCurrentProject();
       if (editorProjectStore.getProjectInstanceId() === instance) {
         setSaveActivity(result.ok ? { phase: 'idle', revision: null } : { phase: 'failed', revision: result.savedRevision });
+        if (result.ok) setStatus(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()));
       }
       return result;
     } catch (error) {
@@ -4014,18 +4083,6 @@ export function EditorShell(): React.JSX.Element {
       const result = await saveWithActivity();
       if (!result.ok) {
         setStatus(result.error.message);
-      } else if (result.acknowledgement === 'stale') {
-        if (session.getSnapshot().recoveryCandidate) {
-          await session.redetectRecovery();
-          setSessionSnapshot(session.getSnapshot());
-        }
-        setRecoveryError(null);
-        setRecoveryNotice(null);
-        setPendingRestoreConflict(null);
-        setConfirmingDiscardRecovery(null);
-        setStatus(
-          `已保存修订 ${result.savedRevision}，但编辑器中仍有更新的未保存更改。`,
-        );
       } else {
         if (session.getSnapshot().recoveryCandidate) {
           await session.redetectRecovery();
@@ -4035,9 +4092,6 @@ export function EditorShell(): React.JSX.Element {
         setRecoveryNotice(null);
         setPendingRestoreConflict(null);
         setConfirmingDiscardRecovery(null);
-        setStatus(
-          '项目已保存。',
-        );
       }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '保存项目失败。');
@@ -4074,7 +4128,10 @@ export function EditorShell(): React.JSX.Element {
         if (before?.dirty && choice === 'save') {
           const result = await saveWithActivity();
           if (!result.ok) throw new Error(result.error.message);
-          if (result.acknowledgement === 'stale') throw new Error(CLOSE_PROJECT_STALE_SAVE_MESSAGE);
+          if (result.acknowledgement === 'stale') throw new Error(result.value.savedPerformanceIssues?.length
+            ? formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '请先保存最新修改再关闭。'
+            : CLOSE_PROJECT_STALE_SAVE_MESSAGE);
+          if (result.value.savedPerformanceIssues?.length) throw new Error(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()) + '已保留当前工程。');
         }
         check();
         return finishCloseProject(choice === 'save' ? 'save-and-close' : 'close-without-saving', before?.dirty ?? false, check);
@@ -4388,7 +4445,7 @@ export function EditorShell(): React.JSX.Element {
                                   if (ids.length) selectionStore.setSelectedLayerIds(ids, ids[0]);
                                   closeCreativeDraft();
                                 }} />
-                            : <RightInspector layerListDocked onPreviewDraft={openDraftPreview}
+                            : <RightInspector layerListDocked autoCameraEnabled={autoCameraEnabled} onPreviewDraft={openDraftPreview}
                               editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
@@ -4606,7 +4663,15 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId={editorProjectStore.getProjectInstanceId() ?? 0}
         onClose={() => setPerformanceNotesOpen(false)} />}
       {exportQueueOpen && <ExportQueueDialog onClose={() => setExportQueueOpen(false)}
-        currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot} openImpact={entry => {
+        currentProjectId={projectSnapshot?.project.id} currentProjectRoot={projectSnapshot?.projectRoot}
+        prepareActorRetry={async segment => {
+          const captured = editorProjectStore.getSnapshot(), instance = editorProjectStore.getProjectInstanceId();
+          if (!captured || instance === null) throw Error('PROJECT_SESSION_CHANGED');
+          const projection = projectActorDelivery(captured.project, segment);
+          const silence = await captureDialogueSilence({ project: projection.project, projectRoot: captured.projectRoot, openInstanceId: instance });
+          if (editorProjectStore.getSnapshot() !== captured || editorProjectStore.getProjectInstanceId() !== instance) throw Error('PROJECT_SNAPSHOT_CHANGED');
+          return { revision: captured.revision, openInstanceId: instance, dialogueSilence: silence };
+        }} openImpact={entry => {
           const current = editorProjectStore.getEditingSnapshot();
           const instanceId = editorProjectStore.getProjectInstanceId();
           if (!current || instanceId === null || instanceId !== openInstanceId || current.project.id !== entry.locator.projectId ||
@@ -4633,7 +4698,10 @@ export function EditorShell(): React.JSX.Element {
     <LayerEffectPreviewDispatch.Provider value={setLayerEffectPreview}>
       <LayerEffectPreviewContext.Provider value={layerEffectPreview}>
         <AnimationCurveDraftDispatch.Provider value={setAnimationCurveDraft}>
-          <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
+          <ExportForegroundPlaybackProvider projectRoot={projectSnapshot?.projectRoot} projectId={projectSnapshot?.project.id}
+            openInstanceId={openInstanceId} editorPlaybackActive={editorPlaybackActive}>
+            <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
+          </ExportForegroundPlaybackProvider>
         </AnimationCurveDraftDispatch.Provider>
       </LayerEffectPreviewContext.Provider>
     </LayerEffectPreviewDispatch.Provider>

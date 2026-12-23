@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertTriangle, Volume2, X } from 'lucide-react';
 import {
   BATCH_EVENT_TYPE_LABEL,
@@ -30,8 +30,9 @@ import { shotStore } from '../../stores/shotStore';
 import { dialogueSpeakerName } from '../dialogue/dialogueSpeaker';
 import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLinkStore';
 import { useTimelineUi } from './timelineUiStore';
-import { applyMixedTimelineShift, planMixedTimelineShift, type MixedTimelineShiftPlan } from './timelineMixedShift';
+import { applyMixedTimelineShift, planMixedTimelineShift, previewMiddleBeat, type MixedTimelineShiftPlan, type MiddleBeatSoundWindow } from './timelineMixedShift';
 import { selectRemappedDiscreteKeys } from './dopeSheetEditing';
+import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { expandLayerSummaryKeyToLeafRefs } from './dopeSheetSelection';
 
 export interface BatchTimeEditPanelProps {
@@ -40,6 +41,8 @@ export interface BatchTimeEditPanelProps {
   suspended?: boolean;
   timeSelection?: readonly TimelineTimeSelectionRef[];
   onClose: () => void;
+  auditionMiddleSound?: (window: MiddleBeatSoundWindow) => boolean;
+  stopMiddleSound?: () => void;
 }
 
 type BatchTimeMode = 'shift' | 'unify-duration' | 'insert-gap';
@@ -243,6 +246,8 @@ export function BatchTimeEditPanel({
   suspended = false,
   timeSelection,
   onClose,
+  auditionMiddleSound,
+  stopMiddleSound,
 }: BatchTimeEditPanelProps): React.JSX.Element {
   const selectedDialogueIds = useSyncExternalStore(
     dialogueSelectionStore.subscribe,
@@ -310,6 +315,18 @@ export function BatchTimeEditPanel({
   const [mode, setMode] = useState<BatchTimeMode>('shift');
   const [useFormalSelection, setUseFormalSelection] = useState(Boolean(timeSelection?.length) && !inheritsRootSummary);
   const inheritSelection = mode === 'shift' && useFormalSelection && Boolean(timeSelection?.length);
+  const [middleBeat, setMiddleBeat] = useState(false);
+  const lastMiddleAudition = useRef<number | null>(null);
+  const middleScrubActive = useRef(false);
+  const [dragMiddleMs, setDragMiddleMs] = useState<number | null>(null);
+  const audition = useContext(GenesisScriptContext);
+  const localSelection = inheritSelection && !!timeSelection?.some(item => item.kind === 'property-key') &&
+    timeSelection.every(item => item.kind === 'property-key' || item.kind === 'clip' && item.clipKind === 'sfx');
+  useLayoutEffect(() => {
+    const stop = () => { stopMiddleSound?.(); lastMiddleAudition.current = null; };
+    window.addEventListener('blur', stop);
+    return () => { window.removeEventListener('blur', stop); stop(); };
+  }, [project, shot.id, timeSelection, middleBeat, localSelection, suspended, stopMiddleSound]);
   const [deltaInput, setDeltaInput] = useState('0.50');
   const [durationInput, setDurationInput] = useState('1.00');
   const [sharedClipPolicy, setSharedClipPolicy] =
@@ -490,7 +507,7 @@ export function BatchTimeEditPanel({
     );
   }, [mode, shot.dialogues, gapAtMs]);
 
-  const parsedDeltaMs = parseSecondsToMs(deltaInput);
+  const parsedDeltaMs = dragMiddleMs ?? parseSecondsToMs(deltaInput);
   const parsedDurationMs = parseSecondsToMs(durationInput);
   const parsedGapDurationMs = parseSecondsToMs(gapDurationInput);
 
@@ -697,6 +714,11 @@ export function BatchTimeEditPanel({
     timeSelection,
   ]);
 
+  const middle = useMemo(() => {
+    if (!middleBeat || !localSelection || !timeSelection || parsedDeltaMs === null) return null;
+    try { return { ok: true as const, value: previewMiddleBeat(project, shot.id, timeSelection, parsedDeltaMs, { sharedClipPolicy }) }; }
+    catch (cause) { return { ok: false as const, error: cause instanceof Error ? cause.message : String(cause) }; }
+  }, [middleBeat, localSelection, timeSelection, parsedDeltaMs, project, shot.id, sharedClipPolicy]);
   const previewChangedCount = preview?.ok
     ? preview.mode === 'insert-gap'
       ? preview.plan.changedCount
@@ -725,9 +747,11 @@ export function BatchTimeEditPanel({
   }, [confirmedGapExtensionToMs, previewGapExtensionToMs, gapExtensionConfirmed]);
   const canApply =
     !suspended &&
+    dragMiddleMs === null &&
     draftCurrent &&
     Boolean(preview?.ok) &&
     previewChangedCount > 0 &&
+    (!middleBeat || !localSelection || middle?.ok === true) &&
     (mode !== 'insert-gap' || gapExtensionConfirmed);
 
   const handleApply = (): void => {
@@ -757,7 +781,7 @@ export function BatchTimeEditPanel({
       if (preview.mode === 'shift') {
         if (preview.mixedPlan && timeSelection) {
           const result = applyMixedTimelineShift(timeSelection, preview.requestedDeltaMs, {
-            sharedClipPolicy,
+            sharedClipPolicy, preserveMiddleBeat: middleBeat && localSelection,
             expectedSession: { snapshot: snapshotBefore, instanceId: renderContext.instanceId, shotId: shot.id },
           });
           const moves = result.discreteKeyPlan?.moves;
@@ -861,6 +885,8 @@ export function BatchTimeEditPanel({
   };
 
   const adjustDelta = (stepMs: number): void => {
+    stopMiddleSound?.();
+    lastMiddleAudition.current = null;
     const base = parsedDeltaMs ?? 0;
     setDeltaInput(((base + stepMs) / 1_000).toFixed(2));
   };
@@ -936,12 +962,36 @@ export function BatchTimeEditPanel({
           <div className="batch-time-input-label">
             <NumericField
               label="偏移（秒）" scrubLabel="偏移（秒）"
-              scope={`${renderContext.instanceId}:${shot.id}:shift`} disabled={suspended}
+              scope={`${renderContext.instanceId}:${shot.id}:${renderContext.snapshot?.revision ?? 0}:shift`} disabled={suspended}
               step={0.1}
               value={deltaInput}
               testId="batch-time-delta-input"
-              onCommit={value => setDeltaInput(String(value))}
+              onPreview={value => {
+                if (!middleBeat || !localSelection || !timeSelection || !auditionMiddleSound || suspended || !draftCurrent ||
+                  editorProjectStore.getSnapshot() !== renderContext.snapshot || liveContext.current !== renderContext) return;
+                const ms = Math.round(value * 1000);
+                middleScrubActive.current = true;
+                setDragMiddleMs(ms);
+                try {
+                  const draft = previewMiddleBeat(project, shot.id, timeSelection, ms, { sharedClipPolicy });
+                  if (draft.plan.effectiveDeltaMs === lastMiddleAudition.current) return;
+                  stopMiddleSound?.();
+                  const accepted = draft.soundWindow && auditionMiddleSound(draft.soundWindow);
+                  lastMiddleAudition.current = accepted ? draft.plan.effectiveDeltaMs : null;
+                } catch { stopMiddleSound?.(); lastMiddleAudition.current = null; }
+              }}
+              onCancel={() => { middleScrubActive.current = false; stopMiddleSound?.(); setDragMiddleMs(null); lastMiddleAudition.current = null; }}
+              onCommit={value => {
+                // A normal release keeps the final bounded pass alive; the
+                // candidate has not edited the Project. Non-gesture changes
+                // must not leave sound from an older candidate playing.
+                if (!middleScrubActive.current) stopMiddleSound?.();
+                middleScrubActive.current = false;
+                setDragMiddleMs(null); lastMiddleAudition.current = null;
+                setDeltaInput(String(value));
+              }}
               onTextChange={(value) => {
+                stopMiddleSound?.(); lastMiddleAudition.current = null;
                 setDeltaInput(value);
                 setCommitError(null);
               }}
@@ -1256,6 +1306,29 @@ export function BatchTimeEditPanel({
       </div>
       </> : null}
 
+      {localSelection && <label className="batch-time-note">
+        <input type="checkbox" checked={middleBeat} onChange={event => { setMiddleBeat(event.target.checked); setCommitError(null); }} />
+        固定前后关键姿势，只改中间一拍
+      </label>}
+      {middle && (middle.ok ? <div className="batch-time-preview">
+        <div>受影响区间：{formatSeconds(middle.value.impactStartMs)} – {formatSeconds(middle.value.impactEndMs)}</div>
+        <ul>{middle.value.fixed.slice(0, 12).map((row, index) => <li key={index}>固定 · {row.label} · {formatSeconds(row.atMs)}</li>)}</ul>
+        {middle.value.fixed.length > 12 && <div>固定共 {middle.value.fixed.length} 个关键姿势</div>}
+        {middle.value.sound.map((row, index) => <div key={index}>随动 · {row.name} · {formatSeconds(row.fromMs)} → {formatSeconds(row.toMs)}
+          {row.overlaps.length > 0 && <span role="status">；新增或增加重叠对白：{row.overlaps.join('、')}。可缩小偏移或取消选择此音效。</span>}</div>)}
+        <div>未选配音、配乐、动作和其他镜头保持原位。拖动按候选时钟试听已载入的音效（保留留白）；完整声画用下方试播。</div>
+        {middle.value.soundWindow && <div>短试听（固定参考时钟）：{formatSeconds(middle.value.soundWindow.startMs)} – {formatSeconds(middle.value.soundWindow.endMs)}
+          {middle.value.sound.some(row => row.endMs > middle.value.soundWindow!.endMs) && '；超出范围的尾音仅在完整试播中播放。'}</div>}
+        {!!middle.value.sound.length && !middle.value.soundWindow && <div role="status">候选超出固定短试听范围，无法比较相对落点；请缩小偏移或使用完整声画试播。</div>}
+        {audition && <Button variant="secondary" disabled={!middle.value.plan.changed || suspended || !draftCurrent || dragMiddleMs !== null}
+          onClick={() => {
+            if (liveContext.current !== renderContext || editorProjectStore.getSnapshot() !== renderContext.snapshot ||
+              editorProjectStore.getProjectInstanceId() !== renderContext.instanceId || shotStore.getCurrentShotId() !== shot.id) return;
+            if (!audition.preview(middle.value.project, shot.id, 'shot', { width: project.width, height: project.height,
+              fit: 'contain', startTimeMs: Math.max(0, middle.value.impactStartMs - 500) }))
+              setCommitError('不能打开正式试听，请先结束其他预览。');
+          }}>带声试播中间一拍</Button>}
+      </div> : <div className="batch-time-error" role="alert">{middle.error}</div>)}
       {preview ? (
         preview.ok ? (
           <div

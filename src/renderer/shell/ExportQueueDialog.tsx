@@ -1,3 +1,6 @@
+import type { ActorDeliverySegment } from '../../shared/actor-delivery';
+import type { DialogueSilence } from '../../shared/dialogue-silence';
+import { SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
@@ -12,7 +15,7 @@ import './export-queue-dialog.css';
 
 const size = 20;
 type Control = QueueAction | { kind: 'reveal'; jobId: string } |
-  { kind: 'derive'; sourceJobId: string; target: ReviewTarget };
+  { kind: 'derive'; sourceJobId: string; target: ReviewTarget } | { kind: 'actor-retry'; jobId: string; projectRoot: string; revision: number; openInstanceId: number; dialogueSilence?: DialogueSilence };
 
 function timing(ms: number) {
   const value = Math.round(ms);
@@ -55,6 +58,11 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
     <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
     <div>复用已编码画面 {stats.encodedReuseFrames} 帧
       {stats.encodedSegmentsReused !== undefined && ` · 复用独立片段 ${stats.encodedSegmentsReused} 段`}</div>
+    {stats.segmentRecoveryRanges?.length ? <SegmentRecoveryRangeList ranges={stats.segmentRecoveryRanges} /> :
+      !!Object.keys(stats.segmentRedrawReasons ?? {}).length && <ul>{
+      Object.entries(stats.segmentRedrawReasons ?? {}).map(([reason, frames]) =>
+        <li key={reason}>{segmentRedrawLabels[reason]} · 补编码 {frames} 帧</li>)
+    }</ul>}
     {(stats.visualReuseFrames !== undefined || stats.checkpointFrames !== undefined) && <div>
       {stats.visualReuseFrames !== undefined && `单帧复用 ${stats.visualReuseFrames} 帧`}
       {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
@@ -178,8 +186,9 @@ function SeriesFrozenSource({ jobId, durationMs, ...navigation }: { jobId: strin
   </div>;
 }
 
-export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, openDraft, openImpact }: {
+export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, prepareActorRetry, openDraft, openImpact }: {
   onClose: () => void; currentProjectRoot?: string;
+  prepareActorRetry?: (segment: ActorDeliverySegment) => Promise<{ revision: number; openInstanceId: number; dialogueSilence: DialogueSilence }>;
 } & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [page, setPage] = useState<QueuePage>();
@@ -224,6 +233,15 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
       if (reply.ok && action.kind === 'derive') { setExpanded(''); setOffset(0); }
       if (reply.ok && action.kind === 'dismiss' && action.jobId === previous?.jobId) setPrevious(undefined);
     } catch { setProblem(queueProblem('QUEUE_COMMAND_FAILED')); }
+    finally { setPending(false); }
+  };
+  const retryActor = async (item: QueueReceipt) => {
+    if (!item.actorDelivery || !prepareActorRetry || !currentProjectRoot) return;
+    if (pending) return;
+    setPending(true);
+    try { const captured = await prepareActorRetry(item.actorDelivery);
+      await run({ kind: 'actor-retry', jobId: item.jobId, projectRoot: currentProjectRoot, ...captured });
+    } catch { setProblem(queueProblem('PROJECT_SNAPSHOT_CHANGED')); }
     finally { setPending(false); }
   };
   const start = offset - (page?.offset ?? 0);
@@ -272,6 +290,8 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
             {item.media?.warnings.length ? <span className="export-queue-reason">请复核音画起点和时长</span> : null}
             {item.review?.excerpts?.length === 0 && <span>未生成对照片</span>}
             {item.stats && <PipelineDetails stats={item.stats} />}
+            {item.actorDelivery && <span className="export-queue-reason">回拼：源镜头 {item.actorDelivery.shotId.slice(0, 8)} · 角色 {item.actorDelivery.layerId.slice(0, 8)} · {item.actorDelivery.range.startMs}–{item.actorDelivery.range.endMs}ms · 舞台左 {item.actorDelivery.crop?.x ?? 0} 上 {item.actorDelivery.crop?.y ?? 0} · {item.actorDelivery.crop ? '固定裁空' : '原舞台大小'}</span>}
+            {item.actorPreparationIssue && <span className="export-queue-reason">{item.actorPreparationIssue.location} · {item.actorPreparationIssue.problem} · {item.actorPreparationIssue.nextStep}</span>}
             {item.reason && <span className="export-queue-reason">{!item.snapshotId && !item.sourceJobId && retry ? '请核对素材和位置后重新提交。' : queueProblem(item.reason)}</span>}
           </div>
           <div className="export-queue-progress">
@@ -292,6 +312,8 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
               {state === 'paused' && button('继续', Play, { kind: 'resume', jobId })}
               {(state === 'running' || state === 'queued') && button('暂停', Pause, { kind: 'pause', jobId })}
               {retry && (item.snapshotId || item.sourceJobId) && button('按原版重试', RotateCcw, { kind: 'retry', jobId })}
+              {retry && !item.snapshotId && item.actorDelivery && currentProjectRoot && prepareActorRetry && currentProjectId === item.projectId &&
+                button('按当前工程仅重试这一段', RotateCcw, () => void retryActor(item))}
               {state === 'completed' && (item.canReview || (item.review && item.format !== 'audio')) &&
                 button(item.canReview ? '检查与交付' : '查看结果', ClipboardCheck, () => setExpanded(expanded === jobId ? '' : jobId))}
               {state === 'completed' && item.format !== 'audit' && item.review?.excerpts?.length !== 0 && button('显示文件', FolderOpen, { kind: 'reveal', jobId })}

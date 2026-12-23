@@ -1,4 +1,10 @@
-import { captureExportStageCanvas, resizeExportOutputCanvas } from '../../src/export-renderer/stage-capture';
+import { projectActorDelivery, actorOutput } from '../../src/shared/actor-delivery';
+import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, configureFormalOutput, withPresentationViewport } from '../../src/shared/export-output-profile';
+import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
+import { projectEditorialPresentation, saveSequencePresentation, sequenceSubtitleCaptions } from '../../src/domain/services/EditorialPresentationService';
+import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
+import { LayerMotionService } from '../../src/domain/services/LayerMotionService';
+import { captureExportStageCanvas, resizeExportOutputCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from '../../src/export-renderer/stage-capture';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { LayerSchema } from '../../src/domain/models/layer';
 import { addCompositionInstance, createBlankComposition, saveCompositionContent, setCompositionCrop } from '../../src/domain/services/CompositionService';
@@ -448,7 +454,156 @@ async function verify() {
     clippedTip: await captureFlat(maskedTip, plane(tipLanes, 'clipped-tip'), 0),
     unclippedTip: await captureFlat(maskedTip, plane(tipLanes, 'tip'), 0),
     clippedForeground: await captureFlat(maskedFront, plane(frontLanes, 'front'), 0) };
-  output.textContent = JSON.stringify({ ...alpha, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
+  // Real shared StageRenderer caption pixels followed by the same output crop.
+  const origin = buildProject(), firstShot = origin.shots[0]!, bg = firstShot.layers.find(layer => layer.id === firstShot.backgroundLayerId)!;
+  const id = crypto.randomUUID(), spec = crypto.randomUUID();
+  const clean = ProjectSchema.parse({ ...origin, shots: [{ ...firstShot, layers: [bg], dialogues: [], timelineEvents: [] }] });
+  const movie = saveSequencePresentation(saveEditorialSequence(clean, { id, name: 'Same cut',
+    occurrences: [{ id: crypto.randomUUID(), shotId: firstShot.id, sourceInMs: 0, sourceOutMs: 1000 }],
+    subtitleCues: [{ id: crypto.randomUUID(), text: 'Hands meet', startMs: 0, endMs: 1000 },
+      { id: crypto.randomUUID(), text: 'Other voice', startMs: 0, endMs: 1000 }] }),
+    id, { id: spec, name: 'Portrait', width: 1080, height: 1920, fit: 'cover', cropPosition: .86, subtitleFit: 'viewport', subtitleAnchorY: .85 });
+  const captureCaption = async (view: typeof movie, portrait: boolean) => {
+    const shot = view.shots[0]!;
+    const evaluated = evaluateShotAtTime(shot, 0, view);
+    return new Promise<{ count: number; minX: number; maxX: number; boxes: { y: number; height: number }[] }>((resolve, reject) => flushSync(() => tree.render(<StageRenderer
+      project={view} evaluatedShot={evaluated} caption={null} captions={sequenceSubtitleCaptions(view, 0)}
+      assetUrls={{ [origin.assets.find(asset => asset.kind === 'image')!.id]: redPng }}
+      drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'portrait-caption-' + ++captureIndex}
+      onReady={ready => {
+        const source = captureExportStageCanvas(ready).canvas;
+        const surface = portrait ? resizeExportOutputCanvas(source, 270, 480, 'crop', true, undefined, undefined, .86)
+          : resizeExportOutputCanvas(source, 480, 270, 'fit', true);
+        const { width, height } = surface;
+        const bytes = surface.getContext('2d')!.getImageData(0, 0, width, height).data;
+        let count = 0, minX = width, maxX = -1;
+        for (let y = Math.round(height * .6); y < height; y++) for (let x = 0; x < width; x++) {
+          const offset = (y * width + x) * 4;
+          if (bytes[offset]! > 190 && bytes[offset + 1]! > 190 && bytes[offset + 2]! > 190 && bytes[offset + 3]! > 100) {
+            count++; minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+          }
+        }
+        const boxes = ready.find('.subtitle-renderer').map(group => { const { y, height } = group.getClientRect(); return { y, height }; });
+        resolve({ count, minX, maxX, boxes });
+      }} />)));
+  };
+  const active = { ...movie, activeEditorialSequenceId: id };
+  const portraitCaptions = { horizontal: await captureCaption(active, false),
+    portrait: await captureCaption(projectEditorialPresentation(active, id, spec).project, true),
+    hidden: await captureCaption(projectEditorialPresentation(saveSequencePresentation(active, id,
+      { ...active.editorialSequences![0]!.presentations![0]!, hideSubtitles: true }), id, spec).project, true) };
+  // Capture actual watermark pixels under the formal output crop, not just
+  // the authored coordinates. Different crop positions must preserve the
+  // same bottom/right margin and complete mark.
+  const watermarkAsset = origin.assets.filter(asset => asset.kind === 'image')[1]!;
+  const markCanvas = document.createElement('canvas'); markCanvas.width = 640; markCanvas.height = 640;
+  const markContext = markCanvas.getContext('2d')!; markContext.fillStyle = '#00ff00'; markContext.fillRect(0, 0, 640, 640);
+  const greenPng = markCanvas.toDataURL('image/png');
+  const captureWatermark = async (width: number, height: number, cropPosition: number, formal = true) => {
+    const withMark = saveSequencePresentation(active, id, { id: spec, name: 'Watermarked', width, height,
+      fit: 'cover', cropPosition, hideSubtitles: true, watermark: { assetId: watermarkAsset.id, scale: .1, opacity: 1 } });
+    const { project: view, profile } = projectEditorialPresentation(withMark, id, spec);
+    const shot = view.shots[0]!;
+    const evaluated = formal ? evaluateFormalExportFrame(view, shot, 0, []).evaluatedShot : evaluateShotAtTime(shot, 0, view);
+    const settings = configureFormalOutput(withPresentationViewport(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, profile), 'mp4');
+    return new Promise<{ left: number; top: number; right: number; bottom: number; count: number }>((resolve, reject) =>
+      flushSync(() => tree.render(<StageRenderer project={view} evaluatedShot={evaluated} caption={null}
+        assetUrls={{ [origin.assets.find(asset => asset.kind === 'image')!.id]: redPng, [watermarkAsset.id]: greenPng }}
+        drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'watermark-' + ++captureIndex}
+        onReady={ready => {
+          const source = captureExportStageCanvas(ready).canvas;
+          const surface = formal ? composeCapturedExportOutput(source, new ExportOutputSurfaces(), {
+            authorWidth: view.width, authorHeight: view.height, settings,
+          }) : resizeExportOutputCanvas(source, width, height, 'crop', true, undefined, undefined, cropPosition);
+          const bytes = surface.getContext('2d')!.getImageData(0, 0, width, height).data;
+          let count = 0, minX = width, maxX = -1, minY = height, maxY = -1;
+          for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+            const offset = (y * width + x) * 4;
+            if (bytes[offset]! < 40 && bytes[offset + 1]! > 220 && bytes[offset + 2]! < 40 && bytes[offset + 3]! > 240) {
+              count++; minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+            }
+          }
+          resolve({ left: minX, top: minY, right: width - 1 - maxX, bottom: height - 1 - maxY, count });
+        }} />)));
+  };
+  const watermarkPixels = {
+    left: await captureWatermark(270, 480, 0), center: await captureWatermark(270, 480, .5),
+    right: await captureWatermark(270, 480, 1), upper: await captureWatermark(480, 150, 0),
+    lower: await captureWatermark(480, 150, 1), horizontal: await captureWatermark(480, 270, 1),
+    previewLeft: await captureWatermark(270, 480, 0, false),
+  };
+  // Actual StageRenderer and formal evaluation share the evolving local light surface.
+  const doorId = crypto.randomUUID(), blockerId = crypto.randomUUID();
+  const door = LayerSchema.parse({ id: doorId, name: 'door', source: { kind: 'asset', assetId: mediaIds[0] },
+    x: 30, y: 30, anchor: 'center', zIndex: 0, locked: false, flipX: false });
+  const blocker = LayerSchema.parse({ id: blockerId, name: 'foreground', source: { kind: 'asset', assetId: mediaIds[1] },
+    x: 60, y: 70, scaleX: .25, scaleY: .25, anchor: 'center', zIndex: 1, locked: false, flipX: false });
+  let doorProject = ProjectSchema.parse({ ...base, shots: [{ ...base.shots[0]!, layers: [door, blocker],
+    timelineEvents: [], backgroundLayerId: null }] });
+  const doorMotion = new LayerMotionService();
+  doorProject = doorMotion.applyTransform(doorProject, { shotId, layerId: doorId, timeMs: 500, autoKey: true }, { x: 31, y: 31, rotationDeg: 1 });
+  doorProject = doorMotion.applyTransform(doorProject, { shotId, layerId: doorId, timeMs: 750, autoKey: true }, { x: 60, y: 60, rotationDeg: 90 });
+  doorProject = editLayerEffectStack(doorProject, shotId, [doorId], { kind: 'path-glow.schedule',
+    settings: { kind: 'path-glow', points: [{ x: .1, y: .5 }, { x: .9, y: .5 }], progress: 0, strength: 0, width: 3, radius: 2, color: '#ffffff' },
+    startMs: 100, fullMs: 500, fadeMs: 800, endMs: 1000 });
+  const effectId = doorProject.shots[0]!.layers[0]!.effectStack![0]!.id;
+  const disabledDoor = editLayerEffectStack(doorProject, shotId, [doorId], { kind: 'enable', effectIds: [effectId], enabled: false });
+  const png = (color: string) => { pixelContext.fillStyle = color; pixelContext.fillRect(0,0,24,20); return pixel.toDataURL('image/png'); };
+  const doorUrls = { [mediaIds[0]!]: png('#201008'), [mediaIds[1]!]: png('#00ff00') };
+  const probePath = async (time: number, formal: boolean, disabled = false) => {
+    const source = disabled ? disabledDoor : doorProject;
+    const project = formal ? ProjectSchema.parse(JSON.parse(JSON.stringify(source))) : source;
+    const shot = project.shots[0]!;
+    const evaluatedShot = formal ? evaluateFormalExportFrame(project, shot, time, []).evaluatedShot : evaluateShotAtTime(shot,time,project);
+    const canvas = await new Promise<HTMLCanvasElement>((resolve,reject) => flushSync(() => tree.render(<StageRenderer
+      project={project} stageSize={{ width: 100, height: 100 }} evaluatedShot={evaluatedShot} caption={null}
+      assetUrls={doorUrls} drawMode="explicit-sync" showStageLabel={false} onError={reject}
+      renderToken={'path-glow-' + ++captureIndex} onReady={ready => resolve(captureExportStageCanvas(ready).canvas)} />)));
+    const read = (x: number,y: number) => [...canvas.getContext('2d')!.getImageData(x,y,1,1).data];
+    return { start: read(22,30), end: read(38,30), rotatedStart: read(60,52), rotatedEnd: read(60,68),
+      rotatedMiddle: read(60,60), outside: read(48,52), png: canvas.toDataURL('image/png') };
+  };
+  const dark = await probePath(0,false), growth = await probePath(300,false), full = await probePath(500,false);
+  const rotated = await probePath(750,false), fade = await probePath(900,false), gone = await probePath(1000,false);
+  const noEffect = await probePath(1000,false,true), revisit = await probePath(300,false);
+  const pathGlow = { dark, growth, full, rotated, fade, gone, disabled: noEffect,
+    sameSeek: revisit.png === growth.png, sameFormal: (await probePath(750,true)).png === rotated.png };
+  // Render the actual isolated actor through the normal StageRenderer,
+  // crop only transparent author-space pixels, then paste at the recorded
+  // stage coordinate and compare actual alpha and color bytes.
+  const actorOrigin = buildProject();
+  const actorShot = actorOrigin.shots[0]!;
+  const selectedActor = actorShot.layers.find(row => row.source.kind === 'character')!;
+  const actorView = projectActorDelivery(actorOrigin, { shotId: actorShot.id, layerId: selectedActor.id,
+    audio: false, subtitle: false, range: { startMs: 0, endMs: 500 } });
+  const actorProject = actorView.project;
+  const actorUrls = Object.fromEntries(actorProject.assets.filter(row => row.kind === 'image').map(row => [row.id, redPng]));
+  const actorReport = await new Promise<{ count: number; same: boolean; blocked: boolean; width: number; height: number }>((resolve, reject) =>
+    flushSync(() => tree.render(<StageRenderer project={actorProject} evaluatedShot={evaluateShotAtTime(actorProject.shots[0]!, 0, actorProject)}
+      caption={null} assetUrls={actorUrls} drawMode="explicit-sync" showStageLabel={false} onError={reject} renderToken={'actor-' + ++captureIndex}
+      onReady={ready => {
+        try {
+          const source = captureExportStageCanvas(ready).canvas, { width, height } = source;
+          const original = source.getContext('2d')!.getImageData(0, 0, width, height).data;
+          let minX = width, minY = height, maxX = -1, maxY = -1, count = 0;
+          for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (original[(y * width + x) * 4 + 3]) {
+            minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); count++;
+          }
+          if (!count) throw new Error('Actor unavailable');
+          const box = { x: minX, y: minY, width: Math.ceil((maxX - minX + 1) / 2) * 2, height: Math.ceil((maxY - minY + 1) / 2) * 2 };
+          const settings = configureFormalOutput(actorOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, actorOrigin, { ...actorView.selection, crop: box }), 'webm');
+          const cropped = composeCapturedExportOutput(source, new ExportOutputSurfaces(), { authorWidth: width, authorHeight: height, settings, actorCrop: box });
+          const reconstructed = document.createElement('canvas'); reconstructed.width = width; reconstructed.height = height;
+          const context = reconstructed.getContext('2d')!; context.drawImage(cropped, box.x, box.y);
+          const replay = context.getImageData(0, 0, width, height).data;
+          const same = original.every((byte, i) => byte === replay[i]);
+          let blocked = false;
+          try { composeCapturedExportOutput(source, new ExportOutputSurfaces(), { authorWidth: width, authorHeight: height, settings,
+            actorCrop: { ...box, x: box.x + 1, width: box.width - 1 } }); } catch (error) { blocked = String(error).includes('ACTOR_CROP_NONEMPTY'); }
+          resolve({ count, same, blocked, width: box.width, height: box.height });
+        } catch (error) { reject(error); }
+      }} />)));
+  output.textContent = JSON.stringify({ ...alpha, pathGlow, silhouette, nestedAlpha, temporalOrder, multiplyTrail, controlTrail, additiveAlpha, geometricParticle, transitions, verticalCut, portraitCaptions, watermarkPixels, actorReport, effects, backdropBlend, trail, adjusted, nativeArt, nativeBoolean, nativeSvg, nativeTrace, nativeWarp, particles: { same: throughPlayback.encoded === throughSeek.encoded,
     differs: throughSeek.encoded !== captureParticles(2500, 89).encoded, translucent: throughSeek.translucent, corner: throughSeek.corner } });
   tree.unmount();
 }

@@ -92,6 +92,22 @@ function createHarness() {
 }
 
 describe('EditorShell ProjectSessionController ownership', () => {
+  it('synchronizes edits skipped while a cancelled switch unwinds', async () => {
+    const { session, controller, store, update } = createHarness();
+    const project = migrateProject(exampleProject);
+    store.open('a.pandastage', project);
+    controller.switchProject.mockImplementationOnce(async () => {
+      store.updateProject({ ...project, name: 'During switch' });
+      await session.syncAutosave(store.getSnapshot());
+      expect(update).not.toHaveBeenCalled();
+      throw new Error('Cancelled switch');
+    });
+    await expect(session.switchProject('b.pandastage')).rejects.toThrow('Cancelled switch');
+    expect(update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      revision: 1, dirty: true, project: expect.objectContaining({ name: 'During switch' }),
+    }));
+  });
+
   it('constructs one controller across rerenders and store state changes', () => {
     const harness = createHarness();
 
@@ -274,6 +290,21 @@ describe('EditorShell ProjectSessionController ownership', () => {
       dirty: true,
       revision: 1,
     }));
+  });
+
+  it('probes a previously synchronized snapshot without writing again, but flushes a new renderer-only edit', async () => {
+    const harness = createHarness();
+    const project = migrateProject(exampleProject);
+    harness.store.open('D:\\projects\\shell.pandastage', project);
+    await harness.session.prepareForNativeClose(harness.store.getSnapshot);
+    await harness.session.prepareForNativeClose(harness.store.getSnapshot);
+    expect(harness.update).toHaveBeenCalledOnce();
+    harness.store.updateProject({...project, name: '等待历史回调时新编辑'});
+    expect(harness.update).toHaveBeenCalledOnce();
+    await harness.session.prepareForNativeClose(harness.store.getSnapshot);
+    expect(harness.update).toHaveBeenCalledTimes(2);
+    expect(harness.update).toHaveBeenLastCalledWith(expect.objectContaining({dirty: true, revision: 1,
+      project: expect.objectContaining({name: '等待历史回调时新编辑'})}));
   });
 
   it('acknowledges revisions created while native-close synchronization is in flight', async () => {

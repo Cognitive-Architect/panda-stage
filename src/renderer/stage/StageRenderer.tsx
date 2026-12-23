@@ -1,3 +1,5 @@
+import { editorialSequence } from '../../domain/selectors/editorialClock';
+import { presentationCaptionArea, type CaptionArea } from '../../shared/preview/subtitle-layout';
 import { isGeometricParticleAppearance } from '../../domain/models/particleEmitter';
 import { exportImageSource } from './export-image-scale';
 import type { StageHistoryGroup } from '../../shared/stage/render-model';
@@ -129,12 +131,12 @@ const readySubtitleFonts = new WeakMap<FontFaceSet, {
 
 async function waitForSubtitleFonts(
   text: string | null,
-  style?: SubtitleStyle,
+  style?: SubtitleStyle, area?: CaptionArea,
 ): Promise<void> {
   if (!text?.trim() || !document.fonts) return;
   const fonts = document.fonts;
   const resolvedStyle = subtitleStyleOrDefault(style);
-  const layout = layoutSubtitleText(text, resolvedStyle);
+  const layout = layoutSubtitleText(text, resolvedStyle, area);
   if (!layout.text) return;
   const descriptor = `${layout.fontSize}px ${resolvedStyle.fontFamily}`;
   const sample = JSON.stringify([descriptor, layout.text]);
@@ -903,6 +905,11 @@ export function StageRenderer({
   const displayCaptionStyle = displayFrame?.captionStyle ?? captionStyle;
   const displayCaptions = displayFrame ? displayFrame.captions : captions;
   const displayOverlay = displayFrame ? displayFrame.overlayCaptions : overlayCaptions;
+  const subtitleViewport = editorialSequence(project)?.subtitleViewport;
+  const captionArea = useMemo(() => subtitleViewport ? presentationCaptionArea(project.width, project.height, subtitleViewport) : undefined,
+    [project.width, project.height, subtitleViewport]);
+  const outputCaptions = captionArea ? displayCaptions ?? (displayCaption ? [{ id: 'caption', text: displayCaption, style: displayCaptionStyle }] : []) : displayCaptions;
+
   const displayCamera = displayFrame ? displayFrame.camera : camera;
   const imageSizes = useMemo(() => {
     const sizes = new Map<string, { width: number; height: number }>();
@@ -987,9 +994,9 @@ export function StageRenderer({
       try {
         const fontWaitStartedAt = performance.now();
         if (displayCaptions) {
-          await Promise.all(displayCaptions.map(({ text, style }) => waitForSubtitleFonts(text, style)));
-        } else await waitForSubtitleFonts(displayCaption, displayCaptionStyle);
-        if (displayOverlay?.length) await Promise.all(displayOverlay.map(({ text, style }) => waitForSubtitleFonts(text, style)));
+          await Promise.all(displayCaptions.map(({ text, style }) => waitForSubtitleFonts(text, style, captionArea)));
+        } else await waitForSubtitleFonts(displayCaption, displayCaptionStyle, captionArea);
+        if (displayOverlay?.length) await Promise.all(displayOverlay.map(({ text, style }) => waitForSubtitleFonts(text, style, captionArea)));
         if (cancelled) return;
         const stage = stageRef.current;
         const stageRenderer = stageRendererRef.current;
@@ -1051,6 +1058,7 @@ export function StageRenderer({
     displayCaptionStyle,
     displayCaptions,
     displayOverlay,
+    captionArea,
     directOutput,
     dirtyScope,
     drawMode,
@@ -1155,7 +1163,7 @@ export function StageRenderer({
       data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
       data-testid="stage-renderer"
     >
-      {showStageLabel && displayCaptions && subtitleStackNeedsRoom(displayCaptions, displayModel!.height) && (
+      {showStageLabel && outputCaptions && subtitleStackNeedsRoom(outputCaptions, displayModel!.height, captionArea, subtitleViewport?.subtitleAnchorY) && (
         <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请在对白属性中调整位置、字号或显示时间。</span>
       )}
       <Stage
@@ -1263,8 +1271,8 @@ export function StageRenderer({
           })}
           </Group>
           <SubtitleSpace {...outputSpace}>
-            {displayCaptions
-              ? <SubtitleStack captions={displayCaptions} />
+            {outputCaptions
+              ? <SubtitleStack captions={outputCaptions} area={captionArea} stageHeight={project.height} defaultAnchorY={subtitleViewport?.subtitleAnchorY} />
               : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />}
           </SubtitleSpace>
           <Text
@@ -1279,7 +1287,7 @@ export function StageRenderer({
           />
         </Layer>
         {!!displayOverlay?.length && <Layer listening={false} name="sequence-subtitles" ref={configureSubtitleLayer}>
-          <SubtitleStack captions={displayOverlay} />
+          <SubtitleStack captions={displayOverlay} area={captionArea} stageHeight={project.height} defaultAnchorY={subtitleViewport?.subtitleAnchorY} />
         </Layer>}
       </Stage>
     </div>

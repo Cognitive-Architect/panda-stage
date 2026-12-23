@@ -12,6 +12,7 @@ import type { ProductionCheck } from '../../shared/export-production-check';
 import { Button, IconButton, PanelSurface } from '../ui';
 import type { ExportJobPhase, ExportJobUpdate } from '../../shared/export-types';
 import type { ExportPreparationCameraMode, PngSequenceOptions } from '../../shared/export-preparation-types';
+import { ExportRecoveryRanges, exportFrameRange, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { shouldShowExportFrameProgress } from './exportTaskState';
 
 export type ExportTaskStatus =
@@ -35,6 +36,7 @@ export interface ExportTaskIssueView {
 export interface ExportTaskState {
   status: ExportTaskStatus;
   drawing?: ExportJobUpdate['drawing'];
+  segmentRecoveryRanges?: ExportJobUpdate['segmentRecoveryRanges'];
   attemptId?: string;
   jobId?: string;
   snapshotId?: string;
@@ -111,7 +113,15 @@ function ProductionSummary({ report }: { report: ProductionCheck }) {
   const { space, reuse } = report;
   return <div className="export-task-message" aria-label="导出检查结果">
     <div>{report.shots} 个镜头 · {report.assets} 份素材 · {report.captions} 条字幕</div>
-    {reuse?.status === 'estimated' && <div>预计复用 {reuse.encodedReuseFrames.toLocaleString()} / {reuse.totalFrames.toLocaleString()} 帧</div>}
+    {reuse?.status === 'estimated' && <div>预计复用 {reuse.encodedReuseFrames.toLocaleString()} / {reuse.totalFrames.toLocaleString()} 帧（交付时核验）
+      {!!reuse.ranges.length && <details>
+        <summary>预计补编码 {reuse.encoderInputFrames.toLocaleString()} 帧</summary>
+        <ul>{reuse.ranges.map(range => <li key={range.shotId + ':' + range.fromFrame}>
+          {range.shotName && range.shotName + ' · '}{exportFrameRange(range.fromFrame, range.endFrameExclusive)}
+          {range.reason && ' · ' + segmentRedrawLabels[range.reason]}
+        </li>)}</ul>
+      </details>}
+    </div>}
     {reuse?.status === 'unavailable' && <div>本次无法预估复用量</div>}
     {space.availableBytes !== undefined && <div>可用 {readableBytes(space.availableBytes)}
       {space.estimatedBytes !== undefined && ' · 成片约 ' + readableBytes(space.estimatedBytes)}</div>}
@@ -286,6 +296,7 @@ export function ExportTaskSurface({
         ) : null}
 
         {report && <ProductionSummary report={report} />}
+        {isCompleted && !!task.segmentRecoveryRanges?.length && <ExportRecoveryRanges ranges={task.segmentRecoveryRanges} />}
         {issues.length > 0 ? (
           <ul className="export-task-issues">
             {issues.map((issue, index) => (

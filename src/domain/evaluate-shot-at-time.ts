@@ -943,13 +943,13 @@ export function normalizeShotTimeMs(
  * Deterministic point-state resolver for authored Mouth Cues (`rest | open | none`).
  * Depends strictly on `shot.timelineEvents`, `layerId`, and `requestedTimeMs`.
  */
-export function resolveEffectiveMouthCue(
+export function resolveEffectiveMouthCueEvent(
   shot: Shot,
   layerId: string,
   requestedTimeMs: number,
-): MouthCueState | 'none' {
+): MouthCueEvent | undefined {
   const timeMs = normalizeShotTimeMs(requestedTimeMs, shot.durationMs);
-  const effective = shot.timelineEvents
+  return shot.timelineEvents
     .filter(
       (event): event is MouthCueEvent =>
         event.type === 'mouth-cue' &&
@@ -963,7 +963,10 @@ export function resolveEffectiveMouthCue(
         left.id.localeCompare(right.id),
     )
     .at(-1);
-  return effective?.state ?? 'none';
+}
+
+export function resolveEffectiveMouthCue(shot: Shot, layerId: string, requestedTimeMs: number): MouthCueState | 'none' {
+  return resolveEffectiveMouthCueEvent(shot, layerId, requestedTimeMs)?.state ?? 'none';
 }
 
 function resolveAuthoredMouthOpenOverride(

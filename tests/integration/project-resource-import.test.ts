@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { readDesktopPartSource } from '../../src/renderer/shell/desktopAutomationPartSource';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
@@ -13,7 +14,8 @@ import { ExportPreparationService, readFrozenMediaBytes } from '../../src/main/s
 import { AudioClipService } from '../../src/domain/services/AudioClipService';
 import { captureBorrowedGaitRhythms } from '../../src/domain/services/CharacterGaitRhythm';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { commitCrossProjectResourceImport } from '../../src/renderer/features/assets/projectResourceImportFlow';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { bindEffectCue, followEffectCues, setFootContactMarker } from '../../src/domain/services/EffectCueService';
 import { frameIndexForTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
@@ -72,11 +74,15 @@ import { ProjectResourceImportApplyResponseSchema } from '../../src/shared/proje
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import { LocalResourceLibraryService } from '../../src/main/services/LocalResourceLibraryService';
-import { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectService, type ProjectServiceOptions } from '../../src/main/services/ProjectService';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
 import {
   ProjectResourceImportService,
   ProjectResourceImportServiceError,
+  type ProjectResourceImportOperation,
 } from '../../src/main/services/ProjectResourceImportService';
 
 // Minimal valid 1x1 RGBA PNG buffer
@@ -3803,3 +3809,267 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   }, snapshot)).rejects.toThrow('工程已变化');
   expect((await projects.openReadOnly(host.projectRoot)).project).toEqual(local.project);
 });
+
+it('finds approved story-time flashback, imports an independent old look and exact action, and retains usable action if old image is missing', async () => {
+  const old = await createSourceFixture(await makeTempDir('panda-flashback-old-'));
+  const next = await createSourceFixture(await makeTempDir('panda-flashback-new-'));
+  const autosave=new AutosaveService({recoveryService:new RecoveryService(),
+    clock:{setInterval:()=>0 as unknown as ReturnType<typeof setInterval>,clearInterval:()=>undefined}});
+  const savedNotification=vi.fn<NonNullable<ProjectServiceOptions['onProjectSaved']>>((root,project,revision,context)=>{
+    if(revision!==undefined)autosave.markFormalSaved(context?.editorRoot??root,project,revision);
+  });
+  const coordinator=new ProjectOperationCoordinator();
+  const locks=vi.spyOn(coordinator,'runExclusive');
+  const projects = new ProjectService({onProjectSaved:savedNotification,coordinator});
+  const oldActor = old.sourceProject.characters[0]!;
+  const nextActor = next.sourceProject.characters[0]!;
+  if(oldActor.mode!=='adaptive-parts'||nextActor.mode!=='adaptive-parts')throw Error('fixture actors');
+  const part=oldActor.parts[0]!, actionId=randomUUID(), skinId=randomUUID();
+  const bitmap=old.sourceProject.assets.find(row=>row.name==='BodyBitmap')!;
+  oldActor.parts[0]={...part,visualSource:{kind:'image',assetId:bitmap.id,
+    imageMapping:{sourceWidth:1,sourceHeight:1,crop:{x:0,y:0,width:1,height:1},exportScale:1}}};
+  oldActor.skins=[{id:skinId,name:'旧造型',partImages:{[part.partId]:{kind:'image',assetId:old.bgAssetId,
+    imageMapping:{sourceWidth:1,sourceHeight:1,crop:{x:0,y:0,width:1,height:1},exportScale:1}}}}];
+  oldActor.defaultSkinId=skinId;
+  const poseId=randomUUID(), mouthPartId=randomUUID();
+  oldActor.parts.push({...oldActor.parts[0]!,partId:mouthPartId,displayName:'嘴',drawOrder:1,
+    source:{kind:'source-instance',sourceId:'src-part-mouth',sourcePoseFrame:0,effectiveFrame:0}});
+  oldActor.mouthPoseSet={driveMode:'mouth-poses',restPoseId:poseId,poses:[{id:poseId,name:'静止',source:{kind:'image',assetId:bitmap.id},target:{kind:'mouth',partId:mouthPartId}}],
+    analyzerMapping:{rest:poseId,open:poseId,round:poseId,wide:poseId,closed:poseId}};
+  oldActor.actions=[{id:actionId,name:'见蛇',kind:'layered',tracks:[{partId:part.partId,property:'transform.rotationDeg',
+    keys:[{timeMs:0,value:0,interpolationToNext:'linear'},{timeMs:500,value:50,interpolationToNext:'linear'},{timeMs:1000,value:100,interpolationToNext:'linear'}]}]}];
+  const stage=(fixture:typeof old)=>{
+    const project=new ShotService().create(fixture.sourceProject,{durationMs:2000,name:'试拍'});
+    const shotId=project.shots[0]!.id;
+    const placed=new LayerService().createFromAdaptiveCharacter(project,shotId,fixture.characterId,{x:400,y:300});
+    return {...placed,shotId};
+  };
+  const source=stage(old),target=stage(next);
+  const twoReceiverProject=new CharacterService().createAdaptiveParts(target.project,{name:'新接收角色',parts:nextActor.parts});
+  const secondReceiver=twoReceiverProject.characters.at(-1)!;
+  if(secondReceiver.mode!=='adaptive-parts')throw Error('second receiver fixture');
+  let oldProject=upsertCharacterActionEvent(source.project,source.shotId,source.layer.id,{actionId,startMs:500,endMs:1500});
+  oldProject=ProjectSchema.parse({...oldProject,shots:oldProject.shots.map(shot=>shot.id===source.shotId?{...shot,timelineEvents:[
+    ...shot.timelineEvents,{id:randomUUID(),type:'mouth-pose',origin:'manual',layerId:source.layer.id,poseId,startMs:0,endMs:250}]}:shot)});
+  const voices=new DialogueService(),recording=await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+  const oldVoice=randomUUID();
+  await writeFile(path.join(old.sourceRoot,'assets','old-voice.wav'),recording);
+  oldProject=voices.create({...oldProject,assets:[...oldProject.assets,{id:oldVoice,kind:'audio',name:'旧录音',durationMs:250,
+    relativePath:'assets/old-voice.wav',mimeType:'audio/wav',sha256:sha256(recording)}]},
+    {shotId:source.shotId,characterId:oldActor.id,pointTimeMs:800,text:'旧台词'});
+  oldProject=voices.setTiming(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,startMs:800,endMs:1000});
+  oldProject=voices.bindAudio(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,assetId:oldVoice});
+
+  const event=oldProject.shots[0]!.timelineEvents.find(row=>row.type==='character-action')!;
+  await projects.save(old.sourceRoot,oldProject);
+  let live={project:(await projects.save(next.sourceRoot,twoReceiverProject)).project,revision:0,openInstanceId:8,dirty:false};
+  const canonicalRoot=await realpath(next.sourceRoot);
+  const alias=path.join(await makeTempDir('panda-flashback-alias-'),'opening.pandastage');
+  await symlink(canonicalRoot,alias,'junction');
+  let activeRoot=canonicalRoot;
+  const readActive=(root:string)=>root===activeRoot?live:null;
+  let copyBarrier:(()=>Promise<void>)|undefined;
+  const copyLocations:string[]=[],rollbackLocations:string[]=[];
+  const fileSystem=new AssetImportFileSystemService({
+    beforeCopy:async()=>{if(copyBarrier){const run=copyBarrier;copyBarrier=undefined;await run();}},
+    afterTemporarySync:async context=>{copyLocations.push(await realpath(context.temporaryPath));},
+    beforeRollbackRemove:async file=>{rollbackLocations.push(await realpath(file));},
+  });
+  const importer=new ProjectResourceImportService({projectService:projects,getCurrentProjectSnapshot:readActive,fileSystem});
+  const series=createDesktopAutomationSeries({userData:await makeTempDir('panda-flashback-series-'),projectService:projects,
+    readLiveOpeningSnapshot:readActive,selectFlashback:(...args)=>importer.selectSourceProject(...args)});
+  const send=async(command:DistributedOmitFlashback)=>{
+    const result=await series({name:'series.continuity',seriesId:'series',...command} as DesktopSeriesCommand);
+    if(!result.ok)throw Error(result.message);
+    return result.data;
+  };
+  await send({action:'link-episode',episode:{episodeId:'old',projectId:oldProject.id,projectRoot:old.sourceRoot,productionOrder:1,label:'第一集',story:{start:0,end:1000}}});
+  await send({action:'link-episode',episode:{episodeId:'new',projectId:live.project.id,projectRoot:next.sourceRoot,productionOrder:2,label:'第二集',story:{start:1000,end:2000}}});
+  const range={shotId:source.shotId,layerId:source.layer.id,eventId:event.id,startMs:750,endMs:1250};
+  await send({action:'save-resource',resource:{id:'snake',episodeId:'old',resourceId:actionId,kind:'character-action',
+    status:'unused-candidate',recordedBy:'作者',suitability:'见蛇',selection:range}});
+  const review=await send({action:'review-performance',resourceRecordId:'snake'});
+  await send({action:'approve-resource',resourceRecordId:'snake',expectedDefinitionHash:review.definitionHash as string,expectedPerformanceHash:review.performanceHash as string,
+    approval:{director:'作者',scope:{kind:'series'},note:'旧回忆',performance:{...range,usage:'example',purpose:'见蛇',conditions:'只借演员',reasonAuthor:'作者'}}});
+  const search={action:'search-performances',episodeId:'new',terms:['见蛇']} as const;
+  expect((await send({...search,terms:['见蛇'],storyTime:1500})).rows).toEqual([]);
+  const rows=(await send({...search,terms:['见蛇'],storyTime:500})).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
+  const occurrence=rows[0]?.source?.borrowOccurrence;
+  if(!occurrence)throw Error('approved locator missing');
+  const request={action:'prepare-flashback',episodeId:'new',occurrence} as const;
+  const prepared=await send(request);
+  expect(prepared).toMatchObject({sourceSkinName:'旧造型',sourceRange:{startMs:750,endMs:1250},items:[{supported:true}]});
+  const sourceFile=path.join(old.sourceRoot,'project.json');
+  const originalBytes=await readFile(sourceFile);
+  const scope=()=>({projectRoot:alias,project:live.project,baseRevision:live.revision,openInstanceId:live.openInstanceId});
+  const { ProjectResourceImportSelectionSchema }=await import('../../src/shared/project-resource-import-api');
+  const selection=ProjectResourceImportSelectionSchema.parse(prepared.selection);
+  const apply={...scope(),sourceToken:prepared.sourceToken as string,resources:[selection],reuseIdenticalAssets:false};
+  const other=path.join(await makeTempDir('panda-flashback-same-id-other-'),'copy.pandastage');
+  await mkdir(path.join(other,'assets'),{recursive:true});
+  await writeFile(path.join(other,'project.json'),await readFile(path.join(canonicalRoot,'project.json')));
+  for(const file of await readdir(path.join(canonicalRoot,'assets')))
+    await writeFile(path.join(other,'assets',file),await readFile(path.join(canonicalRoot,'assets',file)));
+  const otherBytes=await readFile(path.join(other,'project.json'));
+  await expect(importer.importResources({...apply,projectRoot:other})).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_STALE'});
+  expect(await readFile(path.join(other,'project.json'))).toEqual(otherBytes);
+  expect(importer.previewImport(apply)).toMatchObject({ok:true,issues:[]});
+  await expect(importer.importResources({...apply,openInstanceId:live.openInstanceId+1})).rejects.toMatchObject({code:'PROJECT_RESOURCE_TARGET_STALE'});
+  await expect(importer.importResources({...apply,baseRevision:live.revision+1})).rejects.toMatchObject({code:'PROJECT_RESOURCE_TARGET_STALE'});
+  // Retarget the live alias after transaction entry, while an actual asset
+  // copy is in progress. The independent same-ID copy must never be written
+  // to or rolled back, even temporarily.
+  activeRoot=alias;
+  const localPrepared=await series({name:'series.continuity',seriesId:'series',...request},{
+    projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+  if(!localPrepared.ok)throw Error(localPrepared.message);
+  const localApply={...scope(),sourceToken:localPrepared.data.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(localPrepared.data.selection)],reuseIdenticalAssets:false};
+  const assetSnapshot=async(root:string)=>Object.fromEntries(await Promise.all((await readdir(path.join(root,'assets'))).map(async name=>
+    [name,await readFile(path.join(root,'assets',name))])));
+  const originalAssets=await assetSnapshot(canonicalRoot),otherAssets=await assetSnapshot(other);
+  const targetOriginalBytes=await readFile(path.join(canonicalRoot,'project.json'));
+  copyBarrier=async()=>{
+    await rm(alias,{force:true});
+    await symlink(other,alias,'junction');
+  };
+  // A normal save on the lexical editor alias must serialize with this
+  // physical-root transaction. Keep its lock until the import has queued.
+  let pendingImport:Promise<ProjectResourceImportOperation>|undefined;
+  await coordinator.runExclusive(alias,async()=>{
+    locks.mockClear();
+    pendingImport=importer.importResources(localApply);
+    // Attach the rejection observer before allowing the I/O to start.
+    void pendingImport.catch(()=>undefined);
+    await vi.waitFor(()=>expect(locks.mock.calls.some(([root])=>root===alias)).toBe(true));
+    expect(copyLocations).toEqual([]);
+    expect(copyBarrier).toBeDefined();
+  });
+  await expect(pendingImport).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_STALE'});
+  expect(locks.mock.calls.some(([root])=>root===canonicalRoot)).toBe(true);
+  expect(copyLocations.length).toBeGreaterThan(0);
+  expect(rollbackLocations.length).toBeGreaterThan(0);
+  const physicalAssets=await realpath(path.join(canonicalRoot,'assets'));
+  expect([...copyLocations,...rollbackLocations].every(file=>path.dirname(file)===physicalAssets)).toBe(true);
+  expect(await assetSnapshot(other)).toEqual(otherAssets);
+  expect(await assetSnapshot(canonicalRoot)).toEqual(originalAssets);
+  expect(await readFile(path.join(other,'project.json'))).toEqual(otherBytes);
+  expect(await readFile(path.join(canonicalRoot,'project.json'))).toEqual(targetOriginalBytes);
+  await rm(alias,{force:true});
+  await symlink(canonicalRoot,alias,'junction');
+  activeRoot=canonicalRoot;
+  // Also retain the original native temp-root spelling (8.3 alias on Windows CI).
+  expect(realpathSync.native(next.sourceRoot)).toBe(canonicalRoot);
+  const result=await importer.importResources({...apply,projectRoot:next.sourceRoot});
+  expect(result.projectRoot).toBe(canonicalRoot);
+  expect(result.project.shots[0]).toEqual(live.project.shots[0]);
+  const flash=result.project.shots.at(-1)!;
+  expect(flash.id).not.toBe(source.shotId);
+  expect(flash.durationMs).toBe(500);
+  expect(flash.audioClips).toEqual([]);
+  expect(flash.timelineMarkers?.map(row=>row.name).join(' ')).toContain(event.id);
+  const copied=flash.layers[0]!, copiedActor=result.project.characters.find(row=>copied.source.kind==='character'&&row.id===copied.source.characterId);
+  if(copiedActor?.mode!=='adaptive-parts')throw Error('copied actor missing');
+  expect(copiedActor.id).not.toBe(nextActor.id);
+  expect(copiedActor.actions?.[0]).toMatchObject({tracks:[{keys:[{timeMs:0,value:25},{timeMs:250,value:50},{timeMs:500,value:75}]}]});
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  live={...live,project:result.project,revision:result.savedRevision};
+  const newEvent=flash.timelineEvents[0]!;
+  if(newEvent.type!=='character-action')throw Error('independent action missing');
+  let revised=resizeShotDurationNonDestructive(live.project,flash.id,1000).project;
+  revised=upsertCharacterActionEvent(revised,flash.id,copied.id,{actionId:newEvent.actionId,eventId:newEvent.id,startMs:250,endMs:1000});
+  const newVoice=randomUUID();
+  await writeFile(path.join(next.sourceRoot,'assets','new-voice.wav'),recording);
+  revised=voices.create({...revised,assets:[...revised.assets,{id:newVoice,kind:'audio',name:'新录音',durationMs:250,
+    relativePath:'assets/new-voice.wav',mimeType:'audio/wav',sha256:sha256(recording)}]},
+    {shotId:flash.id,characterId:copiedActor.id,pointTimeMs:500,text:'新台词'});
+  revised=voices.setTiming(revised,{shotId:flash.id,dialogueId:revised.shots.at(-1)!.dialogues[0]!.id,startMs:500,endMs:700});
+  revised=voices.bindAudio(revised,{shotId:flash.id,dialogueId:revised.shots.at(-1)!.dialogues[0]!.id,assetId:newVoice});
+  const reread=(await projects.save(next.sourceRoot,revised)).project;
+  live={...live,project:reread,revision:live.revision+1};
+  const reopened=(await projects.openReadOnly(next.sourceRoot)).project;
+  expect(reopened.shots).toEqual(live.project.shots);
+  expect(reopened.shots[0]).toEqual(result.project.shots[0]);
+  expect(reopened.shots.at(-1)?.timelineEvents[0]).toMatchObject({startMs:250,endMs:1000});
+  expect(reopened.shots.at(-1)?.dialogues[0]).toMatchObject({text:'新台词'});
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  expect(await readFile(path.join(old.sourceRoot,'assets','old-voice.wav'))).toEqual(recording);
+  await rename(path.join(old.sourceRoot,'assets/bg.png'),path.join(old.sourceRoot,'assets/bg.missing'));
+  const incomplete=await send(request);
+  expect(incomplete.items).toMatchObject([{supported:false,reason:expect.stringContaining('MountainBg')}]);
+  // Actual workbench may be opened on a junction/short-path spelling, while
+  // series records retain the canonical path. Prepare must use that editor.
+  activeRoot=alias;
+  const store=new EditorProjectStore();
+  store.open(alias,reopened);
+  // Reopening creates a new editor instance/revision with the saved document.
+  live={...live,project:store.getSnapshot()!.project,revision:store.getSnapshot()!.revision,openInstanceId:store.getProjectInstanceId()!};
+  autosave.track({projectRoot:alias,...live});
+  const prepareLocal=async(receiverId:string)=>{
+    const response=await series({name:'series.continuity',seriesId:'series',...request,currentCharacterId:receiverId},{
+      projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+    if(!response.ok)throw Error(response.message);
+    return response.data;
+  };
+  // A prepared token cannot be redirected from the first receiver to the second.
+  const priorReceiver=await prepareLocal(nextActor.id);
+  const priorSelection=ProjectResourceImportSelectionSchema.parse(priorReceiver.selection);
+  expect(priorSelection.actionTarget?.characterId).toBe(nextActor.id);
+  await expect(importer.importResources({...scope(),sourceToken:priorReceiver.sourceToken as string,
+    resources:[{...priorSelection,actionTarget:{...priorSelection.actionTarget!,characterId:secondReceiver.id}}],
+    reuseIdenticalAssets:false})).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_UNSUPPORTED'});
+  const firstReceiverBefore=live.project.characters.find(row=>row.id===nextActor.id);
+  const actionOnly=await prepareLocal(secondReceiver.id);
+  expect(actionOnly.items).toMatchObject([{supported:true}]);
+  expect(ProjectResourceImportSelectionSchema.parse(actionOnly.selection).actionTarget?.characterId).toBe(secondReceiver.id);
+  const actionApply={...scope(),sourceToken:actionOnly.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(actionOnly.selection)],reuseIdenticalAssets:false};
+  const targetBytes=await readFile(path.join(canonicalRoot,'project.json'));
+  await rm(alias,{force:true});
+  await symlink(other,alias,'junction');
+  expect(()=>importer.previewImport(actionApply)).toThrow('来源选择已过期');
+  await expect(importer.importResources(actionApply)).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_STALE'});
+  expect(await readFile(path.join(other,'project.json'))).toEqual(otherBytes);
+  expect(await readFile(path.join(canonicalRoot,'project.json'))).toEqual(targetBytes);
+  await rm(alias,{force:true});
+  await symlink(canonicalRoot,alias,'junction');
+  let partial:ProjectResourceImportOperation|undefined;
+  const adopted=await commitCrossProjectResourceImport({store,sourceToken:actionApply.sourceToken,
+    resources:actionApply.resources,reuseIdenticalAssets:false,api:{apply:async input=>{
+      partial=await importer.importResources(input);
+      return ProjectResourceImportApplyResponseSchema.parse({ok:true,status:'completed',...partial});
+    }}});
+  expect(adopted).toMatchObject({ok:true,borrowedActionCount:1});
+  if(!partial)throw Error('formal import receipt missing');
+  expect(partial.projectRoot).toBe(alias);
+  expect(store.getSnapshot()).toMatchObject({projectRoot:alias,project:partial.project,revision:partial.savedRevision,dirty:false});
+  expect(autosave.getProjectSnapshot(alias)).toMatchObject({projectRoot:alias,project:partial.project,revision:partial.savedRevision,dirty:false,openInstanceId:live.openInstanceId});
+  expect(savedNotification).toHaveBeenLastCalledWith(canonicalRoot,partial.project,partial.savedRevision,expect.objectContaining({source:'transaction',editorRoot:alias}));
+  expect(partial.project.shots).toEqual(live.project.shots);
+  expect(partial.importedActions).toEqual([expect.objectContaining({characterId:secondReceiver.id})]);
+  expect(partial.project.characters.find(row=>row.id===nextActor.id)).toEqual(firstReceiverBefore);
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  live={...live,project:partial.project,revision:partial.savedRevision};
+  const borrowedId=partial.importedActions![0]!.actionId;
+  const borrowed=live.project.characters.find(row=>row.id===secondReceiver.id)?.actions?.find(row=>row.id===borrowedId);
+  const sourceOccurrence={seriesId:'series',resourceRecordId:'snake',...range};
+  expect(borrowed).toMatchObject({captureSource:{projectId:oldProject.id,shotId:source.shotId,layerId:source.layer.id,startFrame:18,endFrame:30},
+    borrowedAction:{sourceActionId:actionId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  const extra=new ShotService().create(live.project,{name:'现时造型的回忆动作例外',durationMs:800});
+  const extraId=extra.shots.at(-1)!.id;
+  const placed=new LayerService().createFromAdaptiveCharacter(extra,extraId,secondReceiver.id,{x:440,y:300});
+  const used=upsertCharacterActionEvent(placed.project,extraId,placed.layer.id,{actionId:borrowedId,startMs:0,endMs:500});
+  const usedEvent=used.shots.at(-1)!.timelineEvents[0]!;
+  live={...live,project:(await projects.save(next.sourceRoot,used)).project,revision:live.revision+1};
+  expect((await projects.openReadOnly(next.sourceRoot)).project.characters.find(row=>row.id===secondReceiver.id)?.actions?.find(row=>row.id===borrowedId))
+    .toMatchObject({borrowedAction:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  expect(await send({action:'locate-resource',resourceRecordId:'snake',target:{episodeId:'new',characterId:secondReceiver.id}}))
+    .toMatchObject({target:{status:'placed',actions:[{actionId:borrowedId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}]}});
+  expect(await send({action:'record-resource-use',resourceRecordId:'snake',use:{episodeId:'new',shotId:extraId,layerId:placed.layer.id,eventId:usedEvent.id}}))
+    .toMatchObject({status:'recorded',use:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  const pending=await prepareLocal(secondReceiver.id);
+  await send({action:'withdraw-approval',resourceRecordId:'snake'});
+  await expect(importer.importResources({...scope(),sourceToken:pending.sourceToken as string,
+    resources:[ProjectResourceImportSelectionSchema.parse(pending.selection)],reuseIdenticalAssets:false})).rejects.toThrow('不再获准');
+});
+type DistributedOmitFlashback=DesktopSeriesCommand extends infer C?C extends DesktopSeriesCommand?Omit<C,'name'|'seriesId'>:never:never;

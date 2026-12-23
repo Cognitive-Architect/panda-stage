@@ -24,7 +24,7 @@ export interface RendererCloseSynchronizerDependencies {
 }
 
 export type RendererCloseSyncResult =
-  | { ok: true }
+  | { ok: true; requestId?: string }
   | { ok: false; error: string };
 
 interface PendingRequest {
@@ -47,7 +47,7 @@ export class RendererCloseSynchronizer {
     this.timeoutMs = dependencies.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  synchronize(): Promise<RendererCloseSyncResult> {
+  synchronize(recheckOf?: string, saved?: NativeCloseSyncRequest['saved']): Promise<RendererCloseSyncResult> {
     const window = this.dependencies.getWindow();
     if (!window || window.isDestroyed()) {
       return Promise.resolve({
@@ -58,6 +58,8 @@ export class RendererCloseSynchronizer {
 
     const request = NativeCloseSyncRequestSchema.parse({
       requestId: this.createRequestId(),
+      ...(recheckOf ? { recheckOf } : {}),
+      ...(saved && { saved }),
     });
     const promise = new Promise<RendererCloseSyncResult>((resolve) => {
       const timeout = setTimeout(() => {
@@ -107,7 +109,7 @@ export class RendererCloseSynchronizer {
     this.resolve(
       response.requestId,
       response.ok
-        ? { ok: true }
+        ? { ok: true, requestId: response.requestId }
         : { ok: false, error: response.error },
     );
     return true;

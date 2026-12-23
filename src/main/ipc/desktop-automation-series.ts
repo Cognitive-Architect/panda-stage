@@ -1,3 +1,7 @@
+import { suggestCharacterMotionMapping, suggestCharacterBoneMotionMapping } from '../../domain/services/CharacterMotionMappingService';
+import { ProjectResourceImportSelectionSchema } from '../../shared/project-resource-import-api';
+import { buildHistoricalFlashbackSource } from '../../domain/services/HistoricalFlashbackService';
+import type { ProjectResourceImportService } from '../services/ProjectResourceImportService';
 import type { MuseHistorySelection } from '../../shared/muse-search-api';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
@@ -244,12 +248,16 @@ function resourceEvidence(project: Project, resource: Resource) {
   return { status: 'verified' as const, resource: found };
 }
 function matchingBorrow(project: Project, characterId: string, action: CharacterAction, source: Pick<Project, 'id'>,
-  sourceOwnerId: string, resource: Resource, currentSource: CharacterAction) {
+  sourceOwnerId: string, resource: Resource, currentSource: CharacterAction, seriesId: string) {
   const stamp = action.borrowedAction;
   if (!stamp || stamp.targetProjectId !== project.id || stamp.targetCharacterId !== characterId ||
     stamp.targetActionId !== action.id || stamp.sourceProjectId !== source.id ||
     stamp.sourceCharacterId !== sourceOwnerId || stamp.sourceActionId !== resource.resourceId ||
-    stamp.sourceDefinitionHash !== (resource.sourcePin?.definitionHash ?? fingerprint(currentSource))) return undefined;
+    stamp.sourceDefinitionHash !== (resource.sourcePin?.definitionHash ?? fingerprint(currentSource)) ||
+    stamp.sourceOccurrence && (stamp.sourceOccurrence.resourceRecordId!==resource.id || stamp.sourceOccurrence.seriesId!==seriesId ||
+      resource.selection && (stamp.sourceOccurrence.shotId!==resource.selection.shotId ||
+        stamp.sourceOccurrence.layerId!==resource.selection.layerId || stamp.sourceOccurrence.eventId!==resource.selection.eventId ||
+        stamp.sourceOccurrence.startMs<resource.selection.startMs || stamp.sourceOccurrence.endMs>resource.selection.endMs))) return undefined;
   return stamp;
 }
 
@@ -267,7 +275,7 @@ function occurrencePlayback(event: CharacterActionEvent) {
     sourceStartMs, sourceEndMs, loopCount, sourceEndBehavior };
 }
 
-function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource) {
+function borrowedTarget(project: Project, characterId: string, source: Project, resource: Resource, seriesId: string) {
   if (resource.kind !== 'character-action') return { status: 'not-an-action' };
   const owner = project.characters.find(character => character.id === characterId);
   if (!owner) return { status: 'missing-target' };
@@ -276,7 +284,7 @@ function borrowedTarget(project: Project, characterId: string, source: Project, 
   if (!sourceOwner || !sourceAction) return { status: 'source-unavailable' };
   const owned = new Map((owner.actions ?? []).map(action => [action.id, action]));
   const actions = (owner.actions ?? []).flatMap(action => {
-    const stamp = matchingBorrow(project, characterId, action, source, sourceOwner.id, resource, sourceAction);
+    const stamp = matchingBorrow(project, characterId, action, source, sourceOwner.id, resource, sourceAction, seriesId);
     if (!stamp) return [];
     const placements = [];
     for (const shot of project.shots) {
@@ -292,7 +300,7 @@ function borrowedTarget(project: Project, characterId: string, source: Project, 
       }
     }
     return [{ actionId: action.id, characterId, sourceProjectUpdatedAt: stamp.sourceProjectUpdatedAt,
-      sourceDefinitionHash: stamp.sourceDefinitionHash, placements,
+      sourceDefinitionHash: stamp.sourceDefinitionHash, sourceOccurrence: stamp.sourceOccurrence, placements,
       adaptation: borrowedActionContentHash(action) === stamp.importedContentHash ? 'as-imported' : 'modified' }];
   });
   return { status: actions.some(action => action.placements.length) ? 'placed' :
@@ -300,7 +308,7 @@ function borrowedTarget(project: Project, characterId: string, source: Project, 
 }
 
 function savedActionUse(project: Project, source: Project, resource: Resource,
-  target: Extract<DesktopSeriesCommand, { action: 'record-resource-use' }>['use']) {
+  target: Extract<DesktopSeriesCommand, { action: 'record-resource-use' }>['use'], seriesId: string) {
   if (resource.kind !== 'character-action') return undefined;
   const sourceOwners = source.characters.filter(character => character.actions?.some(action => action.id === resource.resourceId));
   if (sourceOwners.length !== 1) return undefined;
@@ -317,13 +325,13 @@ function savedActionUse(project: Project, source: Project, resource: Resource,
   const sourceAction = sourceOwner.actions!.find(item => item.id === resource.resourceId)!;
   const scopedOriginId = matchingScopedOrigin(action, layer.id);
   const origin = scopedOriginId ? actor.actions?.find(item => item.id === scopedOriginId) : undefined;
-  const stamp = matchingBorrow(project, actor.id, origin || action, source, sourceOwner.id, resource, sourceAction);
+  const stamp = matchingBorrow(project, actor.id, origin || action, source, sourceOwner.id, resource, sourceAction, seriesId);
   const persisted = { ...target, projectId: project.id, actionId: event.actionId, startMs: event.startMs,
     endMs: event.endMs, definitionHash: fingerprint({ action, event }), playback: occurrencePlayback(event) };
   if (stamp) return { ...persisted, characterId: actor.id,
     adaptation: !origin && borrowedActionContentHash(action) === stamp.importedContentHash ? 'as-imported' as const : 'modified' as const,
     sourceProjectId: stamp.sourceProjectId, sourceCharacterId: stamp.sourceCharacterId, sourceActionId: stamp.sourceActionId,
-    sourceDefinitionHash: stamp.sourceDefinitionHash, sourceProjectUpdatedAt: stamp.sourceProjectUpdatedAt,
+    sourceDefinitionHash: stamp.sourceDefinitionHash, sourceOccurrence: stamp.sourceOccurrence, sourceProjectUpdatedAt: stamp.sourceProjectUpdatedAt,
     // Cross-project transfers do not carry a trusted snapshot of the mutable series location.
   };
   const provenance = actor.importProvenance;
@@ -427,6 +435,7 @@ export function createDesktopAutomationSeries(options: {
   frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill'>>;
   exportUsesJobId?: (jobId: string) => boolean;
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
+  selectFlashback?: (...args: Parameters<ProjectResourceImportService['selectSourceProject']>) => ReturnType<ProjectResourceImportService['selectSourceProject']>;
   readLiveOpeningSnapshot?: (projectRoot: string) => LiveSeriesSnapshot | null;
 }): ((command: DesktopSeriesCommand | SeriesVoiceOperation, workbench?: WorkbenchPerformanceScope) => Promise<DesktopAutomationResult>) & {
   searchFrameProof(selection: MuseHistorySelection, project: Project, currentRoot: string): Promise<string | undefined>;
@@ -477,7 +486,7 @@ export function createDesktopAutomationSeries(options: {
     if (!parsed.success) return reject('Invalid series continuity command.');
     const command = parsed.data;
     if (command.action === 'query' || command.action === 'search-performances' || command.action === 'observe-performance' ||
-      command.action === 'prepare-performance-handoff' ||
+      command.action === 'prepare-performance-handoff' || command.action === 'prepare-flashback' ||
       command.action === 'preview-performance-handoff' || command.action === 'locate-evidence' || command.action === 'locate-resource' ||
       command.action === 'performance-context' || command.action === 'review-performance' || command.action === 'preview-performance-removal' ||
       command.action === 'observe-evidence' || command.action === 'observe-history' || command.action === 'asset-references' ||
@@ -651,7 +660,7 @@ export function createDesktopAutomationSeries(options: {
         if (command.episodeId !== activeEpisode.episodeId || (editor?.dirty &&
           (command.action === 'inspect-assembly' || command.action === 'save-assembly')))
           return reject('请在当前已保存的分集中核对组合。');
-      } else if (command.action === 'search-performances' || command.action === 'observe-performance') {
+      } else if (command.action === 'search-performances' || command.action === 'observe-performance' || command.action === 'prepare-flashback') {
         if (command.episodeId !== activeEpisode.episodeId) return reject('只能查找当前分集获准访问的表演。');
       } else if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff') {
         if (command.episodeId !== activeEpisode.episodeId || editor?.dirty) return reject('请在当前已保存的分集中准备或预览交接。');
@@ -908,6 +917,7 @@ export function createDesktopAutomationSeries(options: {
       return workbench && !matchedEditor(workbench) ? reject('工程已切换，重新打开场记。') : result;
     }
     if (command.action === 'observe-performance') return observePerformance(series, command, workbench);
+    if (command.action === 'prepare-flashback') return prepareFlashback(series, command, workbench);
     if (command.action === 'prepare-performance-handoff' || command.action === 'preview-performance-handoff')
       return performanceHandoff(series, command);
     if (command.action === 'locate-evidence' || command.action === 'observe-evidence') {
@@ -951,7 +961,7 @@ export function createDesktopAutomationSeries(options: {
             !borrowableAction(verified.project, record, targetEpisode?.episodeId)) return ok({ evidenceStatus: 'not-approved' });
       }
       const target = command.target && (targetCheck && targetCheck.status === 'verified'
-        ? borrowedTarget(targetCheck.project, command.target.characterId, verified.project, resource)
+        ? borrowedTarget(targetCheck.project, command.target.characterId, verified.project, resource, command.seriesId)
         : { status: targetCheck?.status ?? 'unavailable' });
       return ok({ evidenceStatus: 'verified', projectId: episode.projectId,
         ...(target ? { target } : {}),
@@ -1089,7 +1099,7 @@ export function createDesktopAutomationSeries(options: {
       const source = await verify(sourceEpisode);
       if (source.status !== 'verified' || resourceEvidence(source.project, resource).status !== 'verified') return reject('The saved source resource could not be verified.');
       const target = sourceEpisode === targetEpisode ? source : await verify(targetEpisode);
-      const use = target.status === 'verified' && savedActionUse(target.project, source.project, resource, command.use);
+      const use = target.status === 'verified' && savedActionUse(target.project, source.project, resource, command.use, command.seriesId);
       if (!use) return reject('No exact formal saved Action event matches this resource and use.');
       const uses = resource.actualUses ?? [];
       const prior = uses.find(item => item.episodeId === use.episodeId && item.shotId === use.shotId && item.eventId === use.eventId);
@@ -1286,7 +1296,8 @@ export function createDesktopAutomationSeries(options: {
     const authorized = inSeries.resources.flatMap(resource => {
       const episode = byEpisode.get(resource.episodeId);
       const approvals = searchableApprovals(resource, target.episodeId);
-      return episode && approvals.length ? [{ episode, resource, approvals }] : [];
+      return episode && approvals.length && (command.storyTime === undefined ||
+        episode.story.start <= command.storyTime && command.storyTime < episode.story.end) ? [{ episode, resource, approvals }] : [];
     });
     const sourceOffset = command.sourceOffset ?? 0;
     const sourceIds = [...new Set(authorized.map(row => row.episode.episodeId))].sort();
@@ -1313,7 +1324,7 @@ export function createDesktopAutomationSeries(options: {
       for (const approved of approvals) {
         const { approval, range, hash } = approved;
         const baseRow = { sourceEpisodeId: episode.episodeId, episodeLabel: episode.label, projectId: episode.projectId,
-          resourceRecordId: resource.id, sourceRecordedAt: resource.sourcePin!.projectUpdatedAt,
+          resourceRecordId: resource.id, sourceRecordedAt: resource.sourcePin!.projectUpdatedAt, story: episode.story,
           scope: approval.scope.kind === 'series' ? 'series' as const : 'work' as const };
         const labels = [episode.label];
         let status: SeriesPerformanceSearchRow['status'] = verified.status;
@@ -1334,6 +1345,8 @@ export function createDesktopAutomationSeries(options: {
             const { shotId, layerId, eventId, startMs, endMs } = range;
             source = { currentSavedAt: project.updatedAt, shotName: shot.name, layerName: layer.name, actorName: actor.name, characterId: actor.id,
               actionName: action.name, identities, startMs, endMs,
+              borrowOccurrence: { sourceEpisodeId: episode.episodeId, resourceRecordId: resource.id, shotId, layerId, eventId, startMs, endMs,
+                token: savedPerformanceToken(inSeries, target, episode, resource, approved, verified.version) },
               expressionEventCount: shot.timelineEvents.filter(event => event.type === 'expression' && event.layerId === layer.id &&
                 event.startMs < endMs && event.endMs > startMs).length };
             if (approval.sceneContextHash && approval.sceneContextHash === approvedSceneEvidence(project, shot, verified.version)) {
@@ -1360,6 +1373,68 @@ export function createDesktopAutomationSeries(options: {
       }
     }
     return finish(null);
+  }
+
+  async function prepareFlashback(inSeries: Series, command: Extract<DesktopSeriesCommand,{action:'prepare-flashback'}>, workbench?: WorkbenchPerformanceScope) {
+    const selected=command.occurrence;
+    const target=inSeries.episodes.find(row=>row.episodeId===command.episodeId);
+    const source=inSeries.episodes.find(row=>row.episodeId===selected.sourceEpisodeId);
+    if(!target || !source || source.episodeId===target.episodeId || !options.selectFlashback)
+      return reject('请选择另一集的已认可旧出场。');
+    // The series stores a real path; an opened editor may retain an alias.
+    // Use the authorized editor spelling for its importer token/transaction.
+    const editorScopeRoot=workbench?.projectRoot ?? target.projectRoot;
+    const editor=workbench?matchedEditor(workbench):options.readLiveOpeningSnapshot?.(editorScopeRoot);
+    if(!editor || editor.project.id!==target.projectId || editor.openInstanceId==null || editor.dirty)
+      return reject('请先打开并保存接收回忆的当前集。');
+    const range={seriesId:inSeries.id,resourceRecordId:selected.resourceRecordId,shotId:selected.shotId,
+      layerId:selected.layerId,eventId:selected.eventId,startMs:selected.startMs,endMs:selected.endMs};
+    const check=async()=>{
+      const physicalRoot=await canonicalEditorRoot(editorScopeRoot);
+      if(!physicalRoot || !samePath(target.projectRoot,physicalRoot))return undefined;
+      const checked=await searchApprovedRange(range,editor.project,target.projectRoot);
+      if(!checked || checked.episodeId!==source.episodeId || checked.project.id!==source.projectId || !checked.presentation.saved) return undefined;
+      const current=await latestPerformanceSeries(inSeries.id);
+      const record=current?.resources.find(row=>row.id===range.resourceRecordId && row.episodeId===source.episodeId);
+      const approved=current && record && historicalScopeUnchanged(current,target,source,checked.presentation.resource) && searchableApprovals(record,target.episodeId).find(row=>
+        row.range.shotId===range.shotId && row.range.layerId===range.layerId && row.range.eventId===range.eventId &&
+        row.range.startMs===range.startMs && row.range.endMs===range.endMs &&
+        savedPerformanceToken(current!,target,source,record,row,checked.presentation.saved!.version)===selected.token);
+      return approved ? checked : undefined;
+    };
+    const checked=await check();
+    if(!checked)return {ok:false as const,code:'REVISION_CONFLICT' as const,message:'回忆出场、原版或许可已变，请重新查找。'};
+    try{
+      const projection=buildHistoricalFlashbackSource(checked.project,range,source.label,randomUUID);
+      const actor=projection.project.characters[0];
+      const action=actor?.actions?.[0];
+      const receiver=editor.project.characters.find(row=>row.id===command.currentCharacterId);
+      let selection=ProjectResourceImportSelectionSchema.parse({kind:'whole-shot',id:projection.shotId});
+      if(command.currentCharacterId){
+        if(actor?.mode!=='adaptive-parts' || receiver?.mode!=='adaptive-parts' || !action || !('kind' in action))
+          return reject('请选择本集兼容分件角色，只借动作不更换现时造型。');
+        const partMap=Object.fromEntries(suggestCharacterMotionMapping(actor,action,receiver).flatMap(row=>{
+          const id=receiver.parts.some(part=>part.partId===row.sourcePartId)?row.sourcePartId:row.targetPartId;
+          return id?[[row.sourcePartId,id]]:[];
+        }));
+        const boneMap=Object.fromEntries(suggestCharacterBoneMotionMapping(actor,action,receiver).flatMap(row=>{
+          const id=receiver.bones?.some(bone=>bone.id===row.sourceBoneId)?row.sourceBoneId:row.targetBoneId;
+          return id?[[row.sourceBoneId,id]]:[];
+        }));
+        if(action.tracks.some(row=>!partMap[row.partId]) || action.boneTracks?.some(row=>!boneMap[row.boneId]))
+          return reject('现时角色有动作部件未匹配，请先在正式角色动作映射中校准。');
+        selection=ProjectResourceImportSelectionSchema.parse({kind:'character-action',id:action.id,
+          actionTarget:{characterId:receiver.id,partMap,boneMap}});
+      }
+      const result=await options.selectFlashback({projectRoot:editorScopeRoot,project:editor.project,baseRevision:editor.revision,
+        openInstanceId:editor.openInstanceId},checked.root,!!command.currentCharacterId,true,undefined,{
+          original:checked.project,projection:projection.project,selection,occurrence:range,authorize:async()=>!!await check()});
+      if(!result.ok || result.status!=='selected')return reject('回忆来源暂不可用。');
+      return ok({sourceToken:result.sourceToken,selection,shotId:projection.shotId,sourceEpisode:source.label,
+        sourceSkinName:projection.sourceSkinName,sourceRange:projection.sourceRange,durationMs:projection.durationMs,
+        note:command.currentCharacterId?'仅借获准的动作片段，当前造型和已有镜头不变；可将新动作用于新镜。':
+          '从已认可片段独立复制旧造型和动作。原集机位、其他演员及声音不导入；在新镜录音、调整停顿。',items:result.items});
+    }catch(error){return reject(error instanceof Error?error.message:'回忆来源暂不可用。');}
   }
 
   async function observePerformance(inSeries: Series, command: Extract<DesktopSeriesCommand, { action: 'observe-performance' }>,
@@ -1615,7 +1690,7 @@ export function createDesktopAutomationSeries(options: {
           if (!targetCheck && examined.size < 24) examined.set(use.episodeId, targetCheck = pinnedPerformanceEpisode(targetEpisode));
           const target = await targetCheck;
           const actual = verified.status === 'verified' && target?.status === 'verified' &&
-            savedActionUse(target.project, verified.project, resource, { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId });
+            savedActionUse(target.project, verified.project, resource, { episodeId: use.episodeId, shotId: use.shotId, layerId: use.layerId, eventId: use.eventId }, series.id);
           actualUses.push({ ...use, evidenceStatus: target?.status !== 'verified' ? target?.status ?? 'unavailable' :
             verified.status !== 'verified' ? verified.status : actual && actual.definitionHash === use.definitionHash ? 'verified' : 'stale' });
         }

@@ -1,3 +1,4 @@
+import { editorialClock, editorialView } from '../../src/domain/selectors/editorialClock';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -76,14 +77,19 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     if (prop.source.kind !== 'asset') throw Error('ordinary picture missing');
     const propAssetId = prop.source.assetId;
     const propAsset = assets.find(asset => asset.id === propAssetId)!;
-    const artA = randomUUID(), artB = randomUUID();
+    const artA = randomUUID(), artB = randomUUID(), padded = randomUUID();
+    if (propAsset.kind !== 'image') throw Error('expected prop image');
     assets.push({ ...propAsset, id: artA, relativePath: 'assets/picture-a.png' },
-      { ...propAsset, id: artB, relativePath: 'assets/picture-b.png' });
+      { ...propAsset, id: artB, relativePath: 'assets/picture-b.png' },
+      { ...propAsset, id: padded, width: propAsset.width + 6, height: propAsset.height + 8, relativePath: 'assets/padded.png' });
     assembled = await (async () => {
       const baked = await Promise.all(assets.map(async (asset, i) => {
         if (asset.kind !== 'image') return asset;
         const color = 40 + i * 30;
-        const data = Uint8Array.from({ length: asset.width * asset.height * 4 }, (_, index) => index % 4 === 3 ? 255 : color);
+        const data = Uint8Array.from({ length: asset.width * asset.height * 4 }, (_, index) => {
+          const x = Math.floor(index / 4) % asset.width, y = Math.floor(index / 4 / asset.width);
+          return index % 4 === 3 ? asset.id === padded && (x < 2 || y < 3 || x >= 2 + propAsset.width || y >= 3 + propAsset.height) ? 0 : 255 : color;
+        });
         const bytes = encodeRgbaPng({ width: asset.width, height: asset.height, data });
         const relativePath = 'assets/' + path.basename(asset.relativePath);
         const file = path.join(root, relativePath);
@@ -183,6 +189,68 @@ it('shares one impact and grouped adoption on the workbench/Agent wire, replayin
     expect(await wire(restore, false, 'director.review')).toMatchObject({ ok: true, data: { status: 'restored', changed: true } });
     expect(editor.getSnapshot()!.project.shots[0]).toEqual(adopted.shots[0]);
     expect(editor.getSnapshot()!.project.shots[1]).toEqual(adopted.shots[1]);
+    // A different-sized real transparent PNG, adopted through the same formal route.
+    const beforeRegistration = editor.getSnapshot()!.project;
+    const calibratedInput = { originalAssetId: propAssetId, replacementAssetId: padded,
+      calibration: { original: [{ x: 0, y: 0 }, { x: propAsset.width, y: 0 }],
+        replacement: [{ x: 2, y: 3 }, { x: propAsset.width + 2, y: 3 }] }, targets: [{ layerId: prop.id }] };
+    const calibrated = await wire({ kind: 'start', shotIds: [first.id], goal: '新画稿握点配准', variants: [{ label: '透明边距', operations: [
+      { name: 'shot.artwork-return', shotId: first.id, input: calibratedInput },
+    ] }] });
+    const calibratedId = calibrated.data.candidates[1].id;
+    expect(await wire({ kind: 'preview', setId: calibrated.data.setId, candidateId: calibratedId, shotId: first.id })).toMatchObject({ ok: true });
+    const previewProp = preview!.shots[0]!.layers.find(layer => layer.id === prop.id)!;
+    expect(previewProp.source).toEqual({ kind: 'asset', assetId: padded, artworkRegistration: { scale: 1, rotationDeg: 0,
+      x: -propAsset.width / 2 - 2, y: -propAsset.height / 2 - 3 } });
+    expect(editor.getSnapshot()!.project).toBe(beforeRegistration);
+    const calibratedReceipt = await wire({ kind: 'confirm', setId: calibrated.data.setId, candidateId: calibratedId });
+    expect(calibratedReceipt).toMatchObject({ ok: true, data: { changed: true, directorReviewStatus: 'recorded' } });
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    expect(editor.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === prop.id)!.source).toEqual(previewProp.source);
+    expect(await wire({ kind: 'reverse', reviewId: calibratedReceipt.data.directorReviewId, operationId: randomUUID(),
+      groups: [{ shotId: first.id, kind: 'content' }] }, false, 'director.review')).toMatchObject({ ok: true, data: { status: 'reversed', changed: true } });
+    expect(editor.getSnapshot()!.project.shots).toEqual(beforeRegistration.shots);
+    // Repeated editorial use: explicitly separate only the second occurrence,
+    // then use the same Main-backed artwork custody, preview and adoption.
+    const sequenceId = randomUUID(), firstOccurrence = randomUUID(), secondOccurrence = randomUUID();
+    const originalProject = editor.getSnapshot()!.project;
+    expect(await wire({ kind: 'save', sequence: { id: sequenceId, name: '重复画稿', occurrences: [
+      { id: firstOccurrence, shotId: first.id, sourceInMs: 0, sourceOutMs: first.durationMs },
+      { id: secondOccurrence, shotId: first.id, sourceInMs: 0, sourceOutMs: first.durationMs },
+    ] } }, false, 'editorial.sequence')).toMatchObject({ ok: true });
+    const repeated = editor.getSnapshot()!.project;
+    const blockedRepeated = await wire({ kind: 'artwork-return-impact', input: { originalAssetId: propAssetId, replacementAssetId: padded, calibration: calibratedInput.calibration } });
+    expect(blockedRepeated.data.rows.find((row: { layerId: string }) => row.layerId === prop.id).blocked).toContain('独立复制');
+    const isolation = await wire({ kind: 'separate-artwork-occurrence', sequenceId, occurrenceId: secondOccurrence }, false, 'editorial.sequence');
+    expect(isolation).toMatchObject({ ok: true, data: { shotId: expect.any(String) } });
+    const copyId = isolation.data.shotId;
+    const isolated = editor.getSnapshot()!.project;
+    const copy = isolated.shots.find(shot => shot.id === copyId)!;
+    const copyProp = copy.layers.find(layer => layer.name === prop.name)!;
+    const rehearsal = await wire({ kind: 'start', shotIds: [copyId], goal: '仅第二次出场校准', variants: [{ label: '新稿', operations: [
+      { name: 'shot.artwork-return', shotId: copyId, input: { ...calibratedInput, targets: [{ layerId: copyProp.id }] } },
+    ] }] });
+    const candidateId = rehearsal.data.candidates[1].id;
+    expect(await wire({ kind: 'confirm', setId: rehearsal.data.setId, candidateId })).toMatchObject({ ok: true, data: { changed: true } });
+    const adoptedOccurrence = editor.getSnapshot()!.project;
+    const checkOccurrences = (project: typeof adoptedOccurrence) => {
+      const { spans } = editorialClock(editorialView(project, sequenceId));
+      expect(spans[0]!.shot).toEqual(repeated.shots[0]);
+      expect(spans[1]!.shot.layers.find(row => row.id === copyProp.id)?.source).toEqual(previewProp.source);
+      expect(spans.map(span => span.occurrence?.id)).toEqual([firstOccurrence, secondOccurrence]);
+    };
+    checkOccurrences(adoptedOccurrence);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(isolated);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(repeated);
+    await projects.save(root, adoptedOccurrence);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    checkOccurrences(editor.getSnapshot()!.project);
+    // Continue the pre-existing independent media-retention test from its original state.
+    await projects.save(root, originalProject);
+    editor.open(root, (await projects.openReadOnly(root)).project);
     // Use the production socket and Main's two-phase retention, not a renderer-only confirm.
     const initial = editor.getSnapshot()!;
     const set = randomUUID();

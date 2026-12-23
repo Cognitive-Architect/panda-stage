@@ -133,6 +133,8 @@ const pandaStageApi = {
     createGenesisActor: invokeContract(assetsInvoke.createGenesisActor),
     genesisHealth: invokeContract(assetsInvoke.genesisHealth),
     genesisRestore: invokeContract(assetsInvoke.genesisRestore),
+    assetFolderRelinkPlan: invokeContract(assetsInvoke.assetFolderRelinkPlan),
+    assetFolderRelinkApply: invokeContract(assetsInvoke.assetFolderRelinkApply),
     planGenesisVisual: invokeContract(assetsInvoke.planGenesisVisual),
     commitGenesisVisual: invokeContract(assetsInvoke.commitGenesisVisual),
     planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),

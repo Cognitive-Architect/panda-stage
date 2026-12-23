@@ -47,7 +47,15 @@ describe('RendererCloseSynchronizer', () => {
         requestId: 'close-request-1',
       }),
     ).toBe(true);
-    await expect(result).resolves.toEqual({ ok: true });
+    await expect(result).resolves.toEqual({ ok: true, requestId: 'close-request-1' });
+  });
+
+  it('chains the freshness probe to the prior successful request', async () => {
+    const harness = createHarness();
+    const result = harness.synchronizer.synchronize('prior-request');
+    expect(harness.send).toHaveBeenCalledWith(harness.window, {requestId: 'close-request-1', recheckOf: 'prior-request'});
+    expect(harness.synchronizer.handleResponse(17, {ok: true, requestId: 'close-request-1'})).toBe(true);
+    await expect(result).resolves.toEqual({ok: true, requestId: 'close-request-1'});
   });
 
   it('propagates a Renderer autosave failure without approving close', async () => {

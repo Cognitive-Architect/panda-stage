@@ -84,6 +84,8 @@ describe('IPC channel registry', () => {
       'genesis:create-actor',
       'genesis:asset-health',
       'genesis:restore-asset',
+      'assets:folder-relink-plan',
+      'assets:folder-relink-apply',
       'genesis:plan-visual',
       'genesis:commit-visual',
       'genesis:plan-script',

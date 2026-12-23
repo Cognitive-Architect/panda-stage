@@ -73,7 +73,49 @@ it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered 
     await writeFile(page, `<!doctype html><div id="mount"></div><pre>pending</pre><script>globalThis.process={env:{NODE_ENV:'development'}};</script><script>${chunk.code.replace(/<\/script/gi, '<\\/script')}</script>`);
     const report = await canvasReport(pathToFileURL(page).href, dir);
     expect(report).toMatch(/^\{/);
+    const { pathGlow } = JSON.parse(report!) as { pathGlow: Record<string, { start: number[]; end: number[]; rotatedStart: number[]; rotatedEnd: number[]; rotatedMiddle: number[]; outside: number[]; png: string }> & { sameSeek: boolean; sameFormal: boolean } };
+    expect(pathGlow.dark!.start).toEqual([32,16,8,255]);
+    expect(pathGlow.growth!.start[0]).toBeGreaterThan(220);
+    expect(pathGlow.growth!.end).toEqual(pathGlow.dark!.end);
+    expect(pathGlow.full!.end[0]).toBeGreaterThan(220);
+    expect(pathGlow.rotated!.rotatedStart[0]).toBeGreaterThan(220);
+    expect(pathGlow.rotated!.rotatedEnd).toEqual([0,255,0,255]);
+    expect(pathGlow.rotated!.outside).toEqual([0,0,0,0]);
+    expect(pathGlow.fade!.rotatedMiddle[0]).toBeLessThan(pathGlow.rotated!.rotatedMiddle[0]!);
+    expect(pathGlow.gone!.png).toBe(pathGlow.disabled!.png);
+    expect(pathGlow.sameSeek).toBe(true);
+    expect(pathGlow.sameFormal).toBe(true);
+
     const pixels = JSON.parse(report!) as { bottom: number[]; overlap: number[]; top: number[]; blank: number[]; png: string; nativeWarp: { moved: number[]; vacated: number[] }; nativeTrace: { left: number[]; right: number[]; hole: number[]; elements: number }; nativeSvg: { outer: number[]; hole: number[]; warnings: number; size: number[] }; nativeBoolean: { kept: number[]; removed: number[]; curves: boolean }; nativeArt: { mid: number[]; corner: number[]; noRasterSource: boolean }; adjusted: { halo: number[]; renderedGlow: { png: string; black: number[]; white: number[] }; croppedHalo: number[]; inside: number[]; outside: number[] }; trail: { absent: number[]; historic: number[]; backwards: number[] }; effects: { declared: number[]; swapped: number[]; swapsBlends: number[] }; particles: { same: boolean; differs: boolean; translucent: boolean; corner: number[] } };
+    const { portraitCaptions } = JSON.parse(report!) as { portraitCaptions: Record<'horizontal' | 'portrait' | 'hidden', { count: number; minX: number; maxX: number; boxes: { y: number; height: number }[] }> };
+    expect(portraitCaptions.horizontal.count).toBeGreaterThan(10);
+    expect(portraitCaptions.portrait.count).toBeGreaterThan(10);
+    expect(portraitCaptions.portrait.minX).toBeGreaterThan(14);
+    expect(portraitCaptions.portrait.maxX).toBeLessThan(256);
+    expect(portraitCaptions.portrait.boxes).toHaveLength(2);
+    const [first, second] = portraitCaptions.portrait.boxes.sort((a, b) => a.y - b.y);
+    expect(first!.y + first!.height).toBeLessThanOrEqual(second!.y);
+
+    expect(portraitCaptions.hidden.count).toBe(0);
+    const { watermarkPixels } = JSON.parse(report!) as { watermarkPixels: Record<string,
+      { left: number; top: number; right: number; bottom: number; count: number }> };
+    const assertMark = (key: string, right: number, bottom: number, count: number) => {
+      const mark = watermarkPixels[key]!;
+      expect(mark.count).toBeGreaterThan(count * .92);
+      expect(mark.count).toBeLessThan(count * 1.08);
+      expect(Math.abs(mark.right - right)).toBeLessThan(2);
+      expect(Math.abs(mark.bottom - bottom)).toBeLessThan(2);
+    };
+    for (const key of ['left', 'center', 'right', 'previewLeft']) assertMark(key, 16.2, 28.8, 27 * 27);
+    for (const key of ['upper', 'lower']) assertMark(key, 28.8, 9, 27 * 27);
+    assertMark('horizontal', 28.8, 16.2, 48 * 48);
+
+    const { actorReport } = JSON.parse(report!) as { actorReport: { count: number; same: boolean; blocked: boolean; width: number; height: number } };
+    expect(actorReport.count).toBeGreaterThan(10);
+    expect(actorReport.width).toBeLessThan(1920);
+    expect(actorReport.height).toBeLessThan(1080);
+    expect(actorReport.same).toBe(true);
+    expect(actorReport.blocked).toBe(true);
     const { transitions, verticalCut } = JSON.parse(report!) as { transitions: Record<string, number[]>;
       verticalCut: { landscape: number[]; portrait: number[]; center: number[] }[] };
     expect(verticalCut.map(row => row.landscape)).toEqual([[17, 170, 85, 255], [40, 118, 186, 255]]);

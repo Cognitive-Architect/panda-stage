@@ -342,6 +342,7 @@ export async function startDesktopAutomation(options: {
   getWindow: () => BrowserWindow | null;
   userData: string;
   appVersion: string;
+  directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>>;
@@ -374,7 +375,7 @@ export async function startDesktopAutomation(options: {
   const sessionFile = path.join(options.userData, `desktop-automation-${sessionId}.json`);
   const seriesContinuity = options.seriesContinuity ?? createDesktopAutomationSeries({ userData: options.userData, frameObservation: options.frameObservation,
     exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveProjectSnapshot });
-  const directorReviews = createDirectorReviewStore(options.userData);
+  const directorReviews = options.directorReviews ?? createDirectorReviewStore(options.userData);
   type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
@@ -2454,6 +2455,13 @@ export async function startDesktopAutomation(options: {
             if (edit.receiptOnly) { void result.then(reply); return; }
             directorRevisions.set(key, entry);
             void result.then(finish).then(reply);
+            return;
+          }
+          if (action.kind === 'retry-saved') {
+            void directorReviews.retrySavedPerformances(command.session.projectId, scope.root, action.shotId).then(
+              historyIssues => reply({ ok: true, data: { historyIssues } }),
+              () => reply(failure('COMMAND_FAILED', 'The saved action retry is unavailable.')),
+            );
             return;
           }
           if (action.kind === 'list') {

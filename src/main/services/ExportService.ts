@@ -1,3 +1,4 @@
+import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
@@ -7,7 +8,7 @@ import type { SeriesAudioBus, SeriesAudioFile } from '../../shared/series-audio-
 import { rangeGainEnvelope, selectEditorialAudioBus, selectExportAudioGroups, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import type { IdleShotHints } from '../../shared/export-idle';
-import type { ExportReuseEstimate } from '../../shared/export-production-check';
+import type { ExportReuseEstimate, SegmentRecoveryRange, SegmentRedrawReasons } from '../../shared/export-production-check';
 import { ExportReplacementRecoveryError } from './FileSystemService';
 import { readFrozenMediaBytes } from './ExportPreparationService';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
@@ -192,6 +193,8 @@ export interface ExportJobRecord {
     checkpointFrames: number;
     encodedReuseFrames: number;
     encodedSegmentsReused?: number;
+    segmentRedrawReasons?: SegmentRedrawReasons;
+    segmentRecoveryRanges?: SegmentRecoveryRange[];
     repeatedSegmentFrames: number;
     encoderInputFrames: number;
     encoderInputBytes: number;
@@ -209,6 +212,8 @@ interface FrameExportMetrics {
   resumedFrames?: number;
   reusedEncodedVideo?: boolean;
   encodedSegmentsReused?: number;
+  segmentRedrawReasons?: SegmentRedrawReasons;
+  segmentRecoveryRanges?: SegmentRecoveryRange[];
   encodedFramesReused?: number;
   repeatedSegmentFrames?: number;
   timing?: {
@@ -466,6 +471,7 @@ export class ExportService {
     if (!layout) return { status: 'unavailable', reason: 'no-segment-plan' };
     const { matches } = await matchSegmentSlots(root, layout, raw, (await this.cacheBudget?.plan())?.slotLimit);
     const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
+    const shotNames = new Map(shots.map(shot => [shot.id, shot.name]));
     let encoderInputFrames = 0;
     layout.forEach(({ from, count, shotId }, i) => {
       const { hit, miss } = matches[i]!;
@@ -473,7 +479,8 @@ export class ExportService {
       encoderInputFrames += count;
       const last = ranges.at(-1);
       if (last && last.shotId === shotId && last.endFrameExclusive === from && last.reason === miss) last.endFrameExclusive += count;
-      else ranges.push({ shotId: shotId!, fromFrame: from, endFrameExclusive: from + count, ...(miss && { reason: miss }) });
+      else ranges.push({ shotId: shotId!, shotName: shotNames.get(shotId!), fromFrame: from,
+        endFrameExclusive: from + count, ...(miss && { reason: miss }) });
     });
     return { status: 'estimated', route: 'segments', totalFrames, encodedReuseFrames: totalFrames - encoderInputFrames,
       encoderInputFrames, ranges };
@@ -1911,6 +1918,7 @@ export class ExportService {
           cameraMode: input.candidate.cameraMode,
           renderSettings: input.candidate.renderSettings,
           ...(input.candidate.stageSize ? { stageSize: input.candidate.stageSize } : {}),
+          ...(input.candidate.actorDelivery?.crop ? { actorCrop: input.candidate.actorDelivery.crop } : {}),
           ...(solidClear ? { solidClear: true } : {}),
           ...(input.candidate.dialogueSilence ? { dialogueSilence: input.candidate.dialogueSilence } : {}),
           media: ExportService.formalImageMedia(input.media),
@@ -1974,7 +1982,8 @@ export class ExportService {
           }
         })();
       };
-      const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps)
+      const frameSchedule = () => exportScope ? iterateScopedExportFrames(project, exportScope, settings.fps,
+        input.candidate.actorDelivery ? frameIndexForTimeMs(input.candidate.actorDelivery.range.startMs, settings.fps) : undefined)
         : iterateFormalProjectFrameSchedule(project, settings.fps);
       const shots = range?.shots ?? project.shots;
       // Keep receipts bounded even for long productions. Missing detail is
@@ -2086,9 +2095,13 @@ export class ExportService {
             const first = schedule.layout[0];
             closedStarts = schedule.layout.map(chunk => chunk.from).sort((a, b) => a - b);
             if (idle && first?.shotId) firstSegment = { shotId: first.shotId, timeMs: first.localStartMs ?? 0 };
+            const names = new Map(shots.map(shot => [shot.id, shot.name]));
             segmented = { ...result.renderResult, encodedSegmentsReused: result.encodedSegmentsReused,
-              encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames };
-            record.diagnostics = [...(record.diagnostics ?? []), `独立 MP4 画轨：复用 ${result.encodedSegmentsReused} 段 / ${result.encodedFramesReused} 帧。`];
+              encodedFramesReused: result.encodedFramesReused, repeatedSegmentFrames: result.repeatedSegmentFrames,
+              segmentRedrawReasons: result.segmentRedrawReasons, segmentRecoveryRanges: result.segmentRecoveryRanges.map(range => {
+                const shotName = range.shotId && names.get(range.shotId);
+                return shotName ? { ...range, shotName } : range;
+              }) };
             mark('independentSegmentsMs');
           } catch (error) {
             this.throwIfCancelled(active);
@@ -2345,6 +2358,8 @@ export class ExportService {
         ...(audioMixPlan && { soundtrack: reusedSoundtrack ? 'reused' as const : 'mixed' as const }),
         avMux: restoredEdition ? 'unchanged-edition' : audioMixPlan ? 'performed' : 'not-needed',
         ...(render.encodedSegmentsReused !== undefined && { encodedSegmentsReused: render.encodedSegmentsReused }),
+        ...(render.segmentRedrawReasons && { segmentRedrawReasons: render.segmentRedrawReasons }),
+        ...(render.segmentRecoveryRanges && { segmentRecoveryRanges: render.segmentRecoveryRanges }),
         elapsedMs, intervals, publishedMs, route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         ...(render.timing && { frameWork: render.timing }),
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
@@ -3221,6 +3236,8 @@ export class ExportService {
         ? { cleanupError: record.cleanupError }
         : {}),
       ...(record.status === 'failed' && record.recoveryPath ? { recoveryPath: record.recoveryPath } : {}),
+      ...(record.status === 'completed' && record.exportStats?.segmentRecoveryRanges
+        ? { segmentRecoveryRanges: record.exportStats.segmentRecoveryRanges } : {}),
       ...(record.status === 'completed' && record.deliveryWarnings?.length
         ? { deliveryWarnings: record.deliveryWarnings.map(warning => warning.slice(0, 500)) } : {}),
       ...(record.status !== 'cancelled' && record.diagnostics && record.diagnostics.length > 0

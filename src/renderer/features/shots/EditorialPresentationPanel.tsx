@@ -2,11 +2,13 @@ import { useContext, useState } from 'react';
 import type { EditorialSequence } from '../../../domain/models/editorialSequence';
 import type { EditorialPresentation, EditorialSubtitle } from '../../../domain/models/editorialPresentation';
 import type { Project } from '../../../domain/models/project';
-import { editorialSubtitles, inspectSrt, projectEditorialPresentation, writeSrt } from '../../../domain/services/EditorialPresentationService';
-import { editorialClock } from '../../../domain/selectors/editorialClock';
+import { editorialSubtitles, inspectSrt, inspectPresentationCaptionLayout, projectEditorialPresentation, saveSequencePresentation, writeSrt } from '../../../domain/services/EditorialPresentationService';
+import { editorialView } from '../../../domain/selectors/editorialClock';
+import { mapProjectTime } from '../../../domain/selectors/projectTime';
 import { GenesisScriptContext } from './GenesisScriptContext';
 
-const defaultProfile = (): EditorialPresentation => ({ id: crypto.randomUUID(), name: '竖版', width: 1080, height: 1920, fit: 'cover' });
+const WARNING_PAGE_SIZE = 24;
+const defaultProfile = (): EditorialPresentation => ({ id: crypto.randomUUID(), name: '竖版', width: 1080, height: 1920, fit: 'cover', subtitleFit: 'viewport', subtitleAnchorY: .85 });
 
 export function EditorialPresentationPanel({ project, sequence, durationMs, saveCaptions, saveProfile }: {
   project: Project; sequence: EditorialSequence; durationMs: number;
@@ -16,6 +18,7 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
   const [inspection, setInspection] = useState<ReturnType<typeof inspectSrt>>();
   const [profile, setProfile] = useState(defaultProfile);
   const [issue, setIssue] = useState('');
+  const [reviewMs, setReviewMs] = useState(0);
   const [batchOffset, setBatchOffset] = useState(0);
   const [styleId, setStyleId] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
@@ -24,6 +27,33 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
   const options = sequence.presentations ?? [];
   function guard(step: () => void) {
     try { setIssue(''); step(); } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+  }
+  function draftProjection() {
+    return projectEditorialPresentation(saveSequencePresentation(project, sequence.id, profile), sequence.id, profile.id);
+  }
+  function preview(portrait: boolean, at = reviewMs, absolute = false) {
+    const selected = portrait ? draftProjection() : undefined;
+    const view = selected?.project ?? editorialView(project, sequence.id);
+    const startTimeMs = absolute ? at : at + (selected?.prependedMs ?? 0);
+    const shot = mapProjectTime(view, startTimeMs).shot;
+    if (!shot || !actions?.preview(view, shot.id, 'project', selected
+      ? { width: selected.profile.width, height: selected.profile.height, fit: selected.profile.fit, cropPosition: selected.profile.cropPosition, startTimeMs, startPaused: true }
+      : { width: project.width, height: project.height, fit: 'contain', startTimeMs, startPaused: true })) setIssue('请先关闭其他预览。');
+  }
+  const draftKey = JSON.stringify(profile);
+  const [warningPage, setWarningPage] = useState(0);
+  const [checked, setChecked] = useState<{ source: Project; sequenceId: string; draftKey: string;
+    warnings: Array<{ id: string; timeMs: number; sourceTimeMs: number; overlap: boolean }> }>();
+  const currentCheck = checked?.source === project && checked.sequenceId === sequence.id && checked.draftKey === draftKey ? checked : undefined;
+  const warnings = currentCheck?.warnings ?? [];
+  const warningPageCount = Math.ceil(warnings.length / WARNING_PAGE_SIZE);
+  function checkLayout() {
+    if (profile.subtitleFit !== 'viewport') return;
+    const selected = draftProjection();
+    const result = inspectPresentationCaptionLayout(selected.project);
+    setWarningPage(0);
+    setChecked({ source: project, sequenceId: sequence.id, draftKey, warnings: (result?.findings ?? [])
+      .filter(row => row.truncated || row.overlap).map(row => ({ ...row, sourceTimeMs: row.timeMs - selected.prependedMs })) });
   }
   function downloadSrt() {
     const profileIsSaved = options.some(item => item.id === profile.id);
@@ -85,10 +115,16 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
       <button type="button" onClick={() => setProfile({ ...profile, width: 1920, height: 1080, fit: 'contain' })}>横版</button>
       <label>宽度<input type="number" min={2} step={2} value={profile.width} onChange={event => setProfile({ ...profile, width: Number(event.target.value) })} /></label>
       <label>高度<input type="number" min={2} step={2} value={profile.height} onChange={event => setProfile({ ...profile, height: Number(event.target.value) })} /></label>
-      <label>裁切中心 X<input type="number" min={0} max={1} step={0.05} value={profile.centerX ?? 0.5}
-        onChange={event => setProfile({ ...profile, centerX: Number(event.target.value) })} /></label>
-      <label>字幕位置 Y<input type="number" min={0} max={1} step={0.05} value={profile.subtitleAnchorY ?? 0.85}
-        onChange={event => setProfile({ ...profile, subtitleAnchorY: Number(event.target.value) })} /></label>
+      <label>画幅<select value={profile.fit} onChange={event => setProfile({ ...profile, fit: event.target.value as EditorialPresentation['fit'] })}>
+        <option value="cover">裁切铺满</option><option value="contain">保留全画面</option>
+      </select></label>
+      {profile.fit === 'cover' && <label>裁切位置<input type="range" min={0} max={1} step={.01} value={profile.cropPosition ?? .5}
+        onChange={event => setProfile({ ...profile, cropPosition: Number(event.target.value) })} /></label>}
+      {(profile.centerX !== undefined || profile.centerY !== undefined) && <button type="button" onClick={() => setProfile({ ...profile, centerX: undefined, centerY: undefined })}>取消旧相机中心覆盖</button>}
+      <label><input type="checkbox" checked={profile.subtitleFit === 'viewport'} onChange={event => setProfile({ ...profile, subtitleFit: event.target.checked ? 'viewport' : undefined })} />按交付画框排字幕</label>
+      <label><input type="checkbox" checked={!profile.hideSubtitles} onChange={event => setProfile({ ...profile, hideSubtitles: !event.target.checked })} />本版显示字幕</label>
+      <label>字幕堆叠起点 Y<input type="number" min={0} max={1} step={0.05} value={profile.subtitleAnchorY ?? ''} placeholder="沿用原位置"
+        onChange={event => setProfile({ ...profile, subtitleAnchorY: event.target.value === '' ? undefined : Number(event.target.value) })} /></label>
       {([['introShotId', '片头'], ['outroShotId', '片尾']] as const).map(([key, label]) => <label key={key}>{label}
         <select value={profile[key] ?? ''} onChange={event => setProfile({ ...profile, [key]: event.target.value || undefined })}>
           <option value="">不添加</option>{project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
@@ -101,12 +137,24 @@ export function EditorialPresentationPanel({ project, sequence, durationMs, save
       <label>统一饱和度<input type="number" min={0} max={4} step={0.1} value={profile.grade?.saturation ?? 1}
         onChange={event => setProfile({ ...profile, grade: { saturation: Number(event.target.value), brightness: 1, contrast: 1 } })} /></label>
       <button type="button" onClick={() => saveProfile(profile)}>保存包装</button>
-      <button type="button" disabled={!actions || !options.some(row => row.id === profile.id)} onClick={() => guard(() => {
-        const selected = projectEditorialPresentation(project, sequence.id, profile.id);
-        const first = editorialClock(selected.project).spans[0];
-        if (first && !actions?.preview(selected.project, first.shot.id, 'project',
-          { width: selected.profile.width, height: selected.profile.height, fit: selected.profile.fit, cropPosition: selected.profile.cropPosition })) setIssue('请先关闭其他预览。');
-      })}>按包装试播</button>
+      <label>复查位置（作品毫秒）<input type="number" min={0} max={Math.max(0, durationMs - 1)} value={reviewMs}
+        onChange={event => setReviewMs(Math.max(0, Math.min(durationMs - 1, Number(event.target.value))))} /></label>
+      <button type="button" disabled={!actions} onClick={() => guard(() => preview(false))}>回看原横版</button>
+      <button type="button" disabled={!actions} onClick={() => guard(() => preview(true))}>回看本版</button>
+      <p>在同一位置核对脸、手与接触点；未自动识别画外物件。</p>
+      <button type="button" disabled={profile.subtitleFit !== 'viewport'} onClick={() => guard(checkLayout)}>检查本版字幕边界</button>
+      {currentCheck && <p role="status">{warnings.length ? '字幕边界待复查 ' + warnings.length + ' 处' : '字幕边界未发现估算问题，仍需看输出。'}</p>}
+
+      {(sequence.markers ?? []).slice(0, 24).map(marker => <button type="button" key={marker.id}
+        onClick={() => setReviewMs(marker.timeMs)}>{marker.label} · {marker.timeMs}ms</button>)}
+      {warnings.slice(warningPage * WARNING_PAGE_SIZE, (warningPage + 1) * WARNING_PAGE_SIZE).map(cue => <button type="button" key={cue.id + ':' + cue.timeMs} disabled={!actions}
+        onClick={() => guard(() => { if (cue.sourceTimeMs >= 0 && cue.sourceTimeMs < durationMs) setReviewMs(cue.sourceTimeMs); preview(true, cue.timeMs, true); })}>字幕{cue.overlap ? "可能重叠" : "可能显示不全"} · {cue.timeMs}ms · 定位</button>)}
+      {warningPageCount > 1 && <div aria-label="字幕警告分页">
+        <button type="button" disabled={warningPage === 0} onClick={() => setWarningPage(page => Math.max(0, page - 1))}>上一页</button>
+        <span>第 {warningPage + 1} / {warningPageCount} 页</span>
+        <button type="button" disabled={warningPage >= warningPageCount - 1}
+          onClick={() => setWarningPage(page => Math.min(warningPageCount - 1, page + 1))}>下一页</button>
+      </div>}
     </fieldset>
     {issue && <p role="status">{issue}</p>}
   </details>;

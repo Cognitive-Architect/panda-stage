@@ -6,6 +6,8 @@ import { editorialReviewOccurrences, editorialReviewTargets, liveDirectorKeyOccu
 import { editorialClock, editorialSequence } from '../../domain/selectors/editorialClock';
 import { VoiceAuditionControls } from './VoiceAuditionControls';
 import type { buildVoiceAudition, findVoiceSamples } from '../../domain/services/VoiceAudition';
+import { AnimatedContactComparisonControls } from './AnimatedContactComparisonControls';
+import { ComicBeatControls } from './ComicBeatControls';
 import { DirectorIntentControls } from './DirectorIntentControls';
 import { ShotArtworkReturnControls } from './ShotArtworkReturnControls';
 import { auditBoneLocation, matchesAuditNoteSource } from '../../domain/services/rehearsalObservationAudit';
@@ -623,6 +625,13 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     <header><h2 id="rehearsal-workbench-title">排练</h2><Button variant="secondary" onClick={onClose}>关闭</Button></header>
     <DirectorIntentControls key={revision} shot={shot} characters={characters} assets={assets} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
+    <ComicBeatControls key={shot.id} shot={shot} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
+      if (!session) return;
+      const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
+      if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
+    }} />
+    {currentProject?.id === projectId && <AnimatedContactComparisonControls key={shot.id} project={currentProject} shot={shot}
+      currentTimeMs={currentTimeMs} disabled={!visible || pending} />}
     <div className="rehearsal-workbench-edit">
       <label>试演对象 <select value={dialogueId} onChange={e => {
         setDialogueId(e.target.value);

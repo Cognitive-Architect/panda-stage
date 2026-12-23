@@ -378,7 +378,8 @@ export class AutosaveService {
   async discard(
     rawProjectRoot: string,
     expectedProjectId: string,
-  ): Promise<void> {
+    options: { retainTracking?: boolean } = {},
+  ): Promise<void | (() => void)> {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
     if (!session) return;
@@ -390,6 +391,8 @@ export class AutosaveService {
       );
     }
 
+    const approvedRevision = session.revision;
+    const approvedInstance = session.openInstanceId;
     session.discarding = true;
     this.clock.clearInterval(session.timer);
     try {
@@ -409,9 +412,27 @@ export class AutosaveService {
           );
           for (const fileName of sessionOwned) {
             session.sessionWrittenFileNames.delete(fileName);
+            if (session.recoveryCheckpoint?.candidateName === fileName) session.recoveryCheckpoint = undefined;
           }
         }
       });
+      const finish = () => {
+        if (this.sessions.get(projectRoot) !== session ||
+            session.openInstanceId !== approvedInstance || session.revision !== approvedRevision) return;
+        this.clock.clearInterval(session.timer);
+        this.sessions.delete(projectRoot);
+        this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
+      };
+      if (options.retainTracking) {
+        // The native guard still has to flush the Renderer and may cancel
+        // close. Keep the same tracked owner accepting newer revisions; on
+        // cancellation, recovery can be recreated for the live version.
+        session.discarding = false;
+        if (session.dirty) session.lastSavedRevision = Math.min(session.lastSavedRevision, session.revision - 1);
+        session.timer = this.createTimer(projectRoot);
+        return finish;
+      }
+      // Existing explicit switch/discard retains its original session teardown.
       this.sessions.delete(projectRoot);
       this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
     } catch (error) {
@@ -449,6 +470,13 @@ export class AutosaveService {
       };
     }
     return null;
+  }
+
+  /** The native close guard has synchronized the single current editor. Never
+   * choose another tracked root when the current instance is ambiguous. */
+  getSingleTrackedProjectSnapshot(): AutosaveTrackRequest | null {
+    if (this.sessions.size !== 1) return null;
+    return this.getProjectSnapshot(this.sessions.keys().next().value!);
   }
 
   getProjectSnapshot(

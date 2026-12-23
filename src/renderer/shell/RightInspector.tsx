@@ -1,4 +1,7 @@
+import { PropGroupControl } from '../features/properties/PropGroupControl';
+import { PathGlowControl } from '../features/properties/PathGlowControl';
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
+import { GazeFollowControl } from '../features/properties/GazeFollowControl';
 import { CameraBorrowControl } from '../features/canvas/CameraBorrowControl';
 import { KneeAuditionControl, type KneePoseHandoff } from '../features/properties/KneeAuditionControl';
 import { PartSourceEvidenceDetails } from '../features/assets/PartSourceEvidenceDetails';
@@ -356,6 +359,7 @@ export function focusLayerParentBinding(): void {
 export interface RightInspectorProps {
   layerListDocked?: boolean;
   editingSuspended?: boolean;
+  autoCameraEnabled?: boolean;
   onClose?(): void;
   onPreviewDraft?(project: Project, startMs: number, fullProject?: boolean): void;
 }
@@ -365,6 +369,7 @@ export function RightInspector({
   onPreviewDraft,
   layerListDocked = false,
   editingSuspended = false,
+  autoCameraEnabled = false,
 }: RightInspectorProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -839,6 +844,8 @@ export function RightInspector({
   const effectsControl = snapshot && currentShot && selection.layer && selection.layer.id !== currentShot.backgroundLayerId ?
         <div key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}>
           <LayerEffectsPreviewControl snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} />
+          <PathGlowControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
+            timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
           {(selection.layer.source.kind !== 'control' || selection.layer.adjustment) && <LayerEffectStackControl shotId={currentShot.id} layer={selection.layer} />}
         </div> : null;
   const parentControl = snapshot && currentShot && selection.layer ? (
@@ -932,6 +939,8 @@ export function RightInspector({
       {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropReboundControl key={`rebound:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && characterSelected && <GazeFollowControl key={`gaze:${projectInstance}:${currentShot.id}:${selection.layer.id}`} autoCameraEnabled={autoCameraEnabled}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && characterSelected && <AppearanceTurnControl key={"turn:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
@@ -1318,7 +1327,11 @@ export function RightInspector({
         data-testid="right-inspector-drawer"
         id="right-inspector-drawer"
       >
-        <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}</InspectorNumericFields.Provider>
+        <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}
+          {snapshot && currentShot && layerInspectorActive && !editingCharacterInstance && !selectedBone &&
+            <PropGroupControl key={JSON.stringify([projectInstance, currentShot.id, selection.layer?.parentLayerId ?? selection.layer?.id])}
+              snapshot={snapshot} shot={currentShot} layer={selection.layer} timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />}
+        </InspectorNumericFields.Provider>
       </div>
     </aside>
   );

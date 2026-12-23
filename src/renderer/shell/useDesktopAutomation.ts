@@ -1,5 +1,6 @@
 import { executeKneeAuditionApply } from './KneeAuditionAutomation';
 import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './desktopAutomationDialogueSplice';
+import { executeDesktopScriptLineVoiceRevision } from './desktopAutomationScriptLineVoiceRevision';
 import { inspectAudioOnset } from './desktopAutomationAudioOnset';
 import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
@@ -108,6 +109,8 @@ export function useDesktopAutomation(state: EditorState): void {
             })()
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
+          : request.command.name === 'dialogue.script-line.voice.preview' || request.command.name === 'dialogue.script-line.voice.apply'
+          ? executeDesktopScriptLineVoiceRevision(request, request.command, window.pandaStage.assets, canCommit, latest.current.previewDraft)
           : request.command.name === 'dialogue.voice.splice.preview' || request.command.name === 'dialogue.edit' &&
             (request.command.edit.kind === 'voice.splice' || request.command.edit.kind === 'voice.splice.restore')
           ? executeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit, latest.current.previewDraft)

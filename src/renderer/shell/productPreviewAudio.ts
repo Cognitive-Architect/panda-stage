@@ -28,8 +28,11 @@ export interface EditorAudioClipSamples {
   buffer: AudioBuffer;
   sourceStartMs: number;
   audition(shotTimeMs: number): Promise<void>;
+  scheduleCandidate?(clip: AudioClip, window: EditorAuditionWindow, contextStart: number): boolean;
   stop(): void;
 }
+
+export interface EditorAuditionWindow { startMs: number; endMs: number; }
 
 function selectionFor(project: Project, clip: EditorialMixClip): ProductPreviewAudioSelection | null {
   const asset = project.assets.find((candidate) => candidate.id === clip.assetId);
@@ -319,6 +322,7 @@ export class ProductPreviewAudioTransport {
   private readonly hasAudioInfoProvider: boolean;
   private readonly onWarning: NonNullable<ProductPreviewAudioTransportOptions['onWarning']>;
   private context: ProductPreviewAudioContext | null = null;
+  private stopEditorWindow?: () => void;
   private readonly voices = new Map<string, Voice>();
   private readonly bufferCache = new Map<string, AudioBuffer>();
   /** Strong references cover only active/request leases, the idle LRU, and one expiring oversized record. */
@@ -359,6 +363,37 @@ export class ProductPreviewAudioTransport {
     this.hasAudioInfoProvider = typeof getAudioInfo === 'function';
     this.getAudioInfo = getAudioInfo ?? (() => Promise.resolve(null));
     this.onWarning = options.onWarning ?? (() => undefined);
+  }
+
+  /** Schedule a bounded candidate pass on one existing AudioContext clock.
+   * The caller owns the gesture lifetime; abort stops even delayed sources. */
+  async auditionEditorWindow(entries: readonly { samples: EditorAudioClipSamples; clip: AudioClip }[],
+    window: EditorAuditionWindow, signal: AbortSignal): Promise<boolean> {
+    this.stopEditorWindow?.();
+    const context = this.context;
+    if (!context || signal.aborted || this.disposed || window.endMs <= window.startMs) return false;
+    const stop = () => {
+      if (this.stopEditorWindow !== stop) return;
+      this.stopEditorWindow = undefined;
+      signal.removeEventListener('abort', stop);
+      for (const { samples } of entries) samples.stop();
+    };
+    this.stopEditorWindow = stop;
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      if (context.state === 'suspended') await context.resume();
+      if (signal.aborted || this.disposed || this.stopEditorWindow !== stop || this.context !== context || context.state !== 'running') { stop(); return false; }
+      const anchor = context.currentTime + .02;
+      let scheduled = false;
+      for (const { samples, clip } of entries) {
+        if (samples.scheduleCandidate?.(clip, window, anchor)) scheduled = true;
+      }
+      if (!scheduled) stop();
+      return scheduled;
+    } catch (error) {
+      stop();
+      throw error;
+    }
   }
 
   /** A scoped lease for the editor's selected clip, using the preview decoder and working set. */
@@ -403,10 +438,35 @@ export class ProductPreviewAudioTransport {
     }
     if (signal.aborted || this.disposed) return null;
 
+    const play = (context: ProductPreviewAudioContext, when: number, offset: number, duration: number, volume: number) => {
+      source = context.createBufferSource();
+      gain = context.createGain();
+      gain.gain.value = audioClipGain(volume);
+      source.buffer = record.buffer;
+      source.connect(gain);
+      gain.connect(context.destination);
+      const activeSource = source;
+      source.onended = () => { if (source === activeSource) stop(); };
+      source.start(when, offset, duration);
+    };
     return {
       buffer: record.buffer,
       sourceStartMs: record.sourceStartMs,
       stop,
+      scheduleCandidate: (candidate, window, contextStart) => {
+        stop();
+        const context = this.context;
+        if (!context || context.state !== 'running' || signal.aborted || this.disposed || candidate.muted ||
+            candidate.id !== clip.id || candidate.assetId !== clip.assetId || candidate.offsetMs !== clip.offsetMs ||
+            candidate.endMs - candidate.startMs !== clip.endMs - clip.startMs || audioClipGain(candidate.volume) === 0) return false;
+        const from = Math.max(candidate.startMs, window.startMs), to = Math.min(candidate.endMs, window.endMs);
+        const offset = (audioClipSourceTimeMs(candidate, from) - record.sourceStartMs) / 1_000;
+        if (to <= from || offset < 0) return false;
+        const duration = Math.min((to - from) / 1_000, record.buffer.duration - offset);
+        if (duration <= 0) return false;
+        play(context, contextStart + (from - window.startMs) / 1_000, offset, duration, candidate.volume);
+        return true;
+      },
       audition: async (shotTimeMs) => {
         stop();
         const context = this.context;
@@ -418,14 +478,7 @@ export class ProductPreviewAudioTransport {
         const offset = Math.max(0, (audioClipSourceTimeMs(clip, shotTimeMs) - record.sourceStartMs) / 1_000);
         const duration = Math.min(0.12, record.buffer.duration - offset, (clip.endMs - shotTimeMs) / 1_000);
         if (duration <= 0) return;
-        source = context.createBufferSource();
-        gain = context.createGain();
-        gain.gain.value = audioClipGain(clip.volume);
-        source.buffer = record.buffer;
-        source.connect(gain);
-        gain.connect(context.destination);
-        source.onended = stop;
-        source.start(context.currentTime, offset, duration);
+        play(context, context.currentTime, offset, duration, clip.volume);
       },
     };
   }
@@ -646,6 +699,7 @@ export class ProductPreviewAudioTransport {
   }
 
   dispose(): void {
+    this.stopEditorWindow?.();
     if (this.disposed) return;
     this.disposed = true;
     this.cancelPendingStartPreparation();
@@ -2128,19 +2182,26 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioSource): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null, source?: ProductPreviewAudioSource,
+  intentionallySilent = false): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
+  const silentRef = useRef(intentionallySilent);
+  silentRef.current = intentionallySilent;
   useEffect(() => {
+    if (intentionallySilent) { setWarning(null); return; }
     const transport = new ProductPreviewAudioTransport({ ...source, onWarning: setWarning });
     transportRef.current = transport;
     return () => { transport.dispose(); transportRef.current = null; };
-  }, [source]);
+  }, [source, intentionallySilent]);
   useEffect(() => {
-    if (input) transportRef.current?.sync(input);
+    if (input && !intentionallySilent) transportRef.current?.sync(input);
     else transportRef.current?.cancelPlaybackImmediately();
-  }, [input, source]);
+  }, [input, source, intentionallySilent]);
   const prepareForPlayback = useCallback((startTimeMs: number) => {
+    // An explicitly picture-only preview has no audio prerequisite.
+    // Absent input in an ordinary editor remains a cancelled preparation.
+    if (silentRef.current) return Promise.resolve({ ready: true, reason: 'no-audio' as const, waitedMs: 0 });
     if (!input) return Promise.resolve({ ready: false, reason: 'cancelled' as const, waitedMs: 0 });
     const preparation = transportRef.current?.prepareForPlayback(input, startTimeMs);
     return preparation?.catch(() => {
@@ -2155,7 +2216,7 @@ export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | nul
     transportRef.current?.cancelPlaybackImmediately();
   }, []);
   const syncImmediately = useCallback((nextInput: ProductPreviewAudioSyncInput) => {
-    transportRef.current?.sync(nextInput);
+    if (!silentRef.current) transportRef.current?.sync(nextInput);
   }, []);
   return { warning, prepareForPlayback, cancelPendingStartPreparation, cancelPlaybackImmediately, syncImmediately };
 }

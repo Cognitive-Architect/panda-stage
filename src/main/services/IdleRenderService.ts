@@ -38,6 +38,7 @@ export class IdleRenderService {
   private task?: Task;
   private timer?: ReturnType<typeof setTimeout>;
   private running?: AbortController;
+  private foreground?: Identity;
 
   constructor(private readonly render: Render,
     private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean,
@@ -60,7 +61,7 @@ export class IdleRenderService {
 
   command(target: Target, action: IdleRenderAction) {
     if (action.kind === 'schedule') {
-      this.stop();
+      this.cancelTask();
       this.task = { ...target, plan: action, phase: 'waiting', completedFrames: 0, totalFrames: 0, interruptions: 0,
         timing: { finishedAttemptMs: 0, interruptedAttemptMs: 0, skippedOrFailedMs: 0 } };
       this.arm();
@@ -68,7 +69,7 @@ export class IdleRenderService {
     const task = this.task;
     if (!task || !same(task, target)) return { phase: 'inactive' as const };
     if (action.kind === 'cancel') {
-      this.stop();
+      this.cancelTask();
       return { phase: 'cancelled' as const };
     }
     if (action.kind === 'focus' && task.plan.hints?.followEditor) {
@@ -93,9 +94,11 @@ export class IdleRenderService {
   }
 
   changed(root: string, projectId: string, instanceId: number | null, revision: number) {
+    if (this.foreground?.root === root &&
+        (this.foreground.projectId !== projectId || this.foreground.instanceId !== instanceId)) this.foreground = undefined;
     const task = this.task;
     if (!task || root !== task.root) return;
-    if (task.projectId !== projectId || task.instanceId !== instanceId) { this.stop(); return; }
+    if (task.projectId !== projectId || task.instanceId !== instanceId) { this.cancelTask(); return; }
     task.revision = revision;
     // Preparation still requires the exact revision. Active attempts and stopped
     // prefixes remain eligible only when the scoped Shot, clock and shared inputs agree.
@@ -126,6 +129,19 @@ export class IdleRenderService {
     }
   }
 
+  /** Unlike a single input event, silent playback can occupy the stage for
+   * longer than any idle delay. Hold the plan until that transport releases. */
+  setForeground(target: Identity, active: boolean) {
+    if (active) {
+      if (this.foreground && same(this.foreground, target)) return;
+      this.foreground = target;
+    } else {
+      if (!this.foreground || !same(this.foreground, target)) return;
+      this.foreground = undefined;
+    }
+    if (this.task && same(this.task, target)) this.activity();
+  }
+
   activity() {
     const task = this.task;
     if (!task || !['waiting', 'preparing', 'rendering'].includes(task.phase)) return;
@@ -142,10 +158,15 @@ export class IdleRenderService {
 
   clearing(root: string, projectId: string, all: boolean) {
     const task = this.task;
-    if (task && (all || (task.root === root && task.projectId === projectId))) this.stop();
+    if (task && (all || (task.root === root && task.projectId === projectId))) this.cancelTask();
   }
 
   stop() {
+    this.foreground = undefined;
+    this.cancelTask();
+  }
+
+  private cancelTask() {
     this.interrupt();
     this.task = undefined;
   }
@@ -164,7 +185,8 @@ export class IdleRenderService {
 
   private arm() {
     const task = this.task;
-    if (!task || this.running || task.phase !== 'waiting') return;
+    if (!task || this.running || task.phase !== 'waiting' ||
+        (this.foreground && same(this.foreground, task))) return;
     clearTimeout(this.timer);
     const mode = task.plan.mode ?? 'balanced';
     this.timer = setTimeout(() => {

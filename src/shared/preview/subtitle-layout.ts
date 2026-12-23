@@ -4,6 +4,20 @@ import {
   type SubtitleStyle,
 } from '../../domain';
 import { STAGE_CAPTION_SAFE_AREA } from '../stage/layout';
+import { visibleExportSourceRectangle } from '../export-output-profile';
+import type { EditorialSequence } from '../../domain/models/editorialSequence';
+
+export type CaptionArea = { x: number; y: number; width: number; height: number; horizontalPadding: number; verticalPadding: number; top?: number; bottom?: number };
+
+/** Visible source-space bounds of the exact delivery viewport. */
+export function presentationCaptionArea(width: number, height: number, viewport: NonNullable<EditorialSequence['subtitleViewport']>): CaptionArea {
+  const { left, right, top, bottom } = visibleExportSourceRectangle(width, height, viewport.width, viewport.height,
+    viewport.fit === 'cover' ? 'crop' : 'fit', viewport.cropPosition);
+  const marginX = (right - left) * .06, marginY = (bottom - top) * .04;
+  const boxWidth = right - left - marginX * 2, boxHeight = Math.min(132, (bottom - top) * .3);
+  return { x: left + marginX, width: boxWidth, y: bottom - marginY - boxHeight, height: boxHeight,
+    horizontalPadding: Math.min(40, boxWidth * .05), verticalPadding: Math.min(20, boxHeight * .15), top: top + marginY, bottom: bottom - marginY };
+}
 
 export interface SubtitleLayout {
   text: string;
@@ -93,18 +107,19 @@ function truncateSecondLine(line: string, maxUnits: number): string {
 export function layoutSubtitleText(
   rawText: string,
   style: Pick<SubtitleStyle, 'fontSize' | 'maxWidth'> = DEFAULT_SUBTITLE_STYLE,
+  area: CaptionArea = STAGE_CAPTION_SAFE_AREA,
 ): SubtitleLayout {
   const fontSize = Number.isInteger(style.fontSize) && style.fontSize > 0
     ? style.fontSize
     : DEFAULT_FONT_SIZE;
   const width = Math.max(
-    240,
+    Math.min(240, area.width - area.horizontalPadding * 2),
     Math.min(
-      STAGE_CAPTION_SAFE_AREA.width - STAGE_CAPTION_SAFE_AREA.horizontalPadding * 2,
+      area.width - area.horizontalPadding * 2,
       style.maxWidth,
     ),
   );
-  const maxUnits = Math.max(8, width / fontSize);
+  const maxUnits = Math.max(area === STAGE_CAPTION_SAFE_AREA ? 8 : 1, width / fontSize);
   const normalized = rawText.replace(/\r\n?/gu, '\n').trim();
   if (!normalized) {
     return {
@@ -152,10 +167,12 @@ export function subtitleStyleOrDefault(
 export function layoutSubtitleStack(
   captions: readonly import('./dialogue-subtitle').ActiveSubtitleCaption[],
   stageHeight: number,
+  area: CaptionArea = STAGE_CAPTION_SAFE_AREA,
+  defaultAnchorY?: number,
 ) {
-  const inset = STAGE_CAPTION_SAFE_AREA.verticalPadding;
-  const top = 40;
-  const bottom = stageHeight - top;
+  const inset = area.verticalPadding;
+  const top = area.top ?? 40;
+  const bottom = area.bottom ?? stageHeight - 40;
   const gap = 8;
   const occupied: Array<{ y: number; height: number }> = [];
   // Pin manually positioned captions first. Automatic captions avoid those
@@ -163,11 +180,12 @@ export function layoutSubtitleStack(
   const ordered = [...captions].sort((a, b) => Number(b.anchorY !== undefined) - Number(a.anchorY !== undefined));
   return ordered.map((caption) => {
     const style = subtitleStyleOrDefault(caption.style);
-    const layout = layoutSubtitleText(caption.text, style);
+    const layout = layoutSubtitleText(caption.text, style, area);
     const height = Math.min(bottom - top, Math.ceil(layout.lineCount * layout.fontSize * 1.25) + 2 * inset);
-    const preferred = caption.anchorY !== undefined ? Math.round(top + (bottom - top - height) * caption.anchorY) :
+    const preferredAnchor = caption.anchorY ?? defaultAnchorY;
+    const preferred = preferredAnchor !== undefined ? Math.round(top + (bottom - top - height) * preferredAnchor) :
       style.position === 'top' ? top :
-      style.position === 'center' ? Math.round((stageHeight - height) / 2) : bottom - height;
+      style.position === 'center' ? Math.round((top + bottom - height) / 2) : bottom - height;
     const starts = [preferred, top, bottom - height, ...occupied.flatMap((entry) =>
       [entry.y - height - gap, entry.y + entry.height + gap])];
     starts.sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred) || a - b);
@@ -187,7 +205,7 @@ export function layoutSubtitleStack(
 
 export function subtitleStackNeedsRoom(
   captions: readonly import('./dialogue-subtitle').ActiveSubtitleCaption[],
-  stageHeight: number,
+  stageHeight: number, area?: CaptionArea, defaultAnchorY?: number,
 ): boolean {
-  return captions.length > 1 && layoutSubtitleStack(captions, stageHeight).some(({ overcrowded }) => overcrowded);
+  return captions.length > 1 && layoutSubtitleStack(captions, stageHeight, area, defaultAnchorY).some(({ overcrowded }) => overcrowded);
 }

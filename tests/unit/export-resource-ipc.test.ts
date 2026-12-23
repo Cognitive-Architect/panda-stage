@@ -49,6 +49,15 @@ it('controls the same idle job from both clients and rejects stale, untrusted or
     const request = { operation: 'idle', context };
     await expect(invoke(event, { ...request, action: { kind: 'schedule', scope: { kind: 'project' } } }))
       .resolves.toMatchObject({ kind: 'idle', data: { phase: 'waiting' } });
+    const foreground = { operation: 'foreground', context: {
+      projectRoot: context.projectRoot, projectId: context.projectId, openInstanceId: context.openInstanceId,
+    }, active: true };
+    await expect(invoke({ sender: { id: 7 } } as IpcMainInvokeEvent, foreground)).rejects.toThrow();
+    await expect(invoke(event, { ...foreground, active: 'yes' })).rejects.toThrow();
+    await expect(invoke(event, { ...foreground, context: { ...foreground.context, openInstanceId: 6 } }))
+      .resolves.toEqual({ kind: 'error', problem: 'STALE' });
+    await expect(invoke(event, foreground)).resolves.toEqual({ kind: 'foreground', accepted: true });
+    await expect(invoke(event, { ...foreground, active: false })).resolves.toEqual({ kind: 'foreground', accepted: true });
     expect(idle.command(target, { kind: 'pause' }).phase).toBe('paused');
     await expect(invoke(event, { ...request, action: { kind: 'status' } })).resolves.toMatchObject({ data: { phase: 'paused' } });
     idle.clearing('D:/another', project.id, false);

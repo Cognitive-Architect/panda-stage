@@ -156,7 +156,7 @@ export function RightWorkspace({
           </div>
         ) : null}
         {activeActivity === 'properties' ? (
-          <RightInspector onClose={closeSurface} editingSuspended={!panelVisible || !dialogueAuditionEnabled} />
+          <RightInspector onClose={closeSurface} autoCameraEnabled={autoCameraEnabled} editingSuspended={!panelVisible || !dialogueAuditionEnabled} />
         ) : activeActivity === 'tools' ? (
           <ProjectToolsDrawer onClose={closeSurface} />
         ) : null}

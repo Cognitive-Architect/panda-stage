@@ -1,4 +1,5 @@
 import type { MessageBoxOptions, MessageBoxReturnValue } from 'electron';
+import type { NativeCloseSyncRequest } from '../../shared/native-close-sync';
 import type { UnsavedCloseController } from '../services/UnsavedCloseController';
 import type { RendererCloseSyncResult } from './renderer-close-synchronizer';
 
@@ -13,7 +14,7 @@ export interface UnsavedCloseGuardDependencies {
   closeWindow: () => void;
   quitApplication: () => void;
   forceQuitApplication?: () => void;
-  synchronizeRenderer: () => Promise<RendererCloseSyncResult>;
+  synchronizeRenderer: (recheckOf?: string, saved?: NativeCloseSyncRequest['saved']) => Promise<RendererCloseSyncResult>;
   confirmPendingWork?: (intent: CloseIntent) => Promise<boolean>;
   reportRendererSyncFailure?: (
     error: string,
@@ -112,12 +113,18 @@ export class UnsavedCloseGuard {
       await this.handleRendererSyncFailure(synchronized.error, intent);
       return;
     }
-    if (!this.dependencies.controller.hasDirtyProject()) {
-      this.approveClose(intent);
-      return;
+    try {
+      let lastRequestId = synchronized.requestId;
+      const outcome = await this.dependencies.controller.requestClose(async saved => {
+        const latest = await (saved ? this.dependencies.synchronizeRenderer(lastRequestId, saved)
+          : this.dependencies.synchronizeRenderer(lastRequestId));
+        if (!latest.ok) throw new Error(latest.error);
+        lastRequestId = latest.requestId;
+      });
+      if (outcome === 'allow-close') this.approveClose(intent);
+    } catch (error) {
+      await this.handleRendererSyncFailure(error instanceof Error ? error.message : String(error), intent);
     }
-    const outcome = await this.dependencies.controller.requestClose();
-    if (outcome === 'allow-close') this.approveClose(intent);
   }
 
   private async handleRendererSyncFailure(

@@ -2,7 +2,7 @@ import { useContext, useState } from 'react';
 import type { EditorialSequence } from '../../../domain/models/editorialSequence';
 import type { SceneAngle, SceneCutRequest } from '../../../domain/models/editorialCameraCut';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
-import { cameraCutRelativeToSound, editorialCameraSoundReferences } from '../../../domain/selectors/editorialCameraSoundReferences';
+import { cameraCutRelativeToSound, cameraSoundReferenceKey, editorialCameraSoundReferences } from '../../../domain/selectors/editorialCameraSoundReferences';
 import { editSceneCut, loadSceneCutComparison, planSceneCuts, reanchorSceneCutToSound, SCENE_ANGLE_LABELS } from '../../../domain/services/EditorialCameraCutService';
 import { resolveTimelineFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -35,7 +35,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
       { width: model.width, height: model.height, fit: 'contain', ...(editSavedVersion && { sceneCutEdits: 'saved-version' as const }), startTimeMs: fromMs === undefined ? item.startMs : Math.max(item.startMs, Math.round(fromMs - 550)) })) throw new Error('不能打开正式试剪预览，请先关闭其他预览。');
   };
   const soundReferences = chosen ? editorialCameraSoundReferences(project, sequence.id, occurrenceId) : [];
-  const selectedSound = (reaction || hand || prop) ? soundReferences.find(row => String(row.atMs) === soundReference) : undefined;
+  const selectedSound = (reaction || hand || prop) ? soundReferences.find(row => cameraSoundReferenceKey(row) === soundReference) : undefined;
   const start = () => guard(() => {
     if (!chosen?.occurrence) return;
     const angles: SceneCutRequest['angles'] = [{ angle: 'wide', takeId: chosen.occurrence.takeId },
@@ -53,7 +53,9 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
     const note = selectedSound ? Math.max(chosen.sourceInMs, Math.min(chosen.sourceOutMs - 1, Math.round(selectedSound.sourceTimeMs)))
       : cut(.5, 'wide')[0]?.sourceTimeMs;
     const soundNotes = note === undefined ? undefined : [{ kind: sound, sourceTimeMs: note,
-      note: sound === 'sound-first' ? '只延后画面，声音按原版先入' : sound === 'picture-first' ? '先给画面，录音时钟照旧' : '原录音与对白时钟不动' }];
+      note: selectedSound?.edge === 'end' && sound !== 'hold'
+        ? (sound === 'sound-first' ? '画面晚于录音出点，保留原声' : '画面早于录音出点，保留尾音')
+        : sound === 'sound-first' ? '只延后画面，声音按原版先入' : sound === 'picture-first' ? '先给画面，录音时钟照旧' : '原录音与对白时钟不动' }];
     const candidate = planSceneCuts(project, { sourceSequenceId: sequence.id, occurrenceId, name: sequence.name.slice(0, 90), angles,
       variants: [{ mood: 'comedy', firstAngle: 'wide', cuts: reaction ? cut(.66, 'reaction') : [], soundNotes },
         { mood: 'suspense', firstAngle: 'wide', cuts: prop ? cut(.75, 'prop') : hand ? cut(.75, 'hand') : [], soundNotes },
@@ -70,7 +72,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
   const current = comparison?.variants.find(row => row.id === sequence.id);
   const savedSounds = comparison && current?.cuts.length
     ? editorialCameraSoundReferences(project, comparison.sourceSequenceId, comparison.occurrenceId) : [];
-  const savedSound = savedSounds.find(row => String(row.atMs) === soundReference);
+  const savedSound = savedSounds.find(row => cameraSoundReferenceKey(row) === soundReference);
   const pendingReanchor = reanchor?.source === snapshot && reanchor.sequenceId === sequence.id ? reanchor : undefined;
   const activelyEdited = !!sequence.cameraCut && project.shotTakes?.find(row => row.shotId === sequence.cameraCut?.shotId)?.activeId === sequence.cameraCut?.takeId;
   const candidate = plan?.source === snapshot ? plan.candidate : undefined;
@@ -90,12 +92,12 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
             <label>原声音参照<select value={soundReference} onChange={event => {
               setSoundReference(event.target.value); setReanchor(undefined);
             }}>
-              <option value="">选择原音频入点</option>
-              {savedSounds.map(item => <option key={item.atMs} value={item.atMs}>{item.label} · {item.atMs} ms</option>)}
+              <option value="">选择原音频入点或出点</option>
+              {savedSounds.map(item => <option key={cameraSoundReferenceKey(item)} value={cameraSoundReferenceKey(item)}>{item.label} · {item.atMs} ms</option>)}
             </select></label>
             <label>声画先后<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setReanchor(undefined); }}>
-              <option value="hold">就近对齐画格</option><option value="sound-first">先声后画</option>
-              <option value="picture-first">先画后声</option>
+              <option value="hold">就近对齐画格</option><option value="sound-first">{savedSound?.edge === 'end' ? '画面晚于出点' : '先声后画'}</option>
+              <option value="picture-first">{savedSound?.edge === 'end' ? '画面早于出点' : '先画后声'}</option>
             </select></label>
           </fieldset>}
           {current?.cuts.map(row => <div key={row.sourceTimeMs}><label>{SCENE_ANGLE_LABELS[row.angle]} · 回调剪辑点（ms）
@@ -112,7 +114,7 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
               onClick={() => guard(() => {
                 setReanchor(undefined);
                 const retimed = reanchorSceneCutToSound(project, { sequenceId: sequence.id, occurrenceId: comparison.occurrenceId,
-                  cutSourceTimeMs: row.sourceTimeMs, soundAtMs: savedSound.atMs, intent: sound });
+                  cutSourceTimeMs: row.sourceTimeMs, soundAtMs: savedSound.atMs, soundId: savedSound.id, soundEdge: savedSound.edge, intent: sound });
                 preview(retimed.project, sequence.id, savedSound.atMs);
                 setReanchor({ source: snapshot, sequenceId: sequence.id, project: retimed.project });
               })}>按原声试听此切点</Button>}
@@ -142,11 +144,11 @@ export function EditorialCameraCutPanel({ snapshot, sequence, disabled }: { snap
             setSoundReference(event.target.value); setPlan(undefined);
           }}>
             <option value="">不绑定（默认画面切点）</option>
-            {soundReferences.map(item => <option key={item.atMs} value={item.atMs}>{item.label} · {item.atMs} ms</option>)}
+            {soundReferences.map(item => <option key={cameraSoundReferenceKey(item)} value={cameraSoundReferenceKey(item)}>{item.label} · {item.atMs} ms</option>)}
           </select></label>
-          <label>{selectedSound ? '围绕原音频入点调整画面' : '声画意图（仅记录）'}<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setPlan(undefined); }}>
-            <option value="hold">{selectedSound ? '就近对齐画格' : '保持原声时钟'}</option><option value="sound-first">{selectedSound ? '先声后画（画面约晚两输出帧）' : '备注：先声后画'}</option>
-            <option value="picture-first">{selectedSound ? '先画后声（画面约早两输出帧）' : '备注：先画后声'}</option>
+          <label>{selectedSound ? '围绕原音频起止调整画面' : '声画意图（仅记录）'}<select value={sound} onChange={event => { setSound(event.target.value as typeof sound); setPlan(undefined); }}>
+            <option value="hold">{selectedSound ? '就近对齐画格' : '保持原声时钟'}</option><option value="sound-first">{selectedSound ? (selectedSound.edge === 'end' ? '画面晚于出点（约两输出帧）' : '先声后画（画面约晚两输出帧）') : '备注：先声后画'}</option>
+            <option value="picture-first">{selectedSound ? (selectedSound.edge === 'end' ? '画面早于出点（约两输出帧）' : '先画后声（画面约早两输出帧）') : '备注：先画后声'}</option>
           </select></label>
           <Button variant="secondary" disabled={!actions} onClick={start}>
             {selectedSound ? '从声音参照前试听原声与切镜' : '按原钟试播三版'}

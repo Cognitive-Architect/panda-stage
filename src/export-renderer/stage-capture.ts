@@ -77,6 +77,7 @@ export function composeCapturedExportOutput(
     authorHeight: number;
     settings?: ExportRenderSettings;
     observationRegion?: ExportObservationRegion;
+    actorCrop?: ExportObservationRegion;
     directOutput?: DirectExportViewport;
     localizedObservationComposite?: boolean;
   },
@@ -88,6 +89,20 @@ export function composeCapturedExportOutput(
     throw new Error(`隐藏舞台尺寸错误：${source.width}x${source.height}，应为 ${expectedWidth}x${expectedHeight}。`);
   }
   if (directOutput) return source;
+  const actorCrop = config.actorCrop;
+  if (actorCrop) {
+    if (!observationRegionFits(actorCrop, source.width, source.height)) throw new Error('ACTOR_CROP_NONEMPTY');
+    // Only remove transparent pixels. Never silently trim a hand, effect or caption.
+    const ctx = source.getContext('2d');
+    if (!ctx) throw new Error('ACTOR_CROP_NONEMPTY');
+    const bands = [[0, 0, source.width, actorCrop.y], [0, actorCrop.y + actorCrop.height, source.width, source.height - actorCrop.y - actorCrop.height],
+      [0, actorCrop.y, actorCrop.x, actorCrop.height], [actorCrop.x + actorCrop.width, actorCrop.y, source.width - actorCrop.x - actorCrop.width, actorCrop.height]];
+    for (const [x, y, w, h] of bands) if (w! > 0 && h! > 0) {
+      const pixels = ctx.getImageData(x!, y!, w!, h!).data;
+      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 0) throw new Error('ACTOR_CROP_NONEMPTY');
+    }
+    return surfaces.crop(source, actorCrop);
+  }
   const width = settings?.width ?? authorWidth;
   const height = settings?.height ?? authorHeight;
   if (observationRegion && config.localizedObservationComposite && settings && 'fit' in settings) {

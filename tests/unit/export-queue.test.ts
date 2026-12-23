@@ -66,6 +66,7 @@ function queueHarness() {
       preparation.set(id, new Promise(resolve => { finish = resolve; }));
       return () => { preparation.delete(id); finish(); };
     },
+    accept: (input: FrozenExportInput, profile: string) => queue.accept(input, undefined, undefined, profile),
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
     action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
@@ -208,6 +209,29 @@ it('keeps distinct picture reuse, mux and fallback measurements in the reopened 
   expect((await q.page()).items[0]?.stats).not.toHaveProperty('frameWork');
 });
 
+it('persists actual segment recovery reasons through the formal queue receipt after reopening', async () => {
+  const q = queueHarness(), request = order();
+  await q.reopen();
+  const segmentRecoveryRanges = [
+    { shotId: 'a', shotName: '开场', fromFrame: 0, endFrameExclusive: 12, outcome: 'encoded' as const, reason: 'checkpoint-unavailable' as const },
+    { shotId: 'b', shotName: '中景', fromFrame: 12, endFrameExclusive: 60, outcome: 'reused' as const, source: 'retained' as const },
+    { shotId: 'c', shotName: '结尾', fromFrame: 60, endFrameExclusive: 72, outcome: 'encoded' as const, reason: 'no-indexed-match' as const },
+  ];
+  q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames: 24, discardedCaptures: 0, visualReuseFrames: 0,
+    checkpointFrames: 0, encodedReuseFrames: 48, encodedSegmentsReused: 2, repeatedSegmentFrames: 0,
+    encoderInputFrames: 24, encoderInputBytes: 1024, route: 'segments', avMux: 'performed', checkpoint: 'track-only', fallbacks: [],
+    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges });
+  await q.submit(request);
+  await tick();
+  q.finish();
+  await tick();
+  await q.reopen();
+  expect((await q.page()).items[0]).toMatchObject({ state: 'completed', stats: {
+    encodedReuseFrames: 48, encoderInputFrames: 24,
+    segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges,
+  } });
+});
+
 function seriesOrder(batchId: string, priority: number): QueueSubmission {
   const job = order();
   return { ...job, series: {
@@ -289,4 +313,31 @@ it('keeps a pending urgent reservation across restart behind the ordinary resume
   expect(q.started).toEqual([urgent.jobId, urgent.jobId, normal.jobId]);
   q.finish(); await tick();
   expect((await q.page()).counts).toEqual({ cancelled: 1, completed: 2 });
+});
+
+
+it('queues original horizontal and a separate portrait from the same frozen revision, and refuses a dressed or extra-media profile', async () => {
+  const q = queueHarness(), sequenceId = randomUUID(), profileId = randomUUID(), jobId = randomUUID();
+  const scope = { kind: 'sequence' as const, sequenceId, selectedRange: false };
+  const portrait = { id: profileId, name: '竖版', width: 1080, height: 1920, fit: 'cover', cropPosition: .2, subtitleFit: 'viewport' };
+  const project = { ...q.snapshot.project, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '原剪辑', presentations: [portrait] }] };
+  const input = { candidate: { ...q.snapshot, project, snapshotId: randomUUID(), attemptId: jobId, dirtyAtCapture: true,
+    projectRoot: 'D:/episodes', scope, capturedAt: new Date().toISOString(),
+    outputIntent: { targetPath: 'D:/episodes/new-horizontal.mp4' }, cameraMode: 'static', renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, format: 'mp4' } },
+    media: [] } as unknown as FrozenExportInput;
+  await q.action({ kind: 'pause' });
+  await expect(q.accept({ ...input, candidate: { ...input.candidate, presentationId: profileId } }, profileId)).rejects.toThrow('INVALID_FORMAT');
+  await expect(q.accept({ ...input, candidate: { ...input.candidate, outputIntent: { ...input.candidate.outputIntent, overwriteApproved: true } } }, profileId)).rejects.toThrow('OUTPUT_TARGET_CHANGED');
+  await q.accept(input, profileId);
+  expect(q.store.retain).toHaveBeenCalledTimes(1);
+  expect(q.store.freeze).toHaveBeenCalledTimes(1);
+  const [root, snap, request] = q.store.freeze.mock.calls[0]!;
+  expect(root).toBe('D:/episodes');
+  expect(snap.project).toBe(project);
+  expect(snap.revision).toBe(3);
+  expect(request).toMatchObject({ outputPath: expect.stringContaining('new-horizontal-竖版.mp4'),
+    target: { scope: { ...scope, profileId }, output: { width: 1080, height: 1920, fit: 'crop', cropPosition: .2, audio: true } } });
+  expect(request.target).not.toHaveProperty('overwrite');
+  expect((await q.page()).items).toHaveLength(2);
 });

@@ -3,6 +3,11 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { SeriesPerformanceSearchPanel } from '../../src/renderer/shell/SeriesPerformanceSearchPanel';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { CharacterService } from '../../src/domain';
+import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
+import { buildProject, IDS } from './domain/testProject';
+import type { ProjectResourceImportSelection } from '../../src/shared/project-resource-import-api';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -78,6 +83,110 @@ it('keeps search text while invalidating displayed and unfinished observations o
   } finally {
     await act(async () => root.unmount());
     container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('discards a prepared action when its receiver changes and submits only the newly confirmed character', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const service = new CharacterService();
+  const first = service.createAdaptiveParts(buildProject(), { name: '甲', parts: adaptivePartsFixture(IDS.assetChar) });
+  const project = service.createAdaptiveParts(first, { name: '乙', parts: adaptivePartsFixture(IDS.assetChar2) });
+  const [a, b] = project.characters.slice(-2);
+  if (a?.mode !== 'adaptive-parts' || b?.mode !== 'adaptive-parts') throw new Error('fixture');
+  const prepared = (receiver: typeof a) => ({
+    ok: true,
+    data: {
+      sourceToken: receiver.id,
+      selection: { kind: 'character-action', id: IDS.animation,
+        actionTarget: { characterId: receiver.id, partMap: { [a.parts[0]!.partId]: receiver.parts[0]!.partId } } } satisfies ProjectResourceImportSelection,
+      sourceEpisode: '原剧', sourceSkinName: '旧衣', sourceRange: { startMs: 100, endMs: 200 },
+      note: '仅借动作', shotId: IDS.shot, items: [{ supported: true }],
+    },
+  });
+  const found = { ok: true, data: { rows: [{
+    sourceEpisodeId: 'source', episodeLabel: '原剧', projectId: 'source-project', resourceRecordId: 'action',
+    purpose: '练习片段', reason: '理由', conditions: '室内', scope: 'series', status: 'verified',
+    source: { actorName: '演员', layerName: '角色图层', shotName: '旧镜', actionName: '走路',
+      startMs: 100, endMs: 200, identities: [], expressionEventCount: 0,
+      borrowOccurrence: { sourceEpisodeId: 'source', resourceRecordId: 'action', startMs: 100, endMs: 200 },
+    },
+  }], nextOffset: null, sourceOffset: 0, nextSourceOffset: null } };
+  const invoke = vi.fn();
+  const apply = vi.fn().mockResolvedValue({ ok: false, error: { code: 'PROJECT_RESOURCE_SELECTION_STALE', message: '来源许可已变化。' } });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: invoke }, projectResourceImport: { apply } });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const button = (label: string) => [...container.querySelectorAll('button')].find(row => row.textContent === label);
+  const click = (label: string) => act(async () => button(label)!.click());
+  const pick = (id: string) => act(async () => {
+    const node = container.querySelector('select')!;
+    node.value = id;
+    node.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const scope = '/receiver-test.pandastage';
+  editorProjectStore.open(scope, project);
+  const before = editorProjectStore.getSnapshot()!;
+  try {
+    await act(async () => root.render(createElement(SeriesPerformanceSearchPanel, {
+      editor: { projectRoot: scope, projectId: project.id, revision: before.revision, openInstanceId: editorProjectStore.getProjectInstanceId()!, episodeId: 'target' },
+      seriesId: 'series', episodeId: 'target', permissionEpoch: 0, onSourceInvalidated: vi.fn(),
+    })));
+    const field = container.querySelector('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '练习');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    invoke.mockResolvedValueOnce(found);
+    await act(async () => container.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })));
+    await pick(a.id);
+    invoke.mockResolvedValueOnce(prepared(a));
+    await click('仅借动作（保留现时衣服）');
+    expect(button('确认只借动作')).toBeDefined();
+    // A stale confirmation event in the same batch as the selection change
+    // must not reach the formal import seam either.
+    const oldConfirm=button('确认只借动作')!;
+    await act(async () => {
+      const node=container.querySelector('select')!;
+      node.value=b.id;
+      node.dispatchEvent(new Event('change', {bubbles:true}));
+      oldConfirm.click();
+    });
+    expect(button('确认只借动作')).toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    // A change delivered while the asynchronous preparation is pending
+    // cannot revive that earlier candidate, even if the old receiver is reselected.
+    await pick(a.id);
+    const outstanding = deferred<ReturnType<typeof prepared>>();
+    invoke.mockReturnValueOnce(outstanding.promise);
+    await click('仅借动作（保留现时衣服）');
+    await pick(b.id);
+    await pick(a.id);
+    await act(async () => outstanding.resolve(prepared(a)));
+    expect(button('确认只借动作')).toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+
+    await pick(b.id);
+    // Reject a response whose prepared action identifies a different receiver.
+    invoke.mockResolvedValueOnce(prepared(a));
+    await click('仅借动作（保留现时衣服）');
+    expect(button('确认只借动作')).toBeUndefined();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('接收角色已变化');
+
+    invoke.mockResolvedValueOnce(prepared(b));
+    await click('仅借动作（保留现时衣服）');
+    expect(invoke).toHaveBeenLastCalledWith(expect.objectContaining({ command: expect.objectContaining({ currentCharacterId: b.id }) }));
+    await click('确认只借动作');
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ sourceToken: b.id, resources: [prepared(b).data.selection] }));
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    editorProjectStore.clear();
     vi.unstubAllGlobals();
   }
 });

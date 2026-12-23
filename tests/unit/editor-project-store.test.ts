@@ -114,6 +114,21 @@ describe('EditorProjectStore', () => {
     });
   });
 
+  it('keeps a newer formal save as the Undo baseline after a delayed native close acknowledgement', () => {
+    const store = new EditorProjectStore();
+    const project = migrateProject(exampleProject);
+    store.open('a.pandastage', project);
+    const first = { ...project, name: 'First' }, second = { ...project, name: 'Second' };
+    store.updateProject(first);
+    store.updateProject(second);
+    store.markSaved(second, 2);
+    expect(store.markSaved(first, 1)).toBe('stale');
+    expect(store.getSnapshot()?.dirty).toBe(false);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()).toMatchObject({ project: first, dirty: true });
+    expect(store.getSavedProjectSnapshot()?.project).toEqual(second);
+  });
+
   it('rejects a save acknowledgement from a future revision', () => {
     const store = new EditorProjectStore();
     const project = migrateProject(exampleProject);

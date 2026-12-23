@@ -1923,13 +1923,17 @@ function resolveLayerVisualPartsBase(
     if (previous?.asset === asset && previous.zIndex === evaluated.zIndex) {
       return { ...previous.visual, ownerTransform: ownerTransform(evaluated) };
     }
+    const registration = source.artworkRegistration;
+    const angle = (registration?.rotationDeg ?? 0) * Math.PI / 180;
     const part: LayerVisualPart = {
       partId: `${layer.id}:single`,
       ownerLayerId: layer.id,
       slot: 'single',
       source: { kind: 'asset', assetId: asset.id },
       assetId: asset.id,
-      localRect: centeredRect(asset),
+      localRect: registration ? { x: 0, y: 0, width: asset.width, height: asset.height } : centeredRect(asset),
+      ...(registration && { imageTransform: { a: Math.cos(angle) * registration.scale, b: Math.sin(angle) * registration.scale,
+        c: -Math.sin(angle) * registration.scale, d: Math.cos(angle) * registration.scale, tx: registration.x, ty: registration.y } }),
       rotationDeg: 0,
       flipX: false,
       drawOrder: 0,

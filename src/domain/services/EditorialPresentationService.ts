@@ -9,11 +9,13 @@ import type { Shot } from '../models/shot';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { resolveCompositionDialogues } from '../composition-playback';
-import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle } from '../../shared/preview/dialogue-subtitle';
+import { buildDialogueSubtitleCues, resolveDialogueSubtitleStyle, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 import { compareSubtitleCuePriority, subtitleTextAtTime, type SubtitleCue } from '../../shared/preview/subtitle-engine';
 import { editorialCrosscutVoice } from '../selectors/editorialSpeech';
 import { editorialAudioInterval } from '../selectors/editorialAudio';
 import { mapProjectTime } from '../selectors/projectTime';
+import { visibleExportSourceRectangle } from '../../shared/export-output-profile';
+import { layoutSubtitleStack, layoutSubtitleText, presentationCaptionArea, subtitleStyleOrDefault } from '../../shared/preview/subtitle-layout';
 
 const parseStamp = (text: string) => {
   const match = /^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$/u.exec(text.trim());
@@ -188,6 +190,46 @@ export function sequenceSubtitleCaptions(project: Project, timeMs: number, side:
     text: subtitleTextAtTime(textClock, followsVoice ? timeMs : localTime(occurrenceId)), style }));
 }
 
+/**
+ * Sample caption boundaries on the actual delivered sequence clock. These
+ * estimates flag layout work; only the output preview proves the pixels.
+ */
+export function inspectPresentationCaptionLayout(project: Project, startMs = 0, endMs = editorialClock(project).durationMs) {
+  const sequence = editorialSequence(project);
+  const viewport = sequence?.subtitleViewport;
+  if (!sequence || !viewport) return undefined;
+  const area = presentationCaptionArea(project.width, project.height, viewport);
+  const cues = editorialSubtitles(project, sequence.id).filter(row => row.startMs < endMs && row.endMs > startMs);
+  const times = new Set(cues.flatMap(row => [Math.max(startMs, row.startMs), Math.min(endMs, row.endMs) - 1]));
+  for (const span of editorialClock(project).spans) if (span.startMs >= startMs && span.startMs < endMs) times.add(span.startMs);
+  const findings: { id: string; shotId: string; shotName: string; timeMs: number; text: string; style: ReturnType<typeof subtitleStyleOrDefault>; truncated: boolean; overlap: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const timeMs of [...times].sort((a, b) => a - b)) {
+    const frame = mapProjectTime(project, timeMs);
+    if (!frame.shot) continue;
+    for (const side of (frame.transition ? ['incoming', 'outgoing', 'overlay'] : ['incoming']) as ('incoming' | 'outgoing' | 'overlay')[]) {
+      const shot = side === 'outgoing' ? frame.transition!.outgoingShot : frame.shot;
+      const at = side === 'outgoing' ? frame.transition!.outgoingTimeMs : frame.shotLocalTimeMs;
+      const native = () => {
+        const owner = { ...shot, dialogues: resolveCompositionDialogues(project, shot) };
+        return resolveActiveSubtitleCaptions(project.subtitleStyles, buildDialogueSubtitleCues(owner.dialogues), at, owner, project.characters);
+      };
+      const captions = sequenceSubtitleCaptions(project, timeMs, side) ?? (side === 'overlay' ? [] : native());
+      const positioned = layoutSubtitleStack(captions, project.height, area, viewport.subtitleAnchorY);
+      for (const row of positioned) {
+        const style = subtitleStyleOrDefault(row.style);
+        const layout = layoutSubtitleText(row.text, style, area);
+        const truncated = layout.truncated || layout.lineCount * layout.fontSize * 1.25 > row.height - area.verticalPadding * 2 + .001;
+        const key = [row.id, shot.id, truncated, row.overcrowded, style.fontFamily].join('/');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        findings.push({ id: row.id, shotId: shot.id, shotName: shot.name, timeMs, text: row.text, style, truncated, overlap: row.overcrowded });
+      }
+    }
+  }
+  return { count: cues.length, findings };
+}
+
 export function saveSequenceSubtitles(project: Project, sequenceId: string, value: EditorialSubtitle[]) {
   const sequence = editorialSequence(project, sequenceId);
   if (!sequence) throw new Error('找不到字幕所属的作品序列。');
@@ -214,18 +256,20 @@ export function projectEditorialPresentation(project: Project, sequenceId: strin
   const occurrences = [...(intro ? [occurrence(intro, 'intro')] : []), ...sequence.occurrences,
     ...(outro ? [occurrence(outro, 'outro')] : [])];
   const shifted = (n: number) => n + shift;
-  const contentCues = sequence.subtitleCues ?? (profile.subtitleAnchorY !== undefined ? editorialSubtitles(view, sequenceId) : undefined);
+  const contentCues = sequence.subtitleCues ?? (profile.subtitleFit !== 'viewport' && profile.subtitleAnchorY !== undefined ? editorialSubtitles(view, sequenceId) : undefined);
   const subtitleCues = contentCues?.map(row => ({ ...row, startMs: shifted(row.startMs), endMs: shifted(row.endMs),
-    anchorY: profile.subtitleAnchorY ?? row.anchorY }));
+    anchorY: profile.subtitleFit === 'viewport' ? row.anchorY : profile.subtitleAnchorY ?? row.anchorY }));
   if (subtitleCues) {
     const creditCues = (shot: Shot, offset: number, label: string) => resolveCompositionDialogues(view, shot).filter(line => !line.subtitleHidden)
       .map(line => ({ id: occurrenceId(profile.id, [], label + line.id), text: line.text, styleId: line.subtitleStyleId,
         startMs: offset + (line.subtitleWindow?.startMs ?? line.startMs), endMs: offset + (line.subtitleWindow?.endMs ?? line.endMs),
-        anchorY: profile.subtitleAnchorY ?? line.subtitleAnchorY }));
+        anchorY: profile.subtitleFit === 'viewport' ? line.subtitleAnchorY : profile.subtitleAnchorY ?? line.subtitleAnchorY }));
     if (intro) subtitleCues.unshift(...creditCues(intro, 0, 'intro-'));
     if (outro) subtitleCues.push(...creditCues(outro, shift + editorialClock(view).durationMs, 'outro-'));
   }
   const nextSequence: EditorialSequence = { ...sequence, occurrences, ...(subtitleCues ? { subtitleCues } : {}),
+    ...(profile.hideSubtitles ? { subtitleCues: [] } : {}),
+    ...(profile.subtitleFit === 'viewport' ? { subtitleViewport: { width: profile.width, height: profile.height, fit: profile.fit, cropPosition: profile.cropPosition, subtitleAnchorY: profile.subtitleAnchorY } } : {}),
     range: sequence.range ? { startMs: shifted(sequence.range.startMs), endMs: shifted(sequence.range.endMs) } : undefined,
     markers: sequence.markers?.map(marker => ({ ...marker, timeMs: shifted(marker.timeMs) })),
     audioMix: sequence.audioMix ? { ...sequence.audioMix, clips: sequence.audioMix.clips?.map(row => ({ ...row,
@@ -235,8 +279,9 @@ export function projectEditorialPresentation(project: Project, sequenceId: strin
   };
   const ids = new Set(occurrences.map(row => row.shotId));
   const watermark = profile.watermark && project.assets.find(item => item.id === profile.watermark?.assetId && item.kind === 'image');
-  const coverageWidth = profile.fit === 'cover' ? Math.min(project.width, project.height * profile.width / profile.height) : project.width;
-  const coverageHeight = profile.fit === 'cover' ? Math.min(project.height, project.width * profile.height / profile.width) : project.height;
+  const viewport = visibleExportSourceRectangle(project.width, project.height, profile.width, profile.height,
+    profile.fit === 'cover' ? 'crop' : 'fit', profile.cropPosition);
+  const coverageWidth = viewport.right - viewport.left, coverageHeight = viewport.bottom - viewport.top;
   const paint = (shot: Shot): Shot => {
     if (!ids.has(shot.id)) return shot;
     const z = Math.max(0, ...shot.layers.map(layer => layer.zIndex));
@@ -252,8 +297,8 @@ export function projectEditorialPresentation(project: Project, sequenceId: strin
       const goalWidth = coverageWidth * profile.watermark.scale;
       const scale = Math.min(goalWidth / watermark.width, coverageHeight * 0.18 / watermark.height);
       additions.push(LayerSchema.parse({ id: occurrenceId(profile.id, [], shot.id + ':mark'), name: '交付水印',
-        source: { kind: 'asset', assetId: watermark.id }, anchor: 'center', x: (project.width + coverageWidth) / 2 - coverageWidth * 0.06 - watermark.width * scale / 2,
-        y: (project.height + coverageHeight) / 2 - coverageHeight * 0.06 - watermark.height * scale / 2, scaleX: scale, scaleY: scale,
+        source: { kind: 'asset', assetId: watermark.id }, anchor: 'center', x: viewport.right - coverageWidth * 0.06 - watermark.width * scale / 2,
+        y: viewport.bottom - coverageHeight * 0.06 - watermark.height * scale / 2, scaleX: scale, scaleY: scale,
         opacity: profile.watermark.opacity, zIndex: z + 2, locked: true, flipX: false, cameraSpace: 'screen',
       }));
     }

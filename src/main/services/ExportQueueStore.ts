@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { ProjectSchema } from '../../domain';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { deliveryPicture } from '../../shared/export-delivery';
-import { EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES, ExportPreparationCandidateSchema, type ExportPreparationCandidate } from '../../shared/export-preparation-types';
+import { EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES, ExportPreparationCandidateSchema, type ExportPreparationCandidate, type ExportPreparationIssue } from '../../shared/export-preparation-types';
 import { QueueIndexSchema, type QueueIndex, type QueueSubmission } from '../../shared/export-queue';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { NodeExportPreparationFileStore, frozenAssetPath, readFrozenAssetFile } from './ExportPreparationFileStore';
@@ -24,7 +24,7 @@ const manifestLimit = 128 * 1024 * 1024;
 const indexLimit = 8 * 1024 * 1024;
 const provenanceLimit = 16 * 1024 * 1024;
 type Protection = Pick<Electron.SafeStorage, 'encryptStringAsync' | 'decryptStringAsync'>;
-export class QueuePreparationError extends Error {}
+export class QueuePreparationError extends Error { constructor(message: string, readonly issue?: ExportPreparationIssue) { super(message); } }
 
 async function directory(folder: string) {
   const info = await lstat(folder);
@@ -189,15 +189,15 @@ export class ExportQueueStore {
       }, request.series?.audioStem ? path.join(this.root, 'audio-capture-' + request.jobId + '.mp4') : request.outputPath,
       !images && target.overwrite ? async () => true : undefined, true);
       if (selected.status !== 'selected') {
-        throw new QueuePreparationError(selected.status === 'blocked' ? selected.issue.code : 'SELECTION_CANCELLED');
+        throw new QueuePreparationError(selected.status === 'blocked' ? selected.issue.code : 'SELECTION_CANCELLED', selected.status === 'blocked' ? selected.issue : undefined);
       }
       signal.throwIfAborted();
       const prepared = await service.prepare({ ...context, selectionId: selected.selectionId, attemptId: request.jobId,
-        project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
+        project, revision, dirty, dialogueSilence, ...(target.composition ? { composition: target.composition } : {}), ...(request.actorDelivery ? { actorDelivery: request.actorDelivery } : {}), cameraMode: request.cameraMode ?? 'static', output: target.output ?? (target.composition ? undefined : DEFAULT_EXPORT_OUTPUT_CONFIGURATION),
             ...(images ? {} : { scope: target.scope, ...(target.gifLoop !== undefined && { gifLoop: target.gifLoop }) }) },
       { audioBus: request.series?.audioStem?.bus, mutedRoles: request.edition?.mutedRoles });
       if (prepared.status !== 'PREPARATION_READY') {
-        throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED');
+        throw new QueuePreparationError(prepared.status === 'BLOCK' ? prepared.issues[0]!.code : 'PREPARATION_CANCELLED', prepared.status === 'BLOCK' ? prepared.issues[0] : undefined);
       }
       signal.throwIfAborted();
       const { candidate } = prepared;

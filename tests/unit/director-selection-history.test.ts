@@ -297,3 +297,48 @@ it('fetches historical optional omissions only for the exact reviewed Shot and d
     expect(send.mock.calls.every(([command]) => ['list', 'detail'].includes(command.action.kind))).toBe(true);
   } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
 });
+
+it('distinguishes missing writes, omitted old actions and unreadable rows from an empty saved-history list', async () => {
+  const shotId = IDS.shot, project = buildProject();
+  editorProjectStore.open('/acts', project);
+  const revision = editorProjectStore.getSnapshot()!.revision;
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+  let recovered = false;
+  const send = vi.fn(async ({ action }: Command): Promise<DesktopAutomationResult> => {
+    if (action.kind === 'retry-saved') { expect(action.shotId).toBe(shotId); recovered = true; return { ok: true, data: {} }; }
+    if (action.kind !== 'list') throw new Error('Unexpected edit');
+    return { ok: true, data: { reviews: [{ status: 'unavailable', reviewId: crypto.randomUUID() }, {
+      status: 'recorded', reviewId: crypto.randomUUID(), title: '仍可取回', shotIds: [shotId],
+    }], historyIssues: [{ shotId, pending: recovered ? 0 : 1, omitted: 1 }] } };
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const host = document.createElement('div'), root = createRoot(host);
+  const click = async (label: string) => act(async () => {
+    [...host.querySelectorAll('button')].find(item => item.textContent === label)!.click();
+  });
+  try {
+    await act(async () => root.render(createElement(DirectorSelectionHistory, { session, revision, shotId,
+      receiptChecks: createDirectorReceiptChecks(session.instanceId), blocked: false })));
+    await click('已存动作');
+    expect(host.textContent).toContain('尚未写入');
+    expect(host.textContent).toContain('不能补存');
+    expect(host.textContent).toContain('无法读取');
+    expect(host.textContent).toContain('仍可取回');
+    expect(host.textContent).not.toContain('本页没有');
+    expect(host.textContent).toContain('工程已保存');
+    await act(async () => editorProjectStore.updateProject({
+      ...project, name: '继续编辑还未保存',
+    }, '继续编辑'));
+    const dirtySnapshot = editorProjectStore.getSnapshot()!;
+    expect(dirtySnapshot.dirty).toBe(true);
+    await act(async () => root.render(createElement(DirectorSelectionHistory, { session, revision: dirtySnapshot.revision, shotId,
+      receiptChecks: createDirectorReceiptChecks(session.instanceId), blocked: false })));
+    expect(host.textContent).toContain('上次工程保存成功，当前有未保存修改');
+    await click('重试补存动作');
+    expect(host.textContent).not.toContain('尚未写入');
+    expect(host.textContent).toContain('无法读取');
+    expect(editorProjectStore.getSnapshot()).toBe(dirtySnapshot);
+    expect(editorProjectStore.getSnapshot()!.dirty).toBe(true);
+  } finally { await act(async () => root.unmount()); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});

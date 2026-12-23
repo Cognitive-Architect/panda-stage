@@ -1,4 +1,9 @@
+import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
+import { PropGroupService } from '../../domain/services/PropGroupService';
+import { planCrowdReaction } from '../../domain/actions/crowd-reaction';
 import { reviewDialogueRecording } from './desktopAutomationRecordingReview';
+import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/scene/scriptLineRevision';
+import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
@@ -777,6 +782,21 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       editorProjectStore.editProject(() => project, '应用角色动作模板');
       return outcome(current.revision, { command: command.name, events });
     }
+    if (command.name === 'prop.group.create') {
+      const { project, ...receipt } = new PropGroupService().create(current.project, command.shotId, command.input);
+      editorProjectStore.updateProject(project, '铺设独立小道具组');
+      return outcome(current.revision, receipt);
+    }
+    if (command.name === 'prop.group.layout') {
+      const { project, ...receipt } = new PropGroupService().layout(current.project, command.shotId, command.groupId, command.input, command.timeMs);
+      editorProjectStore.updateProject(project, '重排普通小道具');
+      return outcome(current.revision, receipt);
+    }
+    if (command.name === 'prop.group.member') {
+      const project = new PropGroupService().switchMember(current.project, command.shotId, command.groupId, command.memberId, command.timeMs, command.action);
+      editorProjectStore.updateProject(project, command.action === 'independent' ? '单独编辑道具' : '道具归组');
+      return outcome(current.revision, { groupId: command.groupId, memberId: command.memberId, action: command.action });
+    }
     if (command.name === 'prop.handoff.catch.plan' || command.name === 'prop.handoff.catch.apply') {
       const { project, ...receipt } = planAuthoredPropCatch(current.project, command.shotId, command.input);
       if (command.name === 'prop.handoff.catch.plan') {
@@ -900,6 +920,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'dialogue.voice.splice.plan') {
       const plan = planDialogueVoiceSplice(current.project, { ...command.selection, shotId: command.shotId, dialogueId: command.dialogueId });
       return outcome(current.revision, describeDialogueVoiceSplice(plan));
+    }
+    if (command.name === 'dialogue.script-line.voice.plan') return outcome(current.revision, describeScriptLineVoiceRevision(planScriptLineVoiceRevision(current.project, command)));
+    if (command.name === 'dialogue.script-line.voice.preview' || command.name === 'dialogue.script-line.voice.apply')
+      return fail('UNAVAILABLE', '单句换录需要正式桌面录音分析和校验。');
+    if (command.name === 'dialogue.script-line.plan' || command.name === 'dialogue.script-line.apply') {
+      const plan = planScriptLineRevision(current.project, command);
+      if (command.name === 'dialogue.script-line.plan') return outcome(current.revision, plan.impact);
+      if (plan.impact.currentText !== command.expectedCurrentText) return fail('REVISION_CONFLICT', '当前对白已改变，请重新预览改稿影响。');
+      editorProjectStore.updateProject(applyScriptLineRevision(current.project, plan), '采纳单句改稿文字');
+      return outcome(current.revision, plan.impact);
     }
     if (command.name === 'dialogue.recording-review') {
       editorProjectStore.assertAssetNotDeleting(command.recordingAssetId);
@@ -1158,6 +1188,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const next = action.kind === 'save' ? saveEditorialSequence(project, action.sequence)
         : action.kind === 'select' ? switchEditorialSequence(project, action.sequenceId)
         : action.kind === 'rebind' ? rebindEditorialOccurrence(project, action.sequenceId, action.occurrenceId, action.shotId)
+        : action.kind === 'separate-artwork-occurrence' ? separateArtworkOccurrence(project, action.sequenceId, action.occurrenceId)
         : replaceEditorialOccurrences(project, action.sequenceId, action.occurrences);
       const preservedVoice = action.kind === 'occurrences' && action.preserveVoice
         ? assertEditorialVoicePreserved(project, next, action.sequenceId, action.preserveVoice) : undefined;
@@ -1167,7 +1198,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         if (refusal) return refusal;
       }
       editorProjectStore.editProject(() => next, '编辑作品序列');
-      return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }) });
+      return outcome(current.revision, { activeId: next.activeEditorialSequenceId, ...(preservedVoice && { preservedVoice }), ...(action.kind === 'separate-artwork-occurrence' && {
+        shotId: next.editorialSequences?.find(row => row.id === action.sequenceId)?.occurrences.find(row => row.id === action.occurrenceId)?.shotId }) });
     }
     if (command.name === 'storyboard') {
       const { action } = command;
@@ -1942,6 +1974,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return { project: next, value: report };
       }, '提取可复用多人表演');
       return outcome(current.revision, { command: command.name, ...result.value });
+    }
+    if (command.name === 'crowd.reaction.plan' || command.name === 'crowd.reaction.apply') {
+      const result = planCrowdReaction(current.project, command.shotId, command.edit);
+      if (command.name === 'crowd.reaction.apply') editorProjectStore.editProject(() => result.project, '群演编排');
+      return outcome(current.revision, { command: command.name, ...result.receipt });
     }
     if (command.name === 'recipe.ensemble.rhythm.plan') {
       return outcome(current.revision, { command: command.name,

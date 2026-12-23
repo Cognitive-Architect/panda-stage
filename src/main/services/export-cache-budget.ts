@@ -6,10 +6,11 @@ import {
 } from '../../shared/export-cache';
 import { ENCODED_TRACK_BYTES, EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { checkpointFileName } from './export-frame-checkpoint';
+import { MAX_EXPORT_SEGMENT_COUNT } from '../../shared/export-production-check';
 
 /** Two-second closed segments, with room for a ten-minute film and cuts
  * that fall between regular boundaries. Only derived files use these slots. */
-export const MAX_EXPORT_SEGMENTS = 384;
+export const MAX_EXPORT_SEGMENTS = MAX_EXPORT_SEGMENT_COUNT;
 export const SEGMENT_CACHE_BYTES = 2 * 1024 * 1024;
 
 const MiB = 1024 * 1024;

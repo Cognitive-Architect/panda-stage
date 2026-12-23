@@ -1,3 +1,4 @@
+import { formatProjectSaveFeedback, saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EventEmitter } from 'node:events';
@@ -6,6 +7,7 @@ import type { BrowserWindow, IpcMain } from 'electron';
 import { vi } from 'vitest';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { confirmSavedPerformanceIssues, UnsavedCloseController } from '../../src/main/services/UnsavedCloseController';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -482,4 +484,314 @@ it('finds the exact confirmed rehearsal after the client drops and distinguishes
     editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('keeps committed history failures scoped, retries the missing action only, and exposes unreadable rows without hiding good records', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-failure-'));
+  try {
+    const root = path.join(folder, 'original.pandastage');
+    const copy = path.join(folder, 'copy.pandastage');
+    await mkdir(root); await mkdir(copy);
+    const before = buildProject();
+    const next = structuredClone(before);
+    next.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 33;
+    const writer = createDirectorReviewStore(folder);
+    expect(await writer.recordSavedPerformances(path.join(folder, 'not-a-project'), before, next, 999))
+      .toEqual([{ shotId: IDS.shot, pending: 0, omitted: 1 }]);
+    let saveTime = 1000;
+    let enteredHistory!: () => void, releaseHistory!: () => void;
+    const historyEntered = new Promise<void>(resolve => { enteredHistory = resolve; });
+    const historyReleased = new Promise<void>(resolve => { releaseHistory = resolve; });
+    const projects = new ProjectService({ onProjectSaved: async (target, saved, _revision, context) => {
+      if (saveTime === 2000) { enteredHistory(); await historyReleased; }
+      return context?.previous && writer.recordSavedPerformances(target, context.previous, saved, saveTime);
+    } });
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
+    expect((await projects.save(root, next)).savedPerformanceIssues).toBeUndefined();
+    const base = path.join(folder, 'director-review', (await readdir(path.join(folder, 'director-review')))[0]!);
+    const oldFile = path.join(base, (await readdir(base))[0]!);
+    const later = structuredClone(next);
+    later.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 25;
+    // Block only the new history write while the project itself can still save.
+    const moved = `${base}-backup`;
+    const { rename } = await import('node:fs/promises');
+    await rename(base, moved); await writeFile(base, 'blocked');
+    saveTime = 2000;
+    // Delay only the post-commit history write: revision 1 is already on disk
+    // while the editor can still continue editing revision 2.
+    const renderer = new EditorProjectStore();
+    renderer.open(root, next);
+    renderer.updateProject(later);
+    const saving = saveCurrentProject({ save: async request => ({ ok: true,
+      value: await projects.save(request.projectRoot, request.project, request.revision) }) }, renderer);
+    await historyEntered;
+    const newest = structuredClone(later);
+    newest.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.y += 17;
+    renderer.updateProject(newest);
+    releaseHistory();
+    const saved = await saving;
+    expect(saved).toMatchObject({ ok: true, savedRevision: 1, acknowledgement: 'stale',
+      value: { savedPerformanceIssues: [{ shotId: IDS.shot, pending: 1, omitted: 0 }] } });
+    if (!saved.ok) throw new Error('Expected committed disk save and failed history write.');
+    const feedback = formatProjectSaveFeedback(saved, renderer.getSnapshot());
+    expect(feedback).toContain('已保存修订 1');
+    expect(feedback).toContain('修订 2 仍有未保存更改');
+    expect(feedback).toContain(later.shots[0]!.name + '（1 项待补存）');
+    expect(renderer.getSnapshot()).toMatchObject({ dirty: true, revision: 2, project: newest });
+    expect(renderer.getSavedProjectSnapshot()?.project).toEqual(saved.value.project);
+    expect((await projects.open(root)).project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x).toBe(558);
+    expect((await writer.list(before.id, copy, undefined, 20, IDS.shot)).historyIssues).toEqual([]);
+    expect(await writer.list(before.id, root, undefined, 20, IDS.shot)).toMatchObject({
+      reviews: [], historyReadUnavailable: true, historyIssues: [{ shotId: IDS.shot, pending: 1, omitted: 0 }],
+    });
+    await unlink(base); await rename(moved, base);
+    // The next formal save succeeds without any newly failed history, but the
+    // old receipt must still be offered by the actual native close helper.
+    saveTime = 3000;
+    const subsequent = await projects.save(root, newest);
+    expect(subsequent.savedPerformanceIssues).toBeUndefined();
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, root, shotId));
+    await cp(root, copy, { recursive: true });
+    const copied = await projects.open(copy);
+    expect(copied.project.id).toBe(before.id);
+    const retryCopy = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, copy, shotId));
+    await confirmSavedPerformanceIssues(copied, prompt, retryCopy,
+      () => writer.readSavedPerformanceIssues(before.id, copy));
+    expect(prompt).not.toHaveBeenCalled();
+    expect(retryCopy).not.toHaveBeenCalled();
+    await confirmSavedPerformanceIssues(subsequent, prompt, retry,
+      () => writer.readSavedPerformanceIssues(before.id, root));
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      buttons: ['重试补存', '继续', '取消'], detail: expect.stringContaining(later.shots[0]!.name + '（1 项）'),
+    }));
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual([]);
+    const savedPage = await writer.list(before.id, root, undefined, 20, IDS.shot);
+    expect(savedPage.reviews.map(item => item.status === 'recorded' && item.savedPerformance?.savedAt)).toEqual([3000, 2000, 1000]);
+    await writeFile(oldFile, 'broken record');
+    const reopened = createDirectorReviewStore(folder);
+    const page = await reopened.list(before.id, root, undefined, 20, IDS.shot);
+    expect(page.reviews.map(item => item.status)).toEqual(['recorded', 'recorded', 'unavailable']);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('warns on clean exit with an offline original directory and retries the original physical owner exactly once', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-offline-'));
+  try {
+    const root = path.join(folder, 'original.pandastage'), absent = path.join(folder, 'offline.pandastage');
+    const copy = path.join(folder, 'copy.pandastage'), alias = path.join(folder, 'editor-alias');
+    const { rename, symlink } = await import('node:fs/promises');
+    await mkdir(root);
+    await symlink(root, alias, 'junction');
+    const before = buildProject(), next = structuredClone(before);
+    next.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 33;
+    const writer = createDirectorReviewStore(folder);
+    const projects = new ProjectService({ onProjectSaved: (target, saved, _revision, context) =>
+      context?.previous && writer.recordSavedPerformances(target, context.previous, saved, 1000, alias) });
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
+    // Prevent just the history write, not project.json.
+    await writeFile(path.join(folder, 'director-review'), 'blocked');
+    expect((await projects.save(root, next)).savedPerformanceIssues).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    await unlink(path.join(folder, 'director-review'));
+    const saved = await projects.save(root, next);
+    expect(saved.savedPerformanceIssues).toBeUndefined();
+    await cp(root, copy, { recursive: true });
+    await rename(root, absent);
+    const pending = [{ shotId: IDS.shot, pending: 1, omitted: 0, directoryUnavailable: true }];
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual(pending);
+    expect(await writer.readSavedPerformanceIssues(before.id, alias)).toEqual(pending);
+    expect(await writer.readSavedPerformanceIssues(before.id, copy)).toEqual([]);
+    const prompt = vi.fn(async () => ({ response: 1 }));
+    const retry = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, alias, shotId));
+    const controller = new UnsavedCloseController({ getDirtyProject: () => null, prompt: vi.fn(), save: vi.fn(), discard: vi.fn(),
+      reportDiscardFailure: vi.fn(), reportSaveFailure: vi.fn(),
+      confirmHistoryBeforeExit: () => confirmSavedPerformanceIssues({ ...saved, projectRoot: alias }, prompt, retry,
+        () => writer.readSavedPerformanceIssues(before.id, alias), false) });
+    expect(await controller.requestClose()).toBe('allow-close');
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      buttons: ['重试补存', '继续', '取消'], detail: expect.stringContaining('目录暂时无法核对'),
+    }));
+    expect(retry).not.toHaveBeenCalled();
+    expect(await writer.retrySavedPerformances(before.id, copy, IDS.shot)).toEqual([]);
+    // A same-ID physical replacement at the old path must not absorb a pending delta.
+    await rename(copy, root);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(pending);
+    expect(await writer.retrySavedPerformances(before.id, alias, IDS.shot)).toEqual(pending);
+    expect(await readdir(root)).toEqual(['project.json']);
+    await rename(root, copy);
+    await rename(absent, root);
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    prompt.mockClear(); prompt.mockResolvedValue({ response: 0 });
+    expect(await controller.requestClose()).toBe('allow-close');
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual([]);
+    expect((await writer.list(before.id, root, undefined, 20, IDS.shot)).reviews).toHaveLength(1);
+    expect((await writer.list(before.id, copy, undefined, 20, IDS.shot)).reviews).toHaveLength(0);
+    expect((await projects.openReadOnly(root)).project).toEqual(next);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('recovers each verified physical owner independently after both same-ID directories accumulate pending history', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-two-pending-'));
+  try {
+    const root = path.join(folder, 'original.pandastage');
+    const original = path.join(folder, 'offline-original.pandastage');
+    const copy = path.join(folder, 'copy.pandastage');
+    const { rename } = await import('node:fs/promises');
+    await mkdir(root);
+    const before = buildProject(), savedA = structuredClone(before), savedB = structuredClone(before);
+    savedA.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 33;
+    savedB.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 72;
+    const writer = createDirectorReviewStore(folder);
+    let savedAt = 1000;
+    const projects = new ProjectService({ onProjectSaved: (target, saved, _revision, context) =>
+      context?.previous && writer.recordSavedPerformances(target, context.previous, saved, savedAt) });
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
+    await cp(root, copy, { recursive: true });
+    const blockedHistory = path.join(folder, 'director-review');
+    // Both successful project saves fail only their history writes.
+    await writeFile(blockedHistory, 'blocked');
+    const pending = [{ shotId: IDS.shot, pending: 1, omitted: 0 }];
+    expect((await projects.save(root, savedA)).savedPerformanceIssues).toEqual(pending);
+    await rename(root, original);
+    await rename(copy, root);
+    savedAt = 2000;
+    expect((await projects.save(root, savedB)).savedPerformanceIssues).toEqual(pending);
+    await unlink(blockedHistory);
+
+    // With neither owner available, never guess between retained entries.
+    await rename(root, copy);
+    await expect(writer.readSavedPerformanceIssues(before.id, root)).rejects.toThrow('cannot be verified');
+    await expect(writer.retrySavedPerformances(before.id, root, IDS.shot)).rejects.toThrow('cannot be verified');
+    await expect(readdir(blockedHistory)).rejects.toMatchObject({ code: 'ENOENT' });
+    await rename(copy, root);
+
+    const recorded = async () => {
+      // A fresh read has no retained failures; inspect the durable receipt(s)
+      // independently of the in-session pending-owner lookup.
+      const reader = createDirectorReviewStore(folder);
+      const page = await reader.list(before.id, root, undefined, 20, IDS.shot);
+      return Promise.all(page.reviews.map(row => reader.get(before.id, root, row.reviewId)));
+    };
+    const unavailable = [{ ...pending[0], directoryUnavailable: true }];
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual(unavailable);
+    // Retrying B from the native close history prompt settles only B. The
+    // second prompt must still warn about A before closing the editor.
+    const prompt = vi.fn()
+      .mockResolvedValueOnce({ response: 0 })
+      .mockResolvedValueOnce({ response: 1 });
+    const retry = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, root, shotId));
+    await confirmSavedPerformanceIssues({ project: savedB, projectRoot: root }, prompt, retry,
+      () => writer.readSavedPerformanceIssues(before.id, root), false);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await retry.mock.results[0]!.value).toEqual(unavailable);
+    expect(prompt).toHaveBeenCalledTimes(2);
+    expect(prompt).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      detail: expect.stringContaining('目录暂时无法核对'),
+    }));
+    const [receiptB] = await recorded();
+    expect(receiptB).toMatchObject({ savedPerformance: { savedAt: 2000 }, changes: [
+      expect.objectContaining({ before: 500, after: 572 }),
+    ] });
+    expect(await recorded()).toHaveLength(1);
+    expect((await projects.openReadOnly(root)).project).toEqual(savedB);
+    // B is settled, but the other owner's pending receipt remains visible as
+    // unavailable at the replacement path. Repeat cannot write it into B.
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual(unavailable);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(unavailable);
+    expect(await recorded()).toHaveLength(1);
+
+    await rename(root, copy);
+    await rename(original, root);
+    expect(await writer.readSavedPerformanceIssues(before.id, root)).toEqual(pending);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual([]);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual([]);
+    const receipts = await recorded();
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]).toEqual(receiptB);
+    expect(receipts[1]).toMatchObject({ savedPerformance: { savedAt: 1000 }, changes: [
+      expect.objectContaining({ before: 500, after: 533 }),
+    ] });
+    expect((await projects.openReadOnly(root)).project).toEqual(savedA);
+    expect((await projects.openReadOnly(copy)).project).toEqual(savedB);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('warns about the unmatched pending owner even when the verified directory has its own permanent omissions', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-history-pending-omitted-'));
+  try {
+    const root = path.join(folder, 'original.pandastage');
+    const original = path.join(folder, 'offline-original.pandastage');
+    const copy = path.join(folder, 'copy.pandastage');
+    const { rename } = await import('node:fs/promises');
+    await mkdir(root);
+    const before = buildProject(), savedA = structuredClone(before), savedB = structuredClone(before);
+    savedA.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 33;
+    savedB.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!.x += 72;
+    // One ordinary motion, one genuinely oversized expression history delta.
+    savedB.shots[0]!.timelineEvents.push(...Array.from({ length: 513 }, () => ({
+      id: randomUUID(), type: 'expression' as const, expressionId: IDS.expressionAngry,
+      layerId: IDS.layerChar, startMs: 542, endMs: 542,
+    })));
+    const writer = createDirectorReviewStore(folder);
+    let savedAt = 1000;
+    const projects = new ProjectService({ onProjectSaved: (target, saved, _revision, context) =>
+      context?.previous && writer.recordSavedPerformances(target, context.previous, saved, savedAt) });
+    await writeFile(path.join(root, 'project.json'), JSON.stringify(before));
+    await cp(root, copy, { recursive: true });
+    const blockedHistory = path.join(folder, 'director-review');
+    await writeFile(blockedHistory, 'blocked');
+    expect((await projects.save(root, savedA)).savedPerformanceIssues).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+    await rename(root, original); await rename(copy, root);
+    savedAt = 2000;
+    expect((await projects.save(root, savedB)).savedPerformanceIssues).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 1 }]);
+    await unlink(blockedHistory);
+
+    const unavailableOmission = [{ shotId: IDS.shot, pending: 0, omitted: 1, directoryUnavailable: true }];
+    const read = () => writer.readSavedPerformanceIssues(before.id, root);
+    expect(await read()).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 1, directoryUnavailable: true }]);
+    const retry = vi.fn((shotId: string) => writer.retrySavedPerformances(before.id, root, shotId));
+    const prompt = vi.fn().mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 });
+    await confirmSavedPerformanceIssues({ project: savedB, projectRoot: root }, prompt, retry, read, false);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    // Do not label A's pending record as a B record or provide its shot to
+    // the retry loop. Preserve B's omission and disclose the unavailable owner.
+    expect(await retry.mock.results[0]!.value).toEqual(unavailableOmission);
+    expect(prompt).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      detail: expect.stringContaining('目录暂时无法核对'),
+    }));
+    expect(await read()).toEqual(unavailableOmission);
+
+    // With only B's omission and A still offline, a new close still warns
+    // about the unresolved directory; A cannot silently disappear.
+    prompt.mockClear(); retry.mockClear();
+    prompt.mockResolvedValue({ response: 2 });
+    await confirmSavedPerformanceIssues({ project: savedB, projectRoot: root }, prompt, retry, read, false);
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      detail: expect.stringContaining('目录暂时无法核对'),
+    }));
+    expect(retry).not.toHaveBeenCalled();
+    const reader = createDirectorReviewStore(folder);
+    const records = async () => (await reader.list(before.id, root, undefined, 20, IDS.shot)).reviews;
+    expect(await records()).toMatchObject([{ savedPerformance: { savedAt: 2000 } }]);
+
+    // Restore A while the warning is still open. "Retry check" must
+    // resolve the current owner again, even though reading B succeeded.
+    prompt.mockClear();
+    prompt.mockImplementationOnce(async options => {
+      expect(options.buttons[0]).toBe('重试检查');
+      await rename(root, copy); await rename(original, root);
+      expect(await read()).toEqual([{ shotId: IDS.shot, pending: 1, omitted: 0 }]);
+      return { response: 0 };
+    }).mockResolvedValueOnce({ response: 1 });
+    expect(await confirmSavedPerformanceIssues({ project: savedB, projectRoot: root }, prompt, retry, read, false)).toBe(false);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(IDS.shot);
+    expect(await read()).toEqual(unavailableOmission);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(unavailableOmission);
+    expect(await writer.retrySavedPerformances(before.id, root, IDS.shot)).toEqual(unavailableOmission);
+    expect(await records()).toMatchObject([{ savedPerformance: { savedAt: 2000 } }, { savedPerformance: { savedAt: 1000 } }]);
+    expect((await projects.openReadOnly(root)).project).toEqual(savedA);
+    expect((await projects.openReadOnly(copy)).project).toEqual(savedB);
+  } finally { await rm(folder, { recursive: true, force: true }); }
 });

@@ -15,7 +15,7 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
+import { ExportJobUpdateSchema, type ExportJobUpdate, type ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { buildProject } from '../unit/domain/testProject';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 
@@ -228,7 +228,7 @@ it.each([undefined, 6500])('joins independent GOPs, reuses valid pictures and sa
   }
 }, 45_000);
 
-it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio'] as const)(
+it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
   const held = mode === 'held-pose';
   const retime = !held && mode !== 'value-only' && mode !== 'moved-cut';
@@ -294,7 +294,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       ...[...base.assets, firstImage].map(asset => ({ assetId: asset.id, kind: 'image' as const, mimeType: 'image/png' as const, bytes: png })),
       ...(audioBytes ? [{ assetId: audioAssetId, kind: 'audio' as const, mimeType: 'audio/wav' as const, bytes: audioBytes }] : []),
     ];
-    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; relinkOpening?: true }) => {
+    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; abortBefore?: string; relinkOpening?: true; instance?: number }) => {
       const alternate = options?.relinkOpening ? encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) }) : undefined;
       const frozen = alternate ? media.map(asset => asset.assetId === firstImage.id ? { ...asset, bytes: alternate } : asset) : media;
       const mediaManifest = frozen.map(({ bytes, ...entry }) =>
@@ -315,7 +315,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
           return { jobId: request.jobId, acknowledged: true };
         },
         renderFrame: async request => {
-          if (options?.abort && request.shotId === secondId) {
+          if (options?.abort && request.shotId === (options.abortBefore ?? secondId)) {
             options.abort.abort();
             throw options.abort.signal.reason;
           }
@@ -337,7 +337,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
         undefined, undefined, held ? (_, slot) => slot === 1 ? secondary : third : mode === 'value-only' ? () => secondary : undefined);
       const targetPath = path.join(root, name + '.mp4');
       const input = { media: frozen, candidate: {
-        project, projectId: project.id, openInstanceId: 1, projectRoot: root, dirtyAtCapture: false,
+        project, projectId: project.id, openInstanceId: options?.instance ?? 1, projectRoot: root, dirtyAtCapture: false,
         cameraMode: 'static', mediaManifest, outputIntent: { targetPath, overwriteApproved: false },
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, fps,
           audio: retime, quality: 'high', videoBitrateKbps: 6500 }, 'mp4'),
@@ -426,6 +426,65 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       for (const helper of [secondary, third]) {
         expect(helper.renderFrame.mock.calls.some(([r]) => r.frameIndex > 60)).toBe(true);
       }
+      return;
+    }
+    if (mode === 'idle-reopen-damaged') {
+      const previous = await deliver('last-delivered', 0, 'old-delivery-cache');
+      const previousBytes = await readFile(previous.result.outputPath);
+      const abort = new AbortController();
+      const interrupted = fixture('interrupted-before-tail', 0, 'damaged-resume', { abort, abortBefore: tailId });
+      await expect(warmUp(interrupted, 0, abort.signal)).rejects.toThrow();
+      expect(abort.signal.aborted).toBe(true);
+      expect(interrupted.captures).toEqual(Array.from({ length: 127 }, (_, index) => index));
+      const cache = path.join(root, 'damaged-resume');
+      const slots = (await readSegmentSlots(cache)).flatMap((entry, slot) => entry ? [slot] : []);
+      expect(slots).toHaveLength(4);
+      const firstSlot = path.join(cache, 'segments', String(slots[0]), 'silent.track');
+      expect(await adapter.probeVideo(firstSlot)).toMatchObject({ frameCount: firstFrames, hasAudio: false });
+      const invalid = await readFile(firstSlot);
+      invalid[invalid.length >> 1] = invalid[invalid.length >> 1]! ^ 0xff;
+      await writeFile(firstSlot, invalid);
+
+      // New exporter and project instance, only the later action key is
+      // edited. The same-size damaged first track still has an index hint;
+      // actual recovery must validate its bytes, not claim an estimated hit.
+      const reopened = fixture('reopened-after-damage', 90, 'damaged-resume', { instance: 2 });
+      expect(await reopened.service.estimateReuse(reopened.input.candidate)).toMatchObject({
+        status: 'estimated', encodedReuseFrames: 121, encoderInputFrames: 18,
+        ranges: [
+          { shotId: secondId, shotName: reopened.project.shots[1]!.name, fromFrame: 121, endFrameExclusive: 127 },
+          { shotId: tailId, shotName: reopened.project.shots[2]!.name, fromFrame: 127, endFrameExclusive: 139 },
+        ],
+      });
+      const updates = vi.fn<(update: ExportJobUpdate) => void>();
+      const unsubscribe = reopened.service.subscribe(updates);
+      const result = await reopened.service.startFormalExport(reopened.input, async () => {}).completion.finally(unsubscribe);
+      const actual = [
+        { shotId: reopened.project.shots[0]!.id, shotName: reopened.project.shots[0]!.name, fromFrame: 0, endFrameExclusive: 25,
+          outcome: 'encoded', reason: 'checkpoint-unavailable' },
+        { shotId: secondId, shotName: reopened.project.shots[1]!.name, fromFrame: 25, endFrameExclusive: 121,
+          outcome: 'reused', source: 'retained' },
+        { shotId: secondId, shotName: reopened.project.shots[1]!.name, fromFrame: 121, endFrameExclusive: 127,
+          outcome: 'encoded', reason: 'no-indexed-match' },
+        { shotId: tailId, shotName: reopened.project.shots[2]!.name, fromFrame: 127, endFrameExclusive: 139,
+          outcome: 'encoded', reason: 'no-indexed-match' },
+      ];
+      expect(result.exportStats?.segmentRecoveryRanges).toEqual(actual);
+      expect(ExportJobUpdateSchema.parse(updates.mock.calls.find(([update]) => update.status === 'completed')![0])
+        .segmentRecoveryRanges).toEqual(actual);
+      expect(reopened.captures).toEqual([
+        ...Array.from({ length: 25 }, (_, i) => i), ...Array.from({ length: 18 }, (_, i) => i + 121),
+      ]);
+      expect(result.exportStats).toMatchObject({ route: 'segments', encodedReuseFrames: 96, encoderInputFrames: 43,
+        segmentRedrawReasons: { 'checkpoint-unavailable': 25, 'no-indexed-match': 18 },
+      });
+      expect(result.probe).toMatchObject({ frameCount: totalFrames, hasAudio: true });
+      const reference = await deliver('damage-cold-reference', 90, 'damage-cold-reference-cache');
+      const frameMd5 = async (map: string) => (await run(ffmpegPath,
+        ['-v', 'error', '-i', result.outputPath, '-map', map, '-f', 'framemd5', '-'])).stdout;
+      expect(await frameMd5('0:v:0')).toEqual(reference.decoded);
+      expect(await frameMd5('0:a:0')).toEqual(reference.audio);
+      expect(await readFile(previous.result.outputPath)).toEqual(previousBytes);
       return;
     }
     if (mode === 'idle-reopen-with-audio') {

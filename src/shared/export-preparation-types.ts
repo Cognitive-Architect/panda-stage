@@ -2,6 +2,7 @@ import { DeliveryMutedRolesSchema } from './export-delivery';
 import { SeriesAudioBusSchema } from './series-audio-delivery';
 import { CompositionExportSelectionSchema, CompositionExportStageSizeSchema } from './composition-export';
 import { z } from 'zod';
+import { ActorDeliverySegmentSchema } from './actor-delivery';
 import type { Project } from '../domain';
 import { ProductionCheckSchema, type ProductionCheck } from './export-production-check';
 import { DialogueSilenceSchema } from './dialogue-silence';
@@ -225,6 +226,7 @@ export const ExportPreparationRequestSchema = z
     output: ExportOutputConfigurationSchema.optional(),
     checkProduction: z.boolean().optional(),
     composition: CompositionExportSelectionSchema.optional(),
+    actorDelivery: ActorDeliverySegmentSchema.optional(),
     project: z.unknown(),
   })
   .strict();
@@ -408,6 +410,8 @@ export const ExportPreparationCandidateSchema = z
     stageSize: CompositionExportStageSizeSchema.optional(),
     pngSequence: PngSequenceOptionsSchema.optional(),
     scope: ExportScopeSchema.optional(),
+    presentationId: z.uuid().optional(),
+    actorDelivery: ActorDeliverySegmentSchema.optional(),
     capturedAt: z.string().datetime(),
     project: z.unknown(),
     renderSettings: ExportRenderSettingsSchema,

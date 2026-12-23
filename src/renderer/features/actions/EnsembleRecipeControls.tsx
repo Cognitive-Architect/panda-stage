@@ -1,3 +1,4 @@
+import { CrowdReactionControls } from './CrowdReactionControls';
 import { EnsembleRhythmControl } from './EnsembleRhythmControl';
 import { EnsembleExchangeCaptureControl, EnsembleExchangeDestination } from './EnsembleExchangeControls';
 import type { EnsembleExchangeRun } from '../../../domain/models/ensembleExchange';
@@ -163,6 +164,7 @@ export function EnsembleRecipeControls({ project, shot, onPreview, initialRecipe
   };
   return <details className="animation-key-selection">
     <summary>多人配方与角色槽</summary>
+    <CrowdReactionControls project={project} shot={shot} onPreview={onPreview} />
     <EnsembleExtractPanel project={project} shot={shot} onSaved={id => { setChoice(id); setSlots({}); setActions({}); setReport(undefined); }} />
     <EnsembleExchangeCaptureControl project={project} shot={shot}
       onSaved={id => { setChoice(id); setSlots({}); setActions({}); setExchange(undefined); setReport(undefined); }} />

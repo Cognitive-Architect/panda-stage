@@ -281,7 +281,7 @@ function restoreRetainedImageBindings(base: Project, projection: Project, source
         const candidateSource = projectedShots.get(shot.id)?.layers.find(row => row.id === layer.id)?.source;
         if (candidateSource?.kind !== 'asset' || candidateSource.assetId !== layer.source.assetId) return layer;
       }
-      return { ...layer, source: { kind: 'asset', assetId } };
+      return { ...layer, source: { ...layer.source, assetId } };
     }) })),
   });
   return { base: restore(base, true), projection: restore(projection, false) };

@@ -122,7 +122,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
   const catalog = visualCatalog(project);
   const sequence = editorialSequence(project);
   const speechTiming = sequence ? editorialSpeechTimings(project) : undefined;
-  const visualSequence = sequence ? { id: sequence.id, subtitleCues: sequence.subtitleCues,
+  const visualSequence = sequence ? { id: sequence.id, subtitleCues: sequence.subtitleCues, subtitleViewport: sequence.subtitleViewport,
     crosscutCaptions: crosscutCaptionVisualInputs(project), speechTiming: speechTiming?.size ? [...speechTiming] : undefined, occurrences: sequence.occurrences.map(row => ({
     // The scoped Shot list already contains the resolved takes in occurrence order.
     // Take identity alone (e.g. an isolated SFX version) cannot change those pixels.
@@ -168,6 +168,7 @@ export function visualManifest(candidate: FrozenExportInput['candidate'], shots:
     hasDialogue ? fontSession : null,
     assets.filter(asset => asset.kind !== 'audio'),
     [...images].sort(([a], [b]) => a.localeCompare(b)),
+    ...(candidate.actorDelivery?.crop ? [candidate.actorDelivery.crop] : []),
   ]);
   return { common, visualShots, images, fontSession, complex: hasDialogue || shots.some(shot =>
     shot.layers.some(layer => layer.source.kind !== 'asset')) };

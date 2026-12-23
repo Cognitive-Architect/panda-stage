@@ -9,7 +9,7 @@ import { commitGenesisActor } from '../../src/main/services/GenesisActorCreation
 import { GenesisCompletionService } from '../../src/main/services/GenesisCompletionService';
 import { genesisExportSummary, listGenesisCompletion, planGenesisCompletion } from '../../src/domain/services/GenesisCompletionService';
 import { editCreativeIntent } from '../../src/domain/services/CreativeIntentService';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -453,4 +453,203 @@ it('cuts a local table from the verified managed background, protects the live s
     if (reply.ok) expect(reply.data.token).toBeUndefined();
   } finally { editorProjectStore.clear(); }
   expect(await readFile(path.join(root, 'project.json'))).toEqual(beforeExternal);
+});
+
+it('recolors only a selected garment across native poses, preserves private overrides, and publishes a new skin while old shots reopen unchanged', async () => {
+  const { root, directory, projects, editor, visual, controller, shotId, capture, sync, plan, createRole } = await workspace();
+  await createRole();
+  const actor = capture().project.characters.find(row => row.mode === 'adaptive-parts')!;
+  const service = new LayerService();
+  const body = service.createFromAdaptiveCharacter(capture().project, shotId, actor.id, { x: 420, y: 460 });
+  const { skinRecolorParts, previewRecoloredSkin } = await import('../../src/domain/services/CharacterSkinRecolorService');
+  const { resolveLayerCharacter, resolveCharacterPartVisualSource, resolveLayerVisualParts } = await import('../../src/domain');
+  const options = skinRecolorParts(body.project, shotId, body.layer.id, null);
+  const chosen = options.find(row => /臂|手|arm/iu.test(row.part.displayName ?? '')) ?? options[0]!;
+  expect(chosen).toBeDefined();
+  const data = new Uint8ClampedArray(chosen.asset.width*chosen.asset.height*4);
+  for(let i=0;i<data.length;i+=4)data.set([128,0,0,255],i);
+  const original = encodeRgbaToPngBuffer({width:chosen.asset.width,height:chosen.asset.height,data});
+  const sha256=createHash('sha256').update(original).digest('hex');
+  await writeFile(path.join(root,chosen.asset.relativePath),original);
+  let authored=ProjectSchema.parse({...body.project,assets:body.project.assets.map(asset=>asset.id===chosen.asset.id?{...asset,sha256}:asset)});
+  const motion=new CharacterMotionService();
+  authored=motion.apply(authored,{shotId,layerId:body.layer.id,partId:chosen.part.partId,timeMs:500,autoKey:true,actionEdit:null},{'transform.rotationDeg':35});
+  authored=motion.apply(authored,{shotId,layerId:body.layer.id,partId:chosen.part.partId,timeMs:1000,autoKey:true,actionEdit:null},{'transform.rotationDeg':80});
+  const second=service.createFromAdaptiveCharacter(authored,shotId,actor.id,{x:650,y:460});
+  authored=ProjectSchema.parse({...second.project,shots:second.project.shots.map(shot=>({...shot,layers:shot.layers.map(layer=>
+    layer.id===second.layer.id?{...layer,characterAppearance:{partImages:{[chosen.part.partId]:chosen.visual}}}:layer)}))});
+  editor.updateProject(authored,'三个姿势及局部例外');
+  await sync();
+  const before=capture().project;
+  const files=await readdir(path.join(root,'assets'));
+  const edit:GenesisVisualEdit={kind:'skin-recolor',shotId,layerId:body.layer.id,sourceSkinId:null,skinName:'新蓝服',
+    parts:[{partId:chosen.part.partId,sourceAssetId:chosen.asset.id,sourceSha256:sha256,
+      operation:{kind:'recolor',crop:{x:0,y:0,width:1,height:1},sourceColor:'#ff0000',targetColor:'#0000ff',tolerance:5}}]};
+  expect(await visual.plan({...capture(),edit:{...edit,parts:[{...edit.parts[0]!,sourceSha256:'a'.repeat(64)}]}})).toMatchObject({ok:false});
+  const preview=await plan(edit);
+  expect(preview.project.shots).toEqual(before.shots);
+  expect(await readdir(path.join(root,'assets'))).toEqual(files);
+  const candidate=preview.project.characters.find(row=>row.id===actor.id);
+  if(candidate?.mode!=='adaptive-parts')throw new Error('candidate missing');
+  const skin=candidate.skins?.find(row=>row.id===preview.skinId);
+  if(!skin)throw new Error('candidate skin missing');
+  const asset=preview.project.assets.find(row=>row.id===skin.partImages?.[chosen.part.partId]?.assetId)!;
+  const bytes=visual.readCandidateImage({projectRoot:root,assetId:asset.id,sha256:asset.sha256!});
+  if(!bytes?.ok)throw new Error('candidate PNG missing');
+  const pixels=decodePngBufferToRgba(Buffer.from(bytes.bytes));
+  expect([...pixels.data.slice(0,8)]).toEqual([0,0,128,255,128,0,0,255]);
+  const transforms: unknown[]=[];
+  for(const time of [0,500,1000]){
+    const trial=previewRecoloredSkin(preview.project,shotId,body.layer.id,time,null,skin.id);
+    const trialShot=trial.shots.find(row=>row.id===shotId)!;
+    const trialLayer=trialShot.layers.find(row=>row.id===body.layer.id)!;
+    const trialCharacter=resolveLayerCharacter(trial,trialLayer);
+    if(trialCharacter?.mode!=='adaptive-parts')throw new Error('trial character missing');
+    expect(resolveCharacterPartVisualSource(trialCharacter.parts.find(row=>row.partId===chosen.part.partId)!)).toMatchObject({assetId:asset.id});
+    expect(trialShot.timelineEvents).toEqual(before.shots[0]!.timelineEvents);
+    const candidateFrame=evaluateExportShotAtTime(trial,trialShot,time).layers.find(row=>row.id===body.layer.id)!;
+    const originalShot=before.shots.find(row=>row.id===shotId)!;
+    const originalFrame=evaluateExportShotAtTime(before,originalShot,time).layers.find(row=>row.id===body.layer.id)!;
+    const trialParts=resolveLayerVisualParts(trial,trialShot,candidateFrame,time).parts;
+    const originalParts=resolveLayerVisualParts(before,originalShot,originalFrame,time).parts;
+    const trialPart=trialParts.find(part=>part.partId.endsWith(chosen.part.partId))!;
+    const originalPart=originalParts.find(part=>part.partId.endsWith(chosen.part.partId))!;
+    expect(trialPart).toBeDefined();
+    expect(trialPart.imageTransform).toEqual(originalPart.imageTransform);
+    expect(trialParts.filter(part=>part!==trialPart)).toEqual(originalParts.filter(part=>part!==originalPart));
+    transforms.push(trialPart.imageTransform);
+
+  }
+  expect(transforms[0]).not.toEqual(transforms[2]);
+  const exceptionTrial=previewRecoloredSkin(preview.project,shotId,second.layer.id,500,null,skin.id);
+  const exceptionLayer=exceptionTrial.shots[0]!.layers.find(row=>row.id===second.layer.id)!;
+  const exceptionCharacter=resolveLayerCharacter(exceptionTrial,exceptionLayer);
+  if(exceptionCharacter?.mode!=='adaptive-parts')throw new Error('exception missing');
+  expect(resolveCharacterPartVisualSource(exceptionCharacter.parts.find(row=>row.partId===chosen.part.partId)!)).toEqual(chosen.visual);
+  const result=await controller.startVisual(preview.request,sync,next=>visual.commit(next));
+  expect(result.ok).toBe(true);
+  const saved=(await projects.open(root)).project;
+  expect(saved.shots).toEqual(before.shots);
+  const savedActor=saved.characters.find(row=>row.id===actor.id);
+  if(savedActor?.mode!=='adaptive-parts')throw new Error('saved actor missing');
+  expect(savedActor.defaultSkinId).toEqual(actor.defaultSkinId);
+  expect(savedActor.parts).toEqual(actor.parts);
+  expect(savedActor.skins?.find(row=>row.id===skin.id)?.name).toBe('新蓝服');
+  expect(await readFile(path.join(root,chosen.asset.relativePath))).toEqual(original);
+  const { LocalResourceLibraryService }=await import('../../src/main/services/LocalResourceLibraryService');
+  const library=new LocalResourceLibraryService(projects);
+  const catalog=path.join(directory,'library');
+  await mkdir(catalog);
+  const published=await library.publishResource({libraryDirectory:catalog,sourceProjectRoot:root,resource:{kind:'character-skin',id:skin.id}});
+  expect(published.entry.id).toBeTruthy();
+  expect((await projects.open(root)).project.shots).toEqual(before.shots);
+  const savedAsset=saved.assets.find(row=>row.id===savedActor.skins?.find(row=>row.id===skin.id)?.partImages?.[chosen.part.partId]?.assetId);
+  if(!savedAsset?.sha256)throw new Error('saved cuff bitmap missing');
+  const replacement:GenesisVisualEdit={...edit,skinName:'袖口补件',parts:[{...edit.parts[0]!,operation:{
+    kind:'replace',assetId:savedAsset.id,sha256:savedAsset.sha256}}]};
+  const cuff=await plan(replacement);
+  const cuffActor=cuff.project.characters.find(row=>row.id===actor.id);
+  if(cuffActor?.mode!=='adaptive-parts')throw new Error('cuff preview missing');
+  expect(cuffActor.skins?.find(row=>row.id===cuff.skinId)?.partImages?.[chosen.part.partId]).toEqual({...chosen.visual,assetId:savedAsset.id});
+  expect(cuff.project.shots).toEqual(before.shots);
+  expect((await controller.startVisual(cuff.request,sync,next=>visual.commit(next))).ok).toBe(true);
+  expect((await projects.open(root)).project.shots).toEqual(before.shots);
+  // The same pixels from an explicitly restricted original must not
+  // deduplicate to the earlier unrestricted output, or lose the restriction
+  // when publishing just the named skin (which omits the original image).
+  editor.editProject(project=>recordPartSourceEvidence(project,chosen.asset.id,sha256,
+    {use:'external-distribution',decision:'restricted',basis:'原作者只允许工程内使用',conditions:'禁止转交'}));
+  await sync();
+  const restricted=await plan({...edit,skinName:'受限衍生衣服'});
+  expect((await controller.startVisual(restricted.request,sync,next=>visual.commit(next))).ok).toBe(true);
+  const restrictedSaved=(await projects.open(root)).project;
+  const restrictedActor=restrictedSaved.characters.find(row=>row.id===actor.id);
+  if(restrictedActor?.mode!=='adaptive-parts')throw new Error('restricted actor missing');
+  const restrictedAssetId=restrictedActor.skins?.find(row=>row.id===restricted.skinId)?.partImages?.[chosen.part.partId]?.assetId;
+  expect(restrictedAssetId).toBeTruthy();
+  expect(restrictedAssetId).not.toBe(savedAsset.id);
+  expect(readImageSourceEvidence(restrictedSaved,restrictedAssetId!,'external-distribution')).toMatchObject({status:'restricted'});
+  expect(readImageSourceEvidence(restrictedSaved,restrictedAssetId!,'adaptation')).toMatchObject({status:'unknown'});
+  await expect(library.publishResource({libraryDirectory:catalog,sourceProjectRoot:root,resource:{kind:'character-skin',id:restricted.skinId!}})).rejects.toThrow('限制转交');
+  editor.editProject(project=>recordPartSourceEvidence(project,chosen.asset.id,sha256,
+    {use:'adaptation',decision:'restricted',basis:'禁止改编'}));
+  await sync();
+  expect(await visual.plan({...capture(),edit})).toMatchObject({ok:false,message:expect.stringContaining('限制改编')});
+  expect((await projects.open(root)).project.shots).toEqual(before.shots);
+});
+
+it('replaces a missing sleeve PNG in a new skin without needing its old pixels, while guarding both source and replacement versions', async () => {
+  const { root, projects, editor, visual, controller, shotId, capture, sync, plan, createRole } = await workspace();
+  await createRole();
+  const actor = capture().project.characters.find(row => row.mode === 'adaptive-parts')!;
+  const body = new LayerService().createFromAdaptiveCharacter(capture().project, shotId, actor.id, { x: 420, y: 460 });
+  const { skinRecolorParts } = await import('../../src/domain/services/CharacterSkinRecolorService');
+  const chosen = skinRecolorParts(body.project, shotId, body.layer.id, null).find(row => /臂|手|arm/iu.test(row.part.displayName ?? ''))!;
+  expect(chosen).toBeDefined();
+  const replacementAsset = async (width: number, height: number) => {
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < data.length; i += 4) data.set([0, 90, 180, 255], i);
+    const bytes = encodeRgbaToPngBuffer({ width, height, data });
+    const id = randomUUID(), relativePath = `assets/${id}.png`;
+    await writeFile(path.join(root, relativePath), bytes);
+    return { bytes, image: { id, relativePath, name: '健康袖口补件', kind: 'image' as const,
+      mimeType: 'image/png', width, height, sha256: createHash('sha256').update(bytes).digest('hex'),
+      usage: 'character' as const, keywords: [] } };
+  };
+  const healthy = await replacementAsset(chosen.asset.width, chosen.asset.height);
+  const wrongSize = await replacementAsset(chosen.asset.width + 1, chosen.asset.height);
+  const authored = ProjectSchema.parse({ ...body.project, assets: [...body.project.assets, healthy.image, wrongSize.image] });
+  editor.updateProject(authored, '添加独立同尺寸补件');
+  await sync();
+  await rm(path.join(root, chosen.asset.relativePath));
+  const before = capture().project;
+  const projectBytes = await readFile(path.join(root, 'project.json'));
+  const edit: GenesisVisualEdit = { kind: 'skin-recolor', shotId, layerId: body.layer.id, sourceSkinId: null, skinName: '缺图袖口补件',
+    parts: [{ partId: chosen.part.partId, sourceAssetId: chosen.asset.id, sourceSha256: chosen.asset.sha256!,
+      operation: { kind: 'replace', assetId: healthy.image.id, sha256: healthy.image.sha256 } }] };
+  const row = edit.parts[0]!;
+  // A replacement uses the recorded original slot, never a mismatched slot/version.
+  expect(await visual.plan({ ...capture(), edit: { ...edit, parts: [{ ...row, sourceSha256: 'a'.repeat(64) }] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('原图已变化') });
+  expect(await visual.plan({ ...capture(), edit: { ...edit, parts: [{ ...row,
+    operation: { kind: 'replace', assetId: healthy.image.id, sha256: 'a'.repeat(64) } }] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('补件版本已变化') });
+  expect(await visual.plan({ ...capture(), edit: { ...edit, parts: [{ ...row,
+    operation: { kind: 'replace', assetId: wrongSize.image.id, sha256: wrongSize.image.sha256 } }] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('同像素尺寸 PNG') });
+  expect(await visual.plan({ ...capture(), edit: { ...edit, parts: [{ ...row,
+    operation: { kind: 'recolor', crop: { x: 0, y: 0, width: 1, height: 1 }, sourceColor: '#ff0000', targetColor: '#0000ff', tolerance: 5 } }] } }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('原件不在工程中') });
+
+  const candidate = await plan(edit);
+  const candidateActor = candidate.project.characters.find(item => item.id === actor.id);
+  if (candidateActor?.mode !== 'adaptive-parts') throw new Error('candidate actor missing');
+  expect(candidateActor.skins?.find(item => item.id === candidate.skinId)?.partImages?.[chosen.part.partId])
+    .toEqual({ ...chosen.visual, assetId: healthy.image.id });
+  expect(candidate.project.shots).toEqual(before.shots);
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(projectBytes);
+
+  // A healthy preview is not permission to accept changed replacement bytes.
+  await writeFile(path.join(root, healthy.image.relativePath), wrongSize.bytes);
+  expect(await controller.startVisual(candidate.request, sync, next => visual.commit(next))).toMatchObject({ ok: false });
+  expect(capture().project).toEqual(before);
+  expect(await readFile(path.join(root, 'project.json'))).toEqual(projectBytes);
+  await writeFile(path.join(root, healthy.image.relativePath), healthy.bytes);
+  const final = await plan(edit);
+  const committed = await controller.startVisual(final.request, sync, next => visual.commit(next));
+  expect(committed.ok).toBe(true);
+
+  const reopened = (await projects.open(root)).project;
+  expect(reopened.shots).toEqual(before.shots);
+  const reopenedActor = reopened.characters.find(item => item.id === actor.id);
+  if (reopenedActor?.mode !== 'adaptive-parts' || actor.mode !== 'adaptive-parts') throw new Error('reopened actor missing');
+  expect(reopenedActor.parts).toEqual(actor.parts);
+  expect(reopenedActor.defaultSkinId).toBe(actor.defaultSkinId);
+  expect(reopenedActor.skins?.find(item => item.id === final.skinId)?.partImages?.[chosen.part.partId])
+    .toEqual({ ...chosen.visual, assetId: healthy.image.id });
+  expect(reopened.assets.find(item => item.id === chosen.asset.id)).toEqual(chosen.asset);
+  await expect(readFile(path.join(root, chosen.asset.relativePath))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(path.join(root, healthy.image.relativePath))).toEqual(healthy.bytes);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(before);
 });

@@ -16,12 +16,12 @@ export type CompletionChoice =
   | { kind: 'voice'; shotId: string; dialogueId: string; assetId: string }
   | { kind: 'arrangement'; shotId: string; intentId: string; source: CreativeIntentSource };
 export type CompletionRow = {
-  key: string; name: string; context: string; state: 'placeholder' | 'pending' | 'missing' | 'completed' | 'parked';
+  key: string; name: string; context: string; state: 'placeholder' | 'pending' | 'missing' | 'pending-recheck' | 'completed' | 'parked';
   options: Array<{ label: string; choice: CompletionChoice }>;
   actionBinding?: CreativeActionBinding;
   dialogue?: { shotId: string; dialogueId: string };
 };
-export type CompletionHealth = Record<string, 'missing' | 'damaged' | 'unavailable'>;
+export type CompletionHealth = Record<string, 'missing' | 'damaged' | 'unavailable' | 'pending-recheck'>;
 
 /** Status is derived from real owners rather than duplicated in the library. */
 export function listGenesisCompletion(project: Project, health: CompletionHealth = {}, includeFinished = false): CompletionRow[] {
@@ -41,7 +41,7 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
     for (const face of [...active.values(), ...dormant]) {
       const live = active.has(face.sourceAssetId);
       rows.push({ key: 'face:' + character.id + ':' + face.sourceAssetId, name: face.labels.join(' / '), context: character.name,
-        state: !live ? 'parked' : health[face.sourceAssetId] ? 'missing' : 'pending',
+        state: !live ? 'parked' : health[face.sourceAssetId] === 'pending-recheck' ? 'pending-recheck' : health[face.sourceAssetId] ? 'missing' : 'pending',
         options: live ? images.filter(asset => asset.id !== face.sourceAssetId && !!asset.sha256)
           .map(asset => ({ label: asset.name, choice: { kind: 'face', characterId: character.id, sourceAssetId: face.sourceAssetId, assetId: asset.id } })) : [],
       });
@@ -68,7 +68,7 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
       if (!layer.visualPlaceholder && !missing) continue;
       const ref = { kind: 'visual' as const, shotId: shot.id, layerId: layer.id };
       rows.push({ key: 'visual:' + shot.id + ':' + layer.id, name: layer.name, context: shot.name,
-        state: missing ? 'missing' : 'placeholder', options: layer.locked ? [] : [
+        state: missing === 'pending-recheck' ? 'pending-recheck' : missing ? 'missing' : 'placeholder', options: layer.locked ? [] : [
           ...(!missing && layer.visualPlaceholder ? [{ label: '保留外观并转正', choice: ref }] : []),
           ...images.filter(asset => asset.id !== oldId).map(asset => ({ label: asset.name, choice: { ...ref, assetId: asset.id } })),
         ] });
@@ -78,7 +78,7 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
       const source = clip?.assetId ?? dialogue.preparedAudio?.assetId;
       if (!source || (!health[source] && !dialogue.preparedAudio)) continue;
       rows.push({ key: 'voice:' + shot.id + ':' + dialogue.id, name: dialogue.text, context: shot.name + ' · 配音',
-        state: health[source] ? 'missing' : 'pending', dialogue: { shotId: shot.id, dialogueId: dialogue.id },
+        state: health[source] === 'pending-recheck' ? 'pending-recheck' : health[source] ? 'missing' : 'pending', dialogue: { shotId: shot.id, dialogueId: dialogue.id },
         options: clip ? project.assets.flatMap(asset => asset.kind === 'audio' && !health[asset.id] && asset.id !== source &&
           asset.durationMs !== undefined && asset.durationMs >= clip.offsetMs + clip.endMs - clip.startMs && asset.metadata?.status !== 'error'
             ? [{ label: asset.name, choice: { kind: 'voice', shotId: shot.id, dialogueId: dialogue.id, assetId: asset.id } }] : []) : [],
@@ -98,7 +98,7 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
     const references = scanAssetReferences(project, asset.id);
     rows.push({ key: 'file:' + asset.id, name: asset.name, context: fileState === 'damaged' ? `已损坏 · ${references.length} 处引用`
       : fileState === 'unavailable' ? `无法读取 · ${references.length} 处引用` : `${references.length} 处引用`,
-      state: fileState ? 'missing' : 'completed', options: [] });
+      state: fileState === 'pending-recheck' ? 'pending-recheck' : fileState ? 'missing' : 'completed', options: [] });
   }
   return rows;
 }

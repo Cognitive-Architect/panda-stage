@@ -1,3 +1,4 @@
+import type { AssetFolderRelinkScope, AssetFolderRelinkResponse, AssetFolderRelinkApply, AssetFolderRelinkApplyResponse } from '../../../shared/genesis-completion-api';
 import type { GenesisRestoreRequest, GenesisRestoreResponse } from '../../../shared/genesis-completion-api';
 import type { GenesisVisualCommitRequest, GenesisVisualCommitResponse, GenesisVisualPlanRequest, GenesisVisualPlanResponse } from '../../../shared/genesis-visual-api';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse } from '../../../shared/character-appearance-api';
@@ -28,6 +29,8 @@ export interface GenesisScriptActions {
   reconcile?(token: string): Promise<void>;
   chooseAppearance?(request: ProjectResourceImportChooseRequest): Promise<ProjectResourceImportChooseResponse>;
   applyAppearance?(request: ExternalAppearanceApplyRequest): Promise<ExternalAppearanceApplyResponse>;
+  planFolderRelink?(request: AssetFolderRelinkScope): Promise<AssetFolderRelinkResponse>;
+  applyFolderRelink?(request: AssetFolderRelinkApply): Promise<AssetFolderRelinkApplyResponse>;
   restoreAsset?(request: GenesisRestoreRequest): Promise<GenesisRestoreResponse>;
   planVisual?(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse>;
   commitVisual?(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse>;

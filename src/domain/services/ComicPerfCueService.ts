@@ -1,23 +1,68 @@
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { ComicPerfCue } from '../models/comicPerfCue';
 import { ProjectSchema, type Project } from '../models/project';
+import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { TimelineEvent } from '../models/timeline-event';
 import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
+import { deleteCharacterActionEvent } from './CharacterActionEventService';
+import { DialogueService } from './DialogueService';
+import { isNarratorDialogue } from '../models/dialogue';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 
-export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects }: ComicPerfCue,
+/** The exact native muting contract is also used to decide which choices the
+ * rehearsal workbench can offer. Muted clips remain valid idempotent requests. */
+export function canMuteComicEffect(shot: Shot, clipId: string): boolean {
+  return shot.audioClips.some(clip => clip.id === clipId && clip.role === 'sfx') &&
+    !shot.dialogues.some(line => line.audioClipId === clipId) &&
+    !shot.effectCues?.some(effect => effect.lockedAudioClipIds?.includes(clipId) || effect.driver.kind === 'audio' && effect.driver.id === clipId);
+}
+
+export function comicInnerVoiceClip(shot: Shot, dialogueId: string) {
+  const line = shot.dialogues.find(row => row.id === dialogueId);
+  if (!line || !(isNarratorDialogue(line) || line.autoSpeechDisabled) || line.voiceSplice) return undefined;
+  const clip = shot.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
+  if (!clip || shot.dialogues.some(row => row.id !== line.id && (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id))) ||
+      shot.effectCues?.some(effect => effect.driver.kind === 'audio' && effect.driver.id === clip.id || effect.lockedAudioClipIds?.includes(clip.id))) return undefined;
+  return clip;
+}
+
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation }: ComicPerfCue,
   createId = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
   const muted = new Set(muteEffects);
-  if ([...muted].some(id => !shot.audioClips.some(clip => clip.id === id && clip.role === 'sfx') ||
-      shot.dialogues.some(line => line.audioClipId === id) ||
-      shot.effectCues?.some(effect => effect.lockedAudioClipIds?.includes(id) || effect.driver.kind === 'audio' && effect.driver.id === id))) {
+  if ([...muted].some(id => !canMuteComicEffect(shot, id))) {
     throw new Error('只能静音选中的非对白音效，保留锁定音效与联动的触发源。');
   }
   let next = project;
+  if (omitReactionEventId) {
+    const reaction = shot.timelineEvents.find(row => row.id === omitReactionEventId);
+    const layer = reaction && shot.layers.find(row => row.id === reaction.layerId);
+    const actorId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+    const actor = project.characters.find(row => row.id === actorId);
+    const action = actor?.actions?.find(row => reaction?.type === 'character-action' && row.id === reaction.actionId);
+    if (!reaction || reaction.type !== 'character-action' || !layer || layer.locked || !action ||
+      ('instanceScope' in action && action.instanceScope) || reaction.referencePhase ||
+      shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' && anchor.target.eventId === reaction.id) ||
+      shot.effectCues?.some(effect => effect.driver.kind === 'event' && effect.driver.id === reaction.id || effect.eventIds.includes(reaction.id)) ||
+      shot.layers.some(row => row.animationTimeLink?.eventId === reaction.id || row.parkedRigActionLink?.eventId === reaction.id))
+      throw new Error('只能略去独立反应动作；带源时钟、对白或跟随关联的动作请使用其原编辑入口。');
+    next = deleteCharacterActionEvent(next, shotId, layer.id, reaction.id);
+  }
+  if (linePresentation) {
+    const line = shot.dialogues.find(row => row.id === linePresentation.dialogueId);
+    if (!line) throw new Error('所选对白已变化。');
+    if (linePresentation.subtitleHidden !== undefined) next = new DialogueService().update(next, {
+      shotId, dialogueId: line.id, subtitleHidden: linePresentation.subtitleHidden,
+    });
+    if (linePresentation.muteInnerVoice) {
+      if (!comicInnerVoiceClip(shot, line.id))
+        throw new Error('只静音独立、未锁定的心声或旁白录音；普通开口对白与共享录音保留。');
+      next = new DialogueService().setIndependentRecordingMuted(next, shotId, line.id, true);
+    }
+  }
   if (target && cue) {
     const line = shot.dialogues.find(row => row.id === cue.dialogueId);
     const found = line?.text.indexOf(cue.token) ?? -1;
@@ -58,7 +103,7 @@ export function rehearseComicPerfCue(project: Project, shotId: string, { cue, ta
       const event = (timeMs: number, visible: boolean): TimelineEvent => ({
         id: createId(), type: 'visibility', switchClock: 'frame', layerId: layer.id, startMs: timeMs, endMs: timeMs, visible,
       });
-      next = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shotId ? row : {
+      next = ProjectSchema.parse({ ...next, shots: next.shots.map(row => row.id !== shotId ? row : {
         ...row, timelineEvents: [...row.timelineEvents, event(startMs, target.visible), event(endMs, restore.visible)],
       }) });
       if (stateAt(next, startMs)?.visible !== target.visible || stateAt(next, endMs)?.visible !== restore.visible)

@@ -1,3 +1,4 @@
+import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem } from 'node:os';
 import { createMuseResourceSearch } from './ipc/muse-resource-search';
@@ -44,7 +45,6 @@ import { runPackagedGateA } from './gate-a-runner';
 import { registerProjectIpcHandlers } from './ipc/register-project-ipc-handlers';
 import { ProjectService } from './services/ProjectService';
 import { createDirectorReviewStore } from './ipc/desktop-automation-director';
-import { savedPerformances } from './services/saved-performances';
 import { registerRecoveryIpcHandlers } from './ipc/register-recovery-ipc-handlers';
 import { AutosaveService } from './services/AutosaveService';
 import { RecoveryService } from './services/RecoveryService';
@@ -55,6 +55,7 @@ import { registerRecentProjectsIpcHandlers } from './ipc/register-recent-project
 import {
   UnsavedCloseController,
   createUnsavedCloseDialogOptions,
+  confirmSavedPerformanceIssues,
 } from './services/UnsavedCloseController';
 import {
   UnsavedCloseGuard,
@@ -255,9 +256,11 @@ async function createApplicationWindows(): Promise<void> {
   mainWindow = window;
   window.webContents.on('before-input-event', () => idleRendering?.activity());
   window.webContents.on('before-mouse-event', (_event, input) => {
-    if (input.type !== 'mouseMove') idleRendering?.activity();
+    if (input.type !== 'mouseMove' || input.modifiers?.some(modifier =>
+      modifier === 'leftbuttondown' || modifier === 'middlebuttondown' || modifier === 'rightbuttondown')) idleRendering?.activity();
   });
   window.webContents.on('media-started-playing', () => idleRendering?.activity());
+  window.webContents.on('render-process-gone', () => idleRendering?.stop());
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
     window.hookWindowMessage(0x001d, () => {
@@ -276,8 +279,8 @@ async function createApplicationWindows(): Promise<void> {
           showMessageBox: (target, options) =>
             dialog.showMessageBox(target, options),
         }),
-      synchronizeRenderer: () =>
-        rendererCloseSynchronizer?.synchronize() ??
+      synchronizeRenderer: (recheckOf, saved) =>
+        rendererCloseSynchronizer?.synchronize(recheckOf, saved) ??
         Promise.resolve({
           ok: false as const,
           error: 'Renderer close synchronizer is unavailable.',
@@ -554,9 +557,12 @@ async function initialize(): Promise<void> {
     },
     onProjectSaved: async (projectRoot, project, revision, context) => {
       const source = context?.source ?? 'explicit-save';
+      // The transaction may write a pinned physical root while an editor is
+      // tracked under an alias. Only memory bookkeeping uses the alias.
+      const editorRoot = context?.editorRoot ?? projectRoot;
       try {
         const settled = autosaveService?.getSettledRecoveryFileNames(
-          projectRoot,
+          editorRoot,
           source,
         );
         if (settled) {
@@ -566,7 +572,7 @@ async function initialize(): Promise<void> {
               project.id,
               { onlyFileNames: settled },
             );
-            autosaveService?.markRecoverySettled(projectRoot, settled);
+            autosaveService?.markRecoverySettled(editorRoot, settled);
           }
         } else if (source === 'explicit-save') {
           await recoveryService.cleanupAfterFormalSave(
@@ -579,17 +585,14 @@ async function initialize(): Promise<void> {
       } finally {
         if (revision !== undefined) {
           autosaveService?.markFormalSaved(
-            projectRoot,
+            editorRoot,
             project,
             revision,
           );
         }
       }
       if (context?.source === 'explicit-save' && context.previous) {
-        for (const saved of savedPerformances(context.previous, project, Date.now())) {
-          await performances.save(project.id, projectRoot, saved).catch(error =>
-            console.error('Could not save the performance history entry.', error));
-        }
+        return performances.recordSavedPerformances(projectRoot, context.previous, project, Date.now(), editorRoot);
       }
     },
     onPostSaveError: (error) => {
@@ -600,6 +603,7 @@ async function initialize(): Promise<void> {
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
     root => !!autosaveService?.getProjectSnapshot(root), projectOperationCoordinator, app.getPath('userData'), () => seriesDelivery);
   const seriesContinuity = createDesktopAutomationSeries({
+    selectFlashback: (...args) => projectResourceImportService.selectSourceProject(...args),
     userData: app.getPath('userData'), projectService, frameObservation: frameObservationJobs ?? undefined,
     voiceAuditionRenderer: ffmpegAdapter,
     exportUsesJobId: id => desktopExportJobs?.has(id) === true,
@@ -875,11 +879,23 @@ async function initialize(): Promise<void> {
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
   };
+  const publishCanvasImageSourceChanges = (changes: import('../shared/asset-canvas-image-api').AssetCanvasImageSourceChanges) => {
+    const window = mainWindow;
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+      try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
+      catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
+    }
+  };
   const genesisScript = new GenesisScriptService(genesisOptions);
   const genesisVisual = new GenesisVisualService(genesisOptions);
   const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     genesisScript, genesisVisual, genesisCompletion,
+    folderRelink: new AssetFolderRelinkService(projectService, genesisOptions.getSnapshot, publishCanvasImageSourceChanges),
+    chooseRelinkFolder: async window => {
+      const selection = await dialog.showOpenDialog(window, { title: '选择搬移后的素材目录', buttonLabel: '检查此目录', properties: ['openDirectory'] });
+      return selection.canceled ? null : selection.filePaths[0] ?? null;
+    },
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
@@ -951,13 +967,7 @@ async function initialize(): Promise<void> {
       thumbnailService,
     }),
     assetCanvasImageService: (assetCanvasImageService = new AssetCanvasImageService({
-      onSourceChanges: changes => {
-        const window = mainWindow;
-        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
-          try { window.webContents.send(IPC_CHANNELS.ASSET_CANVAS_IMAGE_SOURCE_CHANGES, changes); }
-          catch { /* A window reload/close has no retained Canvas resources to invalidate. */ }
-        }
-      },
+      onSourceChanges: publishCanvasImageSourceChanges,
       borrowValidatedProject: (projectRoot) =>
         autosaveService?.borrowProjectForCanvas(projectRoot) ?? null,
       embeddedVideoService: (flaEmbeddedVideoService = new FlaEmbeddedVideoService({
@@ -1181,6 +1191,7 @@ async function initialize(): Promise<void> {
   unsavedCloseController = new UnsavedCloseController({
     getDirtyProject: () =>
       autosaveService?.getDirtyProjectSnapshot() ?? null,
+    getCurrentProject: () => autosaveService?.getSingleTrackedProjectSnapshot() ?? null,
     prompt: async (project, intent) => {
       const window = mainWindow;
       if (!window || window.isDestroyed()) return 'cancel';
@@ -1196,19 +1207,36 @@ async function initialize(): Promise<void> {
     },
     save: async (snapshot) => {
       if (!projectService) throw new Error('Project service is unavailable.');
-      await projectService.save(
+      const saved = await projectService.save(
         snapshot.projectRoot,
         snapshot.project,
         snapshot.revision,
       );
+      const window = mainWindow;
+      if (window && !window.isDestroyed()) {
+        const proceed = await confirmSavedPerformanceIssues(saved, options => dialog.showMessageBox(window, options),
+          shotId => performances.retrySavedPerformances(saved.project.id, saved.projectRoot, shotId),
+          () => performances.readSavedPerformanceIssues(saved.project.id, saved.projectRoot));
+        return { proceed };
+      }
     },
-    discard: async (snapshot) => {
+    confirmHistoryBeforeExit: async (discarded) => {
+      const snapshot = discarded ?? autosaveService?.getSingleTrackedProjectSnapshot();
+      const window = mainWindow;
+      if (snapshot && window && !window.isDestroyed()) {
+        return confirmSavedPerformanceIssues(snapshot, options => dialog.showMessageBox(window, options),
+          shotId => performances.retrySavedPerformances(snapshot.project.id, snapshot.projectRoot, shotId),
+          () => performances.readSavedPerformanceIssues(snapshot.project.id, snapshot.projectRoot), false);
+      }
+    },
+    discard: async (snapshot, intent) => {
       if (!autosaveService) {
         throw new Error('Autosave service is unavailable.');
       }
-      await autosaveService.discard(
+      return autosaveService.discard(
         snapshot.projectRoot,
         snapshot.project.id,
+        { retainTracking: intent === 'close' },
       );
     },
     reportSaveFailure: (snapshot, error, intent) => {
@@ -1273,6 +1301,7 @@ async function initialize(): Promise<void> {
       getWindow: () => mainWindow,
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
+      directorReviews: performances,
       importAssets: createDesktopAutomationAssetImporter(assetImportService,
         projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null),
       thumbnailGenerator,

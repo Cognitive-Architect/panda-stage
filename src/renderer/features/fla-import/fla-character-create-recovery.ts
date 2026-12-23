@@ -228,6 +228,17 @@ export interface FlaCharacterNativeCloseDecision {
   reason: 'not-armed' | 'credential-mismatch' | 'project-mismatch' | 'dirty-project' | null;
 }
 
+/** A successful FLA safe-close sync consumes its arm. Only an explicitly
+ * chained freshness probe can use that same operation's verified arm. */
+export type FlaCharacterNativeCloseProbeAuthorization = { requestId: string; credential: PendingFlaCharacterCreateCredential };
+
+export function resolveFlaCharacterNativeCloseArm(armedOperationId: string | null,
+  previous: FlaCharacterNativeCloseProbeAuthorization | null, current: PendingFlaCharacterCreateRecord, recheckOf?: string): string | null {
+  if (recheckOf === undefined) return armedOperationId;
+  return previous?.requestId === recheckOf && current.kind === 'valid' &&
+    samePendingFlaCharacterCreateCredential(previous.credential, current.credential) ? previous.credential.operationId : null;
+}
+
 export function decideFlaCharacterNativeClose(
   input: FlaCharacterNativeCloseDecisionInput,
 ): FlaCharacterNativeCloseDecision {

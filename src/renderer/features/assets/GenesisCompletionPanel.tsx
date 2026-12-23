@@ -1,3 +1,5 @@
+import { affectedAssetPathIds } from '../../../shared/asset-path-identity';
+import type { AssetFolderRelinkResponse } from '../../../shared/genesis-completion-api';
 import { CreativeActionBindingDetails } from '../timeline/CreativeActionBindingDetails';
 import { summarizeCreativeActionBinding } from '../../../domain/services/CreativeIntentService';
 import { useActionWorkbench } from '../actions/actionWorkbench';
@@ -11,7 +13,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { Button } from '../../ui';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
-const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', completed: '正式素材', parked: '原定义保留 · 当前未使用' };
+const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', 'pending-recheck': '待复查', completed: '正式素材', parked: '原定义保留 · 当前未使用' };
 type Batch = ReturnType<typeof planAvailableGenesisCompletion>;
 
 export function GenesisCompletionPanel() {
@@ -25,12 +27,15 @@ export function GenesisCompletionPanel() {
   const [choices, setChoices] = useState<Record<string, string>>({});
   const [acceptActionChanges, setAcceptActionChanges] = useState(false);
   const [preview, setPreview] = useState<{ base: EditorProjectSnapshot; instance: number; batch: Batch; issues: string[] }>();
+  const [relink, setRelink] = useState<{ base: EditorProjectSnapshot; plan: Extract<AssetFolderRelinkResponse, { ok: true }>; choices: Record<string, string> }>();
   const [status, setStatus] = useState('');
   const busyRef = useRef(false);
   const [busy, setBusy] = useState(false);
   if (!actions || !snapshot) return null;
   const current = snapshot;
   const health = checked?.base === snapshot ? checked.health : undefined;
+  const currentRelink = relink?.base === snapshot ? relink : undefined;
+  const pendingRecheckIds = Object.entries(health ?? {}).flatMap(([id, state]) => state === 'pending-recheck' ? [id] : []);
   const rows = expanded ? listGenesisCompletion(snapshot.project, health, filter === 'completed') : [];
   const visible = rows.filter(row => filter === 'all' ? row.state !== 'parked' : row.state === filter);
   const resolved = preview?.base === snapshot ? preview : undefined;
@@ -82,6 +87,13 @@ export function GenesisCompletionPanel() {
       ...batch.retained.map(item => `${selected[item.index]?.row.name}：${item.message}`),
     ] });
   }
+  async function recheckAffected(instance: number, ids: readonly string[], previous: CompletionHealth) {
+    const result = await inspectGenesisFiles(current, instance, ids);
+    if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+    const next = { ...previous, ...result.health };
+    for (const id of result.ready) delete next[id];
+    setChecked({ base: current, health: next });
+  }
   async function apply(instance: number) {
     if (!resolved || !resolved.batch.included.length || editorProjectStore.getSnapshot() !== resolved.base || instance !== resolved.instance) return;
     const ids = [...new Set(resolved.batch.included.flatMap(item => completionSourceAssetIds(current.project, item.choice)))];
@@ -95,7 +107,7 @@ export function GenesisCompletionPanel() {
   }
 
   return <section aria-label="完善素材">
-    <Button variant="secondary" aria-expanded={expanded} onClick={() => { setExpanded(!expanded); setPreview(undefined); }}>完善素材</Button>
+    <Button variant="secondary" aria-expanded={expanded} onClick={() => { setExpanded(!expanded); setPreview(undefined); setRelink(undefined); }}>完善素材</Button>
     {expanded && <>
       <label>状态 <select value={filter} disabled={busy} onChange={event => setFilter(event.target.value as typeof filter)}>
         <option value="all">需要完善</option>
@@ -106,6 +118,66 @@ export function GenesisCompletionPanel() {
         setChecked({ base: current, health: result.health });
         setStatus(Object.keys(result.health).length ? '' : '未发现不可用文件。');
       })}>检查文件</Button>
+      {pendingRecheckIds.length > 0 && <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
+        await recheckAffected(instance, pendingRecheckIds, { ...health });
+        setStatus('已复查本次恢复素材。');
+      })}>重试复查已恢复素材</Button>}
+      {actions.planFolderRelink && actions.applyFolderRelink && <>
+        <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
+          setRelink(undefined);
+          const plan = await actions.planFolderRelink!({ projectRoot: current.projectRoot, projectId: current.project.id,
+            revision: current.revision, openInstanceId: instance });
+          if (!plan.ok) throw Error(plan.message);
+          if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+          // A directory plan is evidence of missing files only when it was
+          // collected. Record it now; a later explicit check may supersede it.
+          const observed: CompletionHealth = { ...health };
+          for (const row of plan.rows) observed[row.assetId] = 'missing';
+          setChecked({ base: current, health: observed });
+          setRelink({ base: current, plan, choices: Object.fromEntries(plan.rows.flatMap(row =>
+            row.status === 'matched' ? [[row.assetId, row.candidates[0]!.id]] : [])) });
+        })}>从目录重连缺失素材</Button>
+        {currentRelink && <section aria-label="重连预览">
+          {currentRelink.plan.scanLimited && <p role="status">目录检查未覆盖所有文件（范围上限或文件不可读），未匹配项可以分目录再检查。</p>}
+          {!currentRelink.plan.rows.length && <p>没有需要从目录恢复的已保存素材。</p>}
+          {!!currentRelink.plan.rows.length && <ul className="genesis-completion-items">{currentRelink.plan.rows.map(row => <li key={row.assetId}>
+            <strong>{row.name}</strong> <small>{row.status === 'matched' ? (row.candidates.length > 1 ? '多个内容一致的原文件副本，已默认匹配' : '原文件已匹配') : row.status === 'ambiguous' ? '多个原文件副本' : row.status === 'conflict' ? '同名文件内容不符' : row.status === 'unverified' ? '原始指纹或共用路径待核实' : '未找到原文件'}</small>
+            {row.sameNameConflicts > 0 && <p>有 {row.sameNameConflicts} 个同名不同内容的文件，未采用。</p>}
+            {row.candidates.length > 0 && <select aria-label={`${row.name}的原文件`} disabled={busy} value={currentRelink.choices[row.assetId] ?? ''}
+              onChange={event => setRelink(previous => previous && { ...previous, choices: { ...previous.choices, [row.assetId]: event.target.value } })}>
+              <option value="">保留缺失</option>
+              {row.candidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.label}</option>)}
+            </select>}
+          </li>)}</ul>}
+          <Button variant="secondary" disabled={busy} onClick={() => setRelink(undefined)}>取消重连</Button>
+          <Button disabled={busy || !Object.values(currentRelink.choices).some(Boolean)} onClick={() => void exclusive(async instance => {
+            const choices = Object.entries(currentRelink.choices).flatMap(([assetId, candidateId]) => candidateId ? [{ assetId, candidateId }] : []);
+            const result = await actions.applyFolderRelink!({ projectRoot: current.projectRoot, projectId: current.project.id,
+              revision: current.revision, openInstanceId: instance, token: currentRelink.plan.token, choices });
+            if (!result.ok) throw Error(result.message);
+            const restored = result.rows.filter(row => row.status === 'restored').length;
+            const unresolved = result.rows.filter(row => row.status === 'unavailable').map(row => current.project.assets.find(asset => asset.id === row.assetId)?.name ?? row.assetId);
+            if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+            setRelink(undefined); setPreview(undefined);
+            // Preserve the latest health observation, including an explicit
+            // file check performed after the directory plan was opened. Never
+            // reapply that older plan's missing rows.
+            const merged: CompletionHealth = { ...health };
+            const affected = affectedAssetPathIds(current.project.assets, result.rows.map(row => row.assetId));
+            // Restore succeeded according to Main. Do not continue describing
+            // those exact physical paths as missing when health recheck fails.
+            const restoredIds = affectedAssetPathIds(current.project.assets, result.rows
+              .filter(row => row.status === 'restored' || row.status === 'already-available').map(row => row.assetId));
+            for (const id of restoredIds) merged[id] = 'pending-recheck';
+            setChecked({ base: current, health: merged });
+            let rechecked = true;
+            try { await recheckAffected(instance, affected, merged); }
+            catch { rechecked = false; }
+            if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
+            setStatus(`恢复 ${restored} 项原文件，未改变素材引用。${unresolved.length ? `未恢复：${unresolved.join('、')}，可重新检查。` : ''}${rechecked ? '' : '本次文件复查未完成，可重新检查。'}`);
+          })}>确认重连所选素材</Button>
+        </section>}
+      </>}
       {!visible.length && <p>此状态没有项目。</p>}
       {visible.length > 0 && <ul className="genesis-completion-items">
         {visible.map(row => {

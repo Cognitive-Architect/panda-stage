@@ -27,7 +27,7 @@ export async function executeGenesisVisualCommand(
       if (plan.externalReview) return { ok: true, data: { changed: false, revision: snapshot.revision, externalReview: plan.externalReview } };
       const proposed = plan.project.shots.find(shot => shot.id === plan.shotId)?.layers.find(layer => layer.id === plan.layerId);
       return { ok: true, data: { changed: false, token: plan.token, shotId: plan.shotId, layerId: plan.layerId,
-        note: plan.note, revision: snapshot.revision, dirty: snapshot.dirty,
+        note: plan.note, ...(plan.skinId ? { skinId: plan.skinId } : {}), revision: snapshot.revision, dirty: snapshot.dirty,
         ...(proposed?.localProp ? { prop: proposed.localProp, position: { x: proposed.x, y: proposed.y } } : {}) } };
     }
     if (command.expectedRevision !== snapshot.revision || !canCommit()) return fail('工程已变更，请重新预演。');

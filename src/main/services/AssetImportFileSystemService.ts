@@ -109,6 +109,7 @@ export class AssetImportFileSystemService {
     sourcePath: string,
     targetFileName: string,
     onOwnedFile?: (filePath: string, identity: AssetCopyFileIdentity) => void,
+    verifyBeforePublish?: (temporaryPath: string, targetPath: string) => Promise<void>,
   ): Promise<string> {
     const directory = this.assetsDirectory(projectRoot);
     await mkdir(directory, { recursive: true });
@@ -139,6 +140,10 @@ export class AssetImportFileSystemService {
       await this.faults.beforeFinalize?.(context);
       if (onOwnedFile && identity.ino !== 0n && await this.inspectImportFileOwnership(temporaryPath, identity) !== 'owned') {
         throw new Error('Asset copy temporary file changed before finalization.');
+      }
+      if (verifyBeforePublish) {
+        await verifyBeforePublish(temporaryPath, targetPath);
+        if (onOwnedFile && await this.inspectImportFileOwnership(temporaryPath, identity) !== 'owned') throw Error('Verified asset copy changed before publishing.');
       }
       await link(temporaryPath, targetPath);
       targetFileExists = true;

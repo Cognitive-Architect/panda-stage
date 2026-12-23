@@ -1,3 +1,4 @@
+import { ArtworkCalibrationSchema } from '../../domain/models/artworkRegistration';
 import { useState } from 'react';
 import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
@@ -15,12 +16,19 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
 }) {
   const [source, setSource] = useState('');
   const [replacement, setReplacement] = useState('');
+  const [calibrate, setCalibrate] = useState(false);
+  const [points, setPoints] = useState(['', '', '', '']);
   const [storedImpact, setImpact] = useState<Impact>();
   const [chosen, setChosen] = useState<string[]>([]);
   const [review, setReview] = useState<{ setId: string; candidateId: string; originalId: string; seen: string[]; partialMedia?: true }>();
   const [notice, setNotice] = useState('');
   const images = assets.filter(asset => asset.kind === 'image' && asset.sha256);
-  const input = { originalAssetId: source, replacementAssetId: replacement };
+  const pointValues = points.map(value => {
+    const fields = value.trim().split(/[,，\s]+/u);
+    return fields.length === 2 && fields.every(Boolean) ? { x: Number(fields[0]), y: Number(fields[1]) } : undefined;
+  });
+  const calibration = ArtworkCalibrationSchema.safeParse({ original: pointValues.slice(0, 2), replacement: pointValues.slice(2) });
+  const input = { originalAssetId: source, replacementAssetId: replacement, ...(calibrate && calibration.success && { calibration: calibration.data }) };
   const reset = () => { setImpact(undefined); setReview(undefined); setChosen([]); setNotice(''); };
   const impact = storedImpact?.revision === revision ? storedImpact : undefined;
   const shotRows = new Map<string, Impact['rows']>();
@@ -49,12 +57,20 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
       <label>新画稿 <select value={replacement} disabled={pending} onChange={event => { reset(); setReplacement(event.target.value); }}>
         <option value="">选择图片</option>{options(source)}
       </select></label>
-      <Button variant="secondary" disabled={pending || !source || !replacement} onClick={() => handle(async run => {
+      <Button variant="secondary" disabled={pending || !source || !replacement || (calibrate && !calibration.success)} onClick={() => handle(async run => {
         reset();
         const result = await run({ kind: 'artwork-return-impact', expectedRevision: revision, input });
         setImpact(result as unknown as Impact);
       })}>查找同源镜头</Button>
     </div>
+    <details open={calibrate} onToggle={event => { if (event.currentTarget.open !== calibrate) { reset(); setCalibrate(event.currentTarget.open); } }}>
+      <summary>边距不同：校准握点与朝向</summary>
+      <p>填写原画、新画稿各自的两个对应像素点（左上为 0,0）。自动对齐两点，不移动原有道具动作。点不准时可修改后再试演。</p>
+      {['原画握点', '原画朝向点', '新画稿握点', '新画稿朝向点'].map((label, i) => <label key={label}>{label}
+        <input aria-label={label} placeholder="x, y" value={points[i]} disabled={pending} onChange={event => {
+          const value = event.currentTarget.value; reset(); setPoints(current => current.map((p, index) => index === i ? value : p));
+        }} /></label>)}
+    </details>
     {impact && <p>{impact.rows.length ? '画幅 ' + impact.dimensions.old.join(' × ') + ' → ' +
       impact.dimensions.new.join(' × ') + '。看片时核对朝向、遮挡、关节和握点。' : '没有可在此入口换源的同源镜头。'}</p>}
     {[...shotRows].map(([id, rows]) => <div className="rehearsal-workbench-row" key={id}>
@@ -64,6 +80,14 @@ export function ShotArtworkReturnControls({ assets, revision, pending, handle }:
       <div>{rows.map(row => row.blocked ? <small key={key(row)}>{row.label}：{row.blocked}</small>
         : <label key={key(row)}><input type="checkbox" checked={chosen.includes(key(row))} disabled={pending}
             onChange={event => toggle([row], event.target.checked)} /> {row.label}</label>)}</div>
+      {review && rows.filter(row => chosen.includes(key(row))).flatMap(row => (row.reviewFrames ?? []).map((frame, index) => <span key={key(row) + index}>
+        {row.label} · {frame.label}：{(['原画', '新画稿'] as const).map(label => <Button key={label} variant="secondary" disabled={pending}
+          onClick={() => handle(async run => {
+            const reply = await run({ kind: 'preview', setId: review.setId, candidateId: label === '原画' ? review.originalId : review.candidateId,
+              shotId: id, auditLocation: { revision, timeMs: frame.timeMs, layerIds: [row.layerId] } });
+            if (reply.status !== 'previewed') throw Error('此接触帧不可预览。');
+          })}>{label} · {frame.label}</Button>)}
+      </span>))}
       {review && selected.includes(id) && (['原画', '新画稿'] as const).map(label => <Button key={label} variant="secondary"
         disabled={pending} onClick={() => handle(async run => {
           const reply = await run({ kind: 'preview', setId: review.setId, candidateId: label === '原画' ? review.originalId : review.candidateId, shotId: id });

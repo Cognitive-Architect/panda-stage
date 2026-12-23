@@ -165,7 +165,9 @@ const activityByLayer = new WeakMap<Layer, {
 
 function compileLocalActivity(layer: Layer, events: PreparedLayerEvents): LocalLayerActivity | undefined {
   if ((layer.source.kind !== 'asset' && layer.source.kind !== 'control') ||
-      layer.startTimeMs || layer.shotMotion || layer.pinWarp) return undefined;
+      layer.startTimeMs || layer.shotMotion || layer.pinWarp ||
+      // An otherwise held bitmap still changes when its effect parameters are keyed.
+      layer.effectStack?.some(effect => effect.keys?.length)) return undefined;
   const cached = activityByLayer.get(layer);
   if (cached && cached.events.length === events.authored.length &&
       cached.events.every((event, i) => event === events.authored[i])) return cached.activity;

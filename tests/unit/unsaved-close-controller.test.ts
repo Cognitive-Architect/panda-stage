@@ -3,12 +3,14 @@ import { migrateProject } from '../../src/domain';
 import {
   UnsavedCloseController,
   createUnsavedCloseDialogOptions,
+  confirmSavedPerformanceIssues,
 } from '../../src/main/services/UnsavedCloseController';
 import {
   UnsavedCloseGuard,
   createCloseSyncFailureDialogOptions,
   promptRendererSyncFailureAction,
 } from '../../src/main/windows/unsaved-close-guard';
+import type { ProjectDocument, SavedPerformanceIssue } from '../../src/shared/project-api';
 import type { AutosaveTrackRequest } from '../../src/shared/recovery-api';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
@@ -131,6 +133,109 @@ describe('UnsavedCloseController', () => {
     expect(prompt).not.toHaveBeenCalled();
   });
 
+  it.each(['clean', 'discard', 'save', 'cancel'] as const)('checks retained history before actual %s window close without repeating a save confirmation', async choice => {
+    const confirmHistoryBeforeExit = vi.fn(async () => undefined);
+    const save = vi.fn(async () => undefined);
+    const discard = vi.fn(async () => undefined);
+    const prompt = vi.fn(async () => choice === 'clean' ? 'cancel' as const : choice);
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => choice === 'clean' ? null : dirtyProject,
+      prompt, save, discard, confirmHistoryBeforeExit,
+      reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const closeWindow = vi.fn();
+    const guard = new UnsavedCloseGuard({ controller: value, synchronizeRenderer, closeWindow, quitApplication: vi.fn() });
+    guard.handleWindowClose({ preventDefault: vi.fn() });
+    await guard.waitForIdle();
+    expect(confirmHistoryBeforeExit).toHaveBeenCalledTimes(choice === 'clean' || choice === 'discard' ? 1 : 0);
+    if (choice === 'clean') expect(confirmHistoryBeforeExit).toHaveBeenCalledWith(null);
+    if (choice === 'discard') expect(confirmHistoryBeforeExit).toHaveBeenCalledWith(dirtyProject);
+    expect(closeWindow).toHaveBeenCalledTimes(choice === 'cancel' ? 0 : 1);
+    expect(save).toHaveBeenCalledTimes(choice === 'save' ? 1 : 0);
+    expect(discard).toHaveBeenCalledTimes(choice === 'discard' ? 1 : 0);
+  });
+
+  it('rechecks a dirty revision that arrives during an initially clean history wait', async () => {
+    let current: AutosaveTrackRequest = {...dirtyProject, dirty: false, revision: 3, openInstanceId: 1};
+    let release!: () => void;
+    const history = new Promise<void>(resolve => { release = resolve; });
+    const prompt = vi.fn(async () => 'cancel' as const);
+    const save = vi.fn(), discard = vi.fn();
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => current.dirty ? current : null,
+      prompt, save, discard, confirmHistoryBeforeExit: () => history,
+      reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const close = value.requestClose();
+    current = {...current, dirty: true, revision: 4};
+    release();
+    await expect(close).resolves.toBe('cancelled');
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(current, 'close');
+    expect(save).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+  });
+
+  it.each(['unchanged', 'instance', 'revision', 'dirty', 'sync-failed'] as const)(
+    'probes actual renderer freshness and only repeats decisions after change: %s', async change => {
+      let current: AutosaveTrackRequest = {...dirtyProject, dirty: false, openInstanceId: 1};
+      let release!: () => void;
+      const history = new Promise<void>(resolve => { release = resolve; });
+      const confirmHistoryBeforeExit = vi.fn(async () => history);
+      const prompt = vi.fn(async () => 'cancel' as const);
+      const value = new UnsavedCloseController({
+        getDirtyProject: () => current.dirty ? current : null,
+        getCurrentProject: () => ({...current}),
+        prompt, save: vi.fn(), discard: vi.fn(), confirmHistoryBeforeExit,
+        reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+      });
+      let requestNumber = 0;
+      const synchronize = vi.fn(async () => ({ok: true as const, requestId: `sync-${++requestNumber}`}));
+      if (change === 'sync-failed') synchronize.mockImplementationOnce(async () => ({ok: true as const, requestId: 'sync-1'}))
+        .mockImplementationOnce(async () => { throw new Error('resync failed'); });
+      const closeWindow = vi.fn(), reportRendererSyncFailure = vi.fn(async () => 'continue' as const);
+      const guard = new UnsavedCloseGuard({controller: value, synchronizeRenderer: synchronize, closeWindow,
+        quitApplication: vi.fn(), reportRendererSyncFailure});
+      const event = {preventDefault: vi.fn()};
+      guard.handleWindowClose(event);
+      await vi.waitFor(() => expect(confirmHistoryBeforeExit).toHaveBeenCalledOnce());
+      if (change === 'instance') current = {...current, openInstanceId: 2};
+      if (change === 'revision' || change === 'sync-failed') current = {...current, revision: 5};
+      if (change === 'dirty') current = {...current, dirty: true};
+      release();
+      await guard.waitForIdle();
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect(synchronize).toHaveBeenCalledTimes(change === 'instance' || change === 'revision' ? 3 : 2);
+      expect(synchronize).toHaveBeenNthCalledWith(1);
+      expect(synchronize).toHaveBeenNthCalledWith(2, 'sync-1');
+      if (change === 'instance' || change === 'revision') expect(synchronize).toHaveBeenNthCalledWith(3, 'sync-2');
+      expect(confirmHistoryBeforeExit).toHaveBeenCalledTimes(change === 'instance' || change === 'revision' ? 2 : 1);
+      expect(prompt).toHaveBeenCalledTimes(change === 'dirty' ? 1 : 0);
+      expect(closeWindow).toHaveBeenCalledTimes(change === 'dirty' || change === 'sync-failed' ? 0 : 1);
+      expect(reportRendererSyncFailure).toHaveBeenCalledTimes(change === 'sync-failed' ? 1 : 0);
+    },
+  );
+
+  it('does not remove recovery for a newer version after a discard history wait', async () => {
+    let current = {...dirtyProject, openInstanceId: 1};
+    const original = current;
+    const prompt = vi.fn<(project: AutosaveTrackRequest) => Promise<'discard' | 'cancel'>>().mockResolvedValue('discard')
+      .mockResolvedValueOnce('discard').mockResolvedValueOnce('cancel');
+    const discard = vi.fn(async () => undefined);
+    const confirmHistoryBeforeExit = vi.fn(async () => true);
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => current, prompt, discard, confirmHistoryBeforeExit,
+      save: vi.fn(), reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const synchronize = vi.fn(async () => {
+      current = {...original, revision: original.revision + 1};
+    });
+    expect(await value.requestClose(synchronize)).toBe('cancelled');
+    expect(confirmHistoryBeforeExit).toHaveBeenCalledExactlyOnceWith(original);
+    expect(prompt).toHaveBeenNthCalledWith(1, original, 'close');
+    expect(prompt).toHaveBeenNthCalledWith(2, current, 'close');
+    expect(discard).not.toHaveBeenCalled();
+  });
+
   it('keeps a clean Main mirror open when Renderer synchronization fails', async () => {
     const prompt = vi.fn();
     const value = new UnsavedCloseController({
@@ -198,7 +303,7 @@ describe('UnsavedCloseController', () => {
     releasePendingWork();
     await guard.waitForIdle();
 
-    expect(order).toEqual(['pending-work', 'renderer-sync']);
+    expect(order).toEqual(['pending-work', 'renderer-sync', 'renderer-sync', 'renderer-sync']);
     expect(closeWindow).toHaveBeenCalledOnce();
   });
 
@@ -229,7 +334,7 @@ describe('UnsavedCloseController', () => {
       'allow-close',
     );
     expect(harness.save).not.toHaveBeenCalled();
-    expect(harness.discard).toHaveBeenCalledWith(dirtyProject);
+    expect(harness.discard).toHaveBeenCalledWith(dirtyProject, 'close');
   });
 
   it('keeps the window open and reports a discard failure', async () => {
@@ -604,5 +709,111 @@ describe('UnsavedCloseController', () => {
     expect(duringDialogQuit.preventDefault).toHaveBeenCalledOnce();
     expect(synchronize).toHaveBeenCalledOnce();
     expect(reportRendererSyncFailure).toHaveBeenCalledOnce();
+  });
+});
+
+describe('saved performance feedback before closing', () => {
+  const shotId = dirtyProject.project.shots[0]!.id;
+  const second = 'a0000000-0000-4000-8000-000000000082';
+  const saved = (issues: SavedPerformanceIssue[]): ProjectDocument => ({
+    projectRoot: dirtyProject.projectRoot, projectFilePath: dirtyProject.projectRoot + '/project.json',
+    project: dirtyProject.project, migrated: false, sourceVersion: dirtyProject.project.schemaVersion, savedPerformanceIssues: issues,
+  });
+  it.each(['first-prompt', 'failed-retry'] as const)('cancels close rather than losing retained history after %s', async stage => {
+    const issues: SavedPerformanceIssue[] = [{ shotId, pending: 1, omitted: 0, directoryUnavailable: true }];
+    const prompt = vi.fn(async (options: ReturnType<typeof createUnsavedCloseDialogOptions>) => ({ response: options.cancelId! }));
+    if (stage === 'failed-retry') prompt.mockResolvedValueOnce({ response: 0 });
+    const retry = vi.fn(async () => issues);
+    const read = vi.fn(async () => issues);
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => null,
+      getCurrentProject: () => ({...dirtyProject, dirty: false}),
+      prompt: vi.fn(), save: vi.fn(), discard: vi.fn(),
+      confirmHistoryBeforeExit: async () => confirmSavedPerformanceIssues(saved([]), prompt, retry, read, false),
+      reportSaveFailure: vi.fn(), reportDiscardFailure: vi.fn(),
+    });
+    const closeWindow = vi.fn();
+    const guard = new UnsavedCloseGuard({ controller: value, synchronizeRenderer, closeWindow, quitApplication: vi.fn() });
+    const event = { preventDefault: vi.fn() };
+    guard.handleWindowClose(event);
+    await guard.waitForIdle();
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(prompt).toHaveBeenCalledTimes(stage === 'first-prompt' ? 1 : 2);
+    expect(retry).toHaveBeenCalledTimes(stage === 'first-prompt' ? 0 : 1);
+    for (const [options] of prompt.mock.calls) {
+      expect(options.buttons?.[options.cancelId!]).toBe('取消');
+    }
+    expect(await read()).toEqual(issues);
+    // A later explicitly authorized continue is not mistaken for cancellation.
+    prompt.mockResolvedValueOnce({ response: 1 });
+    guard.handleWindowClose(event);
+    await guard.waitForIdle();
+    expect(closeWindow).toHaveBeenCalledOnce();
+  });
+
+  it.each(['save', 'discard'] as const)('propagates history cancellation on a dirty %s close', async choice => {
+    const prompt = vi.fn(async (options: ReturnType<typeof createUnsavedCloseDialogOptions>) => ({ response: options.cancelId! }));
+    const read = vi.fn(async () => [{ shotId, pending: 1, omitted: 0 }]);
+    const retry = vi.fn(async () => []);
+    const confirm = () => confirmSavedPerformanceIssues(saved([]), prompt, retry, read, choice === 'save');
+    const save = vi.fn(async () => ({ proceed: await confirm() }));
+    const discard = vi.fn(async () => undefined);
+    const reportSaveFailure = vi.fn(), reportDiscardFailure = vi.fn();
+    const value = new UnsavedCloseController({
+      getDirtyProject: () => dirtyProject,
+      prompt: async () => choice, save, discard, confirmHistoryBeforeExit: confirm,
+      reportSaveFailure, reportDiscardFailure,
+    });
+    expect(await value.requestClose()).toBe('cancelled');
+    expect(save).toHaveBeenCalledTimes(choice === 'save' ? 1 : 0);
+    expect(discard).not.toHaveBeenCalled();
+    expect(reportSaveFailure).not.toHaveBeenCalled();
+    expect(reportDiscardFailure).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+    if (choice === 'save') expect(await value.requestSwitch(dirtyProject)).toBe('saved-cancelled');
+  });
+
+  it('does not offer a useless retry for permanently omitted records', async () => {
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn(async () => []);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => [{ shotId, pending: 0, omitted: 1 }]);
+    expect(prompt).toHaveBeenCalledWith(expect.objectContaining({
+      buttons: ['继续', '取消'], cancelId: 1, detail: expect.stringContaining('已省略（不能补存）'),
+    }));
+    expect(retry).not.toHaveBeenCalled();
+  });
+  it('retries only writable records and distinguishes remaining omissions', async () => {
+    const original = [{ shotId, pending: 1, omitted: 1 }, { shotId: second, pending: 0, omitted: 2 }];
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn(async () => [{ ...original[0]!, pending: 0 }, original[1]!]);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => original);
+    expect(prompt).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      buttons: ['重试补存', '继续', '取消'], detail: expect.stringContaining('待补存'),
+    }));
+    expect(retry).toHaveBeenCalledExactlyOnceWith(shotId);
+    expect(prompt).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      buttons: ['继续', '取消'], detail: expect.stringContaining('已省略（不能补存）'),
+    }));
+    expect(original[0]!.pending).toBe(1);
+  });
+  it('warns on an unknown read even without a current receipt, and retries only after a verified recheck', async () => {
+    const prompt = vi.fn(async () => ({ response: 0 }));
+    const retry = vi.fn(async () => []);
+    const read = vi.fn<() => Promise<SavedPerformanceIssue[]>>()
+      .mockRejectedValueOnce(new Error('directory missing'))
+      .mockResolvedValueOnce([{ shotId, pending: 1, omitted: 0 }]);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, read, false);
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      buttons: ['重试检查', '继续', '取消'], message: '暂时无法确认旧动作是否全部存下。',
+    }));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(retry).toHaveBeenCalledExactlyOnceWith(shotId);
+  });
+  it('leaves the original saved history untouched if the author continues', async () => {
+    const prompt = vi.fn(async () => ({ response: 1 }));
+    const retry = vi.fn(async () => []);
+    await confirmSavedPerformanceIssues(saved([]), prompt, retry, async () => [{ shotId, pending: 1, omitted: 0 }]);
+    expect(retry).not.toHaveBeenCalled();
+    expect(prompt).toHaveBeenCalledTimes(1);
   });
 });

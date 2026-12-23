@@ -1,0 +1,117 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AudioAsset, Project } from '../../../domain';
+import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
+import { prepareScriptLineVoiceCandidate, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
+import { editShotTake, preserveShotTakes } from '../../../domain/services/ShotTakeService';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import type { EditorialPreviewGeometry } from './GenesisScriptContext';
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(3).replace(/\.?0+$/u, '')}s`;
+const span = ({ startMs, endMs }: { startMs: number; endMs: number }) => `${seconds(startMs)}–${seconds(endMs)}`;
+
+export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dialogueId, text, disabled, onPreview, onAdopt }: {
+  snapshot: EditorProjectSnapshot; sourceId: string; shotId: string; dialogueId: string; text: string; disabled: boolean;
+  onPreview?: (draft: Project, shotId: string, range: 'shot', geometry: EditorialPreviewGeometry) => boolean;
+  onAdopt(): void;
+}) {
+  const line = snapshot.project.shots.find(row => row.id === shotId)?.dialogues.find(row => row.id === dialogueId);
+  const oldAssetId = snapshot.project.shots.find(row => row.id === shotId)?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
+  const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && Boolean(row.sha256) && Boolean(row.durationMs) && row.metadata?.status !== 'error');
+  const [assetId, chooseAsset] = useState('');
+  const [cropStart, setCropStart] = useState('0');
+  const [cropEnd, setCropEnd] = useState('');
+  const [subtitleOpening, setSubtitleOpening] = useState<ScriptLineSubtitleOpening>('keep');
+  const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; result: ScriptLineVoiceRevisionPlan }>();
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState<string>();
+  const request = useRef<string | undefined>(undefined);
+  const busy = pending !== undefined && request.current === pending;
+  const instance = editorProjectStore.getProjectInstanceId();
+  const ready = plan?.snapshot === snapshot ? plan.result : undefined;
+  const target = describeScriptLineVoiceTarget(snapshot.project, shotId);
+  const cancelRequest = useCallback(() => {
+    const id = request.current;
+    request.current = undefined;
+    if (id) void window.pandaStage?.assets?.cancelMouthPoseAnalysis?.(id)?.catch(() => undefined);
+  }, []);
+  useEffect(() => () => cancelRequest(), [snapshot, assetId, subtitleOpening, disabled, cancelRequest]);
+  const selectedAsset = assets.find(row => row.id === assetId);
+  const input = { sourceId, shotId, dialogueId, text, assetId,
+    sourceStartMs: cropStart.trim() ? Math.round(Number(cropStart) * 1000) : undefined,
+    sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined };
+  function compare() {
+    if (disabled || busy || editorProjectStore.getSnapshot() !== snapshot) return;
+    try { setPlan({ snapshot, result: planScriptLineVoiceRevision(snapshot.project, input) }); setError(''); }
+    catch (failure) { setPlan(undefined); setError(failure instanceof Error ? failure.message : '无法比较录音。'); }
+  }
+  async function act(mode: ScriptLineVoiceMode, adopt: boolean) {
+    if (disabled || busy || !ready || request.current || instance === null || editorProjectStore.getSnapshot() !== snapshot) return;
+    const id = crypto.randomUUID();
+    request.current = id;
+    const live = () => request.current === id && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance;
+    setPending(id); setError('');
+    try {
+      const prepared = await prepareScriptLineVoiceCandidate(snapshot, input, mode, subtitleOpening, window.pandaStage.assets, live, id);
+      if (!live()) return;
+      if (adopt) {
+        editorProjectStore.updateProject(prepared.project, '采纳单句改稿及录音');
+        onAdopt();
+      } else if (!onPreview?.(preserveShotTakes(snapshot.project, prepared.project), shotId, 'shot', { width: prepared.project.width, height: prepared.project.height,
+        fit: 'contain', startTimeMs: Math.max(0, prepared.receipt.recordingTiming.startMs - 250) })) throw new Error('请先关闭当前预览。');
+    } catch (failure) {
+      if (live()) setError(failure instanceof Error ? failure.message : '新录音未应用。');
+    } finally {
+      if (request.current === id) { request.current = undefined; setPending(undefined); }
+    }
+  }
+  return <details>
+    <summary>本句换录</summary>
+    <p>当前编辑演法：{target.editingTakeName}</p>
+    {target.occurrences.length > 0 && <ul className="auto-scene-issues">
+      {target.occurrences.map(row => <li key={row.sequenceId + ':' + row.occurrenceId}>
+        作品出场：{row.sequenceName} · {row.takeName}{row.matchesEditing ? '' : '（与当前编辑不一致）'}
+      </li>)}
+    </ul>}
+    {target.switchTo && <button type="button" disabled={disabled || busy} onClick={() => {
+      if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+      try {
+        const takeId = target.switchTo!.id;
+        editorProjectStore.editProject(project => editShotTake(project, shotId, { kind: 'switch', takeId }), '切换至实际作品出场演法');
+        onAdopt(); // Old impact no longer describes the newly selected take.
+      } catch (failure) { setError(failure instanceof Error ? failure.message : '无法切换演法。'); }
+    }}>切换至作品演法“{target.switchTo.name}”并重新核对</button>}
+    <label>新录音<select aria-label="选择本句新录音" value={assetId} disabled={disabled || busy} onChange={event => { chooseAsset(event.target.value); setCropStart('0'); setCropEnd(''); setPlan(undefined); setError(''); }}>
+      <option value="">从已导入录音选择</option>
+      {assets.map(row => <option key={row.id} value={row.id}>{row.name} · {seconds(row.durationMs!)}</option>)}
+    </select></label>
+    {selectedAsset && <details><summary>只用这份录音的一段</summary>
+      <label>源起点（秒）<input type="number" min={0} max={selectedAsset.durationMs! / 1000} step="0.001" value={cropStart} disabled={disabled || busy}
+        onChange={event => { setCropStart(event.target.value); setPlan(undefined); }} /></label>
+      <label>源终点（秒）<input type="number" min={0} max={selectedAsset.durationMs! / 1000} step="0.001" placeholder={String(selectedAsset.durationMs! / 1000)} value={cropEnd} disabled={disabled || busy}
+        onChange={event => { setCropEnd(event.target.value); setPlan(undefined); }} /></label>
+    </details>}
+    <label>字幕开头<select value={subtitleOpening} disabled={disabled || busy} onChange={event => setSubtitleOpening(event.target.value === 'onset' ? 'onset' : 'keep')}>
+      <option value="keep">保留原时点</option><option value="onset">新录音开口时</option>
+    </select></label>
+    <button type="button" className="auto-scene-secondary-btn" disabled={disabled || busy || !assetId} onClick={compare}>比较两种时段</button>
+    {ready && <ul className="auto-scene-issues">
+      <li>原对白 {span(ready.oldTiming)} · 原录音 {ready.oldAssetId ? span(ready.oldRecording) : '未录音'}
+        {onPreview && <button type="button" disabled={disabled || busy || ready.target.occurrences.some(row => !row.matchesEditing)} onClick={() => {
+          if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+          if (!onPreview(snapshot.project, shotId, 'shot', { width: snapshot.project.width, height: snapshot.project.height,
+            fit: 'contain', startTimeMs: Math.max(0, ready.oldTiming.startMs - 250) })) setError('请先关闭当前预览。');
+        }}>听原版</button>}</li>
+      {ready.choices.map(choice => <li key={choice.mode}>
+        <strong>{choice.mode === 'keep' ? '保留时段' : '调整时段'}</strong> · 对白 {span(choice.dialogueTiming)}；录音 {span(choice.recordingTiming)}；尾部留白 {seconds(choice.remainingSilenceMs)}
+        {choice.blockers.map(message => <div key={message}>{message}</div>)}
+        {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
+        {choice.conflictingAudio.map(row => <div key={row.clipId}>相邻配音：{row.name} · {span(row)}</div>)}
+        {onPreview && <button type="button" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, false)}>试听{choice.mode === 'keep' ? '保留版' : '调整版'}</button>}
+        <button type="button" className="auto-scene-primary-btn" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, true)}>采纳{choice.mode === 'keep' ? '保留版' : '调整版'}</button>
+      </li>)}
+      <li>{ready.mouth === 'analyze' ? '新录音将重新分析自动口型，保留手调' : ready.mouth === 'none' ? '心声或旁白不新增张嘴' : ready.mouth === 'native' ? '沿用本角色的正式自动说话表现' : '需要确认说话实例'}</li>
+    </ul>}
+    {busy && <p role="status">正在核对录音与口型… <button type="button" onClick={() => { cancelRequest(); setPending(undefined); }}>取消</button></p>}
+    {error && <p role="alert">{error}</p>}
+  </details>;
+}

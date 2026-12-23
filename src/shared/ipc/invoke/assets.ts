@@ -1,4 +1,4 @@
-import { GenesisHealthRequestSchema, GenesisHealthResponseSchema, GenesisRestoreRequestSchema, GenesisRestoreResponseSchema } from '../../genesis-completion-api';
+import { AssetFolderRelinkRequestSchema, AssetFolderRelinkResponseSchema, AssetFolderRelinkApplySchema, AssetFolderRelinkApplyResponseSchema, GenesisHealthRequestSchema, GenesisHealthResponseSchema, GenesisRestoreRequestSchema, GenesisRestoreResponseSchema } from '../../genesis-completion-api';
 import { GenesisVisualPlanRequestSchema, GenesisVisualPlanResponseSchema, GenesisVisualCommitRequestSchema, GenesisVisualCommitResponseSchema } from '../../genesis-visual-api';
 import { z } from 'zod';
 import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
@@ -57,6 +57,8 @@ export const assetsInvoke = {
     response: GenesisActorResponseSchema,
   },
   genesisHealth: { channel: IPC_CHANNELS.GENESIS_HEALTH, request: GenesisHealthRequestSchema, response: GenesisHealthResponseSchema },
+  assetFolderRelinkPlan: { channel: IPC_CHANNELS.ASSET_FOLDER_RELINK_PLAN, request: AssetFolderRelinkRequestSchema, response: AssetFolderRelinkResponseSchema },
+  assetFolderRelinkApply: { channel: IPC_CHANNELS.ASSET_FOLDER_RELINK_APPLY, request: AssetFolderRelinkApplySchema, response: AssetFolderRelinkApplyResponseSchema },
   genesisRestore: { channel: IPC_CHANNELS.GENESIS_RESTORE_ASSET, request: GenesisRestoreRequestSchema, response: GenesisRestoreResponseSchema },
   planGenesisVisual: { channel: IPC_CHANNELS.GENESIS_PLAN_VISUAL, request: GenesisVisualPlanRequestSchema, response: GenesisVisualPlanResponseSchema },
   commitGenesisVisual: { channel: IPC_CHANNELS.GENESIS_COMMIT_VISUAL, request: GenesisVisualCommitRequestSchema, response: GenesisVisualCommitResponseSchema },

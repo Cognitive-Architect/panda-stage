@@ -1,3 +1,4 @@
+import { CrowdReactionEditSchema } from '../domain/models/crowdReaction';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 import type { StagePickToken } from '../domain/services/StagePickService';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
@@ -354,7 +355,12 @@ const ReviewReworkShape = { ...GuardedScene, markId: z.uuid(),
 const EditorialCueRetimeShape = { ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
   cueId: z.uuid(), deltaFrames: z.int().min(-240).max(240), audioPolicy: EffectRetimeAudioPolicySchema.optional() };
 const MotionMapShape = { ...GuardedScene, layerId: z.uuid(), startMs: TimeMsSchema,
-  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(), rules: z.array(CharacterMotionMappingRuleSchema).optional(),
+  sourceCharacterId: z.uuid(), sourceActionId: z.uuid(),
+  sourceOccurrence: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), eventId: z.uuid() }).optional(),
+  sourceRange: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
+  placementScope: z.discriminatedUnion('kind',[z.strictObject({kind:z.literal('source-shot')}),
+    z.strictObject({kind:z.literal('occurrence'),sequenceId:z.uuid(),occurrenceId:z.uuid()})]).optional(),
+  rules: z.array(CharacterMotionMappingRuleSchema).optional(),
   boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional() };
 const MotionTemplateShape = { ...GuardedScene, layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.enum(['teleport', 'shake', 'sway', 'nod', 'head-shake', 'look-up', 'look-down', 'smooth-head-shake']),
@@ -1019,6 +1025,13 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     basis: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('frozen'), jobId: z.uuid(), timeMs: TimeMsSchema }),
       z.strictObject({ kind: z.literal('live-reviewed') })]), ...Scene, expectedRevision: TimeMsSchema,
     locator: ImpactReworkLocatorSchema, edit: ImpactReworkEditSchema, protected: z.array(ImpactReworkProtectionSchema).max(16).optional() }),
+  z.strictObject({ name: z.literal('prop.group.create'), ...GuardedScene, input: z.strictObject({
+    assetId: z.uuid(), count: z.number().int().min(1).max(99), columns: z.number().int().min(1).max(99),
+    spacing: z.number().positive().max(1920), scale: z.number().positive(), x: z.number().finite(), y: z.number().finite() }) }),
+  z.strictObject({ name: z.literal('prop.group.layout'), ...GuardedScene, groupId: z.uuid(), timeMs: TimeMsSchema.optional(), input: z.strictObject({
+    columns: z.number().int().min(1).max(99), spacing: z.number().positive().max(1920), reverse: z.boolean().optional() }) }),
+  z.strictObject({ name: z.literal('prop.group.member'), ...GuardedScene, groupId: z.uuid(), memberId: z.uuid(),
+    timeMs: TimeMsSchema, action: z.enum(['independent', 'return']) }),
   z.strictObject({ name: z.literal('prop.handoff.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema, previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('prop.handoff.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), input: PropHandoffSchema }),
   z.strictObject({ name: z.literal('prop.handoff.catch.plan'), ...GuardedScene, input: AuthoredPropCatchSchema,
@@ -1253,6 +1266,22 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('dialogue.voice.splice.analyze'), ...GuardedScene, dialogueId: z.uuid(), apply: z.boolean().optional() }),
   z.strictObject({ name: z.literal('dialogue.voice.splice.plan'), ...GuardedScene, dialogueId: z.uuid(),
     selection: DialogueVoiceSpliceInputSchema.omit({ shotId: true, dialogueId: true }) }),
+  z.strictObject({ name: z.literal('dialogue.script-line.plan'), ...GuardedScene,
+    sourceId: z.uuid(), dialogueId: z.uuid(), text: z.string().trim().min(1).max(8_000) }),
+  z.strictObject({ name: z.literal('dialogue.script-line.apply'), ...GuardedScene,
+    sourceId: z.uuid(), dialogueId: z.uuid(), text: z.string().trim().min(1).max(8_000),
+    expectedCurrentText: z.string().min(1).max(10_000) }),
+  z.strictObject({ name: z.literal('dialogue.script-line.voice.plan'), ...GuardedScene,
+    sourceId: z.uuid(), dialogueId: z.uuid(), text: z.string().trim().min(1).max(8_000),
+    assetId: z.uuid(), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional() }),
+  z.strictObject({ name: z.literal('dialogue.script-line.voice.preview'), ...GuardedScene,
+    sourceId: z.uuid(), dialogueId: z.uuid(), text: z.string().trim().min(1).max(8_000),
+    assetId: z.uuid(), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+    expectedCurrentText: z.string().min(1).max(10_000), mode: z.enum(['keep', 'adjust']), subtitleOpening: z.enum(['keep', 'onset']) }),
+  z.strictObject({ name: z.literal('dialogue.script-line.voice.apply'), ...GuardedScene,
+    sourceId: z.uuid(), dialogueId: z.uuid(), text: z.string().trim().min(1).max(8_000),
+    assetId: z.uuid(), sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+    expectedCurrentText: z.string().min(1).max(10_000), mode: z.enum(['keep', 'adjust']), subtitleOpening: z.enum(['keep', 'onset']) }),
   z.strictObject({ name: z.literal('dialogue.recording-review'), ...GuardedScene,
     scriptSourceId: z.uuid(), recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
     rows: z.array(z.strictObject({ rowId: z.string().trim().min(1).max(80), dialogueId: z.uuid().optional(),
@@ -1283,7 +1312,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('motion.mapping.plan'), ...MotionMapShape }),
   z.strictObject({ name: z.literal('motion.template.plan'), ...MotionTemplateShape }),
   z.strictObject({ name: z.literal('motion.template.apply'), ...MotionTemplateShape }),
-  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, allowPartial: z.boolean().optional() })
+  z.strictObject({ name: z.literal('motion.mapping.apply'), ...MotionMapShape, allowPartial: z.boolean().optional(),
+    confirmRecalibratedPivot: z.boolean().optional() })
     .refine(command => Boolean(command.rules?.length || command.boneRules?.length), 'Choose a Part or Bone mapping before applying.'),
   characterPartKeyframeStep.extend(GuardedScene),
   z.strictObject({ name: z.literal('dialogue.schedule.apply'), ...DialogueScheduleShape, extendShotToMs: TimeMsSchema.optional() }),
@@ -1362,6 +1392,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('references'), shotId: z.uuid() }),
     z.strictObject({ kind: z.literal('rebind'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), shotId: z.uuid(),
+      allowCrosscutVoiceTrim: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('separate-artwork-occurrence'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
       allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('locate'), sequenceId: z.uuid(), timeMs: TimeMsSchema, jump: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('play'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema }),
@@ -1527,6 +1559,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     shotId: z.uuid(), title: NameSchema, input: EnsembleExchangeCaptureSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...EnsembleExtractSelection }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.apply'), ...EnsembleExtractSelection }),
+  z.strictObject({ name: z.literal('crowd.reaction.plan'), ...GuardedScene, edit: CrowdReactionEditSchema }),
+  z.strictObject({ name: z.literal('crowd.reaction.apply'), ...GuardedScene, edit: CrowdReactionEditSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.rhythm.plan'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.rhythm.apply'), ...GuardedScene, selection: EnsembleRhythmSelectionSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.save'), ...Scene, expectedRevision: TimeMsSchema,

@@ -1,3 +1,4 @@
+import { CharacterSkinRecolorControls } from './CharacterSkinRecolorControls';
 import { useState } from 'react';
 import { previewCharacterReplacementMotion } from '../../../domain/services/CharacterSkinAndMigrationService';
 import {
@@ -139,6 +140,10 @@ export function CharacterSkinInspectorSection({
         </details>
       ) : null}
 
+      {character.mode === 'adaptive-parts' && <CharacterSkinRecolorControls
+        key={`${project.id}:${shot.id}:${layer.id}:${resolveActiveSkinIdAtTime(character, layer, shot.timelineEvents, currentTimeMs)}`}
+        project={project} shot={shot} layer={layer} sourceSkinId={resolveActiveSkinIdAtTime(character, layer, shot.timelineEvents, currentTimeMs)}
+        timeMs={currentTimeMs} disabled={locked} />}
       {skins.length > 0 ? (
         <div className="character-skin-controls">
           <select

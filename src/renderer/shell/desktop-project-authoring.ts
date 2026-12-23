@@ -17,7 +17,6 @@ import {
   detachShotFromSharedScene,
   extractSharedSceneFromShot,
   linkExistingShotToSharedScene,
-  pushLocalOverrideToSharedScene,
   removeProjectRule,
   replaceAudioAssetInPlace,
   replaceCharacterDefinitionInPlace,
@@ -37,6 +36,7 @@ import {
   upsertProjectRule,
   type Project,
 } from '../../domain';
+import { previewSharedDoorContinuation, previewSharedScenePush } from '../../domain/services/SharedSceneContinuityService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
 export type DesktopProjectAuthoringCommand = Extract<
@@ -223,12 +223,16 @@ export function applyDesktopProjectAuthoringCommand(
       };
     }
     if (op.kind === 'push') {
-      const res = pushLocalOverrideToSharedScene(project, op.shotId, op.memberId, op.groups);
+      const res = previewSharedScenePush(project, op.shotId, op.memberId, op.groups);
       return {
         project: res.project,
         label: '回推局部修改到共享布景',
-        value: { kind: op.kind, affectedShotIds: res.affectedShotIds },
+        value: { kind: op.kind, affectedShotIds: res.affected.map(row => row.shotId) },
       };
+    }
+    if (op.kind === 'carry-door') {
+      const res = previewSharedDoorContinuation(project, op, op.hingeMarkId);
+      return { project: res.project, label: '延续共享门局部姿态', value: { kind: op.kind, before: res.before, after: res.after } };
     }
     if (op.kind === 'detach') {
       return {

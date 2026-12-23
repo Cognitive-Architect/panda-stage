@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { actorOutput, actorSegment, projectActorDelivery } from '../../shared/actor-delivery';
 import type { BrowserWindow } from 'electron';
 import type { ReviewTarget } from '../../shared/export-review';
 import {
@@ -19,10 +21,10 @@ interface ExportPreparationIpcDependencies {
   service: ExportPreparationService;
   resources?: {
     getCurrentProjectSnapshot: ExportPreparationServiceOptions['getCurrentProjectSnapshot'];
-    idle: Pick<IdleRenderService, 'command'>;
+    idle: Pick<IdleRenderService, 'command' | 'setForeground'>;
     exporter: Pick<ExportService, 'manageExportCache' | 'setDrawingMode'>;
   };
-  queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
+  queue?: Pick<ExportQueue, 'command' | 'accept' | 'derive'> & Partial<Pick<ExportQueue, 'provenance' | 'submitMany'>>;
   chooseSideOutput?: (window: BrowserWindow, source: string, target: ReviewTarget) => Promise<string | undefined>;
   reveal?: (output: string) => void;
   probeOutput?: (request: ReturnType<typeof ExportWorkbenchProbeRequestSchema.parse>) => Promise<void>;
@@ -50,10 +52,17 @@ export function registerExportPreparationIpcHandlers(
       if (request.operation === 'drawing') return contract.response.parse({
         kind: 'drawing', accepted: resources.exporter.setDrawingMode(request.jobId, request.mode),
       });
-      const { projectRoot: root, projectId, openInstanceId: instanceId, revision } = request.context;
+      const { projectRoot: root, projectId, openInstanceId: instanceId } = request.context;
       const current = resources.getCurrentProjectSnapshot(root);
-      if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId ||
-          current.revision !== revision) return error('STALE');
+      if (!current || current.project.id !== projectId || current.openInstanceId !== instanceId) return error('STALE');
+      // Playback is an advisory hold on the same open instance, not a
+      // revision-dependent edit. An edit while playing must not lose the hold.
+      if (request.operation === 'foreground') {
+        resources.idle.setForeground({ root, projectId, instanceId }, request.active);
+        return contract.response.parse({ kind: 'foreground', accepted: true });
+      }
+      const { revision } = request.context;
+      if (current.revision !== revision) return error('STALE');
       if (request.operation === 'idle') {
         const data = resources.idle.command({ root, projectId, instanceId, revision }, request.action);
         return contract.response.parse({ kind: 'idle', data });
@@ -95,11 +104,44 @@ export function registerExportPreparationIpcHandlers(
         const data = await queue.derive({ jobId: randomUUID(), sourceJobId, target, outputPath });
         return contract.response.parse({ ok: true, data });
       }
+      if (action.kind === 'actor-retry') {
+        if (!queue.submitMany) throw new QueueCommandError('QUEUE_UNAVAILABLE');
+        const item = await queue.command({ kind: 'status', jobId: action.jobId });
+        if (!('state' in item) || item.snapshotId || !item.actorDelivery || !item.actorProjectRoot || !item.actorOutput ||
+            !['failed', 'attention'].includes(item.state)) throw new QueueCommandError('INVALID_STATE');
+        const key = (root: string) => process.platform === 'win32' ? path.resolve(root).toLowerCase() : path.resolve(root);
+        if (key(action.projectRoot) !== key(item.actorProjectRoot)) throw new QueueCommandError('PROJECT_SESSION_CHANGED');
+        const current = dependencies.resources?.getCurrentProjectSnapshot(action.projectRoot);
+        if (!current || current.project.id !== item.projectId || current.openInstanceId !== action.openInstanceId || current.revision !== action.revision) throw new QueueCommandError('PROJECT_SESSION_CHANGED');
+        const { scope } = projectActorDelivery(current.project, item.actorDelivery);
+        const result = await queue.submitMany(action.projectRoot, current, [{ jobId: randomUUID(), outputPath: item.outputPath,
+          actorDelivery: item.actorDelivery, cameraMode: 'static',
+          target: { format: 'webm', scope, output: actorOutput(item.actorOutput, current.project, item.actorDelivery) } }], undefined, action.dialogueSilence);
+        if (!result.deliveries[0]?.ok) throw new QueueCommandError('PREPARATION_FAILED');
+        return contract.response.parse({ ok: true, data: result.deliveries[0].data });
+      }
+      if (action.kind === 'actor-batch') {
+        if (!queue.submitMany) throw new QueueCommandError('QUEUE_UNAVAILABLE');
+        const { root, outputPath, snapshot } = await service.consumeActorBatchSelection(action.selectionId, action.revision);
+        const base = path.parse(outputPath);
+        const requests = ([0, 1] as const).map(index => {
+          const actorDelivery = actorSegment(action.batch, index);
+          const { scope } = projectActorDelivery(snapshot.project, actorDelivery);
+          const { startMs, endMs } = actorDelivery.range;
+          return { jobId: randomUUID(), outputPath: path.join(base.dir, base.name + '-' + actorDelivery.layerId.slice(0, 8) + '-' + startMs + '-' + endMs + '.webm'),
+            target: { format: 'webm' as const, scope, output: actorOutput(action.output, snapshot.project, actorDelivery) },
+            actorDelivery, cameraMode: 'static' as const };
+        });
+        const result = await queue.submitMany(root, snapshot, requests, undefined, action.dialogueSilence);
+        const first = result.deliveries.find(row => row.ok);
+        if (!first?.ok || result.deliveries.some(row => !row.ok)) throw new QueueCommandError('COPIES_INCOMPLETE');
+        return contract.response.parse({ ok: true, data: first.data });
+      }
       if (action.kind === 'accept') {
         const { snapshotId } = action;
         const input = await service.acquireCandidateForExport(snapshotId);
         try {
-          const data = await queue.accept(input, action.edition, action.copies);
+          const data = await queue.accept(input, action.edition, action.copies, action.portraitProfileId);
           return contract.response.parse({ ok: true, data });
         } finally {
           await service.finalizeCandidateExport(snapshotId).catch(() => {
