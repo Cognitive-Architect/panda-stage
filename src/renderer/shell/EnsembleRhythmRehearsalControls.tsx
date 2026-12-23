@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { Project, Shot } from '../../domain';
+import { contactHandBones } from '../../domain/character-semantic-slots';
+import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
 import { effectDriverTime } from '../../domain/models/effectCue';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
 import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
-type Candidate = { id: string; version: number; label: string; changed: number };
+type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown };
 
 /** Two selected source beats, two explicit local cues; no old actor or sound copied. */
 export function EnsembleRhythmRehearsalControls({ project, shot, revision, blocked, dispatch, release }: {
@@ -21,6 +23,12 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const [second, setSecond] = useState('');
   const [anchor, setAnchor] = useState('');
   const [moving, setMoving] = useState('');
+  const [hand, setHand] = useState('');
+  const [grip, setGrip] = useState('');
+  const [approach, setApproach] = useState(0);
+  const [contact, setContact] = useState(2);
+  const [recovery, setRecovery] = useState(4);
+  const [acceptDefinition, setAcceptDefinition] = useState(false);
   const [group, setGroup] = useState<{ id: string; candidates: Candidate[]; limitations: string[] }>();
   const [seen, setSeen] = useState<string[]>([]);
   const [note, setNote] = useState('');
@@ -45,12 +53,21 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const movingCues = cues.flatMap(cue => cue.driver.kind === 'event' ? shot.timelineEvents.flatMap(event =>
     event.id === cue.driver.id && event.type === 'character-action' ? [{ cue, event }] : []) : []);
   const selected = movingCues.find(row => row.cue.id === moving);
+  const selectedLayer = shot.layers.find(row => row.id === selected?.event.layerId);
+  const actor = selectedLayer && resolveLayerCharacter(project, selectedLayer);
+  const hands = actor?.mode === 'adaptive-parts' ? contactHandBones(actor) : [];
+  const gripMarks = shot.layers.filter(row => row.id !== selectedLayer?.id).flatMap(layer =>
+    (layer.contactMarks ?? []).filter(mark => mark.kind === 'grip').map(mark => ({ layer, mark, key: layer.id + ':' + mark.id })));
+  const selectedGrip = gripMarks.find(row => row.key === grip);
+  const validGrip = !hand && !grip || hands.some(bone => bone.id === hand) && !!selectedGrip &&
+    [approach, contact, recovery].every(value => Number.isInteger(value) && value >= 0 && value <= 120) &&
+    approach < contact && contact < recovery;
   const ready = !!from && !!to && from.offsetMs < to.offsetMs && Number.isInteger(duration) && duration > to.offsetMs &&
-    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected;
+    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip;
   if (!recipes.length || !movingCues.length) return null;
   return <details><summary>新演员只借相邻节奏 · 带声试演</summary>
     {!group ? <fieldset disabled={blocked}>
-      <p>固定第一个本镜接点，仅移动第二个本镜已有动作及其已绑定声音；不复制旧造型、关节、配音、机位，不重算未知接触。</p>
+      <p>固定第一个本镜接点，仅移动第二个本镜已有动作及其已绑定声音；不复制旧造型、关节、配音、机位。可明确选新演员手骨与道具握点重算，未知接触仍不改。</p>
       <label>已保存节奏配方<select value={recipeId} onChange={e => { setRecipe(e.target.value); setFirst(''); setSecond(''); }}>
         <option value="">选择配方</option>{recipes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
       <label>旧片段长度（ms）<input type="number" min={1} max={3_600_000} value={duration} onChange={e => setDuration(e.target.valueAsNumber)}/></label>
@@ -62,22 +79,37 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
         {marks.map(row => <option key={row.id} value={row.id}>{row.label} · {row.offsetMs} ms</option>)}</select></label>
       <label>本镜固定第一接点<select value={anchor} onChange={e => setAnchor(e.target.value)}><option value="">选择已绑定接点</option>
         {cues.map(row => <option key={row.id} value={row.id}>{row.name} · {effectDriverTime(shot, row.driver)} ms</option>)}</select></label>
-      <label>新演员第二接点<select value={moving} onChange={e => setMoving(e.target.value)}><option value="">选择已有动作关联</option>
+      <label>新演员第二接点<select value={moving} onChange={e => { setMoving(e.target.value); setHand(''); setGrip(''); }}><option value="">选择已有动作关联</option>
         {movingCues.map(({ cue, event }) => <option key={cue.id} value={cue.id}>{cue.name} · {shot.layers.find(row => row.id === event.layerId)?.name}</option>)}</select></label>
+      {hands.length > 0 && gripMarks.length > 0 && <>
+        <label>重算新演员手骨<select value={hand} onChange={e => { setHand(e.target.value); if (!e.target.value) setGrip(''); }}>
+          <option value="">不重算握点</option>{hands.map(row => <option key={row.id} value={row.id}>{row.name ?? row.semanticSlot}</option>)}</select></label>
+        {hand && <>
+          <label>新戏道具握点<select value={grip} onChange={e => setGrip(e.target.value)}><option value="">选择明确握点</option>
+            {gripMarks.map(row => <option key={row.key} value={row.key}>{row.layer.name} · {row.mark.name}</option>)}</select></label>
+          <label>自新动作起点接近帧<input type="number" min={0} max={120} value={approach} onChange={e => setApproach(e.target.valueAsNumber)}/></label>
+          <label>自新动作起点握点帧<input type="number" min={1} max={120} value={contact} onChange={e => setContact(e.target.valueAsNumber)}/></label>
+          <label>自新动作起点恢复帧<input type="number" min={2} max={120} value={recovery} onChange={e => setRecovery(e.target.valueAsNumber)}/></label>
+        </>}
+      </>}
       <Button disabled={!ready} onClick={() => dispatch(async run => {
         if (!alive.current || registering.current || owner.current) return;
         registering.current = true;
         try {
           const result = await run({ kind: 'ensemble-rhythm-start', expectedRevision: revision, shotId: shot.id,
             selection: { recipeId, targetDialogueId: dialogueId, sourceDurationMs: duration, markerIds: [first, second],
-              lockedIntervals: [{ fromMarkerId: first, toMarkerId: second }] }, anchorCueId: anchor, movingCueId: moving, actorEventId: selected!.event.id });
+              lockedIntervals: [{ fromMarkerId: first, toMarkerId: second }] }, anchorCueId: anchor, movingCueId: moving, actorEventId: selected!.event.id,
+            ...(hand && selectedGrip && { grip: { handBoneId: hand, targetLayerId: selectedGrip.layer.id, gripMarkId: selectedGrip.mark.id,
+              approachOffsetFrames: approach, contactOffsetFrames: contact, recoveryOffsetFrames: recovery } }) });
           const id = String(result.setId);
           if (!alive.current) { await release(id); return; }
-          owner.current = { id, release }; setGroup({ id, candidates: result.candidates as Candidate[], limitations: result.limitations as string[] }); setSeen([]);
+          owner.current = { id, release }; setGroup({ id, candidates: result.candidates as Candidate[], limitations: result.limitations as string[] }); setSeen([]); setAcceptDefinition(false);
         } finally { registering.current = false; }
       })}>建立原版／适配版／保帧距版</Button>
     </fieldset> : <>
       {group.limitations.map(row => <p key={row}>{row}</p>)}
+      {group.candidates.some(row => row.sharedImpact) && <label><input type="checkbox" checked={acceptDefinition}
+        onChange={e => setAcceptDefinition(e.target.checked)}/>同意新增当前实例专用握点动作定义，不改变已有角色动作</label>}
       <label>采纳理由<input value={note} maxLength={160} onChange={e => setNote(e.target.value)}/></label>
       {group.candidates.map(row => <div key={row.id}><span>{row.label}</span>
         <Button disabled={blocked} variant="secondary" onClick={() => dispatch(async run => {
@@ -85,8 +117,9 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
             currentCandidate: { revision, version: row.version } });
           if (result.status === 'previewed') { setSeen(old => [...old, row.id]); setPartial(undefined); }
         })}>原速带声回看</Button>
-        {row.changed > 0 && <Button disabled={blocked || !seen.includes(row.id) || !note.trim()} onClick={() => dispatch(async run => {
+        {row.changed > 0 && <Button disabled={blocked || !seen.includes(row.id) || !note.trim() || !!row.sharedImpact && !acceptDefinition} onClick={() => dispatch(async run => {
           const result = await run({ kind: 'confirm', setId: group.id, candidateId: row.id, expectedRevision: revision, directorNote: note,
+            ...(row.sharedImpact && acceptDefinition ? { authorizeSharedImpact: true } : {}),
             ...(partial === row.id && { acceptPartialMedia: true }) });
           if (result.status === 'retention-incomplete') { setPartial(row.id); setNotice('历史媒体不完整，需明确接受缺件后才采纳。'); return; }
           if (result.status !== 'confirmed') { setNotice(String(result.message ?? '本次未采纳')); return; }
