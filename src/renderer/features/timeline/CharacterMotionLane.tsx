@@ -1,3 +1,4 @@
+import { CharacterActionSourceGroupControls } from './CharacterActionSourceGroupControls';
 import { canPasteMotionKeyAt, editMotionKeys, isCurrentMotionLane, toggleMotionKeyTime } from './editMotionKeys';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '../../ui/Button';
@@ -1884,6 +1885,9 @@ export function CharacterMotionLane({
             selectionStore.selectCharacterBaseMotion(!baseSelected);
           }}>基础轨</Button>
         ) : null}
+      {laneMode === 'v1' && snapshot && instanceEdit?.mapping && <CharacterActionSourceGroupControls
+        key={snapshot.revision + ':' + instanceEdit.event.id + ':' + instanceEdit.actionId} snapshot={snapshot} instanceId={instanceId}
+        shotId={shot.id} edit={instanceEdit} disabled={layer.locked || productPreviewOpen || playbackActive || authoringSuspended}/>}
       <MotionKeyToolbar
         ariaLabel="动作关键帧操作"
         canCopy={singleSelectedKeyTime !== null}
