@@ -2,7 +2,11 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { Shot } from '../../../domain';
 import { FootContactPhaseSchema, type FootContactEdit } from '../../../domain/models/effectCue';
 import { footContactPhaseLabel, setFootContactMarker } from '../../../domain/services/EffectCueService';
-import { summarizeFootSupportTimeline } from '../../../domain/services/FootContactAlignment';
+import {
+  canMarkIntentionalAirborneAtFrame,
+  isAirborneFootContactPhase,
+  summarizeFootSupportTimeline,
+} from '../../../domain/services/FootContactAlignment';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -15,17 +19,17 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   shot: Shot; layerId: string; onPick: RequestFootContactPick; onClose: () => void; suspended?: boolean;
 }) {
   const ui = useTimelineUi();
-  const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1));
+  const fps = editorProjectStore.getEditingSnapshot()?.project.fps;
+  const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1, fps), fps);
   const position = (state: typeof ui) => {
-    const frame = Math.min(maxFrame, frameIndexForTimeMs(state.currentTimeMs));
+    const frame = Math.min(maxFrame, frameIndexForTimeMs(state.currentTimeMs, fps));
     const loop = state.playbackLoopRange;
     const range = loop
-      ? { first: frameIndexForTimeMs(loop.startMs), last: Math.min(maxFrame, frameIndexForTimeMs(loop.endMs)) }
+      ? { first: frameIndexForTimeMs(loop.startMs, fps), last: Math.min(maxFrame, frameIndexForTimeMs(loop.endMs, fps)) }
       : { first: frame, last: frame };
     return { frame, range };
   };
   const { frame, range } = position(ui);
-  const fps = editorProjectStore.getEditingSnapshot()?.project.fps;
   const markers = (shot.timelineMarkers ?? []).filter(row => row.footContact?.layerId === layerId);
   const supportSummary = summarizeFootSupportTimeline(shot, layerId, fps);
   const [switchIdx, setSwitchIdx] = useState(0);
@@ -35,7 +39,8 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   const [phase, setPhase] = useState<FootContactEdit['phase']>('landing');
   const [occurrence, setOccurrence] = useState(1);
   type Points = Pick<FootContactEdit, 'heel' | 'forefoot' | 'clearPoints'>;
-  const [draft, setDraft] = useState<{ scope: string; frame: number; points: Points; move?: true }>();
+  type DraftState = { scope: string; frame: number; points: Points; intentionalAirborne?: boolean; move?: true };
+  const [draft, setDraft] = useState<DraftState>();
   const [notice, setNotice] = useState('');
   const pickSerial = useRef(0);
   const currentScope = (targetOccurrence = occurrence) => {
@@ -51,7 +56,7 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   }, [scope, side, phase, suspended]);
   const selected = markers.find(row => row.id === markerId);
   const saved = selected?.footContact;
-  const selectedFrame = selected ? frameIndexForTimeMs(selected.timeMs) : undefined;
+  const selectedFrame = selected ? frameIndexForTimeMs(selected.timeMs, fps) : undefined;
   const savedPoints: Points = saved && selectedFrame === frame ? { heel: saved.heel, forefoot: saved.forefoot } : {};
   const currentDraft = draft?.scope === scope ? draft : undefined;
   const points = currentDraft?.points ?? savedPoints;
@@ -61,11 +66,27 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
   const moveAllowed = selectedFrame !== undefined && moveNeeded &&
     range.first <= Math.min(selectedFrame, frame) && Math.max(selectedFrame, frame) <= range.last;
   const moveWithoutPoints = Boolean(currentDraft?.move && !points.heel && !points.forefoot && !points.clearPoints);
-  const setPoints = (next: Points) => setDraft({ scope, frame, points: next, move: currentDraft?.move });
+  const phaseIsAirborne = isAirborneFootContactPhase(phase);
+  const candidateAirborne = canMarkIntentionalAirborneAtFrame(
+    shot,
+    layerId,
+    { markerId: markerId || undefined, side, occurrence, phase },
+    frame,
+    fps,
+  );
+  const savedIntentionalAirborne = Boolean(saved?.intentionalAirborne && saved.phase === phase && phaseIsAirborne);
+  const intentionalAirborne = currentDraft?.intentionalAirborne ?? savedIntentionalAirborne;
+  const setPoints = (next: Points) =>
+    setDraft({ scope, frame, points: next, intentionalAirborne: currentDraft?.intentionalAirborne, move: currentDraft?.move });
   const pinLabels = () => setDraft(previous => previous ?? { scope, frame, points });
+  const toggleIntentionalAirborne = () => {
+    if (moveNeeded || (!candidateAirborne && !intentionalAirborne)) return;
+    setDraft({ scope, frame, points, intentionalAirborne: !intentionalAirborne, move: currentDraft?.move });
+  };
   const changeOccurrence = (next: number) => {
     // A label-only draft can change occurrence without retargeting picked or explicitly cleared points.
-    if (!markerId && currentDraft && !points.heel && !points.forefoot && !points.clearPoints && currentScope() === scope) {
+    if (!markerId && currentDraft && !points.heel && !points.forefoot && !points.clearPoints &&
+        currentDraft.intentionalAirborne === undefined && currentScope() === scope) {
       setDraft({ ...currentDraft, scope: currentScope(next) });
     }
     setOccurrence(next);
@@ -84,9 +105,16 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
       if (!snapshot || currentScope() !== scope || shotStore.getCurrentShotId() !== shot.id) return;
       if (moveNeeded || staleDraft || moveWithoutPoints) return;
       const old = selected;
+      const airbornePatch = intentionalAirborne && candidateAirborne
+        ? { intentionalAirborne: true as const }
+        : saved?.intentionalAirborne
+          ? { clearIntentionalAirborne: true }
+          : {};
       const { value } = editorProjectStore.editProjectWithResult(project => {
         const { project: updated, ...value } = setFootContactMarker(project, shot.id, {
-          markerId: markerId || undefined, frame, range, layerId, side, phase, occurrence, origin: 'manual', ...points,
+          markerId: markerId || undefined, frame, range, layerId, side, phase, occurrence, origin: 'manual',
+          ...points,
+          ...airbornePatch,
           source: old?.footContact?.source ?? { version: `${project.id}/${shot.id}/manual`, frame, fps: project.fps },
         });
         return { project: updated, value };
@@ -116,12 +144,20 @@ export function FootContactControls({ shot, layerId, onPick, onClose, suspended 
     <label>第 <input aria-label="动作次数" type="number" min={1} style={{ width: '4.5ch' }} value={occurrence} disabled={Boolean(markerId)}
       onChange={e => changeOccurrence(Number(e.target.value))} /> 次</label>
     <select aria-label="动作阶段" value={phase} disabled={moveNeeded} onChange={e => {
-      pinLabels(); setPhase(FootContactPhaseSchema.parse(e.target.value));
+      const nextPhase = FootContactPhaseSchema.parse(e.target.value);
+      setDraft({ scope, frame, points, move: currentDraft?.move,
+        intentionalAirborne: isAirborneFootContactPhase(nextPhase) ? currentDraft?.intentionalAirborne : undefined });
+      setPhase(nextPhase);
     }}>
       {FootContactPhaseSchema.options.map(value => <option key={value} value={value}>{footContactPhaseLabel[value]}</option>)}
     </select>
+    <button type="button" className="timeline-selection-btn"
+      aria-pressed={intentionalAirborne}
+      disabled={moveNeeded || (!candidateAirborne && !intentionalAirborne)}
+      title={candidateAirborne || intentionalAirborne ? '标记或取消双脚均离地的有意腾空' : '仅可在双脚均离地的离地/经过阶段标记'}
+      onClick={toggleIntentionalAirborne}>有意离地</button>
     {targetFrame !== undefined && targetFrame !== frame && <button type="button" className="timeline-selection-btn"
-      onClick={() => timelineUiStore.seek(frameTimeMs(targetFrame), shot.durationMs)}>回 F{targetFrame}</button>}
+      onClick={() => timelineUiStore.seek(frameTimeMs(targetFrame, fps), shot.durationMs)}>回 F{targetFrame}</button>}
     {moveAllowed && <button type="button" className="timeline-selection-btn" onClick={() => {
       pickSerial.current++;
       setDraft({ scope, frame, points: {}, move: true });

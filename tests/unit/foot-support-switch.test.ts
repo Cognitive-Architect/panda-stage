@@ -205,4 +205,135 @@ describe('Issue #1981 support-foot switching, finger preservation, and intention
     }).project;
     expect(summarizeFootSupportTimeline(retouched.shots[0]!, layer.id, base.fps).intentionalAirborneFrames).toEqual([8]);
   });
+
+  it('allows explicitly clearing intentionalAirborne, scopes it to genuinely airborne moments, tracks airborne spans, and stays consistent across undo/redo/reopen', async () => {
+    const { project: base, layer } = stepFixture();
+    const source = (frame: number) => ({ version: 'trial', frame, fps: base.fps });
+    const range = { first: 0, last: 30 };
+    // Plant left at F0, keep finger bone action untouched.
+    let project = setFootContactMarker(base, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 1, phase: 'support', origin: 'manual', frame: 0, range,
+      heel: { x: 10, y: 100 }, forefoot: { x: 30, y: 100 }, source: source(0),
+    }).project;
+    // Plant right at F4 -> double support!
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'right', occurrence: 1, phase: 'landing', origin: 'manual', frame: 4, range,
+      heel: { x: 70, y: 100 }, forefoot: { x: 90, y: 100 }, source: source(4),
+    }).project;
+    expect(summarizeFootSupportTimeline(project.shots[0]!, layer.id, project.fps).describeAtFrame(4)).toEqual({
+      frame: 4, support: 'double', intentionalAirborne: false,
+    });
+    // Cannot mark intentionalAirborne on a planted phase.
+    expect(() => setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 2, phase: 'support', origin: 'manual', frame: 6, range,
+      intentionalAirborne: true, source: source(6),
+    })).toThrow(/离地或经过/);
+    // Cannot mark intentionalAirborne when the other foot is still planted.
+    expect(() => setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 6, range,
+      intentionalAirborne: true, source: source(6),
+    })).toThrow(/另一只脚仍撑地/);
+
+    // Lift left normally at F6, then intentionally lift right at F8 -> airborne span F8..F11 until right lands at F12.
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 6, range,
+      source: source(6),
+    }).project;
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'right', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 8, range,
+      intentionalAirborne: true, source: source(8),
+    }).project;
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'right', occurrence: 2, phase: 'landing', origin: 'manual', frame: 12, range,
+      heel: { x: 90, y: 100 }, forefoot: { x: 110, y: 100 }, source: source(12),
+    }).project;
+
+    const withAirborne = summarizeFootSupportTimeline(project.shots[0]!, layer.id, project.fps);
+    expect(withAirborne.intentionalAirborneFrames).toEqual([8]);
+    expect(withAirborne.intentionalAirborneRanges).toEqual([{ startFrame: 8, endFrame: 11, side: 'right' }]);
+    expect(withAirborne.describeAtFrame(7)).toEqual({ frame: 7, support: 'right', intentionalAirborne: false });
+    expect(withAirborne.describeAtFrame(8)).toEqual({ frame: 8, support: 'airborne', intentionalAirborne: true });
+    expect(withAirborne.describeAtFrame(10)).toEqual({ frame: 10, support: 'airborne', intentionalAirborne: true });
+    expect(withAirborne.describeAtFrame(12)).toEqual({ frame: 12, support: 'right', intentionalAirborne: false });
+
+    // Add left landing at F16 to inspect a left<->right switch with before/mid/after states.
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'right', occurrence: 2, phase: 'lift-off', origin: 'manual', frame: 14, range,
+      source: source(14),
+    }).project;
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 2, phase: 'landing', origin: 'manual', frame: 16, range,
+      heel: { x: 120, y: 100 }, forefoot: { x: 140, y: 100 }, source: source(16),
+    }).project;
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 2, phase: 'support', origin: 'manual', frame: 18, range,
+      heel: { x: 120, y: 100 }, forefoot: { x: 140, y: 100 }, source: source(18),
+    }).project;
+    const switchSummary = summarizeFootSupportTimeline(project.shots[0]!, layer.id, project.fps);
+    expect(switchSummary.switches).toEqual([
+      expect.objectContaining({
+        fromSide: 'left', toSide: 'right',
+        beforeFrame: 4, beforeSupport: 'double',
+        midFrame: 6, midSupport: 'right',
+        afterFrame: 8, afterSupport: 'airborne',
+      }),
+      expect.objectContaining({
+        fromSide: 'right', toSide: 'left',
+        beforeFrame: 14, beforeSupport: 'airborne',
+        midFrame: 16, midSupport: 'left',
+        afterFrame: 18, afterSupport: 'left',
+      }),
+    ]);
+
+    // Explicitly clear intentionalAirborne on the F8 marker without losing other markers.
+    const liftMarker = project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'right' && m.footContact.phase === 'lift-off' && m.footContact.occurrence === 1)!;
+    const cleared = setFootContactMarker(project, IDS.shot, {
+      markerId: liftMarker.id, layerId: layer.id, side: 'right', occurrence: 1, phase: 'lift-off',
+      origin: 'manual', frame: 8, range, clearIntentionalAirborne: true, source: source(8),
+    }).project;
+    const clearedReopened = await saveAndReopenProject(cleared);
+    const clearedSummary = summarizeFootSupportTimeline(clearedReopened.shots[0]!, layer.id, clearedReopened.fps);
+    expect(clearedSummary.intentionalAirborneFrames).toEqual([]);
+    expect(clearedSummary.intentionalAirborneRanges).toEqual([]);
+    expect(clearedSummary.describeAtFrame(8)).toEqual({ frame: 8, support: 'airborne', intentionalAirborne: false });
+    expect(clearedSummary.describeAtFrame(10)).toEqual({ frame: 10, support: 'airborne', intentionalAirborne: false });
+    expect(clearedSummary.describeAtFrame(12)).toEqual({ frame: 12, support: 'right', intentionalAirborne: false });
+  });
+
+  it('clears persisted intentionalAirborne when the other foot later plants and never resurrects it, and clamps 24fps 990ms consistently (#2061 #2118)', async () => {
+    const { resolveTimelineFrameTime, frameIndexForTimeMs } = await import('../../src/domain/timeline/frame-grid');
+    const { project: base, layer } = stepFixture();
+    const range = { first: 0, last: 20 };
+    const source = (frame: number) => ({ version: 'stale-air', frame, fps: base.fps });
+    // 24 fps, 990 ms shot duration: raw frameIndexForTimeMs(990, 24) rounds to illegal F24 (1000 ms > 990 ms),
+    // whereas resolveTimelineFrameTime clamps to legal F23 (958 ms). Canvas, Timeline, and effects.inspect all agree on F23.
+    const clamped = resolveTimelineFrameTime(990, 990, 24);
+    expect(frameIndexForTimeMs(990, 24)).toBe(24);
+    expect(clamped).toBe(958);
+    expect(frameIndexForTimeMs(clamped, 24)).toBe(23);
+
+    let project = setFootContactMarker(base, IDS.shot, {
+      layerId: layer.id, side: 'left', occurrence: 1, phase: 'lift-off', origin: 'manual',
+      frame: 4, range, intentionalAirborne: true, source: source(4),
+    }).project;
+    expect(project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'left')?.footContact?.intentionalAirborne).toBe(true);
+
+    // Later plant right foot at F4 -> left marker's stale intentionalAirborne must be cleared in persisted data!
+    project = setFootContactMarker(project, IDS.shot, {
+      layerId: layer.id, side: 'right', occurrence: 1, phase: 'support', origin: 'manual',
+      frame: 4, range, heel: { x: 100, y: 100 }, forefoot: { x: 120, y: 100 }, source: source(4),
+    }).project;
+    const afterPlant = project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'left')!;
+    expect(afterPlant.footContact?.intentionalAirborne).toBeUndefined();
+
+    // Moving the right support off F4 must NOT resurrect the stale flag on left F4!
+    const rightMarker = project.shots[0]!.timelineMarkers!.find(m => m.footContact?.side === 'right')!;
+    project = setFootContactMarker(project, IDS.shot, {
+      markerId: rightMarker.id, layerId: layer.id, side: 'right', occurrence: 1, phase: 'support', origin: 'manual',
+      frame: 10, range, heel: { x: 100, y: 100 }, forefoot: { x: 120, y: 100 }, source: source(4),
+    }).project;
+    const reopened = await saveAndReopenProject(project);
+    expect(summarizeFootSupportTimeline(reopened.shots[0]!, layer.id, reopened.fps).describeAtFrame(4))
+      .toEqual({ frame: 4, support: 'airborne', intentionalAirborne: false });
+  });
 });

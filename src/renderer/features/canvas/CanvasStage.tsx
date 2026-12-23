@@ -19,6 +19,7 @@ import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMoti
 import { StaticArrayStageOverlay, type StaticArrayStageDraft } from './StaticArrayStageOverlay';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import {
+  Fragment,
   createRef,
   useCallback,
   useContext,
@@ -41,6 +42,9 @@ import {
 import type { AssetDropPayload } from '../assets/AssetDropPayload';
 import { CharacterArmAssemblyOverlay, characterArmAssemblyPrompt } from './CharacterArmAssemblyOverlay';
 import { CharacterBonePoseOverlay } from './CharacterBonePoseOverlay';
+import { FootSupportCanvasOverlay } from './FootSupportCanvasOverlay';
+import { frameIndexForTimeMs } from '../../../domain/timeline/frame-grid';
+import { resolveCharacterPropOcclusionSplits } from '../../../domain/selectors/propOcclusionSplit';
 import { characterArmChainLabels, updateArmAssemblyPart, useCharacterArmAssembly, useCharacterArmTool } from './CharacterArmTool';
 import { CharacterArmHandle } from './CharacterArmHandle';
 import type { AnimationCurveDraft } from '../timeline/AnimationCurveDraft';
@@ -3310,10 +3314,67 @@ export function CanvasStage({
                   />
                   <Group listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
                   {stageModel
-                    ? [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated)).map((stageLayer) => {
+                    ? (() => {
+                        const sortedStageLayers = [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated));
+                        const occlusionSplit = snapshot && shot
+                          ? resolveCharacterPropOcclusionSplits({
+                              project: snapshot.project,
+                              shot,
+                              timeMs: resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs, snapshot.project.fps),
+                              layers: sortedStageLayers.map(item => ({
+                                id: item.layer.id,
+                                layer: item.layer,
+                                effectiveDepth: item.evaluated.effectiveDepth,
+                                visible: item.render.visible,
+                                opacity: item.render.opacity,
+                                control: item.evaluated.control,
+                                parts: (item.visual?.parts ?? []).map(part => ({
+                                  characterPartId: 'characterPartId' in part.source ? part.source.characterPartId : undefined,
+                                  drawOrder: part.drawOrder,
+                                })),
+                              })),
+                            })
+                          : null;
+                        const stageLayerById = new Map(sortedStageLayers.map(item => [item.layer.id, item]));
+                        return sortedStageLayers.map((stageLayer) => {
                         const { layer, render, visual } = stageLayer;
                         const projection = resolveLayerCameraTransform(stageLayer.evaluated, displayCamera, stageWidth, stageHeight);
                         if (!projection) return null;
+                        const hiddenCharacterPartIds = occlusionSplit?.hiddenPartIdsByCharacterId.get(layer.id);
+                        const frontOverlays = occlusionSplit?.frontOverlaysAfterPropId.get(layer.id);
+                        const renderCanvasFrontOverlays = () => frontOverlays?.map(overlay => {
+                          const charStageLayer = stageLayerById.get(overlay.characterLayerId);
+                          if (!charStageLayer || !charStageLayer.render.visible) return null;
+                          const charProjection = resolveLayerCameraTransform(charStageLayer.evaluated, displayCamera, stageWidth, stageHeight);
+                          if (!charProjection) return null;
+                          const charClip = coverageMaskClips.clips.get(charStageLayer.layer.id) ?? null;
+                          return (
+                            <CoverageMaskClipGroup clip={charClip} key={`${charStageLayer.layer.id}:thumb-front:${layer.id}`}>
+                              <Group listening={false} name="canvas-prop-front-thumb">
+                                <StageLayerSpace space={charStageLayer.evaluated.parentSpace} projection={displayCamera ? charProjection : undefined}>
+                                  <InteractiveSelectableLayer
+                                    directEditingEnabled={false}
+                                    images={currentReadyImages}
+                                    imagesByResourceKey={imageState.imagesByResourceKey}
+                                    interactionDisabled
+                                    layer={charStageLayer.layer}
+                                    nodeRef={{ current: null }}
+                                    onCommitPosition={() => {}}
+                                    onCommitTransform={() => {}}
+                                    onError={() => {}}
+                                    onSelect={() => {}}
+                                    onlyCharacterPartIds={overlay.characterPartIds}
+                                    render={charStageLayer.render}
+                                    selected={false}
+                                    transformerVisible={false}
+                                    visual={charStageLayer.visual}
+                                    visualSourceKeys={temporalCanvasModel?.visualSourceKeysByLayer.get(charStageLayer.layer.id)}
+                                  />
+                                </StageLayerSpace>
+                              </Group>
+                            </CoverageMaskClipGroup>
+                          );
+                        });
                         const coverageClip = coverageMaskClips.clips.get(layer.id) ?? null;
                         const maskLayerEditing =
                           stageLayer.evaluated.coverageMask?.role === 'mask-layer';
@@ -3778,6 +3839,7 @@ export function CanvasStage({
                                 layer.id,
                               )
                             }
+                            hiddenCharacterPartIds={hiddenCharacterPartIds}
                             visual={visual}
                           />
                           </StageLayerSpace>
@@ -3801,11 +3863,15 @@ export function CanvasStage({
                           );
                         }
                         return (
-                          <CoverageMaskClipGroup clip={coverageClip} key={render.id}>
+                          <Fragment key={render.id}>
+                          <CoverageMaskClipGroup clip={coverageClip}>
                             {content}
                           </CoverageMaskClipGroup>
+                          {renderCanvasFrontOverlays()}
+                          </Fragment>
                         );
-                      })
+                      });
+                    })()
                     : null}
                   </Group>
                   {!playbackActive && !displayCamera && !activeScenePreview && snapshot
@@ -3962,6 +4028,24 @@ export function CanvasStage({
                   onPreviewProject={setCharacterBonePreviewProject}
                   onSelectBone={selectBoneForPose}
                   onStatus={setInteractionStatus}
+                />
+              ) : null}
+              {!activeScenePreview && snapshot && shot && selectedStageLayer &&
+                  selectedStageLayer.layer.source.kind === 'character' &&
+                  (shot.timelineMarkers ?? []).some(marker => marker.footContact?.layerId === selectedStageLayer.layer.id) ? (
+                <FootSupportCanvasOverlay
+                  camera={displayCamera}
+                  character={snapshot.project.characters.find(c =>
+                    selectedStageLayer.layer.source.kind === 'character' && c.id === selectedStageLayer.layer.source.characterId)}
+                  evaluated={selectedStageLayer.evaluated}
+                  fps={snapshot.project.fps}
+                  frame={frameIndexForTimeMs(
+                    resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs, snapshot.project.fps),
+                    snapshot.project.fps,
+                  )}
+                  layer={selectedStageLayer.layer}
+                  scale={transform.scale}
+                  shot={shot}
                 />
               ) : null}
               {snapshot && shot && selectedLayerId && activeCharacterInstanceScope && characterInstanceTool === 'bones' &&

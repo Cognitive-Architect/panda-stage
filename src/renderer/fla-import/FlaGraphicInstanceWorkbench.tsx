@@ -29,6 +29,21 @@ function occurrenceKey(candidate: GraphicCandidate): string {
   return JSON.stringify([part.sourceAddress, part.occurrenceId, part.adapterIdentity, part.sourceSymbolId]);
 }
 
+const completedOccurrencesBySource = new Map<string, Set<string>>();
+
+function getOrCreateCompletedSet(sourceKey: string): Set<string> {
+  let set = completedOccurrencesBySource.get(sourceKey);
+  if (!set) {
+    if (completedOccurrencesBySource.size >= 32) {
+      const oldest = completedOccurrencesBySource.keys().next().value;
+      if (oldest !== undefined) completedOccurrencesBySource.delete(oldest);
+    }
+    set = new Set<string>();
+    completedOccurrencesBySource.set(sourceKey, set);
+  }
+  return set;
+}
+
 interface FlaGraphicInstanceWorkbenchProps {
   enabled: boolean;
   importLocked?: boolean;
@@ -96,18 +111,20 @@ export function FlaGraphicInstanceWorkbench({
   const [wholeImage, setWholeImage] = useState<{ url: string; incomplete: boolean } | null>(null);
   const [previewContext, setPreviewContext] = useState<string | null>(null);
   const context = JSON.stringify([sessionId, source.sha256, targetRenderTargetId]);
+  const persistentSourceKey = JSON.stringify([editorProjectStore.getProjectInstanceId() ?? 'none', source.sha256, targetRenderTargetId]);
   const [selectedIdentityKey, setSelectedIdentityKey] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const [selectedOnly, setSelectedOnly] = useState(false);
   const [batchReceipt, setBatchReceipt] = useState<FlaSeriesResult[]>([]);
-  const completedOccurrences = useRef(new Set<string>());
+  const completedOccurrences = useRef<Set<string>>(getOrCreateCompletedSet(persistentSourceKey));
   useEffect(() => {
     setChecked(new Set());
     setSelectedOnly(false);
     setBatchReceipt([]);
-    completedOccurrences.current.clear();
-  }, [context]);
+    // Reuse completed occurrences across FLA session reopen for the same source & project.
+    completedOccurrences.current = getOrCreateCompletedSet(persistentSourceKey);
+  }, [context, persistentSourceKey]);
   const [previewUrls, setPreviewUrls] = useState<Readonly<Record<string, string>>>({});
   const [statusMessage, setStatusMessage] = useState('');
   const [previewFailure, setPreviewFailure] = useState<PreviewFailure | null>(null);

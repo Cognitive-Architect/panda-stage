@@ -428,12 +428,13 @@ function projectStateSnapshot(store: EditorProjectStore) {
 }
 
 function heldPartPreviewStorage(service: FlaPartPreviewService) {
-  return (service as unknown as {
-    heldResult: {
+  const heldResults = (service as unknown as {
+    heldResultsByPlanId: Map<string, {
       parts: readonly { image: { bytes: Uint8Array } }[] | null;
       partPngBytes: number;
-    } | null;
-  }).heldResult;
+    }>;
+  }).heldResultsByPlanId;
+  return heldResults.size === 0 ? null : [...heldResults.values()].at(-1) ?? null;
 }
 
 function cancelRequest(

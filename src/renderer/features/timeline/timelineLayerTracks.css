@@ -334,6 +334,33 @@
   border-color: var(--ui-color-selected-border);
 }
 
+.timeline-selection-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--ui-color-selected-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-overlay);
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.timeline-selection-chip[data-support='airborne'] {
+  border-color: var(--ui-color-text-secondary);
+}
+
+.timeline-selection-chip[data-intentional-airborne='true'] {
+  border-color: var(--ui-color-action-warning);
+}
+
+.timeline-selection-chip[data-support='unknown'] {
+  border-color: var(--ui-color-separator);
+  color: var(--ui-color-text-secondary);
+}
+
 .timeline-marquee-box {
   position: absolute;
   z-index: 11;

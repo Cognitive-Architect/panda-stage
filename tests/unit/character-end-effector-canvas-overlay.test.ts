@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { randomUUID } from 'node:crypto';
 import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -625,6 +626,155 @@ describe('Canvas end-effector feedback under pelvis posing (#1491)', () => {
       await act(async () => root.unmount());
     } finally {
       document.body.innerHTML = '';
+    }
+  });
+});
+
+describe('FootSupportCanvasOverlay (#1981 / #2032)', () => {
+  it('shows matching support-foot verdicts for left, right, double, intentional airborne, and unknown without bone selection, and stays out of export stage', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { FootSupportCanvasOverlay } = await import('../../src/renderer/features/canvas/FootSupportCanvasOverlay');
+    const { setFootContactMarker } = await import('../../src/domain/services/EffectCueService');
+    const { summarizeFootSupportTimeline } = await import('../../src/domain/services/FootContactAlignment');
+    const fixture = canvasFixture({ noLocks: true });
+    const range = { first: 0, last: 30 };
+    const source = (frame: number) => ({ version: 'trial', frame, fps: fixture.project.fps });
+    let project = setFootContactMarker(fixture.project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'left', occurrence: 1, phase: 'support', origin: 'manual', frame: 2, range,
+      heel: { x: 400, y: 600 }, forefoot: { x: 420, y: 600 }, source: source(2),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'right', occurrence: 1, phase: 'landing', origin: 'manual', frame: 4, range,
+      heel: { x: 460, y: 600 }, forefoot: { x: 480, y: 600 }, source: source(4),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'left', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 6, range,
+      source: source(6),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'right', occurrence: 1, phase: 'lift-off', origin: 'manual', frame: 8, range,
+      intentionalAirborne: true, source: source(8),
+    }).project;
+    project = setFootContactMarker(project, fixture.shotId, {
+      layerId: fixture.layerId, side: 'right', occurrence: 2, phase: 'landing', origin: 'manual', frame: 12, range,
+      heel: { x: 500, y: 600 }, forefoot: { x: 520, y: 600 }, source: source(12),
+    }).project;
+    const shot = project.shots.find(s => s.id === fixture.shotId)!;
+    const layer = shot.layers.find(l => l.id === fixture.layerId)!;
+    const evaluated = evaluatedLayer(project, fixture);
+    const summary = summarizeFootSupportTimeline(shot, layer.id, project.fps);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      for (const frame of [0, 2, 4, 6, 8, 10, 12]) {
+        await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+          shot, layer, evaluated, scale: 1, frame, fps: project.fps,
+        })));
+        const overlay = host.querySelector('[data-testid="canvas-foot-support-overlay"]')!;
+        const expected = summary.describeAtFrame(frame);
+        expect(overlay.getAttribute('data-support')).toBe(expected.support);
+        expect(overlay.getAttribute('data-intentional-airborne')).toBe(String(expected.intentionalAirborne));
+      }
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('右脚撑地');
+      expect(host.querySelector('[data-testid="canvas-foot-support-right"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 10, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toContain('有意离地');
+      // Without reliable foot locator at frame 10, render status badge only (no fake circle).
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')).toBeNull();
+      expect(host.querySelector('[data-testid="canvas-foot-support-right"]')).toBeNull();
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 4, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('双脚支撑');
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')).toBeNull();
+      expect(host.querySelector('[data-testid="canvas-foot-support-right"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 2, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('左脚撑地');
+      expect(host.querySelector('[data-testid="canvas-foot-support-left"]')?.getAttribute('data-foot-state')).toBe('supporting');
+      await act(async () => root.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, evaluated, scale: 1, frame: 0, fps: project.fps,
+      })));
+      expect(host.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toBe('未标定');
+      await act(async () => root.unmount());
+    } finally {
+      document.body.innerHTML = '';
+    }
+
+    // A1 #2120: unique evaluated foot.L / foot.R bone positions override static marker coordinates.
+    const footBoneL = randomUUID();
+    const footBoneR = randomUUID();
+    const rootBone = randomUUID();
+    const actorDef = project.characters.find(c => c.mode === 'adaptive-parts' && layer.source.kind === 'character' && c.id === layer.source.characterId);
+    expect(actorDef?.mode).toBe('adaptive-parts');
+    if (actorDef?.mode !== 'adaptive-parts') throw new Error('Expected adaptive-parts character');
+    const charWithFeet = {
+      ...actorDef,
+      bones: [
+        { id: rootBone, name: '躯干', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+        { id: footBoneL, name: '左脚', semanticSlot: 'foot.L' as const, parentBoneId: rootBone, restLocal: { x: -30, y: 60, rotationDeg: 0 } },
+        { id: footBoneR, name: '右脚', semanticSlot: 'foot.R' as const, parentBoneId: rootBone, restLocal: { x: 30, y: 60, rotationDeg: 0 } },
+      ],
+    };
+    const poseEntry = (boneId: string, parentBoneId: string | null, tx: number, ty: number) => {
+      const m = { a: 1, b: 0, c: 0, d: 1, tx, ty };
+      return {
+        boneId,
+        parentBoneId,
+        values: { offsetX: 0, offsetY: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 },
+        local: m,
+        world: m,
+        restWorld: m,
+        delta: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+      };
+    };
+    const evalWithFeet = {
+      ...evaluated,
+      x: 820,
+      y: 460,
+      characterBonePose: [
+        poseEntry(rootBone, null, 0, 0),
+        poseEntry(footBoneL, rootBone, -35, 72),
+        poseEntry(footBoneR, rootBone, 38, 74),
+      ],
+    };
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const root2 = createRoot(host2);
+    try {
+      await act(async () => root2.render(createElement(FootSupportCanvasOverlay, {
+        shot, layer, character: charWithFeet, evaluated: evalWithFeet, scale: 1, frame: 10, fps: project.fps,
+      })));
+      const leftCircle = host2.querySelector('[data-testid="canvas-foot-support-left"] circle')!;
+      const rightCircle = host2.querySelector('[data-testid="canvas-foot-support-right"] circle')!;
+      expect(leftCircle).not.toBeNull();
+      expect(rightCircle).not.toBeNull();
+      const stageMatrix = characterEndEffectorLayerStageMatrix(evalWithFeet, fixture.clipCenter);
+      const expectedL = applyPoint(stageMatrix, { x: -35, y: 72 });
+      const expectedR = applyPoint(stageMatrix, { x: 38, y: 74 });
+      expect(Number(leftCircle.getAttribute('cx'))).toBeCloseTo(expectedL.x, 2);
+      expect(Number(leftCircle.getAttribute('cy'))).toBeCloseTo(expectedL.y, 2);
+      expect(Number(rightCircle.getAttribute('cx'))).toBeCloseTo(expectedR.x, 2);
+      expect(Number(rightCircle.getAttribute('cy'))).toBeCloseTo(expectedR.y, 2);
+      // Confirm rendered bone coordinates override static foot markers (500, 600).
+      expect(expectedL.x).not.toBeCloseTo(500, 0);
+      expect(expectedR.x).not.toBeCloseTo(500, 0);
+      expect(host2.querySelector('[data-testid="canvas-foot-support-badge"]')?.textContent).toContain('有意离地');
+    } finally {
+      await act(async () => root2.unmount());
+      host2.remove();
+    }
+
+    // Export stage must never reference the editor-only support-foot overlay or footContact markers.
+    const exportStage = fs.readFileSync(path.resolve('src/renderer/stage/CanvasStage.tsx'), 'utf8');
+    const stageRenderer = fs.readFileSync(path.resolve('src/renderer/stage/StageRenderer.tsx'), 'utf8');
+    for (const sourceText of [exportStage, stageRenderer]) {
+      expect(sourceText).not.toMatch(/FootSupportCanvasOverlay|footContact|canvas-foot-support/);
     }
   });
 });

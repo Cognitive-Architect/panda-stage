@@ -1208,7 +1208,7 @@ function evaluatePreparedShot(
       layerEvents.some(event => event.type === 'character-part-attachment')
       // A floored Export sample (41ms) and authoring Frame 1 (42ms) are
       // the same raster frame; use the existing visual-switch clock.
-      ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
+      ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, switchTimeMs).values()]
       : undefined;
     const activeSkinId =
       layer.source.kind === 'character' && rawCharacter && rawCharacter.mode !== 'composite'

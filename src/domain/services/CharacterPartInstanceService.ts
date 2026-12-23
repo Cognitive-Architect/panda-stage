@@ -92,10 +92,15 @@ function writeOverride(project: Project, shot: Shot, layer: Layer, partId: strin
   };
 }
 
+type PlanReplacementResult = {
+  visual: CharacterPartInstanceVisual;
+  effectiveAnchors: { original: { x: number; y: number }; replacement: { x: number; y: number } };
+};
+
 export class CharacterPartInstanceService {
   replace(project: Project, input: CharacterPartInstanceReplaceInput): Project {
     const target = requireTarget(project, input);
-    const visual = this.planTargetReplacement(project, input, target);
+    const visual = this.planTargetReplacement(project, input, target).visual;
     const { shot, layer, base } = target;
     const current = layer.characterPartOverrides?.[input.partId];
     return writeOverride(project, shot, layer, input.partId, {
@@ -106,6 +111,11 @@ export class CharacterPartInstanceService {
 
   /** A formal replacement source, distinct from inheritance even if it currently looks identical. */
   planReplacement(project: Project, input: CharacterPartInstanceReplaceInput): CharacterPartInstanceVisual {
+    return this.planTargetReplacement(project, input, requireTarget(project, input)).visual;
+  }
+
+  /** Same plan as `planReplacement`, plus the exact anchors used (including joint/visible defaults). */
+  planReplacementWithAnchors(project: Project, input: CharacterPartInstanceReplaceInput): PlanReplacementResult {
     return this.planTargetReplacement(project, input, requireTarget(project, input));
   }
 
@@ -113,7 +123,7 @@ export class CharacterPartInstanceService {
     project: Project,
     input: CharacterPartInstanceReplaceInput,
     { layer, character, base }: ReturnType<typeof requireTarget>,
-  ): CharacterPartInstanceVisual {
+  ): PlanReplacementResult {
     if (layer.locked) throw new Error('角色图层已锁定。');
     if (characterBoneProtectedPartIds(character).has(input.partId)) {
       throw new Error('此部件由角色表情、口型或随头控制，请在角色工作台编辑。');
@@ -125,7 +135,11 @@ export class CharacterPartInstanceService {
     if (!originalBounds || !replacementBounds) throw new Error('无法读取部件或新素材的有效尺寸。');
 
     if (JSON.stringify(source) === JSON.stringify(base.source)) {
-      return { source, alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } };
+      const center = { x: originalBounds.x + originalBounds.width / 2, y: originalBounds.y + originalBounds.height / 2 };
+      return {
+        visual: { source, alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+        effectiveAnchors: { original: center, replacement: center },
+      };
     }
     const tree = resolveCharacterBoneTree(character);
     const boneId = tree.ok ? tree.boneByPart.get(input.partId) : undefined;
@@ -144,7 +158,7 @@ export class CharacterPartInstanceService {
     const registeredGraphic = base.source.kind === 'fla-graphic' && source.kind === 'fla-graphic' &&
       !base.source.nodePath && !base.source.regionRef && !base.source.regionVector &&
       !source.nodePath && !source.regionRef && !source.regionVector;
-    const anchors = input.anchors ?? (registeredGraphic ? {
+    const defaultAnchors = registeredGraphic ? {
       original: { x: 0, y: 0 }, replacement: { x: 0, y: 0 },
     } : oldBoneAnchor ? {
       original: oldBoneAnchor,
@@ -152,13 +166,20 @@ export class CharacterPartInstanceService {
         x: newVisible.x + (oldBoneAnchor.x - oldVisible.x) / oldVisible.width * newVisible.width,
         y: newVisible.y + (oldBoneAnchor.y - oldVisible.y) / oldVisible.height * newVisible.height,
       },
-    } : undefined);
-    return CharacterPartInstanceVisualSchema.parse({
-      source, alignment: characterPartInstanceAlignment({
-        originalBounds: oldVisible, replacementBounds: newVisible, sizeMode: input.sizeMode ?? 'fit', anchors,
+    } : {
+      original: { x: oldVisible.x + oldVisible.width / 2, y: oldVisible.y + oldVisible.height / 2 },
+      replacement: { x: newVisible.x + newVisible.width / 2, y: newVisible.y + newVisible.height / 2 },
+    };
+    const anchors = input.anchors ?? defaultAnchors;
+    return {
+      visual: CharacterPartInstanceVisualSchema.parse({
+        source, alignment: characterPartInstanceAlignment({
+          originalBounds: oldVisible, replacementBounds: newVisible, sizeMode: input.sizeMode ?? 'fit', anchors,
+        }),
+        ...(rigid ? { deformation: 'rigid' } : {}),
       }),
-      ...(rigid ? { deformation: 'rigid' } : {}),
-    });
+      effectiveAnchors: anchors,
+    };
   }
 
   restore(project: Project, target: CharacterPartInstanceTarget): Project {

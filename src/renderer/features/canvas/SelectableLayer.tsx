@@ -127,6 +127,10 @@ export interface SelectableLayerProps {
   imagesByResourceKey?: ReadonlyMap<string, HTMLImageElement>;
   /** Source versions captured by a retained complete visual. */
   visualSourceKeys?: ReadonlyMap<string, string>;
+  /** Hide specific character parts in the main pass when interleaved in front of a held prop. */
+  hiddenCharacterPartIds?: ReadonlySet<string>;
+  /** Render only specific character parts (used for the non-interactive front-thumb slice). */
+  onlyCharacterPartIds?: ReadonlySet<string>;
   layer: Layer;
   nodeRef: React.RefObject<Konva.Group | null>;
   render: StageLayerRenderInstruction;
@@ -278,6 +282,8 @@ export function SelectableLayer({
   viewportScale = 1,
   visual,
   visualSourceKeys,
+  hiddenCharacterPartIds,
+  onlyCharacterPartIds,
   directEditingEnabled = true,
   inheritedSpace = false,
   interactionDisabled = false,
@@ -643,9 +649,13 @@ export function SelectableLayer({
   const orderedPartImages = resolvedPartImages.sort(
     (left, right) => left.part.drawOrder - right.part.drawOrder,
   );
-  const visiblePartImages = orderedPartImages.filter(
-    ({ part }) => part.visible !== false && (part.opacity ?? 1) > 0,
-  );
+  const visiblePartImages = orderedPartImages.filter(({ part }) => {
+    if (part.visible === false || (part.opacity ?? 1) <= 0) return false;
+    const characterPartId = 'characterPartId' in part.source ? part.source.characterPartId : undefined;
+    if (onlyCharacterPartIds) return Boolean(characterPartId && onlyCharacterPartIds.has(characterPartId));
+    if (hiddenCharacterPartIds && characterPartId && hiddenCharacterPartIds.has(characterPartId)) return false;
+    return true;
+  });
   const renderedParts = completeVisualReady
     ? headGroup
       ? (

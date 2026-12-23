@@ -56,7 +56,7 @@ it('recomputes an explicitly selected current foot cycle against native remapped
           {id:follow,assetId:wavId,name:'跟随',role:'sfx',startMs:0,endMs:100,volume:1,offsetMs:0}]}))});
     const placed=upsertCharacterActionEvent(project,shotId,layerId,{actionId,startMs:0,endMs:frameTimeMs(35)});
     const actorEvent=placed.shots[0]!.timelineEvents.find(row=>row.type==='character-action'&&row.actionId===actionId)!;
-    const matrix=(candidate:Project,frame:number,boneId=leftFoot)=>{
+    const matrix=(candidate:Project,frame:number,boneId:string=leftFoot)=>{
       const layer=evaluateShotAtTime(candidate.shots[0]!,frameTimeMs(frame),candidate).layers.find(row=>row.id===layerId)!;
       return multiplyAffineMatrices(characterEndEffectorLayerStageMatrix(layer,fixture.clipCenter),layer.characterBonePose!.find(row=>row.boneId===boneId)!.world);
     };

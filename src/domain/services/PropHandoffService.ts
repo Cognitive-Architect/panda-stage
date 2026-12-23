@@ -290,8 +290,9 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     const frameStart = frameTimeMs(frame);
     for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
       const at = pose(next, solvedShot, time);
-      if (frame >= overlapStart && frame < overlapEnd)
+      if (frame >= overlapStart && frame < overlapEnd) {
         assertSingleVisibleProp(at, sameProp, prop.id, `共握第 ${frame} 帧`, { project: next, shot: solvedShot, timeMs: time });
+      }
       const held = visible(at, prop);
       for (const { grip, center } of paths) {
         if (frame < grip.graspFrame || frame >= grip.releaseFrame) continue;
@@ -319,6 +320,14 @@ export function planPropHandoff(saved: Project, shotId: string, raw: PropHandoff
     assertSingleVisibleProp(pose(next, sample.shot, sample.timeMs, true),
       propCopies(sample.shot, prop), prop.id, `成片第 ${sample.frame} 帧`,
       { project: next, shot: sample.shot, timeMs: sample.timeMs, outputFrame: true });
+  }
+  for (let frame = start; frame < release; frame++) {
+    if (frame >= overlapStart && frame < overlapEnd) continue;
+    const frameStart = frameTimeMs(frame);
+    for (const time of [frameStart, Math.floor((frameStart + frameTimeMs(frame + 1)) / 2)]) {
+      assertSingleVisibleProp(pose(next, solvedShot, time), sameProp, prop.id, `交接第 ${frame} 帧`,
+        { project: next, shot: solvedShot, timeMs: time });
+    }
   }
   let transfer: ReturnType<typeof verifyCut>['receipt'] | undefined;
   let link: HandoffLink | undefined;

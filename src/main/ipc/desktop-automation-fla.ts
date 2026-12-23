@@ -65,7 +65,17 @@ type Job = {
   previewTail?: Promise<void>;
   previews?: Map<string, SnapshotPreview>;
   shown?: Map<string, SnapshotImport['snapshot']>;
-  metrics?: { operationCount: number; preparedCount: number; refetchedCount: number; firstPreviewRequestedAt?: number; firstReadyMs?: number };
+  metrics?: {
+    operationCount: number;
+    preparedCount: number;
+    refetchedCount: number;
+    reusedCount: number;
+    completedTargets: Set<string>;
+    refetchedTargets: string[];
+    firstPreviewRequestedAt?: number;
+    firstReadyMs?: number;
+    fourPoseReadyMs?: number;
+  };
 };
 
 const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
@@ -93,7 +103,28 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
   videos?: Pick<FlaEmbeddedVideoService, 'previewFromFlaSession' | 'cancelVideoPreview'>) {
   const jobs = new Map<string, Job>();
   const MAX_RETAINED_PREVIEWS = 8;
-  const ensureMetrics = (job: Job) => job.metrics ??= { operationCount: 0, preparedCount: 0, refetchedCount: 0 };
+  const ensureMetrics = (job: Job) => job.metrics ??= {
+    operationCount: 0,
+    preparedCount: 0,
+    refetchedCount: 0,
+    reusedCount: 0,
+    completedTargets: new Set<string>(),
+    refetchedTargets: [],
+  };
+  const publicMetrics = (job: Job) => {
+    const metrics = ensureMetrics(job);
+    return {
+      operationCount: metrics.operationCount,
+      preparedCount: metrics.preparedCount,
+      refetchedCount: metrics.refetchedCount,
+      reusedCount: metrics.reusedCount,
+      completedTargetCount: metrics.completedTargets.size,
+      refetchedTargets: [...metrics.refetchedTargets],
+      ...(metrics.firstReadyMs !== undefined ? { firstReadyMs: metrics.firstReadyMs } : {}),
+      ...(metrics.fourPoseReadyMs !== undefined ? { fourPoseReadyMs: metrics.fourPoseReadyMs } : {}),
+    };
+  };
+  const targetKey = (target: FlaRenderTarget) => `${target.renderTargetId}:${target.selectedFrameIndex ?? 0}`;
   const findPreview = (job: Job | undefined, previewId: string) => job?.previews?.get(previewId);
   function renderSnapshot(job: Job, sessionId: string, target: FlaRenderTarget, refetch = false) {
     const previews = job.previews ??= new Map<string, SnapshotPreview>();
@@ -109,8 +140,12 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
     const metrics = ensureMetrics(job);
     metrics.operationCount += 1;
     metrics.firstPreviewRequestedAt ??= Date.now();
-    if (refetch) metrics.refetchedCount += 1;
-    else metrics.preparedCount += 1;
+    if (refetch) {
+      metrics.refetchedCount += 1;
+      metrics.refetchedTargets.push(targetKey(target));
+    } else {
+      metrics.preparedCount += 1;
+    }
     // Interactive previews supersede older requests in the render session. Desktop
     // batches must finish one pose before handing the next one to that same session.
     const render = async () => {
@@ -128,6 +163,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       preview.response = { ok: true, sha256, maskWarning, ikPoseWarning, projectionWarning };
       if (metrics.firstReadyMs === undefined && metrics.firstPreviewRequestedAt !== undefined) {
         metrics.firstReadyMs = Date.now() - metrics.firstPreviewRequestedAt;
+      }
+      metrics.completedTargets.add(targetKey(target));
+      if (metrics.fourPoseReadyMs === undefined && metrics.completedTargets.size >= 4 && metrics.firstPreviewRequestedAt !== undefined) {
+        metrics.fourPoseReadyMs = Date.now() - metrics.firstPreviewRequestedAt;
       }
       for (const [otherId, entry] of previews) {
         if (otherId !== id && entry.response && entry.target.renderTargetId === target.renderTargetId &&
@@ -406,7 +445,14 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const { maskWarning, ikPoseWarning, projectionWarning } = preview.response;
       // The formal renderer owns the retained image. Do not offer stale data for commit.
       const confirmed = snapshots?.getConfirmedPreview(previewId);
-      if (!confirmed || confirmed.sessionId !== current.result.sessionId) return missing();
+      if (!confirmed || confirmed.sessionId !== current.result.sessionId) {
+        const m = publicMetrics(current.job);
+        return {
+          ok: false,
+          code: 'NOT_FOUND',
+          message: `预览已过期（${preview.target.userLabel} F${preview.target.selectedFrameIndex ?? 0}，已完成 ${m.completedTargetCount}，已补取 ${m.refetchedCount}），可单独补取。`,
+        };
+      }
       const { pngBytes: bytes, width, height, sha256 } = confirmed;
       const { sourceLabel, sourceSha256 } = current.result.details;
       const snapshot = { source: { basename: sourceLabel, sha256: sourceSha256 }, target: preview.target,
@@ -417,7 +463,7 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       if (shown.size > 64) shown.delete(shown.keys().next().value!);
       return ok({ jobId: id, previewId, status: 'completed',
         snapshot,
-        metrics: { ...ensureMetrics(current.job) },
+        metrics: publicMetrics(current.job),
         mimeType: 'image/png', pngBase64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
         ...(maskWarning ? { maskWarning } : {}), ...(ikPoseWarning ? { ikPoseWarning } : {}),
         ...(projectionWarning ? { projectionWarning } : {}) });
@@ -447,7 +493,10 @@ export function createDesktopFlaInspectionJobs(service: Pick<FlaImportService, '
       const shown = job.shown?.get(previewId);
       if (!shown || !isDeepStrictEqual(shown, snapshot)) return;
       const existing = findPreview(job, previewId);
-      if (existing && !existing.cancelled && existing.response?.ok && snapshots.getConfirmedPreview(previewId)) return previewId;
+      if (existing && !existing.cancelled && existing.response?.ok && snapshots.getConfirmedPreview(previewId)) {
+        ensureMetrics(job).reusedCount += 1;
+        return previewId;
+      }
       const selectedFrame = shown.target.selectedFrameIndex ?? 0;
       const sameTargetInFlight = [...(job.previews?.values() ?? [])].some(entry =>
         !entry.response && !entry.cancelled &&
