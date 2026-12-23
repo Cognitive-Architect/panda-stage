@@ -5,9 +5,12 @@ export const FeedbackDraftFieldsSchema = z.strictObject({
   observed: z.string().trim().min(1).max(800),
   workaround: z.string().trim().max(800),
   remaining: z.string().trim().max(800),
+  impact: z.string().trim().max(800).optional(),
+  verification: z.string().trim().max(800).optional(),
   cause: z.enum(['entry-discovery', 'learning', 'missing-material', 'environment', 'defect', 'capability-gap', 'creative-choice', 'unknown']),
   outcome: z.enum(['implemented', 'unverified', 'resolved-in-use', 'partially-resolved-in-use', 'still-observed']),
   issueNumber: z.number().int().positive().max(10_000_000).optional(),
+  issueRepository: z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u).max(160).optional(),
   repeatCount: z.number().int().positive().max(10_000).optional(),
   activeMinutes: z.number().int().nonnegative().max(30_000).optional(),
   errorCostMinutes: z.number().int().nonnegative().max(30_000).optional(),
@@ -15,9 +18,32 @@ export const FeedbackDraftFieldsSchema = z.strictObject({
   availableEntry: z.string().trim().min(1).max(100).optional(),
 });
 
+// The outward text is separately authored. Never automatically copy a
+// private draft, path, project identity, receipt, or free-form observation.
+const feedbackDestination = z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u).max(160);
+const feedbackIssueNumber = z.int().min(1).max(10_000_000);
+const feedbackText = z.string().min(1).max(4000).refine(text => text.trim().length > 0);
+export const FeedbackPublicationSchema = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('publish'), destination: feedbackDestination, title: z.string().trim().min(1).max(160), body: feedbackText }),
+  z.strictObject({ mode: z.literal('append'), destination: feedbackDestination, issueNumber: feedbackIssueNumber, body: feedbackText }),
+  z.strictObject({ mode: z.literal('writeback'), destination: feedbackDestination, issueNumber: feedbackIssueNumber, body: feedbackText }),
+]);
+export type FeedbackPublication = z.infer<typeof FeedbackPublicationSchema>;
+export const FeedbackDuplicateSchema = z.strictObject({
+  issueNumber: feedbackIssueNumber, title: z.string().min(1).max(160), sameText: z.boolean(),
+});
+export const FeedbackPublicationReviewSchema = z.strictObject({
+  proposal: FeedbackPublicationSchema, duplicates: z.array(FeedbackDuplicateSchema).max(32),
+  available: z.boolean(), reviewId: z.uuid().optional(), blocked: z.boolean(),
+});
+export type FeedbackPublicationReview = z.infer<typeof FeedbackPublicationReviewSchema>;
+
 export const FeedbackDraftActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('open') }),
   z.strictObject({ kind: z.literal('rank'), otherOperationId: z.uuid() }),
+  z.strictObject({ kind: z.literal('review-publication'), expectedVersion: z.int().min(1), proposal: FeedbackPublicationSchema }),
+  z.strictObject({ kind: z.literal('authorize-publication'), reviewId: z.uuid(), proposal: FeedbackPublicationSchema, approved: z.literal(true) }),
+  z.strictObject({ kind: z.literal('cancel-publication'), reviewId: z.uuid() }),
   z.strictObject({ kind: z.literal('save'), expectedVersion: z.number().int().min(0).max(1_000_000), fields: FeedbackDraftFieldsSchema }),
 ]);
 

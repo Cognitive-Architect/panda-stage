@@ -1,6 +1,7 @@
+import { createFeedbackPublication, type ControlledFeedbackBoard } from './desktop-production-feedback-publication';
 import { isDeepStrictEqual } from 'node:util';
 import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
-import { createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
+import { canonicalFeedbackRoot, createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
 import { feedbackDraftPreview, rankFeedbackDrafts } from '../../shared/production-feedback-draft';
 import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
@@ -345,6 +346,7 @@ export async function startDesktopAutomation(options: {
   userData: string;
   appVersion: string;
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
+  controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized'>>;
@@ -410,6 +412,7 @@ export async function startDesktopAutomation(options: {
   }
   const repairBusy = () => failure('UNAVAILABLE', '同一疑点的正式试修或复核仍在结算；等待原回执后再决定。');
   const feedbackDrafts = createProductionFeedbackDraftStore(options.userData);
+  const feedbackPublication = createFeedbackPublication(options.controlledFeedbackBoard);
   const libraryDirectoryIndex = createDesktopLibraryDirectoryIndex(options.userData);
   const sockets = new Set<Socket>();
   const videoImports = new Map<string, VideoImportJob>();
@@ -2039,6 +2042,34 @@ export async function startDesktopAutomation(options: {
             if (!drafts[0] || !drafts[1]) { reply(failure('NOT_FOUND', 'Both selected private drafts must exist.')); return; }
             reply({ ok: true, data: { draftOnly: true, ranking: rankFeedbackDrafts([drafts[0], drafts[1]], name => commandOptions.has(name)) } });
             return;
+          }
+          if (action.kind === 'review-publication' || action.kind === 'authorize-publication' || action.kind === 'cancel-publication') {
+            const publicationScope = { root: canonicalFeedbackRoot(scope.root), projectId, operationId, generation,
+              sessionId: requested.sessionId, instanceId: requested.instanceId };
+            try {
+              if (action.kind === 'cancel-publication') {
+                reply({ ok: true, data: feedbackPublication.cancel(publicationScope, action.reviewId) }); return;
+              }
+              const draft = await feedbackDrafts.get(publicationScope.root, projectId, operationId, generation);
+              if (!draft || action.kind === 'review-publication' && draft.version !== action.expectedVersion) {
+                reply(failure('REVISION_CONFLICT', '请重新打开并保存当前私稿版本。')); return;
+              }
+              const sameEditor = async () => {
+                const confirmed = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+                  readObservationScope(readyWindow, requested, undefined, resolve));
+                return !socket.destroyed && confirmed.ok && canonicalFeedbackRoot(confirmed.root) === publicationScope.root;
+              };
+              const result = action.kind === 'review-publication'
+                ? await feedbackPublication.review(publicationScope, draft, action.proposal, async () => {
+                  const latest = await feedbackDrafts.get(publicationScope.root, projectId, operationId, generation);
+                  return latest?.version === draft.version && await sameEditor();
+                })
+                : await feedbackDrafts.withVersion(publicationScope.root, projectId, operationId, generation, draft.version,
+                  current => feedbackPublication.authorize(publicationScope, current, action.reviewId, action.proposal, sameEditor));
+              reply({ ok: true, data: result }); return;
+            } catch (error) {
+              reply(failure('COMMAND_FAILED', error instanceof Error ? error.message : '公开操作无法核对。')); return;
+            }
           }
           const draft = action.kind === 'open' ? await feedbackDrafts.get(scope.root, projectId, operationId, generation)
             : await feedbackDrafts.save(scope.root, projectId, operationId, generation, action.expectedVersion, action.fields, source);

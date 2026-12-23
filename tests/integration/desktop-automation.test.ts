@@ -1,7 +1,7 @@
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -309,13 +309,14 @@ it('settles a dependent formal export and cannot start delivery after the Projec
   const cli = path.resolve('scripts/panda-live.cjs');
   const projectId = randomUUID(), mainFrame = { routingId: 19 };
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-  let revision = 7, staleDuringPrep = false, loseExportAcknowledgement = false;
+  let revision = 7, staleDuringPrep = false, loseExportAcknowledgement = false, currentFeedbackInstance = 3;
+  let currentFeedbackRoot = dir;
   const sender = { id: 11, mainFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
     const request = DesktopAutomationRendererRequestSchema.parse(raw);
     expect(request.command).toEqual({ name: 'query', target: { kind: 'project' } });
     ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame: mainFrame }, { requestId: request.requestId,
-      result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId: 3 },
-        project: { root: dir }, revision,
+      result: { ok: true, data: { session: { sessionId: request.sessionId, projectId, instanceId: currentFeedbackInstance },
+        project: { root: currentFeedbackRoot }, revision,
         desktopAvailability: { hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
           lifecycleAvailable: true, visualAvailable: true } } } });
   } };
@@ -334,7 +335,26 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     if (command.name === 'job.cancel') jobData.set(command.jobId, { ...jobData.get(command.jobId), status: 'cancelled' });
     return { ok: true as const, data: jobData.get(command.jobId)! };
   });
-  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
+  const publications = new Map<string, { destination: string; issueNumber: number; mode: 'publish' | 'append' | 'writeback' }>();
+  const deliveredTexts: import('../../src/shared/production-feedback-draft').FeedbackPublication[] = [];
+  let losePublication = false, switchAfterSearch = false;
+  let rootAfterSearch: string | undefined;
+  const board: import('../../src/main/ipc/desktop-production-feedback-publication').ControlledFeedbackBoard = {
+    async search(proposal) {
+      if (switchAfterSearch) currentFeedbackInstance = 4;
+      if (rootAfterSearch) currentFeedbackRoot = rootAfterSearch;
+      return proposal.mode === 'publish' && proposal.title === '已有愿望' ? [{ issueNumber: 77, title: '已有愿望', sameText: false }] : [];
+    },
+    async deliver(proposal, key) {
+      const prior = publications.get(key);
+      if (prior) return prior;
+      const result = { destination: proposal.destination, issueNumber: proposal.mode === 'publish' ? 88 : proposal.issueNumber, mode: proposal.mode };
+      publications.set(key, result); deliveredTexts.push(proposal);
+      if (losePublication) { losePublication = false; throw Error('lost controlled acknowledgement'); }
+      return result;
+    },
+  };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3', controlledFeedbackBoard: board,
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow, exportJobs: {
       request: formalRequest, inspect, cache: async () => { throw new Error('Unexpected cache request'); },
       has: id => jobData.has(id), whenCopySettled: () => undefined,
@@ -409,7 +429,7 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       candidateQuestion: 'Can the original result be verified without repeating the write?',
     } });
     const privateFields = { expected: '一次看到有声结果', observed: '回执丢失，素材在 C:\\private\\file.png',
-      workaround: '核对原任务', remaining: '下次查同一回执', cause: 'environment', outcome: 'partially-resolved-in-use', issueNumber: 1894 };
+      workaround: '核对原任务', remaining: '下次查同一回执', cause: 'environment', outcome: 'partially-resolved-in-use', issueNumber: 1894, issueRepository: 'controlled/fixture' };
     const privateRequest = { session, operationId: args.operationId };
     const savedDraft = await run('production.feedback-draft', { ...privateRequest, action: { kind: 'save', expectedVersion: 0, fields: privateFields } });
     expect(savedDraft).toMatchObject({ ok: true, data: { draftOnly: true,
@@ -434,6 +454,55 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       name: 'production.feedback-draft', ...privateRequest, action: { kind: 'open' },
     })).toEqual(savedDraft);
     expect(await workbench({ sender, senderFrame: mainFrame }, { name: 'production.feedback-draft', ...rankRequest })).toEqual(rank);
+    expect(deliveredTexts).toEqual([]);
+    const send = (action: object) => run('production.feedback-draft', { ...privateRequest, action });
+    const gui = (action: object) => workbench({ sender, senderFrame: mainFrame }, { name: 'production.feedback-draft', ...privateRequest, action });
+    const proposal = { mode: 'publish', destination: 'controlled/fixture', title: '新增愿望', body: '纯净正文\n影响：多一步\n验法：复现一次' };
+    const duplicate = await send({ kind: 'review-publication', expectedVersion: 1, proposal: { ...proposal, title: '已有愿望' } });
+    expect(duplicate.data).toMatchObject({ blocked: true, duplicates: [{ issueNumber: 77 }] });
+    expect(duplicate.data.reviewId).toBeUndefined();
+    await expect(send({ kind: 'review-publication', expectedVersion: 1, proposal: { ...proposal, body: privateFields.observed } }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('COMMAND_FAILED') });
+    const preview = await gui({ kind: 'review-publication', expectedVersion: 1, proposal });
+    expect(preview).toMatchObject({ ok: true, data: { proposal, duplicates: [], available: true, blocked: false } });
+    expect(deliveredTexts).toEqual([]);
+    const cancelled = await send({ kind: 'cancel-publication', reviewId: preview.data.reviewId });
+    expect(cancelled.data.status).toBe('cancelled');
+    await expect(send({ kind: 'authorize-publication', reviewId: preview.data.reviewId, proposal, approved: true }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('COMMAND_FAILED') });
+    const approved = await send({ kind: 'review-publication', expectedVersion: 1, proposal });
+    const authorize = { kind: 'authorize-publication', reviewId: approved.data.reviewId, proposal, approved: true };
+    expect((await gui({ ...authorize, proposal: { ...proposal, body: '未预览正文' } })).ok).toBe(false);
+    losePublication = true;
+    expect((await gui(authorize)).ok).toBe(false);
+    expect((await send(authorize)).data.result.issueNumber).toBe(88);
+    expect(deliveredTexts).toEqual([proposal]); // lost acknowledgment reuses one controlled delivery.
+    expect((await gui({ kind: 'review-publication', expectedVersion: 1,
+      proposal: { mode: 'writeback', destination: 'wrong/repo', issueNumber: 1894, body: '不应发往同编号的其他库' } })).ok).toBe(false);
+    for (const mode of ['append', 'writeback']) {
+      const text = { mode, destination: 'controlled/fixture', issueNumber: mode === 'append' ? 77 : 1894, body: '后续实测：部分解决' };
+      const reviewed = await gui({ kind: 'review-publication', expectedVersion: 1, proposal: text });
+      expect(reviewed.data.proposal).toEqual(text);
+      await send({ kind: 'authorize-publication', reviewId: reviewed.data.reviewId, proposal: text, approved: true });
+    }
+    expect(deliveredTexts.map(row => row.mode)).toEqual(['publish', 'append', 'writeback']);
+    const staleProposal = { ...proposal, title: '另一个愿望' };
+    const staleReview = await send({ kind: 'review-publication', expectedVersion: 1, proposal: staleProposal });
+    switchAfterSearch = true;
+    await expect(send({ kind: 'authorize-publication', reviewId: staleReview.data.reviewId, proposal: staleProposal, approved: true }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('COMMAND_FAILED') });
+    switchAfterSearch = false; currentFeedbackInstance = 3;
+    expect(deliveredTexts).toHaveLength(3);
+    const aliasRoot = path.join(dir, 'feedback-alias'), otherRoot = path.join(dir, 'feedback-other');
+    await mkdir(otherRoot); await symlink(otherRoot, aliasRoot, 'junction');
+    const aliasReview = await send({ kind: 'review-publication', expectedVersion: 1, proposal: staleProposal });
+    rootAfterSearch = aliasRoot;
+    await expect(send({ kind: 'authorize-publication', reviewId: aliasReview.data.reviewId, proposal: staleProposal, approved: true }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('COMMAND_FAILED') });
+    rootAfterSearch = undefined; currentFeedbackRoot = dir;
+    expect(deliveredTexts).toHaveLength(3);
+    expect(await send({ kind: 'open' })).toEqual(savedDraft); // private original remains untouched.
+
     await expect(run('production.feedback-draft', { ...privateRequest, action: { kind: 'save', expectedVersion: 0, fields: privateFields } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     await expect(run('production.feedback-draft', { ...privateRequest, session: { ...session, instanceId: 2 }, action: { kind: 'open' } }))
