@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
-import { applyShotTakeComposition, planShotTakeComposition } from '../../src/domain/services/ShotTakeComposeService';
+import {
+  applyOccurrenceTakeComposition,
+  applyShotTakeComposition,
+  planOccurrenceTakeComposition,
+  planShotTakeComposition,
+} from '../../src/domain/services/ShotTakeComposeService';
+import { editorialClock } from '../../src/domain/selectors/editorialClock';
+import { resolveEditorialAudioMix } from '../../src/domain/selectors/editorialMix';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -99,6 +106,7 @@ describe('cross-take partial composition (#2137)', () => {
       pauses: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
       expressions: { takeId: f.takeCId, takeName: '变脸拳声晚三帧版', fellBackToBase: false },
       audio: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
+      motion: { takeId: f.takeAId, takeName: '原版', fellBackToBase: false },
     });
     const composedShot = plan.candidateProject!.shots[0]!;
     expect(composedShot.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1333, endMs: 1333 });
@@ -169,6 +177,91 @@ describe('cross-take partial composition (#2137)', () => {
       // Single undo restores prior state cleanly
       expect(editorProjectStore.undo()).toBe(true);
       expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.shots);
+      expect(listShotTakes(editorProjectStore.getSnapshot()!.project, f.shotId)!.length).toBe(3);
+    } finally {
+      editorProjectStore.clear();
+    }
+  });
+
+  it('scopes composition strictly to the second occurrence in 16 -> 17 -> 16 (120 frames), keeping F17 and cut points fixed while changing F89 (#2138)', () => {
+    const f = buildShot9ThreeTakesFixture();
+    const shot17Id = '50000000-0000-4000-8000-000000006017';
+    const seqId = '60000000-0000-4000-8000-000000006001';
+    const occ1Id = '60000000-0000-4000-8000-000000006011';
+    const occMidId = '60000000-0000-4000-8000-000000006012';
+    const occ2Id = '60000000-0000-4000-8000-000000006013';
+
+    const shot17 = {
+      ...f.project.shots[0]!,
+      id: shot17Id,
+      name: '17 藏了什么',
+      durationMs: 4000,
+      dialogues: [],
+      audioClips: [],
+      timelineEvents: [],
+    };
+    const project = ProjectSchema.parse({
+      ...f.project,
+      fps: 24,
+      shots: [f.project.shots[0]!, shot17],
+      activeEditorialSequenceId: seqId,
+      editorialSequences: [{
+        id: seqId,
+        name: '16-17-16 试剪',
+        occurrences: [
+          { id: occ1Id, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 2000 },
+          { id: occMidId, shotId: shot17Id, sourceInMs: 1000, sourceOutMs: 3000, rate: 2 },
+          { id: occ2Id, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 2000 },
+        ],
+      }],
+    });
+
+    const beforeClock = editorialClock(project);
+    expect(beforeClock.durationMs).toBe(5000); // 120 frames @ 24fps
+    expect(beforeClock.spans.map(s => [s.startMs, s.endMs])).toEqual([[0, 2000], [2000, 3000], [3000, 5000]]);
+
+    // Preview read-only first
+    const planned = planOccurrenceTakeComposition(project, {
+      sequenceId: seqId,
+      occurrenceId: occ2Id,
+      selections: { expressions: f.takeBId, audio: f.takeCId },
+      saveAsTakeName: '第二次出场独立合版',
+    });
+    expect(planned.plan.canApply).toBe(true);
+    expect(planned.candidateProject).not.toBeNull();
+
+    // Adopt as single undoable transaction
+    editorProjectStore.open('C:/synthetic-occ-compose.pandastage', project);
+    try {
+      const before = editorProjectStore.getSnapshot()!.project;
+      editorProjectStore.editProject(p => applyOccurrenceTakeComposition(p, {
+        sequenceId: seqId,
+        occurrenceId: occ2Id,
+        selections: { expressions: f.takeBId, audio: f.takeCId },
+        saveAsTakeName: '第二次出场独立合版',
+      }).project, '仅对第二次出场采纳合版');
+
+      const adopted = editorProjectStore.getSnapshot()!.project;
+      const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+      const afterClock = editorialClock(reopened);
+      // Cut points F47/48 (2000ms) and F71/72 (3000ms) remain fixed
+      expect(afterClock.durationMs).toBe(5000);
+      expect(afterClock.spans.map(s => [s.startMs, s.endMs])).toEqual([[0, 2000], [2000, 3000], [3000, 5000]]);
+      // First occurrence (F17) and live source shot stay unchanged (expr 1208ms, punch 1417ms)
+      expect(afterClock.spans[0]!.shot.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1208 });
+      expect(afterClock.spans[0]!.shot.audioClips.find(c => c.id === f.punchClipId)).toMatchObject({ startMs: 1417 });
+      expect(reopened.shots[0]!.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1208 });
+      // Second occurrence (F89) reflects ONLY the composed expression (1333ms) and single-offset punch (1542ms)
+      expect(afterClock.spans[2]!.shot.timelineEvents.find(e => e.id === f.exprId)).toMatchObject({ startMs: 1333 });
+      expect(afterClock.spans[2]!.shot.audioClips.find(c => c.id === f.punchClipId)).toMatchObject({ startMs: 1542 });
+      // Audio mix reflects different punch timestamps for occurrence 1 (1417ms) vs occurrence 2 (3000 + 1542 = 4542ms)
+      const mix = resolveEditorialAudioMix(reopened)!;
+      const punchClips = mix.clips.filter(c => c.name === '拳').sort((a, b) => a.startMs - b.startMs);
+      expect(punchClips.map(c => c.startMs)).toEqual([1417, 4542]);
+
+      // Single undo restores both occurrences and all source takes
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(before.editorialSequences);
       expect(listShotTakes(editorProjectStore.getSnapshot()!.project, f.shotId)!.length).toBe(3);
     } finally {
       editorProjectStore.clear();

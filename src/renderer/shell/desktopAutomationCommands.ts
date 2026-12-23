@@ -71,7 +71,7 @@ import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
 import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
-import { applyShotTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
+import { applyOccurrenceTakeComposition, applyShotTakeComposition, planOccurrenceTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { summarizeFootSupportTimeline } from '../../domain/services/FootContactAlignment';
 import { collectCompositionAudioOccurrences } from '../../domain/composition-audio-occurrences';
 import { locateCompositionSourceFrame, observeCompositionPath } from '../../domain/services/CompositionPathService';
@@ -1988,6 +1988,23 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }, '合成跨版创作方案');
       return outcome(current.revision, {
         command: command.name, shotId: command.shotId, takeId: appliedTakeId, sources: appliedSources,
+      });
+    }
+    if (command.name === 'editorial.occurrence.compose.plan') {
+      const planned = planOccurrenceTakeComposition(current.project, command);
+      return outcome(current.revision, {
+        command: command.name, sequenceId: planned.sequenceId, occurrenceId: planned.occurrenceId,
+        shotId: planned.shotId, canApply: planned.plan.canApply, conflicts: planned.plan.conflicts, sources: planned.plan.sources,
+      });
+    }
+    if (command.name === 'editorial.occurrence.compose.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyOccurrenceTakeComposition(project, command);
+        return { project: res.project, value: { takeId: res.takeId, sources: res.plan.sources } };
+      }, '仅对单次出场采纳合版');
+      return outcome(current.revision, {
+        command: command.name, sequenceId: command.sequenceId, occurrenceId: command.occurrenceId,
+        takeId: applied.takeId, sources: applied.sources,
       });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
