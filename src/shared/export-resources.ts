@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ExportPreparationRequestSchema, ExportScopeSchema } from './export-preparation-types';
 import { ExportCacheActionSchema, ExportCachePolicySchema } from './export-cache';
 import { IdleModeSchema, IdleRenderActionSchema } from './export-idle';
+import { MAX_EXPORT_SEGMENT_COUNT } from './export-production-check';
 
 const context = ExportPreparationRequestSchema.pick({
   projectRoot: true, projectId: true, openInstanceId: true, revision: true,
@@ -22,6 +23,11 @@ const idle = z.object({
   mode: IdleModeSchema.optional(), scope: ExportScopeSchema.optional(), revision: count.optional(),
   completedFrames: count.optional(), totalFrames: count.optional(),
   interruptions: count.optional(), journaledPrefixFrames: count.optional(),
+  sealedSegmentProgress: z.object({ revision: count, verifiedFrames: count,
+    basis: z.literal('last-native-cache-verification'),
+    ranges: z.array(z.object({ shotId: z.uuid().optional(), fromFrame: count,
+      endFrameExclusive: count, source: z.enum(['retained', 'restored']) })).max(MAX_EXPORT_SEGMENT_COUNT),
+  }).optional(),
   timing: z.object({
     finishedAttemptMs: count, interruptedAttemptMs: count, skippedOrFailedMs: count,
     lastInterruptDrainMs: count.optional(),

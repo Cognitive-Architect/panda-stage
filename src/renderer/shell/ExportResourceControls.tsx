@@ -96,6 +96,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
       累计完成用时 {(idle.timing.finishedAttemptMs / 1000).toFixed(2)} 秒 ·
       中断 {idle.interruptions ?? 0} 次（{(idle.timing.interruptedAttemptMs / 1000).toFixed(2)} 秒）
       {idle.journaledPrefixFrames !== undefined && ` · 已留存可续作 ${idle.journaledPrefixFrames} 帧`}
+      {idle.sealedSegmentProgress && ` · 最近核验已封存 ${idle.sealedSegmentProgress.verifiedFrames} 帧`}
     </small>}
     {!working && <div>
       <select aria-label="后台准备速度" value={mode} onChange={event => {

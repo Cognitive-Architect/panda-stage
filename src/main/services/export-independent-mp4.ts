@@ -422,8 +422,11 @@ function compareSegmentHistory(current: ExportSegmentEvidence, previous: ExportS
   }
 }
 
+export type RetainedIdleSegment = { shotId?: string; fromFrame: number; endFrameExclusive: number;
+  source: 'retained' | 'restored' };
 export async function runIndependentMp4<T>(options: {
   idle?: boolean;
+  retainedIdleSegment?: (range: RetainedIdleSegment) => void;
   container?: 'mp4' | 'webm';
   verifiedSegments?: Map<string, SegmentDecoderProof>;
   previousEvidence?: ExportSegmentEvidence;
@@ -604,6 +607,9 @@ export async function runIndependentMp4<T>(options: {
                 if (retained === 'retained-written') evidence.retention = retained;
               }
             }
+            // A same-job repeated range is not a separately sealed durable slot.
+            if (repeatOf === undefined && !signal.aborted && verifyRoute())
+              options.retainedIdleSegment?.({ ...range, source: 'restored' });
             recoveryRanges.push({ ...range, outcome: 'reused', source: repeatOf === undefined ? 'retained' : 'same-job' });
           } else {
             const reason = repeatOf !== undefined ? 'repeat-link-unavailable' :
@@ -663,6 +669,9 @@ export async function runIndependentMp4<T>(options: {
           if (evidence.retention !== 'not-eligible' && evidence.retention !== 'slot-budget') {
             evidence.retention = await retainEvidence(evidence, file, destination);
             if (destination) remember(proofKey(destination.verifiedDigest, chunk), found);
+            if (evidence.retention === 'retained-written' && !signal.aborted && verifyRoute())
+              options.retainedIdleSegment?.({ shotId: chunk.shotId, fromFrame: chunk.from,
+                endFrameExclusive: chunk.from + chunk.count, source: 'retained' });
           }
         }).catch(error => { finishFailure = { stage: pendingStage, error }; });
         stream = undefined;

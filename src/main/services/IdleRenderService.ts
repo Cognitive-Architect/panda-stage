@@ -8,6 +8,7 @@ import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
+import type { RetainedIdleSegment } from './export-independent-mp4';
 import type { ExportService, IdleProgress, IdleRenderResult } from './ExportService';
 
 type Identity = { root: string; projectId: string; instanceId: number };
@@ -26,8 +27,10 @@ type AttemptTiming = {
 type Task = Work & {
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
   result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number; checkpointIdentity?: string;
-  timing: AttemptTiming; interruptedAt?: number;
+  timing: AttemptTiming; interruptedAt?: number; sealedSegments?: readonly RetainedIdleSegment[];
 };
+const sealedFrameCount = (task: Task) => task.sealedSegments?.reduce((sum, range) =>
+  sum + range.endFrameExclusive - range.fromFrame, 0) ?? 0;
 const idleMs = { quiet: 18_000, balanced: 4_000, full: 400 };
 
 const same = (a: Identity, b: Identity) =>
@@ -81,6 +84,10 @@ export class IdleRenderService {
       task.phase = 'paused';
       this.interrupt();
     } else if (action.kind === 'resume' && task.phase === 'paused') {
+      if (task.revision !== target.revision) {
+        task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
+        this.preserveInterruptedPrefix(task);
+      }
       task.revision = target.revision;
       task.phase = 'waiting';
       this.arm();
@@ -90,6 +97,11 @@ export class IdleRenderService {
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
       timing: { ...task.timing },
       ...(task.evidence && task.retainedFrames !== undefined && { journaledPrefixFrames: task.retainedFrames }),
+      ...(task.sealedSegments?.length && { sealedSegmentProgress: {
+        revision: task.revision, verifiedFrames: sealedFrameCount(task),
+        ranges: [...task.sealedSegments].sort((a, b) => a.fromFrame - b.fromFrame),
+        basis: 'last-native-cache-verification' as const,
+      } }),
       ...(task.result && { result: task.result }), ...(task.reason && { reason: task.reason }) };
   }
 
@@ -99,13 +111,14 @@ export class IdleRenderService {
     const task = this.task;
     if (!task || root !== task.root) return;
     if (task.projectId !== projectId || task.instanceId !== instanceId) { this.cancelTask(); return; }
+    if (task.revision !== revision) task.sealedSegments = undefined;
     task.revision = revision;
     // Preparation still requires the exact revision. Active attempts and stopped
     // prefixes remain eligible only when the scoped Shot, clock and shared inputs agree.
     const sameScope = task.evidence && isDeepStrictEqual(task.evidence, this.scopeEvidence(task, revision));
     if (sameScope && (task.phase === 'rendering' || task.phase === 'ready' ||
         ((task.phase === 'waiting' || task.phase === 'paused') && task.retainedFrames))) return;
-    if (!sameScope) task.retainedFrames = undefined;
+    if (!sameScope) task.retainedFrames = task.sealedSegments = undefined;
     if (!sameScope || !task.retainedFrames) {
       task.evidence = undefined;
       task.completedFrames = task.totalFrames = 0;
@@ -120,7 +133,7 @@ export class IdleRenderService {
   rendererInvalidated() {
     const task = this.task;
     if (!task) return;
-    task.evidence = task.retainedFrames = task.checkpointIdentity = undefined;
+    task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
     task.completedFrames = task.totalFrames = 0;
     task.result = task.reason = undefined;
     if (task.phase !== 'paused') {
@@ -153,7 +166,7 @@ export class IdleRenderService {
 
   private preserveInterruptedPrefix(task: Task) {
     // Encoder input or a rendered frame alone is not an interruption checkpoint.
-    task.completedFrames = task.evidence ? task.retainedFrames ?? 0 : 0;
+    task.completedFrames = Math.max(task.evidence ? task.retainedFrames ?? 0 : 0, sealedFrameCount(task));
   }
 
   clearing(root: string, projectId: string, all: boolean) {
@@ -210,23 +223,25 @@ export class IdleRenderService {
     try {
       const { root, projectId, instanceId, revision, plan } = task;
       const work = { root, projectId, instanceId, revision, plan };
+      task.sealedSegments = undefined; // Every new attempt must recheck the slots.
       const evidence = this.scopeEvidence(work, revision);
       if (!evidence || !isDeepStrictEqual(task.evidence, evidence)) task.retainedFrames = undefined;
       task.evidence = evidence;
       this.preserveInterruptedPrefix(task);
-      const result = await this.render(work, signal, (completed, total, retained, resume) => {
+      const result = await this.render(work, signal, (completed, total, retained, resume, sealedSegments) => {
         if (signal.aborted || this.task !== task) return;
         // ExportService reports only after the candidate is frozen. The first
         // capture can already be in flight with no completed frames or writes.
         task.phase = 'rendering';
-        if (completed === 0 && retained === undefined) return;
+        if (sealedSegments !== undefined) task.sealedSegments = sealedSegments;
+        if (completed === 0 && retained === undefined && sealedSegments === undefined) return;
         // Refeeding the encoder starts at zero. Keep only the already verified
         // prefix that still belongs to this attempt and survived cache checks.
         const carried = resume && task.checkpointIdentity === resume.identity && task.totalFrames === total
           ? Math.min(task.retainedFrames ?? 0, resume.limit) : 0;
         task.checkpointIdentity = resume?.identity;
         task.retainedFrames = retained === undefined ? undefined : Math.max(retained, carried);
-        task.completedFrames = Math.max(completed, task.retainedFrames ?? 0);
+        task.completedFrames = Math.max(completed, task.retainedFrames ?? 0, sealedFrameCount(task));
         task.totalFrames = total;
       });
       if (signal.aborted || this.task !== task) return;
@@ -241,7 +256,7 @@ export class IdleRenderService {
       if (result.status === 'ready') task.completedFrames = result.totalFrames;
       if (result.status === 'skipped') {
         task.completedFrames = 0;
-        task.retainedFrames = undefined;
+        task.retainedFrames = task.sealedSegments = undefined;
       }
       task.totalFrames = result.totalFrames;
     } catch {

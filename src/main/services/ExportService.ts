@@ -17,7 +17,7 @@ import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheck
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
-  runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof,
+  runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment,
 } from './export-independent-mp4';
 import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
@@ -279,7 +279,8 @@ export interface IdleRenderResult {
 }
 
 type IdleResume = { identity: string; limit: number };
-export type IdleProgress = (completed: number, total: number, retained?: number, resume?: IdleResume) => void;
+export type IdleProgress = (completed: number, total: number, retained?: number, resume?: IdleResume,
+  sealedSegments?: readonly RetainedIdleSegment[]) => void;
 
 interface ActiveJob {
   idleHints?: IdleShotHints;
@@ -2124,7 +2125,13 @@ export class ExportService {
               inspectIndependentWebm: adapter.inspectIndependentWebm!.bind(adapter),
               joinIndependentWebmSegments: adapter.joinIndependentWebmSegments!.bind(adapter),
             }, schedule.layout, silentVideoPath) : undefined;
+            const sealedSegments: RetainedIdleSegment[] = [];
+            if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
             const result = await runIndependentMp4({
+              ...(idle && { retainedIdleSegment: (range: RetainedIdleSegment) => {
+                sealedSegments.push(range);
+                active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, [...sealedSegments]);
+              } }),
               drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
               ...(webm ? { container: 'webm' as const } : { verifiedSegments: this.verifiedSegments }),
               ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
@@ -2162,6 +2169,7 @@ export class ExportService {
             this.throwIfCancelled(active);
             await assertOutputTargetUnchanged();
             this.throwIfCancelled(active);
+            if (idle) active.idleProgress?.(0, record.totalFrames, undefined, undefined, []);
             record.completedFrames = 0;
             discardAttempt('segments');
             mark('rejectedSegmentsMs');

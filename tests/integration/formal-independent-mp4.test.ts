@@ -6,8 +6,10 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { AudioClipService, LayerMotionService, ProjectSchema } from '../../src/domain';
+import { IdleRenderService } from '../../src/main/services/IdleRenderService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import * as encoder from '../../src/main/services/export-encoder-write';
+import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
@@ -16,6 +18,7 @@ import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { ExportJobUpdateSchema, type ExportJobUpdate, type ExportLoadFormalRequest } from '../../src/shared/export-types';
+import { ExportResourceResponseSchema } from '../../src/shared/export-resources';
 import { deliveryPicture } from '../../src/shared/export-delivery';
 import { buildProject, IDS } from '../unit/domain/testProject';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -276,7 +279,7 @@ it.each([undefined, 6500, 'tail'] as const)('joins independent GOPs, reuses vali
   }
 }, 70_000);
 
-it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged'] as const)(
+it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reopen-with-audio', 'idle-reopen-damaged', 'idle-reopen-twice', 'idle-retain-route-flip'] as const)(
   'keeps fractional cuts and reuses unaffected RGBA segments around an interpolated character key (%s)', async mode => {
   const held = mode === 'held-pose';
   const retime = !held && mode !== 'value-only' && mode !== 'moved-cut';
@@ -342,7 +345,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       ...[...base.assets, firstImage].map(asset => ({ assetId: asset.id, kind: 'image' as const, mimeType: 'image/png' as const, bytes: png })),
       ...(audioBytes ? [{ assetId: audioAssetId, kind: 'audio' as const, mimeType: 'audio/wav' as const, bytes: audioBytes }] : []),
     ];
-    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; abortBefore?: string; relinkOpening?: true; instance?: number }) => {
+    const fixture = (name: string, value: number, cache: string, options?: { abort?: AbortController; interrupt?: () => void; route?: () => string; abortBefore?: string; relinkOpening?: true; instance?: number }) => {
       const alternate = options?.relinkOpening ? encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) }) : undefined;
       const frozen = alternate ? media.map(asset => asset.assetId === firstImage.id ? { ...asset, bytes: alternate } : asset) : media;
       const mediaManifest = frozen.map(({ bytes, ...entry }) =>
@@ -353,6 +356,7 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       const captures: number[] = [];
       let openingColour = 0;
       const renderer: FrameRenderer = {
+        get visualCacheIdentity() { return options?.route?.(); },
         supportsRawRgba: true,
         supportsRgb24: mode === 'moved-cut' && name !== 'fresh',
         loadProbe: async () => { throw new Error('Expected formal renderer.'); },
@@ -363,9 +367,10 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
           return { jobId: request.jobId, acknowledged: true };
         },
         renderFrame: async request => {
-          if (options?.abort && request.shotId === (options.abortBefore ?? secondId)) {
-            options.abort.abort();
-            throw options.abort.signal.reason;
+          if ((options?.abort || options?.interrupt) && request.shotId === (options.abortBefore ?? secondId)) {
+            options.abort?.abort();
+            options.interrupt?.();
+            throw options.abort?.signal.reason ?? Error('Interrupted by foreground activity');
           }
           captures.push(request.frameIndex);
           const shot = project.shots.find(item => item.id === request.shotId)!;
@@ -474,6 +479,100 @@ it.each(['value-only', 'moved-cut', 'held-pose', 'retime-with-audio', 'idle-reop
       for (const helper of [secondary, third]) {
         expect(helper.renderFrame.mock.calls.some(([r]) => r.frameIndex > 60)).toBe(true);
       }
+      return;
+    }
+    if (mode === 'idle-retain-route-flip') {
+      let route = 'original-raster';
+      const prepared = fixture('route-flip-private', 0, 'route-flip-cache', { route: () => route });
+      const nativeRetain = EncodedExportCheckpoint.prototype.retain;
+      let flipped = false;
+      const hook = vi.spyOn(EncodedExportCheckpoint.prototype, 'retain').mockImplementationOnce(async function (this: EncodedExportCheckpoint, ...args) {
+        const retained = await nativeRetain.apply(this, args);
+        expect(retained).toBe(true);
+        route = 'changed-raster';
+        flipped = true;
+        return retained;
+      });
+      const reports = vi.fn<import('../../src/main/services/ExportService').IdleProgress>();
+      try {
+        // The first slot marker truly commits, but the renderer identity
+        // changes before its awaited retain can publish status.
+        await prepared.service.renderIdle({ ...prepared.input, candidate: { ...prepared.input.candidate, dirtyAtCapture: true } },
+          new AbortController().signal, reports);
+        expect(flipped).toBe(true);
+        expect((await readSegmentSlots(path.join(root, 'route-flip-cache'))).filter(Boolean)).toHaveLength(1);
+        expect(reports.mock.calls.some(call => Boolean(call[4]?.length))).toBe(false);
+        await expect(readFile(prepared.targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally { hook.mockRestore(); }
+      return;
+    }
+    if (mode === 'idle-reopen-twice') {
+      const target = { root, projectId: base.id, instanceId: 1, revision: 0 };
+      const attempts: ReturnType<typeof fixture>[] = [];
+      let drained = 0;
+      const cacheName = 'twice-resumed';
+      const cache = path.join(root, cacheName);
+      const idle = new IdleRenderService(async (work, signal, progress) => {
+        const attempt = attempts.length;
+        const prepared = fixture('private-' + attempt, work.revision === 1 ? 90 : 0, cacheName, {
+          ...(attempt < 2 && { abortBefore: attempt === 0 ? secondId : tailId,
+            interrupt: () => { idle.command(target, { kind: 'pause' }); } }),
+        });
+        attempts.push(prepared);
+        return prepared.service.renderIdle({ ...prepared.input, candidate: { ...prepared.input.candidate, dirtyAtCapture: true } },
+          signal, progress).finally(() => { drained++; });
+      }, () => true);
+      const status = () => idle.command(target, { kind: 'status' });
+      const waitForPause = (expected: number) => vi.waitFor(() => {
+        expect(drained).toBe(expected);
+        expect(status()).toMatchObject({ phase: 'paused', timing: { lastInterruptDrainMs: expect.any(Number) } });
+      }, { timeout: 15000 });
+      try {
+        idle.command(target, { kind: 'schedule', mode: 'full', scope: { kind: 'project' } });
+        await waitForPause(1);
+        expect(status()).toMatchObject({ interruptions: 1, completedFrames: firstFrames, totalFrames,
+          sealedSegmentProgress: { revision: 0, basis: 'last-native-cache-verification', verifiedFrames: firstFrames,
+            ranges: [{ shotId: first.id, fromFrame: 0, endFrameExclusive: firstFrames, source: 'retained' }] } });
+        expect(ExportResourceResponseSchema.parse({ kind: 'idle', data: status() })).toMatchObject({
+          kind: 'idle', data: { sealedSegmentProgress: { verifiedFrames: firstFrames } },
+        });
+        expect(attempts[0]!.captures).toEqual(Array.from({ length: firstFrames }, (_, i) => i));
+        const firstSlots = (await readSegmentSlots(cache)).flatMap((entry, slot) => entry ? [slot] : []);
+        expect(firstSlots).toHaveLength(1);
+        expect(await adapter.probeVideo(path.join(cache, 'segments', String(firstSlots[0]), 'silent.track')))
+          .toMatchObject({ frameCount: firstFrames, hasAudio: false });
+
+        // Revision changes invalidate reported credit; the native matcher
+        // must independently recheck the still-valid original opening.
+        target.revision = 1;
+        idle.changed(root, base.id, target.instanceId, target.revision);
+        expect(status()).toMatchObject({ phase: 'paused', completedFrames: 0 });
+        expect(status()).not.toHaveProperty('sealedSegmentProgress');
+        idle.command(target, { kind: 'resume' });
+        await waitForPause(2);
+        expect(status()).toMatchObject({ interruptions: 2, completedFrames: 127, totalFrames,
+          sealedSegmentProgress: { revision: 1, verifiedFrames: 127, ranges: [
+            { shotId: first.id, fromFrame: 0, endFrameExclusive: firstFrames, source: 'restored' },
+            expect.objectContaining({ shotId: secondId, source: 'retained' }),
+            expect.objectContaining({ shotId: secondId, source: 'retained' }),
+            expect.objectContaining({ shotId: secondId, source: 'retained' }),
+          ] } });
+        expect(attempts[1]!.captures).toEqual(Array.from({ length: 127 - firstFrames }, (_, i) => i + firstFrames));
+        const secondSlots = (await readSegmentSlots(cache)).filter(Boolean);
+        expect(secondSlots).toHaveLength(4);
+
+        idle.command(target, { kind: 'resume' });
+        await vi.waitFor(() => expect(status()).toMatchObject({ phase: 'ready', completedFrames: totalFrames,
+          result: { status: 'ready', encodedReuseFrames: 127, renderedFrames: totalFrames - 127 } }), { timeout: 15000 });
+        expect(attempts[2]!.captures).toEqual(Array.from({ length: totalFrames - 127 }, (_, i) => i + 127));
+        for (const attempt of attempts) await expect(readFile(attempt.targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+        const final = await deliver('after-two-interruptions', 90, cacheName);
+        const cold = await deliver('after-two-interruptions-cold', 90, 'cold-twice');
+        expect(final.result.exportStats).toMatchObject({ renderedFrames: 0, encodedReuseFrames: totalFrames });
+        expect(final.result.probe).toMatchObject({ frameCount: totalFrames, hasAudio: true });
+        expect(final.decoded).toEqual(cold.decoded);
+        expect(final.audio).toEqual(cold.audio);
+      } finally { idle.stop(); }
       return;
     }
     if (mode === 'idle-reopen-damaged') {
