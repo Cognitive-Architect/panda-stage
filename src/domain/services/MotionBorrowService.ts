@@ -248,7 +248,23 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
     }));
 
     let nextLayer: Layer = { ...target, shotMotion: { tracks: upsertPositionTrack(target, 'transform.offsetX', nextXKeys, baseOffsetX) } };
-    nextLayer = { ...nextLayer, shotMotion: { tracks: upsertPositionTrack(nextLayer, 'transform.offsetY', nextYKeys, baseOffsetY) } };
+    nextLayer = {
+      ...nextLayer,
+      shotMotion: { tracks: upsertPositionTrack(nextLayer, 'transform.offsetY', nextYKeys, baseOffsetY) },
+      motionBorrowReceipt: {
+        sourceLayerId: sourceLayer.id,
+        directionX,
+        heightScale,
+        delayFrames,
+        baseOffsetX,
+        baseOffsetY,
+        points: samples.map((_, idx) => ({
+          timeMs: targetTimes[idx]!,
+          offsetX: nextXKeys[idx]!.value,
+          offsetY: nextYKeys[idx]!.value,
+        })),
+      },
+    };
     updatedByLayerId.set(target.id, nextLayer);
     appliedTargets.push({
       layerId: target.id,
@@ -296,6 +312,290 @@ export function applyMotionBorrow(project: Project, input: MotionBorrowInput): {
   const plan = planMotionBorrow(project, input);
   if (!plan.canApply || !plan.candidateProject) {
     throw new Error(plan.skippedTargets[0]?.reason ?? '没有可应用动作借用的目标物件。');
+  }
+  return { project: plan.candidateProject, plan };
+}
+
+export interface BorrowedMotionDiff {
+  hasReceipt: boolean;
+  sourceLayerId: string | null;
+  borrowedTimesMs: number[];
+  manuallyModifiedTimesMs: number[];
+  manuallyAddedTimesMs: number[];
+}
+
+/** Compare a layer's live position keyframes against its persisted motionBorrowReceipt
+ * so preview and reopen can clearly distinguish borrowed vs manually edited points. */
+export function inspectBorrowedMotionManualEdits(layer: Layer): BorrowedMotionDiff {
+  const receipt = layer.motionBorrowReceipt;
+  if (!receipt) {
+    return { hasReceipt: false, sourceLayerId: null, borrowedTimesMs: [], manuallyModifiedTimesMs: [], manuallyAddedTimesMs: [] };
+  }
+  const xTrack = findLayerTrack(layer, 'transform.offsetX');
+  const yTrack = findLayerTrack(layer, 'transform.offsetY');
+  const xKeys = (xTrack?.keys as readonly NumericKeyframe[] | undefined) ?? [];
+  const yKeys = (yTrack?.keys as readonly NumericKeyframe[] | undefined) ?? [];
+  const borrowedTimesMs = receipt.points.map(pt => pt.timeMs);
+  const receiptTimeSet = new Set(borrowedTimesMs);
+  const manuallyModifiedTimesMs: number[] = [];
+
+  for (const pt of receipt.points) {
+    const kx = xKeys.find(k => k.timeMs === pt.timeMs);
+    const ky = yKeys.find(k => k.timeMs === pt.timeMs);
+    if (!kx || !ky || Math.abs(kx.value - pt.offsetX) > 1e-4 || Math.abs(ky.value - pt.offsetY) > 1e-4) {
+      manuallyModifiedTimesMs.push(pt.timeMs);
+    }
+  }
+  const minTime = Math.min(...borrowedTimesMs);
+  const maxTime = Math.max(...borrowedTimesMs);
+  const addedSet = new Set<number>();
+  for (const key of [...xKeys, ...yKeys]) {
+    if (key.timeMs >= minTime && key.timeMs <= maxTime && !receiptTimeSet.has(key.timeMs)) {
+      if (key.timeMs === 0 && key.value === 0) continue;
+      addedSet.add(key.timeMs);
+    }
+  }
+  return {
+    hasReceipt: true,
+    sourceLayerId: receipt.sourceLayerId,
+    borrowedTimesMs,
+    manuallyModifiedTimesMs: manuallyModifiedTimesMs.sort((a, b) => a - b),
+    manuallyAddedTimesMs: [...addedSet].sort((a, b) => a - b),
+  };
+}
+
+export interface MotionBorrowReapplyTargetSpec {
+  layerId: string;
+  directionX?: 1 | -1;
+  heightScale?: number;
+  delayFrames?: number;
+  /** Manually modified timestamps explicitly approved to be overwritten; all other manual edits are preserved. */
+  overwriteManualTimesMs?: readonly number[];
+}
+
+export interface MotionBorrowReapplyInput {
+  shotId: string;
+  sourceLayerId: string;
+  targets: readonly MotionBorrowReapplyTargetSpec[];
+  sourceRangeMs?: { startMs: number; endMs: number };
+}
+
+export interface MotionBorrowReapplyAppliedTarget extends MotionBorrowAppliedTarget {
+  preservedManualTimesMs: number[];
+  overwrittenManualTimesMs: number[];
+}
+
+export interface MotionBorrowReapplySkippedTarget {
+  layerId: string;
+  layerName: string;
+  code: 'not-found' | 'same-as-source' | 'locked' | 'unreliable-provenance' | 'missing-start' | 'exceeds-shot-duration';
+  reason: string;
+}
+
+export interface MotionBorrowReapplyPlan {
+  shotId: string;
+  sourceLayerId: string;
+  sourceKeyframeCount: number;
+  appliedTargets: MotionBorrowReapplyAppliedTarget[];
+  skippedTargets: MotionBorrowReapplySkippedTarget[];
+  canApply: boolean;
+  candidateProject: Project | null;
+}
+
+/** Re-apply updated source motion ONLY to explicitly selected targets that carry a matching borrow receipt.
+ * Never stacks delay, never duplicates keys, and preserves manual edits unless explicitly listed in overwriteManualTimesMs. */
+export function planMotionBorrowReapply(project: Project, input: MotionBorrowReapplyInput): MotionBorrowReapplyPlan {
+  assertShotEditable(project, input.shotId);
+  const shot = project.shots.find(row => row.id === input.shotId);
+  if (!shot) throw new Error('找不到目标镜头。');
+  const sourceLayer = shot.layers.find(row => row.id === input.sourceLayerId);
+  if (!sourceLayer) throw new Error('找不到指定的源物件图层。');
+  const samples = extractSourceMotionSamples(sourceLayer, input.sourceRangeMs);
+  if (samples.length < 2) {
+    throw new Error('源物件缺少可借用的位置关键帧（至少需要 2 个位置点）。');
+  }
+  const maxValidTimeMs = lastValidFrameTime(shot.durationMs, project.fps);
+
+  const appliedTargets: MotionBorrowReapplyAppliedTarget[] = [];
+  const skippedTargets: MotionBorrowReapplySkippedTarget[] = [];
+  const updatedByLayerId = new Map<string, Layer>();
+  const seenTargets = new Set<string>();
+
+  for (const spec of input.targets) {
+    if (seenTargets.has(spec.layerId)) continue;
+    seenTargets.add(spec.layerId);
+    const target = shot.layers.find(row => row.id === spec.layerId);
+    if (!target) {
+      skippedTargets.push({ layerId: spec.layerId, layerName: spec.layerId, code: 'not-found', reason: '找不到指定的目标物件。' });
+      continue;
+    }
+    if (target.id === sourceLayer.id) {
+      skippedTargets.push({ layerId: target.id, layerName: target.name, code: 'same-as-source', reason: '源物件本身不作为重套目标。' });
+      continue;
+    }
+    if (target.locked || target.id === shot.backgroundLayerId) {
+      skippedTargets.push({ layerId: target.id, layerName: target.name, code: 'locked', reason: `目标物件“${target.name}”已锁定或为背景层，已跳过。` });
+      continue;
+    }
+    const receipt = target.motionBorrowReceipt;
+    if (!receipt || receipt.sourceLayerId !== sourceLayer.id) {
+      skippedTargets.push({
+        layerId: target.id,
+        layerName: target.name,
+        code: 'unreliable-provenance',
+        reason: `目标物件“${target.name}”无法可靠判定借用来源，已跳过。`,
+      });
+      continue;
+    }
+
+    const directionX: 1 | -1 = spec.directionX ?? receipt.directionX;
+    const heightScale = spec.heightScale ?? receipt.heightScale;
+    const delayFrames = spec.delayFrames ?? receipt.delayFrames;
+    if (!Number.isFinite(heightScale) || heightScale <= 0 || !Number.isSafeInteger(delayFrames) || delayFrames < 0) {
+      throw new Error(`目标物件“${target.name}”的弹高或延迟参数无效。`);
+    }
+    const delayMs = frameTimeMs(delayFrames, project.fps);
+    const targetTimes = samples.map(sample =>
+      frameTimeMs(frameIndexForTimeMs(sample.timeMs, project.fps) + delayFrames, project.fps));
+    const firstTargetTimeMs = targetTimes[0]!;
+    const lastTargetTimeMs = targetTimes[targetTimes.length - 1]!;
+
+    if (!target.visible || (target.startTimeMs !== undefined && firstTargetTimeMs < target.startTimeMs)) {
+      skippedTargets.push({
+        layerId: target.id, layerName: target.name, code: 'missing-start',
+        reason: `目标物件“${target.name}”在起始时点 ${firstTargetTimeMs}ms 不可见或尚未出场，已跳过。`,
+      });
+      continue;
+    }
+    if (lastTargetTimeMs > maxValidTimeMs) {
+      skippedTargets.push({
+        layerId: target.id, layerName: target.name, code: 'exceeds-shot-duration',
+        reason: `目标物件“${target.name}”延迟 ${delayFrames} 帧后末点 ${lastTargetTimeMs}ms 超出镜长 ${shot.durationMs}ms，已跳过。`,
+      });
+      continue;
+    }
+
+    const diff = inspectBorrowedMotionManualEdits(target);
+    const manualSet = new Set(diff.manuallyModifiedTimesMs);
+    const overwriteSet = new Set(spec.overwriteManualTimesMs ?? []);
+    const preservedManualTimesMs = diff.manuallyModifiedTimesMs.filter(t => !overwriteSet.has(t));
+    const preservedSet = new Set(preservedManualTimesMs);
+    const overwrittenManualTimesMs = diff.manuallyModifiedTimesMs.filter(t => overwriteSet.has(t));
+
+    // Remove old non-preserved borrowed points so timing changes never leave duplicate keys
+    const removableOldTimes = new Set(receipt.points.map(pt => pt.timeMs).filter(t => !preservedSet.has(t)));
+    const existingXTrack = findLayerTrack(target, 'transform.offsetX');
+    const existingYTrack = findLayerTrack(target, 'transform.offsetY');
+    const keptX = ((existingXTrack?.keys as readonly NumericKeyframe[] | undefined) ?? []).filter(k => !removableOldTimes.has(k.timeMs));
+    const keptY = ((existingYTrack?.keys as readonly NumericKeyframe[] | undefined) ?? []).filter(k => !removableOldTimes.has(k.timeMs));
+
+    const newXKeys: NumericKeyframe[] = [];
+    const newYKeys: NumericKeyframe[] = [];
+    const nextReceiptPoints: { timeMs: number; offsetX: number; offsetY: number }[] = [];
+
+    for (let idx = 0; idx < samples.length; idx++) {
+      const sample = samples[idx]!;
+      const timeMs = targetTimes[idx]!;
+      const computedX = receipt.baseOffsetX + sample.relX * directionX;
+      const computedY = receipt.baseOffsetY + sample.relY * heightScale;
+      if (preservedSet.has(timeMs)) {
+        // Keep the user's manually edited keyframe untouched; record original receipt value so it remains detectable as manual!
+        const oldPt = receipt.points.find(p => p.timeMs === timeMs);
+        nextReceiptPoints.push(oldPt ?? { timeMs, offsetX: computedX, offsetY: computedY });
+        continue;
+      }
+      newXKeys.push({
+        timeMs, value: computedX, interpolationToNext: sample.interpX,
+        ...(sample.curveX ? { curveToNext: sample.curveX } : {}),
+      });
+      newYKeys.push({
+        timeMs, value: computedY, interpolationToNext: sample.interpY,
+        ...(sample.curveY ? { curveToNext: sample.curveY } : {}),
+      });
+      nextReceiptPoints.push({ timeMs, offsetX: computedX, offsetY: computedY });
+    }
+
+    const strippedTarget: Layer = {
+      ...target,
+      shotMotion: {
+        tracks: (target.shotMotion?.tracks ?? []).map(track => {
+          if (track === existingXTrack) return { ...track, keys: keptX };
+          if (track === existingYTrack) return { ...track, keys: keptY };
+          return track;
+        }),
+      },
+    };
+
+    let nextLayer: Layer = {
+      ...strippedTarget,
+      shotMotion: { tracks: upsertPositionTrack(strippedTarget, 'transform.offsetX', newXKeys, receipt.baseOffsetX) },
+    };
+    nextLayer = {
+      ...nextLayer,
+      shotMotion: { tracks: upsertPositionTrack(nextLayer, 'transform.offsetY', newYKeys, receipt.baseOffsetY) },
+      motionBorrowReceipt: {
+        sourceLayerId: sourceLayer.id,
+        directionX,
+        heightScale,
+        delayFrames,
+        baseOffsetX: receipt.baseOffsetX,
+        baseOffsetY: receipt.baseOffsetY,
+        points: nextReceiptPoints,
+      },
+    };
+
+    updatedByLayerId.set(target.id, nextLayer);
+    appliedTargets.push({
+      layerId: target.id,
+      layerName: target.name,
+      directionX,
+      heightScale,
+      delayFrames,
+      delayMs,
+      keyframeTimesMs: targetTimes,
+      preservedManualTimesMs,
+      overwrittenManualTimesMs: overwrittenManualTimesMs.filter(t => manualSet.has(t)),
+    });
+  }
+
+  if (appliedTargets.length === 0) {
+    return {
+      shotId: input.shotId,
+      sourceLayerId: input.sourceLayerId,
+      sourceKeyframeCount: samples.length,
+      appliedTargets,
+      skippedTargets,
+      canApply: false,
+      candidateProject: null,
+    };
+  }
+
+  const candidateProject = ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map(row => row.id !== input.shotId ? row : {
+      ...row,
+      layers: row.layers.map(layer => updatedByLayerId.get(layer.id) ?? layer),
+    }),
+  });
+
+  return {
+    shotId: input.shotId,
+    sourceLayerId: input.sourceLayerId,
+    sourceKeyframeCount: samples.length,
+    appliedTargets,
+    skippedTargets,
+    canApply: true,
+    candidateProject,
+  };
+}
+
+export function applyMotionBorrowReapply(
+  project: Project,
+  input: MotionBorrowReapplyInput,
+): { project: Project; plan: MotionBorrowReapplyPlan } {
+  const plan = planMotionBorrowReapply(project, input);
+  if (!plan.canApply || !plan.candidateProject) {
+    throw new Error(plan.skippedTargets[0]?.reason ?? '没有可重套动作的目标物件。');
   }
   return { project: plan.candidateProject, plan };
 }

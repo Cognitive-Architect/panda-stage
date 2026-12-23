@@ -537,6 +537,20 @@ export const LayerSchema = z
      * exactly as before.
      */
     pinWarp: PinWarpSchema.optional(),
+    /** Provenance of the most recent one-time motion borrow (#2142) for selective re-apply & manual-edit preservation. */
+    motionBorrowReceipt: z.strictObject({
+      sourceLayerId: IdSchema,
+      directionX: z.union([z.literal(1), z.literal(-1)]),
+      heightScale: FiniteNumberSchema.positive(),
+      delayFrames: z.number().int().nonnegative(),
+      baseOffsetX: FiniteNumberSchema,
+      baseOffsetY: FiniteNumberSchema,
+      points: z.array(z.strictObject({
+        timeMs: MillisecondsSchema,
+        offsetX: FiniteNumberSchema,
+        offsetY: FiniteNumberSchema,
+      })).min(1).max(256),
+    }).optional(),
   })
   .superRefine((layer, context) => {
     if (layer.effectStack?.some(effect => effect.settings.kind === 'path-glow') &&
