@@ -165,6 +165,8 @@ Agent 用 `prop.handoff.plan` / `prop.handoff.apply`，传 `session / expectedRe
 
 落座与抽椅（M20）使用角色臀、背两个点标记，独立家具的座面线和靠背标记。角色检查器可分别预览 `hover`（悬停）和 `stumble`（失衡），不改正式工程；也可用 `character.seat-support.plan`（可选 `previewInEditor:true`）及 `character.seat-support.apply`。命令传 `session / expectedRevision / shotId / input`，`input` 含角色和家具图层 `layerId / seatLayerId`、四个标记 `hipMarkId / backMarkId / seatMarkId / chairBackMarkId`，以及按顺序的零起帧 `approachFrame / sitFrame / releaseFrame / recoveryFrame`、`reaction / reactionDelayFrames`。选填 `limbs:[{boneId,layerId,markId,phase:"seated"|"reaction"}]` 以正式末端锁保持手脚支撑，可微调 `fallDistance / leanDeg`。也可作为 `rehearsal.start / derive` 的 `character.seat-support` 操作留版。不同深度、超出可达范围或者已有手排亲子键冲突时不写入。正式应用只写这段图层亲子键及请求的末端锁；离座后的身体不再跟着椅子走，恢复点回到原亲子关系，原动作和骨骼手修不覆盖。
 
+伸手取物（#2037）使用角色的明确左右手末端骨和独立道具的握点/握线。属性「伸手取物」或 `character.reach.plan`（可选 `previewInEditor:true`）、`character.reach.apply` 接收 `session / expectedRevision / shotId / input`。`input` 包含 `layerId / handBoneId / sourceEventId / targetLayerId / gripMarkId`、本镜零起帧 `approachFrame / contactFrame / recoveryFrame`、姿势 `posture:"standing"|"seated"`；选填 `protectedBoneIds`、`maxBodyShift`（允许站姿根骨在角色坐标中移动的上限，默认 0）。先试原握点、前臂、双骨手臂、独立肩链；显式允许且有可验证脚锁时才试重心移动。所有候选均以正常求值核对手和原锁，坐姿不改变座面绑定；未知支撑明示，不能安全达到时保留原版并提示改握点、走近或更换交接。采用时仅写当前实例私有原生动作，不拉伸骨骼或自动迈步。
+
 
 ## 正式画面观察
 

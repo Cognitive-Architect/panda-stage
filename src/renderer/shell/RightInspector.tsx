@@ -10,6 +10,7 @@ import { PropHandoffControl } from '../features/properties/PropHandoffControl';
 import { PropReboundControl } from '../features/properties/PropReboundControl';
 import type { Project } from '../../domain/models/project';
 import { SeatSupportControl } from '../features/properties/SeatSupportControl';
+import { CharacterReachControl } from '../features/properties/CharacterReachControl';
 import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
 import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
@@ -948,6 +949,8 @@ export function RightInspector({
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft}
         onOpenAlternatePose={setKneePoseHandoff} />}
       {snapshot && characterSelected && <SeatSupportControl key={`seating:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && characterSelected && <CharacterReachControl key={`reach:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />

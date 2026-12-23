@@ -27,6 +27,7 @@ import { planDoorGrip } from '../../domain/services/DoorGripService';
 import { planAuthoredPropCatch, planPropHandoff } from '../../domain/services/PropHandoffService';
 import { planPropRebound } from '../../domain/services/PropReboundService';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
+import { planCharacterReach } from '../../domain/services/CharacterReachService';
 import { observeFootContacts } from '../../domain/services/FootContactObservationService';
 import { prepareShotCamera, resolveLayerCameraTransform } from '../../domain/shot-camera';
 import { prepareShot } from '../../domain/prepared-shot';
@@ -863,6 +864,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       editorProjectStore.updateProject(project, '编排门手交接');
       return outcome(current.revision, { ...receipt, status: 'applied' });
+    }
+    if (command.name === 'character.reach.plan' || command.name === 'character.reach.apply') {
+      const result = planCharacterReach(current.project, { shotId: command.shotId, ...command.input });
+      if (result.status === 'constraint') return { ok: true, data: { ...result, revision: current.revision } };
+      const { project, ...plan } = result;
+      if (command.name === 'character.reach.plan') {
+        const previewed = command.previewInEditor ? previewDraft(project, command.shotId, 'shot',
+          { width: project.width, height: project.height, fit: 'contain', startTimeMs: frameTimeMs(command.input.approachFrame, project.fps) }) : false;
+        return { ok: true, data: { ...plan, previewed, revision: current.revision } };
+      }
+      if (project !== current.project) editorProjectStore.updateProject(project, '编排伸手取物');
+      return outcome(current.revision, { ...plan, status: 'applied' });
     }
     if (command.name === 'character.seat-support.plan' || command.name === 'character.seat-support.apply') {
       const { project, ...plan } = planSeatSupport(current.project, { shotId: command.shotId, ...command.input });

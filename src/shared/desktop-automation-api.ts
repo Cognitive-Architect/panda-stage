@@ -20,6 +20,7 @@ import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { AuthoredPropCatchSchema, PropHandoffSchema } from '../domain/models/propHandoff';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
+import { CharacterReachInputSchema } from '../domain/models/characterReach';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
@@ -1053,6 +1054,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     input: SeatSupportInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('character.seat-support.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: SeatSupportInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('character.reach.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), previewInEditor: z.boolean().optional(),
+    input: CharacterReachInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('character.reach.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: CharacterReachInputSchema.omit({ shotId: true }) }),
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
