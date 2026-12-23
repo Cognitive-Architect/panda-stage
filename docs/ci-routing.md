@@ -6,7 +6,7 @@ the stable **Core CI** and **Final CI result** complete-check contexts (Windows 
 Core runs diff whitespace checks, typecheck, lint, unit, integration, and
 build. Changes limited to root README/AGENTS/DESIGN Markdown and `docs/**/*.md`
 instead check whitespace and relative links without installing dependencies.
-Mixed, unknown and empty diffs run Core; in mixed changes the route also checks applicable changed Markdown links using the same selection as L1/L2. Unknown comparisons do not claim documentation validation. There is no file registration rule.
+Mixed, unknown and empty diffs run Core; in mixed changes the route also checks applicable changed Markdown links using the same selection as L1/L2. A broken link in a mixed change is reported immediately. Independent checks still run and Core requires the original link outcome to pass. Unknown comparisons do not claim documentation validation. There is no file registration rule.
 
 [ci-routing.cjs](../scripts/ci-routing.cjs) computes the cumulative validation scope, documentation links and local/early feedback. It compares the whole PR base to HEAD,
 including deletions and both sides of renames. PRs check the actual synthetic merge candidate against its target base. Missing/invalid baselines expand to complete verification; HEAD^ is only a diagnostic diff, never proof of prior verification. Main pushes and manual dispatches always run the full path. The local L1 entry selects related tests from the current workspace and explicit changed test files; unknown/global/deleted inputs require the full path.
@@ -45,7 +45,7 @@ or authorize automatic merges.
 ## Complete-check matrix trial
 
 The router produces an exact candidate and one native matrix. The construction
-PR tests 16 Windows jobs; ordinary PRs and main retain the serial layout until
+PR tests 16 Windows jobs by default. An explicit dispatch layout takes precedence over the repository variable `FLASH_CI_LAYOUT`, which overrides the branch default. Set it to `1` for serial fallback, including on the trial branch. Without an override, ordinary PRs and main retain the serial layout until
 coverage and cost evidence support a switch. Explicit full runs can select
 1, 4, 8 or 16 jobs. All layouts include both typechecks, ESLint, the full
 unit/contract and integration configurations, and direct renderer/Electron builds.

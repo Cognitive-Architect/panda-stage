@@ -123,11 +123,16 @@ function checkPlanDocs(plan) {
 function runFeedback(plan) {
   if (plan.local) execFileSync('git', ['diff', '--check', plan.base], { cwd: root, stdio: 'inherit' });
   else execFileSync('git', ['diff', '--check', plan.base, plan.head], { cwd: root, stdio: 'inherit' });
-  checkPlanDocs(plan);
-  if (plan.kind === 'docs') return;
+  if (plan.kind === 'docs') return checkPlanDocs(plan);
+  // Surface the first error now, but still run the selected business checks.
+  try { checkPlanDocs(plan); }
+  catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
   if (plan.kind === 'full') {
     console.log('No reduced selection claimed. Full CI required: pnpm ci:full');
-    if (plan.local) process.exitCode = 2;
+    if (plan.local && !process.exitCode) process.exitCode = 2;
     return;
   }
   const files = plan.files.filter(file => !isDocsOnly([file]));

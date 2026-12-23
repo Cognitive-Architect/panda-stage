@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -130,4 +130,42 @@ it('checks the same changed Markdown for local, Draft and Ready mixed changes', 
     const step=workflow.jobs.route.steps.find((step:{name?:string})=>step.name==='Validate documentation links');
     expect(step.if).toBe("steps.scope.outputs.docs_check == 'true'");
   } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+it('defers mixed link failures to Core without masking independent failures', () => {
+  const { route, checks, core } = workflow.jobs;
+  const links = route.steps.find((step: { id?: string }) => step.id === 'links');
+  expect(links['continue-on-error']).toBe("${{ steps.scope.outputs.docs_only == 'false' }}");
+  expect(route.outputs.docs_result).toBe('${{ steps.links.outcome }}');
+  expect(checks.if).toBe("needs.route.outputs.docs_only == 'false'");
+  const verdict = core.steps.find((step: { name?: string }) => step.name === 'Check route and matrix status');
+  expect(verdict.env.DOCS_RESULT).toBe('${{ needs.route.outputs.docs_result }}');
+  expect(verdict.run).toContain('test "$DOCS_RESULT" = success');
+  expect(verdict.run).toContain('test "$CHECKS" = success');
+  const plan = route.steps.find((step: { id?: string }) => step.id === 'plan');
+  expect(plan.env.CI_LAYOUT).toContain('inputs.layout || vars.FLASH_CI_LAYOUT || (github.head_ref');
+});
+
+it('reports a broken link and still reaches the selected business check', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-independent-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir });
+    git('init');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n');
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-m', 'base');
+    mkdirSync(join(dir, 'tests/unit'), { recursive: true });
+    writeFileSync(join(dir, 'tests/unit/example.test.ts'), '');
+    writeFileSync(join(dir, 'README.md'), '[bad](missing.md)');
+    mkdirSync(join(dir, 'node_modules/eslint/bin'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules/eslint/bin/eslint.js'), "console.error('business failure'); process.exitCode = 1;");
+    const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('README.md: invalid link missing.md');
+    expect(result.stderr).toContain('business failure');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

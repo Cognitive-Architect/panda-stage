@@ -61,6 +61,8 @@ jobs:
     runs-on: windows-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      docs_check: ${{ steps.scope.outputs.docs_check }}
+      docs_result: ${{ steps.links.outcome }}
       matrix: ${{ steps.plan.outputs.matrix }}
       layout: ${{ steps.plan.outputs.layout }}
     steps:
@@ -82,6 +84,9 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: git diff --check $env:BASE_SHA $env:HEAD_SHA
       - name: Validate documentation links
+        id: links
+        # For mixed changes Core enforces the original outcome after independent checks.
+        continue-on-error: ${{ steps.scope.outputs.docs_only == 'false' }}
         if: steps.scope.outputs.docs_check == 'true'
         env:
           BASE_SHA: ${{ steps.scope.outputs.base }}
@@ -95,7 +100,7 @@ jobs:
         env:
           # Limited trial on the construction PR; do not switch ordinary PR/main
           # defaults until equivalent Windows coverage and actual cost are known.
-          CI_LAYOUT: ${{ inputs.layout || (github.head_ref == 'integration/project-flash-ci-2124' && '16') || vars.FLASH_CI_LAYOUT || '1' }}
+          CI_LAYOUT: ${{ inputs.layout || vars.FLASH_CI_LAYOUT || (github.head_ref == 'integration/project-flash-ci-2124' && '16') || '1' }}
         run: node scripts/ci-matrix.cjs plan
 
   checks:
@@ -200,10 +205,18 @@ jobs:
           CHECKS: ${{ needs.checks.result }}
           DOCS_ONLY: ${{ needs.route.outputs.docs_only }}
           LAYOUT: ${{ needs.route.outputs.layout }}
+          DOCS_CHECK: ${{ needs.route.outputs.docs_check }}
+          DOCS_RESULT: ${{ needs.route.outputs.docs_result }}
           COVERAGE: ${{ steps.coverage.outcome }}
         run: |
-          echo "Route: $ROUTE; checks: $CHECKS; coverage receipt: $COVERAGE" >> "$GITHUB_STEP_SUMMARY"
+          echo "Route: $ROUTE; checks: $CHECKS; links: $DOCS_RESULT; coverage receipt: $COVERAGE" >> "$GITHUB_STEP_SUMMARY"
           test "$ROUTE" = success
+          if [ "$DOCS_CHECK" = true ]; then
+            test "$DOCS_RESULT" = success
+          else
+            test "$DOCS_CHECK" = false
+            test "$DOCS_ONLY" = false
+          fi
           if [ "$DOCS_ONLY" = true ]; then
             test "$CHECKS" = skipped
             echo "Core CI: docs only (diff and link checks passed)" >> "$GITHUB_STEP_SUMMARY"
