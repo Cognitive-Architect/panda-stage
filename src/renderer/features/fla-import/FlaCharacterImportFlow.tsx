@@ -894,7 +894,8 @@ export function FlaCharacterImportFlow({
           return;
         }
         sessionIdRef.current = response.sessionId;
-        sourceSha256Ref.current = response.ir.source.sha256;
+        // Match the original bytes used in persisted part IDs, including compatibility-recovered FLA files.
+        sourceSha256Ref.current = response.trace?.originalSourceSha256 ?? response.ir.source.sha256;
         setSourceBasename(response.ir.source.basename);
         setName(getSuggestedName(response.ir.source.basename));
         void (async () => {

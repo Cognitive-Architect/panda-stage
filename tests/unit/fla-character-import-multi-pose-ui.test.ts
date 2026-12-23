@@ -517,8 +517,9 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
           return {
             ok: true,
             sessionId,
+            ...(scenario === 'pending' && { trace: { originalSourceSha256: sourceSha } }),
             ir: {
-              source: { basename: 'batch-actor.fla', sha256: sourceSha, sizeBytes: 1024 },
+              source: { basename: 'batch-actor.fla', sha256: scenario === 'pending' ? 'a'.repeat(64) : sourceSha, sizeBytes: 1024 },
               document: { width: 100, height: 100, fps: 24, frameCount: 1, backgroundColor: '#ffffff' },
               summary: { sceneCount: 1, symbolCount: 2, layerCount: 1, frameCount: 1, elementCount: 2, mediaCount: 0, soundCount: 0, videoCount: 0 },
               media: [],
