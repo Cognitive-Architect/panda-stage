@@ -223,7 +223,7 @@ export function planShotTakeComposition(project: Project, input: ShotTakeCompose
         return candidateClip ? { ...baseClip, startMs: candidateClip.startMs, endMs: candidateClip.endMs } : baseClip;
       });
     } else if (fallback) {
-      sources.pauses = { takeId: baseResolved.take.id, takeName: baseResolved.take.name, fellBackToBase: true };
+      sources.pauses = { ...sources.voice, fellBackToBase: true };
     }
   }
 

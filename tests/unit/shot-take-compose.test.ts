@@ -328,3 +328,18 @@ it.each(['missing', 'text', 'timing'])('keeps the locked second line when voice 
   expect(plan.sources.expressions.takeId).toBe(f.takeCId);
   expect(plan.candidateProject!.shots[0]!.dialogues).toEqual(shot.dialogues);
 });
+
+it('reports the retained recording timing when pauses cannot fit (#2153 R4)', () => {
+  const f = buildShot9ThreeTakesFixture();
+  const shot = f.project.shots[0]!;
+  const copy = structuredClone(shot);
+  const line = copy.dialogues.find(row => row.id === f.d2Id)!;
+  line.endMs -= 80;
+  copy.audioClips.find(c => c.id === line.audioClipId)!.endMs -= 80;
+  f.project.shotTakes![0]!.takes.find(row => row.id === f.takeBId)!.overrides = shotTakeOverrides(shot, copy);
+  const plan = planShotTakeComposition(f.project, { shotId: f.shotId, selections: { voice: f.takeBId, pauses: f.takeCId },
+    fallbackConflictingChannels: true });
+  expect(plan.sources.pauses).toMatchObject({ takeId: f.takeBId, fellBackToBase: true });
+  expect(plan.conflicts).toMatchObject([{ channel: 'pauses', dialogueId: f.d2Id }]);
+  expect(plan.candidateProject!.shots[0]!.dialogues).toEqual(copy.dialogues);
+});
