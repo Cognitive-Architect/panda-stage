@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { animationTargetIdentity } from '../domain/models/animationCore';
+import { animationTargetIdentity, AnimationTargetRefSchema } from '../domain/models/animationCore';
 import type { RehearsalSelector } from '../domain/models/shotTake';
 import { RehearsalChangeSchema, RehearsalDeferredBeatsSchema, ShotArtworkVersionsSchema } from './desktop-automation-rehearsal-api';
 
@@ -9,17 +9,38 @@ const ConfirmedRehearsalSchema = z.strictObject({ setId: z.uuid(), candidateId: 
 export type DirectorSelection = z.infer<typeof DirectorSelectionSchema>;
 export const directorSelectionKey = ({ candidateId, candidateVersion, selectionId }: DirectorSelection) =>
   `${candidateId}:${candidateVersion}${selectionId ? `:${selectionId}` : ''}`;
-/** Read only exact authored root-motion keys, never infer a location from a
+/** Read only exact authored native motion keys, never infer a location from a
  * whole layer/track replacement or a similarly named cue. */
-export function directorRootKeyLocator(path: readonly RehearsalSelector[]) {
+export function directorMotionKeyLocator(path: readonly RehearsalSelector[]) {
   const [root, shot, collection, layer, motion, tracks, track, keys, time] = path;
   const field = (part?: RehearsalSelector) => part && 'field' in part ? part.field : undefined;
   if (field(root) !== 'shots' || !shot || !('id' in shot) || field(collection) !== 'layers' ||
       !layer || !('id' in layer) || field(motion) !== 'shotMotion' || field(tracks) !== 'tracks' ||
-      !track || !('track' in track) || field(keys) !== 'keys' || !time || !('timeMs' in time) ||
-      !track.track.startsWith(animationTargetIdentity({ kind: 'layer', layerId: layer.id }) + '/')) return;
+      !track || !('track' in track) || field(keys) !== 'keys' || !time || !('timeMs' in time)) return;
+  const split = track.track.lastIndexOf('/');
+  if (split < 0) return;
+  try {
+    const identity: unknown = JSON.parse(track.track.slice(0, split));
+    if (!Array.isArray(identity)) return;
+    const [kind, layerId, targetId] = identity;
+    const target = AnimationTargetRefSchema.safeParse({ kind, layerId,
+      ...(kind === 'character-part' ? { partId: targetId } : kind === 'character-bone' ? { boneId: targetId } : {}) });
+    if (!target.success || target.data.kind === 'character-node' || target.data.layerId !== layer.id ||
+        animationTargetIdentity(target.data) !== track.track.slice(0, split)) return;
+  } catch { return; }
   return { shotId: shot.id, layerId: layer.id, timeMs: time.timeMs, track: track.track };
 }
+/** Existing root-retime callers continue to require the exact layer target. */
+export function directorRootKeyLocator(path: readonly RehearsalSelector[]) {
+  const key = directorMotionKeyLocator(path);
+  return key?.track.startsWith(animationTargetIdentity({ kind: 'layer', layerId: key.layerId }) + '/') ? key : undefined;
+}
+export const DirectorReviewLocationSchema = z.strictObject({
+  shotId: z.uuid(), layerId: z.uuid(), timeMs: z.int().nonnegative(), track: z.string().min(1),
+  sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid().nullable(), nativeTakeId: z.uuid().nullable(), frame: z.int().nonnegative(),
+  contextEventIds: z.array(z.uuid()).max(128),
+});
+export type DirectorReviewLocation = z.infer<typeof DirectorReviewLocationSchema>;
 const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.enum(['title', 'content', 'shared']) });
 export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 const DirectorReverseGroupsSchema = z.array(DirectorReverseGroupSchema).min(1).max(64)
@@ -44,6 +65,7 @@ export const DirectorReceiptSchema = z.strictObject({
   artworkVersions: z.array(ShotArtworkVersionsSchema).min(1).max(128).optional(),
   changes: z.array(RehearsalChangeSchema).min(1).max(512),
   sourceSelectionIds: z.array(z.uuid().nullable()).min(1).max(512).optional(),
+  reviewLocations: z.array(DirectorReviewLocationSchema).min(1).max(128).optional(),
   exactFrame: z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), timeMs: z.number().int().nonnegative().safe() }).optional(),
   capture: z.strictObject({
     sessionId: z.uuid(),
@@ -62,7 +84,12 @@ export const DirectorReceiptSchema = z.strictObject({
   const [root, shot] = change.path;
   if (root && 'field' in root && root.field !== 'shots') return receipt.sharedScope === true;
   return shot && 'id' in shot && receipt.shotIds.includes(shot.id);
-}), 'Changes must match the reviewed Shot scope.').refine(({ exactFrame, changes }) => !exactFrame || changes.some(change => {
+}), 'Changes must match the reviewed Shot scope.').refine(receipt => !receipt.reviewLocations || receipt.reviewLocations.every(location =>
+  receipt.changes.some((change, index) => {
+    const key = directorMotionKeyLocator(change.path);
+    return receipt.sourceSelectionIds?.[index] && change.sources?.length && key && key.shotId === location.shotId && key.layerId === location.layerId &&
+      key.timeMs === location.timeMs && key.track === location.track;
+  })), 'Review locations must identify an exact changed motion key.').refine(({ exactFrame, changes }) => !exactFrame || changes.some(change => {
   const [, shot, collection, layer] = change.path;
   return shot && 'id' in shot && shot.id === exactFrame.shotId &&
     collection && 'field' in collection && collection.field === 'layers' &&

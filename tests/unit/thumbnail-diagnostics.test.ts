@@ -115,6 +115,36 @@ describe('Issue #1115 thumbnail failure diagnostics', () => {
     expect(container.textContent).toContain('缩略图加载失败');
   });
 
+  it('hides old resource bytes before new read settles and rejects delayed decode errors for another resource or URL', async () => {
+    let settle!: (response: AssetThumbnailReadResponse) => void;
+    const delayed = new Promise<AssetThumbnailReadResponse>(resolve => { settle = resolve; });
+    const later: AssetThumbnailReadResponse = { ...ready, dataUrl: 'blob:new-preview' };
+    const readThumbnail = vi.fn().mockResolvedValueOnce(ready).mockReturnValueOnce(delayed);
+    Object.defineProperty(window, 'pandaStage', { configurable: true, value: { assets: { readThumbnail } } });
+    let notify!: ReturnType<typeof useProjectImageThumbnails>['onThumbnailError'];
+    const first = [asset];
+    const replaced = [{ ...asset, sha256: '2'.repeat(64) }];
+    function Harness({ changed }: { changed: boolean }) {
+      const { thumbnails, onThumbnailError } = useProjectImageThumbnails('D:/uat', changed ? replaced : first);
+      notify = onThumbnailError;
+      const state = thumbnails[asset.id];
+      return createElement('output', null, state?.status === 'ready' ? state.dataUrl : state?.status);
+    }
+    await act(async () => root.render(createElement(Harness, { changed: false })));
+    expect(container.textContent).toBe(ready.dataUrl);
+    const staleNotify = notify;
+    await act(async () => root.render(createElement(Harness, { changed: true })));
+    expect(container.textContent).toBe('loading');
+    await act(async () => settle(later));
+    expect(container.textContent).toBe(later.dataUrl);
+    act(() => staleNotify(asset.id, ready.dataUrl));
+    expect(container.textContent).toBe(later.dataUrl);
+    act(() => notify(asset.id, ready.dataUrl));
+    expect(container.textContent).toBe(later.dataUrl);
+    act(() => notify(asset.id, later.dataUrl));
+    expect(container.textContent).toBe('missing');
+  });
+
   it('does not invent an error for an ordinary cache miss or override a pending read', () => {
     expect(thumbnailStateFromResponse({ ok: true, status: 'missing', assetId: asset.id })).toEqual({ status: 'missing', reason: 'cache' });
     expect(thumbnailStateAfterDecodeError({ status: 'loading' })).toEqual({ status: 'loading' });

@@ -1,5 +1,6 @@
+import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
-import type { SeriesEpisodeOptions } from '../../domain/models/seriesTemplate';
+import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
@@ -43,6 +44,7 @@ export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
 export interface ProjectServiceOptions {
   fileSystem?: ProjectFileSystemService;
+  castNewSeriesEpisode?: (document: ProjectDocument, template: Project, recognizedDefault: boolean) => Promise<ProjectDocument>;
   now?: () => Date;
   createId?: () => string;
   onProjectSaved?: (
@@ -104,6 +106,7 @@ export class ProjectService {
   private readonly fileSystem: ProjectFileSystemService;
   private readonly now: () => Date;
   private readonly createId: () => string;
+  private readonly castNewSeriesEpisode: ProjectServiceOptions['castNewSeriesEpisode'];
   private readonly onProjectSaved: ProjectServiceOptions['onProjectSaved'];
   private readonly onPostSaveError: (error: unknown) => void;
   private readonly onProjectOpened:
@@ -123,6 +126,7 @@ export class ProjectService {
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomUUID;
     this.onProjectSaved = options.onProjectSaved;
+    this.castNewSeriesEpisode = options.castNewSeriesEpisode;
     this.onPostSaveError = options.onPostSaveError ?? (() => undefined);
     this.onProjectOpened = options.onProjectOpened ?? null;
     this.coordinator =
@@ -197,7 +201,7 @@ export class ProjectService {
     rawProjectName: string,
     rawMetadata: ProjectCreateMetadata,
     templateRoot?: string,
-    seriesEpisode?: SeriesEpisodeOptions,
+    seriesEpisode?: SeriesSingleEpisodeOptions,
     episodePlanning?: Parameters<typeof planSeriesEpisode>[2],
     templateEvidence?: {
       isCurrent: (template: Project) => boolean;
@@ -229,15 +233,21 @@ export class ProjectService {
         if (templateEvidence && !templateEvidence.isCurrent(template))
           throw new ProjectServiceError('INVALID_TEMPLATE', source, '模板内容已变化，不能自动替换冻结的模板输入。');
         const { name } = ProjectCreateMetadataSchema.parse(rawMetadata);
-        const planned = seriesEpisode ? planSeriesEpisode(template, seriesEpisode, episodePlanning) : undefined;
+        const planned = seriesEpisode ? planSeriesEpisode(template, normalizeSingleSeriesEpisodeOptions(seriesEpisode), episodePlanning) : undefined;
         if (planned && !planned.project) throw new ProjectServiceError('INVALID_TEMPLATE', source,
           [...planned.issues, ...planned.missing.map(slot => `未绑定“${slot.label}”`)].join('；'));
         if (template.seriesTemplate?.kind === 'template' && !planned)
           throw new ProjectServiceError('INVALID_TEMPLATE', source, '请选择分集编号与剧情时段后再创建系列工程。');
-        return await this.writeNewProject(projectRoot, () => this.createCopySnapshot(planned?.project ?? template, name),
+        const created = await this.writeNewProject(projectRoot, () => this.createCopySnapshot(planned?.project ?? template, name),
           source, planned ? { requireAllAssets: true, commitGuard: () => undefined,
             ...templateEvidence?.prepareCopy(projectRoot, planned),
           } : undefined);
+        if (!planned || templateEvidence || !this.castNewSeriesEpisode) return created;
+        try { return await this.castNewSeriesEpisode(created, template, seriesEpisode?.resourceMode === undefined); }
+        catch (error) {
+          await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);
+          throw new ProjectServiceError('INVALID_TEMPLATE', source, error instanceof Error ? error.message : '新集角色版本核对失败。');
+        }
       } catch (error) {
         throw this.mapError('create', projectRoot, error);
       }
@@ -379,7 +389,9 @@ export class ProjectService {
     const timestamp = this.now().toISOString();
     const portable = { ...project };
     delete portable.partSourceEvidence;
-    return ProjectSchema.parse({ ...portable, id: this.createId(), name, createdAt: timestamp, updatedAt: timestamp,
+    const id = this.createId();
+    return ProjectSchema.parse({ ...portable, id, name, createdAt: timestamp, updatedAt: timestamp,
+      editorialSequences: project.editorialSequences?.map(sequence => localTransitionReceipts(sequence, id)),
       assets: project.assets.map(asset => asset.kind === 'image' && asset.sha256
         ? { ...asset, importedImageOrigin: imageSourceIdentity(project.id, asset) } : asset) });
   }

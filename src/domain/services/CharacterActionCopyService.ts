@@ -1,3 +1,6 @@
+import { readShotTake } from './RehearsalChanges';
+import { assertShotEditable } from '../models/shotFinal';
+import { resolveCharacterEndEffectorBoneCoverage } from '../character-end-effector-lock';
 import {
   applyTargetKeyMoves,
   compositeKeyTimesForTarget,
@@ -11,7 +14,7 @@ import {
   type TargetRetimePolicy,
   type AnimationMotionValues,
 } from '../animation-track-ops';
-import { characterBoneTargetRef } from '../character-bone-pose';
+import { characterBoneProtectedPartIds, characterBoneTargetRef } from '../character-bone-pose';
 import { characterActionMaskPartIds, resolveActionEventEffectiveWeight } from '../character-action-mix';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { TransformAnimationPropertySchema } from '../models/animationKeys';
@@ -1110,16 +1113,8 @@ export function characterActionInstanceCompositeKeyEasing(
   );
 }
 
-function storeActionPartTracks(
-  project: Project,
-  edit: ResolvedCharacterActionInstanceEdit,
-  partId: CharacterActionSourceTarget,
-  nextTracks: readonly AnimationTrack[],
-): Project {
-  // Re-validate the event/action reference and the source snapshot before the
-  // atomic replacement, so a late drag can never write a re-pointed segment.
-  const { character, action: current } = currentInstanceEditContext(project, edit);
-  const nextAction = LayeredCharacterActionSchema.parse({
+function replaceActionSourceTargetTracks(current: LayeredCharacterAction, partId: CharacterActionSourceTarget, nextTracks: readonly AnimationTrack[]) {
+  return LayeredCharacterActionSchema.parse({
     ...current,
     ...(typeof partId === 'string' ? { tracks: replaceActionPartTracks(current, partId, nextTracks) } : {
       boneTracks: [
@@ -1133,6 +1128,18 @@ function storeActionPartTracks(
       ],
     }),
   });
+}
+
+function storeActionPartTracks(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  partId: CharacterActionSourceTarget,
+  nextTracks: readonly AnimationTrack[],
+): Project {
+  // Re-validate the event/action reference and the source snapshot before the
+  // atomic replacement, so a late drag can never write a re-pointed segment.
+  const { character, action: current } = currentInstanceEditContext(project, edit);
+  const nextAction = replaceActionSourceTargetTracks(current, partId, nextTracks);
   return replaceCharacterActions(
     project,
     character,
@@ -1308,6 +1315,67 @@ export function retimeCharacterActionInstanceSourceKeys(
     }
   }
   return storeActionPartTracks(project, edit, partId, applyTargetKeyMoves(tracks, target, plan.moves));
+}
+
+/** Move selected source keys on several explicitly chosen Part/Bone rows
+ * as one immutable action write; audio/event clocks remain untouched. */
+export function retimeCharacterActionInstanceSourceGroup(
+  project: Project, edit: ResolvedCharacterActionInstanceEdit,
+  groups: readonly { target: CharacterActionSourceTarget; sourceTimesMs: readonly number[] }[], deltaFrames: number,
+): Project {
+  const context = currentInstanceEditContext(project, edit);
+  assertShotEditable(project, context.shot.id);
+  if (isCharacterActionCopySharedByOtherEvents(project, { shotId: context.shot.id, layerId: context.layer.id, eventId: context.event.id }))
+    throw new Error('此动作副本仍被其他动作段引用；请先独立复制本段，再成组移动。');
+  if (project.shots.some(shot => shot.retainedBeyondDuration?.timelineEvents.some(event =>
+    event.type === 'character-action' && event.actionId === context.action.id &&
+    (shot.id !== context.shot.id || event.id !== context.event.id || event.layerId !== context.layer.id))))
+    throw new Error('此动作副本还有缩短镜头时暂存的其他动作段引用；请先分离动作。');
+  if ((project.shotTakes ?? []).some(set => {
+    const shot = project.shots.find(row => row.id === set.shotId);
+    return !!shot && set.takes.some(take => {
+      if (take.id === set.activeId) return false;
+      const alternate = readShotTake(shot, take.overrides);
+      return [...alternate.timelineEvents, ...(alternate.retainedBeyondDuration?.timelineEvents ?? [])]
+        .some(event => event.type === 'character-action' && event.actionId === context.action.id);
+    });
+  })) throw new Error('此动作副本仍被另一个保存的演法引用；为保持该演法，请先建立不共享的动作。');
+  if (context.shot.sharedSceneLink || context.shot.projectedCompositionId) throw new Error('共享场景或合成投影须从原编辑入口成组修改。');
+  if (groups.length < 2 || groups.length > 64 || !Number.isSafeInteger(deltaFrames))
+    throw new Error('请选择至少两条明确的分件或骨骼轨道及整数帧偏移。');
+  if (JSON.stringify(context.event) !== JSON.stringify(edit.event)) throw new Error('动作段时钟已变化，请重新选择。');
+  const rig = resolveEffectiveRig(context.character, context.layer);
+  const lockedBones = new Set(resolveCharacterEndEffectorBoneCoverage({
+    character: rig, locks: context.layer.endEffectorLocks ?? [], durationMs: context.shot.durationMs,
+    protectedPartIds: characterBoneProtectedPartIds(rig),
+  }).filter(row => row.startMs < context.event.endMs && row.endMs > context.event.startMs).map(row => row.boneId));
+  const owners = new Set<string>();
+  const plans = groups.map(({ target, sourceTimesMs }) => {
+    const part = typeof target === 'string' ? rig.parts.find(row => row.partId === target) : undefined;
+    const bone = typeof target !== 'string' ? rig.bones?.find(row => row.id === target.boneId) :
+      rig.bones?.find(row => row.partId === target);
+    if (typeof target === 'string' && !part || typeof target !== 'string' && !bone)
+      throw new Error('所选分件或骨骼在当前角色中不存在。');
+    if (bone && lockedBones.has(bone.id)) throw new Error('所选轨道有末端锁定覆盖；请保留此锁定并另选分组。');
+    const key = typeof target === 'string' ? 'part:' + target : 'bone:' + target.boneId;
+    if (owners.has(key)) throw new Error('同一轨道不能重复加入分组。');
+    owners.add(key);
+    const authored = characterActionSourceKeyFrameTimes(context.action, target, context.mapping);
+    if (!sourceTimesMs.length || sourceTimesMs.length > 100 || new Set(sourceTimesMs).size !== sourceTimesMs.length ||
+        sourceTimesMs.some(time => !isValidFrameTime(time) || !authored.includes(time)))
+      throw new Error('每条轨道须选择存在的、不重复的动作源关键帧。');
+    const plan = planCharacterActionInstanceSourceKeysRetime(edit, target, sourceTimesMs, deltaFrames);
+    return { target, ...plan };
+  });
+  if (!plans.some(plan => plan.changed)) return project;
+  let action = context.action;
+  for (const plan of plans) {
+    if (!plan.changed) continue;
+    const tracks = actionPartTracksAsAnimationTracks(context.action, context.layer.id, plan.target);
+    action = replaceActionSourceTargetTracks(action, plan.target,
+      applyTargetKeyMoves(tracks, actionPartTargetRef(context.layer.id, plan.target), plan.moves));
+  }
+  return replaceCharacterActions(project, context.character, (context.character.actions ?? []).map(row => row.id === action.id ? action : row));
 }
 
 /** Plan the source-frame batch without mutating the project. */

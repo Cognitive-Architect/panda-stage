@@ -325,7 +325,9 @@ it('shows only both exact approved local bitmap reads for one selected old-shot 
     expect(images.map(image => [image.alt, image.getAttribute('src')])).toEqual([['旧镜原画', 'blob:old'], ['认可版新画', 'blob:new']]);
     expect(editorProjectStore.getSnapshot()).toBe(initial);
     expect(onSelect).not.toHaveBeenCalled();
+    expect([...document.querySelectorAll('button')].some(button => button.textContent?.trim() === '采用此镜此部件')).toBe(false);
     await click('试看旧镜换稿');
+    expect([...document.querySelectorAll('button')].some(button => button.textContent?.trim() === '采用此镜此部件')).toBe(true);
     expect(preview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       source: initial, shotId: IDS.shot, draft: expect.objectContaining({ shots: [{ ...initial.project.shots[0]!, layers:
         initial.project.shots[0]!.layers.map(layer => layer.id !== fixture.layerId ? layer :
@@ -367,4 +369,53 @@ it('shows only both exact approved local bitmap reads for one selected old-shot 
     revokeUrl.mockRestore();
     vi.unstubAllGlobals();
   }
+});
+
+it('selects trial parts, requires an exact preview, and publishes only pending', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fixture = buildBoneFixture(1);
+  const actor = fixture.project.characters.find(row => row.id === fixture.characterId)!;
+  if (actor.mode !== 'adaptive-parts') throw Error('fixture');
+  const added = { ...actor.parts[0]!, partId: crypto.randomUUID(), source: { kind: 'manual' as const, sourceId: 'trial-hand' },
+    displayName: '试装手势', drawOrder: 1 };
+  const project = { ...fixture.project, shots: fixture.project.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === fixture.layerId
+    ? { ...layer, characterAppearance: { rig: { sourceRootTransform: actor.sourceRootTransform, parts: [...actor.parts, added], supplementVisibility: {} } } } : layer) })) };
+  const entry = { id: entryId, kind: 'character' as const, name: actor.name, category: '', tags: [], favorite: false,
+    sourceProjectId: IDS.project, definitionId: actor.id, versions: [{ id: version, publishedAt: '2026-12-16T15:15:00.000Z' }] };
+  const digest = 'a'.repeat(64);
+  const submit = vi.fn<(request: ResourceLibraryNativeRequest) => Promise<ResourceLibraryNativeResponse>>(async request => {
+    if (request.kind === 'resume') return { status: 'catalog', directoryName: 'Library', libraryToken: token, entries: [entry] };
+    if (request.kind === 'trial-preview') return { status: 'trial-preview', trialPreview: {
+      digest, selection: request.selection, previousVersionId: version, characterId: actor.id, characterName: actor.name,
+      addedParts: [{ partId: added.partId, name: added.displayName, sourceId: added.source.sourceId, assetId: IDS.assetChar, assetName: '手', boneIds: [] }],
+      hiddenParts: [], dependencyCount: 1, versionChanges: [{ partId: added.partId, name: added.displayName, status: 'added' }],
+    } };
+    if (request.kind === 'publish') return { status: 'entry', entry };
+    return { status: 'error', message: 'unexpected' };
+  });
+  vi.stubGlobal('pandaStage', { projectResourceImport: { library: submit } });
+  editorProjectStore.open('D:/trial.pandastage', project); const snapshot = editorProjectStore.getSnapshot()!;
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(item => item.textContent?.trim() === label)!;
+  const select = async (name: string, value: string) => {
+    const control = [...document.querySelectorAll('label')].find(row => row.firstChild?.textContent === name)!.querySelector('select')!;
+    await act(async () => { control.value = value; control.dispatchEvent(new Event('change', { bubbles: true })); });
+  };
+  try {
+    await act(async () => root.render(createElement(LocalResourceLibraryDialog, { snapshot, onClose: vi.fn(), onSelect: vi.fn() })));
+    await select('角色', actor.id); await select('来源', fixture.layerId);
+    const checkbox = [...document.querySelectorAll('label')].find(row => row.textContent === added.displayName)!.querySelector('input')!;
+    await act(async () => checkbox.click());
+    expect(button('发布新版本').disabled).toBe(true);
+    await act(async () => button('预览选件差异').click());
+    expect(document.querySelector('[aria-label="试装发布差异"]')?.textContent).toContain(added.displayName);
+    expect(button('发布新版本').disabled).toBe(false);
+    await act(async () => checkbox.click());
+    expect(button('发布新版本').disabled).toBe(true);
+    await act(async () => checkbox.click()); await act(async () => button('预览选件差异').click());
+    await act(async () => button('发布新版本').click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'publish', pendingReview: true,
+      trial: { selection: { shotId: fixture.shotId, layerId: fixture.layerId, partIds: [added.partId], hidePartIds: [], frameMs: 0 }, expectedDigest: digest } }));
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

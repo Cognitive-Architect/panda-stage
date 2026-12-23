@@ -286,6 +286,8 @@ export interface BindDialogueAudioInput {
   assetId: string;
   sourceStartMs?: number;
   sourceEndMs?: number;
+  /** Explicit verified local start for a single recording review. */
+  recordingStartMs?: number;
   /** Keep the requested recording independent of manual subtitles. */
   preserveRecordingLength?: boolean;
   /** Keep the reviewed existing clip name and gain when replacing its source. */
@@ -873,7 +875,7 @@ export class DialogueService {
       ? this.prepareSource(project, input) : undefined;
     if (existingClip && sameAsset) {
       return crop ? this.editBoundAudio(project, {
-        shotId: shot.id, dialogueId: dialogue.id, startMs: existingClip.startMs,
+        shotId: shot.id, dialogueId: dialogue.id, startMs: input.recordingStartMs ?? existingClip.startMs,
         sourceStartMs: crop.sourceStartMs, sourceEndMs: crop.sourceEndMs,
       }) : project;
     }
@@ -884,7 +886,8 @@ export class DialogueService {
     const previousSettings = input.preserveClipSettings ? existingClip : null;
     const volume = previousSettings?.volume ?? 1;
     const name = previousSettings?.name ?? asset.name;
-    const startMs = existingClip?.startMs ?? dialogue.startMs;
+    const startMs = this.validInteger(input.recordingStartMs ?? existingClip?.startMs ?? dialogue.startMs, '配音播放起点');
+    if (startMs < 0) throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '配音播放起点不能小于零。');
     const durationMode = input.durationPolicy === 'keep' ? 'manual' : input.durationPolicy === 'adjust' ? 'auto' : dialogue.audioDurationMode;
     if (durationMode === 'auto' && startMs + sourceLength > shot.durationMs) {
       throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '镜头放不下新配音的完整时长。请延长镜头或保留手动对白时长。');

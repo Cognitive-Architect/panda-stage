@@ -1,3 +1,5 @@
+import { readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { isDeepStrictEqual } from 'node:util';
 import { defaultSeriesCutId } from '../../shared/series-saved-scene';
 import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
 import { displaySeriesQuota, initializeSeriesQuota, reviseSeriesQuota } from './SeriesQuotaLedger';
@@ -5,6 +7,7 @@ import { missingOriginalSeriesDelivery } from '../../shared/series-delivery-api'
 import type { SeriesDeliveryService } from './SeriesDeliveryService';
 import { inspectGenesisAsset, inspectGenesisAssetVersion } from './genesis-asset-health';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
+import { BUILTIN_DIRECTOR_STYLES } from '../../domain/scene/director-style-pass';
 import { LayerService } from '../../domain/services/LayerService';
 import { replaceLayerSourceInPlace } from '../../domain/services/BatchLayerEditService';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
@@ -20,8 +23,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
-import { seriesEpisodeScriptDefaults, planSeriesEpisode } from '../../domain/services/SeriesTemplateService';
-import { collectProjectResourceClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
+import { seriesEpisodeScriptDefaults, planSeriesEpisode, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
+import { collectProjectResourceClosure, projectShotAssetClosure, type ProjectResourceImportSelection } from '../../domain/services/ProjectResourceImportPlanner';
 import { HashService } from './HashService';
 import { selectedSourceVersion } from './selected-source-version';
 import type { Asset } from '../../domain/models/asset';
@@ -36,7 +39,7 @@ import type { ProjectOperationCoordinator } from './ProjectOperationCoordinator'
 import { assessSeriesProduction, inspectPlannedEpisode, inspectSavedEpisode } from './SeriesProductionPlan';
 import { createRehearsalDraftStore } from '../ipc/desktop-automation-rehearsal-drafts';
 import { createDirectorReviewStore } from '../ipc/desktop-automation-director';
-import { createProductionRecoveryStore, inspectProductionRestart, productionOutputIdentity, productionRoot } from '../ipc/desktop-automation-production-recovery';
+import { createProductionRecoveryStore, inspectProductionRestart, productionOutputIdentity, productionRoot, verifyProductionRecoveryProof } from '../ipc/desktop-automation-production-recovery';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { captureRoughCutGaps, checkSavedRoughCutGaps, roughCutPropBinding, roughCutVoiceEvidence, roughCutVoiceFileMissing, roughCutMediaReadable, savedRoughCutGapTargets, roughCutSceneSelection, readRoughCutSceneCoverage, MAX_ROUGH_CUT_GAPS } from './SeriesRoughCutEvidence';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
@@ -51,8 +54,9 @@ const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), in
   expectedProjectUpdatedAt: Clock.optional(),
   legacyRecordings: z.record(z.uuid(), z.string().regex(/^[a-f0-9]{64}$/u)).optional(),
   changedRecordings: z.array(z.uuid()).optional() });
+const TemplatePin = z.strictObject({ templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), templateVersion: z.number().int().positive().optional() });
 const Receipt = z.strictObject({
-  ...SeriesEpisodeProductionInputSchema.shape,
+  ...SeriesEpisodeProductionInputSchema.shape, templatePin: TemplatePin.optional(),
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
   pastOperations: z.array(z.strictObject({ id: z.uuid(), fingerprint: z.string(), result: SettledOperation.optional() })).max(32),
@@ -69,9 +73,14 @@ const Receipt = z.strictObject({
   notices: z.array(z.string().max(1000)).max(32).optional(), uncertainty: z.string().max(1000).optional(), plannedComplete: z.boolean().optional(),
 });
 const Journal = z.strictObject({ batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
-  templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), episodes: z.array(Receipt).min(1).max(12), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
+  ...TemplatePin.shape, seriesIdentity: z.strictObject({ seriesId: z.uuid(), templateId: z.uuid() }).optional(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
+type PriorityChange = { execute: (journal: Journal) => Promise<SeriesBatchReceipt>;
+  resolve: (receipt: SeriesBatchReceipt) => void; reject: (cause: unknown) => void };
+const templatePin = (journal: Journal, row: Receipt): z.infer<typeof TemplatePin> => row.templatePin ?? {
+  templateRoot: journal.templateRoot, templateVersionId: journal.templateVersionId, templateSignature: journal.templateSignature, templateVersion: journal.templateVersion,
+};
 const validId = z.uuid();
 // A running journal with an intent token can be the last durable write before a crash.
 const needsSaveProof = (row: Receipt) => row.state === 'uncertain' || (row.state === 'running' && !!row.pendingToken);
@@ -82,12 +91,21 @@ const episodeReceiptIdentity = (row: Receipt) => ({
   storyEnd: row.episode.storyEnd, projectRoot: row.projectRoot, projectId: row.projectId,
   ...(row.productionPolicy ? { productionPolicy: row.productionPolicy } : {}),
 });
-const publicReceipt = ({ batchId, templateVersionId, episodes, planning, quota }: Journal) => ({ batchId, templateVersionId, planning,
-  ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodes.map(row => ({
-  ...episodeReceiptIdentity(row), operationId: row.attempt.operationId, state: row.state,
-  ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
-  projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds, notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
-})) });
+// The saved original order and episode identities remain unchanged while the
+// temporary selection changes only scheduling and the corresponding receipt order.
+const episodeOrder = ({ episodes, urgentEpisodeId }: Journal) => urgentEpisodeId
+  ? [...episodes].sort((a, b) => Number(b.episode.episodeId === urgentEpisodeId) - Number(a.episode.episodeId === urgentEpisodeId))
+  : episodes;
+const publicReceipt = (journal: Journal) => {
+  const { batchId, templateVersionId, planning, quota, urgentEpisodeId } = journal;
+  return { batchId, templateVersionId, planning, ...(urgentEpisodeId && { urgentEpisodeId }),
+    ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
+      ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
+      ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
+      projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds,
+      notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
+    })) };
+};
 
 const portablePathKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
 
@@ -190,6 +208,69 @@ async function verifyPinnedEpisodeAssets(root: string, assets: readonly Asset[])
   return unsupported;
 }
 
+type SlotComparison = NonNullable<SeriesBatchReceipt['templateUpgrade']>['rows'][number]['slotComparisons'][number];
+type SlotEvidence = NonNullable<SlotComparison['original']>;
+type SeriesSlot = NonNullable<Project['seriesTemplate']>['spec']['slots'][number];
+
+/** Compare saved definitions plus verified dependent media, never just stable resource IDs. */
+async function slotVersionEvidence(project: Project, root: string, slot: SeriesSlot, id: string): Promise<SlotEvidence | undefined> {
+  const named = seriesSlotValues(project, slot.kind).find(item => item.id === id);
+  if (!named) return undefined;
+  const resource = slot.kind === 'actor' ? project.characters.find(row => row.id === id) :
+    slot.kind === 'recipe' ? project.actionRecipes?.find(row => row.id === id) :
+    slot.kind === 'director' ? [...BUILTIN_DIRECTOR_STYLES, ...project.directorStyles ?? []].find(row => row.id === id) :
+    project.assets.find(row => row.id === id);
+  if (!resource) return undefined;
+  const libraryVersionId = slot.kind === 'actor' ? project.characters.find(row => row.id === id)?.importProvenance?.library?.versionId :
+    project.libraryInstallations?.find(row => row.targetId === id && row.kind === (slot.kind === 'recipe' ? 'action-recipe' :
+      slot.kind === 'voice' ? 'audio' : 'image'))?.versionId;
+  if (slot.kind === 'director') return { resourceId: id, name: named.name, definitionDigest: digest(resource), media: 'not-required' };
+  const selection: ProjectResourceImportSelection = { id, kind: slot.kind === 'actor' ? 'character' :
+    slot.kind === 'recipe' ? 'action-recipe' : slot.kind === 'voice' ? 'audio' : 'image' };
+  const observed = new Map<string, Asset>();
+  const closure = collectProjectResourceClosure(project, [selection], asset => observed.set(asset.id, asset));
+  const assets = [...observed.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const definitionDigest = digest({ resource, characters: closure.characters, animations: closure.animations,
+    motionPresets: project.userMotionPresets?.filter(row => closure.motionPresetIds?.includes(row.id)),
+    recipes: project.actionRecipes?.filter(row => closure.actionRecipeIds?.includes(row.id)),
+    voiceProfiles: closure.voiceProfiles, assets });
+  let media: SlotEvidence['media'] = 'unknown', mediaDigest: string | undefined;
+  if (!closure.issues.length) {
+    if (!assets.length) media = 'not-required';
+    else {
+      try {
+        if (!(await verifyPinnedEpisodeAssets(root, assets)).length) {
+          media = 'verified';
+          mediaDigest = digest(assets.map(asset => ({ id: asset.id, sha256: asset.sha256 })));
+        }
+      } catch { /* evidence unavailable, do not invent equality */ }
+    }
+  }
+  return { resourceId: id, name: named.name, libraryVersionId, definitionDigest, media, mediaDigest };
+}
+
+async function compareSlotVersions(old: { project: Project; root: string; bindings: Record<string, string> } | undefined,
+  target: Project, targetRoot: string, proposed: Record<string, string>): Promise<SlotComparison[]> {
+  const oldSlots = old?.project.seriesTemplate?.spec.slots ?? [];
+  const newSlots = target.seriesTemplate!.spec.slots;
+  const ids = new Set([...oldSlots, ...newSlots].map(slot => slot.id));
+  return Promise.all([...ids].map(async slotId => {
+    const oldSlot = oldSlots.find(slot => slot.id === slotId), newSlot = newSlots.find(slot => slot.id === slotId);
+    const original = old && oldSlot && old.bindings[slotId] ? await slotVersionEvidence(old.project, old.root, oldSlot, old.bindings[slotId]!) : undefined;
+    const next = newSlot && proposed[slotId] ? await slotVersionEvidence(target, targetRoot, newSlot, proposed[slotId]!) : undefined;
+    let status: SlotComparison['status'] = 'unknown';
+    if (old) {
+      if (!oldSlot || !newSlot || oldSlot.kind !== newSlot.kind || oldSlot.label !== newSlot.label || old.bindings[slotId] !== proposed[slotId]) status = 'changed';
+      else if (original && next) {
+        if (original.definitionDigest !== next.definitionDigest || original.libraryVersionId !== next.libraryVersionId ||
+            original.mediaDigest && next.mediaDigest && original.mediaDigest !== next.mediaDigest) status = 'changed';
+        else if (original.media !== 'unknown' && next.media !== 'unknown') status = 'unchanged';
+      }
+    }
+    return { slotId, label: newSlot?.label ?? oldSlot!.label, original, proposed: next, status };
+  }));
+}
+
 async function roughCutMedia(root: string, project: Project, shotIds: ReadonlySet<string>, occurrenceShots: readonly Project['shots'][number][] = []) {
   const ids = new Set<string>(), missing = new Set<string>(), damaged = new Set<string>();
   const tracked = new Set<string>();
@@ -255,7 +336,9 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
   if (slotInputs.issues.length) throw new Error(slotInputs.issues.join('；'));
   const source = input.update ? project.genesisScriptSources?.find(row => row.id === input.update?.sourceId) : undefined;
   const baseDirection: Receipt['input']['direction'] = input.direction ?? (genesisUsesDirectorBaseline(project, source) ? undefined :
-    source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId } : undefined));
+    source?.direction ?? (slotInputs.directorStyleId ? { styleId: slotInputs.directorStyleId,
+      ...(project.directorPreferences && { preferences: { baseStyle: 'inherit' as const } }) } :
+      !input.update && project.directorPreferences ? { styleId: 'restrained', preferences: { baseStyle: 'inherit' as const } } : undefined));
   if (input.episodeCamera && (!baseDirection || input.update))
     throw new Error('本集机位选项需要一个既有导演风格，且仅用于新排镜头。');
   const direction = baseDirection && input.episodeCamera ? {
@@ -313,6 +396,9 @@ async function planEpisodeScript(scripts: GenesisScriptService, capture: Pick<Pa
 export class SeriesProductionService {
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly workers = new Map<string, Promise<void>>();
+  // Only the current worker owns a batch journal while an episode is running.
+  private readonly activeEpisodes = new Map<string, string>();
+  private readonly priorityChanges = new Map<string, PriorityChange[]>();
   constructor(private readonly directory: string, private readonly projects: ProjectService,
     private readonly editorOwns: (root: string) => boolean = () => false,
     private readonly coordinator?: ProjectOperationCoordinator,
@@ -392,6 +478,21 @@ export class SeriesProductionService {
       });
       return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
     }
+    if (action.kind === 'urgent-episode') {
+      const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
+      if (waiting) return new Promise<SeriesBatchReceipt>((resolve, reject) => waiting.push({ execute: journal => this.setUrgentEpisode(journal, action.episodeId), resolve, reject }));
+      // Other processes must still acquire the existing batch lease. A change
+      // never starts/retries work by itself.
+      return this.lockBatch(action.batchId, async () => this.setUrgentEpisode(await this.require(action.batchId), action.episodeId));
+    }
+    if (action.kind === 'preview-template-upgrade')
+      return this.previewTemplateUpgrade(await this.require(action.batchId), action);
+    if (action.kind === 'apply-template-upgrade') {
+      const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
+      if (waiting) return new Promise<SeriesBatchReceipt>((resolve, reject) => waiting.push({
+        execute: journal => this.applyTemplateUpgrade(journal, action), resolve, reject }));
+      return this.lockBatch(action.batchId, async () => this.applyTemplateUpgrade(await this.require(action.batchId), action));
+    }
     if (action.kind === 'quota') return this.lockBatch(action.batchId, async () => {
       const journal = await this.require(action.batchId);
       if (!journal.quota) throw new Error('此批次没有可操作的本地额度计划。');
@@ -454,7 +555,8 @@ export class SeriesProductionService {
             attempt: { operationId: row.episode.operationId, input: row.input, fingerprint: digest(row.input) } };
         });
         const record: Journal = { batchId: request.batchId, fingerprint, parentDirectory: request.parentDirectory,
-          templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), episodes, planning, quota };
+          templateRoot: request.templateRoot, templateVersionId, templateSignature: digest(template), templateVersion: template.seriesTemplate!.spec.version,
+          seriesIdentity: { seriesId: template.seriesTemplate!.spec.seriesId, templateId: template.seriesTemplate!.spec.templateId }, episodes, planning, quota };
         await this.write(record);
         return { receipt: publicReceipt(record), admitted: true };
       });
@@ -579,7 +681,7 @@ export class SeriesProductionService {
           const result = previous.result;
           if (!result) throw new Error('旧记录没有该操作的保存回执；请核对原工程，不会重复执行。');
           return { receipt: { ...receipt, episodes: receipt.episodes.map(item => item.episodeId === value.episodeId
-            ? { ...episodeReceiptIdentity(row), operationId: previous.id, ...result } : item) }, admitted: false };
+            ? { ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: previous.id, ...result } : item) }, admitted: false };
         }
         if (needsSaveProof(row)) throw new Error('上次保存结果待核对，请先恢复待运行分集。');
         // Admission and the worker read the same lock. A queued admission must
@@ -620,14 +722,16 @@ export class SeriesProductionService {
           .some(expected => diagnostic === `Cannot create project at ${root}: ${expected}`);
       const legacy = uncreated.filter(row => !row.retryMissingPinnedAsset && row.notices?.length === 1 &&
         row.notices[0]?.startsWith(`Cannot create project at ${destination(row)}: `));
-      const template = legacy.length ? await this.projects.readSeriesTemplate(journal.templateRoot).catch(() => null) : null;
-      if (template && digest(template) === journal.templateSignature) for (const row of legacy) {
+      for (const row of legacy) {
+        const pin = templatePin(journal, row);
+        const template = await this.projects.readSeriesTemplate(pin.templateRoot).catch(() => null);
+        if (!template || digest(template) !== pin.templateSignature) continue;
         const root = destination(row);
         const absent = await lstat(root).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
         if (!absent) continue;
         try {
           const planned = planSeriesEpisode(template, { ...row.episode,
-            templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId },
+            templateVersionId: row.episode.templateVersionId ?? templatePin(journal, row).templateVersionId },
           { deferUnboundVoice: row.attempt.input.allowPartial });
           if (planned.project && pinnedEpisodeAssets(planned, row.attempt.input).some(asset =>
             pinnedFailure(root, row.notices![0]!, asset.relativePath))) retryable.push(row);
@@ -650,7 +754,7 @@ export class SeriesProductionService {
           const project = (await this.projects.openReadOnly(row.projectRoot).catch(() => null))?.project;
           const state = project?.seriesTemplate;
           if (project?.id === row.projectId && state?.episode?.episodeId === row.episode.episodeId &&
-            state.spec.versionId === journal.templateVersionId)
+            state.spec.versionId === templatePin(journal, row).templateVersionId)
             return { ...inspectSavedEpisode(project, row.episode.episodeId, row.name, row.productionPolicy), slots: state.spec.slots };
         }
         return { episode: { episodeId: row.episode.episodeId, name: row.name, status: 'blocked' as const,
@@ -669,7 +773,7 @@ export class SeriesProductionService {
         const document = await this.projects.openReadOnly(row.projectRoot).catch(() => null);
         const project = document?.project, template = project?.seriesTemplate;
         if (!project || project.id !== row.projectId || template?.episode?.episodeId !== row.episode.episodeId ||
-            template.spec.versionId !== journal.templateVersionId) return { ...unverified, recovery: 'verify-first' };
+            template.spec.versionId !== templatePin(journal, row).templateVersionId) return { ...unverified, recovery: 'verify-first' };
         const source = project.genesisScriptSources?.find(item => item.id === row.sourceId);
         const authored = new Set(source?.shots.map(shot => shot.shotId));
         const shotIds = project.shots.filter(shot => authored.has(shot.id)).map(shot => shot.id);
@@ -712,6 +816,7 @@ export class SeriesProductionService {
               ...('step' in row && { shotIds: row.step?.shotIds }),
               ...(row.blockedBy && { blockedBy: row.blockedBy }),
               ...('conflict' in row && { conflict: row.conflict }),
+              ...('exportEvidence' in row && { exportEvidence: row.exportEvidence }),
               jobId: ('original' in row ? row.original?.jobId : undefined) ?? ('output' in row ? row.output?.jobId : undefined),
             })) };
         } catch { return unknown; }
@@ -754,6 +859,107 @@ export class SeriesProductionService {
     return publicReceipt(journal);
   }
 
+  private async previewTemplateUpgrade(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'preview-template-upgrade' | 'apply-template-upgrade' }>): Promise<SeriesBatchReceipt> {
+    if (!path.isAbsolute(action.templateRoot)) throw new Error('请选择版本化系列模板绝对路径。');
+    const target = await this.projects.readSeriesTemplate(action.templateRoot);
+    const spec = target.seriesTemplate!.spec;
+    const original = journal.seriesIdentity ?? await this.projects.readSeriesTemplate(journal.templateRoot)
+      .then(project => {
+        if (digest(project) !== journal.templateSignature) throw new Error('原模板证据不再可核对。');
+        return project.seriesTemplate!.spec;
+      });
+    if (!original || spec.seriesId !== original.seriesId || spec.templateId !== original.templateId || spec.versionId !== action.expectedVersionId)
+      throw new Error('新版模板不属于原系列模板或所选版本已变化。');
+    const ids = action.scope.kind === 'selected' ? new Set(action.scope.episodeIds) : undefined;
+    if (ids && [...ids].some(id => !journal.episodes.some(row => row.episode.episodeId === id))) throw new Error('所选分集不属于原批次。');
+    const active = this.activeEpisodes.get(journal.batchId.toLowerCase());
+    const rows: NonNullable<SeriesBatchReceipt['templateUpgrade']>['rows'] = [];
+    const eligiblePins = [];
+    for (const row of journal.episodes) {
+      const episodeId = row.episode.episodeId;
+      if (ids && !ids.has(episodeId)) continue;
+      const pin = templatePin(journal, row);
+      const root = path.resolve(journal.parentDirectory.trim(), row.name.trim() + PROJECT_ROOT_EXTENSION);
+      const absent = await lstat(root).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+      const eligible = absent && active !== episodeId && (row.state === 'pending' || row.state === 'failed') &&
+        !row.projectRoot && !row.projectId && !row.sourceId && !row.pendingToken && !row.priorSignature && !row.pastOperations.length &&
+        row.attempt.operationId === row.episode.operationId;
+      if (!ids && !eligible) continue;
+      const proposed = planSeriesEpisode(target, { ...row.episode, templateVersionId: spec.versionId },
+        { deferUnboundVoice: row.attempt.input.allowPartial });
+      const notices = [...proposed.issues, ...proposed.missing.map(slot => '缺少槽位：' + slot.label)];
+      let oldBindings: Record<string, string> | undefined;
+      let oldVersion = pin.templateVersion;
+      let oldResource: { project: Project; root: string; bindings: Record<string, string> } | undefined;
+      if (row.projectRoot && row.projectId) {
+        const document = await this.projects.openReadOnly(row.projectRoot).catch(() => null);
+        if (document?.project.id === row.projectId && document.project.seriesTemplate?.spec.versionId === pin.templateVersionId &&
+          document.project.seriesTemplate?.episode?.episodeId === episodeId) {
+          oldBindings = document.project.seriesTemplate.resolved;
+          oldVersion ??= document.project.seriesTemplate.spec.version;
+          if (oldBindings) oldResource = { project: document.project, root: row.projectRoot, bindings: oldBindings };
+        }
+      } else {
+        const old = await this.projects.readSeriesTemplate(pin.templateRoot).catch(() => null);
+        if (old && digest(old) === pin.templateSignature) {
+          oldBindings = planSeriesEpisode(old, { ...row.episode, templateVersionId: pin.templateVersionId },
+            { deferUnboundVoice: row.attempt.input.allowPartial }).resolved;
+          oldVersion ??= old.seriesTemplate!.spec.version;
+          oldResource = { project: old, root: pin.templateRoot, bindings: oldBindings };
+        }
+      }
+      if (!oldBindings) notices.push('原绑定无可核对证据。');
+      const sameVersion = pin.templateVersionId === spec.versionId;
+      if (sameVersion) notices.push('已是所选版本；同版本内容替换不能作为升级。');
+      const notNewer = oldVersion === undefined || spec.version <= oldVersion;
+      if (notNewer) notices.push('无法证明所选模板是更高版本。');
+      let blocked = !proposed.project || sameVersion || notNewer;
+      if (eligible && !blocked) {
+        try {
+          const unverified = await verifyPinnedEpisodeAssets(action.templateRoot, pinnedEpisodeAssets(proposed, row.attempt.input));
+          if (unverified.length) { blocked = true; notices.push('新版必要素材缺少可核对哈希：' + unverified.join('、')); }
+        } catch (error) { blocked = true; notices.push(message(error)); }
+      }
+      const disposition = !eligible ? 'read-only' : blocked ? 'blocked' : 'eligible';
+      if (!eligible) notices.push('已开始或原工程身份待核对；只比较，不改写。');
+      const slotComparisons = await compareSlotVersions(oldResource, target, action.templateRoot, proposed.resolved);
+      rows.push({ episodeId, fromVersionId: pin.templateVersionId, disposition, oldBindings, proposedBindings: proposed.resolved, notices, slotComparisons });
+      if (eligible) eligiblePins.push({ episodeId, row, pin });
+    }
+    const token = digest({ batchId: journal.batchId, templateRoot: path.resolve(action.templateRoot), target: digest(target), scope: action.scope, rows, eligiblePins });
+    return { ...publicReceipt(journal), templateUpgrade: { token, targetSignature: digest(target), targetVersionId: spec.versionId, rows } };
+  }
+
+  private async applyTemplateUpgrade(journal: Journal, action: Extract<SeriesBatchAction, { kind: 'apply-template-upgrade' }>): Promise<SeriesBatchReceipt> {
+    const preview = (await this.previewTemplateUpgrade(journal, action)).templateUpgrade!;
+    if (preview.token !== action.token) throw new Error('升级范围、输入或版本已变化，请重新预览。');
+    const selected = preview.rows.filter(row => row.disposition === 'eligible');
+    if (!selected.length) throw new Error('没有可升级的未开始分集；请调整范围。');
+    const target = await this.projects.readSeriesTemplate(action.templateRoot);
+    if (digest(target) !== preview.targetSignature) throw new Error('模板在确认期间变化。');
+    const pin = { templateRoot: path.resolve(action.templateRoot), templateVersionId: action.expectedVersionId, templateSignature: preview.targetSignature, templateVersion: target.seriesTemplate!.spec.version };
+    const next = structuredClone(journal);
+    for (const item of selected) {
+      const row = next.episodes.find(row => row.episode.episodeId === item.episodeId)!;
+      row.templatePin = pin;
+      row.episode = { ...row.episode, templateVersionId: pin.templateVersionId };
+      row.state = 'pending';
+      row.notices = undefined;
+      row.retryMissingPinnedAsset = undefined;
+      row.pinnedMediaUnverified = undefined;
+      if (next.planning) {
+        const index = next.planning.episodes.findIndex(plan => plan.episodeId === item.episodeId);
+        if (index >= 0) next.planning.episodes[index] = inspectPlannedEpisode(target, row).episode;
+      }
+    }
+    // A single original-template common-resource list is not evidence of
+    // unchanged resources across a mixed-version batch.
+    if (next.planning) next.planning.commonSlots = [];
+    await this.write(next);
+    Object.assign(journal, next);
+    return publicReceipt(journal);
+  }
+
   /** Sender-side authorization remains exactly the local H08 owner check. */
   private async withOriginalEpisode<T>(journal: Journal,
     action: Extract<SeriesBatchAction, { kind: 'takeover' | 'prepare-portable-episode-check' }>,
@@ -769,10 +975,10 @@ export class SeriesProductionService {
     if (!canonicalRoot || !rootInfo?.isDirectory() || rootInfo.isSymbolicLink() ||
         row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot)) throw denied();
     const projectFile = path.join(root, PROJECT_FILE_NAME);
-    const portableIdentity = action.kind === 'prepare-portable-episode-check' ? await productionOutputIdentity(projectFile) : undefined;
+    const savedIdentity = await productionOutputIdentity(projectFile);
     const result = await this.projects.withSavedSnapshot(root, async ({ project }) => {
       const template = project.seriesTemplate;
-      if (project.id !== row.projectId || template?.kind !== 'episode' || template.spec.versionId !== journal.templateVersionId ||
+      if (project.id !== row.projectId || template?.kind !== 'episode' || template.spec.versionId !== templatePin(journal, row).templateVersionId ||
           template.episode?.episodeId !== action.episodeId || template.episode?.operationId !== row.episode.operationId)
         throw denied();
       return read(project, row, root);
@@ -780,7 +986,7 @@ export class SeriesProductionService {
     // Do not splice a newer batch/operation or retargeted project into an older read.
     const latest = await this.require(journal.batchId);
     if (await productionRoot(root).catch(() => null) !== canonicalRoot || digest(latest) !== digest(journal) ||
-        portableIdentity && digest(await productionOutputIdentity(projectFile)) !== digest(portableIdentity))
+        digest(await productionOutputIdentity(projectFile)) !== digest(savedIdentity))
       throw new Error('交接记录在读取期间改变，请重新读取。');
     return result;
   }
@@ -789,7 +995,7 @@ export class SeriesProductionService {
     action: Extract<SeriesBatchAction, { kind: 'prepare-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
     if (action.shareMetadata !== true || action.assetIds.length > 32 || new Set(action.assetIds).size !== action.assetIds.length)
       throw new Error('只允许明确选择要共享的有限元数据。');
-    const portablePacket = await this.withOriginalEpisode(journal, action, async (project, _row, root) => {
+    const portablePacket = await this.withOriginalEpisode(journal, action, async (project, row, root) => {
       const template = project.seriesTemplate!;
       const assets = [];
       for (const assetId of action.assetIds) {
@@ -800,7 +1006,17 @@ export class SeriesProductionService {
       }
       return PortableEpisodeCheckPacketSchema.parse({ version: 1, packetId: randomUUID(), projectId: project.id,
         episodeId: action.episodeId, seriesId: template.spec.seriesId, templateId: template.spec.templateId,
-        templateVersionId: template.spec.versionId, savedManifest: digest(project), assets });
+        templateVersionId: template.spec.versionId, savedManifest: digest(project), assets,
+        ...(action.shareOperation && { operation: { operationId: row.attempt.operationId, state: row.state, authority: 'recorded-only' } }),
+        ...(action.shotIds && { shots: action.shotIds.map(shotId => {
+          const shot = project.shots.find(item => item.id === shotId);
+          if (!shot) throw new Error('所选镜头不属于原分集保存版。');
+          const closure = projectShotAssetClosure(project, shotId)!;
+          return { shotId, digest: digest(shot), assetIds: action.assetIds.filter(id => closure.assetIds.has(id)),
+            dependencyIssueCount: closure.issueCount,
+            dependencyScope: 'selected-assets-only' };
+        }) }),
+      });
     });
     return { batchId: journal.batchId, templateVersionId: journal.templateVersionId, episodes: [], portablePacket };
   }
@@ -808,33 +1024,76 @@ export class SeriesProductionService {
   private async inspectPortableEpisode(action: Extract<SeriesBatchAction, { kind: 'inspect-portable-episode-check' }>): Promise<SeriesBatchReceipt> {
     const packet = PortableEpisodeCheckPacketSchema.parse(action.packet);
     const denied = () => new Error('请明确选择接收设备上同一原生分集的安全本机目录。');
-    if (!path.isAbsolute(action.projectRoot)) throw denied();
-    const root = await productionRoot(action.projectRoot).catch(() => null);
-    const info = await lstat(action.projectRoot).catch(() => null);
-    if (!root || portablePathKey(root) !== portablePathKey(action.projectRoot) || !info?.isDirectory() || info.isSymbolicLink()) throw denied();
-    const file = path.join(root, PROJECT_FILE_NAME);
-    const fileIdentity = await productionOutputIdentity(file);
-    const portableCheck = await this.projects.withSavedSnapshot(root, async ({ project }) => {
+    const pin = async (selectedRoot: string) => {
+      if (!path.isAbsolute(selectedRoot)) throw denied();
+      const root = await productionRoot(selectedRoot).catch(() => null);
+      const info = await lstat(selectedRoot).catch(() => null);
+      if (!root || portablePathKey(root) !== portablePathKey(selectedRoot) || !info?.isDirectory() || info.isSymbolicLink()) throw denied();
+      const file = path.join(root, PROJECT_FILE_NAME);
+      return { root, file, identity: await productionOutputIdentity(file) };
+    };
+    const local = await pin(action.projectRoot);
+    const incoming = action.incomingProjectRoot && await pin(action.incomingProjectRoot);
+    if (incoming && (!packet.shots || portablePathKey(incoming.root) === portablePathKey(local.root))) throw denied();
+    const validate = (project: Project) => {
       const template = project.seriesTemplate;
       if (project.id !== packet.projectId || template?.kind !== 'episode' || template.episode?.episodeId !== packet.episodeId ||
           template.spec.seriesId !== packet.seriesId || template.spec.templateId !== packet.templateId ||
           template.spec.versionId !== packet.templateVersionId) throw denied();
+    };
+    type AssetStatus = NonNullable<SeriesBatchReceipt['portableCheck']>['assets'][number]['status'];
+    const inspectAssets = async (project: Project, root: string) => {
       const assets = [];
       for (const selected of packet.assets) {
         const asset = project.assets.find(item => item.id === selected.assetId);
         if (!asset) { assets.push({ assetId: selected.assetId, status: 'missing' as const }); continue; }
         const evidence = await inspectPortableAsset(root, asset);
-        const status: NonNullable<SeriesBatchReceipt['portableCheck']>['assets'][number]['status'] =
+        const status: AssetStatus =
           evidence.status === 'missing' ? 'missing' : !selected.sha256 || evidence.status === 'not-verified' ? 'not-verified'
             : evidence.status === 'verified' && evidence.sha256 === selected.sha256 ? 'verified-bytes' : 'different';
         assets.push({ assetId: selected.assetId, status });
       }
+      return assets;
+    };
+    const incomingEvidence = incoming ? await this.projects.withSavedSnapshot(incoming.root, async ({ project }) => {
+      validate(project);
+      return {
+        shots: new Map(project.shots.filter(shot => packet.shots?.some(row => row.shotId === shot.id)).map(shot =>
+          [shot.id, { digest: digest(shot), closure: projectShotAssetClosure(project, shot.id) }])),
+        assets: await inspectAssets(project, incoming.root),
+      };
+    }) : undefined;
+    const portableCheck = await this.projects.withSavedSnapshot(local.root, async ({ project }) => {
+      validate(project);
+      const assets = (await inspectAssets(project, local.root)).map(asset => ({
+        ...asset, ...(incomingEvidence && { incomingStatus: incomingEvidence.assets.find(row => row.assetId === asset.assetId)!.status }),
+      }));
       return { authority: 'metadata-comparison-only' as const, wroteProject: false as const,
-        saved: digest(project) === packet.savedManifest ? 'same-saved-manifest' as const : 'local-saved-version-differs' as const, assets };
+        saved: digest(project) === packet.savedManifest ? 'same-saved-manifest' as const : 'local-saved-version-differs' as const, assets,
+        ...(packet.shots && { shots: packet.shots.map(baseline => {
+          const shot = project.shots.find(item => item.id === baseline.shotId);
+          const saved = shot && digest(shot);
+          const classify = (value?: string) => !value ? 'missing' as const : value === baseline.digest ? 'unchanged' as const : 'changed' as const;
+          const localClosure = projectShotAssetClosure(project, baseline.shotId);
+          const affectedAssetIds = assets.filter(asset => asset.status !== 'verified-bytes' &&
+            (baseline.assetIds.includes(asset.assetId) || localClosure?.assetIds.has(asset.assetId))).map(asset => asset.assetId);
+          const incomingShot = incomingEvidence?.shots.get(baseline.shotId);
+          const other = incomingShot?.digest;
+          const incomingAffectedAssetIds = incomingEvidence?.assets.filter(asset => asset.status !== 'verified-bytes' &&
+            (baseline.assetIds.includes(asset.assetId) || incomingShot?.closure?.assetIds.has(asset.assetId))).map(asset => asset.assetId);
+          return { shotId: baseline.shotId, local: classify(saved), affectedAssetIds,
+            dependencyScope: 'selected-assets-only' as const, baselineDependencyIssueCount: baseline.dependencyIssueCount,
+            localDependencyIssueCount: localClosure?.issueCount,
+            ...(incomingEvidence && { incoming: classify(other), incomingAffectedAssetIds, incomingDependencyIssueCount: incomingShot?.closure?.issueCount, comparisonScope: 'shot-structure-only' as const, comparison: saved === other ? 'same' as const
+              : saved === baseline.digest ? 'incoming-only' as const : other === baseline.digest ? 'local-only' as const : 'divergent' as const }),
+          };
+        }) }),
+      };
     });
-    if (await productionRoot(action.projectRoot).catch(() => null) !== root ||
-        digest(await productionOutputIdentity(file)) !== digest(fileIdentity))
-      throw new Error('接收目录在核对期间变化，请重新选择。');
+    for (const pinned of incoming ? [local, incoming] : [local])
+      if (await productionRoot(pinned.root).catch(() => null) !== pinned.root ||
+          digest(await productionOutputIdentity(pinned.file)) !== digest(pinned.identity))
+        throw new Error('接收目录在核对期间变化，请重新选择。');
     return { batchId: packet.packetId, templateVersionId: packet.templateVersionId, episodes: [], portableCheck };
   }
 
@@ -858,6 +1117,32 @@ export class SeriesProductionService {
       const localQuota = quota?.episodes.find(item => item.episodeId === action.episodeId);
       const drafts = this.recoveryProfile ? await createRehearsalDraftStore(this.recoveryProfile)
         .list(project.id, root, 0, 20).catch(() => undefined) : undefined;
+      const director = this.recoveryProfile ? createDirectorReviewStore(this.recoveryProfile) : undefined;
+      const directorChoices: SeriesEpisodeTakeover['directorChoices'] = director ? await (async () => {
+        const page = await director.list(project.id, root, undefined, 20);
+        let unreadableCount = page.reviews.filter(row => row.status === 'unavailable').length;
+        const choices = await Promise.all(page.reviews.flatMap(row => row.status === 'recorded' && row.confirmedRehearsal
+          ? [(async () => {
+            const record = await director.get(project.id, root, row.reviewId).catch(() => undefined);
+            if (!record?.confirmedRehearsal || !record.capture ||
+                !isDeepStrictEqual(record.confirmedRehearsal, row.confirmedRehearsal)) { unreadableCount++; return undefined; }
+            // A terminal deletion can legitimately read undefined, but a
+            // missing owner (Shot, layer or track) is not the recorded deletion.
+            // Keep the stricter saved-target rule local to this handoff view.
+            const addressed = record.shotIds.every(id => project.shots.some(shot => shot.id === id)) &&
+              record.changes.every(change => readRehearsalValue(project, change.path).found);
+            const matched = addressed && await verifyProductionRecoveryProof({ kind: 'director', reviewId: record.id, ...record.capture },
+              project, async () => record);
+            return { reviewId: record.id, title: record.title, shotIds: record.shotIds,
+              selection: record.confirmedRehearsal, changedProperties: record.changes.length,
+              savedTargets: matched ? 'match' as const : 'not-verified' as const,
+              deferredCount: record.deferredRehearsalBeats?.length ?? 0,
+              ...(record.deferredRehearsalBeats && { deferredBeats: record.deferredRehearsalBeats }) };
+          })()] : []));
+        return { scope: 'original-confirmations-only' as const, status: 'page' as const,
+          entries: choices.filter(row => row !== undefined), nextReviewId: page.nextReviewId, unreadableCount };
+      })().catch(() => ({ scope: 'original-confirmations-only' as const, status: 'unavailable' as const,
+        entries: [], nextReviewId: null, unreadableCount: 0 })) : undefined;
       // We cannot prove a candidate against newer unsaved editor revisions here.
       // Returning a durable draft never implies formal adoption or permission to apply it.
       return { authority: 'local-desktop', episodeId: action.episodeId, projectId: project.id,
@@ -872,8 +1157,9 @@ export class SeriesProductionService {
         saved: { updatedAt: project.updatedAt, previousReceiptAt: row.projectUpdatedAt, state: savedState,
           sourceId: source ? source.id : undefined, shotIds },
         historicalGaps: row.gaps ?? [],
-        ...(drafts ? { candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: drafts.summaries.map(({ id, label }) => ({ id, label })),
+        ...(drafts ? { candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: drafts.summaries.map(({ id, label, source, shotIds }) => ({ id, label, source, shotIds })),
           total: drafts.total, unreadableCount: drafts.unreadableCount } } : {}),
+        ...(directorChoices && { directorChoices }),
         ...(quota && localQuota ? { quota: { authority: quota.authority, external: quota.external, totals: localQuota.totals,
           operations: quota.operations.filter(item => item.episodeId === action.episodeId) } } : {}),
       };
@@ -889,20 +1175,49 @@ export class SeriesProductionService {
     return result;
   }
 
+  private async setUrgentEpisode(journal: Journal, episodeId: string | null): Promise<SeriesBatchReceipt> {
+    if (episodeId !== null && !journal.episodes.some(row => row.episode.episodeId === episodeId))
+      throw new Error('临时优先分集不属于此批次。');
+    const urgentEpisodeId = episodeId ?? undefined;
+    if (journal.urgentEpisodeId !== urgentEpisodeId) {
+      await this.write({ ...journal, urgentEpisodeId });
+      journal.urgentEpisodeId = urgentEpisodeId;
+    }
+    return publicReceipt(journal);
+  }
+
   private admitBatch(batchId: string, admit: () => Promise<{ receipt: SeriesBatchReceipt; admitted: boolean }>) {
     const key = batchId.toLowerCase();
     return new Promise<SeriesBatchReceipt>((resolve, reject) => {
       const job = this.lockBatch(batchId, async () => {
         const { receipt, admitted } = await admit();
-        if (admitted) this.workers.set(key, job);
+        if (!admitted) { resolve(receipt); return; }
+        this.workers.set(key, job);
+        const changes: PriorityChange[] = [];
+        this.priorityChanges.set(key, changes);
         resolve(receipt);
-        if (!admitted) return;
-        // Journal admission and its worker use the same ownership interval.
-        // A different process cannot take the lease between ACK and dispatch.
-        const journal = await this.require(batchId);
-        for (const row of journal.episodes) {
-          if (row.state !== 'pending' && row.state !== 'running' && row.state !== 'uncertain') continue;
-          await this.perform(journal, row);
+        try {
+          // Journal admission and its worker use the same ownership interval.
+          // Priority changes settle durably between episodes, never mid-save.
+          const journal = await this.require(batchId);
+          const attempted = new Set<string>();
+          for (;;) {
+            while (changes.length) {
+              const change = changes.shift()!;
+              try { change.resolve(await change.execute(journal)); }
+              catch (cause) { change.reject(cause); }
+            }
+            const row = episodeOrder(journal).find(item => !attempted.has(item.episode.episodeId) &&
+              (item.state === 'pending' || item.state === 'running' || item.state === 'uncertain'));
+            if (!row) break;
+            attempted.add(row.episode.episodeId);
+            this.activeEpisodes.set(key, row.episode.episodeId);
+            try { await this.perform(journal, row); }
+            finally { this.activeEpisodes.delete(key); }
+          }
+        } finally {
+          this.priorityChanges.delete(key);
+          for (const change of changes) change.reject(new Error('批次未能结算临时优先，请查询后重试。'));
         }
       });
       void job.finally(() => {
@@ -978,10 +1293,11 @@ export class SeriesProductionService {
       } else {
         if (needsProof || row.projectRoot || row.projectId)
           throw new Error('找不到记录中的原分集工程，请恢复原目录再核对；没有重新创建或写入。');
-        const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? journal.templateVersionId };
+        const pin = templatePin(journal, row);
+        const pinned = { ...row.episode, templateVersionId: row.episode.templateVersionId ?? templatePin(journal, row).templateVersionId };
         const episodePlanning = { deferUnboundVoice: row.attempt.input.allowPartial };
-        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, journal.templateRoot,
-          pinned, episodePlanning, { isCurrent: template => digest(template) === journal.templateSignature,
+        project = (await this.projects.createAt(journal.parentDirectory, row.name, { name: row.name }, pin.templateRoot,
+          pinned, episodePlanning, { isCurrent: template => digest(template) === pin.templateSignature,
             prepareCopy: (copiedRoot, planned) => {
               const pinnedAssets = pinnedEpisodeAssets(planned, row.attempt.input);
               const pinnedPaths = new Set(pinnedAssets.map(asset => asset.relativePath));

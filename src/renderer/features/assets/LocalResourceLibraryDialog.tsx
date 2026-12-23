@@ -1,9 +1,10 @@
+import { adoptApprovedArtwork } from './adoptApprovedArtwork';
 import { prepareApprovedArtworkShotPreview, type ApprovedArtworkBitmap, type ApprovedArtworkShotPreview } from './approvedArtworkShotPreview';
 import { ApprovedArtworkComparison, type ApprovedArtworkComparisonScope } from './ApprovedArtworkComparison';
 import { MuseSearchPanel } from './MuseSearchPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind } from '../../../shared/resource-library-api';
+import { defaultLibraryVersion, usableLibraryVersion, type ResourceLibraryEntry, type ResourceLibraryNativeRequest, type ResourceLibraryNativeResponse, type ResourceLibraryResourceKind, type TrialPublicationPreview, type TrialPartSelection } from '../../../shared/resource-library-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editNativeLibraryMode, nativeLibraryDefinitions } from '../../../domain/services/NativeResourceLibraryInstallation';
 import { nativeActorResources } from '../../../domain/services/ProjectActorResourceTransfer';
@@ -61,6 +62,11 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const [resourceChoice, setResourceChoice] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [pendingReview, setPendingReview] = useState(false);
+  const [trialOccurrence, setTrialOccurrence] = useState('');
+  const [trialParts, setTrialParts] = useState<string[]>([]);
+  const [trialHidden, setTrialHidden] = useState<string[]>([]);
+  const [trialFrame, setTrialFrame] = useState('0');
+  const [trialProof, setTrialProof] = useState<{ preview: TrialPublicationPreview; revision: number; libraryToken: string }>();
   const [publishTags, setPublishTags] = useState('');
   const [publishCategory, setPublishCategory] = useState('角色');
   const [editName, setEditName] = useState('');
@@ -82,6 +88,9 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const startingArtworkComparison = useRef(false);
   const artworkPreviewRequest = useRef<object | undefined>(undefined);
   const [impactShot, setImpactShot] = useState('');
+  const [impactSelectedShots, setImpactSelectedShots] = useState<string[]>([]);
+  const [impactInstance, setImpactInstance] = useState('');
+  const [artworkPreviewed, setArtworkPreviewed] = useState<NonNullable<SyncPlan['verifiedArtworkProposal']>>();
   const impact = occurrenceReport?.revision === snapshot.revision && occurrenceReport.projectRoot === snapshot.projectRoot &&
     occurrenceReport.instanceId === editorProjectStore.getProjectInstanceId() && occurrenceReport.catalog === catalog
     ? occurrenceReport.impact : undefined;
@@ -100,6 +109,18 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const installed = snapshot.project.characters.flatMap(character => character.importProvenance?.library
     ? [{ character, link: character.importProvenance.library }] : []);
   const { project } = snapshot;
+  const trialActor = project.characters.find(row => row.id === characterId && row.mode === 'adaptive-parts');
+  const trials = trialActor?.mode === 'adaptive-parts' && !trialActor.borrowedRig ? project.shots.flatMap(shot => shot.sharedSceneLink ? [] :
+    shot.layers.flatMap(layer => layer.source.kind === 'character' && layer.source.characterId === characterId &&
+      layer.characterAppearance?.rig && layer.characterAppearance.rig.supplementVisibility && !layer.characterAppearance.rigless
+      ? [{ shot, layer, rig: layer.characterAppearance.rig }] : [])) : [];
+  const trial = trials.find(row => row.layer.id === trialOccurrence);
+  const originalPartIds = new Set(trialActor?.mode === 'adaptive-parts' ? trialActor.parts.map(row => row.partId) : []);
+  const trialSelection = (): TrialPartSelection | undefined => trial ? { shotId: trial.shot.id, layerId: trial.layer.id, partIds: trialParts,
+    hidePartIds: trialHidden, frameMs: Number(trialFrame) } : undefined;
+  const proofReady = !!trial && trialProof?.revision === snapshot.revision && trialProof.libraryToken === catalog?.libraryToken &&
+    trialProof.preview.characterId === characterId && JSON.stringify(trialProof.preview.selection) === JSON.stringify(trialSelection());
+  const clearTrial = () => { setTrialOccurrence(''); setTrialParts([]); setTrialHidden([]); setTrialFrame('0'); setTrialProof(undefined); };
   const typedSources: NamedResource[] = [
     ...nativeActorResources(project).map(({ kind, actor, definition }) => ({ kind, id: definition.id, name: `${actor.name} · ${definition.name}` })),
     ...project.characters.flatMap(actor => (actor.actions ?? []).flatMap(action =>
@@ -177,7 +198,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         setCategory('');
         setTag('');
       }
+      if (response.status === 'trial-preview' && request.kind === 'trial-preview') {
+        const latest = editorProjectStore.getSnapshot();
+        if (latest?.revision === request.scope.baseRevision && liveCatalog.current?.libraryToken === request.libraryToken)
+          setTrialProof({ preview: response.trialPreview, revision: request.scope.baseRevision, libraryToken: request.libraryToken });
+      }
       if (response.status === 'entry') {
+        if (request.kind === 'publish' && request.trial) clearTrial();
         if (request.kind === 'publish-resource' || request.kind === 'publish') pendingPublication.current = null;
         const updated = response.entry;
         setCatalog(previous => previous ? {
@@ -256,11 +283,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const choose = () => void operate(() => ({ kind: 'choose' }));
   const publish = (event: FormEvent) => {
     event.preventDefault();
-    if (!catalog || !characterId) return;
+    if (!catalog || !characterId || trialOccurrence && !proofReady) return;
     void operate(() => {
       const context = scope();
-      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags, Number(pendingReview)]);
-      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId, ...(pendingReview && { pendingReview: true as const }),
+      const selectedTrial = trialOccurrence && proofReady && trialProof ? { selection: trialProof.preview.selection, expectedDigest: trialProof.preview.digest } : undefined;
+      const requestId = publicationId([catalog.libraryToken, context.baseRevision, characterId, publishCategory, publishTags, Number(pendingReview || !!selectedTrial), selectedTrial?.expectedDigest ?? '']);
+      return { kind: 'publish', libraryToken: catalog.libraryToken, scope: context, characterId, requestId, ...((pendingReview || selectedTrial) && { pendingReview: true as const }),
+        ...(selectedTrial && { trial: selectedTrial }),
         category: publishCategory, tags: [...new Set(publishTags.split(/[、,，]/u).map(value => value.trim()).filter(Boolean))] };
     });
   };
@@ -342,6 +371,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       const preview = prepareApprovedArtworkShotPreview(current, selected.report.instanceId, selected.proof, fresh, bitmaps, candidate,
         request => window.pandaStage.assets.readCanvasImage(request));
       if (!onPreviewApprovedArtwork(preview)) throw new Error('暂时不能打开所选旧镜的播放器。');
+      if (candidate) setArtworkPreviewed(selected.proof);
     } catch (cause) {
       if (requestCurrent()) setError(cause instanceof Error ? cause.message : '暂时无法在旧镜试看。');
     } finally {
@@ -349,6 +379,27 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
       startingArtworkComparison.current = false;
       if (isCurrent()) setBusy(false);
     }
+  }
+
+  async function adoptOldShotArtwork() {
+    const selected = currentComparison;
+    if (!selected || artworkPreviewed !== selected.proof || busy || startingArtworkComparison.current || !selected.stillCurrent()) return;
+    startingArtworkComparison.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const approved = await adoptApprovedArtwork({ proof: selected.proof, projectId: snapshot.project.id,
+        instanceId: selected.report.instanceId, stillCurrent: selected.stillCurrent, refreshProof: selected.refreshProof,
+        run: command => window.pandaStage.desktopAutomation.rehearsal(command),
+        allowPartial: () => requestConfirm({ title: '部分历史素材不能留档', description: '只采用此镜此部件，其他素材保持原状。仍继续吗？', confirmLabel: '接受缺项并采用' }),
+      });
+      if (!isCurrent()) return;
+      if (approved.status === 'adopted') setNotice('已采用此镜此部件。保存后可从排练工作台的采纳记录单独撤回。');
+      else if (approved.status === 'receipt-unavailable') setNotice('已采用，但返工回执未记录；请勿重复提交。可立即使用撤销。');
+      if (approved.status !== 'cancelled') { setArtworkComparison(undefined); setOccurrenceReport(undefined); setArtworkPreviewed(undefined); }
+    } catch (cause) {
+      if (isCurrent()) setError(cause instanceof Error ? cause.message : '无法采用选中旧镜的画稿。');
+    } finally { startingArtworkComparison.current = false; if (isCurrent()) setBusy(false); }
   }
 
   const changeMode = (characterId: string, entryId: string, versionId: string, mode: ResourceLibraryMode) => {
@@ -464,14 +515,45 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
           <details className="animation-key-selection">
             <summary>发布当前工程的角色</summary>
             <form className="animation-curve-fields" onSubmit={publish}>
-              <label>角色<select value={characterId} disabled={busy} onChange={event => setCharacterId(event.target.value)}>
+              <label>角色<select value={characterId} disabled={busy} onChange={event => { clearTrial(); setCharacterId(event.target.value); }}>
                 {snapshot.project.characters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select></label>
               <label>分类<input maxLength={80} value={publishCategory} onChange={event => setPublishCategory(event.target.value)} /></label>
               <label>标签（用逗号分隔）<input value={publishTags} onChange={event => setPublishTags(event.target.value)} /></label>
-              <label><input type="checkbox" checked={pendingReview} onChange={event => setPendingReview(event.target.checked)} />
+              {trials.length > 0 && <label>来源<select value={trialOccurrence} disabled={busy} onChange={event => {
+                clearTrial(); setTrialOccurrence(event.target.value);
+              }}>
+                <option value="">已保存原角色</option>
+                {trials.map(row => <option key={row.layer.id} value={row.layer.id}>{row.shot.name} · {row.layer.name}（试装）</option>)}
+              </select></label>}
+              {trial && <>
+                <fieldset disabled={busy}><legend>选择要发布的试装部件</legend>
+                  {trial.rig.parts.filter(part => !originalPartIds.has(part.partId)).map(part =>
+                    <label key={part.partId}><input type="checkbox" checked={trialParts.includes(part.partId)} onChange={event => {
+                      setTrialProof(undefined); setTrialParts(ids => event.target.checked ? [...ids, part.partId] : ids.filter(id => id !== part.partId));
+                    }} />{part.displayName ?? '补件'}</label>)}
+                  {trial.rig.parts.filter(part => Object.hasOwn(trial.rig.supplementVisibility!, part.partId)).map(part =>
+                    <label key={part.partId}><input type="checkbox" checked={trialHidden.includes(part.partId)} onChange={event => {
+                      setTrialProof(undefined); setTrialHidden(ids => event.target.checked ? [...ids, part.partId] : ids.filter(id => id !== part.partId));
+                    }} />隐藏原部件 {part.displayName ?? '原部件'}</label>)}
+                  <label>取手势时间（毫秒）<input type="number" min={0} max={trial.shot.durationMs - 1} step={1} value={trialFrame} onChange={event => {
+                    setTrialProof(undefined); setTrialFrame(event.target.value);
+                  }} /></label>
+                </fieldset>
+                <Button disabled={busy || snapshot.dirty || !trialParts.length || !trialFrame.trim() || !Number.isInteger(Number(trialFrame))}
+                  onClick={() => void operate(() => ({ kind: 'trial-preview', libraryToken: catalog!.libraryToken, scope: scope(), characterId,
+                    selection: trialSelection()! }))}>预览选件差异</Button>
+                {proofReady && trialProof && <section aria-label="试装发布差异">
+                  <p>角色：{trialProof.preview.characterName} · {trialProof.preview.previousVersionId ? '与上一认可版衔接' : '首次发布'} · {trialProof.preview.dependencyCount} 项素材依赖</p>
+                  <ul>{trialProof.preview.addedParts.map(part => <li key={part.partId}>新增 {part.name} · {part.assetName} · {part.boneIds.length} 级关节</li>)}
+                    {trialProof.preview.hiddenParts.map(part => <li key={part.partId}>隐藏 {part.name}</li>)}</ul>
+                  <ul>{trialProof.preview.versionChanges.map(row => <li key={row.partId}>{({ added: '新增', changed: '变化', removed: '本版不再包含' })[row.status]} · {row.name}</li>)}</ul>
+                  <p>仅发布选件的注册画稿，不带出镜头私有动作；此版需单独认可。</p>
+                </section>}
+              </>}
+              <label><input type="checkbox" disabled={!!trialOccurrence} checked={pendingReview || !!trialOccurrence} onChange={event => setPendingReview(event.target.checked)} />
                 发布为待认可角色版本</label>
-              <Button type="submit" disabled={busy || !characterId || snapshot.dirty}>发布新版本</Button>
+              <Button type="submit" disabled={busy || !characterId || snapshot.dirty || (!!trialOccurrence && !proofReady)}>发布新版本</Button>
               {snapshot.dirty && <p>请先保存当前工程，再发布角色。</p>}
             </form>
           </details>
@@ -502,9 +584,18 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
             <label>旧镜检查范围<select value={impactShot} disabled={busy} onChange={event => {
               setOccurrenceReport(undefined); setImpactShot(event.target.value);
             }}>
-              <option value="">本集</option>
+              <option value="">本集</option><option value="series">已登记系列旧集</option>
+              <option value="selected">指定旧镜</option><option value="instance">单个实例</option>
               {project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
             </select></label>}
+          {impactShot === 'selected' && <fieldset disabled={busy}><legend>指定要检查的旧镜</legend>
+            {project.shots.map(shot => <label key={shot.id}><input type="checkbox" checked={impactSelectedShots.includes(shot.id)}
+              onChange={event => { setOccurrenceReport(undefined); setImpactSelectedShots(ids => event.target.checked ? [...ids, shot.id] : ids.filter(id => id !== shot.id)); }} />{shot.name}</label>)}
+          </fieldset>}
+          {impactShot === 'instance' && <label>实例<select value={impactInstance} disabled={busy} onChange={event => { setOccurrenceReport(undefined); setImpactInstance(event.target.value); }}>
+            <option value="">选择实例</option>{project.shots.flatMap(shot => shot.layers.flatMap(layer => layer.source.kind === 'character'
+              ? [<option key={shot.id + '/' + layer.id} value={shot.id + '/' + layer.id}>{shot.name} · {layer.name}</option>] : []))}
+          </select></label>}
           <ul>
             {installed.map(({ character, link }) => {
               const source = catalog?.entries.find(item => item.id === link.entryId);
@@ -522,10 +613,13 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
                   onClick={() => { setPartChoices({}); void operate(() => ({ kind: 'sync', libraryToken: catalog!.libraryToken, scope: scope(), characterId: character.id })); }}>
                   {update?.id !== link.versionId ? '查看新版差异' : '检查版本'}
                 </Button> : <span>来源未挂载，保留本地版本</span>)}
-                {link.mode !== 'independent' && catalog && reviewed && <Button variant="secondary" disabled={busy}
+                {link.mode !== 'independent' && catalog && reviewed && <Button variant="secondary" disabled={busy || impactShot === 'selected' && !impactSelectedShots.length || impactShot === 'instance' && !project.shots.find(shot => shot.id === impactInstance.split('/')[0])?.layers.some(layer =>
+                    layer.id === impactInstance.split('/')[1] && layer.source.kind === 'character' && layer.source.characterId === character.id)}
                   onClick={() => { setOccurrenceReport(undefined); void operate(() => ({
                     kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(), characterId: character.id,
-                    versionId: reviewed.id, impactScope: impactShot ? { kind: 'shot', shotId: impactShot } : { kind: 'episode' },
+                    versionId: reviewed.id, impactScope: impactShot === 'series' ? { kind: 'series' } : impactShot === 'selected' ? { kind: 'selected-shots', shotIds: impactSelectedShots }
+                      : impactShot === 'instance' ? { kind: 'instance', shotId: impactInstance.split('/')[0]!, layerId: impactInstance.split('/')[1]! }
+                        : impactShot ? { kind: 'shot', shotId: impactShot } : { kind: 'episode' },
                   })); }}>看认可版对旧镜的影响</Button>}
               </li>;
             })}
@@ -567,20 +661,22 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
           }))}>预检新版并同步</Button>}
         </section>}
         {impact && <section aria-label="认可版旧镜影响">
-          <p>只检查本集，不同步角色。可试演的图片请在「新画稿回旧镜」选定，只采用所需镜头。</p>
+          <p>检查范围仅为提议，不同步共享角色。可核对并采用当前工程的单个兼容部件；其他旧集只读。</p>
+          {impact.scope.kind === 'series' && <p>仅检查登记工程：{impact.knownProjectCount ?? 0} 个，{impact.unavailableProjectCount ?? 0} 个不可读取；{impact.registryAvailable === false ? '登记不可用。' : ''}未登记工程不在此报告内。</p>}
           {!impact.rows.length && <p>这位角色在所查范围没有实例。</p>}
-          <ul>{impact.rows.map(row => <li key={row.shotId + ':' + row.layerId}>
-            <span>{row.shotName} · {row.layerName} · {row.motionEventCount} 项动作事件{row.block ? ' · ' + row.block : ''}</span>
+          <ul>{impact.rows.map((row, index) => <li key={(row.projectId ?? '') + ':' + row.shotId + ':' + row.layerId + ':' + index}>
+            <span>{row.projectName ? row.projectName + ' · ' : ''}{row.shotName} · {row.layerName} · {row.motionEventCount} 项动作事件{row.block ? ' · ' + row.block : ''}</span>
             {row.parts.length > 0 && <ul>{row.parts.map(part => <li key={part.sourcePartId + ':' + (part.skinId ?? '')}>
-              {part.name}：{part.artwork ? '可试演 · ' + [part.artwork.originalAssetId, part.artwork.replacementAssetId]
+              {part.name}：{row.currentProject === false && part.artwork ? '兼容 · 打开该旧集后重新核对' : part.artwork ? '可试演 · ' + [part.artwork.originalAssetId, part.artwork.replacementAssetId]
                 .map(id => project.assets.find(asset => asset.id === id)?.name ?? id).join(' → ') +
                 (part.sharedOriginalReferences ? ' · 保留原画的 ' + part.sharedOriginalReferences + ' 个引用' : '') : part.reason}
-              {part.status === 'available' && part.artwork && part.localPartId && <Button
+              {row.currentProject !== false && part.status === 'available' && part.artwork && part.localPartId && <Button
                 variant="secondary" disabled={busy} onClick={() => void compareOldShotArtwork(row, part)}>核对画稿</Button>}
             </li>)}</ul>}
           </li>)}</ul>
           {currentComparison && <ApprovedArtworkComparison scope={currentComparison} busy={busy}
             onPreviewShot={onPreviewApprovedArtwork ? (candidate, bitmaps) => void previewOldShotArtwork(candidate, bitmaps) : undefined}
+            onAdopt={artworkPreviewed === currentComparison.proof ? () => void adoptOldShotArtwork() : undefined}
             onClose={() => { artworkPreviewRequest.current = undefined; setArtworkComparison(undefined); }} />}
         </section>}
         {syncResult && <section aria-label="资源版本差异">

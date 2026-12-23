@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import { collectSavedPerformances } from '../services/saved-performances';
 import type { SavedPerformanceIssue } from '../../shared/project-api';
-import { directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { directorMotionKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 
 // Explicitly keep one small, formally rendered before/after still per review,
 // not a second Project or an unbounded capture history.
@@ -79,10 +79,15 @@ export function directorReviewLocators(receipt: DirectorReceipt) {
     const exact = receipt.exactFrame;
     if (timeMs === undefined && exact?.shotId === shot.id && exact.layerId === layerId) timeMs = exact.timeMs;
     const selectionId = receipt.sourceSelectionIds?.[index];
-    const selections = selectionId && directorRootKeyLocator(change.path) ? change.sources?.map(source => ({
+    const selections = selectionId && directorMotionKeyLocator(change.path) ? change.sources?.map(source => ({
       candidateId: source.candidateId, candidateVersion: source.candidateVersion, selectionId,
     })) : undefined;
+    const rootKey = directorMotionKeyLocator(change.path);
+    const reviewLocations = rootKey && receipt.reviewLocations?.filter(location =>
+      rootKey.shotId === location.shotId && rootKey.layerId === location.layerId &&
+      rootKey.timeMs === location.timeMs && rootKey.track === location.track);
     const locator = { shotId: shot.id, objects,
+      ...(reviewLocations?.length && { reviewLocations }),
       ...(selections?.length && { selections }),
       ...(layerId ? { layerId } : {}), ...(timeMs !== undefined ? { timeMs } : {}),
       tracks: target.flatMap(segment => 'track' in segment ? [segment.track] : []),

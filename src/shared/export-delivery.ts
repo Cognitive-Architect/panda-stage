@@ -8,6 +8,8 @@ import { DialogueSchema } from '../domain/models/dialogue';
 export const CopyNames = { clean: '无字幕', unvoiced: '无配音', proof: '审片' } as const;
 export const DeliveryCopySchema = z.enum(['clean', 'unvoiced', 'proof']);
 export type DeliveryCopy = z.infer<typeof DeliveryCopySchema>;
+export const DeliveryFormatSchema = z.enum(['gif', 'png-sequence']);
+export type DeliveryFormat = z.infer<typeof DeliveryFormatSchema>;
 
 export const DeliveryMutedRolesSchema = z.array(AudioClipRoleSchema);
 
@@ -20,7 +22,7 @@ export const DeliveryOptionsSchema = z.strictObject({
 const TakeDialoguesSchema = z.array(DialogueSchema);
 
 export type DeliveryOptions = z.infer<typeof DeliveryOptionsSchema>;
-export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string; actorBatch?: ActorDeliveryBatch }
+export interface EditorDelivery { edition?: DeliveryOptions; copies?: DeliveryCopy[]; portraitProfileId?: string; formats?: DeliveryFormat[]; actorBatch?: ActorDeliveryBatch }
 
 /** Project a live preview or a particular cut of the captured content.
  * Formal deliveries apply muted roles separately in the mixer. */

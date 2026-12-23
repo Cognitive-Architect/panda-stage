@@ -96,6 +96,12 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
       累计完成用时 {(idle.timing.finishedAttemptMs / 1000).toFixed(2)} 秒 ·
       中断 {idle.interruptions ?? 0} 次（{(idle.timing.interruptedAttemptMs / 1000).toFixed(2)} 秒）
       {idle.journaledPrefixFrames !== undefined && ` · 已留存可续作 ${idle.journaledPrefixFrames} 帧`}
+      {idle.sealedSegmentProgress && ` · 最近核验已封存 ${idle.sealedSegmentProgress.verifiedFrames} 帧`}
+    </small>}
+    {active && idle.prediction && <small>
+      相邻镜头预测 · 已复用 {idle.prediction.hitFrames} 帧 · 未获收益 {idle.prediction.unusedFrames} 帧
+      {idle.prediction.pendingSlots > 0 && ` · 待验证 ${idle.prediction.pendingSlots} 段`}
+      {idle.prediction.limit < 2 && (idle.prediction.limit ? ' · 已收窄预测' : ' · 已停止预测')}
     </small>}
     {!working && <div>
       <select aria-label="后台准备速度" value={mode} onChange={event => {

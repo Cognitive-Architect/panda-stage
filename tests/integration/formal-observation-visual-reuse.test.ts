@@ -76,7 +76,14 @@ it('reuses an owned sampled PNG in a separate formal output only when frozen ras
     const { snapshotId } = prepared.candidate;
     try {
       const frozen = await preparation.acquireCandidateForExport(snapshotId);
-      await exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapshotId)).completion;
+      const handle = exporter.startPngSequenceExport(frozen, () => preparation.assertOutputTargetUnchanged(snapshotId));
+      await handle.completion;
+      const stats = exporter.getJob(handle.jobId)?.exportStats;
+      if (label === 'same-output') expect(stats).toMatchObject({ renderedFrames: 0, visualReuseFrames: 12,
+        rasterDecisions: { 'matching-raster': 1, 'same-job-held': 11 } });
+      if (label === 'smaller-output' || label === 'replaced-output') expect(stats).toMatchObject({
+        renderedFrames: 1, visualReuseFrames: 11, rasterDecisions: { [label === 'smaller-output' ? 'dimensions' : 'source']: 1, 'same-job-held': 11 },
+      });
       const names = Array.from({ length: 12 }, (_, i) => 'frame_' + String(i).padStart(6, '0') + '.png');
       expect((await readdir(output)).sort()).toEqual(names);
       return Promise.all(names.map(name => readFile(path.join(output, name))));

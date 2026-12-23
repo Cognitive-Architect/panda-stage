@@ -4,7 +4,7 @@ import { withPresentationViewport } from '../../shared/export-output-profile';
 import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialView } from '../../domain/selectors/editorialClock';
 import { projectCompositionExport, type CompositionExportSelection } from '../../shared/composition-export';
-import { CopyNames, deliveryProject, type DeliveryCopy, type EditorDelivery } from '../../shared/export-delivery';
+import { CopyNames, deliveryProject, type DeliveryCopy, type DeliveryFormat, type EditorDelivery } from '../../shared/export-delivery';
 import type { ExportResourceContext } from '../../shared/export-resources';
 import { ExportResourceControls } from './ExportResourceControls';
 import { exportOutputPreference } from './exportWorkbenchPreferences';
@@ -85,6 +85,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   }, [project, chosen]);
   const [preferences, setPreferences] = useState<ExportPreferences>(initial);
   const [copies, setCopies] = useState<DeliveryCopy[]>([]);
+  const [formats, setFormats] = useState<DeliveryFormat[]>([]);
   const [subtitleAnchorY, setSubtitleAnchorY] = useState<number>();
   const edition = useMemo(() => preferences.format === 'mp4' && subtitleAnchorY !== undefined
     ? { subtitleAnchorY } : undefined, [preferences.format, subtitleAnchorY]);
@@ -211,8 +212,8 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
       formalFrameCount(resolved.durationMs, config.fps);
       let sequence: PngSequenceOptions | undefined;
       if (png) {
-        if (scope.kind === 'sequence' || scope.kind === 'project' && project.activeEditorialSequenceId)
-          throw new Error('作品序列请选用视频格式；图片序列可选择单个源镜头。');
+        if (spriteSheet && !chosen && scope.kind !== 'shot')
+          throw new Error('图集请选择单个源镜头。');
         const selectedLayer = layerId ? exportableLayers.find(layer => layer.id === layerId) : undefined;
         sequence = {
           shotId: (selectedLayer ? shot : resolved.shots[0])!.id,
@@ -267,13 +268,14 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
     ? (project.editorialSequences?.find(row => row.id === sequenceId)?.presentations ?? []).filter(row => row.width < row.height &&
         !row.introShotId && !row.outroShotId && !row.watermark && !row.grade && row.centerX === undefined && row.centerY === undefined) : [];
   const portrait = portraitProfiles.find(row => row.id === portraitProfileId);
-  const batch = !chosen && (requested.length > 0 || Boolean(edition) || Boolean(portrait));
+  const extraFormats = !chosen && preferences.format === 'mp4' && !profileId ? formats : [];
+  const batch = !chosen && (requested.length > 0 || Boolean(edition) || Boolean(portrait) || extraFormats.length > 0);
   function begin(enqueue = false, checkProduction = false): void {
     if (!validation.values || codecProblem || codecPending) return;
     const { config, sequence } = validation.values;
     exportOutputPreference.write({ ...freeOutput, transparent: webmAlpha });
     if (chosen) onExport(preferences, sequence, scope, config, enqueue ? {} : undefined, checkProduction, chosen);
-    else if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested, ...(portrait ? { portraitProfileId: portrait.id } : {}) });
+    else if (enqueue || batch) onExport(preferences, sequence, scope, config, { edition, copies: requested, ...(extraFormats.length ? { formats: extraFormats } : {}), ...(portrait ? { portraitProfileId: portrait.id } : {}) });
     else if (checkProduction) onExport(preferences, sequence, scope, config, undefined, true);
     else onExport(preferences, sequence, scope, config);
   }
@@ -513,6 +515,13 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
             }} />另存{CopyNames[cut]}版
           </label>)}
         </div>
+        {!profileId && <div>
+          {(['gif', 'png-sequence'] as const).map(format => <label key={format}>
+            <input type="checkbox" checked={formats.includes(format)} onChange={event =>
+              setFormats(event.target.checked ? [...formats, format] : formats.filter(item => item !== format))} />
+            {format === 'gif' ? '另存 GIF（最高 30 fps，无声）' : '另存 PNG 帧序列（原帧率）'}
+          </label>)}
+        </div>}
         <label><input type="checkbox" checked={subtitleAnchorY !== undefined}
           onChange={event => setSubtitleAnchorY(event.target.checked ? 0.82 : undefined)} />统一字幕高度</label>
         {subtitleAnchorY !== undefined && <input aria-label="字幕位置" type="range" min={0} max={100}

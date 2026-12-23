@@ -22,19 +22,33 @@ function stagePoint(project: Project, input: RehearsalBatchRanking['geometry']) 
   } catch { /* An unavailable native basis is not a zero-error observation. */ }
 }
 
-/** Use one authored stage frame and an optional authored cue clock; this never renders or listens. */
-export function scoreRehearsalBatchCandidate(project: Project, ranking: RehearsalBatchRanking) {
+export function rehearsalBatchMeasurementBasis(ranking: RehearsalBatchRanking) {
+  const { shotId, layerId, boneId, frameIndex } = ranking.geometry;
+  const sound = ranking.sound;
+  return JSON.stringify([shotId, layerId, boneId ?? null, frameIndex, sound ? [sound.shotId, sound.cueId, sound.clipId] : null]);
+}
+
+/** Use one authored stage frame and optional authored cue clock; this never renders or listens.
+ * Store native measurements, not current target, scale, tolerance or weight. */
+export function measureRehearsalBatchCandidate(project: Project, ranking: RehearsalBatchRanking) {
   const point = stagePoint(project, ranking.geometry);
+  const soundShot = ranking.sound && project.shots.find(shot => shot.id === ranking.sound!.shotId);
+  const clock = ranking.sound && soundShot && readAuditAudioClock(soundShot, project.fps, ranking.sound);
+  const sound = clock?.kind === 'checked' ? { frame: clock.frame, cueTimeMs: clock.timeMs, actualOffsetMs: clock.actualOffsetMs } : undefined;
+  return { point, sound };
+}
+
+export type RehearsalBatchMeasurement = ReturnType<typeof measureRehearsalBatchCandidate>;
+export function weightRehearsalBatchMeasurement(measurement: RehearsalBatchMeasurement, ranking: RehearsalBatchRanking) {
+  const { point } = measurement;
   const { target, scalePx, weight } = ranking.geometry;
   const distancePx = point && Math.hypot(point.x - target.x, point.y - target.y);
   const geometry = point && Number.isFinite(distancePx)
     ? { status: 'checked' as const, point, distancePx: distancePx! }
     : { status: 'unavailable' as const };
-  const soundShot = ranking.sound && project.shots.find(shot => shot.id === ranking.sound!.shotId);
-  const clock = ranking.sound && soundShot && readAuditAudioClock(soundShot, project.fps, ranking.sound);
-  const sound = !ranking.sound ? undefined : clock?.kind === 'checked'
-    ? { status: 'checked' as const, frame: clock.frame, cueTimeMs: clock.timeMs,
-      actualOffsetMs: clock.actualOffsetMs, errorMs: Math.abs(clock.actualOffsetMs - clock.expectedOffsetMs) }
+  const sound = !ranking.sound ? undefined : measurement.sound
+    ? { status: 'checked' as const, ...measurement.sound,
+      errorMs: Math.abs(measurement.sound.actualOffsetMs - ranking.sound.expectedOffsetMs) }
     : { status: 'unavailable' as const };
   const totalWeight = weight + (ranking.sound?.weight ?? 0);
   const error = geometry.status === 'checked' && (!ranking.sound || sound?.status === 'checked')
@@ -42,4 +56,8 @@ export function scoreRehearsalBatchCandidate(project: Project, ranking: Rehearsa
       (ranking.sound && sound?.status === 'checked' ? ranking.sound.weight / totalWeight * (sound.errorMs / ranking.sound.scaleMs) : 0)
     : undefined;
   return { geometry, ...(sound && { sound }), ...(Number.isFinite(error) && { error: error! }) };
+}
+
+export function scoreRehearsalBatchCandidate(project: Project, ranking: RehearsalBatchRanking) {
+  return weightRehearsalBatchMeasurement(measureRehearsalBatchCandidate(project, ranking), ranking);
 }

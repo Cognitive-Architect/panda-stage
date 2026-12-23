@@ -4,7 +4,7 @@ import { CompositionExportSelectionSchema, CompositionExportStageSizeSchema } fr
 import { z } from 'zod';
 import { ActorDeliverySegmentSchema } from './actor-delivery';
 import type { Project } from '../domain';
-import { ProductionCheckSchema, type ProductionCheck } from './export-production-check';
+import { ExportPreparationTimingSchema, ProductionCheckSchema, type ProductionCheck } from './export-production-check';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportOutputConfigurationSchema, ExportRenderSettingsSchema, ExportVideoFormatSchema, ExportVideoOptionsSchema } from './export-output-profile';
 import supportSource from './export-preparation-support-source.json';
@@ -413,6 +413,7 @@ export const ExportPreparationCandidateSchema = z
     presentationId: z.uuid().optional(),
     actorDelivery: ActorDeliverySegmentSchema.optional(),
     capturedAt: z.string().datetime(),
+    preparationTiming: ExportPreparationTimingSchema.optional(),
     project: z.unknown(),
     renderSettings: ExportRenderSettingsSchema,
     cameraMode: ExportPreparationCameraModeSchema,

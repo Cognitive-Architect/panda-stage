@@ -645,10 +645,13 @@ it('offers only the accepted raw baseline, reconstructs bounded patches and reje
     const second = manager.renderFrame(request(1));
     expect(FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1])
       .toMatchObject({ rgbaBaseFrameIndex: 0 });
-    manager.markFrameReady(42, { ...frame(1), rgbaBaseFrameIndex: 0,
+    expect(() => manager.markFrameReady(42, { ...frame(1), rgbaBaseFrameIndex: 0, rgbaPatch: null,
+      captureTiming: { pixelReadbackMs: -1 } })).toThrow();
+    manager.markFrameReady(42, { ...frame(1), rgbaBaseFrameIndex: 0, captureTiming: { pixelReadbackMs: 3, primaryDrawMs: 8 },
       rgbaPatch: { x: 1, y: 1, width: 1, height: 2, bytes: Uint8Array.from([90, 91, 92, 93, 94, 95, 96, 97]) },
     });
     const next = await second;
+    expect(next.captureTiming).toEqual({ pixelReadbackMs: 3, primaryDrawMs: 8 });
     expect('rgbaBytes' in next && [...next.rgbaBytes.subarray(20, 24)]).toEqual([90, 91, 92, 93]);
     expect('rgbaBytes' in next && [...next.rgbaBytes.subarray(36, 40)]).toEqual([94, 95, 96, 97]);
     expect([...full.subarray(20, 24)]).toEqual([20, 21, 22, 23]);
@@ -657,6 +660,7 @@ it('offers only the accepted raw baseline, reconstructs bounded patches and reje
     manager.markFrameReady(42, { ...frame(2), rgbaBaseFrameIndex: 1, rgbaPatch: null });
     const reused = await third;
     expect('rgbaBytes' in reused && reused.rgbaBytes).toBe('rgbaBytes' in next && next.rgbaBytes);
+    expect(reused).not.toHaveProperty('captureTiming');
 
     const fourth = manager.renderFrame(request(3));
     manager.markFrameReady(42, { ...frame(3), rgbaBaseFrameIndex: 0, rgbaPatch: null });

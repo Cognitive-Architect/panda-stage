@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
-import { planShotSegments, runIndependentMp4 } from '../../src/main/services/export-independent-mp4';
+import { planIndependentMp4Segments, planShotSegments, runIndependentMp4 } from '../../src/main/services/export-independent-mp4';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { iterateFormalProjectFrameSchedule, iterateScopedExportFrames, resolveExportScope } from '../../src/shared/export-types';
@@ -78,7 +78,7 @@ it('never joins a video when the preceding segment fails validation in the backg
 
 it('reuses the decoder check only for the same verified bytes and profile in the same editor', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-segment-'));
-  const verifiedSegments = new Map<string, string>();
+  const verifiedSegments = new Map<string, import('../../src/main/services/export-independent-mp4').SegmentDecoderProof>();
   const checked: string[] = [];
   try {
     const build = async (turn: string, width: number, proofs = verifiedSegments) => {
@@ -100,14 +100,20 @@ it('reuses the decoder check only for the same verified bytes and profile in the
         async render(io) { if (!await io.skip(0)) await io.write(0, new Uint8Array(16)); },
       });
     };
-    await build('first', 2);
-    expect((await build('again', 2)).encodedFramesReused).toBe(1);
+    expect((await build('first', 2)).segmentEvidence.segments).toMatchObject([
+      { bytes: 13, outcome: 'encoded', retention: 'retained-written' },
+    ]);
+    const again = await build('again', 2);
+    expect(again.encodedFramesReused).toBe(1);
+    expect(again.segmentEvidence.segments).toMatchObject([{ bytes: 13, outcome: 'retained', retention: 'retained-read' }]);
     expect(checked.splice(0)).toEqual(['one.mp4', 'track.mp4', 'track.mp4']);
     await build('fresh', 2, new Map());
     await build('other-size', 4);
     expect(checked.splice(0)).toEqual(['one.mp4', 'track.mp4', 'one.mp4', 'track.mp4']);
     await writeFile(path.join(root, 'segments', '0', 'silent.track'), 'encoded wrong');
-    expect((await build('replaced', 2)).encodedFramesReused).toBe(0);
+    const replaced = await build('replaced', 2);
+    expect(replaced.encodedFramesReused).toBe(0);
+    expect(replaced.segmentEvidence.segments).toMatchObject([{ estimated: 'retained', outcome: 'encoded', redrawReason: 'checkpoint-unavailable' }]);
     expect(checked).toEqual(['one.mp4', 'track.mp4']);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -292,4 +298,100 @@ it('falls back to scope-wide visual identity when a shot uses a silent audioDura
   const range = await plan(project, { kind: 'range', startMs: 0, endMs: 4000 });
   // Silent audioDurationMode dialogues fall back conservatively to visual.common (different across full vs range).
   expect(range[0]!.cacheKey).not.toBe(full[0]!.cacheKey);
+});
+
+it.each([
+  { expected: 'write-budget', slotLimit: 192, writes: 0, bytes: 10, blocked: false },
+  { expected: 'slot-budget', slotLimit: 0, writes: 10, bytes: 10, blocked: false },
+  { expected: 'size-limit', slotLimit: 192, writes: 10, bytes: 2097153, blocked: false },
+  { expected: 'write-failed', slotLimit: 192, writes: 10, bytes: 10, blocked: true },
+])('records actual segment bytes and $expected without failing valid delivery', async ({ expected, slotLimit, writes, bytes, blocked }) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-segment-evidence-'));
+  try {
+    const directory = path.join(root, 'job');
+    await mkdir(directory);
+    if (blocked) {
+      await mkdir(path.join(root, 'segments', '0'), { recursive: true });
+      await writeFile(path.join(root, 'segments', '0', 'silent.track.pending'), 'existing writer');
+    }
+    const result = await runIndependentMp4({
+      layout: [{ name: 'one.mp4', from: 0, count: 1, cacheKey: 'one' }], directory, cacheRoot: root,
+      outputPath: path.join(directory, 'track.mp4'), cachePlan: { slotLimit, writes },
+      profile: { width: 2, height: 2, fps: 24, videoBitrateKbps: 6500 },
+      signal: new AbortController().signal, verifyRoute: () => true, fs: { cleanupFinalOutputStaging: async () => {} },
+      adapter: {
+        async encodeIndependentMp4Segment({ outputPath }, stream) { stream.resume(); await writeFile(outputPath, Buffer.alloc(bytes)); },
+        async inspectIndependentMp4(_file, profile) { profile.observeVideoBitrateKbps?.(6400); return 'decoder'; },
+        async joinIndependentMp4Segments() {},
+      },
+      async render(io) { expect(await io.skip(0)).toBe(false); await io.write(0, new Uint8Array(16)); },
+    });
+    expect(result.segmentEvidence).toMatchObject({ targetVideoBitrateKbps: 6500, segments: [
+      { bytes, averageVideoBitrateKbps: 6400, outcome: 'encoded', retention: expected },
+    ] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('explains actual prior non-retention and source/segment boundary changes only with comparable receipt evidence', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-segment-history-'));
+  try {
+    const first = { shotId: IDS.shot, localStartMs: 0, sourceShotStartMs: 0, cameraKey: 'a'.repeat(64),
+      clockKey: 'b'.repeat(64), boundaryDrawingKey: 'c'.repeat(64) };
+    const build = async (name: string, writes: number, previousEvidence?: import('../../src/shared/export-production-check').ExportSegmentEvidence,
+      basis = first, from = 0, key = 'identity') => {
+      const directory = path.join(root, name);
+      await mkdir(directory);
+      return runIndependentMp4({
+        layout: [{ name: 'one.mp4', from, count: 1, cacheKey: key, shotId: IDS.shot, comparisonBasis: basis }],
+        directory, cacheRoot: root, outputPath: path.join(directory, 'track.mp4'),
+        cachePlan: { slotLimit: 192, writes }, previousEvidence,
+        profile: { width: 2, height: 2, fps: 24, videoBitrateKbps: 6500 },
+        signal: new AbortController().signal, verifyRoute: () => true, fs: { cleanupFinalOutputStaging: async () => {} },
+        adapter: {
+          async encodeIndependentMp4Segment({ outputPath }, stream) { stream.resume(); await writeFile(outputPath, 'bytes'); },
+          async inspectIndependentMp4() { return 'decoder'; }, async joinIndependentMp4Segments() {},
+        },
+        async render(io) { if (!await io.skip(from)) await io.write(from, new Uint8Array(16)); },
+      });
+    };
+    const initial = await build('not-retained', 0);
+    expect(initial.segmentEvidence.segments[0]).toMatchObject({ retention: 'write-budget' });
+    expect(initial.segmentEvidence.segments[0]?.history).toBeUndefined();
+    const retried = await build('retried', 1, initial.segmentEvidence);
+    expect(retried.segmentEvidence.segments[0]?.history).toMatchObject({
+      previousRetention: 'write-budget', differences: ['previous-not-retained'],
+    });
+    await rm(path.join(root, 'segments', '0', 'silent.track'));
+    const missing = await build('lost-index', 1, retried.segmentEvidence);
+    expect(missing.segmentEvidence.segments[0]?.history?.differences).toEqual(['previous-retained-not-indexed']);
+    const changed = await build('new-boundary', 1, missing.segmentEvidence, {
+      ...first, sourceShotStartMs: 50, clockKey: 'd'.repeat(64), boundaryDrawingKey: 'e'.repeat(64),
+    }, 0, 'new-key');
+    expect(changed.segmentEvidence.segments[0]?.history?.differences).toEqual([
+      'output-cut-position', 'segment-boundary-clock', 'boundary-drawing',
+    ]);
+    const unrelated = await build('unrelated-range', 1, changed.segmentEvidence, {
+      ...first, localStartMs: 100,
+    }, 0, 'unrelated');
+    expect(unrelated.segmentEvidence.segments[0]?.history).toBeUndefined();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('marks a legacy fixed-size group with comparison identity only if every frame belongs to one native shot', async () => {
+  const base = buildProject(), secondId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, shots: [
+    { ...base.shots[0]!, durationMs: 1000, dialogues: [], audioClips: [], timelineEvents: [] },
+    { ...base.shots[0]!, id: secondId, durationMs: 3000, dialogues: [], audioClips: [], timelineEvents: [] },
+  ] });
+  const candidate = { project, projectId: project.id, projectRoot: 'C:\\project', dirtyAtCapture: false,
+    cameraMode: 'static', renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fps: 24 }, 'mp4'),
+    mediaManifest: [],
+  } as unknown as Parameters<typeof planShotSegments>[0];
+  const frames = [...iterateFormalProjectFrameSchedule(project, 24)];
+  const layout = await planIndependentMp4Segments({ candidate, media: [] } as Parameters<typeof planIndependentMp4Segments>[0],
+    frames, frames.length, 'renderer', 'encoder');
+  expect(layout).toHaveLength(2);
+  expect(layout![0]?.comparisonBasis).toBeUndefined();
+  expect(layout![1]?.comparisonBasis).toMatchObject({ shotId: secondId, localStartMs: 1000, sourceShotStartMs: 1000 });
+  expect(layout!.every(chunk => chunk.shotId === undefined)).toBe(true); // no change to legacy matching
 });

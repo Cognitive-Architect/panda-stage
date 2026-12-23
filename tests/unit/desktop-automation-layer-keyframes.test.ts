@@ -628,3 +628,29 @@ it('previews and regenerates only the receipt-owned second shake after reopening
   expect(editorProjectStore.redo()).toBe(true);
   expect(reopened.snapshot().project).toEqual(saved);
 });
+
+
+it('protects the stored generation source and does not promote a legacy externally retained receipt', () => {
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot, durationMs: 7000 })) });
+  const target = { shotId: IDS.shot, layerId: IDS.layerAsset };
+  const view = workspace(project, target);
+  const generated = view.keyframe({ kind: 'author-pop-shake', startFrame: 110,
+    waitFrames: 4, entranceFrames: 6, settleFrames: 2, shakeFrames: 6, betweenShakesFrames: 4, holdFrames: 5, exitFrames: 6,
+    entryOffsetX: -700, overshootOffsetX: 25, firstShake: 9, secondShake: 8, exitOffsetX: 800 });
+  if (!generated.ok) throw Error(generated.message);
+  const authored = view.snapshot().project;
+  const layer = view.layer(), receipt = layer.ordinaryPopShakes![0]!.receipt;
+  const changedAsset = ProjectSchema.parse({ ...authored, assets: authored.assets.map(asset =>
+    layer.source.kind === 'asset' && asset.id === layer.source.assetId ? { ...asset, sha256: 'a'.repeat(64) } : asset) });
+  const changed = workspace(changedAsset, target), prior = changed.snapshot();
+  expect(changed.keyframe({ kind: 'revise-second-shake', receipt, amplitude: 18 })).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(changed.snapshot()).toBe(prior);
+  const clone = new ShotService().duplicate(authored, IDS.shot);
+  expect(clone.shots.find(row => row.id !== IDS.shot)?.layers.find(row => row.name === layer.name)?.ordinaryPopShakes).toBeUndefined();
+  const legacy = ProjectSchema.parse({ ...authored, shots: authored.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(row => row.id === IDS.layerAsset ? { ...row, ordinaryPopShakes: undefined } : row) })) });
+  const old = workspace(legacy, target);
+  expect(old.keyframe({ kind: 'revise-second-shake', receipt, amplitude: 18 })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(old.layer().ordinaryPopShakes).toBeUndefined();
+});

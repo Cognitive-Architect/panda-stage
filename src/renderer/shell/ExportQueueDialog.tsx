@@ -1,6 +1,7 @@
+import type { SavedSeriesScene } from '../../shared/series-saved-scene';
 import type { ActorDeliverySegment } from '../../shared/actor-delivery';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
-import { SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
+import { ExportTimingDetails, RasterDecisionList, SegmentEvidenceList, SegmentRecoveryRangeList, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { DeliveryPointReview } from './DeliveryPointReview';
 import type { ImpactReworkEntry } from './ImpactReworkControls';
 import type { DeliveryProvenanceResult } from '../../shared/delivery-provenance';
@@ -52,13 +53,13 @@ const pipelineFallbacks: Record<string, string> = {
 };
 
 function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> }) {
-  const route: Record<string, string> = { edition: '同版成片', track: '原画轨', segments: '独立片段', pipe: '流式编码', sequence: '帧序列编码' };
+  const route: Record<string, string> = { edition: '同版成片', track: '原画轨', segments: '独立片段', pipe: '流式编码', sequence: stats.encoderInputFrames ? '帧序列编码' : 'PNG 帧序列' };
   return <details>
     <summary>复用与重做</summary>
     <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
     <div>复用已编码画面 {stats.encodedReuseFrames} 帧
       {stats.encodedSegmentsReused !== undefined && ` · 复用独立片段 ${stats.encodedSegmentsReused} 段`}</div>
-    {stats.segmentRecoveryRanges?.length ? <SegmentRecoveryRangeList ranges={stats.segmentRecoveryRanges} /> :
+    {stats.segmentEvidence ? <SegmentEvidenceList evidence={stats.segmentEvidence} /> : stats.segmentRecoveryRanges?.length ? <SegmentRecoveryRangeList ranges={stats.segmentRecoveryRanges} /> :
       !!Object.keys(stats.segmentRedrawReasons ?? {}).length && <ul>{
       Object.entries(stats.segmentRedrawReasons ?? {}).map(([reason, frames]) =>
         <li key={reason}>{segmentRedrawLabels[reason]} · 补编码 {frames} 帧</li>)
@@ -67,6 +68,8 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
       {stats.visualReuseFrames !== undefined && `单帧复用 ${stats.visualReuseFrames} 帧`}
       {stats.checkpointFrames !== undefined && ` · 续接中间帧 ${stats.checkpointFrames} 帧`}
     </div>}
+    {stats.rasterDecisions && <RasterDecisionList decisions={stats.rasterDecisions} />}
+    <ExportTimingDetails captureWork={stats.captureWork} deliveryTiming={stats.deliveryTiming} frameWork={stats.frameWork} intervals={stats.intervals} />
     {stats.soundtrack && <div>声音：{stats.soundtrack === 'mixed' ? '重新混音' : '复用已验证的声轨'}</div>}
     {stats.avMux && <div>音画封装：{stats.avMux === 'performed' ? '已重新封装' :
       stats.avMux === 'unchanged-edition' ? '沿用原成片' : '无需合并独立声轨'}</div>}
@@ -186,8 +189,8 @@ function SeriesFrozenSource({ jobId, durationMs, ...navigation }: { jobId: strin
   </div>;
 }
 
-export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, prepareActorRetry, openDraft, openImpact }: {
-  onClose: () => void; currentProjectRoot?: string;
+export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoot, prepareActorRetry, openDraft, openImpact, onOpenScene }: {
+  onClose: () => void; currentProjectRoot?: string; onOpenScene?: (scene: SavedSeriesScene) => void;
   prepareActorRetry?: (segment: ActorDeliverySegment) => Promise<{ revision: number; openInstanceId: number; dialogueSilence: DialogueSilence }>;
 } & DraftNavigation) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -259,7 +262,10 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
       <span title={previous.outputPath}>旧版 · {previous.outputPath.split(/[\\/]/u).pop()}</span>
       <IconButton variant="secondary" title="取消选定" aria-label="取消选定" icon={<X size={14} />} onClick={() => setPrevious(undefined)} />
     </div>}
-    <SeriesDeliveryPanel renderTrace={inspection => {
+    <SeriesDeliveryPanel onOpenScene={onOpenScene && (target => {
+      onClose();
+      onOpenScene(target);
+    })} renderTrace={inspection => {
       if (!inspection.media) return null;
       // Never navigate into a copied project just because it shares a UUID.
       const sameRoot = !!currentProjectRoot && inspection.series.projectRoot === currentProjectRoot;

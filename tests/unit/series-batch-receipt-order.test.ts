@@ -259,3 +259,74 @@ it('dismisses the previous batch plan when directly recovering a different batch
   await click('查询批次');
   expect((await savedGoal()).value).toBe('甲集计划');
 });
+
+
+it('routes temporary priority and restoration through the same batch command and keeps each production policy visible', async () => {
+  const batchId = crypto.randomUUID();
+  const episodes: SeriesBatchReceipt['episodes'] = (['quality', 'balanced', 'deadline'] as const).map((productionPolicy, index) => ({
+    episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), name: '第' + (10 + index) + '集',
+    state: 'pending', productionOrder: index + 1, storyStart: index, storyEnd: index + 1, productionPolicy,
+  }));
+  const initial: SeriesBatchReceipt = { batchId, templateVersionId: crypto.randomUUID(), episodes };
+  const target = episodes[2]!;
+  const call = vi.fn(async (action: SeriesBatchAction) => ({ ok: true, value: action.kind === 'urgent-episode' && action.episodeId
+    ? { ...initial, urgentEpisodeId: target.episodeId, episodes: [target, episodes[0], episodes[1]] } : initial }));
+  const { host, enter, click } = await openPanel(call);
+  await enter(batchId);
+  await click('查询批次');
+  const rows = () => [...host.querySelectorAll('li')].filter(row => row.textContent?.startsWith('第'));
+  expect(rows().map(row => row.textContent)).toEqual([
+    expect.stringContaining('第10集 · 待开始 · 质量优先'),
+    expect.stringContaining('第11集 · 待开始 · 均衡'),
+    expect.stringContaining('第12集 · 待开始 · 截止优先'),
+  ]);
+  await act(async () => rows()[2]!.querySelector('button')!.click());
+  expect(call).toHaveBeenLastCalledWith({ kind: 'urgent-episode', batchId, episodeId: target.episodeId });
+  expect(rows()[0]!.textContent).toContain('第12集 · 待开始 · 截止优先 · 临时优先');
+  await click('恢复原制作顺序');
+  expect(call).toHaveBeenLastCalledWith({ kind: 'urgent-episode', batchId, episodeId: null });
+  expect(rows()[0]!.textContent).toContain('第10集 · 待开始 · 质量优先');
+  expect(host.textContent).not.toContain('恢复原制作顺序');
+});
+
+it('keeps template upgrade on an explicit preview/confirm route and cancel only clears the draft', async () => {
+  const batchId = crypto.randomUUID(), oldVersion = crypto.randomUUID(), newVersion = crypto.randomUUID(), episodeId = crypto.randomUUID();
+  const receipt: SeriesBatchReceipt = { batchId, templateVersionId: oldVersion, episodes: [{
+    episodeId, name: '未开始分集', operationId: crypto.randomUUID(), state: 'pending',
+    productionOrder: 1, storyStart: 0, storyEnd: 1, templateVersionId: oldVersion,
+  }] };
+  const token = 'a'.repeat(64);
+  const call = vi.fn(async (action: SeriesBatchAction) => {
+    if (action.kind === 'preview-template-upgrade') return { ok: true, value: { ...receipt, templateUpgrade: {
+      token, targetVersionId: newVersion, targetSignature: 'b'.repeat(64), rows: [
+        { episodeId, fromVersionId: oldVersion, disposition: 'eligible', oldBindings: {}, proposedBindings: {}, notices: [], slotComparisons: [] },
+      ],
+    } } };
+    if (action.kind === 'apply-template-upgrade') return { ok: true, value: { ...receipt, episodes: [
+      { ...receipt.episodes[0]!, templateVersionId: newVersion },
+    ] } };
+    return { ok: true, value: receipt };
+  });
+  const { host, click, enter } = await openPanel(call);
+  await enter(batchId);
+  await click('查询批次');
+  async function input(label: string, value: string) {
+    const field = [...host.querySelectorAll('label')].find(item => item.textContent === label)!.querySelector('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  await input('新版模板目录', 'D:/new.pandastage-template');
+  await input('新版模板版本 ID', newVersion);
+  await click('预览模板差异');
+  await click('取消预览（保留原版）');
+  expect(call.mock.calls.some(([action]) => action.kind === 'apply-template-upgrade')).toBe(false);
+  expect(host.querySelector('[aria-label="模板升级预览"]')).toBeNull();
+  await click('预览模板差异');
+  await click('确认仅升级未开始分集');
+  expect(call.mock.calls.at(-1)?.[0]).toEqual({ kind: 'apply-template-upgrade', batchId, templateRoot: 'D:/new.pandastage-template',
+    expectedVersionId: newVersion, scope: { kind: 'all-unstarted' }, token });
+  expect(host.textContent).toContain(newVersion);
+  expect(host.querySelector('[aria-label="模板升级预览"]')).toBeNull();
+});

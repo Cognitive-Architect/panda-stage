@@ -55,9 +55,19 @@ export function effectiveRigGeometry(character: AdaptivePartsCharacter, layer: P
 export function resolveEffectiveRig(character: AdaptivePartsCharacter, layer: Pick<Layer, 'characterAppearance'>): AdaptivePartsCharacter {
   const rig = effectiveRigGeometry(character, layer);
   if (!rig) return character;
+  const { supplementVisibility, ...geometry } = rig;
+  // A supplement retains the exact canonical geometry and controls of every
+  // original Part/Bone; unlike a replacement donor, it does not invalidate them.
+  if (supplementVisibility && character.parts.every(part => {
+    const mapped = rig.parts.find(row => row.partId === part.partId);
+    return mapped && JSON.stringify({ ...mapped, visible: part.visible }) === JSON.stringify(part);
+  }) && (character.bones ?? []).every(bone =>
+    rig.bones?.some(row => row.id === bone.id && JSON.stringify(row) === JSON.stringify(bone)))) {
+    return { ...character, ...geometry, borrowedRig: rig };
+  }
   const partIds = new Set(rig.parts.map(({ partId }) => partId));
   const canFace = character.faceBinding && partIds.has(character.faceBinding.targetPartId);
-  return { ...character, ...rig, borrowedRig: rig, vectorSkins: undefined, armChain: undefined, armChains: undefined,
+  return { ...character, ...geometry, borrowedRig: rig, vectorSkins: undefined, armChain: undefined, armChains: undefined,
     headMotionBinding: undefined,
     faceBinding: canFace ? { ...character.faceBinding!, replacePartIds: character.faceBinding!.replacePartIds.filter(id => partIds.has(id)) } : undefined,
     actions: character.actions?.filter(action => !('kind' in action) || action.tracks.every(track => partIds.has(track.partId))),
@@ -95,7 +105,8 @@ export function resolveLayerCharacter(
     const rigless = activeRiglessAppearance(character, layer);
     if (rigless) return riglessProjection(character, rigless);
     const applied = resolveEffectiveRig(character, layer);
-    const head = effectiveRigGeometry(character, layer) && applied.parts.find(part => part.partId === applied.faceBinding?.targetPartId);
+    const geometry = effectiveRigGeometry(character, layer);
+    const head = geometry && !geometry.supplementVisibility ? applied.parts.find(part => part.partId === applied.faceBinding?.targetPartId) : undefined;
     const visual = head && (layer.characterAppearance?.partImages?.[head.partId] ?? resolveCharacterPartVisualSource(head));
     if (visual?.kind === 'image' && project.assets) {
       const assets = project.assets;

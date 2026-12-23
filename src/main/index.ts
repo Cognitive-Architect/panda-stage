@@ -64,6 +64,7 @@ import {
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
+import { castApprovedTrials } from './services/SeriesApprovedTrialCasting';
 import { LocalResourceLibraryService } from './services/LocalResourceLibraryService';
 import { runDesktopLibraryOperation, type ResourceLibraryAccess } from './ipc/resource-library-access';
 import { createDesktopAutomationResourceSource } from './ipc/desktop-automation-resource-source';
@@ -406,7 +407,7 @@ async function initialize(): Promise<void> {
         asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
       // Allow for each media set, its upload and the window itself.
       return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
-    });
+    }, event => idleRendering?.predictionSlot(event));
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
@@ -545,6 +546,7 @@ async function initialize(): Promise<void> {
   });
   const performances = createDirectorReviewStore(app.getPath('userData'));
   projectService = new ProjectService({
+    castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projectService!, resourceLibrary.library, recognizedDefault),
     coordinator: projectOperationCoordinator,
     pathService,
     getCurrentProjectSnapshot: (projectRoot) =>
@@ -672,7 +674,7 @@ async function initialize(): Promise<void> {
     const queue = new ExportQueue(store, exportService,
       () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
       output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
-      deliveryProcessor(exportFileSystem, ffmpegAdapter));
+      deliveryProcessor(exportFileSystem, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter));
     await queue.open();
     productionQueue = queue;
     seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
@@ -1295,6 +1297,7 @@ async function initialize(): Promise<void> {
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
     stopDesktopAutomation = await startDesktopAutomation({
+      retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
       ipcMain,

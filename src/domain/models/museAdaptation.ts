@@ -5,17 +5,27 @@ const note = z.string().trim().min(1).max(500);
 const ordinal = z.number().int().positive().max(1_000_000);
 const located = z.strictObject({
   volume: key.optional(), chapter: key, scene: key.optional(),
-  start: ordinal, end: ordinal,
+  start: z.int().positive().max(40_000_000), end: z.int().positive().max(40_000_000),
 }).refine(row => row.start <= row.end, 'Source location is reversed.');
 const excerpt = z.strictObject({ key, at: located, text: z.string().min(1).max(5_000) });
 const unique = (items: readonly string[]) => new Set(items).size === items.length;
 
 export const MuseExcerptSchema = excerpt;
 export const MuseChannelSchema = z.enum(['picture', 'dialogue', 'narration', 'subtitle', 'sound']);
+// Explicit authored story coordinates are independent of the reading/source
+// offsets. Stable IDs distinguish a person or item from a displayed alias.
+const storyClaim = z.strictObject({
+  at: ordinal, subjectId: key, speakerId: key.optional(),
+  relatedIds: z.array(key).max(8).refine(unique, 'Specify each related identity once.').optional(),
+  threadId: key.optional(),
+});
 const claim = z.strictObject({
   key, kind: z.enum(['fact', 'testimony', 'inference', 'adaptation', 'alias']), text: note,
   speaker: key.optional(), subject: key.optional(), sourceKeys: z.array(key).min(1).max(8),
-}).refine(row => row.kind !== 'testimony' || !!row.speaker, 'Record who gave the testimony.');
+  story: storyClaim.optional(),
+}).refine(row => row.kind !== 'testimony' || !!row.speaker, 'Record who gave the testimony.')
+  .refine(row => !row.story || row.kind !== 'testimony' || !!row.story.speakerId,
+    'A time-linked testimony needs an explicit speaker identity.');
 const beat = z.number().int().nonnegative().max(86_400_000);
 const clue = z.strictObject({
   key, text: note, claimKeys: z.array(key).min(1).max(12),
@@ -24,7 +34,8 @@ const clue = z.strictObject({
   cues: z.array(z.strictObject({ channel: MuseChannelSchema, atMs: beat, reference: note,
     disposition: z.enum(['check', 'intentional-early']) })).max(24),
 }).refine(row => row.occurred <= row.sourceReveal, 'Source reveal precedes the event.');
-const intent = z.enum(['faithful', 'compressed', 'free']);
+export const MuseAdaptationModeSchema = z.enum(['faithful', 'compressed', 'free']);
+const intent = MuseAdaptationModeSchema;
 const outcome = z.strictObject({
   label: key, original: z.enum(['hit', 'miss']), candidate: z.enum(['hit', 'miss']).optional(),
   mustKeep: z.literal(true).optional(),
@@ -72,13 +83,25 @@ export const MuseSourceRevisionSchema = z.strictObject({
     removedKeys: z.array(key).max(24).default([]),
 }).refine(row => unique([...row.replacements.map(item => item.key), ...row.removedKeys]),
   'Each changed excerpt must have exactly one operation.');
+export const MuseRuleUpgradeSchema = z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
+  .refine(unique, 'Specify each Shot once.') });
+export type MuseRuleUpgrade = z.infer<typeof MuseRuleUpgradeSchema>;
 export const MuseAdaptationReportQuerySchema = z.strictObject({
   kind: z.literal('script-source'), sourceId: z.uuid(),
   text: z.string().trim().min(1).max(120).optional(), shotId: z.uuid().optional(), dialogueId: z.uuid().optional(),
+  bindingIndex: z.int().nonnegative().max(39).optional(),
   compare: MuseSourceRevisionSchema.optional(),
-  ruleUpgrade: z.strictObject({ mode: intent, shotIds: z.array(z.uuid()).min(1).max(32)
-    .refine(unique, 'Specify each Shot once.') }).optional(),
-}).refine(row => !row.dialogueId || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue.')
-  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && !row.text),
+  ruleUpgrade: MuseRuleUpgradeSchema.optional(),
+}).refine(row => !row.dialogueId && row.bindingIndex === undefined || !!row.shotId, 'Specify the formal Shot to inspect a Dialogue or adaptation link.')
+  .refine(row => !row.ruleUpgrade || (!row.compare && !row.shotId && !row.dialogueId && row.bindingIndex === undefined && !row.text),
     'Compare proposed rules separately from excerpt revisions and text queries.');
 export type MuseAdaptationReportQuery = z.infer<typeof MuseAdaptationReportQuerySchema>;
+
+/** A new adaptation explicitly selects saved excerpts and newly authored links.
+ * It never carries the old production's shot/dialogue mapping by inference. */
+export const MuseSourceSelectionQuerySchema = z.strictObject({
+  kind: z.literal('script-source-selection'), sourceId: z.uuid(),
+  excerptKeys: z.array(key).min(1).max(24).refine(unique),
+  mode: MuseAdaptationModeSchema, links: z.array(link).min(1).max(40),
+});
+export type MuseSourceSelectionQuery = z.infer<typeof MuseSourceSelectionQuerySchema>;

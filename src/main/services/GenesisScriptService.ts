@@ -97,6 +97,8 @@ export class GenesisScriptService {
       return { ok: false, message: '当前工程会话已变化，请重新解析。' };
     }
     try {
+      if (request.inheritDirectorPreferences === false && (request.direction || request.update || request.directorBaseline))
+        throw new Error('原稿排练只用于未指定导演风格的新镜头。');
       if (request.adaptation && request.update) throw new Error('改编证据只随新排演建立；已保存来源可先查版本影响，再按现有范围返工。');
       if (request.directorBaseline && (request.update || !request.direction?.keepTake ||
         request.direction.alternateStyleId && request.direction.alternateStyleId !== request.direction.styleId)) {
@@ -168,6 +170,7 @@ export class GenesisScriptService {
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         direction: request.direction ?? (genesisUsesDirectorBaseline(request.project, scriptSource) ? undefined : scriptSource?.direction),
+        inheritDirectorPreferences: request.inheritDirectorPreferences !== false && !request.update,
         directorBaseline: request.directorBaseline,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
@@ -264,6 +267,8 @@ export class GenesisScriptService {
       source.openInstanceId !== request.openInstanceId || !snapshotsEqual(source.project, request.project)) {
       return { ok: false, message: '当前工程与候选不符，请重新解析。' };
     }
+    if (!request.allowPartialConfirm && prepared.plan.adaptationPreview?.unboundLinks.length)
+      return { ok: false, message: '所选原著依据尚有未生成的镜头或台词；请查缺并重新规划。' };
     const outcomeConflict = prepared.plan.adaptationPreview?.outcomeChecks.find(row => row.blocksCommit);
     if (outcomeConflict) return { ok: false,
       message: `第 ${outcomeConflict.block} 镜“${outcomeConflict.label}”必须保留声明的原动作结果；请核对候选与原文后重新规划。` };

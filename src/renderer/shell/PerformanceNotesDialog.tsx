@@ -1,3 +1,8 @@
+import { MethodEvidenceControls } from './MethodEvidenceControls';
+import { commitCrossProjectResourceImport } from '../features/assets/projectResourceImportFlow';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { ProjectResourceImportSelectionSchema, type ProjectResourceImportSelection } from '../../shared/project-resource-import-api';
+import type { SeriesPerformanceHandoffRef } from '../../shared/desktop-automation-series-api';
 import { SeriesPerformanceSearchPanel } from './SeriesPerformanceSearchPanel';
 import { SeriesVoicePanel } from './SeriesVoicePanel';
 import { SeriesAssemblyPanel } from './SeriesAssemblyPanel';
@@ -8,7 +13,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SeriesPerformanceHandoffPacketSchema } from '../../shared/desktop-automation-series-api';
-import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
+import type { DesktopSeriesCommand, SeriesRetainedMethod, SeriesStyleDecisionView, SeriesStyleSuggestion, WorkbenchPerformanceCommandSchema, WorkbenchPerformanceScope } from '../../shared/desktop-automation-series-api';
 import type { z } from 'zod';
 import type { CharacterActionEvent } from '../../domain/models';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -18,8 +23,9 @@ import { formatTimecode } from '../features/timeline/timeGeometry';
 import './performance-notes-dialog.css';
 
 type Selection = { seriesId: string; episodeId: string; label: string };
+type Habit = { key: string; status: string; candidates: Recommendation[]; yielded: { recommendation: Recommendation; reason: string }[] };
 type Approval = Extract<DesktopSeriesCommand, { action: 'approve-resource' }>['approval'];
-type Recommendation = { resourceRecordId: string; approval: Approval; excludedInCurrentWork?: boolean };
+type Recommendation = { resourceRecordId: string; episodeId?: string; sourceDetails?: { episodeLabel: string; shotName: string; layerName: string; actionName: string }; approval: Approval; excludedInCurrentWork?: boolean };
 type Review = { resourceRecordId: string; definitionHash: string; performanceHash: string; revision: number; sceneContextHash?: string };
 type RecordRow = { id: string; episodeId: string; resourceId: string; kind: string; selection?: Approval['performance']; approval?: Approval; scopedApprovals?: Approval[]; approvalHistory?: (Approval & { outcome: string })[]; useStatus?: string };
 type Removal = { historyHash: string; historyIndex?: number; approvalCount: number; actualUseCount: number; canClear: boolean };
@@ -32,6 +38,10 @@ async function send(editor: WorkbenchPerformanceScope, command: z.infer<typeof W
   return result.data;
 }
 
+type HandoffOccurrence = Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence'];
+type HandoffRow = { reference: SeriesPerformanceHandoffRef; status: string; reasonCode?: string; reason?: string; reasonAuthor?: string; conditions?: string;
+  characterId?: string; editableAction?: boolean; borrowOccurrence?: HandoffOccurrence; mediaIssues?: { assetId: string; health: string; reasonCode?: string }[] };
+
 function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled }: {
   editor: WorkbenchPerformanceScope; seriesId: string; episodeId: string; selectedId?: string; disabled: boolean;
 }) {
@@ -39,8 +49,44 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
   const [incoming, setIncoming] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [rows, setRows] = useState<HandoffRow[]>([]);
+  const [prepared, setPrepared] = useState<{ row: HandoffRow; sourceToken: string; selection: ProjectResourceImportSelection }>();
+  const epoch = useRef(0);
+  useEffect(() => () => { epoch.current++; }, []);
+  const stillCurrent = () => {
+    const live = editorProjectStore.getSnapshot();
+    return !!live && live.projectRoot === editor.projectRoot && live.project.id === editor.projectId && live.revision === editor.revision &&
+      editorProjectStore.getProjectInstanceId() === editor.openInstanceId && !live.dirty;
+  };
+  async function prepare(row: HandoffRow) {
+    if (!row.borrowOccurrence || !row.characterId || !row.editableAction || busy || !stillCurrent()) return;
+    const serial = ++epoch.current; setBusy(true); setPrepared(undefined); setNotice('');
+    try {
+      const result = await send(editor, { name: 'series.continuity', seriesId, episodeId, action: 'prepare-flashback',
+        occurrence: row.borrowOccurrence, currentCharacterId: row.characterId, handoffReference: row.reference });
+      if (serial !== epoch.current || !stillCurrent()) return;
+      const selection = ProjectResourceImportSelectionSchema.parse(result.selection);
+      if (selection.kind !== 'character-action' || selection.actionTarget?.characterId !== row.characterId ||
+          !(result.items as { supported: boolean }[])?.every(item => item.supported)) throw Error('接收角色或动作部件仍有缺项。');
+      setPrepared({ row, selection, sourceToken: String(result.sourceToken) });
+    } catch (error) { if (serial === epoch.current) setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { if (serial === epoch.current) setBusy(false); }
+  }
+  async function apply() {
+    if (!prepared || busy || !stillCurrent()) return;
+    const serial = ++epoch.current; setBusy(true);
+    try {
+      const result = await commitCrossProjectResourceImport({ sourceToken: prepared.sourceToken,
+        resources: [prepared.selection], reuseIdenticalAssets: false, historyLabel: '仅借获准交接动作' });
+      if (serial !== epoch.current) return;
+      if (!result.ok) throw Error(result.message);
+      setPrepared(undefined); setRows([]); setNotice('已独立导入可编辑动作，其他未选项及习惯不改变。重新核对后可继续导入下一项。');
+    } catch (error) { if (serial === epoch.current) setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { if (serial === epoch.current) setBusy(false); }
+  }
+
   async function request(preview: boolean) {
-    setBusy(true); setNotice('');
+    setBusy(true); setNotice(''); setRows([]); setPrepared(undefined);
     try {
       const base = { name: 'series.continuity' as const, seriesId, episodeId };
       if (preview) {
@@ -50,10 +96,11 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
           'missing-media': '缺少素材', 'damaged-media': '素材损坏或版本不符', 'unverified-media': '素材未能核对',
           'missing-source': '本机缺原工程', 'missing-target': '目标角色未绑定', 'ambiguous-source': '原工程或场记不唯一',
           'ambiguous-target': '目标身份不唯一', 'stale-or-not-approved': '版本不符或不再获准' };
-        const rows = result.rows as { status: string; mediaIssues?: { assetId: string; health: string }[] }[];
+        const rows = result.rows as HandoffRow[];
+        setRows(rows);
         const mediaLabels: Record<string, string> = { missing: '缺失', damaged: '损坏或版本不符', unavailable: '未核对' };
         setNotice(rows.map((row, i) => '第 ' + (i + 1) + ' 项：' + (row.mediaIssues?.map(item =>
-          (mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
+          (item.reasonCode === 'missing-historical-digest' ? '缺历史素材摘要，需核对并重新认可当前版本' : mediaLabels[item.health] ?? '未核对') + ' ' + item.assetId).join('、') ?? labels[row.status] ?? row.status)).join('；'));
       } else if (selectedId) {
         const result = await send(editor, { ...base, action: 'prepare-performance-handoff',
           resourceRecordIds: [selectedId], shareMetadata: true });
@@ -67,10 +114,72 @@ function PerformanceHandoff({ editor, seriesId, episodeId, selectedId, disabled 
     <p>只传可核对的版本和身份，不包含素材、路径、理由文字或凭据。预览不会导入或改项目。</p>
     <Button variant="secondary" disabled={disabled || busy || !selectedId} onClick={() => void request(false)}>整理选中片段的交接清单</Button>
     {output && <label>可复制的交接清单<textarea readOnly value={output}/></label>}
-    <label>粘贴交接清单<textarea maxLength={12000} value={incoming} onChange={e => setIncoming(e.target.value)}/></label>
+    <label>粘贴交接清单<textarea maxLength={12000} value={incoming} disabled={busy} onChange={e => { epoch.current++; setIncoming(e.target.value); setRows([]); setPrepared(undefined); }}/></label>
     <Button variant="secondary" disabled={disabled || busy || !incoming.trim()} onClick={() => void request(true)}>检查接收方的身份与缺件</Button>
+    {rows.map((row, i) => <div key={i}><p>第 {i + 1} 项 {row.status === 'mapping-ready' ? '本地许可已核对' :
+      ({ 'unregistered': '接收端未登记场记', 'not-approved': '未获准', 'version-or-identity-mismatch': '旧版或身份不符' } as Record<string, string>)[row.reasonCode ?? ''] ?? row.status}</p>
+      {row.reason && <p>本地获准理由：{row.reason}（{row.reasonAuthor}）{row.conditions && ' · ' + row.conditions}</p>}
+      {row.editableAction && <Button variant="secondary" disabled={disabled || busy} onClick={() => void prepare(row)}>准备仅导入第 {i + 1} 项动作</Button>}
+    </div>)}
+    {prepared && <><p>已准备第 {rows.indexOf(prepared.row) + 1} 项。只借动作，不替换当前角色造型、现有镜头或其他项。</p>
+      <Button disabled={disabled || busy} onClick={() => void apply()}>确认仅导入此项</Button>
+      <Button variant="secondary" disabled={busy} onClick={() => setPrepared(undefined)}>取消准备</Button></>}
     {notice && <p role="status">{notice}</p>}
   </details>;
+}
+
+type StyleDecisionCommand = Extract<DesktopSeriesCommand, { action: 'decide-style-suggestion' }>;
+type StyleDecisionRow = SeriesStyleDecisionView & { dispositionHash: string; habitRecordStatus?: 'none'|'withdrawn'|'recorded'|'changed' };
+function StyleDecisionControls({ suggestion, episodeId, shotId, disabled, submit }: {
+  suggestion: SeriesStyleSuggestion; episodeId: string; shotId: string | null; disabled: boolean;
+  submit(command: Omit<StyleDecisionCommand, 'name' | 'seriesId' | 'episodeId' | 'action'>): void;
+}) {
+  const previous = suggestion.disposition;
+  const [director, setDirector] = useState(previous?.director ?? '');
+  const [method, setMethod] = useState(previous?.method ?? '');
+  const [representative, setRepresentative] = useState(previous?.habit?.resourceRecordId ?? '');
+  const [key, setKey] = useState(previous?.habit?.scope.key ?? '');
+  const [start, setStart] = useState(previous?.habit ? String(previous.habit.scope.story.start) : '');
+  const [end, setEnd] = useState(previous?.habit ? String(previous.habit.scope.story.end) : '');
+  const [target, setTarget] = useState<'shot'|'work'|'series'|'character'>(previous?.habit?.scope.target.kind ?? 'work');
+  const [actor, setActor] = useState(previous?.habit?.scope.target.kind === 'character' ? previous.habit.scope.target.identityId : '');
+  const ready = !disabled && !!director.trim() && !!method.trim();
+  const scopedReady = ready && !!key.trim() && !!start && !!end && Number.isSafeInteger(Number(start)) &&
+    Number.isSafeInteger(Number(end)) && Number(start) >= 0 && Number(start) < Number(end) &&
+    suggestion.examples.some(row => row.resourceRecordId === representative) &&
+    (target !== 'shot' || !!shotId) && (target !== 'character' || !!actor.trim());
+  function decide(decision: StyleDecisionCommand['decision']) {
+    const common = { recommendationStyle: suggestion.style, reviewToken: suggestion.reviewToken,
+      expectedDispositionHash: suggestion.dispositionHash, director: director.trim(), method: method.trim(), decision };
+    if (decision === 'hold' || decision === 'discard') submit(common);
+    else if (scopedReady) submit({ ...common, representativeResourceId: representative, habitScope: {
+      kind: 'habit', key: key.trim(), story: { start: Number(start), end: Number(end) },
+      target: target === 'shot' && shotId ? { kind: 'shot', episodeId, shotId } :
+        target === 'work' ? { kind: 'work', episodeId } : target === 'character' ? { kind: 'character', identityId: actor.trim() } : { kind: 'series' },
+    } });
+  }
+  return <div className="performance-note-row">
+    <p>导演确认的手法（区别于上方原始理由）{previous && ' · ' + ({ held: '待证实猜想', 'local-approved': '局部认可', activated: '明确长期启用', discarded: '已放弃' }[previous.state])}</p>
+    <label>确认人<input value={director} maxLength={256} onChange={event => setDirector(event.target.value)}/></label>
+    <label>手法 / 猜想<input value={method} maxLength={512} onChange={event => setMethod(event.target.value)}/></label>
+    <Button variant="secondary" disabled={!ready} onClick={() => decide('hold')}>保留猜想（不生效）</Button>
+    <details><summary>明确认可范围</summary>
+      <label>代表例片<select value={representative} onChange={event => setRepresentative(event.target.value)}>
+        <option value="">选已核对正例</option>{suggestion.examples.map(row =>
+          <option key={row.resourceRecordId} value={row.resourceRecordId}>{row.reason} · {row.episodeId}</option>)}
+      </select></label>
+      <label>习惯键<input value={key} maxLength={256} onChange={event => setKey(event.target.value)}/></label>
+      <label>故事时间起<input type="number" min={0} value={start} onChange={event => setStart(event.target.value)}/></label>
+      <label>故事时间止（不含）<input type="number" min={1} value={end} onChange={event => setEnd(event.target.value)}/></label>
+      <label>认可范围<select value={target} onChange={event => setTarget(event.target.value as typeof target)}>
+        <option value="shot">本镜</option><option value="work">本集</option><option value="character">同系列角色</option><option value="series">系列</option>
+      </select></label>
+      {target === 'character' && <label>代表例片明确绑定的角色身份 ID<input value={actor} maxLength={128} onChange={event => setActor(event.target.value)}/></label>}
+      <Button disabled={!scopedReady || (target !== 'work' && target !== 'shot')} onClick={() => decide('local-approve')}>认可此局部范围</Button>
+      <Button disabled={!scopedReady || (target !== 'series' && target !== 'character')} onClick={() => decide('activate')}>明确启用长期习惯</Button>
+    </details>
+    <Button variant="secondary" disabled={!ready} onClick={() => decide('discard')}>放弃这份决定</Button>
+  </div>;
 }
 
 export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClose }: {
@@ -92,15 +201,25 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const [comparisonId, setComparisonId] = useState('');
   const [shareScene, setShareScene] = useState(false);
   const [retainMethod, setRetainMethod] = useState(false);
+  const [retainCounterexample, setRetainCounterexample] = useState(false);
+  const [allowCounterexampleBorrow, setAllowCounterexampleBorrow] = useState(false);
   const [usage, setUsage] = useState<'example' | 'counterexample'>('example');
-  const [scope, setScope] = useState<'series' | 'work' | 'style'>('series');
+  const [scope, setScope] = useState<'series' | 'work' | 'style' | 'habit'>('series');
+  const [habitKey, setHabitKey] = useState('');
+  const [habitTarget, setHabitTarget] = useState<'shot'|'work'|'character'|'series'>('shot');
+  const [habitIdentity, setHabitIdentity] = useState('');
+  const [habitBindings, setHabitBindings] = useState<{ context: string; choices: {identityId: string; label: string}[] }>();
+  const [habitStart, setHabitStart] = useState('');
+  const [habitEnd, setHabitEnd] = useState('');
+  const [receivingHabit, setReceivingHabit] = useState('');
+  const [storyTime, setStoryTime] = useState('');
   const [style, setStyle] = useState('');
   const [stylePurpose, setStylePurpose] = useState('');
   const [styleMotive, setStyleMotive] = useState<'' | 'intentional' | 'constraint'>('');
   const [styleException, setStyleException] = useState('');
   const [receivingStyle, setReceivingStyle] = useState('');
-  const [records, setRecords] = useState<{ current?: RecordRow; recommendations: Recommendation[];
-    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; retainedMethods: SeriesRetainedMethod[]; retainedNextOffset: number | null; retainedOffset: number; contextKey: string; styleSourceLimit?: boolean; selectionKey?: string }>();
+  const [records, setRecords] = useState<{ current?: RecordRow; habit?: Habit; recommendations: Recommendation[];
+    counterexamples: Recommendation[]; excludedRecommendations: Recommendation[]; styleSuggestions: SeriesStyleSuggestion[]; styleDecisions: StyleDecisionRow[]; retainedMethods: SeriesRetainedMethod[]; retainedNextOffset: number | null; retainedOffset: number; contextKey: string; styleSourceLimit?: boolean; selectionKey?: string }>();
   const [methodPage, setMethodPage] = useState<{ context: string; offset: number }>();
   const [reviewed, setReviewed] = useState<Review>();
   const [removal, setRemoval] = useState<Removal>();
@@ -137,7 +256,14 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
   const editorScope: WorkbenchPerformanceScope = { projectRoot, projectId, revision, openInstanceId, episodeId };
   const styleTag = scope === 'style' ? style.trim() : '';
   const receivingStyleTag = receivingStyle.trim();
-  const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, refresh]);
+  const habitTimeValid = !!storyTime.trim() && Number.isSafeInteger(Number(storyTime)) && Number(storyTime) >= 0;
+  const habitBindingContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, layerId, refresh]);
+  const habitActors = habitBindings?.context === habitBindingContext ? habitBindings.choices : [];
+  const habitValid = !!habitKey.trim() && !!habitStart.trim() && !!habitEnd.trim() &&
+    Number.isSafeInteger(Number(habitStart)) && Number.isSafeInteger(Number(habitEnd)) &&
+    Number(habitStart) >= 0 && Number(habitStart) < Number(habitEnd) &&
+    (habitTarget !== 'character' || habitActors.some(actor => actor.identityId === habitIdentity));
+  const recommendationContext = JSON.stringify([projectRoot, projectId, openInstanceId, revision, seriesId, episodeId, receivingStyleTag, receivingHabit, storyTime, shotId, refresh]);
   const currentRecommendations = records?.contextKey === recommendationContext ? records : undefined;
   const retainedOffset = methodPage?.context === recommendationContext ? methodPage.offset : 0;
   const retainedPage = currentRecommendations?.retainedOffset === retainedOffset ? currentRecommendations : undefined;
@@ -159,7 +285,8 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     let live = true;
     const work = { projectRoot, projectId, revision, openInstanceId, episodeId };
     const base = { name: 'series.continuity' as const, seriesId, episodeId, action: 'query' as const,
-      recommendResources: true as const, retainedOffset, ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}) };
+      recommendResources: true as const, retainedOffset, includeMethodReferences: true as const,
+      ...(shotId && receivingHabit.trim() && habitTimeValid ? { habitKey: receivingHabit.trim(), storyTime: Number(storyTime), openingShotId: shotId } : {}), ...(receivingStyleTag ? { recommendationStyle: receivingStyleTag } : {}) };
     const task = async () => {
       let data = await send(work, { ...base,
         ...(selectionKey ? { resourceRecordId: selectionKey } : {}) });
@@ -177,14 +304,31 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     };
     void task().then(({ data, current }) => {
       if (!live) return;
-      setRecords({ current, selectionKey, contextKey: recommendationContext,
+      setRecords({ current, habit: data.habit as Habit | undefined, selectionKey, contextKey: recommendationContext,
         recommendations: data.recommendations as Recommendation[], counterexamples: data.counterexamples as Recommendation[],
         excludedRecommendations: data.excludedRecommendations as Recommendation[],
-        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit', retainedMethods: (data.retainedMethods ?? []) as SeriesRetainedMethod[],
+        styleSuggestions: (data.styleSuggestions ?? []) as SeriesStyleSuggestion[], styleDecisions: (data.styleDecisions ?? []) as StyleDecisionRow[], styleSourceLimit: data.styleEvidenceStatus === 'source-limit', retainedMethods: (data.retainedMethods ?? []) as SeriesRetainedMethod[],
         retainedOffset, retainedNextOffset: typeof data.retainedNextOffset === 'number' ? data.retainedNextOffset : null });
     }, error => { if (live) setIssue(String(error.message ?? error)); });
     return () => { live = false; };
-  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId, recommendationContext, retainedOffset]);
+  }, [seriesId, episodeId, selectionKey, legacyKey, actionId, shotId, layerId, eventId, startMs, endMs, receivingStyleTag, refresh, projectRoot, projectId, revision, openInstanceId, recommendationContext, retainedOffset, receivingHabit, storyTime, habitTimeValid]);
+
+  useEffect(() => {
+    if (scope !== 'habit' || habitTarget !== 'character' || !seriesId || !episodeId || !layerId) return;
+    const source = snapshot.project.shots.find(row => row.id === shotId)?.layers.find(row => row.id === layerId)?.source;
+    if (source?.kind !== 'character') return;
+    let active = true;
+    void send({ projectRoot, projectId, revision, openInstanceId, episodeId },
+      { name: 'series.continuity', action: 'identity-list', seriesId, episodeId }).then(data => {
+        if (!active) return;
+        const bindings = (data.bindings as {kind: string; objectId: string; identityId: string; label: string}[])
+          .filter(row => row.kind === 'character');
+        const specific = bindings.filter(row => row.objectId === layerId);
+        const choices = specific.length ? specific : bindings.filter(row => row.objectId === source.characterId);
+        setHabitBindings({ context: habitBindingContext, choices });
+      }, error => { if (active) setIssue(String(error.message ?? error)); });
+    return () => { active = false; };
+  }, [scope, habitTarget, seriesId, episodeId, layerId, projectRoot, projectId, revision, openInstanceId, shotId, snapshot.project, habitBindingContext]);
 
   function choose(id: string) {
     const selected = events.find(item => item.id === id);
@@ -194,7 +338,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     setRemoval(undefined);
     setReviewed(undefined);
     setShareScene(false);
-    setRetainMethod(false);
+    setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
     setRecords(undefined);
   }
 
@@ -221,6 +365,26 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
     finally { setBusy(false); }
   }
 
+  async function decideSuggestion(command: Omit<StyleDecisionCommand, 'name' | 'seriesId' | 'episodeId' | 'action'>) {
+    if (!seriesId || !episodeId || busy || snapshot.dirty || command.recommendationStyle !== receivingStyleTag) return;
+    setBusy(true); setIssue('');
+    try {
+      await send(editorScope, { ...command, name: 'series.continuity', seriesId, episodeId, action: 'decide-style-suggestion' });
+      setPermissionEpoch(value => value + 1); refreshRecords(value => value + 1);
+    } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+  async function withdrawDecision(decision: StyleDecisionRow) {
+    if (!seriesId || !episodeId || busy || snapshot.dirty || decision.style !== receivingStyleTag) return;
+    setBusy(true); setIssue('');
+    try {
+      await send(editorScope, { name: 'series.continuity', seriesId, episodeId, action: 'withdraw-style-decision',
+        decisionKey: decision.key, expectedReviewToken: decision.reviewToken, expectedDispositionHash: decision.dispositionHash });
+      setPermissionEpoch(value => value + 1); refreshRecords(value => value + 1);
+    } catch (error) { setIssue(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
+
   async function operate(operation: 'use' | 'review' | 'approve' | 'withdraw' | 'preview' | 'clear', previous?: Approval, historyIndex?: number) {
     if (!seriesId || !episodeId || !shot || !event || !resourceRecordId || !valid || busy || snapshot.dirty) return;
     const base = { name: 'series.continuity' as const, seriesId };
@@ -242,17 +406,25 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           performanceHash: result.performanceHash as string,
           sceneContextHash: typeof result.sceneContextHash === 'string' ? result.sceneContextHash : undefined });
         setShareScene(false);
-        setRetainMethod(false);
+        setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false);
       }
       if (operation === 'approve' && reviewed && reviewCurrent) {
         await invoke({ ...base, action: 'approve-resource', resourceRecordId, expectedDefinitionHash: reviewed.definitionHash,
           expectedPerformanceHash: reviewed.performanceHash,
-          ...(shareScene && scope !== 'style' && usage === 'example' && reviewed.sceneContextHash
+          ...(shareScene && (scope === 'series' || scope === 'work') && reviewed.sceneContextHash
             ? { expectedSceneContextHash: reviewed.sceneContextHash } : {}),
           approval: { director: director.trim(), note: reason.trim(),
-            ...(retainMethod && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint')
+            ...(usage === 'counterexample' && (scope === 'series' || scope === 'work') && {
+              ...(retainCounterexample && { retainCounterexampleEvidence: true as const }),
+              ...(allowCounterexampleBorrow && { allowCounterexampleBorrow: true as const }),
+            }),
+            ...(retainMethod && scope !== 'habit' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint')
               ? { retainMethodText: true as const } : {}),
-            scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : { kind: 'style', label: styleTag },
+            scope: scope === 'series' ? { kind: 'series' } : scope === 'work' ? { kind: 'work', episodeId } : scope === 'style' ? { kind: 'style', label: styleTag } :
+              { kind: 'habit', key: habitKey.trim(), story: { start: Number(habitStart), end: Number(habitEnd) },
+                target: habitTarget === 'shot' ? { kind: 'shot', episodeId, shotId: shot.id } :
+                  habitTarget === 'work' ? { kind: 'work', episodeId } : habitTarget === 'character' ?
+                    { kind: 'character', identityId: habitIdentity.trim() } : { kind: 'series' } },
             performance: { ...selection, usage, reasonAuthor: reasonAuthor.trim() || director.trim(), conditions: conditions.trim(),
               ...(scope !== 'style' && purpose.trim() ? { purpose: purpose.trim() } : {}),
               ...(scope === 'style' && styleMotive ? { styleChoice: { motive: styleMotive,
@@ -343,35 +515,51 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         <details>
           <summary>明确认可这段表演</summary>
           <div className="performance-note-row">
-            <label>理由<input maxLength={512} value={reason} onChange={e => { setReason(e.target.value); setRetainMethod(false); }}/></label>
+            <label>理由<input maxLength={512} value={reason} onChange={e => { setReason(e.target.value); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}/></label>
             <label>理由来源 <input maxLength={256} placeholder="留空为记录人" value={reasonAuthor} onChange={e => setReasonAuthor(e.target.value)}/></label>
             <label>对照引用备注（不保存画面）<input maxLength={128} value={comparisonId} onChange={e => setComparisonId(e.target.value)}/></label>
             {scope !== 'style' && <label>剧情用途（选填）<input maxLength={256} value={purpose} onChange={e => setPurpose(e.target.value)}/></label>}
-            <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); }}/></label>
-            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setShareScene(false); }}>
+            <label>适用条件<input maxLength={256} value={conditions} onChange={e => { setConditions(e.target.value); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}/></label>
+            <label>用途<select value={usage} onChange={e => { setUsage(e.target.value === 'example' ? 'example' : 'counterexample'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
               <option value="example">可复用</option><option value="counterexample">反例</option>
             </select></label>
-            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : 'series'); setRetainMethod(false); setShareScene(false); }}>
-              <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option>
+            <label>范围<select value={scope} onChange={e => { setScope(e.target.value === 'work' ? 'work' : e.target.value === 'style' ? 'style' : e.target.value === 'habit' ? 'habit' : 'series'); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); setShareScene(false); }}>
+              <option value="series">本系列</option><option value="work">仅本集</option><option value="style">指定风格</option><option value="habit">定时表演习惯</option>
             </select></label>
-            {scope !== 'style' && usage === 'example' && reviewCurrent && !!reviewed?.sceneContextHash &&
+            {scope === 'habit' && <>
+              <label>习惯键（试演和开镜查询用同一键）<input maxLength={256} value={habitKey} onChange={e => setHabitKey(e.target.value)}/></label>
+              <label>适用范围<select value={habitTarget} onChange={e => setHabitTarget(e.target.value as typeof habitTarget)}>
+                <option value="shot">仅本镜</option><option value="work">仅本集</option><option value="character">同系列角色</option><option value="series">系列通用</option>
+              </select></label>
+              {habitTarget === 'character' && <label>本段已绑定角色<select value={habitIdentity} onChange={e => setHabitIdentity(e.target.value)}>
+                <option value="">请选择</option>{habitActors.map(actor => <option key={actor.identityId} value={actor.identityId}>{actor.label} · {actor.identityId}</option>)}
+              </select></label>}
+              <label>故事时间起（含）<input type="number" min={0} value={habitStart} onChange={e => setHabitStart(e.target.value)}/></label>
+              <label>故事时间止（不含）<input type="number" min={1} value={habitEnd} onChange={e => setHabitEnd(e.target.value)}/></label>
+              <p>临时例外选“仅本镜”与“反例”；长期转变设置新的故事区间；并列变体使用不同习惯键。</p>
+            </>}
+            {(scope === 'series' || scope === 'work') && reviewCurrent && !!reviewed?.sceneContextHash &&
               <label><input type="checkbox" checked={shareScene} onChange={e => setShareScene(e.target.checked)}/>
                 同时允许在该范围回看已核对整镜及机位、音轨线索</label>}
+            {(scope === 'series' || scope === 'work') && usage === 'counterexample' && reviewCurrent && <>
+              <label><input type="checkbox" checked={retainCounterexample} onChange={e => setRetainCounterexample(e.target.checked)}/>缺源时仍可查这条反例理由（仅文字）</label>
+              <label><input type="checkbox" checked={allowCounterexampleBorrow} onChange={e => setAllowCounterexampleBorrow(e.target.checked)}/>可为明确新用途只借本段动作，不改变原否决</label>
+            </>}
             {scope === 'style' && <>
-              <label>风格<input maxLength={256} value={style} onChange={e => { setStyle(e.target.value); setRetainMethod(false); }}/></label>
+              <label>风格<input maxLength={256} value={style} onChange={e => { setStyle(e.target.value); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}/></label>
               <label>本次选择<input maxLength={256} placeholder="这次要达到的目的（选填）" value={stylePurpose}
                 onChange={e => setStylePurpose(e.target.value)}/></label>
               <label>选择依据<select value={styleMotive} onChange={e => { setStyleMotive(e.target.value === 'intentional' ? 'intentional' :
-                e.target.value === 'constraint' ? 'constraint' : ''); setRetainMethod(false); }}>
+                e.target.value === 'constraint' ? 'constraint' : ''); setRetainMethod(false); setRetainCounterexample(false); setAllowCounterexampleBorrow(false); }}>
                 <option value="">未分类</option><option value="intentional">有意采用</option><option value="constraint">受时间或素材限制</option>
               </select></label>
               {styleMotive && <label>例外<input maxLength={256} value={styleException} onChange={e => setStyleException(e.target.value)}/></label>}
             </>}
-            {usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint') && reviewCurrent &&
+            {scope !== 'habit' && usage === 'example' && (scope !== 'style' || styleMotive !== 'constraint') && reviewCurrent &&
               <label><input type="checkbox" checked={retainMethod} onChange={e => setRetainMethod(e.target.checked)}/>
                 例片失效时仍可在所选范围阅读这条理由</label>}
             <Button variant="secondary" disabled={!named} onClick={() => void operate('review')}>确认评审此已保存片段</Button>
-            <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag)}
+            <Button disabled={!named || !reviewCurrent || !reason.trim() || !conditions.trim() || (scope === 'style' && !styleTag) || (scope === 'habit' && !habitValid)}
               onClick={() => void operate('approve')}>认可本段</Button>
           </div>
         </details>
@@ -379,7 +567,7 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
           {(current.scopedApprovals?.length ? current.scopedApprovals : current.approval ? [current.approval] : [])
             .map((approval, index) => <Button key={index} variant="secondary" disabled={!ready}
               onClick={() => void operate('withdraw', approval)}>撤认 · {
-                approval.scope.kind === 'style' ? approval.scope.label : approval.scope.kind === 'series' ? '系列' : '本集'} · {
+                approval.scope.kind === 'habit' ? approval.scope.key + ' · ' + approval.scope.target.kind : approval.scope.kind === 'style' ? approval.scope.label : approval.scope.kind === 'series' ? '系列' : '本集'} · {
                 approval.performance?.usage === 'counterexample' ? '反例' : '可复用'}</Button>)}
         </div>}
         {!!current?.approvalHistory?.length && <details><summary>历史认可</summary>
@@ -392,6 +580,17 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
         {removal && <p>将清理 {removal.approvalCount} 条历史认可，保留 {removal.actualUseCount} 条正式使用记录，不改旧工程。
           <Button variant="secondary" disabled={!ready || !removal.canClear} onClick={() => void operate('clear')}>清理历史</Button></p>}
       </>}
+      <section aria-label="开镜习惯">
+        <h3>开镜习惯</h3>
+        <label>习惯键<input value={receivingHabit} maxLength={256} onChange={e => setReceivingHabit(e.target.value)}/></label>
+        <label>当前故事时间（可输入闪回）<input type="number" min={0} value={storyTime} onChange={e => setStoryTime(e.target.value)}/></label>
+        {currentRecommendations?.habit && <>
+          <p>{({ recommended: '适用', exception: '局部例外，保留原习惯', conflict: '同级冲突，需人工处理', unverified: '来源未核对', 'no-applicable': '无适用习惯', 'opening-unverified': '开镜未核对' } as Record<string,string>)[currentRecommendations.habit.status]}</p>
+          <ul>{currentRecommendations.habit.candidates.map((row, i) => <li key={i}>{row.approval.note} · {row.sourceDetails?.episodeLabel ?? row.episodeId} · {row.sourceDetails?.shotName} · {row.sourceDetails?.layerName} · {row.sourceDetails?.actionName}
+              <details><summary>原记录定位（只读）</summary>{row.resourceRecordId} · 镜头 {row.approval.performance?.shotId} · 图层 {row.approval.performance?.layerId} · 事件 {row.approval.performance?.eventId} · {row.approval.performance?.startMs}–{row.approval.performance?.endMs} ms</details></li>)}
+            {currentRecommendations.habit.yielded.map((row, i) => <li key={i}>较低范围让位：{row.recommendation.approval.note} · {row.recommendation.sourceDetails?.episodeLabel ?? row.recommendation.episodeId} · {row.recommendation.sourceDetails?.shotName}</li>)}</ul>
+        </>}
+      </section>
       {(!!retainedPage?.retainedMethods.length || retainedOffset > 0) && <section aria-label="已认可的文字手法">
         <h3>已认可的文字手法</h3>
         {!!retainedPage?.retainedMethods.length && <ul>{retainedPage.retainedMethods.map((method, index) => <li key={`${method.resourceRecordId}:${index}`}>
@@ -400,6 +599,15 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
             mismatched: '原工程身份不符，例片不能借', stale: '旧例片已失效',
             excluded: '此范围已停荐例片', withdrawn: '已撤回例片认可', 'not-checked': '例片未核对',
           }[method.sourceEvidence]}
+          {method.methodRef && <MethodEvidenceControls key={recommendationContext + ':' + method.methodRef} method={method}
+            positives={retainedPage.recommendations} counters={retainedPage.counterexamples} disabled={busy || snapshot.dirty}
+            run={async command => {
+              if (!seriesId || !episodeId) throw Error('当前分集已变化，请刷新。');
+              setBusy(true); setIssue('');
+              try { return await send(editorScope, { ...command, name: 'series.continuity', seriesId, episodeId,
+                ...(receivingStyleTag && { recommendationStyle: receivingStyleTag }) }); }
+              finally { setBusy(false); }
+            }} />}
         </li>)}</ul>}
         {retainedPage?.retainedNextOffset != null && <Button variant="secondary" disabled={busy}
           onClick={() => setMethodPage({ context: recommendationContext, offset: retainedPage.retainedNextOffset! })}>下一页说明</Button>}
@@ -417,9 +625,24 @@ export function PerformanceNotesDialog({ snapshot, shotId, openInstanceId, onClo
               {evidence.map(row => <li key={row.resourceRecordId}>{row.reason}（{row.reasonAuthor}）{
                 row.exception ? ' · 例外：' + row.exception : ''}</li>)}
             </ul></div>)}
-          <Button variant="secondary" disabled={busy || suggestion.style !== receivingStyleTag}
-            onClick={() => void rejectStyleSuggestion(suggestion)}>本集否决这条建议</Button>
+          {episodeId && <StyleDecisionControls key={suggestion.reviewToken + (suggestion.dispositionHash ?? '')} suggestion={suggestion}
+            episodeId={episodeId} shotId={shotId} disabled={busy || snapshot.dirty || suggestion.style !== receivingStyleTag} submit={command => void decideSuggestion(command)}/>}
+          {!suggestion.disposition && <Button variant="secondary" disabled={busy || suggestion.style !== receivingStyleTag}
+            onClick={() => void rejectStyleSuggestion(suggestion)}>本集否决这条建议</Button>}
         </details>)}
+      </section>}
+      {!!currentRecommendations?.styleDecisions.length && <section aria-label="已保存的风格决定"><h3>已保存的风格决定</h3>
+        {currentRecommendations.styleDecisions.map(decision => <div key={decision.key}>
+          <p>{decision.method} · {decision.director} · {({ held: '猜想（不生效）', 'local-approved': '局部认可', activated: '长期启用记录', discarded: '已放弃' })[decision.state]}</p>
+          {(decision.hadHabit || decision.habit) && <p>{decision.habitRecordStatus === 'changed' ? '后来已手工修改' :
+            decision.habitRecordStatus === 'withdrawn' ? '原习惯认可已撤回或来源更换' : decision.habit ? '开镜时重新核对来源及适用范围' : '历史习惯来源不再可核对，保留原决定记录'}</p>}
+          {([['历史正例', decision.examples], ['历史反例', decision.counterexamples], ['历史受限选择', decision.constraints]] as const)
+            .map(([title, evidence]) => evidence.length > 0 && <p key={title}><small>{title}：{evidence.map(row => {
+              const status = { verified: '仍有效', excluded: '本次不适用／停荐', withdrawn: '已撤认', stale: '来源或版本失效', unavailable: '来源不可用', 'not-checked': '尚未核对' }[row.evidenceStatus] ?? '历史记录，尚未核对';
+              return [status, row.reason, row.reasonAuthor].filter(Boolean).join(' · ');
+            }).join('；')}</small></p>)}
+          {decision.state !== 'discarded' && <Button variant="secondary" disabled={busy || snapshot.dirty} onClick={() => void withdrawDecision(decision)}>撤回这份决定</Button>}
+        </div>)}
       </section>}
       {currentRecommendations && <section aria-label="可借演法">
         {([['可借演法', currentRecommendations.recommendations], ['反例', currentRecommendations.counterexamples],

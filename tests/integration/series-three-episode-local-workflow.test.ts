@@ -29,7 +29,7 @@ function syntheticVoice() {
   return wav;
 }
 
-it('exports two exact frozen local episodes in urgent order while a third keeps its editable unvoiced cut and unknown local receipt', async () => {
+it.each(['preparing', 'rendering'] as const)('hands two frozen local episodes over at %s while a third keeps its editable unvoiced cut', async phase => {
   const folder = await mkdtemp(path.join(tmpdir(), 'series-three-local-'));
   const projects = new ProjectService();
   const journal = path.join(folder, 'production'), store = new ExportQueueStore(path.join(folder, 'export-queue'), {
@@ -87,11 +87,23 @@ it('exports two exact frozen local episodes in urgent order while a third keeps 
     const width = 64, height = 36;
     const pixels = Uint8Array.from({ length: width * height * 4 }, (_, i) => i % 4 === 3 ? 255 : 28 + (i % 4) * 10);
     const pngBytes = Uint8Array.from(encodeRgbaPng({ width, height, data: pixels }));
+    let unblock!: () => void;
+    const firstTurn = new Promise<void>(resolve => { unblock = resolve; });
+    let entered = false, held = false;
+    const hold = async (stage: typeof phase) => {
+      if (stage !== phase || held) return;
+      held = true; entered = true;
+      await firstTurn;
+    };
     const renderer: FrameRenderer = {
+      prepareJob: () => hold('preparing'),
       loadProbe: async () => { throw new Error('Unexpected nonformal render'); },
       loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
-      renderFrame: async request => ({ ...request, width, height, pngBytes }),
-      cancelJob: () => true,
+      renderFrame: async request => {
+        await hold('rendering');
+        return { ...request, width, height, pngBytes };
+      },
+      cancelJob: () => { unblock(); return true; },
     };
     const exporter = new ExportService(renderer, new FileSystemService(path.join(folder, 'render'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
@@ -121,7 +133,6 @@ it('exports two exact frozen local episodes in urgent order while a third keeps 
     for (const row of ordered) await queue.command({ kind: 'resume', jobId: row.jobId });
     const [normal, promoted] = ordered;
     if (!normal || !promoted) throw new Error('Expected two exact frozen jobs.');
-    await delivery.command({ kind: 'urgent-item', batchId: deliveryBatchId, jobId: promoted.jobId, urgent: true });
     const review = available.map((episode, index) => ({ episodeId: episode.episodeId, deliveryBatchId,
       jobId: ordered[index]!.jobId, expectedSourceSignature: sources[index]!.expectedSourceSignature }));
     expect((await store.candidate(promoted.snapshotId!, promoted.jobId)).project.id).toBe(urgent.projectId);
@@ -131,7 +142,7 @@ it('exports two exact frozen local episodes in urgent order while a third keeps 
     delivery = new SeriesDeliveryService(projects, queue);
     production = new SeriesProductionService(journal, projects, undefined, undefined, folder, () => delivery);
     expect(await view()).toMatchObject({ paused: true, items: [
-      { jobId: normal.jobId, attempts: 0 }, { jobId: promoted.jobId, attempts: 0, seriesUrgentNext: true },
+      { jobId: normal.jobId, attempts: 0 }, { jobId: promoted.jobId, attempts: 0 },
     ] });
     expect(started).not.toHaveBeenCalled();
     const takeover = () => production.command({ kind: 'takeover', batchId, episodeId: incomplete.episodeId,
@@ -149,8 +160,29 @@ it('exports two exact frozen local episodes in urgent order while a third keeps 
       gaps: expect.arrayContaining([expect.objectContaining({ kind: 'voice', status: 'silent-draft' })]),
     });
     await queue.command({ kind: 'resume' });
+    await vi.waitFor(() => expect(entered).toBe(true), { timeout: 5_000 });
+    expect((await view()).items.find(row => row.jobId === normal.jobId)).toMatchObject({ state: 'running', phase });
+    // The incomplete episode remains available for local preparation and
+    // evidence inspection while the scarce formal renderer is in use.
+    const interleaved = await production.command({ kind: 'review-cuts', batchId, sceneEpisodeId: incomplete.episodeId });
+    expect(interleaved.review?.episodes.find(row => row.episodeId === incomplete.episodeId))
+      .toMatchObject({ state: 'partial', cut: { projectId: incomplete.projectId } });
+    expect((await view()).items.find(row => row.jobId === normal.jobId)).toMatchObject({ state: 'running' });
+    await delivery.command({ kind: 'urgent-item', batchId: deliveryBatchId, jobId: promoted.jobId, urgent: true });
+    if (phase === 'preparing') {
+      expect((await view()).items.find(row => row.jobId === normal.jobId)).toMatchObject({ state: 'running', phase: 'preparing' });
+      unblock();
+    }
+    // Native cancellation may finish fast enough to start the priority job;
+    // keep checking the original receipt, never infer completion from a draw.
+    await vi.waitFor(async () => {
+      const relinquished = (await view()).items.find(row => row.jobId === normal.jobId);
+      expect(relinquished).toMatchObject({ state: 'queued', hasStarted: true, attempts: 0 });
+      expect(relinquished).not.toHaveProperty('completedAt');
+    }, { timeout: 5_000 });
+    await expect(readFile(normal.outputPath)).rejects.toMatchObject({ code: 'ENOENT' });
     await vi.waitFor(async () => expect((await view()).counts).toEqual({ completed: 2 }), { timeout: 25_000, interval: 100 });
-    expect(started.mock.calls.map(([frozen]) => frozen.candidate.project.id)).toEqual([urgent.projectId, first.projectId]);
+    expect(started.mock.calls.map(([frozen]) => frozen.candidate.project.id)).toEqual([first.projectId, urgent.projectId, first.projectId]);
     expect(await delivery.command({ kind: 'submit', batch: deliveryBatch })).toMatchObject({
       results: [{ jobId: normal.jobId, existing: true }, { jobId: promoted.jobId, existing: true }],
     });
@@ -165,7 +197,7 @@ it('exports two exact frozen local episodes in urgent order while a third keeps 
     expect(await takeover()).toEqual(pending);
     expect(await readFile(missingProjectFile)).toEqual(originalMissing);
     expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(originalJournal);
-    expect(started).toHaveBeenCalledTimes(2);
+    expect(started).toHaveBeenCalledTimes(3);
   } finally {
     queue?.close();
     await rm(folder, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });

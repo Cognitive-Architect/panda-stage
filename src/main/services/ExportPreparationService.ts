@@ -546,7 +546,8 @@ export class ExportPreparationService {
     { audioBus, mutedRoles }: { audioBus?: SeriesAudioBus; mutedRoles?: ExportPreparationCandidate['mutedRoles'] } = {},
   ): Promise<ExportPreparationResponse> {
     const audioOnly = audioBus !== undefined;
-    const startedAt = process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1' ? performance.now() : null;
+    const startedAt = performance.now();
+    const submittedAt = this.now().toISOString();
     const request = ExportPreparationRequestSchema.parse(
       rawRequest,
     ) as ExportPreparationRequest;
@@ -722,8 +723,9 @@ export class ExportPreparationService {
       const editorialRange = requestedScope?.kind === 'range' && this.options.preserveEditorialRangeForObservation;
       const project = actor?.project ?? presentation?.project ?? projection?.project ?? (requestedScope?.kind === 'sequence'
         ? editorialView(sourceProject, requestedScope.sequenceId)
-        : requestedScope?.kind === 'shot' || (selection.pngSequence && !editorialRange) ? editorialView(sourceProject) : sourceProject);
-      if (selection.pngSequence && requestedScope?.kind === 'sequence') throw new Error('请先选择视频格式以导出作品序列。');
+        : requestedScope?.kind === 'shot' || (selection.pngSequence && !requestedScope) ? editorialView(sourceProject) : sourceProject);
+      if (selection.pngSequence && (requestedScope?.kind === 'sequence' || project.activeEditorialSequenceId) &&
+          (selection.pngSequence.spriteSheet || selection.pngSequence.layerId)) throw new Error('图集和对象序列请选择单个源镜头。');
       const pngSequence = selection.pngSequence && projection
         ? { ...selection.pngSequence, shotId: projection.shotId, layerId: undefined, range: undefined }
         : selection.pngSequence;
@@ -745,6 +747,14 @@ export class ExportPreparationService {
         await this.options.validateVideoOutput?.(selection.videoFormat ?? 'mp4', output);
         this.throwIfCancelled(active);
       }
+      if (pngSequence && request.scope && !projection && !this.options.preserveEditorialRangeForObservation) {
+        // Explicit scope is authoritative; do not silently ignore a conflicting
+        // legacy shot/range or let a multi-shot scope become a sprite atlas.
+        if (pngSequence.spriteSheet && request.scope.kind !== 'shot')
+          throw new Error('图集请选择单个源镜头。');
+        if (pngSequence.range || pngSequence.shotId !== scope?.shots[0]?.id)
+          throw new Error('图片序列的镜头或旧时间段与指定导出范围冲突。');
+      }
       const sequence = pngSequence ? planPngSequenceFrames(project, pngSequence, requestedScope, renderSettings.fps) : undefined;
       const selectedShots = scope?.shots ?? sequence?.shots ?? project.shots;
       const visibleAudioShots = new Set(selectedShots.map(shot => shot.id));
@@ -765,7 +775,7 @@ export class ExportPreparationService {
         const support = inspectEditorialRangeSupport(project, startFrame, endFrame);
         return support.blockedRanges.length ? formatEditorialSupportMessage(support) : undefined;
       };
-      if (editorialRange && selection.pngSequence && media.some(({ asset }) => asset.kind === 'video')) {
+      if ((editorialRange || project.activeEditorialSequenceId) && selection.pngSequence && media.some(({ asset }) => asset.kind === 'video')) {
         const summary = editorialSupportForScope();
         return this.block(request.attemptId, [{ code: 'UNSUPPORTED_IN_CURRENT_EXPORT_SLICE', location: '作品跨切对照',
           problem: summary?.problem ?? '当前选段包含嵌入视频；跨切对照尚不能按独立出镜核验视频供帧。',
@@ -888,6 +898,7 @@ export class ExportPreparationService {
         return this.block(request.attemptId, issues, diagnosticDetails.join('\n'), preflight);
       }
 
+      const freezeStartedAt = performance.now();
       await this.fileStore.create(snapshotId);
       snapshotDirectoryCreated = true;
       const mediaManifest: ExportPreparationMediaManifestEntry[] = [];
@@ -1016,6 +1027,8 @@ export class ExportPreparationService {
         dirtyAtCapture: request.dirty,
         ...(pngSequence ? { pngSequence: pngSequence } : {}),
         capturedAt: this.now().toISOString(),
+        preparationTiming: { submittedAt, preflightMs: Math.round(freezeStartedAt - startedAt),
+          freezeMs: Math.round(performance.now() - freezeStartedAt) },
         project,
         ...(requestedScope ? { scope: requestedScope } : {}),
         ...(presentation ? { presentationId: presentation.profile.id } : {}),
@@ -1052,7 +1065,7 @@ export class ExportPreparationService {
       });
       this.scheduleCandidateExpiry(snapshotId);
       await this.pruneCandidateLimit();
-      if (startedAt !== null) console.info('PANDA_STAGE_O1_FREEZE ' + JSON.stringify({
+      if (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1') console.info('PANDA_STAGE_O1_FREEZE ' + JSON.stringify({
         attemptId: request.attemptId, snapshotId, mediaCount: mediaManifest.length,
         frozenBytes: candidate.totalMediaBytes, elapsedMs: Math.round(performance.now() - startedAt),
       }));

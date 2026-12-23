@@ -1,4 +1,6 @@
 import { formatProjectSaveFeedback, saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
+import { ProjectSchema } from '../../src/domain/models/project';
+import { applyDesktopLayerKeyframe } from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { EventEmitter } from 'node:events';
@@ -408,10 +410,17 @@ it('finds the exact confirmed rehearsal after the client drops and distinguishes
   };
   try {
     const { project } = await projects.create(root, { name: '确认回访' });
-    const authored = new ShotService().create(project, { name: '原镜头', durationMs: 1000 });
+    const shotProject = new ShotService().create(project, { name: '原镜头', durationMs: 1000 });
+    const shotId = shotProject.shots[0]!.id;
+    const control = new LayerService().createControl(shotProject, shotId);
+    const sequenceId = randomUUID(), firstOccurrence = randomUUID(), secondOccurrence = randomUUID();
+    const key = (value: number) => ({ name: 'layer.keyframe' as const, shotId, layerId: control.layer.id,
+      edit: { kind: 'upsert' as const, timeMs: 500, values: { 'transform.offsetX': value } } });
+    const authored = ProjectSchema.parse({ ...applyDesktopLayerKeyframe(control.project, key(10)).project,
+      activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复出镜',
+        occurrences: [firstOccurrence, secondOccurrence].map(id => ({ id, shotId, sourceInMs: 0, sourceOutMs: 1000 })) }] });
     await projects.save(root, authored);
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
-    const shotId = authored.shots[0]!.id;
     const startup = await start();
     const { descriptor } = startup;
     let run = startup.run;
@@ -419,7 +428,7 @@ it('finds the exact confirmed rehearsal after the client drops and distinguishes
     const before = await state();
     const rehearsal = (await run('rehearsal', { session: before.session, action: {
       kind: 'start', goal: '只改镜头名', shotIds: [shotId], expectedRevision: before.revision, variants: [
-        { label: '可恢复的选项', operations: [{ name: 'shot.rename', shotId, title: '新镜头' }] },
+        { label: '可恢复的选项', operations: [{ name: 'shot.rename', shotId, title: '新镜头' }, key(40)] },
       ],
     } })).data;
     const selection = { setId: rehearsal.setId, candidateId: rehearsal.candidates[0].id,
@@ -436,6 +445,8 @@ it('finds the exact confirmed rehearsal after the client drops and distinguishes
         protocol, credential, command: { name: 'rehearsal', session: before.session, action: {
           kind: 'confirm', setId: selection.setId, candidateId: selection.candidateId, expectedRevision: before.revision,
           directorNote: '只选这版的镜头名',
+          reviewOccurrence: { shotId, sequenceId, occurrenceId: secondOccurrence },
+          observeAfter: { shotId, jobId: randomUUID(), samples: { kind: 'frames', frameIndexes: [99999] } },
         } },
       }) + '\n'));
     });
@@ -471,6 +482,11 @@ it('finds the exact confirmed rehearsal after the client drops and distinguishes
     const reopened = await state();
     expect(reopened.session.sessionId).not.toBe(before.session.sessionId);
     expect(await lookup()).toMatchObject({ status: 'recorded', matches: [{ reviewId, savedTargets: 'match' }] });
+    const detail = (await run('director.review', { session: reopened.session, expectedRevision: reopened.revision,
+      action: { kind: 'detail', reviewId } })).data;
+    expect(detail.locators).toContainEqual(expect.objectContaining({ reviewLocations: [
+      expect.objectContaining({ occurrenceId: secondOccurrence, sequenceId, frame: 36 }),
+    ] }));
     expect(confirmations).toBe(1);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 

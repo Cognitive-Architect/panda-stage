@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -140,11 +140,33 @@ it('reuses only exact flat Shot or edited-motion frames and rejects a changed re
       expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[0].frames[index].path));
     }
 
+    const lostIndex = motionFrames.findIndex((frame, i) => frame.path === held.candidates[0].frames[i].path);
+    expect(lostIndex).toBeGreaterThanOrEqual(0);
+    await unlink(motionFrames[lostIndex]!.path);
+    const priorAfterLoss = await completed(motionId);
+    expect(priorAfterLoss.candidates[0].missing).toEqual([{ startFrame: lostIndex, endFrame: lostIndex }]);
+    const retryId = randomUUID();
+    pendingJobs.add(retryId);
+    const beforeRetry = renders;
+    await expect(run('rehearsal', { ...source, action: { ...motionAction, jobId: randomUUID(),
+      continuous: { ...motionAction.continuous, endFrame: 22, reuseOf: undefined, retryOf: motionId } } })).rejects.toThrow(/不一致/);
+    await run('rehearsal', { ...source, action: { ...motionAction, jobId: retryId,
+      continuous: { ...motionAction.continuous, reuseOf: undefined, retryOf: motionId } } });
+    const repaired = await completed(retryId);
+    expect(repaired).toMatchObject({ status: 'completed', flatMotionReuse: { status: 'verified' },
+      candidates: [{ completedFrames: 24, reusedFrames: 23 }] });
+    expect(renders - beforeRetry).toBe(1);
+    for (const [i, frame] of repaired.candidates[0].frames.entries()) {
+      expect(await readFile(frame.path)).toEqual(await readFile(freshMotion.candidates[0].frames[i].path));
+      if (i !== lostIndex) expect(frame.path).toBe(motionFrames[i]!.path);
+    }
+
     const changedMotionRouteId = randomUUID();
     pendingJobs.add(changedMotionRouteId);
     visualEpoch = 'fixture-packaged-route-after-motion';
     const beforeChangedMotionRoute = renders;
-    await run('rehearsal', { ...source, action: { ...motionAction, jobId: changedMotionRouteId } });
+    await run('rehearsal', { ...source, action: { ...motionAction, jobId: changedMotionRouteId,
+      continuous: { ...motionAction.continuous, reuseOf: undefined, retryOf: retryId } } });
     const changedMotionRoute = await completed(changedMotionRouteId);
     expect(changedMotionRoute).toMatchObject({ status: 'completed',
       flatMotionReuse: { status: 'fresh', reason: 'renderer-epoch-not-verified' } });

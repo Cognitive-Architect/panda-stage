@@ -1,10 +1,15 @@
+import { isNarratorDialogue } from '../models/dialogue';
+import { editorialSubtitles } from './EditorialPresentationService';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { assertShotEditable } from '../models/shotFinal';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../timeline/frame-grid';
 import { shotTakeOverrides } from './RehearsalChanges';
 import { occurrenceId } from '../composition-audio-occurrences';
 import { effectDriverTime } from '../models/effectCue';
-import { EditorialRevealSchema, type EditorialReveal, type RevealPoint } from '../models/editorialReveal';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema, type EditorialReveal, type RevealPoint } from '../models/editorialReveal';
 import type { Project } from '../models/project';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { gainEnvelopeAt, resolveEditorialAudioMix, type EditorialMixClip } from '../selectors/editorialMix';
@@ -13,7 +18,7 @@ import { mapProjectTime } from '../selectors/projectTime';
 import { saveEditorialSequence } from './EditorialSequenceService';
 
 export type RevealLocation = { atMs: number; shotId: string; occurrenceId: string; sourceTimeMs: number };
-type Resolution = { status: 'located'; location: RevealLocation; basis: 'authored-source' | 'scheduled-audio' } |
+type Resolution = { status: 'located'; location: RevealLocation; basis: 'authored-source' | 'scheduled-audio' | 'scheduled-subtitle' } |
   { status: 'unresolved'; reason: string };
 
 function scope(project: Project, sequenceId: string) {
@@ -45,9 +50,9 @@ export function revealPlayPosition(view: Project, atMs: number): RevealLocation 
 
 function resolvePoint(view: Project, clock: ReturnType<typeof editorialClock>, point: RevealPoint, audio?: ReturnType<typeof resolveEditorialAudioMix>): Resolution {
   const missing = (reason: string): Resolution => ({ status: 'unresolved', reason });
-  const span = point.kind === 'mix-audio' ? undefined : clock.spans.find(row => row.occurrence?.id === point.occurrenceId &&
+  const span = point.kind === 'mix-audio' || point.kind === 'sequence-subtitle' ? undefined : clock.spans.find(row => row.occurrence?.id === point.occurrenceId &&
     row.occurrence.shotId === point.shotId && !row.occurrence.exchange?.gap);
-  if (point.kind !== 'mix-audio' && !span) return missing('原镜头引用已移除、换绑或为占位。');
+  if (point.kind !== 'mix-audio' && point.kind !== 'sequence-subtitle' && !span) return missing('原镜头引用已移除、换绑或为占位。');
   if (point.kind === 'audio' || point.kind === 'mix-audio') {
     const asset = point.kind === 'audio' ? span?.shot.audioClips.find(row => row.id === point.clipId)?.assetId :
       editorialSequence(view)?.audioMix?.clips?.find(row => row.id === point.clipId)?.assetId;
@@ -59,6 +64,29 @@ function resolvePoint(view: Project, clock: ReturnType<typeof editorialClock>, p
     if (!location || !view.assets.some(row => row.id === asset && row.kind === 'audio'))
       return missing('无可核对的作品音频调度（可能被修剪、静音或替换）。');
     return { status: 'located', location, basis: 'scheduled-audio' };
+  }
+  if (point.kind === 'dialogue') {
+    const line = span!.shot.dialogues.find(row => row.id === point.dialogueId);
+    if (!line || isNarratorDialogue(line) !== (point.channel === 'narration')) return missing('指定对白／旁白已缺失或类型改变。');
+    const ids = line.voiceSplice?.clips.map(row => row.id) ?? (line.audioClipId ? [line.audioClipId] : []);
+    const nativeIds = new Map(ids.filter(id => !span!.shot.dialogues.some(other => other.id !== line.id &&
+      (other.audioClipId === id || other.voiceSplice?.clips.some(row => row.id === id)))).flatMap(id => { const clip = span!.shot.audioClips.find(row => row.id === id && row.role === 'dialogue');
+      return clip ? [[occurrenceId(point.occurrenceId, [], id), clip.assetId] as const] : []; }));
+    const atMs = audio?.clips.filter(clip => nativeIds.get(clip.mixSourceClipId ?? clip.id) === clip.assetId && clip.role === 'dialogue' &&
+      view.assets.some(asset => asset.id === clip.assetId && asset.kind === 'audio'))
+      .flatMap(clip => { const time = audibleStart(clip); return time === undefined ? [] : [time]; }).sort((a, b) => a - b)[0];
+    const location = atMs === undefined ? undefined : revealPlayPosition(view, atMs);
+    return location ? { status: 'located', location, basis: 'scheduled-audio' } : missing('指定录音没有可核对的作品音频调度。');
+  }
+  if (point.kind === 'subtitle' || point.kind === 'sequence-subtitle') {
+    const sequence = editorialSequence(view)!;
+    if (point.kind === 'subtitle' && (sequence.subtitleCues !== undefined || !span!.shot.dialogues.some(row => row.id === point.dialogueId)))
+      return missing('原对白字幕已缺失或被独立作品字幕替代。');
+    if (point.kind === 'sequence-subtitle' && sequence.subtitleCues === undefined) return missing('独立作品字幕已缺失。');
+    const id = point.kind === 'subtitle' ? occurrenceId(point.occurrenceId, [], point.dialogueId) : point.cueId;
+    const cue = editorialSubtitles(view, sequence.id).find(row => row.id === id);
+    const location = cue && revealPlayPosition(view, cue.startMs);
+    return location ? { status: 'located', location, basis: 'scheduled-subtitle' } : missing('所选字幕没有可核对的作品调度。');
   }
   const sourceTimeMs = point.kind === 'frame' ? point.sourceTimeMs : effectDriverTime(span!.shot, point.driver);
   if (sourceTimeMs === undefined || sourceTimeMs < span!.sourceInMs || sourceTimeMs >= span!.sourceOutMs)
@@ -83,11 +111,19 @@ export function inspectEditorialReveal(project: Project, sequenceId: string, clu
   const audio = resolveEditorialAudioMix(view);
   const resolve = (point: RevealPoint) => resolvePoint(view, clock, point, audio);
   const target = revealPlayPosition(view, clue.audienceTargetMs);
+  const source = project.genesisScriptSources?.find(row => row.id === clue.sourceClue?.sourceId);
+  const authored = source?.adaptation?.clues.find(row => row.key === clue.sourceClue?.clueKey);
   const evidence = clue.evidence.map(row => {
-    const resolution = resolve(row.at);
+    const at = row.at;
+    const validSound = row.channel !== 'sound' || (at.kind === 'audio' ? clock.spans.find(span => span.occurrence?.id === at.occurrenceId && span.shot.id === at.shotId)?.shot.audioClips.find(clip => clip.id === at.clipId)?.role === 'sfx' :
+      at.kind === 'mix-audio' && sequence.audioMix?.clips?.find(clip => clip.id === at.clipId)?.bus === 'effects');
+    const resolution: Resolution = validSound ? resolve(at) : { status: 'unresolved', reason: '所选来源不是独立音效，请重新标记。' };
     const early = resolution.status === 'located' && !!target && resolution.location.atMs < target.atMs;
-    return { ...row, resolution, disposition: row.disposition,
-      finding: early ? row.disposition === 'intentional-early' ? 'intentional-early' as const : 'possible-spoiler' as const : 'not-flagged' as const };
+    const channel = row.at.kind === 'dialogue' ? row.at.channel : row.at.kind === 'subtitle' || row.at.kind === 'sequence-subtitle' ? 'subtitle' as const :
+      row.channel ?? null;
+    return { ...row, channel, resolution, disposition: row.disposition,
+      finding: early ? row.disposition === 'intentional-early' ? 'intentional-early' as const : 'possible-spoiler' as const :
+        resolution.status === 'unresolved' || !target ? 'unknown' as const : 'not-flagged' as const };
   });
   const earliest = evidence.flatMap(row => row.finding === 'possible-spoiler' && row.resolution.status === 'located'
     ? [{ id: row.id, note: row.note, basis: row.resolution.basis, ...row.resolution.location }] : [])
@@ -102,7 +138,14 @@ export function inspectEditorialReveal(project: Project, sequenceId: string, clu
       relation === 0 ? 'simultaneous' : relation > 0 ? 'audience-later' : 'audience-earlier' };
   });
   const reactions = clue.reactions.map(row => ({ ...row, resolution: resolve(row.at) }));
-  return { clue, target, happens: resolve(clue.happens), evidence, earliest, knowledge, reactions,
+  const channels = (['picture', 'dialogue', 'narration', 'subtitle', 'sound'] as const).map(channel => {
+    const marked = evidence.filter(row => row.channel === channel);
+    const located = marked.filter(row => row.resolution.status === 'located');
+    return { channel, status: !located.length ? 'unknown' as const : located.length === marked.length ? 'located' as const : 'partial' as const, evidence: marked };
+  });
+  return { clue, source: authored && source?.adaptation ? { sourceId: source.id, workId: source.adaptation.workId, title: source.adaptation.title, version: source.adaptation.version, clue: authored,
+    excerpts: source.adaptation.excerpts.filter(row => source.adaptation!.claims.some(claim => authored.claimKeys.includes(claim.key) && claim.sourceKeys.includes(row.key))) } : null,
+    channels, target, happens: resolve(clue.happens), evidence, earliest, knowledge, reactions,
     coverage: 'only-authored-evidence' as const };
 }
 
@@ -111,6 +154,8 @@ export function saveEditorialReveal(project: Project, sequenceId: string, source
   const clue = EditorialRevealSchema.parse(source);
   if (!revealPlayPosition(view, clue.audienceTargetMs)) throw new Error('观众揭晓点必须落在作品内。');
   const old = sequence.reveals?.find(row => row.id === clue.id);
+  if (clue.sourceClue && !project.genesisScriptSources?.find(row => row.id === clue.sourceClue!.sourceId)?.adaptation?.clues.some(row => row.key === clue.sourceClue!.clueKey) &&
+      JSON.stringify(old?.sourceClue) !== JSON.stringify(clue.sourceClue)) throw new Error('找不到指定原著线索。');
   // Existing trimmed/deleted references stay visible as unresolved; never silently attach to another occurrence.
   const original = (point: RevealPoint) => old && [old.happens, ...old.knowledge.map(row => row.at),
     ...old.evidence.map(row => row.at), ...old.reactions.map(row => row.at)].some(row => JSON.stringify(row) === JSON.stringify(point));
@@ -170,6 +215,66 @@ export function moveEditorialRevealSound(project: Project, sequenceId: string, c
   if (newLocation.status !== 'located' || newLocation.location.atMs !== audienceTargetMs)
     throw new Error('目标音效不能在所选点进入正式混音；旧方案保留。');
   return { project: next, affected: inspectEditorialReveal(next, sequenceId, clueId).reactions };
+}
+
+/**
+ * Reuse only the scheduled order of two explicitly picked dedicated audio
+ * reveal cues from another sequence in this project, never its timing/media.
+ */
+export function planEditorialRevealOrder(project: Project, sequenceId: string, raw: unknown) {
+  const input = EditorialRevealOrderSelectionSchema.parse(raw);
+  if (input.sourceSequenceId === sequenceId) throw new Error('请选择当前工程的另一条来源作品序列。');
+  function dedicated(id: string, clueId: string) {
+    const report = inspectEditorialReveal(project, id, clueId);
+    const [evidence] = report.evidence;
+    if (report.evidence.length !== 1 || !evidence || evidence.disposition !== 'review' || evidence.channel !== 'sound' ||
+        evidence.at.kind !== 'mix-audio' || evidence.resolution.status !== 'located' ||
+        evidence.resolution.location.atMs !== report.target?.atMs)
+      throw new Error('仅支持有唯一明确作品音效依据且调度与计划一致的线索；不推断画面、对白或其他揭晓顺序。');
+    const clip = editorialSequence(project, id)!.audioMix?.clips?.find(row => row.id === (evidence.at.kind === 'mix-audio' ? evidence.at.clipId : ''));
+    if (!clip) throw new Error('独立音效已缺失。');
+    // The existing native move checks shared evidence, fades, external tracks,
+    // the source range and actual mix scheduling even at an unchanged time.
+    moveEditorialRevealSound(project, id, clueId, clip.id, clip.startMs);
+    return { clue: report.clue, clip, atMs: evidence.resolution.location.atMs };
+  }
+  const mapped = input.mappings.map(row => ({ source: dedicated(input.sourceSequenceId, row.sourceClueId),
+    target: dedicated(sequenceId, row.targetClueId) })).sort((a, b) => a.source.atMs - b.source.atMs);
+  const [first, second] = mapped;
+  if (!first || !second || first.source.atMs === second.source.atMs || first.target.atMs === second.target.atMs ||
+      first.source.clip.id === second.source.clip.id || first.target.clip.id === second.target.clip.id)
+    throw new Error('两条线索必须有不同的独立音效及明确先后。');
+  const slots = mapped.map(row => row.target.atMs).sort((a,b) => a-b);
+  const rows = mapped.map((row, i) => ({ sourceClueId: row.source.clue.id, sourceName: row.source.clue.name, sourceTimeMs: row.source.atMs,
+    targetClueId: row.target.clue.id, targetName: row.target.clue.name, clipId: row.target.clip.id,
+    beforeMs: row.target.atMs, afterMs: slots[i]! }));
+  const changed = rows.some(row => row.beforeMs !== row.afterMs);
+  const targetMix = resolveEditorialAudioMix(editorialView(project, sequenceId))!;
+  const chosenIds = new Set(rows.map(row => row.clipId));
+  const untouched = (mix: typeof targetMix) => mix.clips.filter(clip => !chosenIds.has(clip.mixSourceClipId ?? clip.id))
+    .sort((a,b) => a.id.localeCompare(b.id));
+  let draft = project;
+  if (changed) {
+    for (const row of rows) draft = moveEditorialRevealSound(draft, sequenceId, row.targetClueId, row.clipId, row.afterMs).project;
+    const actual = resolveEditorialAudioMix(editorialView(draft, sequenceId))!;
+    if (stableReceiptJson(untouched(actual)) !== stableReceiptJson(untouched(targetMix)) ||
+        stableReceiptJson(actual.mutedNativeClipIds) !== stableReceiptJson(targetMix.mutedNativeClipIds))
+      throw new Error('换序会改变其他录音的正式混音，旧方案保留。');
+    for (const row of rows) {
+      const moved = actual.clips.find(clip => clip.id === row.clipId);
+      if (!moved || actual.clips.some(clip => clip.id !== row.clipId && clip.bus === 'effects' &&
+          clip.startMs < moved.endMs && moved.startMs < clip.endMs))
+        throw new Error('换序后的独立音效会与其他音效重叠，旧方案保留。');
+    }
+  }
+  const planDigest = bytesToHex(sha256(stableReceiptJson([project.id, sequenceId, input.sourceSequenceId, mapped, rows, targetMix])));
+  return { project: draft, changed, rows, planDigest, coverage: 'dedicated-scheduled-sound-order-only' as const };
+}
+
+export function applyEditorialRevealOrder(project: Project, sequenceId: string, raw: unknown, expectedPlanDigest: string) {
+  const plan = planEditorialRevealOrder(project, sequenceId, raw);
+  if (plan.planDigest !== expectedPlanDigest) throw new Error('来源、目标或调度已变化，请重新核对揭晓顺序。');
+  return plan;
 }
 
 /**

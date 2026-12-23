@@ -1,7 +1,9 @@
+import { characterThumbnailResourceKey, reconcileCharacterThumbnailEntries, visibleCharacterThumbnails, type CharacterThumbnailEntry } from './characterThumbnailResources';
 import type { CharacterAppearanceLaunch } from '../actions/actionWorkbench';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { writeCharacterDrop } from '../assets/AssetDropPayload';
 import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
+import { CharacterPlacementFields, defaultCharacterPlacementDraft, parseCharacterPlacementDraft } from './CharacterPlacementFields';
 import { CharacterAppearanceSwapDialog } from './CharacterAppearanceSwapDialog';
 import {
   assertCharacterAppearanceConfirmed, characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
@@ -46,7 +48,6 @@ import {
 import {
   thumbnailStateFromResponse,
   thumbnailStateAfterDecodeError,
-  type ThumbnailState,
 } from '../assets/AssetCard';
 import { CharacterEditor } from './CharacterEditor';
 import { CharacterActionLibrary } from './CharacterActionLibrary';
@@ -93,53 +94,7 @@ export type CharacterManagerPresentation = 'default' | 'landscape';
 
 const CHARACTER_BINDING_REMINDER_DURATION_MS = 5_500;
 
-export interface CharacterThumbnailEntry {
-  resourceKey: string;
-  state: ThumbnailState;
-}
-
-function characterThumbnailResourceKey(
-  projectId: string,
-  projectRoot: string,
-  asset: ImageAsset,
-): string {
-  return `${projectId}\u0000${projectRoot}\u0000${asset.id}\u0000${asset.sha256}`;
-}
-
-export function reconcileCharacterThumbnailEntries(
-  current: Readonly<Record<string, CharacterThumbnailEntry>>,
-  projectId: string,
-  projectRoot: string,
-  assets: readonly ImageAsset[],
-): Record<string, CharacterThumbnailEntry> {
-  const next: Record<string, CharacterThumbnailEntry> = {};
-  for (const asset of assets) {
-    const resourceKey = characterThumbnailResourceKey(projectId, projectRoot, asset);
-    const previous = current[asset.id];
-    next[asset.id] = previous?.resourceKey === resourceKey
-      ? previous
-      : { resourceKey, state: { status: 'loading' } };
-  }
-  return Object.keys(next).length === Object.keys(current).length &&
-    assets.every((asset) => next[asset.id] === current[asset.id])
-    ? current
-    : next;
-}
-
-export function visibleCharacterThumbnails(
-  entries: Readonly<Record<string, CharacterThumbnailEntry>>,
-  projectId: string,
-  projectRoot: string,
-  assets: readonly ImageAsset[],
-): Record<string, ThumbnailState> {
-  return Object.fromEntries(assets.map((asset) => {
-    const resourceKey = characterThumbnailResourceKey(projectId, projectRoot, asset);
-    const entry = entries[asset.id];
-    return [asset.id, entry?.resourceKey === resourceKey
-      ? entry.state
-      : { status: 'loading' as const }];
-  }));
-}
+export { reconcileCharacterThumbnailEntries, visibleCharacterThumbnails } from './characterThumbnailResources';
 
 export interface CharacterManagerProps {
   appearanceLaunch?: CharacterAppearanceLaunch;
@@ -529,9 +484,9 @@ export function CharacterManager({
   };
   const reportError = (error: unknown): void => setStatus(describeError(error));
 
-  const markThumbnailError = (assetId: string): void => {
+  const markThumbnailError = (assetId: string, attemptedDataUrl?: string): void => {
     if (svgThumbnails.assetIds.has(assetId)) {
-      svgThumbnails.onThumbnailError(assetId);
+      svgThumbnails.onThumbnailError(assetId, attemptedDataUrl);
       return;
     }
     if (!project || !snapshot) return;
@@ -540,9 +495,12 @@ export function CharacterManager({
     const resourceKey = characterThumbnailResourceKey(
       project.id, snapshot.projectRoot, asset,
     );
-    setThumbnailEntries((current) => current[assetId]?.resourceKey === resourceKey
-      ? { ...current, [assetId]: { resourceKey, state: thumbnailStateAfterDecodeError(current[assetId]!.state, asset.relativePath) } }
-      : current);
+    setThumbnailEntries((current) => {
+      const entry = current[assetId];
+      if (entry?.resourceKey !== resourceKey || (attemptedDataUrl !== undefined &&
+        (entry.state.status !== 'ready' || entry.state.dataUrl !== attemptedDataUrl))) return current;
+      return { ...current, [assetId]: { resourceKey, state: thumbnailStateAfterDecodeError(entry.state, asset.relativePath) } };
+    });
   };
 
   const mutate = (action: () => Project): Project | null => {
@@ -1336,6 +1294,26 @@ export function CharacterManager({
                 leaveAssembly: () => true,
                 reportStatus: setStatus,
               });
+            }}
+            onPlaceWithOptions={(characterId) => {
+              const expectedSnapshot = editorProjectStore.getSnapshot();
+              const expectedShotId = shotStore.getCurrentShotId();
+              const expectedProjectInstanceId = editorProjectStore.getProjectInstanceId();
+              const target = expectedSnapshot?.project.shots.find(shot => shot.id === expectedShotId);
+              const character = expectedSnapshot?.project.characters.find(row => row.id === characterId);
+              if (!expectedSnapshot || !target || !character) { setStatus('请先选择镜头和角色。'); return false; }
+              let draft = defaultCharacterPlacementDraft(expectedSnapshot.project, character);
+              void (async () => {
+                const confirmed = await requestConfirm({ title: `摆放 ${character.name}`, confirmLabel: '加入镜头',
+                  description: <CharacterPlacementFields initial={draft} shot={target} onChange={next => { draft = next; }} /> });
+                if (!confirmed) return;
+                try {
+                  placeCharacterInCurrentShot({ characterId, getCurrentCharacterId: () => characterId,
+                    defaultTransformPending: false, leaveAssembly: () => true, reportStatus: setStatus,
+                    expectedSnapshot, expectedShotId, expectedProjectInstanceId, placement: parseCharacterPlacementDraft(draft) });
+                } catch (error) { setStatus(describeError(error)); }
+              })();
+              return true;
             }}
             onRename={(characterId, name) => {
               try {

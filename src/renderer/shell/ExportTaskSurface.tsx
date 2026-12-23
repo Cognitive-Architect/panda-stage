@@ -12,7 +12,7 @@ import type { ProductionCheck } from '../../shared/export-production-check';
 import { Button, IconButton, PanelSurface } from '../ui';
 import type { ExportJobPhase, ExportJobUpdate } from '../../shared/export-types';
 import type { ExportPreparationCameraMode, PngSequenceOptions } from '../../shared/export-preparation-types';
-import { ExportRecoveryRanges, exportFrameRange, segmentRedrawLabels } from './ExportRecoveryRanges';
+import { ExportRecoveryRanges, ExportTimingDetails, RasterDecisionList, exportFrameRange, segmentRedrawLabels } from './ExportRecoveryRanges';
 import { shouldShowExportFrameProgress } from './exportTaskState';
 
 export type ExportTaskStatus =
@@ -37,6 +37,12 @@ export interface ExportTaskState {
   status: ExportTaskStatus;
   drawing?: ExportJobUpdate['drawing'];
   segmentRecoveryRanges?: ExportJobUpdate['segmentRecoveryRanges'];
+  segmentEvidence?: ExportJobUpdate['segmentEvidence'];
+  rasterDecisions?: ExportJobUpdate['rasterDecisions'];
+  captureWork?: ExportJobUpdate['captureWork'];
+  deliveryTiming?: ExportJobUpdate['deliveryTiming'];
+  frameWork?: ExportJobUpdate['frameWork'];
+  stageIntervals?: ExportJobUpdate['stageIntervals'];
   attemptId?: string;
   jobId?: string;
   snapshotId?: string;
@@ -296,7 +302,10 @@ export function ExportTaskSurface({
         ) : null}
 
         {report && <ProductionSummary report={report} />}
-        {isCompleted && !!task.segmentRecoveryRanges?.length && <ExportRecoveryRanges ranges={task.segmentRecoveryRanges} />}
+        {isCompleted && !!task.segmentRecoveryRanges?.length && <ExportRecoveryRanges ranges={task.segmentRecoveryRanges} evidence={task.segmentEvidence} />}
+        {isCompleted && task.rasterDecisions && <details className="export-task-message"><summary>画格复用与重绘原因</summary><RasterDecisionList decisions={task.rasterDecisions} /></details>}
+        {isCompleted && (task.captureWork || task.deliveryTiming || task.frameWork || task.stageIntervals) && <details className="export-task-message"><summary>本次出片耗时</summary>
+          <ExportTimingDetails captureWork={task.captureWork} deliveryTiming={task.deliveryTiming} frameWork={task.frameWork} intervals={task.stageIntervals} /></details>}
         {issues.length > 0 ? (
           <ul className="export-task-issues">
             {issues.map((issue, index) => (

@@ -9,6 +9,7 @@ import {
   type AnimationDefinition,
   type Project,
 } from '../../src/domain';
+import type { ThumbnailState } from '../../src/renderer/features/assets/AssetCard';
 import { CharacterAssetClaimPanel } from '../../src/renderer/features/characters/CharacterAssetClaimPanel';
 import { CharacterAssemblyWorkbench } from '../../src/renderer/features/characters/CharacterAssemblyWorkbench';
 import { CharacterFloatHost } from '../../src/renderer/features/characters/characterFloatHost';
@@ -362,6 +363,130 @@ describe('P6.1 #1606 & #1607: batch bind, mouth poses, talking animations, and u
     );
     expect(editorProjectStore.history.getSnapshot().nextUndoLabel).toBe('批量绑定角色素材');
     expect(editorProjectStore.history.getSnapshot().nextUndoLabel).not.toContain('认领');
+  });
+
+  it('waits for each selected image before committing batch binding and leaves healthy alternatives usable', () => {
+    editorProjectStore.open('F:/tmp/p6-claim-readiness', buildRichProject());
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const character = snapshot.project.characters.find((c) => c.id === IDS.singleChar)!;
+    const imageAssets = snapshot.project.assets.filter((a) => a.kind === 'image');
+    // Happy DOM fires data-URL load synchronously (even for invalid image bytes).
+    // Use opaque blob identities and control browser load/error at the DOM seam.
+    const ready: ThumbnailState = { status: 'ready', dataUrl: 'blob:claim-fixture-v1' };
+    const states: Record<string, ThumbnailState> = {
+      [IDS.assetBody]: { status: 'loading' },
+      [IDS.assetHead]: ready,
+      [IDS.assetMouth]: { status: 'missing', reason: 'error' },
+      [IDS.assetFaceA]: ready,
+    };
+    const onThumbnailError = (id: string) => {
+      states[id] = { status: 'missing', reason: 'error', failureLayer: 'renderer-decode' };
+      render();
+    };
+    const render = () => act(() => root.render(createElement(CharacterAssetClaimPanel, {
+      snapshot, character, imageAssets, thumbnails: { ...states }, onThumbnailError,
+    })));
+    const button = (label: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === label)!;
+    const pick = (index: number) => act(() => container.querySelector<HTMLButtonElement>(
+      `[aria-label="选择表情 ${index} 素材"]`,
+    )!.click());
+    const card = (id: string) => document.querySelector<HTMLButtonElement>(
+      `[data-testid="character-swap-candidate-image-${id}"]`,
+    )!;
+    const choose = () => document.querySelector<HTMLButtonElement>('[data-testid="character-swap-confirm"]')!;
+    const load = (id: string) => act(() => card(id).querySelector('img')!.dispatchEvent(new Event('load')));
+    const select = (id: string) => {
+      act(() => card(id).click());
+      expect(choose().disabled).toBe(false);
+      act(() => choose().click());
+    };
+
+    render();
+    act(() => button('批量绑定素材').click());
+    for (const [index, name] of ['开心', '惊讶', '微笑'].entries()) {
+      act(() => setInputValue(container.querySelector<HTMLInputElement>(`[aria-label="表情 ${index + 1} 名称"]`)!, name));
+    }
+    pick(1);
+    expect(card(IDS.assetBody).disabled).toBe(true);
+    expect(card(IDS.assetBody).textContent).toContain('加载');
+    expect(card(IDS.assetMouth).disabled).toBe(true);
+    expect(card(IDS.assetHead).disabled).toBe(true); // Main bytes are not successful browser decode.
+    expect(choose().disabled).toBe(true);
+    load(IDS.assetHead);
+    load(IDS.assetFaceA);
+    expect(card(IDS.assetHead).disabled).toBe(false);
+    // Loading completes while the picker remains open.
+    states[IDS.assetBody] = ready;
+    render();
+    expect(card(IDS.assetBody).disabled).toBe(true);
+    load(IDS.assetBody);
+    select(IDS.assetBody);
+    pick(2);
+    select(IDS.assetHead);
+    pick(3);
+    expect(card(IDS.assetMouth).disabled).toBe(true);
+    states[IDS.assetMouth] = ready;
+    render();
+    expect(card(IDS.assetMouth).disabled).toBe(true);
+    load(IDS.assetMouth);
+    select(IDS.assetMouth);
+    act(() => button('选择说话片段').click());
+    act(() => setInputValue(container.querySelector('select')!, IDS.animGeneral));
+    act(() => button('选用这段').click());
+    expect(button('应用').disabled).toBe(false);
+
+    // A selected image is reloaded: no stale ready result permits a write.
+    states[IDS.assetBody] = { status: 'loading' };
+    render();
+    expect(button('应用').disabled).toBe(true);
+    expect(container.textContent).toContain('请稍后确认');
+    act(() => button('应用').click());
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    pick(1);
+    expect(choose().disabled).toBe(true);
+    expect(card(IDS.assetHead).disabled).toBe(false);
+    states[IDS.assetBody] = ready;
+    render();
+    expect(button('应用').disabled).toBe(true);
+    load(IDS.assetBody);
+    act(() => document.querySelector<HTMLButtonElement>('[data-testid="character-swap-cancel"]')!.click());
+    expect(button('应用').disabled).toBe(false);
+
+    // No state yet and renderer decode failure also block already selected images.
+    delete states[IDS.assetBody];
+    render();
+    expect(button('应用').disabled).toBe(true);
+    states[IDS.assetBody] = ready;
+    render();
+    expect(button('应用').disabled).toBe(true);
+    const obsoleteImage = container.querySelector('img[alt="开心"]')!;
+    states[IDS.assetBody] = { status: 'ready', dataUrl: 'blob:claim-fixture-v2' };
+    render();
+    act(() => obsoleteImage.dispatchEvent(new Event('load')));
+    expect(button('应用').disabled).toBe(true);
+    act(() => obsoleteImage.dispatchEvent(new Event('error')));
+    expect(states[IDS.assetBody]?.status).toBe('ready');
+    act(() => container.querySelector('img[alt="开心"]')!.dispatchEvent(new Event('load')));
+    expect(button('应用').disabled).toBe(false);
+    act(() => obsoleteImage.dispatchEvent(new Event('error')));
+    expect(button('应用').disabled).toBe(false);
+    act(() => container.querySelector('img[alt="开心"]')!.dispatchEvent(new Event('error')));
+    expect(button('应用').disabled).toBe(true);
+    expect(container.textContent).toContain('请重新选择');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+
+    pick(1);
+    expect(card(IDS.assetBody).disabled).toBe(true);
+    expect(card(IDS.assetHead).disabled).toBe(false);
+    select(IDS.assetFaceA);
+    expect(button('应用').disabled).toBe(false);
+    act(() => button('应用').click());
+    const next = editorProjectStore.getSnapshot()!;
+    expect(next.project.characters.find((c) => c.id === IDS.singleChar)!.expressions).toHaveLength((character.expressions?.length ?? 0) + 3);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(snapshot.project.characters);
   });
 
   it('supports >5 custom mouth poses, 5 analyzer mappings, non-destructive mode switch, Enter/Esc rename, reference protection, and stale project guard', () => {

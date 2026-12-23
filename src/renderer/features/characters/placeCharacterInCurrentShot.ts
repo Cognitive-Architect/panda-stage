@@ -1,4 +1,5 @@
 import { adaptiveCharacterSourceAnchor, PROJECT_HEIGHT, PROJECT_WIDTH, type Point } from '../../../domain';
+import type { LayerPlacementOptions } from '../../../domain/services/LayerPlacementService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -15,6 +16,8 @@ export function placeCharacterInCurrentShot({
   dropPoint,
   expectedShotId,
   expectedProjectInstanceId,
+  expectedSnapshot,
+  placement,
 }: {
   characterId: string | null;
   getCurrentCharacterId: () => string | null;
@@ -24,11 +27,14 @@ export function placeCharacterInCurrentShot({
   dropPoint?: Point;
   expectedShotId?: string | null;
   expectedProjectInstanceId?: number | null;
+  expectedSnapshot?: EditorProjectSnapshot;
+  placement?: LayerPlacementOptions;
 }): boolean {
   const before = editorProjectStore.getSnapshot();
   const liveInstanceId = editorProjectStore.getProjectInstanceId();
   const shotId = shotStore.getCurrentShotId();
   if (
+    (expectedSnapshot !== undefined && before !== expectedSnapshot) ||
     (expectedProjectInstanceId !== undefined &&
       (expectedProjectInstanceId === null || liveInstanceId !== expectedProjectInstanceId)) ||
     (expectedShotId !== undefined &&
@@ -101,11 +107,13 @@ export function placeCharacterInCurrentShot({
     return false;
   }
   try {
-    const position = dropPoint ?? (live.character.mode === 'adaptive-parts'
+    const position = dropPoint ?? placement?.position ?? (live.character.mode === 'adaptive-parts'
       ? adaptiveCharacterSourceAnchor(live.snapshot.project, live.character)
       : { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 });
     let layer: ReturnType<typeof layerStore.createAdaptiveCharacter>;
-    if (live.character.mode === 'adaptive-parts') {
+    if (placement) {
+      layer = layerStore.placeCharacter(live.character.id, { ...placement, position });
+    } else if (live.character.mode === 'adaptive-parts') {
       layer = layerStore.createAdaptiveCharacter(live.character.id, position);
     } else {
       const liveCharacter = live.character;

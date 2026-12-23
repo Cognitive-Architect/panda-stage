@@ -29,7 +29,12 @@ it('keeps real local film and editable project verification separate for each fr
   }, { getCurrentProjectSnapshot: () => null });
   const exporter = { getJob: () => null, getActiveJobId: () => null, startFormalExport: vi.fn(),
     startPngSequenceExport: vi.fn(), interruptIdle: async () => undefined, cancelJob: () => false };
-  const queue = new ExportQueue(store, exporter);
+  let replaceAfterDecode: (() => Promise<void>) | undefined;
+  const queue = new ExportQueue(store, exporter, undefined, undefined, undefined, undefined, async (input, window) => {
+    const value = await tool.inspectDeliveryAudioWindow(input, window);
+    await replaceAfterDecode?.();
+    return value;
+  });
   const require = createRequire(import.meta.url);
   const paths = resolveMediaToolPaths({ isPackaged: false, resourcesPath: directory,
     resolvePackageJson: name => require.resolve(`${name}/package.json`) });
@@ -37,18 +42,18 @@ it('keeps real local film and editable project verification separate for each fr
   let liveDirty = false;
   try {
     const batchId = randomUUID();
-    const fixtures = await Promise.all((['rough-cut', 'master'] as const).map(async (kind, i) => {
+    const fixtures = await Promise.all((['rough-cut', 'master', 'master'] as const).map(async (kind, i) => {
       const document = await projects.createAt(directory, '第 ' + (i + 1) + ' 集', { name: '同名分集' });
       const root = await realpath(document.projectRoot);
       const saved = await projects.save(root, new ShotService().create(document.project, { name: '可编辑镜头', durationMs: 1000 }));
       const projectFile = path.join(root, 'project.json');
       const outputPath = path.join(directory, 'Episode ' + i + '.mp4');
       await exec(paths.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=64x36:r=24',
-        '-f', 'lavfi', '-i', 'sine=frequency=420:sample_rate=48000', '-t', '0.25',
+        '-f', 'lavfi', '-i', 'sine=frequency=420:sample_rate=48000' + (i === 2 ? ':duration=0.8' : ''), '-t', '2', ...(kind === 'rough-cut' ? ['-af', "volume=0:enable='gte(t,0.8)'"] : []),
         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ac', '2', outputPath]);
       await exec(paths.ffmpegPath, ['-v', 'error', '-xerror', '-i', outputPath, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-']);
       const probe = await tool.probeVideo(outputPath);
-      expect(probe).toMatchObject({ width: 64, height: 36, frameCount: 6, hasAudio: true, audioChannels: 2 });
+      expect(probe).toMatchObject({ width: 64, height: 36, frameCount: 48, hasAudio: true, audioChannels: 2 });
       const now = new Date().toISOString();
       const row: QueueItem = {
         jobId: randomUUID(), signature: 'a'.repeat(64), projectId: saved.project.id, projectName: saved.project.name,
@@ -68,11 +73,22 @@ it('keeps real local film and editable project verification separate for each fr
     const service = new SeriesDeliveryService(projects, queue, () => liveDirty);
     const inspect = async (row: QueueItem) => SeriesDeliveryResponseSchema.parse({ ok: true,
       value: await service.command({ kind: 'inspect-artifact', jobId: row.jobId }) });
-    const [draft, master] = fixtures as [typeof fixtures[number], typeof fixtures[number]];
+    const [draft, master, uncovered] = fixtures as [typeof fixtures[number], typeof fixtures[number], typeof fixtures[number]];
     expect(await inspect(draft.row)).toMatchObject({ ok: true, value: { verification: 'verified', handback: {
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: false }, disposition: 'rough-cut',
       file: 'original-verified', audioTrack: 'recorded-present', listening: 'unverified', unresolvedAnchors: 'not-certified',
     } } });
+    const inspectWindow = async (row: QueueItem, startMs: number, endMs: number) => SeriesDeliveryResponseSchema.parse({ ok: true,
+      value: await service.command({ kind: 'inspect-artifact', jobId: row.jobId, audioWindow: { startMs, endMs } }) });
+    expect(await inspectWindow(draft.row, 0, 500)).toMatchObject({ value: { verification: 'verified',
+      audioWindow: { status: 'signal', sampleRate: 48000, sampleCount: 24000, startMs: 0, endMs: 500 }, handback: { listening: 'unverified' } } });
+    expect(await inspectWindow(draft.row, 1000, 2000)).toMatchObject({ value: { verification: 'verified',
+      audioWindow: { status: 'below-threshold', sampleCount: 48000, startMs: 1000, endMs: 2000 } } });
+    expect(await inspectWindow(master.row, 1000, 2000)).toMatchObject({ value: { verification: 'verified',
+      audioWindow: { status: 'signal', sampleCount: 48000 } } });
+    expect(await inspectWindow(uncovered.row, 1000, 2000)).toMatchObject({ value: { verification: 'verified',
+      audioWindow: { status: 'unknown', reason: 'incomplete-coverage' } } });
+    expect(await inspectWindow(master.row, 1900, 2100)).toMatchObject({ value: { audioWindow: { status: 'unknown', reason: 'outside-output' } } });
     liveDirty = true;
     expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
       savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master',
@@ -103,9 +119,19 @@ it('keeps real local film and editable project verification separate for each fr
     expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
       savedProject: { status: 'wrong-project' }, file: 'original-verified',
     } } });
+    replaceAfterDecode = async () => {
+      await rename(master.outputPath, master.outputPath + '.retained');
+      await writeFile(master.outputPath, beforeFilm);
+    };
+    expect(await inspectWindow(master.row, 1000, 2000)).toMatchObject({ value: { verification: 'changed-or-unavailable',
+      audioWindow: { status: 'unknown', reason: 'not-verified' } } });
+    expect(await readFile(master.outputPath + '.retained')).not.toEqual(beforeFilm);
+    replaceAfterDecode = undefined;
+    expect(await inspectWindow(master.row, 1000, 2000)).toMatchObject({ value: { verification: 'changed-or-unavailable',
+      audioWindow: { status: 'unknown', reason: 'not-verified' } } });
     expect(exporter.startFormalExport).not.toHaveBeenCalled();
   } finally {
     queue.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 });
   }
-}, 15000);
+}, 30000);

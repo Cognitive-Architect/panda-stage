@@ -5,8 +5,8 @@ export const ComicPerfCueSchema = z.strictObject({
   cue: z.strictObject({ dialogueId: IdSchema, token: z.string().trim().min(1).max(64),
     offsetFrames: z.int().min(0).max(1440), durationFrames: z.int().min(1).max(1440) }).optional(),
   target: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('expression'), layerId: IdSchema, expressionId: IdSchema }),
-    z.strictObject({ kind: z.literal('visibility'), layerId: IdSchema, visible: z.boolean() }),
+    z.strictObject({ kind: z.literal('expression'), layerId: IdSchema, expressionId: IdSchema, mouth: z.enum(['keep', 'freeze-rest']).optional() }),
+    z.strictObject({ kind: z.literal('visibility'), layerId: IdSchema, visible: z.boolean(), scope: z.enum(['eyes', 'style', 'prop', 'spirit']).optional() }),
   ]).optional(),
   omitReactionEventId: IdSchema.optional(),
   linePresentation: z.strictObject({ dialogueId: IdSchema, subtitleHidden: z.boolean().optional(),

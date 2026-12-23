@@ -903,3 +903,156 @@ it('recovers the original saved director receipt if the final unit checkpoint wa
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie after the enclosing production settlement was lost without rerunning the export (%s)', async scenario => {
+  const { readFile, realpath } = await import('node:fs/promises');
+  const { vi } = await import('vitest');
+  const { ExportPreparationService } = await import('../../src/main/services/ExportPreparationService');
+  const { ExportService } = await import('../../src/main/services/ExportService');
+  const { FileSystemService } = await import('../../src/main/services/FileSystemService');
+  const { FFmpegAdapter } = await import('../../src/main/services/FFmpegAdapter');
+  const { encodeRgbaPng } = await import('../../src/main/services/sprite-sheet-atlas');
+  const durableFiles = await import('../../src/main/services/fla-commit-primitives');
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-production-export-loss-'));
+  const projects = new ProjectService();
+  let wire: Awaited<ReturnType<typeof openRecoveryWire>> | undefined;
+  let preparation: InstanceType<typeof ExportPreparationService> | undefined;
+  const originalWrite = durableFiles.writeDurableJsonFile;
+  try {
+    const doc = await projects.create(path.join(dir, 'native.pandastage'), { name: '原片' });
+    const png = Uint8Array.from(encodeRgbaPng({ width: 16, height: 16, data: Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : 75) }));
+    const fixture = buildProject();
+    const original = { ...fixture, id: doc.project.id, characters: [], voiceProfiles: [],
+      assets: [{ ...fixture.assets[0]!, relativePath: 'assets/bg.png', width: 16, height: 16,
+        sha256: createHash('sha256').update(png).digest('hex') }],
+      shots: [{ ...fixture.shots[0]!, durationMs: 500, layers: [fixture.shots[0]!.layers[0]!] }] };
+    await writeFile(path.join(doc.projectRoot, 'assets', 'bg.png'), png);
+    await projects.save(doc.projectRoot, original);
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    const tracked = (root: string) => root === doc.projectRoot
+      ? { ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+    preparation = new ExportPreparationService({ getCurrentProjectSnapshot: tracked });
+    const adapter = new FFmpegAdapter({ ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ??
+      (process.platform === 'win32' ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+      ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ??
+      (process.platform === 'win32' ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe') });
+    const exporter = new ExportService({
+      loadProbe: async () => { throw Error('Expected formal renderer'); },
+      loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+      renderFrame: async request => ({ ...request, width: 16, height: 16, pngBytes: png }),
+      cancelJob: () => false,
+    }, new FileSystemService(path.join(dir, 'export-work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    }), adapter);
+    const started = vi.spyOn(exporter, 'startFormalExport');
+    const makeJobs = () => createDesktopExportJobs(preparation!, exporter, async (request, onMedia) => {
+      const input = await preparation!.acquireCandidateForExport(request.snapshotId);
+      const handle = exporter.startFormalExport(input, () => preparation!.assertOutputTargetUnchanged(request.snapshotId));
+      void handle.completion.then(async result => { onMedia(result.probe); await preparation!.finalizeCandidateExport(request.snapshotId); });
+      return { jobId: handle.jobId, status: 'running' };
+    }, tracked, projects);
+    const operationId = randomUUID(), outputPath = path.join(dir, 'film.mp4');
+    const exportUnit = { id: 'movie', exportMedia: { outputPath, target: { format: 'mp4', scope: { kind: 'project' },
+      output: { width: 16, height: 16, fps: 24, fit: 'fit', quality: 'standard', audio: false, transparent: false } } } };
+    // Let the native proof be written, then fail just the enclosing final
+    // settlement. Reopening must use the original job rather than rerunning it.
+    let prevented = false;
+    const drop = vi.spyOn(durableFiles, 'writeDurableJsonFile').mockImplementation(async (value, options) => {
+      const journal = value as { operationId?: string; units?: Array<{ id: string; state: string; proof?: { kind: string } }> };
+      if (journal.operationId === operationId && journal.units?.some(unit => unit.id === 'movie' &&
+          unit.state === 'settled' && unit.proof?.kind === 'export')) {
+        prevented = true;
+        throw new Error('Lost enclosing production receipt');
+      }
+      return originalWrite(value, options);
+    });
+    wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });
+    const journal = createProductionRecoveryStore(dir);
+    const identity = () => ({ operationId, session: wire!.session() });
+    await wire.run('production.submit', { ...identity(), durable: true, expectedRevision: 0, script: { units: [exportUnit] } });
+    await expect.poll(() => prevented, { timeout: 10000 }).toBe(true);
+    const durable = (await journal.read(operationId))!;
+    expect(durable.units[0]).toMatchObject({ state: 'in-flight', original: { jobId: expect.any(String) },
+      exportDispatch: { revision: 0, sourceDigest: expect.any(String) },
+      proof: { kind: 'export', nativeJobId: expect.any(String), file: expect.any(String), sourceDigest: expect.any(String) } });
+    const originalProof = durable.units[0]?.proof;
+    if (originalProof?.kind !== 'export') throw Error('Missing original export proof.');
+    expect(await realpath(originalProof.file)).toBe(await realpath(outputPath));
+    const bytes = await readFile(outputPath);
+    expect(await adapter.probeVideo(outputPath)).toMatchObject({ width: 16, height: 16, frameCount: 12, hasAudio: false });
+    drop.mockRestore();
+    if (scenario === 'result-chunks') {
+      const { jobId, nativeJobId } = originalProof;
+      const reference = (await wire.run('job.status', { jobId })).data.resultRef;
+      expect(reference).toEqual({ jobId, nativeJobId, expectedRevision: 0, totalBytes: bytes.length, mimeType: 'video/mp4' });
+      const { totalBytes, mimeType, ...ref } = reference;
+      const request = { ...ref, session: wire.session(), byteLimit: 137 };
+      const first = (await wire.run('job.result.read', request)).data;
+      expect(first).toMatchObject({ byteOffset: 0, byteCount: 137, totalBytes, mimeType, nextOffset: 137 });
+      expect(first).not.toHaveProperty('outputPath');
+      expect(Buffer.from(first.chunkBase64, 'base64')).toEqual(bytes.subarray(0, 137));
+      // Each request uses a new connection; this explicitly starts another
+      // authenticated client after the first segment has already arrived.
+      const reconnected = await desktopAutomationSocket(wire.descriptor);
+      const middle = (await reconnected('job.result.read', { ...request, byteOffset: 137 })).data;
+      const chunks = [first, middle];
+      while (chunks.at(-1)!.nextOffset !== null) {
+        chunks.push((await reconnected('job.result.read', { ...request, byteOffset: chunks.at(-1)!.nextOffset })).data);
+      }
+      expect(Buffer.concat(chunks.map(chunk => Buffer.from(chunk.chunkBase64, 'base64')))).toEqual(bytes);
+      expect(chunks.at(-1)).toMatchObject({ nextOffset: null, totalBytes });
+      const rejected = async (params: object, code: string) => {
+        await expect(reconnected('job.result.read', params)).rejects.toMatchObject({
+          stdout: expect.stringContaining('"code":"' + code + '"'),
+        });
+      };
+      await rejected({ ...request, byteOffset: totalBytes }, 'INVALID_REQUEST');
+      await rejected({ ...request, byteLimit: 49_153 }, 'INVALID_REQUEST');
+      await rejected({ ...request, nativeJobId: randomUUID() }, 'NOT_FOUND');
+      await rejected({ ...request, jobId: randomUUID() }, 'NOT_FOUND');
+      expect((await wire.run('help', { command: 'job.result.read' })).data).toMatchObject({
+        name: 'job.result.read', category: 'read', examples: [{ parameters: { byteOffset: 0 } }],
+      });
+      await rejected({ ...request, outputPath: path.join(dir, 'other.mp4') }, 'INVALID_REQUEST');
+      await rejected({ ...request, expectedRevision: 1 }, 'REVISION_CONFLICT');
+      await writeFile(outputPath, Buffer.alloc(bytes.length, 17));
+      await rejected(request, 'NOT_FOUND');
+      // Simulate a different Project instance with the same project id and
+      // original bytes. Neither a stale nor newly rebound instance is valid.
+      editorProjectStore.clear();
+      editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+      await rejected(request, 'STALE_SESSION');
+      await rejected({ ...request, session: wire.session() }, 'STALE_SESSION');
+      expect(started).toHaveBeenCalledTimes(1);
+      return;
+    }
+    wire.close(); editorProjectStore.clear();
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ status: 'completed', eligible: [],
+      units: [{ id: 'movie', state: 'verified', exportEvidence: 'verified-file', output: { kind: 'export', jobId: durable.units[0]!.original!.jobId } }] });
+    // Cancellation after the late proof is a terminal plan choice, not a
+    // deletion or permission to repeat the native movie.
+    expect((await wire.run('production.cancel', identity())).data).toMatchObject({ status: 'cancelled', eligible: [] });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ status: 'cancelled', eligible: [],
+      units: [{ id: 'movie', state: 'verified', exportEvidence: 'verified-file' }] });
+    const current = (await projects.openReadOnly(doc.projectRoot)).project;
+    await projects.save(doc.projectRoot, { ...current, name: '人工修订' });
+    wire.close(); editorProjectStore.clear();
+    editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
+    wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ status: 'cancelled', eligible: [],
+      units: [{ id: 'movie', state: 'unknown', exportEvidence: 'historical-file' }] });
+    expect(await readFile(outputPath)).toEqual(bytes);
+    await writeFile(outputPath, 'replacement');
+    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ status: 'cancelled', eligible: [],
+      units: [{ id: 'movie', state: 'unknown', exportEvidence: 'file-unavailable' }] });
+    expect(started).toHaveBeenCalledTimes(1);
+  } finally {
+    wire?.close();
+    vi.restoreAllMocks();
+    editorProjectStore.clear();
+    await preparation?.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 35_000);

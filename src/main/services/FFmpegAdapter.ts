@@ -2,7 +2,8 @@ import type { ReferenceMediaRange } from '../../shared/asset-import-api';
 import { ExportAudioMixPlanSchema } from '../../shared/audio-mix-types';
 import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ReviewWork } from '../../shared/export-review';
-import { processDelivery } from './delivery-review';
+import { inspectDeliveryAudioWindow, processDelivery } from './delivery-review';
+import type { DeliveryAudioWindow } from '../../shared/series-delivery-api';
 import { availableParallelism, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
@@ -41,6 +42,7 @@ import {
 
 import { MAX_MOUTH_POSE_ANALYSIS_MS, MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
 import { MAX_EXPORT_SEGMENTS } from './export-cache-budget';
+import { MAX_VERIFIED_WEBM_SEGMENT_FRAMES } from '../../shared/export-production-check';
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
 const MAX_CAPTURED_OUTPUT_CHARS = 256_000;
@@ -1524,6 +1526,11 @@ export class FFmpegAdapter {
     };
   }
 
+  async inspectDeliveryAudioWindow(input: string, window: DeliveryAudioWindow) {
+    const signal = AbortSignal.timeout(20_000);
+    return inspectDeliveryAudioWindow(args => this.runProcess(this.ffmpegPath, args, { signal }), input, window);
+  }
+
   async decodeMouthPosePcm(input: string, output: string, startMs: number, durationMs: number, signal: AbortSignal): Promise<void> {
     if (!Number.isSafeInteger(startMs) || startMs < 0 || !Number.isSafeInteger(durationMs) ||
         durationMs <= 0 || durationMs > MAX_MOUTH_POSE_ANALYSIS_MS) throw new Error('Invalid mouth-pose audio range.');
@@ -1838,6 +1845,7 @@ export class FFmpegAdapter {
   async inspectIndependentMp4(file: string, expected: {
     fps: number; width: number; height: number; frameCount: number; keyFrames: readonly number[];
     reordered?: boolean;
+    observeVideoBitrateKbps?: (kbps: number) => void;
   }, signal: AbortSignal): Promise<string> {
     const input = ['-v', 'error', '-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
     const single = expected.keyFrames.length === 1;
@@ -1845,7 +1853,7 @@ export class FFmpegAdapter {
     // stream header. Keep long tracks on the bounded compact CSV path.
     const inlinePackets = single || expected.frameCount <= 512;
     const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
-      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range' +
+      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,level,pix_fmt,width,height,time_base,start_pts,duration_ts,extradata_hash,field_order,color_space,color_transfer,color_primaries,color_range,bit_rate' +
         (inlinePackets ? ':packet=pts,dts,duration,flags' : ''),
       '-of', 'json', file], { signal });
     signal.throwIfAborted();
@@ -1900,18 +1908,153 @@ export class FFmpegAdapter {
         throw new Error('Independent video segment did not begin with a verified H.264 IDR.');
       }
     }
+    const rate = Number(row.bit_rate) / 1000;
+    if (Number.isFinite(rate) && rate > 0) expected.observeVideoBitrateKbps?.(rate);
     const signature = { ...row };
     delete signature.duration_ts;
+    delete signature.bit_rate;
     return JSON.stringify(Object.entries(signature).sort(([left], [right]) => left.localeCompare(right)));
+  }
+
+  /** Decode both actual VP9 YUVA and the original alpha plane in one process.
+   * alphaextract rejects a missing alpha plane rather than synthesizing opacity. */
+  async readIndependentWebmFrames(file: string, expected: { width: number; height: number; frameCount: number }, signal: AbortSignal): Promise<string[]> {
+    if (expected.frameCount < 1 || expected.frameCount > MAX_VERIFIED_WEBM_SEGMENT_FRAMES) throw Error('WebM proof exceeds bounded frame count.');
+    const result = await this.runProcess(this.ffmpegPath, ['-nostdin', '-v', 'error', '-xerror',
+      '-protocol_whitelist', 'file', '-f', 'matroska', '-c:v', 'libvpx-vp9', '-i', file,
+      '-filter_complex', '[0:v:0]split[p][a];[a]alphaextract[alpha]', '-map', '[p]', '-map', '[alpha]',
+      '-vsync', '0', '-c:v', 'rawvideo', '-f', 'framemd5', 'pipe:1'], { signal, packetTable: true });
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.stderr.trim()) throw Error('Independent WebM picture/alpha decode failed.');
+    const rows: [string[], string[]] = [[], []];
+    const starts: [number | undefined, number | undefined] = [undefined, undefined];
+    const pixels = expected.width * expected.height;
+    for (const line of result.stdout.split(/\r?\n/u)) {
+      if (!line.trim() || line.startsWith('#')) continue;
+      const fields = line.split(',').map(value => value.trim());
+      const stream = Number(fields[0]), dts = Number(fields[1]), pts = Number(fields[2]);
+      if (fields.length !== 6 || !/^[01]$/u.test(fields[0]!) || (stream !== 0 && stream !== 1) ||
+          !/^-?\d+$/u.test(fields[1]!) || !/^-?\d+$/u.test(fields[2]!) || !Number.isSafeInteger(pts) || dts !== pts || Number(fields[3]) !== 1 ||
+          Number(fields[4]) !== (stream === 0 ? pixels * 5 / 2 : pixels) || !/^[a-f0-9]{32}$/u.test(fields[5]!))
+        throw Error('Independent WebM decoded frame/alpha shape did not match.');
+      starts[stream] ??= pts;
+      if (pts !== starts[stream]! + rows[stream].length) throw Error('Independent WebM decoded frame clock did not match.');
+      rows[stream].push(fields[5]!);
+    }
+    if (starts[0] !== starts[1] || rows.some(row => row.length !== expected.frameCount))
+      throw Error('Independent WebM decoded picture/alpha frame count did not match.');
+    return rows[0].map((row, index) => row + ':' + rows[1][index]);
+  }
+
+  async inspectIndependentWebm(file: string, expected: {
+    fps: number; width: number; height: number; frameCount: number; keyFrames: readonly number[]; mixed?: true;
+  }, signal: AbortSignal): Promise<{ signature: string; frames: string[] }> {
+    if (expected.frameCount < 1 || expected.frameCount > MAX_VERIFIED_WEBM_SEGMENT_FRAMES ||
+        expected.keyFrames[0] !== 0 || expected.keyFrames.some((frame, i) => !Number.isSafeInteger(frame) || frame < 0 || frame >= expected.frameCount ||
+          (i > 0 && frame <= expected.keyFrames[i - 1]!))) throw Error('WebM proof exceeds bounded frame count or has invalid boundaries.');
+    const input = ['-v', 'error', '-protocol_whitelist', 'file', '-f', 'matroska'];
+    const stream = await this.runProcess(this.ffprobePath, [...input, '-show_data_hash', 'sha256',
+      ...(expected.mixed ? ['-show_data'] : []),
+      '-show_entries', 'stream=codec_type,codec_name,profile,pix_fmt,width,height,time_base,start_pts,extradata_hash,color_space,color_transfer,color_primaries,color_range' +
+        (expected.mixed ? ',sample_rate,extradata' : '') + ':stream_tags=ALPHA_MODE',
+      '-of', 'json', file], { signal });
+    signal.throwIfAborted();
+    if (stream.code !== 0 || stream.stderr.trim()) throw Error('Cannot inspect independent WebM stream.');
+    const parsed = JSON.parse(stream.stdout) as { streams?: Array<Record<string, unknown>> };
+    const streams = parsed.streams ?? [];
+    const row = streams.find(stream => stream.codec_type === 'video');
+    const tags = row?.tags as Record<string, unknown> | undefined;
+    const start = row?.start_pts;
+    const streamsMatch = expected.mixed ? streams.length === 2 && streams.some(stream => stream.codec_type === 'audio') : streams.length === 1;
+    if (!streamsMatch || !row || row.codec_name !== 'vp9' ||
+        row.profile !== 'Profile 0' || row.pix_fmt !== 'yuv420p' || row.width !== expected.width || row.height !== expected.height ||
+        row.time_base !== '1/1000' || typeof start !== 'number' || !Number.isSafeInteger(start) ||
+        (!expected.mixed && start !== 0) || !tags ||
+        String(tags.alpha_mode ?? tags.ALPHA_MODE) !== '1') throw Error('Independent alpha WebM stream configuration did not match.');
+    // FFprobe 5.1's CSV writer emits an extra empty physical row for
+    // Matroska BlockAdditional (VP9 alpha) side data. Read the actual packet
+    // objects instead; nested side data is not a presentation slot. Compact
+    // JSON keeps the complete bounded table within the packet capture limit.
+    const packet = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'v:0',
+      '-show_entries', 'packet=pts,dts,duration,flags', '-of', 'json=compact=1', file], { signal, packetTable: true });
+    signal.throwIfAborted();
+    if (packet.code !== 0 || packet.stderr.trim()) throw Error('Independent WebM packet clock or key boundaries did not match.');
+    let packets: unknown;
+    try { packets = (JSON.parse(packet.stdout) as { packets?: unknown }).packets; }
+    catch { throw Error('Independent WebM packet table was not complete JSON.'); }
+    if (expected.mixed) {
+      const audio = streams.find(stream => stream.codec_type === 'audio');
+      // The native mixer uses libopus at 48 kHz with its default 312-sample
+      // pre-skip (6.5ms). Matroska rounds to its millisecond clock; depending
+      // on the muxer it may preserve negative audio start or shift both tracks
+      // to zero. Neither permits an arbitrary common timestamp offset.
+      const headHex = typeof audio?.extradata === 'string'
+        ? /^00000000:\s*([a-f0-9]{4}(?:\s+[a-f0-9]{4}){5})\b/imu.exec(audio.extradata)?.[1] : undefined;
+      const head = headHex ? Buffer.from(headHex.replace(/\s+/gu, ''), 'hex') : undefined;
+      if (audio?.codec_name !== 'opus' || Number(audio.sample_rate) !== 48000 || audio.time_base !== '1/1000' ||
+          !head || head.subarray(0, 8).toString('ascii') !== 'OpusHead' || head[8] !== 1 || head.readUInt16LE(10) !== 312) {
+        throw Error('Independent WebM mixed absolute clock or Opus pre-skip did not match.');
+      }
+      const canonical = [Math.floor(312 / 48), Math.ceil(312 / 48)].some(delay =>
+        (start === 0 && audio.start_pts === -delay) || (start === delay && audio.start_pts === 0));
+      if (!canonical) {
+        // The native legacy muxer (the bundled FFmpeg 4.1 release) shifts
+        // video by +7 ms while its Matroska Opus demuxer exposes -7 ms
+        // preroll. This is NOT an arbitrary shared offset. Establish the
+        // precise first packet and decoded, pre-skip-trimmed first sample
+        // frame before accepting this one additional, observed convention.
+        const delay = Math.ceil(312 / 48);
+        if (start !== delay || audio.start_pts !== -delay)
+          throw Error('Independent WebM mixed absolute clock or Opus pre-skip did not match.');
+        const first = await this.runProcess(this.ffprobePath, [...input, '-select_streams', 'a:0',
+          '-read_intervals', '%+#1', '-show_entries', 'packet=pts,dts,duration:frame=pts,best_effort_timestamp,nb_samples',
+          '-of', 'json', file], { signal });
+        signal.throwIfAborted();
+        let rows: unknown;
+        try { rows = (JSON.parse(first.stdout) as { packets_and_frames?: unknown }).packets_and_frames; }
+        catch { throw Error('Independent WebM legacy Opus preroll proof did not match.'); }
+        if (first.code !== 0 || first.stderr.trim() || !Array.isArray(rows) || rows.length !== 2 ||
+            rows[0]?.type !== 'packet' || rows[0].pts !== -delay || rows[0].dts !== -delay || rows[0].duration !== 20 ||
+            rows[1]?.type !== 'frame' || rows[1].pts !== 0 || rows[1].best_effort_timestamp !== 0 || rows[1].nb_samples !== 960 - 312)
+          throw Error('Independent WebM legacy Opus preroll proof did not match.');
+      }
+    }
+    const starts = new Set(expected.keyFrames);
+    if (!Array.isArray(packets) || packets.length !== expected.frameCount ||
+        packets.some((entry: unknown, index) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+          const { pts, dts, duration, flags } = entry as Record<string, unknown>;
+          const time = start + Math.round(index * 1000 / expected.fps);
+          return typeof pts !== 'number' || !Number.isSafeInteger(pts) || typeof dts !== 'number' || !Number.isSafeInteger(dts) ||
+            pts !== time || dts !== time || typeof duration !== 'number' || !Number.isSafeInteger(duration) ||
+            ![Math.floor(1000 / expected.fps), Math.ceil(1000 / expected.fps)].includes(duration) ||
+            typeof flags !== 'string' || !flags || starts.has(index) && !flags.startsWith('K');
+        })) throw Error('Independent WebM packet clock or key boundaries did not match.');
+    const frames = await this.readIndependentWebmFrames(file, expected, signal);
+    // Matroska stream-copy normalizes tag spelling to uppercase on some FFmpeg builds.
+    // The checked alpha-mode value is the same decoder contract.
+    return { signature: JSON.stringify(Object.entries({ ...row, tags: { alpha_mode: '1' } }).sort(([a], [b]) => a.localeCompare(b))), frames };
+  }
+
+  async joinIndependentWebmSegments(request: {
+    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
+  }, signal: AbortSignal): Promise<void> {
+    return this.joinIndependentVideoSegments(request, signal, 'webm');
   }
 
   async joinIndependentMp4Segments(request: {
     directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
   }, signal: AbortSignal): Promise<void> {
+    return this.joinIndependentVideoSegments(request, signal, 'mp4');
+  }
+
+  private async joinIndependentVideoSegments(request: {
+    directory: string; outputPath: string; names: readonly string[]; frameCounts: readonly number[]; fps: number;
+  }, signal: AbortSignal, format: 'mp4' | 'webm'): Promise<void> {
     if (request.names.length < 2 || request.names.length > MAX_EXPORT_SEGMENTS ||
         request.frameCounts.length !== request.names.length ||
         request.frameCounts.some(n => !Number.isSafeInteger(n) || n <= 0 || n > request.fps * 2) ||
-        request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.mp4')) {
+        request.names.some((name, index) => name !== 'segment-' + String(index).padStart(3, '0') + '.' + format)) {
       throw new Error('Invalid closed segment order.');
     }
     const directory = path.resolve(request.directory);
@@ -1927,7 +2070,10 @@ export class FFmpegAdapter {
       lines.push(`file '${name}'`);
       frames += request.frameCounts[index]!;
       const endUs = Math.round(frames * 1_000_000 / request.fps);
-      if (index + 1 < request.names.length) lines.push('duration ' + ((endUs - previousUs) / 1_000_000).toFixed(6));
+      if (index + 1 < request.names.length) {
+        if (format === 'webm' && (frames * 1000) % request.fps !== 0) throw Error('WebM cut cannot preserve millisecond packet clock.');
+        lines.push('duration ' + ((endUs - previousUs) / 1_000_000).toFixed(6));
+      }
       previousUs = endUs;
     });
     await writeFile(list, lines.join('\n') + '\n', { flag: 'wx' });
@@ -1937,10 +2083,10 @@ export class FFmpegAdapter {
     // a backslash-form absolute list silently resolves them in the app's cwd.
     const args = ['-v', 'error', '-xerror', '-n', '-protocol_whitelist', 'file', '-f', 'concat', '-safe', '1',
       '-auto_convert', '0', '-i', listName, '-map', '0:v:0', '-an', '-c:v', 'copy',
-      '-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart', outputPath];
+      ...(format === 'mp4' ? ['-video_track_timescale', String(request.fps * 1000), '-movflags', '+faststart'] : []), outputPath];
     const result = await this.runProcess(this.ffmpegPath, args, { signal, cwd: directory });
     signal.throwIfAborted();
-    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent MP4 segments.');
+    if (result.code !== 0 || result.stderr.trim()) throw new Error('Could not join independent ' + format.toUpperCase() + ' segments.');
   }
 
   private async encodeVideoStream(request: {

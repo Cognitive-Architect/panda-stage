@@ -20,7 +20,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { bindEffectCue, followEffectCues, setFootContactMarker } from '../../src/domain/services/EffectCueService';
 import { frameIndexForTimeMs, frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { evaluateAnimationTrackAtTime } from '../../src/domain/evaluate-animation-core';
-import { runLibraryOperation } from '../../src/main/ipc/resource-library-access';
+import { runDesktopLibraryOperation, runLibraryOperation } from '../../src/main/ipc/resource-library-access';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -3054,6 +3054,7 @@ describe('ProjectResourceImportService integration', () => {
     });
     expect(intactResult.reusedAssetIds).toEqual([existingBgId]);
     expect(intactResult.importedAssets).toHaveLength(0);
+    expect(intactResult.degradedAssetReuseCount).toBe(0);
     expect(await readdir(path.join(intactRoot, 'assets'))).toEqual(['existing-bg.png']);
 
     // Case 2: Target JSON claims matching sha256, but file on disk is MISSING -> falls back to copying source file
@@ -3097,6 +3098,7 @@ describe('ProjectResourceImportService integration', () => {
     });
     expect(missingResult.reusedAssetIds).toEqual([]);
     expect(missingResult.importedAssets).toHaveLength(1);
+    expect(missingResult.degradedAssetReuseCount).toBe(1);
     const copiedMissingAsset = missingResult.importedAssets[0]!;
     expect(copiedMissingAsset.id).not.toBe(missingAssetId);
     const copiedMissingBytes = await readFile(
@@ -3107,7 +3109,7 @@ describe('ProjectResourceImportService integration', () => {
     // Case 3: Target JSON claims matching sha256, but file on disk was REPLACED with different bytes -> safe copy without overwriting target file!
     const replacedRoot = path.join(tempDir, 'target-replaced.pandastage');
     const replacedDoc = await projectService.create(replacedRoot, { name: 'Replaced Target' });
-    await writeFile(path.join(replacedRoot, 'assets', 'bg.png'), TINY_PNG_A); // Replaced with PNG_A while JSON claims PNG_B!
+    await writeFile(path.join(replacedRoot, 'assets', 'bg.png'), TINY_PNG_B);
     const replacedAssetId = randomUUID();
     const replacedProject = ProjectSchema.parse({
       ...replacedDoc.project,
@@ -3136,16 +3138,24 @@ describe('ProjectResourceImportService integration', () => {
       source.sourceRoot,
     );
     if (!chosenReplaced.ok || chosenReplaced.status !== 'selected') throw new Error('expected selected');
-    const replacedResult = await replacedService.importResources({
+    const replacedRequest = {
       projectRoot: replacedRoot,
       project: replacedProject,
       baseRevision: 1,
       sourceToken: chosenReplaced.sourceToken,
-      resources: [{ kind: 'image', id: source.bgAssetId }],
+      resources: [{ kind: 'image' as const, id: source.bgAssetId }],
       reuseIdenticalAssets: true,
+    };
+    // A legitimate preview can become invalid on disk while its revision and
+    // selection stay identical. The actual commit receipt must explain the copy.
+    expect(replacedService.previewImport(replacedRequest)).toMatchObject({
+      ok: true, reusableAssetCount: 1, newFileCount: 0,
     });
+    await writeFile(path.join(replacedRoot, 'assets', 'bg.png'), TINY_PNG_A);
+    const replacedResult = await replacedService.importResources(replacedRequest);
     expect(replacedResult.reusedAssetIds).toEqual([]);
     expect(replacedResult.importedAssets).toHaveLength(1);
+    expect(replacedResult.degradedAssetReuseCount).toBe(1);
     const copiedReplacedAsset = replacedResult.importedAssets[0]!;
     expect(copiedReplacedAsset.relativePath).not.toBe('assets/bg.png');
     // Original target file on disk is untouched!
@@ -3158,6 +3168,63 @@ describe('ProjectResourceImportService integration', () => {
         TINY_PNG_B,
       ),
     ).toBe(true);
+  });
+
+  it.each([
+    { name: 'explicit copy', reuse: false, target: 'both', added: 2, reused: 0, degraded: 0 },
+    { name: 'no matching records', reuse: true, target: 'none', added: 2, reused: 0, degraded: 0 },
+    { name: 'all valid', reuse: true, target: 'both', added: 0, reused: 2, degraded: 0 },
+    { name: 'one new file', reuse: true, target: 'bg-only', added: 1, reused: 1, degraded: 0 },
+    { name: 'one asset with two failed candidates', reuse: true, target: 'failed-bg', added: 1, reused: 1, degraded: 1 },
+    { name: 'another candidate remains intact', reuse: true, target: 'alternate-bg', added: 0, reused: 2, degraded: 0 },
+  ])('reports actual per-asset copy and reuse counts: $name', async ({ reuse, target, added, reused, degraded }) => {
+    const dir = await makeTempDir('panda-import-reuse-receipt-');
+    const source = await createSourceFixture(dir);
+    const projectService = new ProjectService();
+    const projectRoot = path.join(dir, 'target.pandastage');
+    const doc = await projectService.create(projectRoot, { name: 'Target' });
+    const makeTarget = (sourceId: string, name: string) => {
+      const asset = source.sourceProject.assets.find((row) => row.id === sourceId)!;
+      if (asset.kind !== 'image') throw new Error('expected fixture image');
+      return { ...asset, id: randomUUID(), relativePath: `assets/${name}.png`,
+        importedImageOrigin: { projectId: source.sourceProject.id, assetId: sourceId, version: asset.sha256! } };
+    };
+    const bg = makeTarget(source.bgAssetId, 'bg-existing');
+    const alternate = makeTarget(source.bgAssetId, 'bg-alternate');
+    const prop = makeTarget(source.propAssetId, 'prop-existing');
+    const candidates = target === 'none' ? [] : target === 'bg-only' ? [bg] :
+      target === 'failed-bg' || target === 'alternate-bg' ? [bg, alternate, prop] : [bg, prop];
+    for (const asset of candidates) {
+      await writeFile(path.join(projectRoot, asset.relativePath), asset.id === prop.id ? TINY_PNG_A : TINY_PNG_B);
+    }
+    const project = ProjectSchema.parse({ ...doc.project, assets: candidates });
+    const service = new ProjectResourceImportService({
+      projectService, getCurrentProjectSnapshot: () => ({ project, revision: 1 }),
+    });
+    const context = { projectRoot, project, baseRevision: 1 };
+    const chosen = await service.selectSourceProject(context, source.sourceRoot);
+    if (!chosen.ok || chosen.status !== 'selected') throw new Error('expected selection');
+    const request = { ...context, sourceToken: chosen.sourceToken, reuseIdenticalAssets: reuse,
+      resources: [source.bgAssetId, source.propAssetId].map(id => ({ kind: 'image' as const, id })) };
+    expect(service.previewImport(request).ok).toBe(true);
+    if (target === 'failed-bg' || target === 'alternate-bg')
+      await writeFile(path.join(projectRoot, bg.relativePath), TINY_PNG_A);
+    if (target === 'failed-bg') await rm(path.join(projectRoot, alternate.relativePath));
+    const result = await service.importResources(request);
+    const response = ProjectResourceImportApplyResponseSchema.parse({ ok: true, status: 'completed', ...result });
+    if (!response.ok) throw new Error('expected successful receipt');
+    expect(response.degradedAssetReuseCount).toBe(degraded);
+    expect(response.importedAssets).toHaveLength(added);
+    expect(response.reusedAssetIds).toHaveLength(reused);
+    for (const asset of response.importedAssets) {
+      expect(await readFile(path.join(projectRoot, asset.relativePath)))
+        .toEqual(asset.kind === 'image' && asset.usage === 'background' ? TINY_PNG_B : TINY_PNG_A);
+    }
+    const existingCount = candidates.length - (target === 'failed-bg' ? 1 : 0);
+    expect(await readdir(path.join(projectRoot, 'assets'))).toHaveLength(existingCount + added);
+    if (target === 'failed-bg' || target === 'alternate-bg') {
+      expect(await readFile(path.join(projectRoot, bg.relativePath))).toEqual(TINY_PNG_A);
+    }
   });
 
   it('R5: rolls back previously copied batch files and aggregates all residual paths when a later copy throws AssetImportFileSystemCleanupError', async () => {
@@ -3655,24 +3722,34 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   const folder = path.join(directory, 'library');
   await mkdir(folder);
   const projects = new ProjectService();
-  const library = new LocalResourceLibraryService(projects);
+  const library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, directory);
   const firstAsset = source.propAssetId;
   const secondAsset = source.bgAssetId;
   const sourceActor = source.sourceProject.characters.find(row => row.id === source.characterId)!;
   if (sourceActor.mode !== 'adaptive-parts') throw new Error('missing source actor');
   const one = sourceActor.parts[0]!;
   const conflictId = randomUUID();
-  const handId = randomUUID();
-  const patchSource = async (incoming: boolean, pendingReview?: true) => {
+  const handId = randomUUID(), conflictBoneId = randomUUID(), facePartId = randomUUID(), sourceTransformPartId = randomUUID();
+  const patchSource = async (incoming: boolean, pendingReview?: true, restricted = false) => {
     const mapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
     const character = { ...sourceActor, parts: [
       { ...one, displayName: '手势', visualSource: { kind: 'image', assetId: incoming ? secondAsset : firstAsset, imageMapping: mapping } },
       { ...one, displayName: '手势', partId: conflictId, drawOrder: 1, source: { ...one.source, sourceId: 'other-hand' },
-        restTransform: { ...one.restTransform, tx: incoming ? 25 : 0 },
+        restTransform: { ...one.restTransform },
         visualSource: { kind: 'image', assetId: incoming ? secondAsset : firstAsset, imageMapping: mapping } },
+      { ...one, displayName: '手势', partId: sourceTransformPartId, drawOrder: 2, source: { ...one.source, sourceId: 'source-registration-hand' },
+        sourceRestTransform: { ...one.restTransform, tx: incoming ? 25 : 0 },
+        staticAdjustment: { offsetX: incoming ? -25 : 0, offsetY: 0, scale: 1, rotationDeg: 0 },
+        visualSource: { kind: 'image', assetId: incoming ? secondAsset : firstAsset, imageMapping: mapping } },
+      { ...one, displayName: '脸', partId: facePartId, drawOrder: 3, source: { ...one.source, sourceId: 'face-part' },
+        visualSource: { kind: 'image', assetId: firstAsset, imageMapping: mapping } },
     ], bones: [{ id: handId, parentBoneId: null, partId: one.partId, semanticSlot: 'hand.R', name: '腕骨',
-      restLocal: { x: 12, y: 3, rotationDeg: 0 }, length: 10 }] };
-    const saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character] });
+      restLocal: { x: 12, y: 3, rotationDeg: 0 }, length: 10 },
+      { id: conflictBoneId, parentBoneId: handId, partId: conflictId, name: '另一只手', restLocal: { x: incoming ? 25 : 0, y: 0, rotationDeg: 0 } }] };
+    let saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character] });
+    if (restricted) saved = recordPartSourceEvidence(saved, secondAsset, saved.assets.find(asset => asset.id === secondAsset)!.sha256!, {
+      use: 'adaptation', decision: 'restricted', basis: '新手势画稿只供原稿查看，不授权改编。',
+    });
     await projects.save(source.sourceRoot, saved);
     return library.publishCharacter({ libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
       characterId: source.characterId, pendingReview });
@@ -3713,7 +3790,7 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
     return reply.sync;
   };
   const inspect = async (impactScope: unknown) => (await inspectReport(impactScope)).occurrenceImpact;
-  const exactInstance = { kind: 'instance', shotId: first.id, layerId: active.layer.id };
+  const exactInstance = { kind: 'instance' as const, shotId: first.id, layerId: active.layer.id };
   await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('尚未认可');
   await expect(inspect({ kind: 'episode' })).rejects.toThrow('尚未认可');
   await library.decideVersion(folder, old.entry.id, incoming.version.id, 'approved');
@@ -3722,12 +3799,28 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   const local = await resourcesTestImage(projects, host.projectRoot, edited);
   snapshot = { ...snapshot, project: local.project };
   const originals = await readFile(path.join(host.projectRoot, 'project.json'));
+  const spec = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+    retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [] };
+  const seriesProject = ProjectSchema.parse({ ...local.project, seriesTemplate: { kind: 'episode', spec,
+    source: { projectId: local.project.id, projectName: local.project.name, updatedAt: local.project.updatedAt },
+    episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: 1, storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, resolved: {} } });
+  const historical = await projects.saveAsCopy({ projectRoot: host.projectRoot, parentDirectory: directory, projectName: '已登记旧集',
+    project: seriesProject, revision: 0, openInstanceId: 3 }, () => {});
+  await library.rememberProject(old.entry.id, historical.projectRoot);
+  const historicBytes = await readFile(path.join(historical.projectRoot, 'project.json'));
+  snapshot = { ...snapshot, project: seriesProject };
+  const seriesImpact = await inspect({ kind: 'series' });
+  expect(seriesImpact).toMatchObject({ scope: { kind: 'series' }, registryAvailable: true, knownProjectCount: 3, unavailableProjectCount: 0 });
+  expect(seriesImpact?.rows.filter(row => row.currentProject === false)).toMatchObject([{ projectId: historical.project.id }, { projectId: historical.project.id }]);
+  expect(await readFile(path.join(historical.projectRoot, 'project.json'))).toEqual(historicBytes);
+  snapshot = { ...snapshot, project: local.project };
   const noGlobalSelection = vi.spyOn(service, 'selectSourceProject');
   const noRemember = vi.spyOn(library, 'rememberProject');
   const current = await inspect({ kind: 'instance', shotId: first.id, layerId: active.layer.id });
   expect(current?.rows).toMatchObject([{ shotId: first.id, layerId: active.layer.id, parts: [
     { sourcePartId: one.partId, status: 'available', artwork: { replacementAssetId: local.assetId } },
-    { sourcePartId: conflictId, status: 'blocked' },
+    { sourcePartId: conflictId, status: 'blocked', reason: '此部件的握点或骨骼连接已变化；不按同名手势替代' },
+    { sourcePartId: sourceTransformPartId, status: 'blocked', reason: '部件的原始注册或静态调整已变化；保留原握点。' },
   ] }]);
   expect((await inspect({ kind: 'selected-shots', shotIds: [second.id] }))?.rows).toMatchObject([{ shotId: second.id, block: '已定稿' }]);
   await expect(inspect({ kind: 'instance', shotId: first.id, layerId: untouched.layer.id })).rejects.toThrow('不是选定角色');
@@ -3779,7 +3872,27 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   await writeFile(localReplacementFile, Buffer.from('not the sealed artwork'));
   await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('本地原画或认可版画稿已变化');
   await writeFile(localReplacementFile, replacementBytes);
+  snapshot = { ...snapshot, project: recordPartSourceEvidence(local.project, local.assetId, localReplacement.sha256!, {
+    use: 'project-use', decision: 'restricted', basis: '旧集不授权采用该画稿。',
+  }) };
+  expect((await inspect(exactInstance))?.rows[0]?.parts[0]).toMatchObject({ status: 'blocked', reason: '此版画稿在本工程的使用或改编受到限制。' });
+  await expect(inspectReport(exactInstance, one.partId)).rejects.toThrow('没有经过认可版本核对');
+  snapshot = originalSnapshot;
   expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
+  // The package's source-side denial must not disappear merely because the
+  // same verified image was obtained locally without any permission note.
+  const deniedVersion = await patchSource(true, true, true);
+  expect(deniedVersion.version.restrictedArtworkUses).toMatchObject([{ assetId: secondAsset, use: 'adaptation' }]);
+  await library.decideVersion(folder, old.entry.id, deniedVersion.version.id, 'approved');
+  expect(readImageSourceEvidence(local.project, local.assetId, 'adaptation').status).toBe('unknown');
+  const deniedScope = await runLibraryOperation(access, folder, { kind: 'sync', characterId: character.id,
+    versionId: deniedVersion.version.id, impactScope: exactInstance }, snapshot);
+  const deniedReport = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: deniedScope.sync });
+  if (deniedReport.status !== 'sync-plan') throw Error('missing report');
+  expect(deniedReport.sync.occurrenceImpact?.rows[0]?.parts[0]).toMatchObject({ sourcePartId: one.partId,
+    status: 'blocked', reason: '此版画稿在本工程的使用或改编受到限制。' });
+  await expect(runLibraryOperation(access, folder, { kind: 'sync', characterId: character.id, versionId: deniedVersion.version.id,
+    impactScope: exactInstance, proposalPartId: one.partId }, snapshot)).rejects.toThrow('没有经过认可版本核对');
   const proposed = planShotArtworkReturn(local.project, { ...candidate.artwork,
     targets: [{ layerId: active.layer.id, partId: candidate.localPartId }] }, first.id).project;
   expect(proposed.shots.find(shot => shot.id === first.id)?.layers.find(layer => layer.id === active.layer.id)?.characterAppearance?.partImages?.[candidate.localPartId])
@@ -3808,6 +3921,85 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
     impactScope: { kind: 'instance', shotId: first.id, layerId: active.layer.id }, proposalPartId: one.partId,
   }, snapshot)).rejects.toThrow('工程已变化');
   expect((await projects.openReadOnly(host.projectRoot)).project).toEqual(local.project);
+
+  // The same actual formal Main/renderer path used by the library UI writes
+  // a durable narrowly scoped director receipt, not a global library sync.
+  const [{ EventEmitter }, { startDesktopAutomation }, { IPC_CHANNELS }, { adoptApprovedArtwork }, { planCharacterAppearance }] = await Promise.all([
+    import('node:events'), import('../../src/main/ipc/desktop-automation'), import('../../src/shared/ipc/channels'),
+    import('../../src/renderer/features/assets/adoptApprovedArtwork'), import('../../src/domain/services/CharacterAppearanceService'),
+  ]);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 2 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const connect = () => startDesktopAutomation({ ipcMain: ipc as unknown as import('electron').IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as import('electron').BrowserWindow });
+  let close = await connect();
+  const run = (command: import('../../src/shared/desktop-automation-api').DesktopRehearsalWorkbenchCommand) =>
+    ipc.handle.mock.calls.filter(([name]) => name === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL).at(-1)![1]({ sender, senderFrame }, command);
+  try {
+    editorProjectStore.open(host.projectRoot, local.project);
+    const baseSnapshot = editorProjectStore.getSnapshot()!;
+    snapshot = { ...snapshot, project: baseSnapshot.project, revision: baseSnapshot.revision, baseRevision: baseSnapshot.revision,
+      openInstanceId: editorProjectStore.getProjectInstanceId()! };
+    const refreshProof = async () => (await inspectReport(exactInstance, one.partId)).verifiedArtworkProposal!;
+    const verified = await refreshProof();
+    const adopted = await adoptApprovedArtwork({ proof: verified, projectId: local.project.id, instanceId: snapshot.openInstanceId,
+      stillCurrent: () => editorProjectStore.getSnapshot() === baseSnapshot, refreshProof, run, allowPartial: async () => true });
+    expect(adopted).toMatchObject({ status: 'adopted', directorReviewId: expect.any(String) });
+    if (adopted.status !== 'adopted') throw Error('missing review');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const after = editorProjectStore.getSnapshot()!.project;
+    expect(after.characters).toEqual(local.project.characters);
+    expect(after.shots.find(shot => shot.id === second.id)).toEqual(local.project.shots.find(shot => shot.id === second.id));
+    expect(editorProjectStore.undo()).toBe(true); expect(editorProjectStore.getSnapshot()!.project).toEqual(local.project);
+    expect(editorProjectStore.redo()).toBe(true);
+    await projects.save(host.projectRoot, editorProjectStore.getSnapshot()!.project);
+    close();
+    editorProjectStore.clear(); editorProjectStore.open(host.projectRoot, (await projects.openReadOnly(host.projectRoot)).project);
+    close = await connect();
+    const localFace = character.importProvenance!.partIdMap![facePartId]!;
+    const thirdBytes = Buffer.concat([TINY_PNG_A, Buffer.from('manual edit')]);
+    const third = { ...localReplacement, id: randomUUID(), name: '后来手修', relativePath: 'assets/later-manual.png', sha256: sha256(thirdBytes) };
+    await writeFile(path.join(host.projectRoot, third.relativePath), thirdBytes);
+    const chosen = { kind: 'instance' as const, shotId: first.id, layerId: active.layer.id };
+    editorProjectStore.editProject(project => planCharacterAppearance(ProjectSchema.parse({ ...project, assets: [...project.assets, third] }), {
+      characterId: character.id, scope: chosen, choices: [{ slot: { kind: 'part', partId: localFace }, assetId: third.id }],
+    }).project);
+    const manualFace = editorProjectStore.getSnapshot()!.project;
+    await projects.save(host.projectRoot, manualFace);
+    const current = (await run({ name: 'query', target: { kind: 'project' } })).data;
+    const reverse = (preview: boolean) => run({ name: 'director.review', session: current.session, expectedRevision: editorProjectStore.getSnapshot()!.revision,
+      action: { kind: 'reverse', reviewId: adopted.directorReviewId as string, ...(preview ? { preview: true } : { operationId: randomUUID() }) } });
+    // Editing the same hand after the approved adoption must disclose a conflict.
+    editorProjectStore.editProject(project => planCharacterAppearance(project, { characterId: character.id, scope: chosen,
+      choices: [{ slot: { kind: 'part', partId: candidate.localPartId! }, assetId: third.id }],
+    }).project);
+    const handConflict = await reverse(true);
+    expect(handConflict.ok).toBe(true);
+    expect(handConflict.data.conflicts?.length).toBeGreaterThan(0);
+    expect(editorProjectStore.undo()).toBe(true);
+    const preview = await reverse(true);
+    expect(preview.ok).toBe(true); expect(preview.data.conflicts).toEqual([]);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(manualFace);
+    const withdrawn = await reverse(false);
+    expect(withdrawn).toMatchObject({ ok: true, data: { directorReviewStatus: 'recorded' } });
+    const reversed = editorProjectStore.getSnapshot()!.project;
+    const changedLayer = reversed.shots.find(shot => shot.id === first.id)!.layers.find(layer => layer.id === active.layer.id)!;
+    expect(changedLayer.characterAppearance?.partImages?.[candidate.localPartId!]).toBeUndefined();
+    expect(changedLayer.characterAppearance?.partImages?.[localFace]).toMatchObject({ assetId: third.id });
+    expect(changedLayer.shotMotion?.tracks).toEqual(motion.tracks);
+    expect(reversed.shots.find(shot => shot.id === second.id)).toEqual(local.project.shots.find(shot => shot.id === second.id));
+    expect(reversed.characters).toEqual(local.project.characters);
+    await projects.save(host.projectRoot, reversed);
+    expect((await projects.openReadOnly(host.projectRoot)).project.shots).toEqual(reversed.shots);
+  } finally { close(); editorProjectStore.clear(); }
 });
 
 it('finds approved story-time flashback, imports an independent old look and exact action, and retains usable action if old image is missing', async () => {
@@ -3859,6 +4051,9 @@ it('finds approved story-time flashback, imports an independent old look and exa
     {shotId:source.shotId,characterId:oldActor.id,pointTimeMs:800,text:'旧台词'});
   oldProject=voices.setTiming(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,startMs:800,endMs:1000});
   oldProject=voices.bindAudio(oldProject,{shotId:source.shotId,dialogueId:oldProject.shots[0]!.dialogues[0]!.id,assetId:oldVoice});
+  oldProject=voices.create(oldProject,{shotId:source.shotId,characterId:oldActor.id,pointTimeMs:600,text:'跨越范围的私下说法'});
+  const crossing=oldProject.shots[0]!.dialogues.find(line=>line.text==='跨越范围的私下说法')!;
+  oldProject=voices.setTiming(oldProject,{shotId:source.shotId,dialogueId:crossing.id,startMs:700,endMs:800});
 
   const event=oldProject.shots[0]!.timelineEvents.find(row=>row.type==='character-action')!;
   await projects.save(old.sourceRoot,oldProject);
@@ -3896,6 +4091,39 @@ it('finds approved story-time flashback, imports an independent old look and exa
   const rows=(await send({...search,terms:['见蛇'],storyTime:500})).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
   const occurrence=rows[0]?.source?.borrowOccurrence;
   if(!occurrence)throw Error('approved locator missing');
+  const negativeSearch={...search,terms:['旧台词','走得像机器人'],performanceUsage:'counterexample' as const};
+  const negativeApproval={director:'作者',scope:{kind:'series' as const},note:'走得像机器人',retainCounterexampleEvidence:true as const,
+    performance:{...range,usage:'counterexample' as const,purpose:'不适用自然戏',conditions:'只在特定戏再试',reasonAuthor:'作者'}};
+  await send({action:'approve-resource',resourceRecordId:'snake',expectedDefinitionHash:review.definitionHash as string,
+    expectedPerformanceHash:review.performanceHash as string,approval:negativeApproval});
+  // Neither private scene dialogue nor action borrowing is granted by a negative reason alone.
+  expect((await send(negativeSearch)).rows).toEqual([]);
+  const negativeReason=await send({...negativeSearch,terms:['走得像机器人']});
+  expect(negativeReason.rows).toMatchObject([{performanceUsage:'counterexample',reason:'走得像机器人',status:'verified'}]);
+  expect((negativeReason.rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[])[0]!.source!.borrowOccurrence).toBeUndefined();
+  await send({action:'approve-resource',resourceRecordId:'snake',expectedDefinitionHash:review.definitionHash as string,
+    expectedPerformanceHash:review.performanceHash as string,expectedSceneContextHash:review.sceneContextHash as string,
+    approval:{...negativeApproval,allowCounterexampleBorrow:true}});
+  const negativeRows=(await send(negativeSearch)).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
+  expect(negativeRows).toMatchObject([{performanceUsage:'counterexample',reason:'走得像机器人',source:{startMs:750,endMs:1250,
+    dialogueEvidence:[{text:'旧台词',startMs:800,endMs:1000}]}}]);
+  expect((await send({...negativeSearch,terms:['跨越范围的私下说法','走得像机器人']})).rows).toEqual([]);
+  const negativeOccurrence=negativeRows[0]!.source!.borrowOccurrence!;
+  expect(negativeOccurrence.performanceUsage).toBe('counterexample');
+  const negativeRequest={action:'prepare-flashback',episodeId:'new',occurrence:negativeOccurrence,currentCharacterId:secondReceiver.id,
+    counterexampleIntent:'机器人戏'} as const;
+  expect(await series({name:'series.continuity',seriesId:'series',...negativeRequest,counterexampleIntent:undefined})).toMatchObject({ok:false});
+  expect(await series({name:'series.continuity',seriesId:'series',...negativeRequest,currentCharacterId:undefined})).toMatchObject({ok:false});
+  expect(await series({name:'series.continuity',seriesId:'series',...negativeRequest,occurrence:{...negativeOccurrence,performanceUsage:undefined}})).toMatchObject({ok:false});
+  expect((await send({...search,terms:['走得像机器人']})).rows).toEqual([]);
+  const missingSource=old.sourceRoot+'.missing';
+  await rename(old.sourceRoot,missingSource);
+  try {
+    const unavailable=(await send({...negativeSearch,terms:['走得像机器人']})).rows as import('../../src/shared/desktop-automation-series-api').SeriesPerformanceSearchRow[];
+    expect(unavailable).toMatchObject([{status:'unavailable',reason:'走得像机器人'}]);
+    expect(unavailable[0]!.source).toBeUndefined();
+    expect((await send(negativeSearch)).rows).toEqual([]);
+  } finally { await rename(missingSource,old.sourceRoot); }
   const request={action:'prepare-flashback',episodeId:'new',occurrence} as const;
   const prepared=await send(request);
   expect(prepared).toMatchObject({sourceSkinName:'旧造型',sourceRange:{startMs:750,endMs:1250},items:[{supported:true}]});
@@ -4019,7 +4247,14 @@ it('finds approved story-time flashback, imports an independent old look and exa
     resources:[{...priorSelection,actionTarget:{...priorSelection.actionTarget!,characterId:secondReceiver.id}}],
     reuseIdenticalAssets:false})).rejects.toMatchObject({code:'PROJECT_RESOURCE_SELECTION_UNSUPPORTED'});
   const firstReceiverBefore=live.project.characters.find(row=>row.id===nextActor.id);
-  const actionOnly=await prepareLocal(secondReceiver.id);
+  const negativeWorkbench=await series({name:'series.continuity',seriesId:'series',...negativeSearch}, {
+    projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+  expect(negativeWorkbench).toMatchObject({ok:true,data:{rows:[{reason:'走得像机器人',source:{borrowOccurrence:negativeOccurrence}}]}});
+  const negativePrepared=await series({name:'series.continuity',seriesId:'series',...negativeRequest},{
+    projectRoot:alias,projectId:live.project.id,openInstanceId:live.openInstanceId,revision:live.revision,episodeId:'new'});
+  if(!negativePrepared.ok)throw Error(negativePrepared.message);
+  const actionOnly=negativePrepared.data;
+  expect(actionOnly.note).toContain('原否决状态不变');
   expect(actionOnly.items).toMatchObject([{supported:true}]);
   expect(ProjectResourceImportSelectionSchema.parse(actionOnly.selection).actionTarget?.characterId).toBe(secondReceiver.id);
   const actionApply={...scope(),sourceToken:actionOnly.sourceToken as string,
@@ -4067,9 +4302,250 @@ it('finds approved story-time flashback, imports an independent old look and exa
     .toMatchObject({target:{status:'placed',actions:[{actionId:borrowedId,sourceDefinitionHash:review.definitionHash,sourceOccurrence}]}});
   expect(await send({action:'record-resource-use',resourceRecordId:'snake',use:{episodeId:'new',shotId:extraId,layerId:placed.layer.id,eventId:usedEvent.id}}))
     .toMatchObject({status:'recorded',use:{sourceDefinitionHash:review.definitionHash,sourceOccurrence}});
+  const resourceAfter=await send({action:'query',resourceRecordId:'snake'});
+  expect(resourceAfter.resources).toMatchObject([{scopedApprovals:expect.arrayContaining([
+    expect.objectContaining({performance:{...negativeApproval.performance},note:'走得像机器人'}),
+    expect.objectContaining({performance:expect.objectContaining({usage:'example'})})
+  ])}]);
+  await send({action:'exclude-resource',resourceRecordId:'snake',scope:{kind:'series'},excluded:true});
+  expect((await send(negativeSearch)).rows).toEqual([]);
+  expect(await readFile(sourceFile)).toEqual(originalBytes);
+  await send({action:'exclude-resource',resourceRecordId:'snake',scope:{kind:'series'},excluded:false});
   const pending=await prepareLocal(secondReceiver.id);
   await send({action:'withdraw-approval',resourceRecordId:'snake'});
   await expect(importer.importResources({...scope(),sourceToken:pending.sourceToken as string,
     resources:[ProjectResourceImportSelectionSchema.parse(pending.selection)],reuseIdenticalAssets:false})).rejects.toThrow('不再获准');
 });
 type DistributedOmitFlashback=DesktopSeriesCommand extends infer C?C extends DesktopSeriesCommand?Omit<C,'name'|'seriesId'>:never:never;
+
+it('publishes only explicitly selected saved trial parts as pending version without rewriting the source or old episode', async () => {
+  const directory = await makeTempDir('panda-selected-trial-');
+  const source = await createSourceFixture(directory);
+  const folder = path.join(directory, 'library'); await mkdir(folder);
+  const projects = new ProjectService(), library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, directory);
+  await library.rememberDirectory(folder);
+  const original = source.sourceProject.characters[0]!;
+  if (original.mode !== 'adaptive-parts') throw Error('fixture');
+  const imageAsset = source.sourceProject.assets.find(a => a.id === source.propAssetId)!;
+  const body = { ...original.parts[0]!, visualSource: undefined, assetId: imageAsset.id,
+    imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 } };
+  const rootBone = { id: randomUUID(), parentBoneId: null, partId: body.partId, restLocal: { x: 0, y: 0, rotationDeg: 0 } };
+  const arm = { ...body, partId: randomUUID(), source: { kind: 'manual' as const, sourceId: 'trial-arm' }, displayName: '试装右臂', drawOrder: 1 };
+  const spare = { ...arm, partId: randomUUID(), source: { kind: 'manual' as const, sourceId: 'trial-unselected' }, displayName: '未选饰物', drawOrder: 2, assetId: source.bgAssetId };
+  const armBone = { id: randomUUID(), parentBoneId: rootBone.id, partId: arm.partId, semanticSlot: 'hand.R' as const, restLocal: { x: 25, y: 0, rotationDeg: 0 } };
+  const spareBone = { id: randomUUID(), parentBoneId: rootBone.id, partId: spare.partId, restLocal: { x: 9, y: 0, rotationDeg: 0 } };
+  const donorBody = { ...body, partId: randomUUID() }, donorRoot = { ...rootBone, id: randomUUID(), partId: donorBody.partId };
+  let base = ProjectSchema.parse({ ...source.sourceProject, characters: [{ ...original, parts: [body], bones: [rootBone] }], shots: [] });
+  base = new CharacterService().createAdaptiveParts(base, { name: '补件来源', parts: [donorBody, arm, spare] });
+  const donor = base.characters.at(-1)!;
+  base = ProjectSchema.parse({ ...base, characters: base.characters.map(row => row.id !== donor.id ? row :
+    { ...row, bones: [donorRoot, { ...armBone, parentBoneId: donorRoot.id }, { ...spareBone, parentBoneId: donorRoot.id }] }) });
+  base = new ShotService().create(base, { name: '试装镜', durationMs: 1000 });
+  const shotId = base.shots[0]!.id;
+  const created = new LayerService().createFromAdaptiveCharacter(base, shotId, original.id, { x: 100, y: 100 });
+  const layerId = created.layer.id;
+  const input = { libraryDirectory: folder, sourceProjectRoot: source.sourceRoot, characterId: original.id };
+  await projects.save(source.sourceRoot, created.project);
+  const first = await library.publishCharacter(input);
+  const { planCharacterAppearance } = await import('../../src/domain/services/CharacterAppearanceService');
+  const { applyDesktopCharacterEdit } = await import('../../src/renderer/shell/desktopAutomationCharacter');
+  let trial = planCharacterAppearance(created.project, { characterId: original.id, rigDonorId: donor.id, choices: [],
+    scope: { kind: 'instance', shotId, layerId }, rigSupplement: { partIds: [arm.partId, spare.partId] } }).project;
+  const gesture = source.sourceProject.assets.find(asset => asset.name === 'BodyBitmap')!;
+  trial = applyDesktopCharacterEdit(trial, { name: 'character.part.instance.edit', shotId, layerId, partId: arm.partId,
+    edit: { kind: 'attachment-key', mode: 'source', timeMs: 250,
+      source: { kind: 'image', assetId: gesture.id, imageMapping: body.imageMapping } } }, () => {}).project;
+  await projects.save(source.sourceRoot, trial);
+  const scope = { projectRoot: source.sourceRoot, project: (await projects.openReadOnly(source.sourceRoot)).project, baseRevision: 1, openInstanceId: 9 };
+  const readSnapshot = () => ({ ...scope, revision: 1 });
+  const access = { library, resources: new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot }), readSnapshot };
+  const selection = { shotId, layerId, partIds: [arm.partId], hidePartIds: [], frameMs: 250 };
+  const result = await runLibraryOperation(access, folder, { kind: 'trial-preview', characterId: original.id, selection }, scope);
+  expect(result.trialPreview).toMatchObject({ previousVersionId: first.version.id, addedParts: [{ partId: arm.partId, name: arm.displayName, assetId: gesture.id }] });
+  await expect(runLibraryOperation(access, folder, { kind: 'publish', characterId: original.id, pendingReview: true,
+    trial: { selection: { ...selection, frameMs: 0 }, expectedDigest: result.trialPreview!.digest } }, scope)).rejects.toThrow('重新预览');
+  const gestureFile = path.join(source.sourceRoot, gesture.relativePath);
+  const gestureBytes = await readFile(gestureFile);
+  await writeFile(gestureFile, Buffer.from('changed after preview'));
+  await expect(runLibraryOperation(access, folder, { kind: 'publish', characterId: original.id, pendingReview: true,
+    trial: { selection, expectedDigest: result.trialPreview!.digest } }, scope)).rejects.toThrow('依赖已变化');
+  await expect(runLibraryOperation(access, folder, { kind: 'trial-preview', characterId: original.id, selection }, scope)).rejects.toThrow('依赖已变化');
+  await writeFile(gestureFile, gestureBytes);
+  const command = DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000,
+    sessionId: randomUUID(), command: { name: 'resource.library', session: { sessionId: randomUUID(), projectId: scope.project.id, instanceId: 9 },
+      expectedRevision: 1, libraryDirectory: folder, operation: { kind: 'publish', characterId: original.id, pendingReview: true,
+        trial: { selection, expectedDigest: result.trialPreview!.digest } } } }).command;
+  if (command.name !== 'resource.library') throw Error('command');
+  const pending = await runDesktopLibraryOperation(access, source.sourceRoot, command);
+  expect(pending.ok).toBe(true);
+  const trialVersion = (await library.list(folder))[0]!.versions.at(-1)!;
+  expect(trialVersion.review).toBe('pending');
+  expect((await library.resolveVersion(folder, first.entry.id)).version.id).toBe(first.version.id);
+  const openEpisode = async (name: string, versionId?: string) => {
+    const episode = await projects.create(path.join(directory, name + '.pandastage'), { name });
+    const target = { projectRoot: episode.projectRoot, project: episode.project, baseRevision: 0, openInstanceId: 12 };
+    const read = () => ({ ...target, revision: 0 });
+    const resources = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+    const chosen = await runLibraryOperation({ library, resources, readSnapshot: read }, folder,
+      { kind: 'select', entryId: first.entry.id, versionId, mode: 'follow' }, target);
+    if (!chosen.selection?.ok || chosen.selection.status !== 'selected') throw Error('selection');
+    await resources.importResources({ ...target, sourceToken: chosen.selection.sourceToken, resources: [{ kind: 'character', id: original.id }] });
+    return episode.projectRoot;
+  };
+  const oldEpisode = await openEpisode('old');
+  const oldActor = (await projects.openReadOnly(oldEpisode)).project.characters[0];
+  expect(oldActor).toMatchObject({ parts: [{ displayName: body.displayName }], bones: [{ restLocal: { x: 0 } }] });
+  const { castApprovedTrials } = await import('../../src/main/services/SeriesApprovedTrialCasting');
+  const seriesProjects = new ProjectService({ castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projects, library, recognizedDefault) });
+  const installed = (await projects.openReadOnly(oldEpisode)).project;
+  const slotId = randomUUID();
+  const spec = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+    retain: { actors: true, sets: false, recipes: false, director: false, subtitles: true, delivery: false },
+    slots: [{ id: slotId, label: '新集演员', kind: 'actor' as const, defaultId: oldActor!.id, required: true }] };
+  const template = await seriesProjects.saveAsTemplate({ projectRoot: oldEpisode, project: installed, revision: 0,
+    parentDirectory: directory, templateName: 'series', series: spec });
+  const { DesktopAutomationSocketCommandSchema } = await import('../../src/shared/desktop-automation-api');
+  const create = (name: string, bindings?: Record<string, string>, resourceMode?: 'follow' | 'frozen' | 'independent') => {
+    const parsed = DesktopAutomationSocketCommandSchema.parse({ name: 'series.template', sessionId: randomUUID(),
+      action: { kind: 'episode.create', name, parentDirectory: directory, templateRoot: template.projectRoot,
+        episode: { episodeId: randomUUID(), operationId: randomUUID(), templateVersionId: spec.versionId,
+          productionOrder: 1, storyStart: 0, storyEnd: 1, ...(resourceMode && { resourceMode }), bindings } } });
+    if (parsed.name !== 'series.template' || parsed.action.kind !== 'episode.create') throw Error('command');
+    expect(parsed.action.episode.resourceMode).toBe(resourceMode);
+    return seriesProjects.createAt(parsed.action.parentDirectory, parsed.action.name, { name }, parsed.action.templateRoot, parsed.action.episode);
+  };
+  const cast = (project: Project) => project.characters.find(row => row.id === project.seriesTemplate?.resolved?.[slotId]);
+  const beforePromotion = await create('before-promotion');
+  expect(cast(beforePromotion.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  await library.decideVersion(folder, first.entry.id, trialVersion.id, 'approved');
+  const afterPromotion = await create('after-promotion');
+  expect(cast(afterPromotion.project)).toMatchObject({ name: '新集演员', parts: [{ displayName: body.displayName }, { displayName: arm.displayName }],
+    bones: [{ restLocal: { x: 0 } }, { semanticSlot: 'hand.R', restLocal: { x: 25 } }],
+    importProvenance: { library: { versionId: trialVersion.id, mode: 'frozen' } } });
+  expect(afterPromotion.project.seriesTemplate?.episode?.resourceMode).toBe('frozen');
+  const followingEpisode = await create('follow-template-actor', undefined, 'follow');
+  expect(cast(followingEpisode.project)?.importProvenance?.library).toMatchObject({ versionId: trialVersion.id, mode: 'follow' });
+  const independentEpisode = await create('independent-template-actor', undefined, 'independent');
+  expect(cast(independentEpisode.project)).toMatchObject({ parts: [{ displayName: body.displayName }] });
+  expect(cast(independentEpisode.project)?.importProvenance?.library).toBeUndefined();
+  const explicitlyOld = await create('explicit-template-actor', { [slotId]: oldActor!.id });
+  expect(cast(explicitlyOld.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  const frozenEpisode = await create('frozen-template-actor', undefined, 'frozen');
+  expect(cast(frozenEpisode.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  expect(await seriesProjects.readSeriesTemplate(template.projectRoot)).toEqual(template.project);
+  expect((await projects.openReadOnly(beforePromotion.projectRoot)).project).toEqual(beforePromotion.project);
+  const approved = await library.resolveVersion(folder, first.entry.id);
+  expect(approved.version.id).toBe(trialVersion.id);
+  const packageProject = (await projects.openReadOnly(approved.projectRoot)).project;
+  const actor = packageProject.characters[0]!;
+  expect(actor).toMatchObject({ parts: [{ partId: body.partId }, { partId: arm.partId, assetId: gesture.id }], bones: [rootBone, armBone] });
+  expect(packageProject.assets.some(asset => asset.id === source.bgAssetId)).toBe(false);
+  const publishedFile = path.join(approved.projectRoot, packageProject.assets.find(asset => asset.id === gesture.id)!.relativePath);
+  const publishedBytes = await readFile(publishedFile);
+  await writeFile(publishedFile, Buffer.from('invalid approved dependency'));
+  await expect(create('blocked-cast')).rejects.toThrow('依赖已变化');
+  expect(await readdir(directory)).not.toContain('blocked-cast.pandastage');
+  await writeFile(publishedFile, publishedBytes);
+  expect((await projects.openReadOnly(source.sourceRoot)).project).toEqual(scope.project);
+  const newEpisode = await openEpisode('new');
+  expect((await projects.openReadOnly(newEpisode)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }, { displayName: arm.displayName }], bones: [{ restLocal: { x: 0 } }, { restLocal: { x: 25 } }] });
+  expect((await projects.openReadOnly(oldEpisode)).project.characters[0]).toEqual(oldActor);
+  const explicitOld = await openEpisode('explicit-old', first.version.id);
+  expect((await projects.openReadOnly(explicitOld)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }] });
+});
+
+it('imports only a verified handoff item through two isolated continuity stores, then reopens and edits a native action without changing its source', async () => {
+  const { SeriesPerformanceHandoffPacketSchema } = await import('../../src/shared/desktop-automation-series-api');
+  const { ProjectResourceImportSelectionSchema } = await import('../../src/shared/project-resource-import-api');
+  const original = await createSourceFixture(await makeTempDir('panda-handoff-original-'));
+  const receiving = await createSourceFixture(await makeTempDir('panda-handoff-receiver-'));
+  const projects = new ProjectService(), actor = original.sourceProject.characters[0]!, receiver = receiving.sourceProject.characters[0]!;
+  if (actor.mode !== 'adaptive-parts' || receiver.mode !== 'adaptive-parts') throw Error('fixture actors');
+  const actionId = randomUUID(), part = actor.parts[0]!;
+  actor.actions = [{ id: actionId, name: '独立试步', kind: 'layered', tracks: [{ partId: part.partId, property: 'transform.rotationDeg',
+    keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' }, { timeMs: 500, value: 50, interpolationToNext: 'linear' },
+      { timeMs: 1000, value: 100, interpolationToNext: 'linear' }] }] }];
+  const staged = (fixture: typeof original) => {
+    const project = new ShotService().create(fixture.sourceProject, { name: '试步', durationMs: 2000 });
+    const shot = project.shots[0]!;
+    return new LayerService().createFromAdaptiveCharacter(project, shot.id, fixture.characterId, { x: 400, y: 300 });
+  };
+  const source = staged(original), destination = staged(receiving);
+  const sourceShotId = source.project.shots[0]!.id, targetShotId = destination.project.shots[0]!.id;
+  const sourceProject = upsertCharacterActionEvent(source.project, sourceShotId, source.layer.id, { actionId, startMs: 500, endMs: 1500 });
+  await projects.save(original.sourceRoot, sourceProject);
+  const sourceBytes = await readFile(path.join(original.sourceRoot, 'project.json'));
+  let live = { project: (await projects.save(receiving.sourceRoot, destination.project)).project, revision: 0, openInstanceId: 10, dirty: false };
+  const targetRoot = await realpath(receiving.sourceRoot), readLive = (root: string) => root === targetRoot ? live : null;
+  const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readLive });
+  const senderData = await makeTempDir('panda-handoff-sender-data-'), receiverData = await makeTempDir('panda-handoff-receiver-data-');
+  const sender = createDesktopAutomationSeries({ userData: senderData, projectService: projects });
+  const receiverApp = () => createDesktopAutomationSeries({ userData: receiverData, projectService: projects,
+    readLiveOpeningSnapshot: readLive, selectFlashback: (...args) => importer.selectSourceProject(...args) });
+  const receiverSeries = receiverApp();
+  const call = async (service: typeof sender, command: DistributedOmitFlashback) => {
+    const result = await service({ name: 'series.continuity', seriesId: 'handoff', ...command } as DesktopSeriesCommand);
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+  const event = sourceProject.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!;
+  const range = { shotId: sourceShotId, layerId: source.layer.id, eventId: event.id, startMs: 750, endMs: 1250 };
+  const register = async (app: typeof sender, permitted: boolean) => {
+    for (const [id, root, projectId, order] of [
+      ['old', original.sourceRoot, sourceProject.id, 1], ['new', targetRoot, live.project.id, 2],
+    ] as const) await call(app, { action: 'link-episode', episode: { episodeId: id, projectRoot: root, projectId, label: id,
+      productionOrder: order, story: { start: order * 1000, end: order * 1000 + 500 } } });
+    await call(app, { action: 'bind', binding: { episodeId: 'old', identityId: 'actor', objectId: actor.id, label: '角色', kind: 'character' } });
+    await call(app, { action: 'bind', binding: { episodeId: 'new', identityId: 'actor', objectId: receiver.id, label: '接收角色', kind: 'character' } });
+    await call(app, { action: 'save-resource', resource: { id: 'stride', episodeId: 'old', resourceId: actionId, kind: 'character-action',
+      status: 'unused-candidate', recordedBy: '作者', suitability: '步态', selection: range } });
+    if (!permitted) return;
+    const proof = await call(app, { action: 'review-performance', resourceRecordId: 'stride' });
+    await call(app, { action: 'approve-resource', resourceRecordId: 'stride', expectedDefinitionHash: proof.definitionHash as string,
+      expectedPerformanceHash: proof.performanceHash as string, approval: { director: '作者', scope: { kind: 'series' }, note: '脚跟先着地',
+        performance: { ...range, usage: 'example', conditions: '稳走', reasonAuthor: '作者' } } });
+  };
+  await register(sender, true); await register(receiverSeries, false);
+  const manifest = await call(sender, { action: 'prepare-performance-handoff', episodeId: 'old', resourceRecordIds: ['stride'], shareMetadata: true });
+  const packet = SeriesPerformanceHandoffPacketSchema.parse(manifest.packet);
+  expect(JSON.stringify(packet)).not.toContain('脚跟先着地'); expect(JSON.stringify(packet)).not.toContain(original.sourceRoot);
+  const check = { action: 'preview-performance-handoff' as const, episodeId: 'new', packet };
+  expect(await call(receiverSeries, check)).toMatchObject({ rows: [{ status: 'stale-or-not-approved', reasonCode: 'not-approved' }] });
+  const proof = await call(receiverSeries, { action: 'review-performance', resourceRecordId: 'stride' });
+  await call(receiverSeries, { action: 'approve-resource', resourceRecordId: 'stride', expectedDefinitionHash: proof.definitionHash as string,
+    expectedPerformanceHash: proof.performanceHash as string, approval: { director: '作者', scope: { kind: 'series' }, note: '脚跟先着地',
+      performance: { ...range, usage: 'example', conditions: '稳走', reasonAuthor: '作者' } } });
+  const invalid = { ...packet, performances: [...packet.performances, { ...packet.performances[0]!, performanceHash: 'f'.repeat(64) }] };
+  const preview = await call(receiverSeries, { ...check, packet: invalid });
+  expect(preview).toMatchObject({ rows: [{ status: 'mapping-ready', editableAction: true, reason: '脚跟先着地', reasonAuthor: '作者' },
+    { status: 'stale-or-not-approved', reasonCode: 'version-or-identity-mismatch' }] });
+  const row = (preview.rows as { borrowOccurrence: Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence']; characterId: string }[])[0]!;
+  const before = await readFile(path.join(targetRoot, 'project.json'));
+  const prepare = { action: 'prepare-flashback' as const, episodeId: 'new', occurrence: row.borrowOccurrence, currentCharacterId: row.characterId,
+    handoffReference: packet.performances[0] };
+  const ready = await call(receiverSeries, prepare);
+  expect(await readFile(path.join(targetRoot, 'project.json'))).toEqual(before);
+  const selected = ProjectResourceImportSelectionSchema.parse(ready.selection);
+  expect(selected.actionTarget?.characterId).toBe(receiver.id);
+  const scope = () => ({ projectRoot: targetRoot, project: live.project, baseRevision: live.revision, openInstanceId: live.openInstanceId });
+  const result = await importer.importResources({ ...scope(), sourceToken: ready.sourceToken as string, resources: [selected], reuseIdenticalAssets: false });
+  expect(result.importedActions).toMatchObject([{ characterId: receiver.id }]);
+  expect(result.project.shots).toEqual(live.project.shots);
+  live = { ...live, project: result.project, revision: result.savedRevision };
+  const imported = result.importedActions![0]!.actionId;
+  const reopened = (await projects.openReadOnly(targetRoot)).project;
+  const placed = upsertCharacterActionEvent(reopened, targetShotId, destination.layer.id, { actionId: imported, startMs: 0, endMs: 500 });
+  const placedEvent = placed.shots[0]!.timelineEvents.find(row => row.type === 'character-action')!;
+  const copied = duplicateCharacterActionForInstance(placed, { shotId: targetShotId, layerId: destination.layer.id, eventId: placedEvent.id });
+  const edit = resolveCharacterActionInstanceEdit(copied.project, targetShotId, destination.layer.id, 250);
+  if (!edit) throw Error('Expected independent editable source key');
+  const changed = writeCharacterActionInstanceValues(copied.project, edit, receiver.parts[0]!.partId, { 'transform.rotationDeg': 61 });
+  await projects.save(targetRoot, changed);
+  const final = (await projects.openReadOnly(targetRoot)).project;
+  const action = final.characters.find(row => row.id === receiver.id)?.actions?.find(row => row.id === copied.actionId);
+  expect(action).toMatchObject({ tracks: [{ keys: expect.arrayContaining([expect.objectContaining({ timeMs: 250, value: 61 })]) }] });
+  expect(await readFile(path.join(original.sourceRoot, 'project.json'))).toEqual(sourceBytes);
+  live = { ...live, project: final, revision: live.revision + 1 };
+  const recheck = await call(receiverApp(), check);
+  expect(recheck).toMatchObject({ rows: [{ status: 'mapping-ready', reason: '脚跟先着地' }] });
+});

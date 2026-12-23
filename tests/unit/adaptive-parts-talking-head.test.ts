@@ -959,3 +959,36 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforeBatch + 2);
   });
 });
+
+it('freezes only an independently configured mouth during a temporary expression, retaining source events and restoring native frames', async () => {
+  const { rehearseComicPerfCue } = await import('../../src/domain/services/ComicPerfCueService');
+  const { project: base, characterId, layerId, graphicExprId, smileExprId } = buildPhaseCProject();
+  const mouthId = crypto.randomUUID(), restId = crypto.randomUUID(), openId = crypto.randomUUID(), eventId = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, characters: base.characters.map(character => character.id === characterId && character.mode === 'adaptive-parts' ? {
+    ...character, parts: [...character.parts, makePart(mouthId, 'Independent mouth', ASSET_MOUTH, 120, 90, 5, -35, -95)],
+    mouthPoseSet: { poses: [
+      { id: openId, name: 'Open', target: { kind: 'mouth', partId: mouthId }, source: { kind: 'image', assetId: ASSET_MOUTH } },
+      { id: restId, name: 'Rest', target: { kind: 'mouth', partId: mouthId }, source: { kind: 'image', assetId: ASSET_SMILE } },
+    ], restPoseId: restId, driveMode: 'mouth-poses', analyzerMapping: { rest: restId, open: openId, closed: restId, round: openId, wide: openId } },
+  } : character), shots: base.shots.map(shot => ({ ...shot, dialogues: shot.dialogues.map(line => ({ ...line, speakerLayerId: layerId })),
+    timelineEvents: [...shot.timelineEvents, { id: eventId, layerId, type: 'mouth-pose', origin: 'generated', poseId: openId,
+      dialogueId: shot.dialogues[0]!.id, generationId: crypto.randomUUID(), startMs: 250, endMs: 1000 }] })) });
+  const line = project.shots[0]!.dialogues[0]!;
+  const cue = { dialogueId: line.id, token: '师妹', offsetFrames: 5, durationFrames: 4 };
+  const target = { kind: 'expression' as const, layerId, expressionId: graphicExprId, mouth: 'freeze-rest' as const };
+  const next = rehearseComicPerfCue(project, IDS.shot, { cue, target });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(next)));
+  const added = saved.shots[0]!.timelineEvents.find(row => row.type === 'mouth-pose' && row.origin === 'manual')!;
+  expect(added).toMatchObject({ poseId: restId, layerId });
+  const source = project.shots[0]!, shot = saved.shots[0]!;
+  const frame = (at: number) => evaluateExportShotAtTime(saved, shot, at).layers.find(row => row.id === layerId)!;
+  expect(frame(added.startMs).currentExpressionId).toBe(graphicExprId);
+  expect(frame(added.startMs).mouthPose?.id).toBe(restId);
+  expect(frame(added.endMs).currentExpressionId).toBe(smileExprId);
+  const originalEnd = evaluateExportShotAtTime(project, source, added.endMs).layers.find(row => row.id === layerId)!;
+  expect(frame(added.endMs).mouthPose?.id).toBe(originalEnd.mouthPose?.id);
+  expect(shot.timelineEvents.find(row => row.id === eventId)).toEqual(source.timelineEvents.find(row => row.id === eventId));
+  expect(shot.dialogues).toEqual(source.dialogues); expect(shot.audioClips).toEqual(source.audioClips);
+  const manual = setManualMouthPose(project, IDS.shot, layerId, crypto.randomUUID(), { poseId: openId, startMs: added.startMs, endMs: added.endMs });
+  expect(() => rehearseComicPerfCue(manual, IDS.shot, { cue, target })).toThrow(/人工口型/u);
+});

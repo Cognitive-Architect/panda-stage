@@ -353,6 +353,8 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       sourceProjectUpdatedAt: z.string().datetime().optional(),
       importedAssets: z.array(AssetSchema),
       reusedAssetIds: z.array(IdSchema),
+      /** Actual copies caused by disk verification failure, not preview estimates. */
+      degradedAssetReuseCount: NonNegativeIntSchema.optional(),
       importedAnimations: z.array(ProjectAnimationDefinitionSchema),
       reusedAnimationIds: z.array(IdSchema).optional(),
       importedCharacters: z.array(CharacterSchema),

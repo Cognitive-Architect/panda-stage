@@ -231,8 +231,11 @@ export function ExportRendererApp(): React.JSX.Element {
     () => formalRequest ? buildDialogueSubtitleCues(captionShot.dialogues) : PROBE_SUBTITLE_CUES,
     [formalRequest, captionShot.dialogues],
   );
-  const { subtitle, evaluatedShot, evaluateMs } = useMemo(() => {
-    const startedAt = exportFrameTimingEnabled ? performance.now() : null;
+  const { subtitle, evaluatedShot, evaluateMs, evaluationToken } = useMemo(() => {
+    const startedAt = formalRequest || exportFrameTimingEnabled ? performance.now() : null;
+    // Stamp only an evaluation performed on behalf of the active request.
+    // Reusing a previously evaluated pose must not duplicate its duration.
+    const evaluationToken = activeFrameRef.current ? exportFrameRenderToken(activeFrameRef.current) : undefined;
     if (formalRequest) {
       const evaluation = evaluateFormalExportFrame(
         project,
@@ -244,12 +247,13 @@ export function ExportRendererApp(): React.JSX.Element {
         frameRequest?.compositionSampleTimeMs,
         formalPosition?.occurrenceId,
       );
-      return { ...evaluation, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
+      return { ...evaluation, evaluationToken, evaluateMs: startedAt === null ? null : performance.now() - startedAt };
     }
     const evaluatedBaseShot = evaluateShotAtTime(shot, shotLocalTimeMs, project);
     return {
       subtitle: evaluateSubtitleAtTime(subtitleCues, evaluatedBaseShot.timeMs),
       evaluatedShot: evaluatedBaseShot,
+      evaluationToken,
       evaluateMs: startedAt === null ? null : performance.now() - startedAt,
     };
   }, [
@@ -628,7 +632,7 @@ export function ExportRendererApp(): React.JSX.Element {
             const patch = bounds ? context.getImageData(bounds.x, bounds.y, bounds.width, bounds.height).data : null;
             return { payload: { rgbaAttemptId, rgbaBaseFrameIndex, rgbaPatch: bounds && patch
               ? { ...bounds, bytes: new Uint8Array(patch.buffer, patch.byteOffset, patch.byteLength) } : null },
-              timing: null, readbackMs: performance.now() - readStartedAt };
+              timing: null, readbackMs: bounds && patch ? performance.now() - readStartedAt : null };
           }
           if (!activeFrame.readCanvas) {
             const context = outputCanvas.getContext('2d');
@@ -663,21 +667,41 @@ export function ExportRendererApp(): React.JSX.Element {
         ) {
           return;
         }
-        const readyAt = exportFrameTimingEnabled ? performance.now() : 0;
-        const canvasReadMs = await window.pandaStageHidden.frameReady({
-          jobId: activeFrame.jobId,
-          frameIndex: activeFrame.frameIndex,
-          timeMs: activeFrame.timeMs,
-          ...(activeFrame.shotId === undefined
-            ? {}
-            : {
-                shotId: activeFrame.shotId,
-                shotLocalTimeMs: activeFrame.shotLocalTimeMs,
-              }),
-          width: outputCanvas.width,
-          height: outputCanvas.height,
-          ...payload,
-        });
+        const readyAt = formalRequest || exportFrameTimingEnabled ? performance.now() : 0;
+        const token = exportFrameRenderToken(activeFrame);
+        const exactDraw = (element: HTMLElement | null | undefined) => {
+          if (exportStageDrawMode !== 'explicit-sync' || element?.dataset.stageDrawnRenderToken !== token) return undefined;
+          const value = element.dataset.stageDrawDurationMs;
+          if (!value) return undefined;
+          const duration = Number(value);
+          return Number.isFinite(duration) && duration >= 0 ? duration : undefined;
+        };
+        const primaryDrawMs = exactDraw(stage);
+        const outgoingDrawMs = transition ? exactDraw(outgoingElement) : undefined;
+        const captureTiming = formalRequest ? {
+          ...(evaluationToken === token && evaluateMs !== null ? { evaluationMs: evaluateMs } : {}),
+          ...(primaryDrawMs !== undefined && { primaryDrawMs }),
+          ...(outgoingDrawMs !== undefined && { outgoingDrawMs }),
+          stageCaptureMs, outputCompositionMs,
+          ...(readbackMs !== null && { pixelReadbackMs: readbackMs }),
+          // PNG snapshot/blob/encoding is a combined boundary. It does not
+          // establish a separate GPU pixel readback duration.
+          ...(!rgbaAttemptId && { pngCaptureEncodeMs: readyAt - pngEncodingStartedAt }),
+        } : undefined;
+        const frameIdentity = {
+          jobId: activeFrame.jobId, frameIndex: activeFrame.frameIndex, timeMs: activeFrame.timeMs,
+          width: outputCanvas.width, height: outputCanvas.height, ...(captureTiming && { captureTiming }),
+        };
+        let canvasReadMs: number | undefined;
+        if ('rgbaPatch' in payload) {
+          if (!activeFrame.shotId || activeFrame.shotLocalTimeMs === undefined) throw Error('Raster patch requires exact Shot identity.');
+          canvasReadMs = await window.pandaStageHidden.frameReady({ ...frameIdentity, shotId: activeFrame.shotId,
+            shotLocalTimeMs: activeFrame.shotLocalTimeMs, ...payload });
+        } else {
+          canvasReadMs = await window.pandaStageHidden.frameReady({ ...frameIdentity,
+            ...(activeFrame.shotId !== undefined && { shotId: activeFrame.shotId, shotLocalTimeMs: activeFrame.shotLocalTimeMs }),
+            ...payload });
+        }
         if (activeFrameRef.current !== activeFrame || cancelledJobIdsRef.current.has(activeFrame.jobId)) return;
         if (exportFrameTimingEnabled) {
           const stageDuration = (key: string): number | null => {
@@ -734,7 +758,7 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, failFrame, formalRequest, project.height, project.width, transition]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, evaluationToken, failFrame, formalRequest, project.height, project.width, transition]);
 
   return (
     <main className="hidden-stage-shell">

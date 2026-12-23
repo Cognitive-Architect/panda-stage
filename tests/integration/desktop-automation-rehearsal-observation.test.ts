@@ -16,6 +16,7 @@ import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-she
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -38,7 +39,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   sample.writeUInt16LE(16, 34); sample.write('data', 36); sample.writeUInt32LE(sample.length - 44, 40);
   for (let i = 44; i < sample.length; i += 2) sample.writeInt16LE(Math.round(2000 * Math.sin((i - 44) * Math.PI * 440 / 48_000)), i);
   const audioId = randomUUID(), cueId = randomUUID(), audioClipId = randomUUID();
-  const lateAudioId = randomUUID();
+  const lateAudioId = randomUUID(), missingNoteClipId = randomUUID();
   const seamMarkerId = randomUUID(), landingId = randomUUID(), referenceId = randomUUID(), referenceHash = 'a'.repeat(64);
   const timelineMarkers = [{ id: landingId, name: '左脚 1', timeMs: frameTimeMs(20), footContact: {
     layerId: IDS.layerChar, side: 'left', occurrence: 1, phase: 'landing', origin: 'observed',
@@ -130,10 +131,12 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   let collidePlayback = false;
   let dropPriorityFrame = false;
   let dropDefaultLaneOpeningAudio = false;
+  let soundtrackRenders = 0;
   let defaultOpeningAudioPath: string | undefined;
   const observation = createDesktopFrameObservationJobs({
     getActiveJobId: service.getActiveJobId.bind(service), getJob: service.getJob.bind(service), cancelJob: service.cancelJob.bind(service),
     renderObservationSoundtrack: async (...args) => {
+      soundtrackRenders++;
       const outPath = args[1];
       const result = await service.renderObservationSoundtrack(...args);
       if (dropDefaultLaneOpeningAudio) {
@@ -269,6 +272,29 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       peakOutsideSample: { frameIndex: 0 },
     } });
     for (const row of reachResult.geometry.reach.observations) expect(row.protrusionPx).toBeCloseTo(10, 5);
+    const window = { ...geometryInput, samples: { kind: 'reach-window', startFrame: 114, endFrame: 128, omitFrames: [120] } };
+    const gap = (await run('observe.frames', { ...window, session, jobId: randomUUID() })).data;
+    expect(gap.geometry.reach).toMatchObject({ coverageWindow: {
+      startFrame: 114, endFrame: 128, expectedFrames: 15, measuredFrames: 14, missingFrames: [{ startFrame: 120, endFrame: 120 }],
+    }, outsideSampleRuns: [{ startFrame: 114, endFrame: 119 }, { startFrame: 121, endFrame: 128 }] });
+    const complete = (await run('observe.frames', { ...window, samples: { ...window.samples, omitFrames: [] }, session, jobId: randomUUID() })).data;
+    expect(complete.geometry.reach).toMatchObject({ coverageWindow: { measuredFrames: 15, missingFrames: [] },
+      completeConsecutiveFrames: true, outsideSampleRuns: [{ startFrame: 114, endFrame: 128 }] });
+    const candidateWindow = randomUUID();
+    await run('rehearsal', { session, action: { kind: 'observe', ...window, setId: started.setId, candidateIds: candidateIds.slice(0, 2), jobId: candidateWindow } });
+    await observation.whenSettled(candidateWindow);
+    const candidateReceipt = (await run('job.status', { jobId: candidateWindow })).data;
+    expect(candidateReceipt.candidates).toHaveLength(2);
+    const observed = candidateReceipt.candidates[0];
+    await expect(run('rehearsal', { session, action: { kind: 'preview', setId: started.setId, candidateId: observed.id,
+      shotId: IDS.shot, auditLocation: { timeMs: frameTimeMs(121, project.fps), layerIds: [IDS.layerChar], revision },
+      currentCandidate: { revision, version: observed.version + 1 } } })).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+
+    for (const row of candidateReceipt.candidates) expect(row.geometry.reach.coverageWindow).toMatchObject({
+      expectedFrames: 15, measuredFrames: 14, missingFrames: [{ startFrame: 120, endFrame: 120 }],
+    });
+    expect(loads).toHaveLength(count);
+
 
     const unknownId = randomUUID();
     await run('rehearsal', { session, action: { kind: 'observe', ...geometryInput, jobId: unknownId,
@@ -292,7 +318,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
         ...(testAudio && { contactSound: { cueId, clipId: audioClipId, expectedOffsetMs: 0 } }),
         notes: [{ category: 'seam', frame: 32, candidateId: candidateIds[0], text: '人工检查标注',
           source: { kind: 'marker', id: seamMarkerId }, possibleCause: '人工怀疑接缝',
-          region: { x: 0, y: 0, width: 2, height: 2 } }],
+          region: { x: 0, y: 0, width: 2, height: 2 } },
+          { category: 'sound', frame: 23, candidateId: candidateIds[0], text: '人工核对错拍',
+            ...(testAudio && { source: { kind: 'audio-clip', id: audioClipId } }) },
+          ...(testAudio ? [{ category: 'sound', frame: 24, candidateId: candidateIds[0], text: '另一个不存在的声音',
+            source: { kind: 'audio-clip', id: missingNoteClipId } }] : [])],
         pictureComparison: { referenceId: started.setId, candidateId: candidateIds[0], region: { x: 1, y: 1, width: 1, height: 1 },
           locationLayerId: IDS.layerChar },
       }, follow: { width: 2, height: 2,
@@ -316,7 +346,18 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(continuous.candidates[1].audit.authoredNotes).toMatchObject([{
       category: 'seam', frame: 32, retainedFrame: true, timeMs: frameTimeMs(32), sourceStatus: 'resolved',
       source: { kind: 'marker', id: seamMarkerId }, possibleCause: '人工怀疑接缝',
-    }]);
+      evidence: { candidateVersion: continuous.candidates[1].version, picture: 'retained-not-inspected',
+        sound: testAudio ? 'lane-retained-not-listened' : 'unavailable', reference: { candidateId: started.setId,
+          candidateVersion: continuous.candidates[0].version, picture: 'retained-not-inspected' } },
+    }, {
+      category: 'sound', frame: 23, retainedFrame: true,
+      evidence: { picture: 'retained-not-inspected', sound: testAudio ? 'lane-retained-not-listened' : 'unavailable',
+        reference: { candidateId: started.setId, picture: 'retained-not-inspected', timeMs: frameTimeMs(23) },
+        ...(testAudio && { sourceSound: 'unverified' }) },
+    }, ...(testAudio ? [{
+      category: 'sound', frame: 24, sourceStatus: 'unavailable', source: { kind: 'audio-clip', id: missingNoteClipId },
+      evidence: { picture: 'retained-not-inspected', sound: 'lane-retained-not-listened', sourceSound: 'unverified' },
+    }] : [])]);
     const changedFrame = { frame: 32, timeMs: frameTimeMs(32), changedPixels: 1, bounds: { x: 1, y: 1, width: 1, height: 1 } };
     expect(continuous.candidates[1].audit.pictureEvidence).toMatchObject({
       referenceId: started.setId, candidateId: candidateIds[0], compared: [{ startFrame: 20, endFrame: 38 }], unexamined: [],
@@ -339,10 +380,18 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       picture: { referenceId: started.setId, candidateId: candidateIds[0], compared: [{ startFrame: 20, endFrame: 38 }],
         unexamined: [], changes: [changedFrame], firstChangeCertainInRange: true },
     } });
+    expect(auditedSummary.auditEvidence.candidates[1].authoredNotes).toEqual(continuous.candidates[1].audit.authoredNotes);
     if (testAudio) expect(auditedSummary.auditEvidence.candidates[0]).toMatchObject({ soundClock: 'checked', findings: expect.arrayContaining([
       expect.objectContaining({ code: 'contact-sound-clock', evidence: 'authored-clock', frame: 20,
         layerIds: [IDS.layerChar], clipId: audioClipId, retainedFrame: true }),
     ]) });
+    const focusedNote = (await run('rehearsal.frame.summary', { session, expectedRevision: revision,
+      shotId: IDS.shot, jobId: continuousId, focusFrames: [23], budget: { level: 'custom', maxImages: 1 } })).data;
+    expect(focusedNote).toMatchObject({ renderedFrames: 0, imageBytesReturned: 0,
+      groups: [{ frameIndex: 23, reason: 'focus', completeGroup: false, references: [{
+        candidateId: candidateIds[0], candidateVersion: continuous.candidates[1].version,
+        read: { name: 'rehearsal.frame.read', candidateId: candidateIds[0], frameIndex: 23, jobId: continuousId },
+      }] }], auditEvidence: { referencesOmitted: expect.arrayContaining([{ candidateId: candidateIds[0], candidateVersion: continuous.candidates[1].version, frame: 32 }]) } });
     expect(renderedTimes).toHaveLength(renderingBeforeSummary);
     expect(JSON.stringify(auditedSummary)).not.toContain('.png');
 
@@ -403,6 +452,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       expect(partial.candidates[1].audit.pictureEvidence).toMatchObject({
         unexamined: [{ startFrame: 23, endFrame: 23 }], changes: [changedFrame], firstChangeCertainInRange: false,
       });
+      expect(partial.candidates[1].audit.authoredNotes[1]).toMatchObject({ frame: 23, evidence: {
+        picture: 'retained-not-inspected', sound: 'unavailable', reference: { picture: 'missing' } } });
+      expect(partial.candidates[1].audit.authoredNotes[1].evidence.reference.timeMs).toBeUndefined();
       const partialSummary = (await summaryOf(partialId)).data;
       expect(partialSummary.auditEvidence).toMatchObject({
         candidates: expect.arrayContaining([expect.objectContaining({ candidateId: started.setId, geometryIncomplete: true,
@@ -463,6 +515,59 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     } })).rejects.toThrow('This jobId belongs to another command.');
     expect(observation.has(collidedJobId)).toBe(false);
     reserveExportOnObserve = reservedExportId = undefined;
+    if (testAudio) {
+      // An actual frozen FFmpeg mix feeds all cumulative playable WAVs. Each
+      // comparison round waits for the three-lane intersection, not just A.
+      const progressive = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 3),
+        continuous: { startFrame: 20, endFrame: 43, previewInitialPlayback: true } };
+      const start = renderedTimes.length;
+      const mixStart = soundtrackRenders;
+      let page: string | undefined;
+      let finalTail: Promise<RehearsalPlaybackTail | null> | undefined;
+      const middles: RehearsalPlaybackTail[] = [];
+      onRenderedTime = async () => {
+        if (renderedTimes.length === start + 37) {
+          const result = observation.controls(progressive.jobId, root, session, revision, 'open');
+          if (!result.ok) throw new Error(result.message);
+          page = result.data.playbackPath as string;
+          finalTail = observation.playbackTail(progressive.jobId, root, session, revision, page)?.(middle => middles.push(middle));
+        }
+        if (renderedTimes.length === start + 55) {
+          expect(middles[0]).toMatchObject({ afterFrame: 31, more: true, progressiveAudio: true });
+          expect(middles[0]!.lanes.every(lane => lane.audioSrc && lane.frames.length === 6)).toBe(true);
+          const status = observation.inspect({ name: 'job.status', jobId: progressive.jobId });
+          expect(status).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false } });
+        }
+      };
+      await run('rehearsal', { session, action: progressive });
+      await observation.whenSettled(progressive.jobId);
+      onRenderedTime = undefined;
+      expect(renderedTimes.length - start).toBe(72);
+      expect(soundtrackRenders - mixStart).toBe(3);
+      expect(middles).toHaveLength(1);
+      const final = await finalTail;
+      expect(final).toMatchObject({ afterFrame: 37, progressiveAudio: true });
+      expect(final!.lanes.map(lane => lane.frames.map(frame => frame.frameIndex))).toEqual(
+        Array.from({ length: 3 }, () => [38, 39, 40, 41, 42, 43]));
+      const html = await readFile(page!, 'utf8');
+      const initialSources = [...html.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match => match[1]!);
+      expect(initialSources).toHaveLength(3);
+      const readPcm = async (relative: string, count: number) => {
+        const bytes = await readFile(path.resolve(path.dirname(page!), decodeURIComponent(relative)));
+        const wave = readWaveMetadata(bytes)!;
+        expect(wave.sampleRate).toBe(48000);
+        expect(wave.dataBytes / wave.blockAlign).toBe(count * 2000);
+        return bytes.subarray(wave.dataOffset!, wave.dataOffset! + wave.dataBytes);
+      };
+      for (let i = 0; i < 3; i++) {
+        const opening = await readPcm(initialSources[i]!, 12);
+        const middle = await readPcm(middles[0]!.lanes[i]!.audioSrc!, 18);
+        const full = await readPcm(final!.lanes[i]!.audioSrc!, 24);
+        expect(opening).toEqual(middle.subarray(0, opening.length));
+        expect(middle).toEqual(full.subarray(0, middle.length));
+      }
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+    }
     const workBeforePriority = renderedTimes.length;
     const prioritized = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 4),
       continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27], previewInitialPlayback: true } };

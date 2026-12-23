@@ -212,6 +212,14 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
       canUpgrade, ...(reason ? { reason } : {}), sourceAvailable, name: target?.name ?? entry?.name ?? '已移除资源',
     } };
   }
+  if (operation.kind === 'trial-preview') {
+    const trialPreview = await access.library.previewTrial({ libraryDirectory: directory, sourceProjectRoot: snapshot.projectRoot,
+      characterId: operation.characterId, selection: operation.selection, expectedProject: snapshot.project });
+    const latest = access.readSnapshot(scope.projectRoot);
+    if (!latest || latest.openInstanceId !== snapshot.openInstanceId || latest.revision !== snapshot.revision)
+      throw Error('工程已变化，请重新选取试装部件。');
+    return { trialPreview };
+  }
   if (operation.kind === 'publish') {
     const published = await access.library.publishCharacter({ ...operation, libraryDirectory: directory,
       sourceProjectRoot: snapshot.projectRoot, expectedProject: snapshot.project });
@@ -257,10 +265,48 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     if (operation.impactScope) {
       if (latest.version.review !== 'approved' || !latest.reviewedProject || latest.entry.retired ||
         latest.version.id === prior.version.id) throw new Error('请选择更新且已认可的角色版本查看旧镜影响。');
-      const occurrenceImpact = previewLibraryCharacterShotImpact(snapshot.project, previous, next,
-        character.id, operation.impactScope, sync.changes);
+      const localScope = operation.impactScope.kind === 'series' ? { kind: 'episode' as const } : operation.impactScope;
+      const localImpact = previewLibraryCharacterShotImpact(snapshot.project, previous, next, character.id, localScope, sync.changes, latest.version.restrictedArtworkUses);
+      let occurrenceImpact = { ...localImpact, scope: operation.impactScope };
+      if (operation.impactScope.kind === 'series') {
+        const seriesId = snapshot.project.seriesTemplate?.spec.seriesId;
+        if (!seriesId) throw Error('当前工程没有系列来源；可继续检查本集。');
+        const roots = await access.library.knownProjectRoots(link.entryId);
+        if ((roots?.length ?? 0) > 32) throw Error('已登记系列工程过多，请逐集打开并核对。');
+        const currentRoot = await realpath(snapshot.projectRoot);
+        const rows = localImpact.rows.map(row => ({ ...row, projectId: snapshot.project.id, projectName: snapshot.project.name, currentProject: true }));
+        let unavailableProjectCount = 0;
+        for (const root of roots ?? []) {
+          if (root === currentRoot) continue;
+          try {
+            if (await realpath(root) !== root || !((await lstat(path.join(root, 'project.json'))).isFile()) ||
+                (await lstat(path.join(root, 'project.json'))).isSymbolicLink()) throw Error('工程位置变化');
+            const saved = await readEarlier(root);
+            if (saved.seriesTemplate?.kind !== 'episode' || saved.seriesTemplate.spec.seriesId !== seriesId) continue;
+            for (const actor of saved.characters) {
+              const historical = actor.importProvenance?.library;
+              if (historical?.entryId !== link.entryId || historical.mode === 'independent' ||
+                  actor.importProvenance?.sourceDefinitionId !== character.importProvenance?.sourceDefinitionId) continue;
+              const installedIndex = latest.entry.versions.findIndex(row => row.id === historical.versionId);
+              if (installedIndex < 0) throw Error('原版本不可核对');
+              if (installedIndex >= latest.entry.versions.findIndex(row => row.id === latest.version.id)) continue;
+              const loaded = await access.library.resolveVersion(directory, link.entryId, historical.versionId);
+              const before = loaded.reviewedProject ?? await readEarlier(loaded.projectRoot);
+              const comparison = previewResourceLibraryCharacterSync(saved, actor.id, before, next);
+              const impact = previewLibraryCharacterShotImpact(saved, before, next, actor.id, { kind: 'episode' }, comparison.changes, latest.version.restrictedArtworkUses);
+              rows.push(...impact.rows.map(row => ({ ...row, projectId: saved.id, projectName: saved.name, currentProject: false })));
+              if (rows.length > 32) throw Error(OLD_SHOT_IMPACT_SCOPE_LIMIT);
+            }
+          } catch (error) {
+            if (error instanceof Error && error.message === OLD_SHOT_IMPACT_SCOPE_LIMIT) throw error;
+            unavailableProjectCount++;
+          }
+        }
+        occurrenceImpact = { scope: operation.impactScope, rows, registryAvailable: roots !== null, knownProjectCount: roots?.length ?? 0,
+          unavailableProjectCount } as typeof occurrenceImpact;
+      }
       const proposal = operation.proposalPartId && operation.impactScope.kind === 'instance' &&
-        await verifyOldShotArtworkProposal(snapshot, occurrenceImpact, operation.impactScope, operation.proposalPartId);
+        await verifyOldShotArtworkProposal(snapshot, localImpact, operation.impactScope, operation.proposalPartId);
       const current = access.readSnapshot(scope.projectRoot);
       if (current?.project.id !== snapshot.project.id || current.projectRoot !== snapshot.projectRoot || current.revision !== snapshot.revision ||
         current.openInstanceId !== snapshot.openInstanceId) throw new Error('工程已变化，请重新检查旧镜。');

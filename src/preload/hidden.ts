@@ -93,15 +93,20 @@ const hiddenApi = Object.freeze({
           const bytes = native && packCanvasRgb(native.pixels, native.bgra, true);
           const rgbBytes = bytes ?? packCanvasRgb(context.getImageData(0, 0, frame.width, frame.height).data);
           const readbackMs = performance.now() - started;
-          sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameTransportReadySchema, { ...frame, rgbBytes });
+          sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameTransportReadySchema, { ...frame, rgbBytes,
+            ...(frame.captureTiming && { captureTiming: { ...frame.captureTiming, rgbReadbackAndPackMs: readbackMs } }) });
           return readbackMs;
         });
       }
       const pixels = context.getImageData(0, 0, frame.width, frame.height).data;
       const readbackMs = performance.now() - started;
+      const packedAt = performance.now();
+      const bytes = rgb24 ? { rgbBytes: packCanvasRgb(pixels) } :
+        { rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) };
       sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameTransportReadySchema, {
-        ...frame, ...(rgb24 ? { rgbBytes: packCanvasRgb(pixels) } :
-          { rgbaBytes: new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) }),
+        ...frame, ...bytes,
+        ...(frame.captureTiming && { captureTiming: { ...frame.captureTiming, pixelReadbackMs: readbackMs,
+          ...(rgb24 && { rgbPackMs: performance.now() - packedAt }) } }),
       });
       return readbackMs;
     }

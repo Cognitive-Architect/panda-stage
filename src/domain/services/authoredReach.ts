@@ -1,7 +1,8 @@
-import type { ObservationReachProbe } from '../../shared/desktop-frame-observation';
+import { frameTimeMs } from '../timeline/frame-grid';
+import type { ObservationReachProbe, ReachFrameWindow } from '../../shared/desktop-frame-observation';
 
 type Point = { x: number; y: number };
-type ReachSample = { frameIndex: number | null; shotTimeMs: number; reachPx?: number | null };
+type ReachSample = { frameIndex: number | null; shotTimeMs: number; reachPx?: number | null; reachScreen?: { tip: Point; torso: readonly Point[] } };
 
 export function distanceOutsideAuthoredBox(tip: Point, box: readonly [Point, Point, Point, Point]): number | null {
   if (![tip, ...box].every(({ x, y }) => Number.isFinite(x) && Number.isFinite(y))) return null;
@@ -21,8 +22,9 @@ export function distanceOutsideAuthoredBox(tip: Point, box: readonly [Point, Poi
   return Number.isFinite(distance) ? outside ? distance : 0 : null;
 }
 
-export function summarizeAuthoredReach(probe: ObservationReachProbe, samples: readonly ReachSample[]) {
-  const observations = samples.map(({ frameIndex, shotTimeMs, reachPx }) => ({ frameIndex, shotTimeMs, protrusionPx: reachPx ?? null }));
+export function summarizeAuthoredReach(probe: ObservationReachProbe, samples: readonly ReachSample[], fps?: number, window?: ReachFrameWindow, durationMs?: number) {
+  const observations = samples.map(({ frameIndex, shotTimeMs, reachPx, reachScreen }) => ({ frameIndex, shotTimeMs, protrusionPx: reachPx ?? null,
+    ...(reachScreen && { screenGeometry: reachScreen }) }));
   const ordered = [...new Map(observations.map(row => [row.shotTimeMs, row])).values()].sort((a, b) => a.shotTimeMs - b.shotTimeMs);
   const outsideSampleRuns: { startFrame: number; endFrame: number }[] = [];
   let peakOutsideSample: typeof ordered[number] | null = null;
@@ -41,7 +43,34 @@ export function summarizeAuthoredReach(probe: ObservationReachProbe, samples: re
     }
     previous = point;
   }
+  const native = ordered.filter(row => row.frameIndex !== null);
+  const firstFrame = window?.startFrame ?? native[0]?.frameIndex;
+  const lastFrame = window?.endFrame ?? native.at(-1)?.frameIndex;
+  const measured = new Set(native.filter(row => row.protrusionPx !== null).map(row => row.frameIndex!));
+  const missingFrames: { startFrame: number; endFrame: number }[] = [];
+  // Ordinary sparse samples can span a very long Shot. Build gaps from
+  // ordered measured frames, never allocate an array proportional to time.
+  if (firstFrame != null && lastFrame != null) {
+    let next = firstFrame;
+    for (const frame of [...measured].sort((a,b) => a-b)) {
+      if (frame < firstFrame || frame > lastFrame) continue;
+      if (frame > next) missingFrames.push({ startFrame: next, endFrame: frame - 1 });
+      next = frame + 1;
+    }
+    if (next <= lastFrame) missingFrames.push({ startFrame: next, endFrame: lastFrame });
+  }
+  const outsideIntervals = fps ? outsideSampleRuns.map(run => {
+    const startMs = frameTimeMs(run.startFrame, fps);
+    const endMs = Math.min(durationMs ?? Infinity, frameTimeMs(run.endFrame + 1, fps));
+    const duration = endMs - startMs;
+    return { ...run, startMs, endMs, durationMs: duration };
+  }) : undefined;
   return { basis: 'authored-torso-box', coordinateSpace: 'project-screen-pixels', probe,
-    visibility: 'unknown-not-measured', observations, outsideSampleRuns, peakOutsideSample, completeConsecutiveFrames,
+    visibility: 'unknown-not-measured', observations, outsideSampleRuns, peakOutsideSample,
+    completeConsecutiveFrames: completeConsecutiveFrames && missingFrames.length === 0,
+    ...(outsideIntervals && { outsideIntervals, coverageWindow: firstFrame != null && lastFrame != null ? {
+      startFrame: firstFrame, endFrame: lastFrame, expectedFrames: lastFrame - firstFrame + 1,
+      measuredFrames: measured.size, missingFrames,
+    } : null }),
     coverage: { requestedSamples: observations.length, measuredSamples: observations.filter(row => row.protrusionPx !== null).length } };
 }

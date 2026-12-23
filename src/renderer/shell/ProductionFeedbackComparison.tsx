@@ -1,9 +1,10 @@
 import { ProductionFeedbackDraft, type FeedbackDraftState } from './ProductionFeedbackDraft';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
-import { DesktopProductionComparisonWorkbenchSchema } from '../../shared/desktop-automation-api';
+import { DesktopProductionComparisonWorkbenchSchema, DesktopProductionFeedbackDraftSchema } from '../../shared/desktop-automation-api';
 import { ProductionFeedbackNotesSchema } from '../../shared/production-feedback-comparison';
 import { Button } from '../ui';
+import { FeedbackDraftRankingSchema, feedbackCauseLabels, type FeedbackDraftRanking } from '../../shared/production-feedback-draft';
 
 const timing = z.number().nullable();
 const run = z.object({
@@ -114,11 +115,14 @@ export function ProductionFeedbackComparison({ projectId, instanceId, onDraftSta
   const [earlierNotes, setEarlierNotes] = useState<NotesDraft>({});
   const [currentNotes, setCurrentNotes] = useState<NotesDraft>({});
   const [result, setResult] = useState<z.infer<typeof comparison>>();
+  const [ranking, setRanking] = useState<FeedbackDraftRanking>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [draftEditing, setDraftEditing] = useState(false);
+  const rankEpoch = useRef(0);
   const reportDraftState = useCallback((state: FeedbackDraftState) => {
     setDraftEditing(state !== 'clean');
+    if (state !== 'clean') { rankEpoch.current++; setRanking(undefined); }
     onDraftState?.(state);
   }, [onDraftState]);
   const epoch = useRef(0);
@@ -126,7 +130,7 @@ export function ProductionFeedbackComparison({ projectId, instanceId, onDraftSta
   const selectable = [earlier, current].every(id => z.uuid().safeParse(id.trim()).success) &&
     earlier.trim() !== current.trim() && (!generation.trim() || z.uuid().safeParse(generation.trim()).success);
 
-  function reset() { setResult(undefined); setError(''); }
+  function reset() { setResult(undefined); setRanking(undefined); setError(''); }
   async function lookup() {
     if (busy || !selectable) return;
     const request = ++epoch.current;
@@ -156,6 +160,30 @@ export function ProductionFeedbackComparison({ projectId, instanceId, onDraftSta
     }
   }
 
+  async function lookupRanking() {
+    if (busy || !selectable || draftEditing) return;
+    const request = ++epoch.current;
+    const rankRequest = ++rankEpoch.current;
+    setBusy(true); setRanking(undefined); setError('');
+    try {
+      const bridge = window.pandaStage.desktopAutomation;
+      const scope = await bridge.rehearsal({ name: 'query', target: { kind: 'project' } });
+      if (!scope.ok) throw new Error(scope.message);
+      const command = DesktopProductionFeedbackDraftSchema.parse({ name: 'production.feedback-draft',
+        session: scope.data.session, operationId: current.trim(), generation: generation.trim() || undefined,
+        action: { kind: 'rank', otherOperationId: earlier.trim() } });
+      if (request !== epoch.current) return;
+      if (command.session.projectId !== projectId || command.session.instanceId !== instanceId) throw new Error('工程已切换，请重新打开场记。');
+      const response = await bridge.rehearsal(command);
+      if (!response.ok) throw new Error(response.message);
+      if (request === epoch.current && rankRequest === rankEpoch.current) setRanking(FeedbackDraftRankingSchema.parse(response.data.ranking));
+    } catch (issue) {
+      if (request === epoch.current) setError(issue instanceof Error && !(issue instanceof z.ZodError) ? issue.message : '无法核对所选本机私稿。');
+    } finally { if (request === epoch.current) setBusy(false); }
+  }
+  const operationLabel = (id: string) => id === earlier.trim() ? '上次' : '这次';
+  const metricLabels = { repeatCount: '发生次数', activeMinutes: '主动耗时', errorCostMinutes: '出错代价（自报）', potentialSavedMinutes: '潜在节省（估计）' } as const;
+
   return <details>
     <summary>返工回执对照</summary>
     <p>选同一工程会话的两次返工。应用只计从提交到收到回执的时间；人工补记按接到请求起算，没有记录就留空。</p>
@@ -163,6 +191,7 @@ export function ProductionFeedbackComparison({ projectId, instanceId, onDraftSta
       <label>上次操作编号<input value={earlier} disabled={busy} onChange={e => { setEarlier(e.target.value); setEarlierNotes({}); reset(); }} /></label>
       <label>这次操作编号<input value={current} disabled={busy || draftEditing} onChange={e => { setCurrent(e.target.value); setCurrentNotes({}); reset(); }} /></label>
       <Button variant="secondary" disabled={busy || !selectable} onClick={() => void lookup()}>{busy ? '读取中…' : '查看对照'}</Button>
+      <Button variant="secondary" disabled={busy || !selectable || draftEditing} onClick={() => void lookupRanking()}>比较两份绕路私稿</Button>
     </div>
     <details>
       <summary>批次编号和人工补记</summary>
@@ -186,6 +215,19 @@ export function ProductionFeedbackComparison({ projectId, instanceId, onDraftSta
       <div className="performance-note-row"><Summary title="上次" row={result.earlier} /><Summary title="这次" row={result.current} /></div>
       {result.steps && <p>只在上次：{result.steps.onlyInEarlier.join('、') || '无'}；只在这次：{result.steps.onlyInCurrent.join('、') || '无'}</p>}
     </>}
+    {ranking && <section aria-label="绕路优先级">
+      <h4>绕路优先级（本机自报，不是应用实测）</h4>
+      <ul>{ranking.mechanical.map(row => <li key={row.operationId}>
+        {operationLabel(row.operationId)} · 修订 {row.source.submittedRevision} · 私稿 v{row.version} · {feedbackCauseLabels[row.cause]}：{row.observed}
+        {row.entry && <>；入口 {row.entry.name}（{row.entry.registered ? '已登记，当前可用性需核对' : '未登记，待查'}）</>}
+        ；待查：{row.remaining || '无'}
+      </li>)}</ul>
+      <dl>{(Object.keys(metricLabels) as Array<keyof typeof metricLabels>).map(key => <div key={key}>
+        <dt>{metricLabels[key]}</dt><dd>{ranking.rankings[key].known.map(id => `${operationLabel(id)} ${ranking.mechanical.find(row => row.operationId === id)!.metrics[key]}${key === 'repeatCount' ? ' 次' : ' 分钟'}`).join('、') || '无记录'}
+          {!!ranking.rankings[key].unknown.length && `；未知：${ranking.rankings[key].unknown.map(operationLabel).join('、')}`}</dd>
+      </div>)}</dl>
+      {!!ranking.creative.length && <p>主动审美选择不计入机械负担：{ranking.creative.map(row => operationLabel(row.operationId)).join('、')}</p>}
+    </section>}
     <ProductionFeedbackDraft key={current.trim() + ':' + generation.trim()} projectId={projectId} instanceId={instanceId}
       operationId={current.trim()} generation={generation.trim() || undefined} onEditingChange={reportDraftState} />
   </details>;

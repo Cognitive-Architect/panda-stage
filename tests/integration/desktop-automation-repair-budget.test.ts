@@ -172,8 +172,10 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
       durableBudget: { consumed: 2, known: 2, stopped: 'oscillation' } });
     const uncertain = await start(third, scopeAt(4));
     const uncertainCandidate = await derive(third, uncertain.setId);
+    await expect(verdict(third, uncertain.setId, randomUUID(), 'uncertain')).rejects.toThrow('尚未得到本地确认');
     expect(await verdict(third, uncertain.setId, uncertainCandidate.candidate.id, 'uncertain')).toMatchObject({
-      status: 'repair-stopped', reason: 'uncertain',
+      status: 'repair-stopped', reason: 'uncertain', role: 'director-judgment',
+      durableBudget: { consumed: 1, known: 1, stopped: 'uncertain', limit: 3 },
     });
 
     const durable = createRepairBudgetStore(dir);
@@ -259,18 +261,34 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     ]);
     expect(nativeDerives).toBe(previousDispatches);
     const retryUncertain = await start(fourth, scopeAt(4));
-    expect(retryUncertain.durableBudget).not.toHaveProperty('stopped');
-    expect(await derive(fourth, retryUncertain.setId, 12)).toMatchObject({ status: 'repair-candidate',
-      durableBudget: { consumed: 2, known: 2 } });
+    expect(retryUncertain.durableBudget).toMatchObject({ consumed: 1, known: 1, stopped: 'uncertain', limit: 3 });
+    const beforeUncertain = nativeDerives;
+    expect(await derive(fourth, retryUncertain.setId, 12)).toMatchObject({ status: 'repair-stopped',
+      reason: 'uncertain', durableBudget: { consumed: 1, known: 1 } });
+    expect(nativeDerives).toBe(beforeUncertain);
+    const unclearDirectory = await location(4);
+    const unclearResult = await readProof(unclearDirectory, '1.result');
+    expect(await readProof(unclearDirectory, '1.review')).toEqual({ attemptId: unclearResult.attemptId,
+      candidateId: uncertainCandidate.candidate.id, reason: 'uncertain', source: 'director-judgment' });
+    const manualUncertain = await start(fourth, { ...scopeAt(4), tier: 'trial', durableLocalBudget: undefined });
+    expect(await derive(fourth, manualUncertain.setId, 12)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
+    expect((await start(fourth, scopeAt(4))).durableBudget).toMatchObject({ consumed: 1, stopped: 'uncertain' });
+    const independent = await start(fourth, scopeAt(1));
+    expect(await derive(fourth, independent.setId, 14)).toMatchObject({ status: 'repair-candidate',
+      durableBudget: { consumed: 3, known: 3 } });
     const manualAfterStop = await start(fourth, { ...scopeAt(2), tier: 'trial', durableLocalBudget: undefined });
     expect(await derive(fourth, manualAfterStop.setId)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     expect((await start(fourth, scopeAt(2))).durableBudget).toMatchObject({ consumed: 1, stopped: 'no-gain' });
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
-    const sameRoot = await start(fourth);
+    const fifth = await connect();
+    const twiceReopened = await start(fifth, scopeAt(4));
+    expect(twiceReopened.durableBudget).toMatchObject({ consumed: 1, known: 1, stopped: 'uncertain' });
+    expect(await derive(fifth, twiceReopened.setId)).toMatchObject({ status: 'repair-stopped', reason: 'uncertain', attempts: 1 });
+    const sameRoot = await start(fifth);
     editor.open(copy, (await projects.openReadOnly(copy)).project);
-    const { data: current } = await fourth.socket('query', { target: { kind: 'project' } });
-    await expect(fourth.socket('rehearsal', { session: current.session, action: { kind: 'repair-derive',
+    const { data: current } = await fifth.socket('query', { target: { kind: 'project' } });
+    await expect(fifth.socket('rehearsal', { session: current.session, action: { kind: 'repair-derive',
       setId: sameRoot.setId, attempt, expectedRevision: current.revision } })).rejects.toThrow('重新明确授权');
     expect(await readFile(projectFile)).toEqual(savedBytes);
   } finally {

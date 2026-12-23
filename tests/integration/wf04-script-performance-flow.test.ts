@@ -20,6 +20,8 @@ import {
   type Character,
   type Project,
 } from '../../src/domain';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { saveDirectorPreferences } from '../../src/domain/scene/director-preferences';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -627,4 +629,61 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
     });
     expect(createdShot.audioClips[0]!.assetId).not.toBe(audio1Id);
   });
+});
+
+it('saves explicit scoped director preferences through workbench and Agent, reopens and stages new native shots only', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-style-pref-'));
+  try {
+    const root = path.join(directory, 'episode.pandastage');
+    const projects = new ProjectService();
+    const created = await projects.create(root, { name: '本集导演偏好' });
+    const fixture = buildIntegrationProject();
+    let project = ProjectSchema.parse({ ...fixture, id: created.project.id });
+    project = saveDirectorPreferences(project, 'series', { rhythm: { pace: 0.85, reactionMs: 375 },
+      camera: { mode: 'style', cameraZoom: 1.7, composition: 'speaker' } });
+    project = saveDirectorPreferences(project, 'personal', { performance: { intensity: 1.5 } });
+    await projects.save(root, project);
+    editorProjectStore.open(root, project);
+    let sessionId = crypto.randomUUID();
+    const command = (name: string, args: object = {}) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, sessionId,
+      command: { name, session: { projectId: project.id, sessionId, instanceId: editorProjectStore.getProjectInstanceId() }, ...args },
+    }), () => true);
+    const original = editorProjectStore.getSnapshot()!;
+    expect(command('script.style.preferences.save', { expectedRevision: original.revision, scope: 'episode', values: { camera: { mode: 'keep-native' } } })).toMatchObject({ ok: true });
+    const accepted = editorProjectStore.getSnapshot()!.project;
+    expect(accepted.shots).toEqual(original.project.shots);
+    await projects.save(root, accepted);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project); sessionId = crypto.randomUUID();
+    const reopened = editorProjectStore.getSnapshot()!;
+    expect(command('script.style.list')).toMatchObject({ ok: true, data: { preferences: accepted.directorPreferences } });
+    const script = TWO_SHOT_SCRIPT;
+    const preview = command('script.plan', { script, direction: { styleId: 'restrained', preferences: { baseStyle: 'inherit',
+      shots: [{ block: 2, values: { camera: { mode: 'style', cameraZoom: 1.35 } } }],
+    } } });
+    expect(preview).toMatchObject({ ok: true, data: { blocks: [
+      expect.objectContaining({ directorPreferences: expect.objectContaining({ source: expect.objectContaining({ camera: 'episode', rhythm: 'series', performance: 'personal' }) }) }),
+      expect.objectContaining({ directorPreferences: expect.objectContaining({ source: expect.objectContaining({ camera: 'shot', rhythm: 'series', performance: 'personal' }) }) }),
+    ] } });
+    expect(editorProjectStore.getSnapshot()).toBe(reopened);
+    const applied = command('script.apply', { script, expectedRevision: reopened.revision, allowPartialConfirm: true,
+      direction: { styleId: 'restrained', preferences: { baseStyle: 'inherit', shots: [{ block: 2, values: { camera: { mode: 'style', cameraZoom: 1.35 } } }] } } });
+    expect(applied).toMatchObject({ ok: true });
+    const after = editorProjectStore.getSnapshot()!.project;
+    const added = after.shots.slice(original.project.shots.length);
+    expect(added).toHaveLength(2);
+    expect(added.map(shot => [shot.direction?.preferenceReceipt?.source.camera, Boolean(shot.camera?.keys.length)]))
+      .toEqual([['episode', false], ['shot', true]]);
+    expect(added.every(shot => shot.direction?.style.reactionMs === 375)).toBe(true);
+    expect(after.shots.slice(0, original.project.shots.length)).toEqual(original.project.shots);
+    await projects.save(root, after);
+    editorProjectStore.clear(); editorProjectStore.open(root, (await projects.openReadOnly(root)).project); sessionId = crypto.randomUUID();
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(after.shots);
+    expect(command('script.style.preferences.save', { expectedRevision: editorProjectStore.getSnapshot()!.revision, scope: 'episode', values: null })).toMatchObject({ ok: true });
+    const future = command('script.plan', { script: script.replace('宗门大厅', '后续宗门大厅').replace('花园', '后续花园') });
+    expect(future).toMatchObject({ ok: true, data: { blocks: [expect.objectContaining({ directorPreferences: expect.objectContaining({
+      source: expect.objectContaining({ camera: 'series', rhythm: 'series' }) }) }), expect.anything()] } });
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(after.shots);
+  } finally { editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 });

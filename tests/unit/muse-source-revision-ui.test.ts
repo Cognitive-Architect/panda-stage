@@ -1,0 +1,78 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { expect, it, vi } from 'vitest';
+import { ProjectSchema } from '../../src/domain';
+import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
+import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
+import { GenesisScriptUpdatePanel } from '../../src/renderer/features/shots/GenesisScriptUpdatePanel';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { buildProject, IDS } from './domain/testProject';
+
+it('previews exact source revision, lists original-shot prop review only, and sends the same revision to the existing plan without committing', async () => {
+  const base = buildProject(), sourceId = crypto.randomUUID(), workId = crypto.randomUUID(), lineId = crypto.randomUUID();
+  const manualProp = crypto.randomUUID(), propAsset = crypto.randomUUID();
+  const at = { chapter: '第80章', start: 80, end: 80 };
+  const line = { id: lineId, characterId: IDS.character, voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle,
+    startMs: 100, endMs: 300, text: '账本。' };
+  const originalProp = { ...base.shots[0]!.layers.find(row => row.id === IDS.layerAsset)!, name: '旧账本', source: { kind: 'asset' as const, assetId: propAsset } };
+  const shot = { ...base.shots[0]!, dialogues: [line], layers: base.shots[0]!.layers.map(row => row.id === originalProp.id ? originalProp : row) };
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { ...base.assets[0]!, id: propAsset, kind: 'image', usage: 'prop', name: '账本' }],
+    shots: [{ ...shot, layers: [...shot.layers, { ...originalProp, id: manualProp, name: '后来手加道具', zIndex: 40 }] }],
+    genesisScriptSources: [{ id: sourceId, name: '旧剧本', shots: [{ shotId: shot.id, scriptName: shot.name, name: shot.name,
+      durationMs: shot.durationMs, stagingIntent: '旧走位', layerIds: shot.layers.map(row => row.id),
+      dialogues: [{ dialogueId: lineId, text: line.text, startMs: line.startMs, endMs: line.endMs, characterId: line.characterId,
+        snapshot: stableReceiptJson(line) }], performances: [], snapshot: stableReceiptJson(shot) }],
+      adaptation: { workId, version: 'V1', title: '原著', readThrough: at,
+        excerpts: [{ key: 'ledger', at, text: '她翻出账本。' }], claims: [{ key: 'fact', kind: 'fact', sourceKeys: ['ledger'], text: '父亲曾来修表' }],
+        clues: [{ key:'clue', text:'旧表刻痕', claimKeys:['fact'], occurred:35, sourceReveal:80, adaptationRevealMs:900,
+          knowledge: [{actor:'妹妹',atMs:500,opportunity:'看到怀表'}],cues:[] }],
+        links: [{ block: 1, dialogueOrdinal: 1, sourceKeys: ['ledger'], clueKeys: ['clue'], action: 'keep', reason: '保留原句' }] },
+      adaptationBindings: [{ index: 0, shotId: shot.id, dialogueId: lineId }],
+    }] });
+  editorProjectStore.open('source-revision.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const actions = { plan: vi.fn(async () => ({ ok: false as const, message: '仅核对请求' })), commit: vi.fn(), preview: vi.fn() };
+  const select = (prefix: string, value: string) => act(() => {
+    const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector('select')!;
+    node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const edit = (prefix:string, value:string) => act(() => {
+    const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector<HTMLInputElement|HTMLTextAreaElement>('input,textarea')!;
+    const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype,'value')!.set!.call(node,value); node.dispatchEvent(new Event('input',{bubbles:true})); node.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+  const button = (label:string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
+  const check = (prefix:string) => act(() => [...host.querySelectorAll('label')].find(row => row.textContent?.includes(prefix))!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+  try {
+    await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
+    select('作品', sourceId); check('按原著新版本返工');
+    expect(button('预览差异').disabled).toBe(true);
+    select('原段落','ledger'); edit('新版本','V2'); edit('新版本原文','她翻出收据。');
+    act(() => button('比较原著版本影响').click());
+    expect(host.textContent).toContain('V1 → V2'); expect(host.textContent).toContain('关联伏笔：旧表刻痕');
+    expect(host.textContent).toContain('旧账本'); expect(host.textContent).not.toContain('后来手加道具');
+    expect(host.textContent).toContain('原登记图层当前道具，仅供核对'); expect(host.textContent).toContain('原资产或原著道具身份未知');
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    const compare = {workId,version:'V2',replacements:[{key:'ledger',at,text:'她翻出收据。'}],removedKeys:[]};
+    expect(readMuseAdaptation(project,{kind:'script-source',sourceId,compare})?.impact?.advisoryShots).toEqual([
+      expect.objectContaining({shotId:shot.id,props:[{layerId:originalProp.id,assetId:propAsset,name:'旧账本',locked:false,basis:'current-registered-layer-only'}]})]);
+    const replacementAsset = crypto.randomUUID();
+    const swapped = ProjectSchema.parse({ ...project, assets: [...project.assets, { ...project.assets.find(item => item.id === propAsset)!, id: replacementAsset, name: '独立手修替换' }],
+      shots: project.shots.map(row => ({ ...row, layers: row.layers.map(layer => layer.id !== originalProp.id ? layer : { ...layer, name: '独立手修替换', source: { kind:'asset',assetId:replacementAsset } }) })) });
+    const beforeSwap = structuredClone(swapped);
+    const advisorySwap = readMuseAdaptation(swapped,{kind:'script-source',sourceId,compare})?.impact?.advisoryShots;
+    expect(advisorySwap).toMatchObject([{props:[{layerId:originalProp.id,assetId:replacementAsset,name:'独立手修替换',basis:'current-registered-layer-only'}]}]);
+    expect(swapped).toEqual(beforeSwap);
+    await act(async () => button('预览差异').click());
+    expect(actions.plan).toHaveBeenCalledWith(expect.objectContaining({update:{sourceId,sourceRevision:compare}}));
+    expect(actions.commit).not.toHaveBeenCalled();
+    edit('新版本原文','再改一次。'); expect(button('预览差异').disabled).toBe(true);
+    check('新版本明确移除此段'); act(() => button('比较原著版本影响').click());
+    await act(async () => button('预览差异').click());
+    expect(actions.plan).toHaveBeenLastCalledWith(expect.objectContaining({update:{sourceId,sourceRevision:{workId,version:'V2',replacements:[],removedKeys:['ledger']}}}));
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});

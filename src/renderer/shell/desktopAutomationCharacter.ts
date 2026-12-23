@@ -1,3 +1,5 @@
+import { planAssemblyHandRepair } from '../../domain/services/AssemblyHandRepairService';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { CharacterBoneService, CharacterService, resolveCharacterPartVisualSource, type Project } from '../../domain';
 import type { CharacterPartVisualSource } from '../../domain';
 import { lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -20,7 +22,7 @@ type CharacterEdit = Extract<ProductionEdit, {
   name: 'character.create' | 'character.composite.create' | 'character.parts.create' | 'character.definition.edit' | 'character.part.instance.edit' | 'character.bone.create' | 'character.bone.edit';
 }>;
 
-export function applyDesktopCharacterEdit(project: Project, command: CharacterEdit, assertAssetAvailable: (id: string) => void): {
+export function applyDesktopCharacterEdit(project: Project, command: CharacterEdit, assertAssetAvailable: (id: string) => void, allowAssemblyRepair = false): {
   project: Project; label: string; value: Record<string, unknown>;
 } {
   if (command.name === 'character.create') {
@@ -60,7 +62,7 @@ export function applyDesktopCharacterEdit(project: Project, command: CharacterEd
     return { project: next, label: '新建分件角色', value: { characterId: character.id, partIds: character.parts.map(({ partId }) => partId) } };
   }
   if (command.name === 'character.definition.edit') return editDefinition(project, command, assertAssetAvailable);
-  if (command.name === 'character.part.instance.edit') return editPartInstance(project, command, assertAssetAvailable);
+  if (command.name === 'character.part.instance.edit') return editPartInstance(project, command, assertAssetAvailable, allowAssemblyRepair);
   if (command.name === 'character.bone.edit') return editBone(project, command);
   const next = bones.createBone(project, command.characterId, command.bone);
   const character = next.characters.find(({ id }) => id === command.characterId);
@@ -253,6 +255,7 @@ function editPartInstance(
   project: Project,
   { shotId, layerId, partId, edit }: Extract<CharacterEdit, { name: 'character.part.instance.edit' }>,
   assertAssetAvailable: (id: string) => void,
+  allowAssemblyRepair: boolean,
 ) {
   const target = { shotId, layerId, partId };
   const assertVisualSourceAvailable = (source: CharacterPartVisualSource) => {
@@ -289,6 +292,16 @@ function editPartInstance(
     case 'attachment-key': {
       if (edit.mode === 'source') {
         assertVisualSourceAvailable(edit.source);
+        if (edit.assemblyRepair) {
+          if (!allowAssemblyRepair) throw Error('场记回填必须通过正式独立试演采纳。');
+          const checked = planAssemblyHandRepair(project, edit.assemblyRepair);
+          if (checked.target.shotId !== shotId || checked.target.layerId !== layerId ||
+              checked.target.partId !== partId || checked.target.timeMs !== edit.timeMs ||
+              stableReceiptJson(checked.source) !== stableReceiptJson(edit.source))
+            throw Error('原场记与实际换件目标不一致，请重新核对。');
+          next = checked.project;
+          break;
+        }
         next = partAttachments.setSource(project, {
           ...target, timeMs: edit.timeMs, source: edit.source,
           ...(edit.sizeMode !== undefined ? { sizeMode: edit.sizeMode } : {}),

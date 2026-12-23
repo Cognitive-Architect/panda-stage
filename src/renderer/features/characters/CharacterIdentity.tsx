@@ -1,3 +1,4 @@
+import { characterThumbnailResourceKey, visibleCharacterThumbnails, type CharacterThumbnailEntry } from './characterThumbnailResources';
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { GraphicFacePreview, type GraphicFacePreviewResult } from './GraphicFacePicker';
 import {
@@ -97,18 +98,19 @@ export function useProjectImageThumbnails(
   project: Project | null = null,
 ): {
   thumbnails: Readonly<Record<string, ThumbnailState>>;
-  onThumbnailError: (assetId: string) => void;
+  onThumbnailError: (assetId: string, attemptedDataUrl?: string) => void;
 } {
   const [thumbnails, setThumbnails] = useState<
-    Record<string, ThumbnailState>
+    Record<string, CharacterThumbnailEntry>
   >({});
   const svgThumbnails = useGraphicSvgThumbnails(projectRoot, project, imageAssets);
 
+  const projectId = project?.id ?? '';
   useEffect(() => {
     let active = true;
-    const next: Record<string, ThumbnailState> = {};
+    const next: Record<string, CharacterThumbnailEntry> = {};
     for (const asset of imageAssets) {
-      next[asset.id] = { status: 'loading' };
+      next[asset.id] = { resourceKey: characterThumbnailResourceKey(projectId, projectRoot ?? '', asset), state: { status: 'loading' } };
     }
     setThumbnails(next);
 
@@ -120,6 +122,7 @@ export function useProjectImageThumbnails(
 
     for (const asset of imageAssets) {
       if (svgThumbnails.assetIds.has(asset.id)) continue;
+      const resourceKey = next[asset.id]!.resourceKey;
       void window.pandaStage.assets
         .readThumbnail({
           projectRoot,
@@ -128,39 +131,42 @@ export function useProjectImageThumbnails(
         })
         .then((response) => {
           if (!active) return;
-          setThumbnails((current) => ({
+          setThumbnails((current) => current[asset.id]?.resourceKey === resourceKey ? ({
             ...current,
-            [asset.id]: thumbnailStateFromResponse(response),
-          }));
+            [asset.id]: { resourceKey, state: thumbnailStateFromResponse(response) },
+          }) : current);
         })
         .catch(() => {
           if (!active) return;
-          setThumbnails((current) => ({
+          setThumbnails((current) => current[asset.id]?.resourceKey === resourceKey ? ({
             ...current,
-            [asset.id]: { status: 'missing', reason: 'error' },
-          }));
+            [asset.id]: { resourceKey, state: { status: 'missing', reason: 'error' } },
+          }) : current);
         });
     }
 
     return () => {
       active = false;
     };
-  }, [imageAssets, projectRoot, svgThumbnails.assetIds]);
+  }, [imageAssets, projectId, projectRoot, svgThumbnails.assetIds]);
 
-  const onThumbnailError = useCallback((assetId: string): void => {
+  const onThumbnailError = useCallback((assetId: string, attemptedDataUrl?: string): void => {
     if (svgThumbnails.assetIds.has(assetId)) {
-      svgThumbnails.onThumbnailError(assetId);
+      svgThumbnails.onThumbnailError(assetId, attemptedDataUrl);
       return;
     }
-    setThumbnails((current) => current[assetId] ? ({
-      ...current,
-      [assetId]: thumbnailStateAfterDecodeError(
-        current[assetId], imageAssets.find((asset) => asset.id === assetId)?.relativePath,
-      ),
-    }) : current);
-  }, [imageAssets, svgThumbnails.assetIds, svgThumbnails.onThumbnailError]);
+    const asset = imageAssets.find(candidate => candidate.id === assetId);
+    if (!asset) return;
+    const resourceKey = characterThumbnailResourceKey(projectId, projectRoot ?? '', asset);
+    setThumbnails((current) => {
+      const entry = current[assetId];
+      if (entry?.resourceKey !== resourceKey || (attemptedDataUrl !== undefined &&
+        (entry.state.status !== 'ready' || entry.state.dataUrl !== attemptedDataUrl))) return current;
+      return { ...current, [assetId]: { resourceKey, state: thumbnailStateAfterDecodeError(entry.state, asset.relativePath) } };
+    });
+  }, [imageAssets, projectId, projectRoot, svgThumbnails.assetIds, svgThumbnails.onThumbnailError]);
 
-  return { onThumbnailError, thumbnails: { ...thumbnails, ...svgThumbnails.thumbnails } };
+  return { onThumbnailError, thumbnails: { ...visibleCharacterThumbnails(thumbnails, projectId, projectRoot ?? '', imageAssets), ...svgThumbnails.thumbnails } };
 }
 
 export function getCharacterAvatarAssetId(character: Character): string | undefined {

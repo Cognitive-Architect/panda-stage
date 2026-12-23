@@ -1088,6 +1088,17 @@ it('compares a sourced take by exact dialogue identity without changing protecte
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
 
+  const state = run({ name: 'state' });
+  if (!state.ok) throw new Error(state.message);
+  expect(run({ name: 'script.rule-upgrade.apply', session: state.data.session,
+    expectedRevision: before.revision, sourceId: scriptSourceId, ruleUpgrade: { mode: 'faithful', shotIds: [shot.id] } }))
+    .toMatchObject({ ok: true, data: { appliedShotIds: [shot.id] } });
+  expect(review({ ...args, rows: rows.slice(0, 1) })).toMatchObject({ ok: true, data: {
+    adaptationMode: 'faithful', rows: [{ status: 'keep-script', protected: true }],
+  } });
+  expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.adaptation?.mode).toBe('compressed');
+  expect(editorProjectStore.undo()).toBe(true);
+
   const faithful = ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources!.map(row => ({
     ...row, adaptation: { ...row.adaptation!, mode: 'faithful' },
   })) });

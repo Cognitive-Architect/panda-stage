@@ -731,3 +731,39 @@ it('does not start sound from a tail if the opening selected lane explicitly los
     expect(audio.hasAttribute('src')).toBe(false);
     expect(media).not.toHaveBeenCalled();
   }, false, true, true, false, true));
+
+it('switches through two cumulative audible frontiers only after all three lanes decode', () =>
+  withComparisonPlayer(async ({ view, listen, audio, play, frame, seek, advance, receiveTail, decodeBoundary }) => {
+    vi.spyOn(audio, 'play').mockResolvedValue();
+    listen.value = '1';
+    listen.dispatchEvent(new view.Event('change'));
+    play();
+    await Promise.resolve();
+    advance(90);
+    expect(frame()).toBe('F22');
+    const packet = (afterFrame: number, audioSrc: string, more?: true): RehearsalPlaybackTail => ({
+      afterFrame, progressiveAudio: true, ...(more && { more }),
+      lanes: Array.from({ length: 3 }, () => ({ audioSrc, frames: [
+        { frameIndex: afterFrame + 1, src: 'still-' + (afterFrame + 1) + '.png', region: null },
+      ] })),
+    });
+    receiveTail(packet(27, 'middle.wav', true));
+    decodeBoundary(2);
+    expect(seek.max).toBe('7');
+    expect(audio.getAttribute('src')).toBe('audition.wav');
+    decodeBoundary(1);
+    expect(seek.max).toBe('8');
+    audio.currentTime = 8 / 24;
+    advance(500);
+    expect(frame()).toBe('F28');
+    expect(audio.getAttribute('src')).toBe('middle.wav');
+    expect(audio.currentTime).toBe(8 / 24);
+    await Promise.resolve();
+    receiveTail(packet(28, 'complete.wav'));
+    decodeBoundary();
+    audio.currentTime = 9 / 24;
+    advance(500);
+    expect(frame()).toBe('F29');
+    expect(audio.getAttribute('src')).toBe('complete.wav');
+    expect(audio.currentTime).toBe(9 / 24);
+  }, false, true));

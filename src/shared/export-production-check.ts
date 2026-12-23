@@ -7,19 +7,77 @@ export const ExportReuseEstimateSchema = z.discriminatedUnion('status', [
     status: z.literal('estimated'), route: z.enum(['track', 'segments']),
     totalFrames: Count, encodedReuseFrames: Count, encoderInputFrames: Count,
     ranges: z.array(z.strictObject({ shotId: z.string(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
-      reason: z.enum(['slot-budget', 'no-indexed-match']).optional() })),
+      reason: z.enum(['slot-budget', 'no-indexed-match', 'unverified-mixed-media']).optional() })),
   }),
 ]);
 export type ExportReuseEstimate = z.infer<typeof ExportReuseEstimateSchema>;
 
+/** Per-frame durations are nested observations, not additive wall time.
+ * Omitted is unknown (legacy RAF / inseparable PNG readback / older clients). */
+export const ExportCaptureStageSchema = z.enum(['evaluationMs', 'primaryDrawMs', 'outgoingDrawMs', 'stageCaptureMs',
+  'outputCompositionMs', 'pixelReadbackMs', 'rgbPackMs', 'rgbReadbackAndPackMs', 'pngCaptureEncodeMs']);
+export const ExportCaptureTimingSchema = z.partialRecord(ExportCaptureStageSchema, z.number().finite().nonnegative().max(3_600_000));
+export type ExportCaptureTiming = z.infer<typeof ExportCaptureTimingSchema>;
+export const ExportCaptureWorkSchema = z.strictObject({ acceptedCaptures: Count, stages: z.partialRecord(ExportCaptureStageSchema,
+  z.strictObject({ measured: Count, elapsedMs: z.number().finite().nonnegative() })) });
+export type ExportCaptureWork = z.infer<typeof ExportCaptureWorkSchema>;
+export const ExportFrameWorkSchema = z.strictObject({
+  loadMs: z.number().nonnegative(), mediaSupplyMs: z.number().nonnegative(),
+  renderRoundTripMs: z.number().nonnegative(), sinkBackpressureMs: z.number().nonnegative(),
+  finalDrainMs: z.number().nonnegative(), renderedPayloadBytes: Count,
+});
+export type ExportFrameWork = z.infer<typeof ExportFrameWorkSchema>;
+
+
+export const ExportPreparationTimingSchema = z.strictObject({ submittedAt: z.string().datetime(), preflightMs: z.number().nonnegative(),
+  freezeMs: z.number().nonnegative() });
+export type ExportPreparationTiming = z.infer<typeof ExportPreparationTimingSchema>;
+export const ExportDeliveryTimingSchema = z.strictObject({ submittedAt: z.string().datetime().optional(),
+  preparation: ExportPreparationTimingSchema.optional(), publishedAt: z.string().datetime(), completedAt: z.string().datetime(),
+  submittedToPublishedMs: z.number().nonnegative().optional(), submittedToCompletedMs: z.number().nonnegative().optional(),
+  playback: z.literal('unobserved') });
+export type ExportDeliveryTiming = z.infer<typeof ExportDeliveryTimingSchema>;
+/** Wall-clock span intentionally includes queue/retry wait; negative spans
+ * caused by a clock correction are unknown rather than clipped to zero. */
+export function exportWallSpan(start: string | undefined, end: string): number | undefined {
+  if (!start) return;
+  const elapsed = Date.parse(end) - Date.parse(start);
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined;
+}
+export function summarizeExportDeliveryTiming(preparation: ExportPreparationTiming | undefined,
+  publishedAt: string, completedAt: string, submittedAt = preparation?.submittedAt): ExportDeliveryTiming {
+  return { submittedAt, preparation, publishedAt, completedAt, playback: 'unobserved',
+    submittedToPublishedMs: exportWallSpan(submittedAt, publishedAt),
+    submittedToCompletedMs: exportWallSpan(submittedAt, completedAt) };
+}
+export function countExportCapture(work: ExportCaptureWork, timing?: ExportCaptureTiming): void {
+  work.acceptedCaptures++;
+  for (const [stage, elapsedMs] of Object.entries(timing ?? {}) as [keyof ExportCaptureTiming, number | undefined][]) {
+    if (elapsedMs === undefined) continue;
+    const total = work.stages[stage] ?? (work.stages[stage] = { measured: 0, elapsedMs: 0 });
+    total.measured++; total.elapsedMs += elapsedMs;
+  }
+}
+
+export const RasterDecisionSchema = z.enum([
+  'same-job-held', 'matching-raster', 'checkpoint-raster', 'cache-miss', 'scope-unverified',
+  'dimensions', 'precision', 'source', 'framing', 'clock-pose', 'color-or-alpha',
+  'camera', 'subtitles-or-motion', 'effects-or-composition', 'media-unverified', 'pose-unverified', 'renderer-changed',
+]);
+export const RasterDecisionsSchema = z.partialRecord(RasterDecisionSchema, Count);
+export type RasterDecision = z.infer<typeof RasterDecisionSchema>;
+export type RasterDecisions = z.infer<typeof RasterDecisionsSchema>;
+
 export const SegmentRedrawReasonSchema = z.enum([
-  'slot-budget', 'no-indexed-match', 'checkpoint-unavailable', 'checkpoint-verification', 'repeat-link-unavailable',
+  'slot-budget', 'no-indexed-match', 'unverified-mixed-media', 'checkpoint-unavailable', 'checkpoint-verification', 'repeat-link-unavailable',
 ]);
 export const SegmentRedrawReasonsSchema = z.partialRecord(SegmentRedrawReasonSchema, Count);
 export type SegmentRedrawReasons = z.infer<typeof SegmentRedrawReasonsSchema>;
 
 // The independent segment planner and receipt have the same actual bound.
 export const MAX_EXPORT_SEGMENT_COUNT = 384;
+// Bounded two decoded checksum streams (picture and alpha) and packet table.
+export const MAX_VERIFIED_WEBM_SEGMENT_FRAMES = 9600;
 const SegmentRangeBase = z.strictObject({
   shotId: z.string().optional(), shotName: z.string().optional(), fromFrame: Count, endFrameExclusive: Count,
 });
@@ -29,6 +87,40 @@ const SegmentRecoveryRangeSchema = z.discriminatedUnion('outcome', [
 ]).refine(range => range.endFrameExclusive > range.fromFrame);
 export const SegmentRecoveryRangesSchema = z.array(SegmentRecoveryRangeSchema).min(1).max(MAX_EXPORT_SEGMENT_COUNT);
 export type SegmentRecoveryRange = z.infer<typeof SegmentRecoveryRangeSchema>;
+
+const SegmentRetentionSchema = z.enum(['retained-read', 'retained-written', 'same-job-only', 'slot-budget', 'write-budget',
+  'size-limit', 'cache-unavailable', 'write-failed', 'not-eligible']);
+const SegmentHistoryDifferenceSchema = z.enum(['output-specification', 'camera-declaration', 'output-cut-position',
+  'segment-boundary-clock', 'boundary-drawing', 'previous-not-retained', 'previous-retained-not-indexed']);
+const SegmentComparisonBasisSchema = z.strictObject({
+  shotId: z.uuid(), localStartMs: z.number().nonnegative(), sourceShotStartMs: z.number().nonnegative(), cameraKey: z.string().regex(/^[a-f0-9]{64}$/u),
+  clockKey: z.string().regex(/^[a-f0-9]{64}$/u), boundaryDrawingKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+});
+const SegmentEvidenceRowSchema = SegmentRangeBase.extend({
+  estimated: z.enum(['retained', 'same-job', 'no-indexed-match', 'slot-budget', 'unverified-mixed-media']),
+  outcome: z.enum(['encoded', 'retained', 'same-job']),
+  redrawReason: SegmentRedrawReasonSchema.optional(),
+  cacheIdentity: z.string().max(128), readCacheIdentity: z.string().max(128).optional(),
+  bytes: Count.positive().optional(),
+  averageVideoBitrateKbps: z.number().positive().optional(),
+  retention: SegmentRetentionSchema,
+  legacyMigration: z.enum(['write-budget', 'written', 'write-failed']).optional(),
+  comparisonBasis: SegmentComparisonBasisSchema.optional(),
+  history: z.strictObject({ previousCacheIdentity: z.string().max(128), previousRetention: SegmentRetentionSchema,
+    previousFromFrame: Count, previousEndFrameExclusive: Count,
+    differences: z.array(SegmentHistoryDifferenceSchema).max(7),
+    previousTargetVideoBitrateKbps: z.number().int().positive().optional(),
+  }).optional(),
+}).refine(row => row.endFrameExclusive > row.fromFrame);
+export const ExportSegmentEvidenceSchema = z.strictObject({
+  targetVideoBitrateKbps: z.number().int().positive().optional(),
+  outputAverageVideoBitrateKbps: z.number().positive().optional(),
+  segmentByteLimit: Count.positive(),
+  profileKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  segments: z.array(SegmentEvidenceRowSchema).min(1).max(MAX_EXPORT_SEGMENT_COUNT),
+});
+export type ExportSegmentEvidence = z.infer<typeof ExportSegmentEvidenceSchema>;
+export type SegmentEvidenceRow = z.infer<typeof SegmentEvidenceRowSchema>;
 
 
 export const ProductionCheckSchema = z.strictObject({

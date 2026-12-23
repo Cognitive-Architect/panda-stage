@@ -1,3 +1,4 @@
+import { SeatSupportInputSchema } from './seatSupport';
 import { ArtworkRegistrationSchema } from './artworkRegistration';
 import { DoorGripReceiptSchema } from './doorGrip';
 import { LocalPropProvenanceSchema } from './localProp';
@@ -9,10 +10,11 @@ import { LayerEffectStackSchema } from './layerEffectStack';
 import { ParticleEmitterSchema, isGeometricParticleAppearance } from './particleEmitter';
 import { CompositionPlaybackSchema } from './compositionPlayback';
 import { CompositionParameterOverridesSchema } from './compositionParameters';
+import { OrdinaryPopShakeRecordSchema } from './ordinaryLayerPerformance';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
-import { PropHandoffTimingSchema } from './propHandoff';
+import { GeneratedPropCatchTimingSchema, PropHandoffTimingSchema } from './propHandoff';
 import { LayerVisualEffectsSchema } from './layerVisualEffects';
 import { LayerCoverageMaskTargetsSchema } from './layerCoverageMask';
 import { FlaInstanceColorSchema } from '../../shared/fla-instance-color';
@@ -362,14 +364,14 @@ const HandoffLinkSchema = z.discriminatedUnion('kind', [
 export type HandoffLink = z.infer<typeof HandoffLinkSchema>;
 
 const ContactPassSchema = z.strictObject({
-  kind: z.enum(['seat', 'handoff']), shotId: IdSchema, layerId: IdSchema, startMs: MillisecondsSchema, endMs: MillisecondsSchema,
+  kind: z.enum(['seat', 'handoff', 'catch']), shotId: IdSchema, layerId: IdSchema, startMs: MillisecondsSchema, endMs: MillisecondsSchema,
   parents: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: LayerParentKeySchema.optional(),
     after: LayerParentKeySchema.optional() })).max(256),
   positions: z.array(z.strictObject({ property: z.enum(['transform.offsetX', 'transform.offsetY']),
     keys: z.array(z.strictObject({ timeMs: MillisecondsSchema, before: AnimationKeySchema.optional(),
-      after: AnimationKeySchema.optional() })).max(256) })).max(2),
+      after: AnimationKeySchema.optional() })).max(320) })).max(2),
   locks: z.array(z.strictObject({ layerId: IdSchema, value: CharacterEndEffectorLockSchema })).max(16),
-  createdMotion: z.boolean(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(),
+  createdMotion: z.boolean(), seatTiming: SeatSupportInputSchema.omit({ shotId: true, layerId: true }).optional(), handoffLink: HandoffLinkSchema.optional(), handoffTiming: PropHandoffTimingSchema.optional(), catchTiming: GeneratedPropCatchTimingSchema.optional(),
   handoffSource: z.strictObject({ shotId: IdSchema, propId: IdSchema }).optional(),
 });
 export type ContactPass = z.infer<typeof ContactPassSchema>;
@@ -482,6 +484,7 @@ export const LayerSchema = z
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),
     creativeActionBindings: z.array(CreativeActionBindingSchema).optional(),
+    ordinaryPopShakes: z.array(OrdinaryPopShakeRecordSchema).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
     characterAppearance: LayerCharacterAppearanceSchema.optional(),
     parkedRigPerformance: ParkedRigPerformanceSchema.optional(),

@@ -175,3 +175,73 @@ it('starts a real soundless comparison with original, visual change and reaction
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
+
+it('auditions native cold-face, temporary expression and independent spirit on one unchanged dialogue clock', async () => {
+  const base = buildProject(), first = randomUUID(), second = randomUUID(), audio = randomUUID(), clip = randomUUID();
+  const mouthCueId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, { id: audio, kind: 'audio', relativePath: 'assets/speech.wav', mimeType: 'audio/wav', name: '原声', durationMs: 1000 }],
+    shots: base.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, visible: false } : layer),
+      dialogues: [{ id: first, text: '三千八', startMs: 500, endMs: 1000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, audioClipId: clip },
+      { id: second, text: '请大家各付各的', startMs: 1500, endMs: 2000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle }],
+      audioClips: [{ id: clip, assetId: audio, name: '原声', role: 'dialogue', startMs: 500, endMs: 1000, offsetMs: 0, volume: 1 }],
+      timelineEvents: [{ id: mouthCueId, layerId: IDS.layerChar, type: 'mouth-cue', startMs: 600, endMs: 600, state: 'rest' }],
+    })) });
+  editorProjectStore.open('comic-three.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!, host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host), sessionId = randomUUID();
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const calls: unknown[] = [], seen: Project[] = [];
+  let task: Promise<void> | undefined;
+  const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
+    calls.push(action);
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), model => { seen.push(model); return true; });
+    if (!result.ok) throw Error(result.message);
+    return result.data;
+  };
+  const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(run); };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await act(() => root.render(createElement(ComicBeatControls, { shot: before.project.shots[0]!, characters: project.characters,
+      revision: before.revision, blocked: false, dispatch, release: async setId => { await run({ kind: 'release', setId }); } })));
+    const label = (name: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(name))!;
+    act(() => label('同场三种演法').querySelector('input')!.click());
+    const select = (name: string, value: string) => { const node = label(name).querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }); };
+    const value = (name: string, text: string) => { const node = label(name).querySelector('input')!;
+      act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, text); node.dispatchEvent(new Event('input', { bubbles: true })); }); };
+    select('换脸角色', IDS.layerChar); select('短暂整脸表情', IDS.expressionAngry);
+    select('两版共用触发对白', first); select('独立叠层图片', IDS.layerAsset); select('画面线索处理', 'show');
+    value('对白触发字', '三千八'); value('相对对白起点', '2'); value('恢复偏移', '6');
+    const start = [...host.querySelectorAll('button')].find(row => row.textContent === '同场试播三种演法')!;
+    expect(start.disabled).toBe(false);
+    await act(async () => { start.click(); await task; });
+    expect(calls[0]).toMatchObject({ kind: 'start', variants: [
+      { operations: [{ input: { cue: { offsetFrames: 2, durationFrames: 4 }, target: { kind: 'expression', mouth: 'keep' } } }] },
+      { operations: [{ input: { cue: { offsetFrames: 2, durationFrames: 4 }, target: { kind: 'visibility', scope: 'spirit' } } }] },
+    ] });
+    const preview = async (prefix: string) => {
+      const row = [...host.querySelectorAll('span')].find(node => node.textContent?.startsWith(prefix))!.parentElement!;
+      await act(async () => { [...row.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
+      return row;
+    };
+    const expressionRow = await preview('B ·');
+    const spiritRow = await preview('C ·');
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.shots[0]!.timelineEvents.filter(row => row.type === 'expression').map(row => row.startMs)).toEqual([583, 750]);
+    expect(seen[1]!.shots[0]!.timelineEvents.filter(row => row.type === 'visibility').map(row => row.startMs)).toEqual([583, 750]);
+    for (const version of seen) {
+      expect(version.shots[0]!.dialogues).toEqual(project.shots[0]!.dialogues);
+      expect(version.shots[0]!.audioClips).toEqual(project.shots[0]!.audioClips);
+      expect(version.shots[0]!.timelineEvents.find(row => row.id === mouthCueId)).toEqual(project.shots[0]!.timelineEvents[0]);
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await act(async () => { [...expressionRow.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!.click(); await task; });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(seen[0]!.shots[0]);
+    expect(spiritRow.textContent).toContain('灵魂出窍');
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
+});

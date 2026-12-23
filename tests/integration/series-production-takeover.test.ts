@@ -11,9 +11,16 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { HashService } from '../../src/main/services/HashService';
 import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
 import { PortableEpisodeCheckPacketSchema, SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
+import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { buildProject } from '../unit/domain/testProject';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 
-it('reads exactly one saved episode after restarting the authenticated desktop socket without changing any project, candidate or quota', async () => {
+it.each(['original', 'native-choices'] as const)('reads exactly one saved episode after restarting the authenticated desktop socket without changing any project, candidate or quota (%s)', async scenario => {
   const folder = await mkdtemp(path.join(tmpdir(), 'series-takeover-'));
   const directory = path.join(folder, 'journal'), batchId = randomUUID();
   const projects = new ProjectService();
@@ -21,7 +28,18 @@ it('reads exactly one saved episode after restarting the authenticated desktop s
   let stop: (() => void) | undefined;
   const connect = async () => {
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-    const contents = { id: 12, mainFrame: { routingId: 2 }, isLoadingMainFrame: () => false, send: vi.fn() };
+    const mainFrame = { routingId: 2 };
+    const contents = { id: 12, mainFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+      if (scenario !== 'native-choices') return;
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: editorProjectStore.getSnapshot()?.dirty === true, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender: contents, senderFrame: mainFrame },
+        { requestId: request.requestId, result });
+    } };
     stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: folder, cliFile: 'test', appVersion: 'test',
       getWindow: () => ({ isDestroyed: () => false, webContents: contents }) as unknown as BrowserWindow, seriesProduction: main });
     return desktopAutomationSocket(path.join(folder, (await readdir(folder)).find(file => file.startsWith('desktop-automation-'))!));
@@ -66,6 +84,119 @@ it('reads exactly one saved episode after restarting the authenticated desktop s
     }
 
     const action = { kind: 'takeover' as const, batchId, episodeId, projectId, projectRoot: firstRoot };
+    if (scenario === 'native-choices') {
+      const soundId = randomUUID(), soundClipId = randomUUID();
+      const imageId = randomUUID(), layerId = randomUUID();
+      const deletedKeyTime = frameTimeMs(5, firstSaved.fps);
+      const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+      await writeFile(path.join(firstRoot, 'assets', 'handoff.png'), png);
+      const layer = { ...buildProject().shots[0]!.layers[1]!, id: layerId, name: '原动作物件',
+        source: { kind: 'asset' as const, assetId: imageId },
+        shotMotion: { tracks: [{ target: { kind: 'layer' as const, layerId }, property: 'transform.offsetX' as const,
+          keys: [0, deletedKeyTime].map(timeMs => ({ timeMs, value: timeMs, interpolationToNext: 'linear' as const })) }] },
+      };
+      const song = Buffer.alloc(44 + 3200);
+      song.write('RIFF'); song.writeUInt32LE(song.length - 8, 4); song.write('WAVEfmt ', 8);
+      song.writeUInt32LE(16, 16); song.writeUInt16LE(1, 20); song.writeUInt16LE(1, 22);
+      song.writeUInt32LE(8000, 24); song.writeUInt32LE(16000, 28);
+      song.writeUInt16LE(2, 32); song.writeUInt16LE(16, 34); song.write('data', 36);
+      song.writeUInt32LE(song.length - 44, 40);
+      for (let i = 44; i < song.length; i += 2) song.writeInt16LE(3000, i);
+      await writeFile(path.join(firstRoot, 'assets', 'handoff.wav'), song);
+      const active = await projects.save(firstRoot, { ...firstSaved,
+        assets: [...firstSaved.assets, { id: soundId, kind: 'audio', name: '正式同期声', mimeType: 'audio/wav',
+          relativePath: 'assets/handoff.wav', durationMs: 200, sha256: createHash('sha256').update(song).digest('hex') },
+          { id: imageId, kind: 'image', name: '原动作图片', mimeType: 'image/png', relativePath: 'assets/handoff.png',
+            width: 2, height: 2, usage: 'uncategorized', keywords: [], sha256: createHash('sha256').update(png).digest('hex') }],
+        shots: firstSaved.shots.map(shot => shot.id === shotId ? { ...shot, layers: [...shot.layers, { ...layer, zIndex: shot.layers.length }], audioClips: [...shot.audioClips, {
+          id: soundClipId, assetId: soundId, name: '必要声音', role: 'sfx', startMs: 100, endMs: 300, offsetMs: 0, volume: 1,
+        }] } : shot),
+      });
+      editorProjectStore.open(firstRoot, active.project);
+      const socket = await connect();
+      const { session } = (await socket('query', { target: { kind: 'project' } })).data;
+      const live = () => editorProjectStore.getSnapshot()!;
+      const expected = () => live().revision;
+      const trial = (await socket('rehearsal', { session, action: { kind: 'start', goal: '核对导演选版理由',
+        expectedRevision: expected(), shotIds: [shotId], variants: [
+          { label: '甲版', operations: [{ name: 'shot.rename', shotId, title: '合格甲版' },
+            { name: 'layer.keyframe', shotId, layerId, edit: { kind: 'delete', timeMs: deletedKeyTime } }] },
+          { label: '乙版', operations: [{ name: 'shot.rename', shotId, title: '未采纳乙版' }] },
+        ],
+      } })).data;
+      for (const candidate of trial.candidates) {
+        await socket('rehearsal', { session, action: { kind: 'retain', setId: trial.setId,
+          candidateId: candidate.id, expectedRevision: expected() } });
+      }
+      const chosen = trial.candidates[0];
+      const reason = '甲版保留导演节拍意图';
+      const deferred = [{ kind: 'decoration', shotId, startMs: 400, endMs: 500, label: '尾部装饰待补', reason: '保留必要声音先交粗剪' }];
+      const confirm = () => socket('rehearsal', { session, action: { kind: 'confirm', setId: trial.setId,
+        candidateId: chosen.id, expectedRevision: expected(), directorNote: reason,
+        adoption: { mode: 'produce', required: [{ kind: 'sound', shotId, id: soundClipId }], deferred },
+      } });
+      const beforeUndo = editorProjectStore.history.getSnapshot().undoCount;
+      const applied = (await confirm()).data;
+      expect(applied).toMatchObject({ changed: true, directorReviewStatus: 'recorded', directorReviewId: expect.any(String) });
+      const adoptedVersion = live().revision;
+      const detail = (await socket('director.review', { session, expectedRevision: adoptedVersion,
+        action: { kind: 'detail', reviewId: applied.directorReviewId } })).data;
+      expect(detail.receipt.changes).toEqual(expect.arrayContaining([expect.objectContaining({
+        path: [{ field: 'shots' }, { id: shotId }, { field: 'layers' }, { id: layerId }, { field: 'shotMotion' },
+          { field: 'tracks' }, { track: JSON.stringify(['layer', layerId]) + '/transform.offsetX' }, { field: 'keys' }, { timeMs: deletedKeyTime }],
+        before: expect.objectContaining({ timeMs: deletedKeyTime }),
+      })]));
+      expect((await confirm()).data).toMatchObject({ changed: false });
+      expect(live().revision).toBe(adoptedVersion);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(beforeUndo + 1);
+      const read = async (run: typeof socket, sessionId: string) => SeriesBatchReceiptSchema.parse(
+        (await run('series.production', { sessionId, action })).data).takeover!;
+      const recorded = await read(socket, session.sessionId);
+      const originalChoice = { reviewId: applied.directorReviewId, title: reason, shotIds: [shotId],
+        selection: { setId: trial.setId, candidateId: chosen.id, candidateVersion: 1 }, deferredCount: 1, deferredBeats: deferred };
+      expect(recorded.directorChoices).toMatchObject({ status: 'page', entries: [
+        { ...originalChoice, savedTargets: 'not-verified' },
+      ] });
+      expect(recorded.candidates?.entries).toEqual(expect.arrayContaining(trial.candidates.map((candidate: { id: string; label: string }) =>
+        expect.objectContaining({ label: candidate.label, source: { candidateId: candidate.id, candidateVersion: 1 }, shotIds: [shotId] }))));
+      expect((await projects.openReadOnly(firstRoot)).project.shots.find(shot => shot.id === shotId)?.name).toBe('原要求静场');
+      // The read-only handoff did not implicitly save another editor's choice.
+      await projects.save(firstRoot, live().project, live().revision);
+      const projectFile = path.join(firstRoot, 'project.json');
+      const savedBytes = await readFile(projectFile);
+      const batchFile = path.join(directory, batchId + '.json');
+      const batchBytes = await readFile(batchFile);
+      stop?.(); stop = undefined; editorProjectStore.clear();
+      main = new SeriesProductionService(directory, projects, undefined, undefined, folder);
+      const fresh = await connect();
+      const { data: later } = await fresh('session.info');
+      const reopened = await read(fresh, later.sessionId);
+      expect(reopened.directorChoices).toMatchObject({ entries: [{ ...originalChoice, savedTargets: 'match' }] });
+      expect(reopened.next).toBe('review-saved-edits');
+      expect(reopened.quota).toEqual(recorded.quota);
+      expect(await readFile(projectFile)).toEqual(savedBytes);
+      expect(await readFile(batchFile)).toEqual(batchBytes);
+      const copy = path.join(folder, '原工程副本.pandastage');
+      await cp(firstRoot, copy, { recursive: true });
+      await expect(fresh('series.production', { sessionId: later.sessionId, action: { ...action, projectRoot: copy } }))
+        .rejects.toThrow('原保存位置');
+      const saved = (await projects.openReadOnly(firstRoot)).project;
+      // Deleting the key was genuinely saved with its owner still present.
+      // A later layer deletion no longer proves the historical key deletion.
+      await projects.save(firstRoot, { ...saved, shots: saved.shots.map(shot => shot.id === shotId
+        ? { ...shot, layers: shot.layers.filter(item => item.id !== layerId) } : shot) });
+      const withoutOwner = await read(fresh, later.sessionId);
+      expect(withoutOwner.directorChoices).toMatchObject({ entries: [{ ...originalChoice, savedTargets: 'not-verified' }] });
+      await projects.save(firstRoot, { ...saved, shots: saved.shots.map(shot => shot.id === shotId ? { ...shot, name: '后来手修' } : shot) });
+      const changedBytes = await readFile(projectFile);
+      const changed = await read(fresh, later.sessionId);
+      expect(changed.directorChoices).toMatchObject({ entries: [{ ...originalChoice, savedTargets: 'not-verified' }] });
+      expect(changed.quota).toEqual(recorded.quota);
+      expect(await readFile(projectFile)).toEqual(changedBytes);
+      expect(await readFile(batchFile)).toEqual(batchBytes);
+      return;
+    }
+
     const firstSocket = await connect();
     const { data: identity } = await firstSocket('session.info');
     const before = SeriesBatchReceiptSchema.parse((await firstSocket('series.production', { sessionId: identity.sessionId, action })).data);
@@ -130,6 +261,7 @@ it('reads exactly one saved episode after restarting the authenticated desktop s
     expect(await readFile(projectFile)).toEqual(projectBytes);
   } finally {
     stop?.();
+    editorProjectStore.clear();
     await rm(folder, { recursive: true, force: true });
   }
 }, 30_000);
@@ -165,6 +297,12 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     expect(row.state).toBe('completed');
     const originalRoot = row.projectRoot!, projectId = row.projectId!;
     const originalFile = path.join(originalRoot, 'project.json');
+    const original = (await projects.openReadOnly(originalRoot)).project;
+    const shotId = original.shots[0]!.id;
+    const layer = { ...buildProject().shots[0]!.layers[1]!, id: randomUUID(), name: '交接选定物件',
+      source: { kind: 'asset' as const, assetId: rows[0]!.id }, zIndex: original.shots[0]!.layers.length };
+    await projects.save(originalRoot, { ...original, shots: original.shots.map(shot => shot.id === shotId
+      ? { ...shot, layers: [...shot.layers, layer] } : shot) });
     const earlier = await readFile(originalFile);
     const journal = path.join(folder, 'sender-journal', batchId + '.json'), originalJournal = await readFile(journal);
     const copyRoot = path.join(folder, '接收端实际目录.pandastage');
@@ -178,6 +316,10 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     expect(JSON.stringify(issued)).not.toContain(operationId);
     expect(JSON.stringify(issued)).not.toContain(batchId);
     expect(PortableEpisodeCheckPacketSchema.safeParse({ ...issued, grant: 'upload' }).success).toBe(false);
+    const extended = SeriesBatchReceiptSchema.parse(await producer.command({ ...prepare, shotIds: [shotId], shareOperation: true })).portablePacket!;
+    expect(extended).toMatchObject({ operation: { operationId, state: 'completed', authority: 'recorded-only' },
+      shots: [{ shotId, digest: expect.stringMatching(/^[a-f0-9]{64}$/u), assetIds: [rows[0]!.id], dependencyScope: 'selected-assets-only' }] });
+    expect(JSON.stringify(extended)).not.toMatch(/内部素材|仅本机剧本|交接选定物件|authorization/u);
 
     const readerJournal = path.join(folder, 'receiver-does-not-have-journal');
     const receiver = new SeriesProductionService(readerJournal, new ProjectService());
@@ -238,6 +380,46 @@ it('compares opt-in metadata with an isolated receiver without granting access t
     expect(await readFile(originalFile)).toEqual(earlier);
     expect(await readFile(journal)).toEqual(originalJournal);
     expect(await readdir(folder)).not.toContain('receiver-does-not-have-journal');
+    const compare = { ...check, packet: extended, incomingProjectRoot: originalRoot };
+    expect((await receiver.command(compare)).portableCheck?.shots).toEqual([{ shotId, local: 'changed', incoming: 'unchanged',
+      comparison: 'local-only', comparisonScope: 'shot-structure-only', affectedAssetIds: [rows[0]!.id], incomingAffectedAssetIds: [], dependencyScope: 'selected-assets-only', baselineDependencyIssueCount: 0, localDependencyIssueCount: 0, incomingDependencyIssueCount: 0 }]);
+    await writeFile(path.join(copyRoot, rows[0]!.relativePath), await readFile(path.join(originalRoot, rows[4]!.relativePath)));
+    expect((await receiver.command(compare)).portableCheck?.shots?.[0]?.affectedAssetIds).toEqual([rows[0]!.id]);
+    await writeFile(path.join(copyRoot, rows[0]!.relativePath), await readFile(path.join(originalRoot, rows[0]!.relativePath)));
+    // A late copy can change only bytes without changing any shot JSON.
+    const sameRoot = path.join(folder, '迟到原样工程.pandastage');
+    await cp(copyRoot, sameRoot, { recursive: true });
+    const sameCompare = { ...compare, incomingProjectRoot: sameRoot };
+    const latePath = path.join(sameRoot, rows[0]!.relativePath);
+    const exactBytes = await readFile(latePath);
+    await rm(latePath);
+    expect((await receiver.command(sameCompare)).portableCheck).toMatchObject({
+      shots: [{ comparison: 'same', comparisonScope: 'shot-structure-only', affectedAssetIds: [], incomingAffectedAssetIds: [rows[0]!.id] }],
+      assets: [ { assetId: rows[0]!.id, status: 'verified-bytes', incomingStatus: 'missing' }, ...rows.slice(1, 4).map(() => expect.anything()) ],
+    });
+    await writeFile(latePath, await readFile(path.join(originalRoot, rows[4]!.relativePath)));
+    expect((await receiver.command(sameCompare)).portableCheck).toMatchObject({
+      shots: [{ comparison: 'same', incomingAffectedAssetIds: [rows[0]!.id] }],
+      assets: [ { assetId: rows[0]!.id, status: 'verified-bytes', incomingStatus: 'different' }, ...rows.slice(1, 4).map(() => expect.anything()) ],
+    });
+    await writeFile(latePath, exactBytes);
+    expect((await receiver.command(sameCompare)).portableCheck?.shots?.[0]?.incomingAffectedAssetIds).toEqual([]);
+    expect(await readFile(path.join(sameRoot, 'project.json'))).toEqual(edited);
+    const damagedDependency = (await projects.openReadOnly(sameRoot)).project;
+    await expect(projects.save(sameRoot, { ...damagedDependency,
+      assets: damagedDependency.assets.filter(asset => asset.id !== rows[0]!.id) })).rejects.toThrow(/schema validation/);
+    expect(await readFile(path.join(sameRoot, 'project.json'))).toEqual(edited);
+    const incomingProject = (await projects.openReadOnly(originalRoot)).project;
+    await projects.save(originalRoot, { ...incomingProject, shots: incomingProject.shots.map(shot => shot.id === shotId
+      ? { ...shot, name: '迟到的原机修改' } : shot) });
+    const incomingEdited = await readFile(originalFile);
+    expect((await receiver.command(compare)).portableCheck?.shots).toEqual([{ shotId, local: 'changed', incoming: 'changed',
+      comparison: 'divergent', comparisonScope: 'shot-structure-only', affectedAssetIds: [], incomingAffectedAssetIds: [], dependencyScope: 'selected-assets-only', baselineDependencyIssueCount: 0, localDependencyIssueCount: 0, incomingDependencyIssueCount: 0 }]);
+    expect(await readFile(path.join(copyRoot, 'project.json'))).toEqual(edited);
+    expect(await readFile(originalFile)).toEqual(incomingEdited);
+    expect((await projects.openReadOnly(copyRoot)).project.shots[0]?.name).toBe('接收端已手修');
+    expect((await projects.openReadOnly(originalRoot)).project.shots[0]?.name).toBe('迟到的原机修改');
+    expect(await readFile(journal)).toEqual(originalJournal);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

@@ -140,3 +140,53 @@ it('sends explicit notes for each selected run and keeps a cleared field unknown
     vi.unstubAllGlobals();
   }
 });
+
+it('ranks two explicitly saved private drafts without turning an unknown value into zero', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const session = { sessionId, projectId, instanceId: 5 };
+  const source = { appVersion: '1.0.0', submittedRevision: 12, unitCount: 1, succeededUnitCount: 1 };
+  let delayRank = false, releaseRank: (() => void) | undefined;
+  const send = vi.fn(async (input: { name: string }) => {
+    if (input.name === 'query') return { ok: true, data: { session } };
+    if (delayRank) await new Promise<void>(resolve => { releaseRank = resolve; });
+    return { ok: true, data: { ranking: {
+      mechanical: [{ operationId: current, version: 1, source, cause: 'defect', outcome: 'still-observed',
+        observed: '缺件', remaining: '核实', metrics: { repeatCount: 1, activeMinutes: null, errorCostMinutes: 25, potentialSavedMinutes: 20 },
+        entry: { name: 'production.status', registered: true } }],
+      creative: [{ operationId: earlier, version: 1, source, cause: 'creative-choice', outcome: 'unverified', observed: '审美', remaining: '' }],
+      rankings: { repeatCount: { known: [current], unknown: [] }, activeMinutes: { known: [], unknown: [current] },
+        errorCostMinutes: { known: [current], unknown: [] }, potentialSavedMinutes: { known: [current], unknown: [] } },
+    } } };
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: send } });
+  const write = async (index: number, value: string) => act(async () => {
+    const control = host.querySelectorAll('input')[index]!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(control, value);
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(ProductionFeedbackComparison, { projectId, instanceId: 5 })));
+    await write(0, earlier); await write(1, current);
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '比较两份绕路私稿')!.click());
+    expect(send.mock.lastCall?.[0]).toMatchObject({ name: 'production.feedback-draft', session, operationId: current,
+      action: { kind: 'rank', otherOperationId: earlier } });
+    const ranking = host.querySelector('[aria-label="绕路优先级"]')!;
+    expect(ranking.textContent).toContain('未知：这次');
+    expect(ranking.textContent).toContain('这次 25 分钟');
+    expect(ranking.textContent).toContain('主动审美选择不计入机械负担：上次');
+    expect(ranking.textContent).toContain('已登记，当前可用性需核对');
+    await write(0, 'e061b7f3-6a56-4af5-8d2c-84cde1d89543');
+    expect(host.querySelector('[aria-label="绕路优先级"]')).toBeNull();
+    delayRank = true;
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '比较两份绕路私稿')!.click());
+    const field = host.querySelector('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '已纠正归因');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => releaseRank?.());
+    expect(host.querySelector('[aria-label="绕路优先级"]')).toBeNull();
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

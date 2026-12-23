@@ -21,7 +21,7 @@ import { saveEditorialSequence } from './EditorialSequenceService';
 import { rebindShotContentCharacterActions, ShotService } from './ShotService';
 import { clearGeneratedContactPass, recordGeneratedContactPass } from './GeneratedContactPass';
 import { LayerService } from './LayerService';
-import type { Point } from '../geometry';
+import { sampleCubicBezierBySteps, type Point } from '../geometry';
 
 const layers = new LayerService();
 const motion = new LayerMotionService();
@@ -610,9 +610,152 @@ function verifyCut(project: Project, source: Shot, prop: Layer, cut: NonNullable
   } };
 }
 
-/** Add only native grip ownership to an existing flight; never pull either hand or prop into place. */
-export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch) {
-  return planNativeAlignedGrip(project, shotId, raw);
+/** Preserve the authored-flight path. An explicit generated flight instead
+ * builds ordinary staged position keys from its release pose to the real grip. */
+export function planAuthoredPropCatch(project: Project, shotId: string, raw: AuthoredPropCatch): ReturnType<typeof planNativeAlignedGrip> & {
+  generatedFlight?: { startFrame: number; liftPx: number; launch: Point; destination: Point };
+  split?: ReturnType<typeof splitPropFlightAtCut>['split'];
+} {
+  const input = AuthoredPropCatchSchema.parse(raw);
+  if (!input.flight) return planNativeAlignedGrip(project, shotId, input);
+  assertShotEditable(project, shotId);
+  const flight = input.flight;
+  const shot = project.shots.find(row => row.id === shotId);
+  const prop = shot?.layers.find(row => row.id === input.propId);
+  const actor = shot?.layers.find(row => row.id === input.receiverId);
+  const mark = prop?.contactMarks?.find(row => row.id === input.markId && row.kind === 'grip');
+  if (!shot || !prop || !actor || !mark || prop.locked || prop.source.kind !== 'asset' || prop.maskTargets?.length ||
+      shot.sharedSceneLink || prop.contactPasses?.length || prop.id === shot.backgroundLayerId ||
+      !project.assets.some(asset => prop.source.kind === 'asset' && asset.id === prop.source.assetId && asset.kind === 'image')) {
+    throw new Error('请选择独立镜头内可编辑的单件图片道具及确切握点。');
+  }
+  if (flight.startFrame >= input.frame || input.frame - flight.startFrame > 288 ||
+      input.releaseFrame <= input.frame || input.releaseFrame - input.frame > 24 ||
+      frameTimeMs(input.releaseFrame) > lastValidFrameTime(shot.durationMs)) {
+    throw new Error('飞行区间须为 1–288 帧，握持 1–24 帧，且在镜头内。');
+  }
+  const hand = handDefinition(project, actor, input.handId, true);
+  const startMs = frameTimeMs(flight.startFrame), catchMs = frameTimeMs(input.frame);
+  const releaseMs = frameTimeMs(input.releaseFrame);
+  if (prop.proceduralMotion?.some(row => row.enabled && row.startMs <= catchMs && row.endMs >= startMs) ||
+      prop.parentKeys?.some(key => key.timeMs > startMs && key.timeMs <= releaseMs)) {
+    throw new Error('飞行段已有归属键或控制器；保留原编排。');
+  }
+  const giver = shot.layers.find(row => row.id === flight.releaseFromActorId);
+  const owner = resolveLayerParentBindingAtTime(prop, startMs).parentLayerId;
+  if (flight.releaseFromActorId && (giver?.source.kind !== 'character' || giver.id === actor.id ||
+      owner !== giver.id || prop.parentKeys?.some(key => key.timeMs === startMs)) ||
+      !flight.releaseFromActorId && owner) {
+    throw new Error('请明确指定实际脱手人物；不会覆盖原归属键。');
+  }
+  const launch = pivot(visible(pose(project, shot, startMs), prop));
+  const base = giver ? layers.setParentKey(project, shotId, prop.id, startMs, null) : project;
+  const baseShot = base.shots.find(row => row.id === shotId)!;
+  const catchPose = pose(base, baseShot, catchMs);
+  const receiver = visible(catchPose, actor), object = visible(catchPose, prop);
+  assertVisibleMappedPalm(base, baseShot, actor, receiver, hand.partId, catchMs);
+  const bone = receiver.characterBonePose?.find(row => row.boneId === input.handId)?.world;
+  if (!bone || Math.abs((receiver.effectiveDepth ?? 0) - (object.effectiveDepth ?? 0)) > 1e-6)
+    throw new Error('接住点没有可核对的同深度手骨。');
+  const center = createCharacterPartAnimationClip(base, shotId, actor.id).adaptiveBasis.fixedCharacterCenter;
+  const target = pointThroughContactMatrix(characterEndEffectorLayerStageMatrix(receiver, center), { x: bone.tx, y: bone.ty });
+  const objectMatrix = evaluatedLayerWorldMatrix(object);
+  const grip = pointThroughContactMatrix(objectMatrix, mark.start);
+  const destination = { x: target.x - grip.x + objectMatrix.tx, y: target.y - grip.y + objectMatrix.ty };
+  // A quadratic arch (expressed using the existing cubic sampler) reaches
+  // the requested endpoints and lifts by the specified height at mid-curve.
+  const lerp = (t: number) => ({ x: launch.x + (destination.x - launch.x) * t,
+    y: launch.y + (destination.y - launch.y) * t - flight.liftPx * 4 / 3 });
+  const samples = sampleCubicBezierBySteps({ p0: launch, p1: lerp(1/3), p2: lerp(2/3), p3: destination },
+    input.frame - flight.startFrame, flight.speedMode ?? 'constant').points;
+  const motionProject = motion.applyStagedPositionSamples(base, { shotId, layerId: prop.id },
+    samples.map((point, i) => ({ timeMs: frameTimeMs(flight.startFrame + i), point })), false);
+  const movingShot = motionProject.shots.find(row => row.id === shotId)!;
+  // Generated keys must actually win evaluation; preserve existing hands,
+  // parent spaces and manually controlled motion instead of pretending a hit.
+  for (const [i, point] of samples.entries()) {
+    const timeMs = frameTimeMs(flight.startFrame + i);
+    const actual = pivot(visible(pose(motionProject, movingShot, timeMs), prop));
+    if (Math.hypot(point.x - actual.x, point.y - actual.y) > 1e-4)
+      throw new Error('现有控制改变了道具飞行位置；保留原演法。');
+  }
+  const result = planNativeAlignedGrip(motionProject, shotId, input);
+  assertPropFlightVisible(result.project, shotId, prop.id, startMs, releaseMs, flight.outputFps);
+  const staged = flight.editorialCut ? splitPropFlightAtCut(result.project, shotId, prop.id,
+    [actor.id, ...(giver ? [giver.id] : [])], flight.editorialCut, flight.startFrame, input.releaseFrame, flight.outputFps) : undefined;
+  const localFlight = { startFrame: flight.startFrame, liftPx: flight.liftPx, speedMode: flight.speedMode,
+    releaseFromActorId: flight.releaseFromActorId, outputFps: flight.outputFps };
+  const recorded = staged ? staged.project : recordGeneratedContactPass(project, result.project, {
+    kind: 'catch', shotId, layerId: prop.id, startMs, endMs: releaseMs,
+    catchTiming: { receiverId: input.receiverId, handId: input.handId, markId: input.markId,
+      frame: input.frame, releaseFrame: input.releaseFrame, flight: localFlight, launch, propAssetId: prop.source.assetId, gripPoint: mark.start },
+  });
+  return { ...result, project: recorded, generatedFlight: { startFrame: flight.startFrame, liftPx: flight.liftPx, launch, destination },
+    ...(staged && { split: staged.split }) };
+}
+
+/** Rebuild only a newly generated local catch from its exact reversible
+ * proof. The launch does not move, and the existing native solver must prove
+ * the new catch and hold against the current performer. */
+export function retimeGeneratedPropCatch(project: Project, shotId: string, propId: string, fromMs: number, toMs: number) {
+  const shot = project.shots.find(row => row.id === shotId);
+  const prop = shot?.layers.find(row => row.id === propId);
+  const pass = prop?.contactPasses?.length === 1 ? prop.contactPasses[0] : undefined;
+  const timing = pass?.catchTiming;
+  const targetFrame = frameIndexForTimeMs(toMs);
+  if (!shot || !prop || !pass || pass.kind !== 'catch' || !timing || pass.shotId !== shotId || pass.layerId !== propId ||
+      pass.handoffLink || pass.handoffSource || frameTimeMs(timing.frame) !== fromMs || frameTimeMs(targetFrame) !== toMs ||
+      frameTimeMs(timing.flight.startFrame) !== pass.startMs || frameTimeMs(timing.releaseFrame) !== pass.endMs)
+    throw new Error('没有与此标记精确对应的本镜头生成接住记录；请重新编排，不移动原键。');
+  const { launch, propAssetId, gripPoint, ...authored } = timing;
+  const currentMark = prop.contactMarks?.find(mark => mark.id === timing.markId && mark.kind === 'grip');
+  if (prop.source.kind !== 'asset' || prop.source.assetId !== propAssetId || !currentMark ||
+      currentMark.start.x !== gripPoint.x || currentMark.start.y !== gripPoint.y)
+    throw new Error('道具素材或握点已经手修；保留原演法。');
+  const cleared = clearGeneratedContactPass(project, pass);
+  const clearedShot = cleared.shots.find(row => row.id === shotId)!;
+  const clearedProp = clearedShot.layers.find(row => row.id === propId)!;
+  const currentLaunch = pivot(visible(pose(cleared, clearedShot, pass.startMs), clearedProp));
+  if (Math.hypot(currentLaunch.x - launch.x, currentLaunch.y - launch.y) > 1e-5)
+    throw new Error('脱手起点已经手修或变化；保留原演法。');
+  const next = planAuthoredPropCatch(cleared, shotId, { ...authored, propId, frame: targetFrame,
+    releaseFrame: timing.releaseFrame + targetFrame - timing.frame });
+  return next;
+}
+
+/** Verify the actual output-grid samples and the native authored poses. */
+export function assertPropFlightVisible(project: Project, shotId: string, propId: string,
+  startMs: number, endMs: number, fps?: number) {
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const prop = shot.layers.find(row => row.id === propId)!;
+  for (let frame = frameIndexForTimeMs(startMs); frame <= frameIndexForTimeMs(endMs); frame++) {
+    const timeMs = frameTimeMs(frame);
+    assertSingleVisibleProp(pose(project, shot, timeMs), propCopies(shot, prop), prop.id, '第 ' + frame + ' 帧',
+      { project, shot, timeMs });
+  }
+  for (const sample of shotOutputSamples(project, shotId, { startMs, endMs: endMs + 1 }, [startMs, endMs], fps)) {
+    assertSingleVisibleProp(pose(project, sample.shot, sample.timeMs, true), propCopies(sample.shot, prop), prop.id,
+      '成片第 ' + sample.frame + ' 帧', { project, shot: sample.shot, timeMs: sample.timeMs, outputFrame: true });
+  }
+}
+
+/** Reuse the existing native duplication and hard-cut verifier after staging
+ * the entire uninterrupted path. Each side remains independently editable. */
+export function splitPropFlightAtCut(project: Project, shotId: string, propId: string, actorIds: readonly string[],
+  cut: NonNullable<PropHandoff['editorialCut']>, firstFrame: number, lastFrame: number, fps?: number) {
+  const shot = project.shots.find(row => row.id === shotId)!;
+  const prop = shot.layers.find(row => row.id === propId)!;
+  const actors = actorIds.map(id => shot.layers.find(row => row.id === id)!);
+  const occurrence = editorialClock(editorialView(project, cut.sequenceId)).spans.find(span => span.occurrence?.id === cut.occurrenceId);
+  if (!occurrence || frameTimeMs(firstFrame) < occurrence.sourceInMs || frameTimeMs(lastFrame) >= occurrence.sourceOutMs)
+    throw new Error('请保留完整的飞行及落点／放手区间再建切镜。');
+  const { project: split, link } = splitHandoffOccurrence(project, shotId, cut, prop, firstFrame, lastFrame,
+    () => crypto.randomUUID(), actors);
+  assertEditorialLink(split, shotId, link);
+  verifyEditorialHandoff(split, shotId, prop, link, fps);
+  const { sequenceId, leftOccurrenceId, rightOccurrenceId, rightShotId, cutSequenceTime } = link;
+  return { project: split, split: { sequenceId, leftOccurrenceId, rightOccurrenceId, rightShotId, cutSequenceTime,
+    startSequenceTime: cutSequenceTime - (frameTimeMs(cut.frame) - frameTimeMs(firstFrame)) } };
 }
 
 /** Candidate-only tail hold for a previously authored reach after a proved landing. */

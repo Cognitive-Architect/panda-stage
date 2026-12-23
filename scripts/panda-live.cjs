@@ -131,7 +131,7 @@ function writeResult(output, result) {
 }
 
 const rehearsalFrozenRevisionActions = new Set(['batch-status', 'sequence-status']);
-const rehearsalRevisionActions = new Set(['start', 'start-sequence', 'sequence-retain', 'sequence-recall', 'sequence-continue', 'sequence-prepare-new', 'sequence-list', 'sequence-discard', 'start-batch', 'batch-advance', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe', 'artwork-return-impact']);
+const rehearsalRevisionActions = new Set(['start', 'style-sound-start', 'style-gaze-start', 'style-scene-start', 'ensemble-rhythm-start', 'start-sequence', 'sequence-retain', 'sequence-recall', 'sequence-continue', 'sequence-prepare-new', 'sequence-list', 'sequence-discard', 'start-batch', 'batch-advance', 'batch-rebuild', 'confirm', 'extract-motion', 'retain', 'resume', 'discard-draft', 'list-drafts', 'observe', 'artwork-return-impact']);
 
 function withBoundProject(request, bound) {
   if (!bound || 'session' in request || 'expectedRevision' in request || 'snapshot' in request ||
@@ -311,6 +311,12 @@ function projectionWatcher(descriptor, command, id, intervalMs, timeoutMs, emit,
 
 const parallelStreamReads = new Set(['query', 'state', 'session.info', 'capabilities', 'job.status']);
 const MAX_PARALLEL_STREAM_READS = 4;
+const watchTiming = {
+  intervalMs: { default: 500, minimum: 250, maximum: 10_000, type: 'integer' },
+  timeoutMs: { default: 300_000, minimum: 1_000, maximum: 1_800_000, type: 'integer' },
+};
+const validWatchTiming = (value, rule) => Number.isSafeInteger(value) && value >= rule.minimum && value <= rule.maximum;
+const timingRange = rule => `${rule.minimum}–${rule.maximum}`;
 const streamHelp = {
   name: 'stream',
   startup: 'The Windows bundled launcher starts its own editor only when no desktop session is live and no session option was given. Other launches require a live session.',
@@ -321,7 +327,9 @@ const streamHelp = {
     sessions: { name: 'sessions', parameters: 'None. Lists verified live desktop sessions.' },
     'inspect-session': { name: 'inspect-session', parameters: 'sessionId. Reads that session without binding.' },
     bind: { name: 'bind', parameters: 'projectId, instanceId, and sessionId for explicit recovery. Never opens a Project.' },
-    watch: { name: 'watch', parameters: 'Exactly one of status (job.status or production.status) or projection (production-context, shot or object query); optional delivery:"delta" for projections, resumeFrom:{contextToken,revision} for delta reconnection, intervalMs, timeoutMs.' },
+    watch: { name: 'watch',
+      parameters: `Exactly one of status (job.status or production.status) or projection (production-context, shot or object query). Only production-context supports delta and resumeFrom: delivery:"delta", resumeFrom:{contextToken,revision} for delta reconnection; shot and object use snapshots. Optional integer milliseconds: intervalMs ${timingRange(watchTiming.intervalMs)} (default ${watchTiming.intervalMs.default}), timeoutMs ${timingRange(watchTiming.timeoutMs)} (default ${watchTiming.timeoutMs.default}).`,
+      ...watchTiming },
     unwatch: { name: 'unwatch', parameters: 'watchId. Stops observing without cancelling a formal job.' },
   },
 };
@@ -443,12 +451,11 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           if (parsed.useBoundProject || Object.keys(request).length !== 2) throw new Error('Use help stream without a Project binding or additional parameters.');
           answer = { result: streamHelpResult() };
         } else if (request.name === 'watch') {
-          const { status, projection, delivery, resumeFrom, intervalMs = 500, timeoutMs = 300_000 } = request;
+          const { status, projection, delivery, resumeFrom, intervalMs = watchTiming.intervalMs.default, timeoutMs = watchTiming.timeoutMs.default } = request;
           if (Object.keys(request).some(key => !['name', 'status', 'projection', 'delivery', 'resumeFrom', 'intervalMs', 'timeoutMs'].includes(key)) ||
               Boolean(status) === Boolean(projection) || (delivery !== undefined && (!projection || delivery !== 'delta')) ||
-              !Number.isSafeInteger(intervalMs) || intervalMs < 250 || intervalMs > 10_000 ||
-              !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 1_800_000) {
-            throw new Error('watch requires exactly one receipt status or Project projection, intervalMs 250–10000, timeoutMs 1000–1800000.');
+              !validWatchTiming(intervalMs, watchTiming.intervalMs) || !validWatchTiming(timeoutMs, watchTiming.timeoutMs)) {
+            throw new Error(`watch requires exactly one receipt status or Project projection, integer intervalMs ${timingRange(watchTiming.intervalMs)}, timeoutMs ${timingRange(watchTiming.timeoutMs)}.`);
           }
           if (resumeFrom !== undefined && (delivery !== 'delta' || !resumeFrom || typeof resumeFrom !== 'object' ||
               Array.isArray(resumeFrom) || Object.keys(resumeFrom).some(key => key !== 'contextToken' && key !== 'revision') ||
@@ -523,7 +530,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           if (!answer) {
             const command = isBind ? { name: 'query', target: { kind: 'project' } }
               : parsed.useBoundProject ? withBoundProject(request, bound) : request;
-            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile'].includes(command.name);
+            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
             try {
               answer = await transport.send(command, parsed.timings === true);
             } catch (error) {

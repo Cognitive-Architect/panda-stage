@@ -1,7 +1,10 @@
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
+import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
 import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
-import { MAX_PROJECT_REHEARSAL_FRAMES, observationRegionFits } from '../../shared/desktop-frame-observation';
+import { MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
 import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { RehearsalFollowMethodSchema, type ObserveRehearsalAction, type RehearsalObservationControl } from '../../shared/desktop-automation-rehearsal-api';
@@ -21,6 +24,14 @@ const ObservedContact = z.object({
 export type ObservedContactTarget = z.infer<typeof ObservedContact>;
 export type ContactJump = { kind: 'contact' } | { kind: 'action'; eventId: string } |
   { kind: 'audio'; id: string } | { kind: 'camera'; timeMs: number };
+const ReachRun = z.object({ startFrame: z.int(), endFrame: z.int() });
+const ReachReadout = z.object({
+  basis: z.literal('authored-torso-box'), visibility: z.literal('unknown-not-measured'), probe: ObservationReachProbeSchema,
+  coverageWindow: z.object({ startFrame: z.int(), endFrame: z.int(), expectedFrames: z.int(), measuredFrames: z.int(),
+    missingFrames: z.array(ReachRun) }).nullable().optional(),
+  outsideIntervals: z.array(ReachRun.extend({ startMs: z.int(), endMs: z.int(), durationMs: z.number() })).optional(),
+  peakOutsideSample: z.object({ frameIndex: z.int().nullable(), shotTimeMs: z.int(), protrusionPx: z.number().nullable() }).nullable(),
+});
 const ObservationReceipt = z.object({
   jobId: z.uuid().optional(),
   revision: z.int().nonnegative(),
@@ -33,7 +44,8 @@ const ObservationReceipt = z.object({
   methodTrial: z.literal('preview-only').optional(),
   priorityFrames: z.array(z.int().nonnegative()).optional(),
   priorityFramesReady: z.boolean().optional(),
-  flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']) }).optional(),
+  flatMotionReuse: z.object({ status: z.enum(['checking', 'verified', 'fresh', 'invalidated']),
+    reason: z.enum(['no-equivalent-frames', 'original-media-not-verified', 'renderer-epoch-not-verified']).optional() }).optional(),
   sheetError: z.string().optional(),
   editorialReview: EditorialReviewClueSchema.optional(),
   editorialSupport: EditorialRangeSupportSchema.optional(),
@@ -43,7 +55,7 @@ const ObservationReceipt = z.object({
     error: z.string().optional(), audioError: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
     followFallbackFrames: z.array(z.int().nonnegative()).optional(),
-    version: z.int().positive().optional(), editorialEvidence: EditorialReviewEvidenceSchema.optional(), audit: RehearsalAuditReportSchema.optional(),
+    version: z.int().positive().optional(), geometry: z.object({ reach: ReachReadout.optional() }).optional(), editorialEvidence: EditorialReviewEvidenceSchema.optional(), audit: RehearsalAuditReportSchema.optional(),
     missing: z.array(z.object({ startFrame: z.int(), endFrame: z.int() })) })),
 });
 type Receipt = z.infer<typeof ObservationReceipt>;
@@ -74,6 +86,8 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void }) {
   const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
     startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
+  const slideApplied = report.intentionalSlideStatus === 'applied' && !!report.intentionalSlide?.boneId &&
+    report.intentionalSlide.boneId === report.supportEvidence?.boneId && report.intentionalSlide.layerId === report.supportEvidence?.layerId;
   return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length} 项</summary>
     <p>留有画格：{format(report.retainedFrames) || '无'}。成像、遮挡和听感未自动检查。</p>
     {report.pictureEvidence && (() => {
@@ -94,7 +108,23 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
     {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
       {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
-    {report.intentionalSlide && <p>{format([report.intentionalSlide])} 为所选骨点的有意滑行，跳过固定支撑检查。</p>}
+    {report.intentionalSlide && <p>{format([report.intentionalSlide])} {slideApplied
+      ? '为所选骨点的有意滑行，仅豁免固定支撑规则。'
+      : '有意滑行声明未核对到本次支撑骨点或时段，不作为当前豁免。'}</p>}
+    {report.supportEvidence && (() => {
+      const evidence = report.supportEvidence, peak = evidence.peakChecked;
+      return <section aria-label="支撑骨点测量">
+        <p>舞台世界骨点（非脚底像素）· {evidence.samples.filter(row => row.status === 'checked').length} 帧固定支撑测量，
+          {evidence.samples.filter(row => row.status === 'intentional').length} 帧有意滑行仍留测量，
+          {evidence.samples.filter(row => row.status === 'missing').length} 帧未核验。</p>
+        {peak && <p>非豁免已测峰值 F{peak.frame} · {peak.distance.toFixed(1)} px
+          {jump && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs,
+            layerIds: [evidence.layerId], boneId: evidence.boneId })}>定位支撑峰值</Button>}</p>}
+        <details><summary>逐帧骨点坐标</summary><ul>{evidence.samples.map(row => <li key={row.frame}>F{row.frame}
+          {row.status === 'missing' ? ' · 未核验：' + (row.reason === 'frame-missing' ? '画格缺失' : '骨点不可用') + (row.intentional ? '（有意段）' : '') :
+            ' · ' + (row.status === 'intentional' ? (report.intentionalSlide && !slideApplied ? '历史有意滑行记录，需重新核对' : '有意滑行') : '固定支撑测量') + ' (' + row.x.toFixed(1) + ',' + row.y.toFixed(1) + ')'}</li>)}</ul></details>
+      </section>;
+    })()}
     {report.soundClock === 'unavailable' && <p>本版没有可核对的接触声链接。</p>}
     {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
     <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.clipId].join(':')}>
@@ -109,12 +139,19 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.authoredNotes.length > 0 && <ul aria-label="人工记录">{report.authoredNotes.map((note, index) => <li key={index}>
       人工 · F{note.frame} · {AuthoredReviewIssueLabels[note.category]}：{note.text}
       {!note.retainedFrame && ' · 本次对应画格缺失'}
+      {note.evidence && <span> · {note.evidence.picture === 'retained-not-inspected' ? '留有成像，未自动检查' : '对应成像缺失'}
+        {note.evidence.sound === 'lane-retained-not-listened' ? ' · 同版混音留档，未自动试听' : ' · 无可核验同期声'}
+        {note.evidence.sourceSound === 'unverified' && ' · 未核验指定声音源'}
+        {note.evidence.reference && (note.evidence.reference.picture === 'retained-not-inspected' ? ' · 同帧原版留档' : ' · 原版同帧缺失')}
+      </span>}
       {note.region && ' · 原景区域 ' + note.region.x + ',' + note.region.y + ' / ' + note.region.width + '×' + note.region.height}
       {note.possibleCause && ' · 人工推测：' + note.possibleCause}
       {note.sourceStatus === 'unavailable' && ' · 未核到对应源对象，不跳转'}
       {jump && note.retainedFrame && note.timeMs !== undefined && (!note.source || note.sourceStatus === 'resolved') && <Button variant="secondary" onClick={() => jump({
         timeMs: note.timeMs!, layerIds: note.layerId ? [note.layerId] : [], source: note.source,
       })}>回到记录</Button>}
+      {referenceJump && note.evidence?.reference?.picture === 'retained-not-inspected' &&
+        note.evidence.reference.timeMs !== undefined && <Button variant="secondary" onClick={() => referenceJump({ timeMs: note.evidence!.reference!.timeMs!, layerIds: [] })}>回到记录原版同帧</Button>}
     </li>)}</ul>}
     {report.omittedFindings > 0 && <p>另有 {report.omittedFindings} 项超出本页。</p>}
   </details>;
@@ -141,7 +178,8 @@ export interface RehearsalObservationControlsProps {
   shotId: string;
   revision: number;
   session: RehearsalObservationControl['session'];
-  candidates: readonly { id: string; label: string }[];
+  candidates: readonly { id: string; label: string; version?: number }[];
+  reachBones?: readonly { key: string; label: string; layerId: string; boneId: string }[];
   currentFrame: number;
   frameCount: number;
   output: { width: number; height: number };
@@ -155,14 +193,27 @@ export interface RehearsalObservationControlsProps {
   auditSources?: readonly (AuthoredReviewSource & { label: string })[];
   auditLayers?: readonly { id: string; label: string }[];
   soundChecks?: readonly { cueId: string; clipId: string; label: string }[];
-  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string) => void;
+  jumpToAudit?: (shotId: string, finding: RehearsalAuditLocator, revision: number, candidateId: string, observedCandidateVersion?: number) => void;
   jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
+  declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
+/** The director, not the shared crop ratios, decides whether a saved counterexample applies. */
+function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: string; advice: string; disabled: boolean }) {
+  const [confirmed, setConfirmed] = useState(false);
+  return <div>
+    <label><input type="checkbox" checked={confirmed} disabled={disabled}
+      onChange={event => setConfirmed(event.currentTarget.checked)} />确认本轮符合条件：{condition}</label>
+    {confirmed
+      ? <p role="status">此轮已标遮挡：{advice}。可手标、跳过或保留原景。</p>
+      : <p>适用情境待核；可不采用此提醒。</p>}
+  </div>;
+}
+
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, jumpToAudit, jumpToEditorialClue, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -226,9 +277,42 @@ export function RehearsalObservationControls({
   const followInvalid = Boolean(followTargets?.length && (!Number.isInteger(followWidth) || followWidth < 2 || followWidth > output.width ||
     !Number.isInteger(followHeight) || followHeight < 2 || followHeight > output.height));
 
+  const [reachTip, setReachTip] = useState('');
+  const [reachTorso, setReachTorso] = useState('');
+  const [reachOffset, setReachOffset] = useState('');
+  const [reachBox, setReachBox] = useState('');
+  const [reachOmit, setReachOmit] = useState('');
+  const tipBone = reachBones?.find(row => row.key === reachTip);
+  const torsoBone = reachBones?.find(row => row.key === reachTorso);
+  const numbers = (value: string) => value.split(/[,，]/u).map(row => row.trim() ? Number(row) : NaN);
+  const [tipX, tipY] = numbers(reachOffset), [boxX, boxY, boxW, boxH] = numbers(reachBox);
+  const reachProbe = ObservationReachProbeSchema.safeParse({ tip: tipBone && { layerId: tipBone.layerId, boneId: tipBone.boneId, x: tipX, y: tipY },
+    torsoBox: torsoBone && { layerId: torsoBone.layerId, boneId: torsoBone.boneId, x: boxX, y: boxY, width: boxW, height: boxH } });
+  const reachWindow = ObservationSamplesSchema.safeParse({ kind: 'reach-window', startFrame: first, endFrame: last,
+    omitFrames: reachOmit.trim() ? numbers(reachOmit) : undefined });
   const [jobId, setJobId] = useState<string>();
   const [contactLayerId, setContactLayerId] = useState('');
   const [followMethodText, setFollowMethodText] = useState('');
+  const [methodCondition, setMethodCondition] = useState('');
+  const [methodOccludedAdvice, setMethodOccludedAdvice] = useState('');
+  const [methodNotice, setMethodNotice] = useState('');
+  const methodSnapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const methodWritable = methodSnapshot?.project.id === projectId && methodSnapshot.revision === revision &&
+    editorProjectStore.getProjectInstanceId() === instanceId;
+  const methodLibrary = methodWritable && methodSnapshot ? readFollowMethodLibrary(methodSnapshot.project) : undefined;
+  function saveMethodDecision(action: FollowMethodAction) {
+    if (!methodWritable || !methodSnapshot || editorProjectStore.getSnapshot() !== methodSnapshot ||
+        editorProjectStore.getProjectInstanceId() !== instanceId) {
+      setMethodNotice('工程已经变化，请重新打开排练再决定方法。'); return;
+    }
+    try {
+      const updated = editFollowMethodLibrary(methodSnapshot.project, action);
+      if (updated.project !== methodSnapshot.project)
+        editorProjectStore.editProject(() => updated.project, '保存三版跟拍方法选择');
+      setMethodNotice('方法选择已保存；未启动观察或修改任何演法。');
+    } catch (error) { setMethodNotice(error instanceof Error ? error.message : '无法保存方法。'); }
+  }
+
   const [occludedFrameText, setOccludedFrameText] = useState('');
   const [manualFollow, setManualFollow] = useState<{ scope: string; byCandidate: Record<string, string> }>();
 
@@ -379,6 +463,7 @@ export function RehearsalObservationControls({
     new Set(occludedFrames).size !== occludedFrames.length;
   // These are output pixels for this exact actor, revision and comparison, not reusable method inputs.
   const manualScope = JSON.stringify([scope, shotId, output.width, output.height, selectedCandidates, trialActor]);
+  const adviceScope = JSON.stringify([scope, first, last, output, chosen.map(row => [row.id, row.version]), trialActor, occludedFrames]);
   const manualText = manualFollow?.scope === manualScope ? manualFollow.byCandidate : {};
   const tracks: NonNullable<NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['methodTrial']>['tracks']> = [];
   let manualInvalid = false;
@@ -501,7 +586,7 @@ export function RehearsalObservationControls({
       ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
         startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
       ...(support?.boneId ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
-        ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, startFrame: from, endFrame: to } } : {}) } : {}),
+        ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}) } : {}),
       ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
       ...(note.trim() ? { notes: [{ candidateId: noteCandidate || setId, frame: noteFrame, category: noteCategory, text: note.trim(),
         ...(pickedSource && { source: { kind: pickedSource.kind, id: pickedSource.id } }),
@@ -547,7 +632,7 @@ export function RehearsalObservationControls({
   }
 
   function retry() {
-    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.editorialSequenceId || acceptedAction.continuous.flatMotionReuse ||
+    if (expired || !acceptedAction?.continuous || acceptedAction.continuous.editorialSequenceId ||
         acceptedAction.expectedRevision !== revision) return;
     return perform({ ...acceptedAction, jobId: crypto.randomUUID(),
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
@@ -597,6 +682,24 @@ export function RehearsalObservationControls({
   }
 
   return <section className="rehearsal-continuous" aria-label="连续对照">
+    {!!reachBones?.length && <details><summary>几何外伸与缺帧</summary>
+      <p>按校准骨点与躯干矩形求值，不传图，不代表实际轮廓或可见比例。</p>
+      <label>指尖骨点<select value={reachTip} disabled={busy} onChange={e => setReachTip(e.target.value)}>
+        <option value="">选择指尖</option>{reachBones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+      </select></label>
+      <label>指尖局部坐标<input value={reachOffset} disabled={busy} placeholder="x,y" onChange={e => setReachOffset(e.target.value)} /></label>
+      <label>躯干骨点<select value={reachTorso} disabled={busy} onChange={e => setReachTorso(e.target.value)}>
+        <option value="">选择躯干</option>{reachBones.map(bone => <option key={bone.key} value={bone.key}>{bone.label}</option>)}
+      </select></label>
+      <label>躯干局部框（排除手臂）<input value={reachBox} disabled={busy} placeholder="x,y,宽,高" onChange={e => setReachBox(e.target.value)} /></label>
+      <label>暂不测的帧（可选）<input value={reachOmit} disabled={busy} placeholder="120,122" onChange={e => setReachOmit(e.target.value)} /></label>
+      <Button variant="secondary" disabled={busy || invalid || !reachProbe.success || !reachWindow.success || numbers(reachOffset).length !== 2 ||
+        numbers(reachBox).length !== 4 || !chosen.length || reachWindow.data.kind !== 'reach-window'}
+        onClick={() => { if (!reachProbe.success || !reachWindow.success || reachWindow.data.kind !== 'reach-window') return;
+          void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+            candidateIds: selectedCandidates, samples: reachWindow.data, delivery: 'geometry', reachProbe: reachProbe.data }); }}>只测几何外伸</Button>
+    </details>}
+
     <div className="rehearsal-continuous-controls">
       <label>起始帧 <input type="number" min={0} max={frameCount - 1} value={Number.isNaN(first) ? '' : first}
         onChange={event => setFirst(event.target.valueAsNumber)} disabled={busy} /></label>
@@ -635,7 +738,7 @@ export function RehearsalObservationControls({
           : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
-      {receipt && !running && !priorRange?.editorialSequenceId && !priorRange?.flatMotionReuse &&
+      {receipt && !running && !priorRange?.editorialSequenceId &&
         (receipt.status !== 'completed' || receipt.candidates.some(row => row.missing.length > 0)) &&
         <Button disabled={busy} onClick={() => void retry()}>补取缺帧</Button>}
       {editorial && <details><summary>跨切对照 · {editorial.label}</summary>
@@ -711,6 +814,9 @@ export function RehearsalObservationControls({
             onChange={event => setClueAirborne(event.target.checked)} disabled={busy} />该事件内是故意腾空</label>}
           <label>预期 <input value={clueExpectation} maxLength={180} onChange={event => setClueExpectation(event.target.value)} disabled={busy}/></label>
           <label>疑点记录 <input value={clueNote} maxLength={180} onChange={event => setClueNote(event.target.value)} disabled={busy}/></label>
+          {declareAirborne && clueAirborne && <Button variant="secondary" disabled={busy || !clueValid} onClick={() => {
+            if (clue.success && clueValid && clueAppearance) declareAirborne(editorial.id, clue.data, revision, clueAppearance.takeId ?? null);
+          }}>保存本次出镜故意腾空声明</Button>}
           <Button disabled={busy || !chosen.length || !clueValid} onClick={() => {
             if (!clue.success || !clueValid) return;
             void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
@@ -774,6 +880,42 @@ export function RehearsalObservationControls({
       <Button variant="secondary" disabled={trialBlocked || !trialActor || manualInvalid} onClick={() => void trialFollowMethod(false)}>按新演员试用</Button>
       <Button variant="secondary" disabled={trialBlocked} onClick={() => void trialFollowMethod(true)}>跳过跟拍，试原景三版</Button>
       {receipt?.methodTrial && <p role="status">本次仅试用，收益未测。</p>}
+      {methodWritable && <details><summary>工程内方法选择与回退</summary>
+        <p>条件：{followMethodProcedure.inputs.join('、')}。{followMethodProcedure.expected}</p>
+        <p>步骤：{followMethodProcedure.steps.join('；')}。{followMethodProcedure.fallback}</p>
+        {methodLibrary?.active && <div>
+          <strong>已明确启用：{methodLibrary.active.condition}</strong>
+          <Button variant="secondary" disabled={busy} onClick={() => setFollowMethodText(JSON.stringify(methodLibrary.active!.method))}>载入启用方法</Button>
+          <Button variant="secondary" disabled={busy} onClick={() => saveMethodDecision({ kind: 'disable', activeId: methodLibrary.active!.id })}>停用并保留回退</Button>
+        </div>}
+        {methodLibrary?.paused && <Button variant="secondary" disabled={busy}
+          onClick={() => saveMethodDecision({ kind: 'resume', pausedId: methodLibrary.paused!.id })}>恢复停用方法</Button>}
+        {methodLibrary?.previous && <Button variant="secondary" disabled={busy}
+          onClick={() => saveMethodDecision({ kind: 'restore', previousId: methodLibrary.previous!.id })}>恢复上一认可方法</Button>}
+        {methodLibrary?.proposal ? <div>
+          <strong>{methodLibrary.proposal.trialApproved ? '已获准试用：' : '待确认猜想：'}{methodLibrary.proposal.condition}</strong>
+          {methodLibrary.proposal.trialApproved ? <>
+            <Button variant="secondary" disabled={busy} onClick={() => setFollowMethodText(JSON.stringify(methodLibrary.proposal!.method))}>载入获准试用方法</Button>
+            <Button disabled={busy} onClick={() => saveMethodDecision({ kind: 'activate', proposalId: methodLibrary.proposal!.id })}>明确启用此方法</Button>
+          </> : <Button variant="secondary" disabled={busy}
+            onClick={() => saveMethodDecision({ kind: 'approve-trial', proposalId: methodLibrary.proposal!.id })}>批准试用（不启用）</Button>}
+          <Button variant="secondary" disabled={busy} onClick={() => saveMethodDecision({ kind: 'discard', proposalId: methodLibrary.proposal!.id })}>放弃猜想</Button>
+        </div> : <>
+          <label>适用条件<input maxLength={200} value={methodCondition} onChange={e => setMethodCondition(e.target.value)} /></label>
+          <label>遇到遮挡时的提醒（可选）<input maxLength={200} value={methodOccludedAdvice} onChange={e => setMethodOccludedAdvice(e.target.value)} /></label>
+          <Button variant="secondary" disabled={busy || !parsedMethod?.success || !methodCondition.trim()} onClick={() => {
+            if (parsedMethod?.success) saveMethodDecision({ kind: 'propose', method: parsedMethod.data, condition: methodCondition,
+              ...(methodOccludedAdvice.trim() && { occludedAdvice: methodOccludedAdvice }) });
+          }}>仅保留方法猜想</Button>
+        </>}
+        {occludedFrames.length > 0 && parsedMethod?.success && [methodLibrary?.active, methodLibrary?.proposal?.trialApproved ? methodLibrary.proposal : undefined]
+          .filter(record => record?.occludedAdvice && JSON.stringify(record.method) === JSON.stringify(parsedMethod.data))
+          .map(record => <FollowAdviceConfirmation key={JSON.stringify([adviceScope, record!.id, record!.condition, record!.occludedAdvice])}
+            condition={record!.condition} advice={record!.occludedAdvice!} disabled={trialBlocked || !trialActor} />)}
+        <p>保存方法会更新工程修订，旧候选不会自动执行或写入。</p>
+        {methodNotice && <p role="status">{methodNotice}</p>}
+      </details>}
+
     </details>
     {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
     {shownPreview && <div className="rehearsal-priority-previews" aria-label={'F' + shownPreview.frameIndex + ' 版本对照'}>
@@ -861,14 +1003,18 @@ export function RehearsalObservationControls({
           {entry.retained && entry.timeMs !== undefined && jumpToAudit &&
             <Button variant="secondary" onClick={() => jumpToAudit(group.shotId,
               { timeMs: entry.timeMs!, layerIds: entry.layerIds, clipId: group.clipId, source: entry.source,
-                ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId)}>{group.boneId ? '定位支撑帧' : '回跳'}</Button>}
+                ...(group.boneId && { boneId: group.boneId }) }, receipt.revision, entry.candidateId,
+                receipt.candidates.find(row => row.id === entry.candidateId)?.version)}>{group.boneId ? '定位支撑帧' : '回跳'}</Button>}
         </p>)}
       </details>)}
     </details> : null}
     {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'invalidated' &&
       <p role="status">渲染环境已变化，旧画格不再作为依据。</p>}
     {!running && motionEvidence && receipt?.flatMotionReuse?.status === 'fresh' &&
-      <p role="status">未能核验可沿用的画格，按当前版本重新取帧。</p>}
+      <p role="status">未能核验可沿用的画格，按当前版本尝试重新取帧。
+        {receipt.flatMotionReuse.reason && ({ 'no-equivalent-frames': '没有可证明等价的留存画格。',
+          'original-media-not-verified': '原素材未能重新核验。',
+          'renderer-epoch-not-verified': '渲染器环境已变化或不可核验。' })[receipt.flatMotionReuse.reason]}</p>}
     {!running && receipt?.status === 'completed' && motionEvidence && !motionEvidence.sourceCandidateId &&
       !receipt.candidates.some(row => row.id === motionEvidence.candidateId && row.verifiedMotionFrames) &&
       <p role="status">画格已取，但当前镜头或渲染环境不能留存动作复用依据。</p>}
@@ -892,11 +1038,24 @@ export function RehearsalObservationControls({
           row.followFallbackFrames.map(frame => 'F' + frame).join('、') + '（保留原景，可手标）'}
         {!running && row.missing.length > 0 && ' · 缺 ' + row.missing.map(range =>
           range.startFrame === range.endFrame ? 'F' + range.startFrame : 'F' + range.startFrame + '–F' + range.endFrame).join('、') + ' 帧'}
+        {!running && row.geometry?.reach && (() => {
+          const reach = row.geometry.reach;
+          const coverage = reach.coverageWindow;
+          return <div><p>校准框外伸（非实际轮廓）· 已测 {coverage?.measuredFrames ?? row.completedFrames}/{coverage?.expectedFrames ?? row.totalFrames} 帧；可见比例未知</p>
+            {!!coverage?.missingFrames.length && <p>未覆盖：{coverage.missingFrames.map(gap => 'F' + gap.startFrame + '–F' + gap.endFrame).join('、')}</p>}
+            {reach.outsideIntervals?.map(run => <p key={run.startFrame}>外伸 F{run.startFrame}–F{run.endFrame} · {run.durationMs} ms</p>)}
+            {reach.peakOutsideSample && <p>已测峰值 {reach.peakOutsideSample.protrusionPx?.toFixed(2)} px · F{reach.peakOutsideSample.frameIndex}
+              {jumpToAudit && (row.id === setId || row.version !== undefined && candidates.some(candidate => candidate.id === row.id && candidate.version === row.version)) &&
+                <Button variant="secondary" disabled={busy} onClick={() => jumpToAudit(shotId, {
+                  timeMs: reach.peakOutsideSample!.shotTimeMs, layerIds: [reach.probe.tip.layerId], boneId: reach.probe.tip.boneId,
+                }, receipt.revision, row.id, row.version)}>定位峰值</Button>}</p>}
+          </div>;
+        })()}
         {!running && row.editorialEvidence && <p>
           {row.editorialEvidence.position ? '核对位置：作品 ' + row.editorialEvidence.position.timeMs + ' ms / 源镜 ' +
             row.editorialEvidence.position.sourceTimeMs + ' ms' : '未定位到同一实际出镜'}
           {' · '}{({ matched: '原生定位已核对', unavailable: '缺同一对象或事件依据', 'not-requested': '未指定对象或事件' })[row.editorialEvidence.authored]}
-          {row.editorialEvidence.technique && (' · ' + ({
+          {row.editorialEvidence.technique && (' · ' + (row.editorialEvidence.technique.recorded ? '已保存声明 · ' : '') + ({
             'declared-in-window': '故意腾空（导演声明），其他疑点仍需核对',
             'outside-window': '不在故意腾空时段',
             unavailable: '无同一演员的明确腾空事件依据',
@@ -905,9 +1064,10 @@ export function RehearsalObservationControls({
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}
         {!running && row.audit && <AuditReadout report={row.audit} jump={jumpToAudit ? finding =>
-          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id) : undefined}
+          jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
           referenceJump={row.audit.pictureEvidence && jumpToAudit ? finding =>
-            jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId) : undefined} />}
+            jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,
+              receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined} />}
         {!running && row.alignment && <details><summary>落脚与关联位置</summary>
           <ul>{row.alignment.contacts.map(contact => <li key={contact.markerId}>
             {contact.side === 'left' ? '左脚' : '右脚'} {contact.occurrence} · {footContactPhaseLabel[contact.phase]} · {contact.timeMs} ms

@@ -143,6 +143,19 @@ it('exposes the exact catch route with only one actor and one grip without expos
     await act(async () => button.click());
     expect(container.querySelector('[role=alert]')?.textContent).toContain('不会吸附修正');
     expect(editor.getEditingSnapshot()).toBe(snapshot);
+    const generate = [...container.querySelectorAll('label')].find(label => label.textContent?.includes('从起点生成接住弧线'))!;
+    await act(async () => generate.querySelector('input')!.click());
+    const prepare = [...container.querySelectorAll('button')].find(row => row.textContent === '生成并检查接住弧线')!;
+    await act(async () => prepare.click());
+    expect(container.querySelector('output')?.textContent).toContain('F12 接住');
+    expect(editor.getEditingSnapshot()).toBe(snapshot);
+    const accept = [...container.querySelectorAll('button')].find(row => row.textContent === '采纳接住')!;
+    await act(async () => accept.click());
+    const adopted = editor.getEditingSnapshot()!.project.shots.find(row => row.id === shotId)!.layers.find(row => row.id === input.propId)!;
+    expect(resolveLayerParentBindingAtTime(adopted, frameTimeMs(9)).parentLayerId).toBeUndefined();
+    expect(resolveLayerParentBindingAtTime(adopted, frameTimeMs(12)).parentLayerId).toBe(input.second.actorId);
+    expect(adopted.shotMotion?.tracks.some(track => track.keys.some(key => key.timeMs === frameTimeMs(9)))).toBe(true);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
   } finally {
     await act(async () => root.unmount());
     editor.clear();

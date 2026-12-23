@@ -1,3 +1,5 @@
+import { CharacterMotionService, LayerService } from '../../src/domain';
+import { buildBoneFixture } from '../helpers/boneTreeFixtures';
 import { snapToFrame } from '../../src/domain/timeline/frame-grid';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix } from '../../src/domain/layer-parent-space';
@@ -249,6 +251,38 @@ it('keeps crossing identities and every original frame when borrowing just one p
   expect(worldX(after!.layerId, 1167) - worldX(newGiver.id, 1167)).toBeCloseTo((0.25 - 0.8) * project.width);
   expect(ProjectSchema.parse(JSON.parse(JSON.stringify(result.project))).shots.at(-1)?.layers.find(layer => layer.id === after!.layerId))
     .toMatchObject({ source: { kind: 'control' } });
+  const withCamera = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => ({ ...shot,
+    camera: { mode: 'manual', keys: [{ timeMs: 500, centerX: 550, centerY: 300, zoom: 1.5,
+      rotationDeg: 0, interpolationToNext: 'linear' }] },
+  })) });
+  const cameraOnly = extractEnsembleRecipe(withCamera, { ...base, kinds: ['camera'],
+    reference: { ...base.reference, primaryLayerId: IDS.layerChar } });
+  expect(cameraOnly.ensemble.reference).toBeDefined();
+  expect(cameraOnly.ensemble.referenceTargets).toBe('evidence-only');
+  const cameraDestination = ProjectSchema.parse({ ...cameraOnly.project, shots: cameraOnly.project.shots.map(shot => ({
+    ...shot, camera: undefined, timelineEvents: [], effectCues: [], timelineMarkers: [],
+  })) });
+  const cameraReplay = applyEnsembleRecipe(cameraDestination, { shotId: IDS.shot, recipeId: cameraOnly.recipeId,
+    startMs: 1000, slotBindings: { 'actor-1': IDS.layerChar } });
+  expect(cameraReplay.applied).toBe(1);
+  expect(cameraReplay.referenceTargets).toBeUndefined();
+  expect(cameraReplay.project.shots[0]!.layers).toEqual(cameraDestination.shots[0]!.layers);
+  expect(cameraReplay.project.shots[0]!.timelineEvents).toEqual([]);
+  expect(cameraReplay.project.shots[0]!.timelineMarkers).toEqual([]);
+  const pauseOnly = extractEnsembleRecipe(project, { ...base, endMs: 250, kinds: ['pause'],
+    reference: { ...base.reference, primaryLayerId: IDS.layerChar } });
+  expect(pauseOnly.ensemble.referenceTargets).toBe('evidence-only');
+  const actorMove = { id: id(990), layerId: IDS.layerChar, type: 'move' as const, startMs: 1000, endMs: 1250,
+    from: { x: 300, y: 300 }, to: { x: 400, y: 300 }, easing: 'linear' as const };
+  const pauseDestination = ProjectSchema.parse({ ...pauseOnly.project, shots: pauseOnly.project.shots.map(shot => ({
+    ...shot, timelineEvents: [actorMove], effectCues: [], timelineMarkers: [], dialogues: [], audioClips: [],
+  })) });
+  const pauseReplay = applyEnsembleRecipe(pauseDestination, { shotId: IDS.shot, recipeId: pauseOnly.recipeId,
+    startMs: 1000, slotBindings: { 'actor-1': IDS.layerChar } });
+  expect(pauseReplay.applied).toBe(1);
+  expect(pauseReplay.referenceTargets).toBeUndefined();
+  expect(pauseReplay.project.shots[0]!.layers).toEqual(pauseDestination.shots[0]!.layers);
+  expect(pauseReplay.project.shots[0]!.timelineEvents).toEqual([{ ...actorMove, startMs: 1250, endMs: 1500 }]);
   expect(() => planEnsembleExtraction(project, { ...base, reference: { ...base.reference, expectedSha256: 'f'.repeat(64) } })).toThrow('可信版本');
   expect(() => planEnsembleExtraction(project, { ...base, reference: { ...base.reference, handoffFrames: [3] } })).toThrow('握点');
 });
@@ -373,4 +407,126 @@ it('never revives a silent, attenuated or short dialogue clip when saving or rep
     expect(preview.project.shots[0]!.audioClips).toEqual(source.shots[0]!.audioClips);
     expect(preview.project.shots[0]!.dialogues.at(-1)).toMatchObject({ text: line.text, startMs: 1375 });
   }
+});
+
+it('captures authored independent camera tail as editable keys without binding or borrowing actors', () => {
+  const { registered, actors } = setup();
+  const sample = registered.shots[0]!;
+  const second = actors[0]!.layerId;
+  const sourceKeys = [{ timeMs: 71000, centerX: 520, centerY: 300, zoom: 1.8,
+    rotationDeg: 0, interpolationToNext: 'linear' as const },
+  { timeMs: 71500, centerX: 620, centerY: 320, zoom: 2, rotationDeg: 12, interpolationToNext: 'step' as const }];
+  const project = ProjectSchema.parse({ ...registered, shots: [{ ...sample, durationMs: 72000,
+    timelineEvents: Array.from({ length: 49 }, (_, i) => ({
+      id: id(900 + i), layerId: IDS.layerChar, type: 'expression', expressionId: IDS.expressionAngry,
+      startMs: i * 100, endMs: i * 100 + 42,
+    })), camera: { mode: 'manual', keys: sourceKeys } }] });
+  const input = { name: '动作与独立运镜', shotId: sample.id, layerIds: [IDS.layerChar, second],
+    startMs: 0, endMs: 72000, kinds: ['expression', 'camera'] as const };
+  const first = extractEnsembleRecipe(project, input);
+  const middle = extractEnsembleRecipe(first.project, { ...input, continuation: first.receipt.remaining!.continuation });
+  const last = extractEnsembleRecipe(middle.project, { ...input, continuation: middle.receipt.remaining!.continuation });
+  expect(last.receipt).toMatchObject({ pageStartMs: 71000, remaining: null, omittedCount: 0,
+    provenance: [{ ordinal: 49, source: { kind: 'camera-key', fromMs: 71000 } },
+      { ordinal: 50, source: { kind: 'camera-key', fromMs: 71500 } }] });
+  expect(last.project.shots).toEqual(project.shots);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(last.project)));
+  const target = { ...reopened.shots[0]!, camera: undefined, timelineEvents: [], audioClips: [] };
+  const result = applyEnsembleRecipe({ ...reopened, shots: [target] }, { shotId: sample.id, recipeId: last.recipeId,
+    startMs: 1000, slotBindings: {} });
+  expect(result.applied).toBe(2);
+  expect(result.project.shots[0]!.camera?.keys).toEqual(sourceKeys.map((key, i) => ({ ...key, timeMs: 1000 + i * 500 })));
+  expect(result.project.shots[0]!.layers).toEqual(target.layers);
+  expect(result.project.shots[0]!.timelineEvents).toEqual([]);
+  expect(result.project.shots[0]!.audioClips).toEqual([]);
+});
+
+it('extracts a manually selected pause without source appearance/audio/camera and inserts only selected actor timing', () => {
+  const { registered, actors } = setup();
+  const source = registered.shots[0]!;
+  const actorId = IDS.layerChar, otherId = actors[0]!.layerId;
+  const input = { name: '只借停顿', shotId: source.id, layerIds: [actorId, otherId],
+    startMs: 0, endMs: 250, kinds: ['pause'] as const };
+  const saved = extractEnsembleRecipe(registered, input);
+  expect(saved.ensemble.steps.map(step => step.kind)).toEqual(['pause', 'pause']);
+  expect(saved.dependencies).toEqual([]);
+  expect(saved.project.shots).toEqual(registered.shots);
+  const event = { id: id(980), layerId: actorId, type: 'move' as const,
+    startMs: 500, endMs: 750, from: { x: 300, y: 300 }, to: { x: 400, y: 300 }, easing: 'linear' as const };
+  const target = { ...source, timelineEvents: [event, { ...event, id: id(981), layerId: otherId }] };
+  const replay = applyEnsembleRecipe({ ...saved.project, shots: [target] }, {
+    shotId: source.id, recipeId: saved.recipeId, startMs: 500, slotBindings: { 'actor-1': actorId } });
+  expect(replay.steps.map(step => step.status), JSON.stringify(replay.steps)).toEqual(['applied', 'skipped']);
+  expect(replay.project.shots[0]!.timelineEvents).toEqual([{ ...event, startMs: 750, endMs: 1000 }, target.timelineEvents[1]]);
+  expect(replay.project.shots[0]!.layers).toEqual(target.layers);
+  expect(replay.project.shots[0]!.camera).toEqual(target.camera);
+  expect(replay.project.shots[0]!.audioClips).toEqual(target.audioClips);
+});
+
+it('extracts the source body pose as independently editable native keys on a compatible actor', () => {
+  const fixture = buildBoneFixture(2);
+  const destination = new LayerService().createFromAdaptiveCharacter(fixture.project, fixture.shotId, fixture.characterId, { x: 850, y: 450 });
+  const poseTime = 500, partId = fixture.partIds[0]!;
+  const address = { shotId: fixture.shotId, layerId: fixture.layerId, partId, timeMs: poseTime, autoKey: true, editScope: 'instance' as const };
+  const source = new CharacterMotionService().apply(destination.project, address, { 'transform.rotationDeg': 24 });
+  const input = { name: '独立姿势', shotId: fixture.shotId, layerIds: [fixture.layerId, destination.layer.id],
+    startMs: poseTime, endMs: 1000, kinds: ['pose'] as const };
+  const lockedSource = ProjectSchema.parse({ ...source, shots: source.shots.map(shot => ({ ...shot,
+    layers: shot.layers.map(layer => layer.id === fixture.layerId ? { ...layer, locked: true } : layer),
+  })) });
+  const single = extractEnsembleRecipe(lockedSource, { ...input, layerIds: [fixture.layerId] });
+  expect(single.ensemble.roles).toHaveLength(1);
+  expect(single.ensemble.steps).toMatchObject([{ kind: 'pose', slot: 'actor-1' }]);
+  const singleReplay = applyEnsembleRecipe(single.project, { shotId: fixture.shotId, recipeId: single.recipeId,
+    startMs: 1000, slotBindings: { 'actor-1': destination.layer.id } });
+  expect(singleReplay.applied).toBe(1);
+  const extracted = extractEnsembleRecipe(lockedSource, input);
+  expect(extracted.ensemble.steps.map(step => step.kind)).toEqual(['pose', 'pose']);
+  expect(extracted.project.characters).toEqual(source.characters);
+  expect(extracted.project.shots).toEqual(lockedSource.shots);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(extracted.project)));
+  const trial = applyEnsembleRecipe(reopened, { shotId: fixture.shotId, recipeId: extracted.recipeId,
+    startMs: 1000, slotBindings: { 'actor-1': destination.layer.id } });
+  expect(trial.steps.map(step => step.status), JSON.stringify(trial.steps)).toEqual(['applied', 'skipped']);
+  expect(trial.project.characters).toEqual(source.characters);
+  expect(trial.project.shots[0]!.layers.find(row => row.id === fixture.layerId)).toEqual(lockedSource.shots[0]!.layers.find(row => row.id === fixture.layerId));
+  const copied = trial.project.shots[0]!.layers.find(row => row.id === destination.layer.id)!;
+  expect(copied.shotMotion!.tracks.some(track => track.target.kind === 'character-part' && track.target.partId === partId &&
+    track.property === 'transform.rotationDeg' && track.keys.some(key => key.timeMs === 1000 && Math.abs(key.value - 24) < 1e-6))).toBe(true);
+});
+
+it('extracts independently authored camera and actor posture on a single-actor source without expanding interaction or empty recipes', () => {
+  const { registered } = setup();
+  const sample = registered.shots[0]!;
+  const camera = { mode: 'manual' as const, keys: [{ timeMs: 0, centerX: 520, centerY: 300, zoom: 1.8,
+    rotationDeg: 0, interpolationToNext: 'linear' as const }] };
+  const source = ProjectSchema.parse({ ...registered, shots: [{ ...sample, layers: sample.layers.filter(layer =>
+    layer.source.kind !== 'character' || layer.id === IDS.layerChar), camera, timelineEvents: [], dialogues: [], audioClips: [] }] });
+  const base = { name: '独立素材', shotId: sample.id, startMs: 0, endMs: 250 };
+  const extracted = extractEnsembleRecipe(source, { ...base, layerIds: [], kinds: ['camera'] });
+  expect(extracted.ensemble.roles).toEqual([]);
+  expect(extracted.ensemble.steps).toMatchObject([{ kind: 'camera-key', slot: 'camera' }]);
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(extracted.project)));
+  const target = { ...reopened.shots[0]!, camera: undefined };
+  const replay = applyEnsembleRecipe({ ...reopened, shots: [target] }, { shotId: sample.id, recipeId: extracted.recipeId, startMs: 500, slotBindings: {} });
+  expect(replay.applied).toBe(1);
+  expect(replay.project.shots[0]!.camera?.keys).toEqual(camera.keys.map(key => ({ ...key, timeMs: 500 })));
+  expect(replay.project.shots[0]!.layers).toEqual(target.layers);
+  const pause = extractEnsembleRecipe(source, { ...base, layerIds: [IDS.layerChar], kinds: ['pause'] });
+  expect(pause.ensemble.roles).toMatchObject([{ id: 'actor-1', kind: 'actor' }]);
+  expect(pause.ensemble.steps).toMatchObject([{ kind: 'pause', slot: 'actor-1' }]);
+  expect(EnsembleRecipeSchema.safeParse({ ...pause.ensemble, steps: [{ id: randomUUID(), slot: 'actor-1',
+    offsetMs: 0, kind: 'preset', presetId: 'move-to', durationMs: 42, relativeTarget: { x: 0, y: 0 } }] }).success).toBe(false);
+  expect(EnsembleRecipeSchema.safeParse({ ...extracted.ensemble, steps: [] }).success).toBe(false);
+  expect(planEnsembleExtraction(source, { ...base, layerIds: [IDS.layerChar], kinds: ['camera'] }).ensemble.roles).toEqual([]);
+  expect(() => planEnsembleExtraction({ ...source, shots: [{ ...source.shots[0]!, layers: [] }] },
+    { ...base, layerIds: [], kinds: ['camera'] })).toThrow();
+
+  for (const layerIds of [[], [IDS.layerChar]]) {
+    expect(() => planEnsembleExtraction(source, { ...base, layerIds })).toThrow();
+    expect(() => planEnsembleExtraction(source, { ...base, layerIds, kinds: ['prop'] })).toThrow();
+  }
+  expect(() => planEnsembleExtraction(source, { ...base, layerIds: [], kinds: ['pause'] })).toThrow();
+  expect(() => planEnsembleExtraction({ ...source, shots: [{ ...source.shots[0]!, camera: undefined }] },
+    { ...base, layerIds: [], kinds: ['camera'] })).toThrow('没有可提取并保存的步骤');
 });

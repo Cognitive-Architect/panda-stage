@@ -1,8 +1,9 @@
-import { resolveCharacterPartVisualSource, type Character } from '../models/character';
+import { DEFAULT_CHARACTER_PART_STATIC_ADJUSTMENT, resolveCharacterPartVisualSource, type AdaptivePartsCharacter, type Character } from '../models/character';
 import type { Project } from '../models/project';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import type { LibraryPartChange } from './ResourceLibraryCharacterSync';
+import { readImageSourceEvidence } from './PartSourceEvidenceService';
 import { scanAssetReferences } from '../validators/referenceScanner';
 import { artworkReturnShotBlock, inspectShotCharacterArtworkSlot, shotArtworkComparisonProblem } from './ShotArtworkReturnService';
 
@@ -29,10 +30,31 @@ const bitmap = (project: Project, part: Extract<Character, { mode: 'adaptive-par
   return source.kind === 'image' && image?.kind === 'image' && image.sha256 ? { source, image, sha: image.sha256 } : undefined;
 };
 
+/** Compare only the nominated Part's joint ancestry and native controller
+ * grip geometry. Imported Bone IDs are Character-local and stable, whereas
+ * their owning Part IDs are explicitly mapped. Unrelated branches may differ. */
+function partJointBasis(character: AdaptivePartsCharacter, partId: string, localPartId: (id: string) => string | undefined) {
+  const bones: Array<Omit<NonNullable<AdaptivePartsCharacter['bones']>[number], 'partId' | 'name'> & { partId?: string }> = [];
+  let bone = character.bones?.find(row => row.partId === partId);
+  while (bone && !bones.some(row => row.id === bone!.id)) {
+    const { partId: owner, name, ...joint } = bone;
+    void name;
+    const mapped = owner && localPartId(owner);
+    if (owner && !mapped) return null;
+    bones.push({ ...joint, ...(mapped && { partId: mapped }) });
+    bone = character.bones?.find(row => row.id === bone!.parentBoneId);
+  }
+  const chains = [...(character.armChain ? [character.armChain] : []), ...character.armChains?.map(row => row.chain) ?? []]
+    .filter(chain => chain.segments.some(segment => segment.partId === partId));
+  if (chains.some(chain => chain.segments.some(segment => !localPartId(segment.partId)))) return null;
+  return { bones, chains: chains.map(chain => ({ ...chain, segments: chain.segments.map(segment => ({ ...segment, partId: localPartId(segment.partId) })) })) };
+}
+
 /** Scope is report-only. Available artwork uses the existing per-instance
  * candidate/reverse workflow; never update the shared Character definition. */
 export function previewLibraryCharacterShotImpact(project: Project, previous: Project, next: Project,
-  characterId: string, scope: LibraryCharacterShotScope, changes: readonly LibraryPartChange[]) {
+  characterId: string, scope: LibraryCharacterShotScope, changes: readonly LibraryPartChange[],
+  restrictedArtworkUses: readonly { assetId: string; sha256: string; use: 'project-use' | 'adaptation' }[] = []) {
   const installed = project.characters.find(character => character.id === characterId);
   const sourceId = installed?.importProvenance?.sourceDefinitionId;
   const prior = previous.characters.find(character => character.id === sourceId);
@@ -67,12 +89,11 @@ export function previewLibraryCharacterShotImpact(project: Project, previous: Pr
     else imagesByContent.set(key, { id: image.id, duplicate: false });
   }
   const baselineUsable = installed?.mode === 'adaptive-parts' && prior?.mode === 'adaptive-parts' && incoming?.mode === 'adaptive-parts';
-  const rigChanged = !baselineUsable || !equal(prior.bones, incoming.bones) ||
-    !equal(prior.sourceRootTransform, incoming.sourceRootTransform);
+  const rootChanged = !baselineUsable || !equal(prior.sourceRootTransform, incoming.sourceRootTransform);
   const rows = occurrences.map(({ shot, layer }) => {
     const effective = resolveLayerCharacter(project, layer);
     const block = artworkReturnShotBlock(project, shot) ?? (layer.locked ? '实例已锁定' : undefined)
-      ?? (rigChanged ? '新版本的骨架或接点基座已变化；旧动作与握点原样保留' : undefined);
+      ?? (rootChanged ? '新版本的注册空间已变化；旧动作与握点原样保留' : undefined);
     const parts = slotChanges.map((row): ImpactPart => {
       const entry = { sourcePartId: row.sourcePartId, localPartId: row.localPartId, name: row.name,
         ...(row.skinId && { skinId: row.skinId }) };
@@ -93,6 +114,17 @@ export function previewLibraryCharacterShotImpact(project: Project, previous: Pr
         !equal(oldPart.restTransform, newPart.restTransform)) {
         return deny('缺少同源部件或原有挂接注册不一致；不按名字对号入座');
       }
+      const sourceRegistration = (part: typeof oldPart) => [part.sourceRestTransform ?? part.restTransform,
+        part.staticAdjustment ?? DEFAULT_CHARACTER_PART_STATIC_ADJUSTMENT];
+      if (!equal(sourceRegistration(oldPart), sourceRegistration(newPart)) || !equal(sourceRegistration(oldPart), sourceRegistration(effectivePart)))
+        return deny('部件的原始注册或静态调整已变化；保留原握点。');
+      const mapped = installed.importProvenance?.partIdMap ?? {};
+      const oldBasis = partJointBasis(prior, oldPart.partId, id => mapped[id]);
+      const newBasis = partJointBasis(incoming, newPart.partId, id => mapped[id]);
+      const localBasis = partJointBasis(effective, effectivePart.partId, id => id);
+      if (oldBasis === null || newBasis === null || !equal(oldBasis, newBasis) || !equal(oldBasis, localBasis) ||
+          !equal(prior.sourceRootTransform, effective.sourceRootTransform))
+        return deny('此部件的握点或骨骼连接已变化；不按同名手势替代');
       const original = bitmap(previous, oldPart), replacement = bitmap(next, newPart), live = bitmap(project, effectivePart);
       if (!original || !replacement || !live || live.image.sha256 !== original.image.sha256 ||
         !equal(original.source.imageMapping, replacement.source.imageMapping) ||
@@ -103,6 +135,12 @@ export function previewLibraryCharacterShotImpact(project: Project, previous: Pr
       const copy = imagesByContent.get(imageKey(replacement.sha, replacement.image.width, replacement.image.height));
       if (!copy) return { ...entry, status: 'missing-local-image', reason: '需先将认可版画稿导入当前工程' };
       if (copy.duplicate) return deny('项目有多个相同画稿，请先在新画稿回旧镜中选定实际素材');
+      if (restrictedArtworkUses.some(row => row.assetId === replacement.image.id && row.sha256 === replacement.sha) ||
+          readImageSourceEvidence(next, replacement.image.id, 'project-use').status === 'restricted' ||
+          readImageSourceEvidence(next, replacement.image.id, 'adaptation').status === 'restricted' ||
+          readImageSourceEvidence(project, copy.id, 'project-use').status === 'restricted' ||
+          readImageSourceEvidence(project, copy.id, 'adaptation').status === 'restricted')
+        return deny('此版画稿在本工程的使用或改编受到限制。');
       const artwork = { originalAssetId: live.image.id, replacementAssetId: copy.id };
       artworkPairs.add(artwork.originalAssetId + ':' + artwork.replacementAssetId);
       if (artworkPairs.size > MAX_ARTWORK_PAIRS) throw new Error(OLD_SHOT_IMPACT_SCOPE_LIMIT);

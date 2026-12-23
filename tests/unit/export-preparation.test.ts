@@ -509,6 +509,7 @@ it('prepares more than 512 workbench sources without materializing all audio at 
       output: { width: 320, height: 240, fps: 24, fit: 'fit', quality: 'standard', audio: true, transparent: false },
     });
     if (prepared.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(prepared));
+    expect(prepared.candidate.preparationTiming).toMatchObject({ submittedAt: expect.any(String), preflightMs: expect.any(Number), freezeMs: expect.any(Number) });
     expect(prepared.candidate.mediaManifest.filter(entry => entry.kind === 'audio')).toHaveLength(513);
     const storeReads = vi.spyOn(fixture.fileStore, 'readAsset');
     const input = await fixture.service.acquireCandidateForExport(prepared.candidate.snapshotId);
@@ -671,6 +672,32 @@ it('F08: prepares and draws the selected character’s dialogue mouth at 100ms',
   expect(visual.layers.map(({ id }) => id)).toEqual([IDS.layerChar]);
   expect(visual.layers[0]?.mouthOverrideAssetId).toBe(IDS.assetChar2);
   expect(model.layers.map(({ assetId }) => assetId)).toEqual([IDS.assetChar2]);
+});
+
+it('rejects an atlas over an explicit non-shot scope and contradictory PNG anchors while preserving legacy shot ranges', async () => {
+  const media = new Map<string, Uint8Array>();
+  const base = projectWithMedia(media);
+  const second = { ...base.shots[0]!, id: randomUUID(), name: '另一个镜头' };
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: undefined, shots: [...base.shots, second] });
+  const fixture = await harness({ project, media });
+  const prepare = async (name: string, pngSequence: import('../../src/shared/export-preparation-types').PngSequenceOptions, scope?: ExportScope) => {
+    const selected = await fixture.service.selectOutput({
+      projectRoot: fixture.projectRoot, projectId: project.id, projectName: project.name, openInstanceId: OPEN_INSTANCE_ID, pngSequence,
+    }, path.join(fixture.outputDirectory, name));
+    if (selected.status !== 'selected') throw new Error(JSON.stringify(selected));
+    return fixture.service.prepare({ ...requestFor(fixture, selected.selectionId), scope });
+  };
+  const shot = { shotId: IDS.shot, transparent: true };
+  const range = { startMs: 42, endMs: 166 };
+  expect(await prepare('atlas-invalid', { ...shot, spriteSheet: true }, { kind: 'project' })).toMatchObject({ status: 'BLOCK' });
+  expect(await prepare('wrong-anchor', shot, { kind: 'shot', shotId: second.id })).toMatchObject({ status: 'BLOCK' });
+  expect(await prepare('wrong-range', { ...shot, range }, { kind: 'shot', shotId: IDS.shot })).toMatchObject({ status: 'BLOCK' });
+  const legacy = await prepare('legacy-range', { ...shot, range, spriteSheet: true });
+  expect(legacy).toMatchObject({ status: 'PREPARATION_READY', candidate: { pngSequence: { ...shot, range, spriteSheet: true } } });
+  if (legacy.status === 'PREPARATION_READY') await fixture.service.finalizeCandidateExport(legacy.candidate.snapshotId);
+  const explicit = await prepare('explicit-shot', { ...shot, spriteSheet: true }, { kind: 'shot', shotId: IDS.shot });
+  expect(explicit).toMatchObject({ status: 'PREPARATION_READY', candidate: { scope: { kind: 'shot', shotId: IDS.shot } } });
+  if (explicit.status === 'PREPARATION_READY') await fixture.service.finalizeCandidateExport(explicit.candidate.snapshotId);
 });
 
 it('prepares export with a missing Adaptive Parts expression file and includes it again after repair', async () => {

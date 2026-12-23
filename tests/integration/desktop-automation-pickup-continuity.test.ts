@@ -211,7 +211,8 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     const stale = runCompare(reusedSource, 'proposal', 1);
     expect(stale.result).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(stale.show).not.toHaveBeenCalled();
-    for (const blockedProject of [reopened, cutLocked, hidePalm(reusedSource, right.id, rightActor.id),
+    const faithful = ProjectSchema.parse({ ...reusedSource, genesisScriptSources: reusedSource.genesisScriptSources!.map(source => ({ ...source, adaptation: { ...source.adaptation!, mode: 'faithful' } })) });
+    for (const blockedProject of [reopened, cutLocked, faithful, hidePalm(reusedSource, right.id, rightActor.id),
       hidePalm(reusedSource, left.id, actor.id)]) {
       const blocked = runCompare(blockedProject, 'proposal');
       expect(blocked.result).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
@@ -249,6 +250,94 @@ it('reads a grounded gap or an authored pickup on exact adjacent occurrences wit
     expect(previouslyPicked.result).toMatchObject({ ok: true, data: { status: 'already-authored' } });
     expect(previouslyPicked.show).not.toHaveBeenCalled();
     expect(await readFile(path.join(root, 'project.json'))).toEqual(file);
+
+    // Two authored contacts allow a later first hold, without changing the actor or cut.
+    const groundHand = { x: actor.x + ground.x - startWrist.x, y: actor.y + ground.y - startWrist.y };
+    const twoContacts = new LayerMotionService().applyStagedPositionSamples(reopened, { shotId: left.id, layerId: actor.id }, [
+      { timeMs: frameTimeMs(15), point: { x: actor.x, y: actor.y } },
+      { timeMs: frameTimeMs(16), point: groundHand },
+      { timeMs: frameTimeMs(17), point: { x: actor.x, y: actor.y } },
+      { timeMs: frameTimeMs(19), point: groundHand },
+      { timeMs: frameTimeMs(22), point: { x: actor.x, y: actor.y } },
+    ], false);
+    const source = ProjectSchema.parse({ ...twoContacts, editorialSequences: [{ ...twoContacts.editorialSequences![0],
+      occurrences: [...frames, { ...frames[0], id: repeated }] }] });
+    editor.open(root, source);
+    let sessionId = randomUUID();
+    const command = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(),
+      sessionId, deadlineMs: Date.now() + 5000, command: { name: 'editorial.sequence', session: { projectId: source.id, sessionId, instanceId: editor.getProjectInstanceId() },
+        action: { expectedRevision: editor.getSnapshot()!.revision, ...action } } }), () => true);
+    const initial = editor.getSnapshot()!;
+    const checked = command({ kind: 'pickup.compare', input: { ...input, pickupFrame: 16 }, preview: 'proposal' });
+    expect(checked).toMatchObject({ ok: true, data: { status: 'pickup-comparison', planDigest: expect.any(String) } });
+    if (!checked.ok) throw Error('not considered');
+    expect(editor.getSnapshot()).toBe(initial);
+    expect(command({ kind: 'pickup.apply', input: { ...input, pickupFrame: 16 }, expectedPlanDigest: '0'.repeat(64) })).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(initial);
+    // A refreshed revision alone does not authorize a candidate after relevant
+    // source/occurrence edits which leave the calculated hand override identical.
+    editor.editProject(project => ProjectSchema.parse({ ...project, shots: project.shots.map(shot =>
+      shot.id === right.id ? { ...shot, name: '新导演修订' } : shot) }), '修改原接续镜');
+    const changed = editor.getSnapshot()!;
+    expect(command({ kind: 'pickup.apply', input: { ...input, pickupFrame: 16 }, expectedPlanDigest: checked.data.planDigest })).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(changed);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(source);
+    expect(command({ kind: 'pickup.apply', input: { ...input, pickupFrame: 16 }, expectedPlanDigest: checked.data.planDigest })).toMatchObject({ ok: true, data: { status: 'pickup-adopted' } });
+    const adopted = editor.getSnapshot()!.project, adoptedRow = adopted.editorialSequences![0]!.occurrences[0]!;
+    expect(adopted.shots).toEqual(source.shots);
+    expect(adoptedRow.takeId).toBe(adoptedRow.pickupSelection?.takeId);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true); expect(editor.getSnapshot()!.project).toEqual(source); expect(editor.redo()).toBe(true);
+    await projects.save(root, editor.getSnapshot()!.project);
+    editor.clear(); editor.open(root, (await projects.openReadOnly(root)).project); sessionId = randomUUID();
+    const reopenedSource = editor.getSnapshot()!.project;
+    expect(command({ kind: 'pickup.compare', input: { ...input, pickupFrame: 16 } })).toMatchObject({ ok: true, data: { status: 'candidate-only' } });
+    for (const metadata of [
+      { selectionReason: '后来独立认可', selectionReasonTakeId: adoptedRow.takeId },
+      { rehearsalDraft: { draftId: randomUUID(), takeId: adoptedRow.takeId! } },
+    ]) {
+      editor.editProject(project => ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences!.map(sequence =>
+        ({ ...sequence, occurrences: sequence.occurrences.map(row => row.id === outgoingOccurrenceId ? { ...row, ...metadata } : row) })) }), '后来独立记录');
+      const updated = editor.getSnapshot()!;
+      expect(command({ kind: 'pickup.shorten-plan', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, pickupFrame: 19 })).toMatchObject({ ok: false });
+      expect(command({ kind: 'pickup.withdraw', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, confirm: true })).toMatchObject({ ok: false });
+      expect(editor.getSnapshot()).toBe(updated);
+      expect(editor.undo()).toBe(true);
+    }
+    for (const edit of [
+      (project: Project) => ({ ...project, shots: project.shots.map(shot => shot.id === left.id ? { ...shot, name: '同一个原版 ID 后来改名' } : shot) }),
+      (project: Project) => ({ ...project, editorialSequences: project.editorialSequences!.map(sequence => ({ ...sequence,
+        occurrences: sequence.occurrences.map(row => row.id === incomingOccurrenceId ? { ...row, sourceOutMs: row.sourceOutMs - 1 } : row) })) }),
+    ]) {
+      editor.editProject(project => ProjectSchema.parse(edit(project)), '后来修改源镜或接续范围');
+      const updated = editor.getSnapshot()!;
+      expect(command({ kind: 'pickup.shorten-plan', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, pickupFrame: 19 })).toMatchObject({ ok: false });
+      expect(command({ kind: 'pickup.withdraw', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, confirm: true })).toMatchObject({ ok: false });
+      expect(editor.getSnapshot()).toBe(updated);
+      expect(editor.undo()).toBe(true);
+    }
+    const short = command({ kind: 'pickup.shorten-plan', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, pickupFrame: 19, preview: 'proposal' });
+    expect(short).toMatchObject({ ok: true, data: { status: 'pickup-comparison', pickupAtMs: frameTimeMs(19), planDigest: expect.any(String) } });
+    if (!short.ok) throw Error('not considered');
+    expect(command({ kind: 'pickup.shorten', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, pickupFrame: 19, expectedPlanDigest: short.data.planDigest })).toMatchObject({ ok: true });
+    const shorter = editor.getSnapshot()!.project, shortenedRow = shorter.editorialSequences![0]!.occurrences[0]!;
+    const spans = editorialClock({ ...shorter, activeEditorialSequenceId: sequenceId }).spans;
+    const shorterProp = spans[0]!.shot.layers.find(row => row.id === prop.id)!;
+    expect(resolveLayerParentBindingAtTime(shorterProp, frameTimeMs(16)).parentLayerId).toBeUndefined();
+    expect(resolveLayerParentBindingAtTime(shorterProp, frameTimeMs(19)).parentLayerId).toBe(actor.id);
+    expect(spans.map(span => [span.startMs, span.endMs])).toEqual([[0, 1000], [1000, 2000], [2000, 3000]]);
+    expect(shorter.shots).toEqual(reopenedSource.shots);
+    expect(shorter.editorialSequences![0]!.occurrences.slice(1)).toEqual(source.editorialSequences![0]!.occurrences.slice(1));
+    expect(command({ kind: 'pickup.withdraw', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: adoptedRow.takeId, confirm: true })).toMatchObject({ ok: false });
+    expect(command({ kind: 'pickup.withdraw', sequenceId, occurrenceId: outgoingOccurrenceId, takeId: shortenedRow.takeId, confirm: true })).toMatchObject({ ok: true, data: { status: 'pickup-withdrawn' } });
+    const withdrawn = editor.getSnapshot()!.project;
+    expect(withdrawn.editorialSequences).toEqual(source.editorialSequences);
+    expect(withdrawn.shots).toEqual(source.shots);
+    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.editorialSequences).toEqual(shorter.editorialSequences);
+
   } finally {
     editor.clear();
     await rm(directory, { recursive: true, force: true });

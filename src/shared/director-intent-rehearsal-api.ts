@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { DirectorStyleId } from '../domain/models/directorStyle';
+import { MuseHistorySelectionSchema } from './muse-search-api';
 
 const Id = z.uuid();
 const clock = z.int().nonnegative();
@@ -29,7 +31,49 @@ export const IntentRehearsalStart = z.strictObject({
 export const DirectorStyleCameraStart = z.strictObject({
   kind: z.literal('style-camera-start'), expectedRevision: clock, shotId: Id, timeMs: clock,
   inheritedZoom: z.number().finite().min(0.01).max(20), exceptionZoom: z.number().finite().min(0.01).max(20),
+  // An optional explicitly selected, locally authored rule. The claimed zoom
+  // is checked against its current native value rather than inferred from text.
+  inheritedStyleId: DirectorStyleId.optional(),
 }).refine(input => input.inheritedZoom !== input.exceptionZoom, 'Provide two distinct camera readings.');
+export const DirectorStyleComparisonSchema = z.strictObject({
+  selection: MuseHistorySelectionSchema, token: z.hash('sha256'),
+  relationship: z.enum(['callback', 'avoid-repeat']), note: z.string().trim().min(1).max(140),
+});
+const styleReactionFields = {
+  shotId: Id, dialogueId: Id, clipId: Id, segment: range,
+  inheritedStyleId: DirectorStyleId, inheritedReactionMs: clock.max(3000), exceptionDelayMs: clock.max(3000),
+  comparison: DirectorStyleComparisonSchema.optional(),
+};
+export const DirectorStyleSoundStart = z.strictObject({
+  kind: z.literal('style-sound-start'), expectedRevision: clock, ...styleReactionFields,
+}).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide two distinct reaction delays.');
+export const DirectorStyleReactionReceiptSchema = z.strictObject({ ...styleReactionFields, sourceExitMs: clock });
+export type DirectorStyleReactionReceipt = z.infer<typeof DirectorStyleReactionReceiptSchema>;
+export type DirectorStyleComparison = z.infer<typeof DirectorStyleComparisonSchema>;
+const styleGazeFields = {
+  shotId: Id, layerId: Id, targetLayerId: Id, originPartId: Id,
+  headPartIds: z.array(Id).min(1).max(12), eyePartIds: z.array(Id).max(8),
+  cueFrame: clock, segment: range, holdFrames: clock.min(1).max(100),
+  headTravel: z.number().finite().min(0).max(200), eyeTravel: z.number().finite().min(0).max(200),
+  inheritedStyleId: DirectorStyleId, inheritedReactionMs: clock.max(3000), exceptionDelayMs: clock.max(3000),
+  comparison: DirectorStyleComparisonSchema.optional(),
+};
+export const DirectorStyleGazeStart = z.strictObject({
+  kind: z.literal('style-gaze-start'), expectedRevision: clock, ...styleGazeFields,
+}).refine(input => input.inheritedReactionMs !== input.exceptionDelayMs, 'Provide distinct gaze timings.');
+export const DirectorStyleGazeReceiptSchema = z.strictObject(styleGazeFields);
+export type DirectorStyleGazeReceipt = z.infer<typeof DirectorStyleGazeReceiptSchema>;
+/** One explicitly scoped scene with two independent native variables. The
+ * director may keep either variable, both, or neither after blind review. */
+export const DirectorStyleSceneStart = z.strictObject({
+  kind: z.literal('style-scene-start'), expectedRevision: clock, shotId: Id,
+  sound: z.strictObject(styleReactionFields),
+  gaze: DirectorStyleGazeReceiptSchema,
+}).refine(input => input.sound.shotId === input.shotId && input.gaze.shotId === input.shotId &&
+  input.sound.segment.startMs === input.gaze.segment.startMs && input.sound.segment.endMs === input.gaze.segment.endMs &&
+  input.sound.inheritedStyleId === input.gaze.inheritedStyleId && input.sound.inheritedReactionMs === input.gaze.inheritedReactionMs &&
+  input.sound.inheritedReactionMs !== input.sound.exceptionDelayMs && input.gaze.inheritedReactionMs !== input.gaze.exceptionDelayMs,
+  'Use the same shot, segment and inherited rule, with explicit distinct exceptions.');
 export const IntentRehearsalNote = z.strictObject({
   kind: z.literal('intent-note'), expectedRevision: clock, setId: Id, candidateId: Id,
   saw: z.string().trim().min(1).max(240), unclear: z.string().trim().min(1).max(240),

@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { occurrenceId } from '../domain/composition-audio-occurrences';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -5,13 +6,13 @@ import type { Project } from '../domain/models/project';
 import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
-import type { SeriesSceneCoverage } from './series-production-api';
-
-type Appearance = SeriesSceneCoverage['scenes'][number]['occurrences'][number];
-export type SavedSeriesScene = Pick<Appearance, 'takeId' | 'startMs' | 'endMs' | 'sourceInMs' | 'sourceOutMs'> & {
-  projectRoot: string; projectId: string; savedAt: string; savedModel: string; episodeId: string;
-  sequenceId: string; shotId: string; occurrenceId: string;
-};
+export const SavedSeriesSceneSchema = z.strictObject({
+  projectRoot: z.string().min(1), projectId: z.uuid(), savedAt: z.string(), savedModel: z.hash('sha256'),
+  episodeId: z.uuid(), sequenceId: z.uuid(), shotId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid().optional(),
+  startMs: z.int().nonnegative(), endMs: z.int().nonnegative(),
+  sourceInMs: z.int().nonnegative(), sourceOutMs: z.int().nonnegative(),
+}).refine(row => row.endMs > row.startMs && row.sourceOutMs > row.sourceInMs);
+export type SavedSeriesScene = z.infer<typeof SavedSeriesSceneSchema>;
 
 /** Bind the exact saved Project model, not its filename, mtime or raw media bytes. */
 export const savedSeriesSceneModel = (project: Project): string =>

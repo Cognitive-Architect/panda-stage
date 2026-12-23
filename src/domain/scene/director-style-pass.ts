@@ -1,3 +1,4 @@
+import { resolveScopedDirectorPreferences } from './director-preferences';
 import { DirectorStyleSchema, type DirectorStyle, type ScriptDirection } from '../models/directorStyle';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
@@ -69,7 +70,7 @@ export interface DirectorGeneratedReaction {
 
 export function applyDirectorStylePass(
   project: Project, createdIds: readonly string[], rawScript: string, direction: ScriptDirection,
-  style: DirectorStyle, dialogues: readonly PlannedScriptDialogueRow[], createId: () => string,
+  baseStyle: DirectorStyle, dialogues: readonly PlannedScriptDialogueRow[], createId: () => string,
   blocksByShotId?: ReadonlyMap<string, number>,
 ): { project: Project; reactions: DirectorGeneratedReaction[] } {
   const created = new Set(createdIds);
@@ -87,17 +88,20 @@ export function applyDirectorStylePass(
     if (!created.has(shot.id)) return shot;
     const choices = direction.cameraChoices;
     const block = blocksByShotId?.get(shot.id);
+    const resolved = block === undefined ? undefined : resolveScopedDirectorPreferences(project, direction, block, baseStyle,
+      id => resolveDirectorStyle(project, id));
+    const style = resolved?.style ?? baseStyle;
     const one = choices?.current?.block === block ? choices?.current : undefined;
     const shotChoice = choices?.shots?.find(row => row.block === block);
-    const cameraMode = one?.mode ?? shotChoice?.mode ?? choices?.episode ?? 'style';
-    const cameraSource = one ? 'current' as const : shotChoice ? 'shot' as const : choices?.episode ? 'episode' as const : 'style' as const;
+    const cameraMode = resolved?.receipt.mode ?? one?.mode ?? shotChoice?.mode ?? choices?.episode ?? 'style';
+    const cameraSource = resolved?.receipt.source.camera ?? (one ? 'current' as const : shotChoice ? 'shot' as const : choices?.episode ? 'episode' as const : 'style' as const);
     const available = dialogues.filter(line => line.shotId === shot.id && line.dialogueId && line.startMs !== null && line.endMs !== null);
     const belongs = available.filter(line => (!intent?.blocks || intent.blocks.includes(line.blockIndex)) &&
       (!intent?.ordinals || intent.ordinals.includes(line.ordinal)));
     if (intent && (intent.blocks || intent.ordinals) && !belongs.length) {
       priorCast = continuityCast(project, shot, lastValidFrameTime(shot.durationMs - 1, project.fps));
-      return choices ? { ...shot, direction: { ...(shot.direction ?? { style, sourceKey: sourceKey(rawScript) }),
-        cameraDecision: { mode: cameraMode, source: cameraSource, generated: false } } } : shot;
+      return choices || resolved ? { ...shot, direction: { ...(shot.direction ?? { style, sourceKey: sourceKey(rawScript) }),
+        cameraDecision: { mode: cameraMode, source: cameraSource, generated: false }, ...(resolved && { preferenceReceipt: resolved.receipt }) } } : shot;
     }
     const cast = shot.layers.filter(layer => layer.source.kind === 'character');
     const explicitExchange = belongs.some(line => exchanges.has(line.ordinal));
@@ -267,7 +271,8 @@ export function applyDirectorStylePass(
     priorCast = continuityCast(project, evaluatedShot, lastValidFrameTime(durationMs - 1, project.fps));
     return { ...evaluatedShot,
       direction: { style, sourceKey: sourceKey(rawScript), ...(intent ? { intent } : {}),
-        ...(choices ? { cameraDecision: { mode: cameraMode, source: cameraSource, generated: camera !== shot.camera } } : {}),
+        ...(choices || resolved ? { cameraDecision: { mode: cameraMode, source: cameraSource, generated: camera !== shot.camera } } : {}),
+        ...(resolved && { preferenceReceipt: resolved.receipt }),
         beats: direction.beats?.filter(beat => belongs.some(line => line.ordinal === beat.ordinal)),
         continuityWarnings: exchangeWarnings.length || continuityWarnings.length
           ? [...exchangeWarnings, ...continuityWarnings].slice(0, 16) : undefined } };

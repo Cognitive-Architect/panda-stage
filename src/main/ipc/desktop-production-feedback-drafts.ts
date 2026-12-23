@@ -1,16 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { FeedbackDraftSchema, type FeedbackDraft } from '../../shared/production-feedback-draft';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import { readBoundedJsonFile, writeDurableJsonFile } from '../services/fla-commit-primitives';
 
-const limits = { maxBytes: 12 * 1024, label: 'Private production feedback draft' };
+const limits = { maxBytes: 20 * 1024, label: 'Private production feedback draft' };
+
+// Native canonical resolution matches the previously used promise realpath
+// and keeps saved draft keys and publication identities on one convention.
+export const canonicalFeedbackRoot = (root: string) => realpathSync.native(root);
 
 export function createProductionFeedbackDraftStore(userData: string) {
   const writes = new ProjectOperationCoordinator();
   async function fileFor(root: string, projectId: string, operationId: string, generation?: string) {
-    const key = createHash('sha256').update(JSON.stringify([await realpath(root), projectId, operationId, generation ?? null])).digest('hex');
+    const key = createHash('sha256').update(JSON.stringify([canonicalFeedbackRoot(root), projectId, operationId, generation ?? null])).digest('hex');
     return path.join(userData, 'production-feedback-drafts', key + '.json');
   }
 
@@ -25,6 +29,15 @@ export function createProductionFeedbackDraftStore(userData: string) {
   return {
     async get(root: string, projectId: string, operationId: string, generation?: string) {
       return load(await fileFor(root, projectId, operationId, generation), projectId, operationId, generation);
+    },
+    async withVersion<T>(root: string, projectId: string, operationId: string, generation: string | undefined, expectedVersion: number,
+      run: (draft: FeedbackDraft) => Promise<T>) {
+      const file = await fileFor(root, projectId, operationId, generation);
+      return writes.runExclusive(file, async () => {
+        const current = await load(file, projectId, operationId, generation);
+        if (!current || current.version !== expectedVersion) throw Error('私稿已更新，请重新打开后再授权。');
+        return run(current);
+      });
     },
     async save(root: string, projectId: string, operationId: string, generation: string | undefined, expectedVersion: number,
       fields: FeedbackDraft['fields'], liveSource?: FeedbackDraft['source']) {

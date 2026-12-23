@@ -1,3 +1,8 @@
+import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
+import { MuseReadingActionSchema } from './muse-reading-archive';
+import { FollowMethodActionSchema } from '../domain/models/rehearsalFollowMethod';
+import { RecordingReviewRowSchema } from '../domain/models/genesisScriptSource';
+import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { CrowdReactionEditSchema } from '../domain/models/crowdReaction';
 import { RehearsalChangeSchema } from './desktop-automation-rehearsal-api';
 import type { StagePickToken } from '../domain/services/StagePickService';
@@ -5,10 +10,10 @@ import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { MainRepairBudgetSchema } from './rehearsal-repair-api';
 import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domain/models/propPickupContinuity';
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
-import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema } from '../domain/models/editorialTransitionChoice';
+import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema, EditorialTransitionReceiptSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
-import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema } from '../domain/models/museAdaptation';
-import { EditorialRevealSchema } from '../domain/models/editorialReveal';
+import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema } from '../domain/models/museAdaptation';
+import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
 import { CameraBorrowReferenceSchema, CameraBorrowSourceSchema, CameraBorrowTargetSchema } from '../domain/models/cameraBorrow';
@@ -20,6 +25,7 @@ import { PartSourceUseSchema } from '../domain/models/partSourceEvidence';
 import { DoorGripInputSchema } from '../domain/models/doorGrip';
 import { AuthoredPropCatchSchema, PropHandoffSchema } from '../domain/models/propHandoff';
 import { SeatSupportInputSchema } from '../domain/models/seatSupport';
+import { CharacterReachInputSchema } from '../domain/models/characterReach';
 import { ImpactReworkEditSchema, ImpactReworkLocatorSchema, ImpactReworkProtectionSchema } from '../domain/models/impactRework';
 import { ProductionFeedbackComparisonSchema } from './production-feedback-comparison';
 import { EnsembleReferenceInputSchema } from '../domain/models/ensembleReference';
@@ -31,12 +37,12 @@ import { ActionReferenceSelectionSchema } from '../domain/models/actionReference
 import { OtioActionSchema } from './otio-exchange-api';
 import { SeriesDeliveryActionSchema } from './series-delivery-api';
 import { SeriesBatchActionSchema } from './series-production-api';
-import { SeriesEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
+import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '../domain/models/seriesTemplate';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
 import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
-import { DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
+import { DirectorPreferencePatchSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
 import { LayerProceduralControllersSchema, ProceduralBakeKeySchema } from '../domain/models/layerProceduralMotion';
 import { VectorSkinAnchorEditSchema, VectorSkinBrushStrokeSchema } from '../domain/models/vectorSkinBrush';
@@ -103,7 +109,7 @@ import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
-import { SecondShakeReceiptSchema } from '../domain/ordinary-layer-performance';
+import { OrdinaryLayerPopShakeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
@@ -253,7 +259,7 @@ const ProductionContextSections = z.strictObject({
 });
 const ArrayPoint = z.strictObject({ x: z.number(), y: z.number() });
 const QueryTargetSchema = z.discriminatedUnion('kind', [
-  MuseAdaptationReportQuerySchema,
+  MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema,
   z.strictObject({ kind: z.literal('production-check'), shotId: z.uuid().optional(), ...QueryPage,
     severity: z.enum(['error', 'review', 'pending']).optional(),
     expectedVisible: z.strictObject({ timeMs: TimeMsSchema, layerIds: z.array(z.uuid()).min(1).max(24) }).optional(),
@@ -450,6 +456,7 @@ export const DesktopFrameObservationCommandSchema = z.strictObject({
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
 }).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+  .refine(command => command.samples.kind !== 'reach-window' || !!command.reachProbe && command.delivery === 'geometry', 'Reach window requires a native geometry reach probe.')
   .refine(command => !command.silhouetteProbe || !(command.output || command.region || command.compareToJobId ||
     command.reachProbe || command.cameraMode || command.layerIds || command.delivery), 'Silhouette measurement uses the native transparent output grid.');
 export type DesktopFrameObservationCommand = z.infer<typeof DesktopFrameObservationCommandSchema>;
@@ -632,13 +639,7 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
       timeMs: TimeMsSchema, localPoint: ArrayPoint, stagePoint: ArrayPoint,
       rotationDeg: z.number().optional(), scaleX: z.number().positive().optional(), scaleY: z.number().positive().optional(),
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique contact frames.') }),
-    z.strictObject({ kind: z.literal('author-pop-shake'), startFrame: z.int().min(0),
-      waitFrames: z.int().min(1).max(1000), entranceFrames: z.int().min(1).max(1000), settleFrames: z.int().min(1).max(1000),
-      shakeFrames: z.int().min(3).max(1000), betweenShakesFrames: z.int().min(1).max(1000),
-      holdFrames: z.int().min(1).max(1000), exitFrames: z.int().min(1).max(1000),
-      entryOffsetX: z.number().finite(), overshootOffsetX: z.number().finite(),
-      firstShake: z.number().finite().positive(), secondShake: z.number().finite().positive(), exitOffsetX: z.number().finite(),
-    }),
+    OrdinaryLayerPopShakeSchema.extend({ kind: z.literal('author-pop-shake') }),
     z.strictObject({ kind: z.literal('revise-second-shake'), receipt: SecondShakeReceiptSchema,
       amplitude: z.number().finite().positive(), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('upsert-many'), keys: z.array(z.strictObject({
@@ -731,6 +732,7 @@ const characterPartInstanceEditStep = z.strictObject({ name: z.literal('characte
         .refine(value => value.opacity !== undefined || value.visible !== undefined, 'Provide opacity or visibility.'),
       z.strictObject({ kind: z.literal('attachment-key'), timeMs: z.number().int().nonnegative(),
         mode: z.literal('source'),
+        assemblyRepair: AssemblyHandRepairOperationGuardSchema.optional(),
         source: CharacterPartVisualSourceSchema,
         sizeMode: z.enum(['fit', 'original']).optional(),
         allowRigidFallback: z.boolean().optional(),
@@ -859,6 +861,15 @@ const layerTemporalEditStep = z.strictObject({ name: z.literal('layer.temporal.e
     z.strictObject({ kind: z.literal('animation.source-loop'), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
       throughLayerId: z.uuid().optional(), closingReference: z.boolean().optional() }),
   ]) });
+// Both editing and native rehearsal use the same pin identity/topology contract.
+const warpControlEdits = [
+  z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1).optional(),
+    pinId: PinWarpIdSchema.optional(), topologyVersion: TimeMsSchema.optional(), point: PinWarpPointSchema })
+    .refine(edit => (edit.pinId === undefined) !== (edit.pinIndex === undefined), 'Specify the stable point ID or the versioned ordinal, not both.'),
+  z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
+  z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
+] as const;
+
 const layerVisualEditStep = z.strictObject({ name: z.literal('layer.visual.edit'), shotId: z.uuid(), layerId: z.uuid(),
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('coverage-mask'), targetLayerIds: LayerCoverageMaskTargetsSchema.nullable() }),
@@ -868,7 +879,7 @@ const layerVisualEditStep = z.strictObject({ name: z.literal('layer.visual.edit'
     z.strictObject({ kind: z.literal('depth.key'), timeMs: TimeMsSchema, depth: LayerDepthSchema.optional() }),
     z.strictObject({ kind: z.literal('depth.remove-key'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.enum(['warp.bind', 'warp.add-pose', 'warp.remove-pose', 'warp.reset-pose']), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1), point: PinWarpPointSchema }),
+    ...warpControlEdits,
     z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
     z.strictObject({ kind: z.literal('warp.clear') }),
   ]) });
@@ -971,6 +982,13 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
   characterCreateStep, characterCompositeCreateStep, characterPartsCreateStep, characterDefinitionEditStep, c02BatchStep, c02TimelineStep, c02ControllerStep, c02SkinStep, c02SharedSceneStep,
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
+export const SequenceMediaIdentitySchema = z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') });
+const MixedSequenceStepSchema = z.strictObject({
+  seal: z.hash('sha256'),
+  beforeKeys: z.array(z.json()).max(32), afterKeys: z.array(z.json()).max(32),
+  changes: z.array(RehearsalChangeSchema).max(192),
+  assets: z.array(SequenceMediaIdentitySchema).max(16),
+});
 export const RetainedRehearsalSequenceSchema = z.strictObject({
   version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
   plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(),
@@ -980,9 +998,18 @@ export const RetainedRehearsalSequenceSchema = z.strictObject({
     assets: z.array(z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') })).min(1).max(16),
     changes: z.array(RehearsalChangeSchema).max(192),
   }).optional(),
+  mixedCheckpoint: z.strictObject({ contentDigest: z.hash('sha256'), steps: z.array(MixedSequenceStepSchema).min(1).max(192),
+    admittedKeys: z.array(z.array(z.json()).max(32).nullable()).min(1).max(192).optional() }).optional(),
+  mixedRetryRequiresNewPlan: z.literal(true).optional(),
+  mixedConflict: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64),
+    before: z.array(z.json()).max(32), current: z.array(z.json()).max(32), proposed: z.array(z.json()).max(32) }).optional(),
 }).refine(value => value.completed <= value.plan.variant.operations.length &&
   value.failure.step <= value.plan.variant.operations.length &&
-  (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1),
+  (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1) &&
+  (!value.mixedCheckpoint || !value.checkpoint && value.completed === value.mixedCheckpoint.steps.length &&
+    value.failure.step === value.completed + 1 && (!value.mixedCheckpoint.admittedKeys ||
+      value.mixedCheckpoint.admittedKeys.length === value.plan.variant.operations.length)) &&
+  (!value.mixedConflict || value.mixedConflict.step === value.failure.step && value.mixedConflict.operation === value.failure.operation),
   'Retained progress must belong to the original plan.');
 export type RetainedRehearsalSequence = z.infer<typeof RetainedRehearsalSequenceSchema>;
 export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('editorial.camera-borrow'), ...Scene,
@@ -996,16 +1023,18 @@ export const DesktopCameraBorrowSchema = z.strictObject({ name: z.literal('edito
 const DesktopEditorialRevealSchema = z.strictObject({ name: z.literal('editorial.reveal'), ...Scene,
   expectedRevision: TimeMsSchema, sequenceId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list') }),
-    z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional() }),
+    z.strictObject({ kind: z.literal('inspect'), clueId: z.uuid(), audition: z.enum(['target', 'earliest']).optional(), evidenceId: z.uuid().optional() }).refine(row => !row.audition || !row.evidenceId),
     z.strictObject({ kind: z.literal('save'), clue: EditorialRevealSchema }),
+    z.strictObject({ kind: z.literal('order-plan'), selection: EditorialRevealOrderSelectionSchema, previewInEditor: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('order-apply'), selection: EditorialRevealOrderSelectionSchema, expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
     z.strictObject({ kind: z.literal('move'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema, standaloneSoundClipId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('move-visual'), clueId: z.uuid(), audienceTargetMs: TimeMsSchema,
       evidenceId: z.uuid(), previewOnly: z.literal(true).optional() }),
   ]) });
 const EnsembleExtractPage = z.strictObject({ offset: z.int().positive(), sourceHash: z.string().regex(/^[a-f0-9]{64}$/u) });
 const EnsembleExtractSelection = { ...Scene, expectedRevision: TimeMsSchema,
-    shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).min(2).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
-    startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional(), kinds: z.array(z.enum(['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop'])).min(1).max(8)
+    shotId: z.uuid(), title: NameSchema, layerIds: z.array(z.uuid()).max(16), audioClipIds: z.array(z.uuid()).max(32).optional(),
+    startMs: TimeMsSchema, endMs: TimeMsSchema, reference: EnsembleReferenceInputSchema.optional(), kinds: z.array(z.enum(['action', 'expression', 'preset', 'mouth', 'dialogue', 'sound', 'effect', 'prop', 'pose', 'pause', 'camera'])).min(1).max(11)
       .refine(items => new Set(items).size === items.length, 'Use unique extraction kinds.').optional(),
     continuation: EnsembleExtractPage.optional(),
     omissionContinuation: EnsembleExtractPage.optional(),
@@ -1071,6 +1100,10 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     input: SeatSupportInputSchema.omit({ shotId: true }) }),
   z.strictObject({ name: z.literal('character.seat-support.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
     input: SeatSupportInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('character.reach.plan'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(), previewInEditor: z.boolean().optional(),
+    input: CharacterReachInputSchema.omit({ shotId: true }) }),
+  z.strictObject({ name: z.literal('character.reach.apply'), ...Scene, expectedRevision: TimeMsSchema, shotId: z.uuid(),
+    input: CharacterReachInputSchema.omit({ shotId: true }) }),
   DesktopDirectorCommandSchema,
   ReconcileProduction,
   z.object({ name: z.literal('state') }).strict(),
@@ -1143,16 +1176,17 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('effects.marker.foot-contact'), ...GuardedScene, edit: FootContactEditSchema }),
   effectBindStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   effectAudioTimingStep.extend(GuardedScene),
-  z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape }),
+  z.strictObject({ name: z.literal('editorial.cue-retime.plan'), ...EditorialCueRetimeShape, preview: z.enum(['original','candidate']).optional() }),
   z.strictObject({ name: z.literal('editorial.cue-retime.apply'), ...EditorialCueRetimeShape }),
+  z.strictObject({ name: z.literal('editorial.cue-retime.withdraw'), ...Scene, expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), confirm: z.literal(true) }),
   z.strictObject({ name: z.literal('editorial.cue-retime-batch.plan'), ...Scene, expectedRevision: TimeMsSchema,
-    input: EditorialCueRetimeBatchSchema, preview: z.enum(['original', 'candidate']).optional() }),
+    input: EditorialCueRetimeBatchSchema, preview: z.enum(['original', 'candidate', 'alternative']).optional() }),
   z.strictObject({ name: z.literal('editorial.cue-retime-batch.apply'), ...Scene, expectedRevision: TimeMsSchema,
-    input: EditorialCueRetimeBatchSchema }),
+    input: EditorialCueRetimeBatchSchema, acceptAlternativeDigest: z.hash('sha256').optional() }),
   z.strictObject({ name: z.literal('effects.retime.plan'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
     audioPolicy: EffectRetimeAudioPolicySchema.optional(), previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('effects.retime.apply'), ...GuardedScene, cueId: z.uuid(), targetTimeMs: TimeMsSchema,
-    audioPolicy: EffectRetimeAudioPolicySchema.optional() }),
+    audioPolicy: EffectRetimeAudioPolicySchema.optional(), expectedImpactDigest: z.hash('sha256').optional() }),
   z.strictObject({ name: z.literal('review.mark.create'), ...GuardedScene,
     expectedPick: StagePickTokenSchema, text: z.string().trim().min(1).max(500) }),
   z.strictObject({ name: z.literal('review.rework.plan'), ...ReviewReworkShape,
@@ -1303,16 +1337,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     expectedCurrentText: z.string().min(1).max(10_000), mode: z.enum(['keep', 'adjust']), subtitleOpening: z.enum(['keep', 'onset']) }),
   z.strictObject({ name: z.literal('dialogue.recording-review'), ...GuardedScene,
     scriptSourceId: z.uuid(), recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
-    rows: z.array(z.strictObject({ rowId: z.string().trim().min(1).max(80), dialogueId: z.uuid().optional(),
-      heard: z.strictObject({ text: z.string().trim().min(1).max(1000), sourceStartMs: TimeMsSchema, sourceEndMs: TimeMsSchema,
-        speaker: z.discriminatedUnion('kind', [
-          z.strictObject({ kind: z.literal('unknown') }),
-          z.strictObject({ kind: z.literal('narrator') }),
-          z.strictObject({ kind: z.literal('character'), characterId: z.uuid() }),
-        ]), judgment: z.strictObject({ meaning: z.enum(['unchanged', 'changed', 'uncertain']),
-          basis: z.string().trim().min(1).max(300) }).optional(),
-      }).optional(),
-    })).min(1).max(100),
+    rows: z.array(RecordingReviewRowSchema).min(1).max(100),
+  }),
+  z.strictObject({ name: z.literal('dialogue.recording-review.decide'), ...GuardedScene,
+    scriptSourceId: z.uuid(), recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
+    row: RecordingReviewRowSchema, decision: z.enum(['accept', 'decline', 'preview', 'withdraw']),
+    auditionKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   }),
   z.strictObject({ name: z.literal('dialogue.alignment.inspect'), ...GuardedScene,
     recordingAssetId: z.uuid(), recordingEpisodeStartMs: TimeMsSchema,
@@ -1396,10 +1426,22 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, mix: EditorialAudioMixSchema }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('airborne.declare'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), shotId: z.uuid(),
+      expectedTakeId: z.uuid().nullable(), clue: EditorialReviewClueSchema }),
+    z.strictObject({ kind: z.literal('take-audition'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),
+      takeIds: z.tuple([z.uuid(), z.uuid(), z.uuid()]).refine(ids => new Set(ids).size === 3),
+      atMs: TimeMsSchema, reason: z.string().trim().min(1).max(180) }),
     z.strictObject({ kind: z.literal('pickup.inspect'), expectedRevision: TimeMsSchema, input: PropPickupContinuitySchema }),
     z.strictObject({ kind: z.literal('pickup.compare'), expectedRevision: TimeMsSchema, input: PropPickupComparisonSchema,
       preview: z.enum(['original', 'proposal']).optional() }),
+    z.strictObject({ kind: z.literal('pickup.apply'), expectedRevision: TimeMsSchema, input: PropPickupComparisonSchema,
+      expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
+    z.strictObject({ kind: z.literal('pickup.shorten-plan'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), pickupFrame: z.int().min(3).max(86_400),
+      preview: z.enum(['original', 'proposal']).optional() }),
+    z.strictObject({ kind: z.literal('pickup.shorten'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), pickupFrame: z.int().min(3).max(86_400), expectedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/) }),
+    z.strictObject({ kind: z.literal('pickup.withdraw'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('transition.plan'), expectedRevision: TimeMsSchema, input: EditorialTransitionPlanSchema, play: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('transition.discard'), expectedRevision: TimeMsSchema, receipt: EditorialTransitionReceiptSchema, confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('transition.apply'), expectedRevision: TimeMsSchema, choice: EditorialTransitionChoiceSchema,
       reverse: z.literal(true).optional(), preview: z.literal(true).optional(), allowCrosscutVoiceTrim: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('inspect'), sequenceId: z.uuid().optional() }),
@@ -1552,11 +1594,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('depth.key'), timeMs: TimeMsSchema, depth: LayerDepthSchema.optional() }),
       z.strictObject({ kind: z.literal('depth.remove-key'), timeMs: TimeMsSchema }),
       z.strictObject({ kind: z.enum(['warp.bind', 'warp.add-pose', 'warp.remove-pose', 'warp.reset-pose']), timeMs: TimeMsSchema }),
-      z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1).optional(),
-        pinId: PinWarpIdSchema.optional(), topologyVersion: TimeMsSchema.optional(), point: PinWarpPointSchema })
-        .refine(edit => (edit.pinId === undefined) !== (edit.pinIndex === undefined), 'Specify the stable point ID or the versioned ordinal, not both.'),
-      z.strictObject({ kind: z.literal('warp.pin.add'), rest: PinWarpPointSchema }),
-      z.strictObject({ kind: z.literal('warp.pin.remove'), pinId: PinWarpIdSchema }),
+      ...warpControlEdits,
       z.strictObject({ kind: z.literal('warp.density'), density: PinWarpMeshDensitySchema }),
       z.strictObject({ kind: z.literal('motion.bake'), startMs: TimeMsSchema, endMs: TimeMsSchema,
         proceduralIds: z.array(z.uuid()).max(12), characterControllerIds: z.array(z.uuid()).max(12).optional() }),
@@ -1624,6 +1662,9 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
       z.strictObject({ kind: z.literal('key.copy'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), fromSourceTimeMs: TimeMsSchema,
         sourceTimeMs: TimeMsSchema, conflictPolicy: z.enum(['preserve', 'replace']).optional() }),
       z.strictObject({ kind: z.literal('key.easing'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), sourceTimeMs: TimeMsSchema, easing: AnimationInterpolationSchema }),
+      z.strictObject({ kind: z.literal('keys.group-move'), targets: z.array(z.strictObject({
+        partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
+      }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64), deltaFrames: z.int() }),
       z.strictObject({ kind: z.literal('keys.move'), partId: z.uuid().optional(), boneId: z.uuid().optional(), loopIndex: z.int().nonnegative().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
         deltaFrames: z.int() }),
     ]).refine(edit => !('sourceTimeMs' in edit || edit.kind === 'keys.move') ||
@@ -1662,11 +1703,16 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
   z.strictObject({ name: z.literal('script.style.save'), ...Scene, expectedRevision: TimeMsSchema, style: DirectorStyleSchema }),
   z.strictObject({ name: z.literal('script.style.list'), ...Scene }),
+  z.strictObject({ name: z.literal('script.style.preferences.save'), ...Scene, expectedRevision: TimeMsSchema,
+    scope: z.enum(['personal', 'series', 'episode']), values: DirectorPreferencePatchSchema.nullable() }),
+  z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),
+  z.strictObject({ name: z.literal('script.rule-upgrade.apply'), ...Scene, expectedRevision: TimeMsSchema,
+    sourceId: z.uuid(), ruleUpgrade: MuseRuleUpgradeSchema }),
   z.strictObject({ name: z.literal('script.rework.list'), ...Scene, sourceId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw.preview'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid() }),
   z.strictObject({ name: z.literal('script.rework.withdraw'), ...Scene, sourceId: z.uuid(), receiptId: z.uuid(), expectedRevision: TimeMsSchema }),
-  z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
-  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, inheritDirectorPreferences: z.literal(false).optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, inheritDirectorPreferences: z.literal(false).optional(), planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, expectedRevision: TimeMsSchema.optional(), operations: z.array(BatchEditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...CompatEditScene, operations: z.array(z.union([EditSchema, UndoSchema, ProductionStep])).min(1).max(32) }).strict(),
 
@@ -1727,6 +1773,11 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
+/** Read only a bounded portion of the original published video result. */
+export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.literal('job.result.read'), ...Scene,
+  expectedRevision: TimeMsSchema, jobId: z.uuid(), nativeJobId: z.uuid(),
+  byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
+export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
 const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla'])).min(1).max(8);
 const LibrarySearchPhrase = z.string().trim().max(260);
 export const DesktopLibraryCommandSchema = z.discriminatedUnion('name', [
@@ -1749,13 +1800,17 @@ export const DesktopReferenceFootContactSchema = z.strictObject({ name: z.litera
     shoeAnchors: ReferenceShoeAnchorsSchema.optional(), anchors: z.array(ReferenceFootAnchorSchema).max(MAX_REFERENCE_FOOT_ANCHORS).optional() });
 // Series evidence is issued only by the saved-source service, never by generic live exports.
 const DesktopQueueSubmission = QueueSubmissionSchema.omit({ series: true });
+export const DesktopMuseReadingArchiveSchema = z.strictObject({
+  name: z.literal('source.archive'), ...Scene, expectedRevision: TimeMsSchema,
+  workId: z.uuid(), version: z.string().trim().min(1).max(120), action: MuseReadingActionSchema,
+});
 export const DesktopProductionFeedbackDraftSchema = z.strictObject({
   name: z.literal('production.feedback-draft'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
   action: FeedbackDraftActionSchema,
 });
 
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
-  DesktopProductionFeedbackDraftSchema,
+  DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
   z.strictObject({ name: z.literal('series.template'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
@@ -1763,13 +1818,14 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     z.strictObject({ kind: z.literal('save'), ...Scene, expectedRevision: TimeMsSchema, series: SeriesTemplateOptionsSchema,
       parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
     z.strictObject({ kind: z.literal('inspect'), templateRoot: ProjectPathSchema }),
-    z.strictObject({ kind: z.literal('episode.preview'), templateRoot: ProjectPathSchema, episode: SeriesEpisodeOptionsSchema }),
-    z.strictObject({ kind: z.literal('episode.create'), templateRoot: ProjectPathSchema, episode: SeriesEpisodeOptionsSchema,
+    z.strictObject({ kind: z.literal('episode.preview'), templateRoot: ProjectPathSchema, episode: SeriesSingleEpisodeOptionsSchema }),
+    z.strictObject({ kind: z.literal('episode.create'), templateRoot: ProjectPathSchema, episode: SeriesSingleEpisodeOptionsSchema,
       parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
   ]) }),
   DesktopSeriesCommandSchema,
   ...DesktopAutomationCommandSchema.options,
   ...DesktopExportCommandSchema.options,
+  DesktopVideoResultReadCommandSchema,
   z.strictObject({ name: z.literal('export.derive'), sessionId: z.uuid(), ...DerivativeSchema.shape }),
   z.strictObject({ name: z.literal('export.deliver'), ...Scene, expectedRevision: TimeMsSchema, items: z.array(DesktopQueueSubmission).min(1) }),
   z.strictObject({ name: z.literal('export.enqueue'), ...Scene, expectedRevision: TimeMsSchema, ...DesktopQueueSubmission.shape }),
@@ -1905,7 +1961,7 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopRehearsalSchema,
   DesktopReferenceFootContactSchema,
   DesktopProductionComparisonWorkbenchSchema,
-  DesktopProductionFeedbackDraftSchema,
+  DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
     action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore' ||
       (action.kind === 'detail' && action.receiptMode === 'brief')),

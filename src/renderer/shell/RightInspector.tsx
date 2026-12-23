@@ -1,3 +1,4 @@
+import { resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
 import { PropGroupControl } from '../features/properties/PropGroupControl';
 import { PathGlowControl } from '../features/properties/PathGlowControl';
 import { AppearanceTurnControl } from '../features/properties/AppearanceTurnControl';
@@ -10,6 +11,7 @@ import { PropHandoffControl } from '../features/properties/PropHandoffControl';
 import { PropReboundControl } from '../features/properties/PropReboundControl';
 import type { Project } from '../../domain/models/project';
 import { SeatSupportControl } from '../features/properties/SeatSupportControl';
+import { CharacterReachControl } from '../features/properties/CharacterReachControl';
 import { PerformanceRangeBakeControl } from '../features/properties/PerformanceRangeBakeControl';
 import { LayerProceduralMotionControl } from '../features/properties/LayerProceduralMotionControl';
 import { LayerEffectStackControl } from '../features/properties/LayerEffectStackControl';
@@ -91,8 +93,10 @@ import { CharacterActionAtTimeControl } from '../features/properties/CharacterAc
 import { BatchLayerControls } from '../features/properties/BatchLayerControls';
 import { BatchPropertyControls } from '../features/properties/BatchPropertyControls';
 import { LayerEffectsPreviewControl } from '../features/properties/LayerEffectsPreviewControl';
+import { OrdinaryPopShakeControl } from '../features/properties/OrdinaryPopShakeControl';
 import { LayerCoverageMaskControl } from '../features/properties/LayerCoverageMaskControl';
 import { PinWarpControl } from '../features/properties/PinWarpControl';
+import { ActorPerformanceOptions } from '../features/properties/ActorPerformanceOptions';
 import { CharacterProfessionalTools } from '../features/properties/CharacterProfessionalTools';
 import { CharacterBoneControl } from '../features/properties/CharacterBoneControl';
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
@@ -441,9 +445,11 @@ export function RightInspector({
     : undefined;
   const instancePartOverride = selectedPartId && editingCharacterInstance
     ? selection.layer?.characterPartOverrides?.[selectedPartId]?.visual : undefined;
-  const instanceCharacter = snapshot && instanceEditScope
+  const declaredInstanceCharacter = snapshot && instanceEditScope
     ? snapshot.project.characters.find(character => character.id === instanceEditScope.characterId)
     : undefined;
+  const instanceCharacter = declaredInstanceCharacter?.mode === 'adaptive-parts' && selection.layer?.characterAppearance?.rig &&
+    selection.layer.characterAppearance.rig.supplementVisibility ? resolveEffectiveRig(declaredInstanceCharacter, selection.layer) : declaredInstanceCharacter;
   const protectedInstancePart = Boolean(selectedPartId && instanceCharacter?.mode === 'adaptive-parts' &&
     characterBoneProtectedPartIds(instanceCharacter).has(selectedPartId));
 
@@ -934,6 +940,8 @@ export function RightInspector({
         layer={selection.layer}
         shot={currentShot}
       />
+      {snapshot && ordinaryImage && <OrdinaryPopShakeControl key={`pop-shake:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <DoorGripControl key={`door:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}
@@ -948,6 +956,8 @@ export function RightInspector({
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft}
         onOpenAlternatePose={setKneePoseHandoff} />}
       {snapshot && characterSelected && <SeatSupportControl key={`seating:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
+      {snapshot && characterSelected && <CharacterReachControl key={`reach:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       <LayerProceduralMotionControl key={`procedural:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
       <PerformanceRangeBakeControl key={`range-bake:${projectInstance}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} shot={currentShot} />
@@ -1014,6 +1024,8 @@ export function RightInspector({
     : null;
   const characterPerformanceTools = snapshot && currentShot && selection.layer?.source.kind === 'character' ? (
     <>
+      <ActorPerformanceOptions key={`performance:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} shot={currentShot} layer={selection.layer} suspended={editingSuspended} />
       <CharacterActionAtTimeControl
         key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         project={snapshot.project} shot={currentShot} layer={selection.layer} docked={dockedCharacter}

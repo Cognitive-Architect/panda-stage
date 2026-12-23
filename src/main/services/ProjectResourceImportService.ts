@@ -121,6 +121,8 @@ export interface ProjectResourceImportOperation {
   continuation?: ProjectResourceImportContinuation;
   importedAssets: Asset[];
   reusedAssetIds: string[];
+  /** New assets copied after all eligible target files failed verification. */
+  degradedAssetReuseCount: number;
   importedAnimations: ProjectAnimationDefinition[];
   reusedAnimationIds: string[];
   importedCharacters: Character[];
@@ -882,6 +884,7 @@ export class ProjectResourceImportService {
           );
 
           const plannedAssets: PlannedAssetTransfer[] = [];
+          const degradedAssetTargetIds = new Set<string>();
           const filesToCopy: Array<{
             sourcePath: string;
             fileName: string;
@@ -891,6 +894,7 @@ export class ProjectResourceImportService {
 
           for (const item of effectivePreflight) {
             let reusable: Asset | null = null;
+            let verificationFailed = false;
             if (request.reuseIdenticalAssets ?? Boolean(session.library?.resource && session.library.resource.kind !== 'character')) {
               const candidates = findProvablyReusableTargetAssets(
                 current.project,
@@ -909,6 +913,7 @@ export class ProjectResourceImportService {
                   reusable = candidateAsset;
                   break;
                 }
+                verificationFailed = true;
               }
             }
 
@@ -924,6 +929,9 @@ export class ProjectResourceImportService {
             }
 
             const targetId = this.createUniqueId(usedIds);
+            // Count a source transfer once, not every rejected candidate. A
+            // later verified alternative is genuine reuse, not a degradation.
+            if (verificationFailed) degradedAssetTargetIds.add(targetId);
             const preferredName = sanitizeAssetFileName(
               path.basename(item.sourceAsset.relativePath),
               item.extension,
@@ -1038,6 +1046,7 @@ export class ProjectResourceImportService {
               ...provenance,
               importedAssets: candidate.importedAssets,
               reusedAssetIds: candidate.reusedAssetIds,
+              degradedAssetReuseCount: 0,
               importedAnimations: candidate.importedAnimations,
               reusedAnimationIds: candidate.reusedAnimationIds,
               importedCharacters: candidate.importedCharacters,
@@ -1105,6 +1114,7 @@ export class ProjectResourceImportService {
             ...provenance,
             importedAssets: candidate.importedAssets,
             reusedAssetIds: candidate.reusedAssetIds,
+            degradedAssetReuseCount: candidate.importedAssets.filter(asset => degradedAssetTargetIds.has(asset.id)).length,
             importedAnimations: candidate.importedAnimations,
             reusedAnimationIds: candidate.reusedAnimationIds,
             importedCharacters: candidate.importedCharacters,

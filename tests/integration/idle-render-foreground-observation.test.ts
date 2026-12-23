@@ -8,6 +8,8 @@ import { expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
@@ -140,3 +142,183 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+
+it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
+  'gives a busy formal MP4 a safe resumed capture turn (%s)', async scenario => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-formal-observe-'));
+    const root = path.join(dir, 'story.pandastage');
+    const width = 16, height = 16;
+    const png = encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(255) });
+    const base = buildProject();
+    const original = base.shots[0]!;
+    const layer = { ...original.layers[1]!, source: { kind: 'asset' as const, assetId: IDS.assetBg },
+      shotMotion: { tracks: [{ target: { kind: 'layer' as const, layerId: original.layers[1]!.id },
+        property: 'transform.offsetX' as const, keys: [0, 2958].map(timeMs => ({
+          timeMs, value: timeMs / 42, interpolationToNext: 'linear' as const,
+        })) }] } };
+    const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
+      assets: [{ ...base.assets[0]!, relativePath: 'assets/prop.png', width, height,
+        sha256: createHash('sha256').update(png).digest('hex') }],
+      shots: [{ ...original, durationMs: 3000, backgroundLayerId: null, dialogues: [], timelineEvents: [], audioClips: [], layers: [layer] }] });
+    await mkdir(path.join(root, 'assets'), { recursive: true });
+    await writeFile(path.join(root, 'assets', 'prop.png'), png);
+    editorProjectStore.open(root, project);
+    const getSnapshot = (candidateRoot: string) => {
+      const snapshot = editorProjectStore.getSnapshot();
+      return candidateRoot === root && snapshot ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+    };
+    const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: getSnapshot });
+    const ffmpeg = new FFmpegAdapter({
+      ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+        ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+      ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+        ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+    });
+    let loaded: ExportLoadFormalRequest | undefined;
+    let inFlight = false;
+    const loadedIds: string[] = [];
+    const captures: { jobId: string; frame: number }[] = [];
+    let entered!: () => void, openGate!: () => void;
+    const frameInFlight = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { openGate = resolve; });
+    // Controlled image renderer, but the real ExportService lease, frozen
+    // preparation, PNG delivery and FFmpeg movie are used by both clients.
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw Error('expected formal renderer'); },
+      loadFormal: async request => {
+        expect(inFlight).toBe(false);
+        loaded = request; loadedIds.push(request.jobId);
+        return { jobId: request.jobId, acknowledged: true };
+      },
+      releaseJob: id => { expect(inFlight).toBe(false); if (loaded?.jobId === id) loaded = undefined; },
+      renderFrame: async request => {
+        expect(inFlight).toBe(false);
+        inFlight = true;
+        try {
+          expect(loaded?.jobId).toBe(request.jobId);
+          captures.push({ jobId: request.jobId, frame: request.frameIndex });
+          if (captures.length === 1) { entered(); await gate; }
+          const rgba = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+            [request.frameIndex % 255, 40, 80, 255][i % 4]!);
+          return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data: rgba })) };
+        } finally { inFlight = false; }
+      },
+      cancelJob: () => true,
+    };
+    const fs = new FileSystemService(dir, { inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }) });
+    const background = new ExportService(renderer, fs, ffmpeg);
+    const observer = new ExportService(renderer, fs);
+    let requestedTurn!: () => void;
+    const turnRequested = new Promise<void>(resolve => { requestedTurn = resolve; });
+    const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(),
+      signal => { requestedTurn(); return background.acquireForegroundRenderer(signal); });
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const senderFrame = { routingId: 4 };
+    const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true,
+      };
+      ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    } };
+    const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs', userData: dir,
+      appVersion: 'test', frameObservation: observation, getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+    let handle: ReturnType<ExportService['startFormalExport']> | undefined;
+    let releaseTurn: (() => void) | undefined;
+    const observationIds: string[] = [];
+    try {
+      const snap = getSnapshot(root)!;
+      const context = { projectRoot: root, projectId: project.id, openInstanceId: snap.openInstanceId! };
+      const chosen = await preparation.selectOutput({ ...context, projectName: project.name }, path.join(dir, 'formal.mp4'));
+      if (chosen.status !== 'selected') throw Error(JSON.stringify(chosen));
+      const prepared = await preparation.prepare({ ...context, selectionId: chosen.selectionId, attemptId: randomUUID(),
+        project, revision: snap.revision, dirty: snap.dirty, cameraMode: 'static',
+        output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, audio: false },
+      });
+      if (prepared.status !== 'PREPARATION_READY') throw Error(JSON.stringify(prepared));
+      const snapshotId = prepared.candidate.snapshotId;
+      handle = background.startFormalExport(await preparation.acquireCandidateForExport(snapshotId),
+        () => preparation.assertOutputTargetUnchanged(snapshotId));
+      const nativeJobId = handle.jobId;
+      await frameInFlight;
+      expect(background.reservesFrameRenderer()).toBe(true);
+
+      if (scenario === 'immediate-second-lease') {
+        const first = background.acquireForegroundRenderer(new AbortController().signal);
+        openGate();
+        releaseTurn = await first;
+        const firstShare = captures.length;
+        releaseTurn(); releaseTurn = undefined;
+        // Reacquire synchronously before the suspended export's continuation
+        // executes. It must take at least one more real frame before granting.
+        releaseTurn = await background.acquireForegroundRenderer(new AbortController().signal);
+        expect(captures.length).toBeGreaterThan(firstShare);
+        releaseTurn(); releaseTurn = undefined;
+      } else {
+        const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+        const run = await desktopAutomationSocket(path.join(dir, descriptor));
+        const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+        const submit = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1];
+        const control = ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL)![1];
+        const event = { sender, senderFrame };
+        const trial = (await run('rehearsal', { session, action: { kind: 'start', goal: '四版正式导出时跟拍',
+          expectedRevision: revision, shotIds: [original.id], variants: [15, 30, 45].map(value => ({
+            label: String(value), operations: [{ name: 'layer.keyframe', shotId: original.id, layerId: layer.id,
+              edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': value } } }],
+          })),
+        } })).data;
+        const candidates = [trial.setId, ...trial.candidates.map((row: { id: string }) => row.id)];
+        const rehearsalId = randomUUID(), pixelsId = randomUUID(), geometryId = randomUUID();
+        observationIds.push(rehearsalId, pixelsId, geometryId);
+        const action = { kind: 'observe', setId: trial.setId, shotId: original.id, candidateIds: candidates, expectedRevision: revision,
+          jobId: rehearsalId, continuous: { startFrame: 10, endFrame: 11, priorityFrames: [10] }, output: { width, height } };
+        expect(await submit(event, { name: 'rehearsal', session, action })).toEqual({ ok: true, data: { admitted: true } });
+        await turnRequested;
+        const cliBatch = (await run('job.status', { jobId: rehearsalId })).data;
+        const guiBatch = await control(event, { jobId: rehearsalId, session, expectedRevision: revision, operation: 'status' });
+        expect(cliBatch).toMatchObject({ status: 'running', queued: true, waitingForRenderer: true,
+          completedCandidates: 0, priorityFramesReady: false });
+        expect(guiBatch).toMatchObject({ ok: true, data: { jobId: rehearsalId, status: 'running', queued: true, completedCandidates: 0 } });
+        const ordinary = { session, expectedRevision: revision, shotId: original.id, samples: { kind: 'times', timesMs: [0, 42] } };
+        expect((await run('observe.frames', { ...ordinary, jobId: pixelsId, output: { width, height } })).data)
+          .toMatchObject({ jobId: pixelsId, status: 'running', phase: 'queued', waitingForRenderer: true });
+        expect((await run('observe.frames', { ...ordinary, jobId: geometryId, delivery: 'geometry' })).data)
+          .toMatchObject({ jobId: geometryId, status: 'completed', delivery: 'geometry' });
+        expect(captures).toEqual([{ jobId: nativeJobId, frame: 0 }]);
+        await expect(run('observe.frames', { ...ordinary, jobId: randomUUID(), samples: { kind: 'times', timesMs: [3000] } }))
+          .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+        await expect(run('observe.frames', { ...ordinary, session: { ...session, instanceId: session.instanceId + 1 }, jobId: randomUUID() }))
+          .rejects.toMatchObject({ stdout: expect.stringMatching(/STALE_SESSION|REVISION_CONFLICT/) });
+        openGate();
+        await Promise.all([observation.whenSettled(rehearsalId), observation.whenSettled(pixelsId)]);
+        const done = (await run('job.status', { jobId: rehearsalId })).data;
+        expect(done).toMatchObject({ status: 'completed', completedCandidates: 4, priorityFramesReady: true });
+        expect(done).not.toHaveProperty('queued');
+        expect(await control(event, { jobId: rehearsalId, session, expectedRevision: revision, operation: 'status' }))
+          .toMatchObject({ ok: true, data: { completedCandidates: 4, status: 'completed', priorityFramesReady: true } });
+        expect((await run('job.status', { jobId: pixelsId })).data).toMatchObject({ status: 'completed', completedFrames: 2 });
+        expect(captures.filter(row => row.jobId !== nativeJobId)).toHaveLength(10);
+        expect(loadedIds[0]).toBe(nativeJobId);
+        expect(loadedIds[1]).not.toBe(nativeJobId);
+        expect(loadedIds.slice(2)).toContain(nativeJobId);
+      }
+      const result = await handle.completion;
+      expect(result.probe).toMatchObject({ frameCount: 72, width, height, hasAudio: false });
+      expect(captures.filter(row => row.jobId === nativeJobId).map(row => row.frame))
+        .toEqual(Array.from({ length: 72 }, (_, i) => i));
+      await preparation.finalizeCandidateExport(snapshotId);
+    } finally {
+      openGate(); releaseTurn?.();
+      observation.cancelActiveCapture();
+      if (handle) {
+        background.cancelJob(handle.jobId);
+        await handle.completion.catch(() => undefined);
+      }
+      await Promise.all(observationIds.map(id => observation.whenSettled(id)));
+      close(); editorProjectStore.clear(); await preparation.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 45_000);

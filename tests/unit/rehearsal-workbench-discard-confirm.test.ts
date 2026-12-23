@@ -8,7 +8,11 @@ import type { DesktopAutomationResult } from '../../src/shared/desktop-automatio
 import { createDirectorReceiptChecks } from '../../src/renderer/shell/directorReceiptChecks';
 import { RehearsalWorkbench } from '../../src/renderer/shell/RehearsalWorkbench';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { comicDialogueDigest } from '../../src/shared/rehearsal-comic-history';
+import { ComicChoiceHistorySchema } from '../../src/shared/desktop-automation-rehearsal-api';
 
 type DirectorCommand = z.infer<typeof DesktopDirectorCommandSchema>;
 
@@ -315,4 +319,64 @@ it('hands the exact repeated occurrence to the current Player without writing, t
   } finally {
     editorProjectStore.clear();
   }
+});
+
+it('shows an accepted comic comparison as read-only history and jumps only to the unchanged native trigger', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const model = buildProject();
+  const line = { id: crypto.randomUUID(), speakerType: 'narrator' as const, text: '这顿我请', startMs: 500, endMs: 1000,
+    subtitleStyleId: model.shots[0]!.defaultSubtitleStyleId };
+  const source = { id: IDS.assetChar, sha256: 'a'.repeat(64) }, alternative = { id: IDS.assetChar2, sha256: 'b'.repeat(64) };
+  const shot = { ...model.shots[0]!, dialogues: [line], layers: model.shots[0]!.layers.map(layer => layer.id === IDS.layerAsset
+    ? { ...layer, source: { kind: 'asset' as const, assetId: source.id } } : layer) };
+  const project = { ...model, assets: model.assets.map(asset => asset.id === source.id ? { ...asset, sha256: source.sha256 }
+    : asset.id === alternative.id ? { ...asset, sha256: alternative.sha256 } : asset), shots: [shot] };
+  editorProjectStore.open('workbench-comic-history.pandastage', project);
+  shotStore.select(shot.id);
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+  const candidateId = crypto.randomUUID();
+  const history = ComicChoiceHistorySchema.parse({
+    setId: crypto.randomUUID(), shotId: shot.id, layerId: IDS.layerAsset, fps: project.fps,
+    choice: { purpose: '反差笑点', cue: { dialogueId: line.id, token: '我请', offsetFrames: 2, durationFrames: 4 } },
+    dialogueDigest: comicDialogueDigest(line), triggerMs: 583, restoreMs: 750,
+    artwork: { shotId: shot.id, before: source, after: alternative },
+    variants: ['original', 'replacement', 'no-gag'].map((kind, i) => ({ kind, version: 1,
+      candidateId: i === 2 ? candidateId : crypto.randomUUID(), label: ['原版', '替代图', '无梗'][i], deltaDigest: 'c'.repeat(64) })),
+  });
+  const draft = { id: candidateId, label: '无梗', shotIds: [shot.id], retainedForConfirmation: true, liveComicCue: true,
+    source: { candidateId, candidateVersion: 1 }, comicChoiceHistory: history, comicChoiceConfirmed: {
+      candidateId, candidateVersion: 1, sessionId: session.sessionId, instanceId: session.instanceId, beforeRevision: 0, afterRevision: 1,
+    } };
+  const rehearsal = vi.fn(async (command: { name: string; action?: Record<string, unknown> }) => command.name === 'query'
+    ? { ok: true, data: { session } } : { ok: true, data: { summaries: [draft], total: 1 } });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
+  const close = vi.fn(), seek = vi.spyOn(timelineUiStore, 'seek');
+  container = document.createElement('div'); document.body.append(container); root = createRoot(container);
+  const render = () => {
+    const current = editorProjectStore.getSnapshot()!;
+    return act(async () => root!.render(createElement(RehearsalWorkbench, {
+      projectId: current.project.id, shot: current.project.shots[0]!, characters: current.project.characters, assets: current.project.assets,
+      shots: current.project.shots, revision: current.revision, visible: true, onClose: close, receiptChecks: createDirectorReceiptChecks(session.instanceId),
+    })));
+  };
+  const button = (label: string) => [...container!.querySelectorAll('button')].find(item => item.textContent === label);
+  try {
+    await render();
+    const section = container.querySelector('[aria-label="已留存候选"]')!;
+    expect(section.textContent).toContain('反差笑点');
+    expect(section.textContent).toContain('无梗（当时采纳）');
+    expect(button('找回')).toBeUndefined();
+    await act(async () => button('定位原触发')!.click());
+    expect(seek).toHaveBeenCalledExactlyOnceWith(583, shot.durationMs);
+    expect(close).toHaveBeenCalledTimes(1);
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(s => ({
+      ...s, dialogues: [{ ...line, text: '不同的我请' }],
+    })) }), '改对白');
+    await render();
+    await act(async () => button('定位原触发')!.click());
+    expect(seek).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('旧记录仅供查阅');
+    expect(rehearsal.mock.calls.some(([command]) => command.action?.kind === 'resume')).toBe(false);
+  } finally { seek.mockRestore(); editorProjectStore.clear(); }
 });

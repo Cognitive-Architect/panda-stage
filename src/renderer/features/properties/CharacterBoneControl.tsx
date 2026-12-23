@@ -1,3 +1,4 @@
+import { resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { CHARACTER_SEMANTIC_SLOTS, semanticSlotLabel, type CharacterSemanticSlot } from '../../../domain/character-semantic-slots';
 import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
@@ -856,8 +857,12 @@ export function CharacterBoneControl(props: CharacterBoneTarget): React.JSX.Elem
   const characterId = 'characterId' in props
     ? props.characterId
     : props.layer.source.kind === 'character' ? props.layer.source.characterId : undefined;
-  const character = props.snapshot.project.characters.find(({ id }) => id === characterId);
-  if (character?.mode !== 'adaptive-parts') return null;
+  const original = props.snapshot.project.characters.find(({ id }) => id === characterId);
+  if (original?.mode !== 'adaptive-parts') return null;
+  const supplement = 'layer' in props && props.layer.characterAppearance?.rig &&
+    props.layer.characterAppearance.rig.supplementVisibility;
+  const character = supplement && 'layer' in props ? resolveEffectiveRig(original, props.layer) : original;
+  const target = supplement && 'layer' in props ? { ...props, hideDefinitionControls: true } : props;
   if ((character.bones?.length ?? 0) === 0) {
     const partCount = character.parts.filter((part) => part.visible).length;
     if (partCount === 0) return null;
@@ -865,5 +870,5 @@ export function CharacterBoneControl(props: CharacterBoneTarget): React.JSX.Elem
   if ('layer' in props && props.hideDefinitionControls && !character.bones?.length) return null;
   return <CharacterBoneForm
     key={JSON.stringify([editorProjectStore.getProjectInstanceId(), character.id, 'layer' in props ? props.layer.id : null])}
-    {...props} character={character} />;
+    {...target} character={character} />;
 }

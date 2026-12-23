@@ -487,9 +487,12 @@ export class LayerMotionService {
       if ((index && sample.timeMs <= samples[index - 1]!.timeMs) ||
         !Number.isFinite(sample.point.x) || !Number.isFinite(sample.point.y)) throw new Error('对象路径关键帧无效。');
     }
-    const interior = layerCurveMotionPositionTracks(layer).flatMap(track => track.keys)
-      .filter(key => key.timeMs > start && key.timeMs <= end);
-    if (interior.some(key => key.dialogueAnchorId)) throw new Error('区间有对白绑定的位移键，不能覆盖。');
+    const touched = layerCurveMotionPositionTracks(layer).flatMap(track => track.keys)
+      .filter(key => key.timeMs >= start && key.timeMs <= end);
+    // keep-start preserves the evaluated value, but rewrites the outgoing
+    // key/curve. A dialogue-bound launch key is therefore protected too.
+    if (touched.some(key => key.dialogueAnchorId)) throw new Error('区间有对白绑定的位移键，不能覆盖。');
+    const interior = touched.filter(key => key.timeMs > start);
     if (interior.length && !replaceInside) throw new Error('选段已有位移键；请明确同意替换选段内的键。');
     const conflict = getLayerCurveMotionConflict(shot, layer, { startMs: start, endMs: end });
     if (conflict) throw new Error(conflict);

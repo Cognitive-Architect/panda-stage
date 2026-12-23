@@ -1,3 +1,4 @@
+import { resolveEffectiveRig } from '../../../domain/selectors/layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import {
   characterNodeTransformCapabilities,
@@ -137,7 +138,8 @@ export function resolveCharacterBoneList(
     (entry) => entry.id === characterId,
   );
   if (character?.mode !== 'adaptive-parts') return [];
-  const tree = resolveCharacterBoneTree(character);
+  const tree = resolveCharacterBoneTree(layer.characterAppearance?.rig && layer.characterAppearance.rig.supplementVisibility
+    ? resolveEffectiveRig(character, layer) : character);
   if (!tree.ok) return [];
   return tree.order.flatMap((boneId) => {
     const bone = tree.byId.get(boneId);

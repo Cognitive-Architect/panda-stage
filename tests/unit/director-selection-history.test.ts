@@ -180,6 +180,12 @@ it('compares only the selected root value in this Shot and keeping it does not d
   const rootNavigation = { jump: vi.fn(), options: vi.fn(() => [first, repeat].map((occurrenceId, index) => ({
     sequenceId, label: '出镜 ' + (index + 1), takeId: null,
     clue: { occurrenceId, frame: 12 + index * 48, category: 'timing' as const, expectation: '关键帧', note: '当前剪辑' },
+    entries: [
+      { kind: 'plot' as const, label: '剧情段' },
+      { kind: 'event' as const, label: '收腿', source: { kind: 'timeline-event' as const, id: layerId } },
+      { kind: 'character' as const, label: '五湖' },
+      { kind: 'frame' as const, label: 'F' + (12 + index * 48) },
+    ],
   }))) };
   const choice = { candidateId: crypto.randomUUID(), candidateVersion: 1, selectionId: crypto.randomUUID() };
   const location = { shotId, layerId, timeMs: 500, track: 'layer:' + layerId + '/transform.x' };
@@ -237,6 +243,10 @@ it('compares only the selected root value in this Shot and keeping it does not d
     expect(rootNavigation.jump).toHaveBeenCalledExactlyOnceWith(location, expect.objectContaining({
       sequenceId, clue: expect.objectContaining({ occurrenceId: repeat, frame: 60 }),
     }), 4);
+    for (const label of ['剧情 · 剧情段', '事件（同期上下文） · 收腿', '角色 · 五湖', '单帧 · F60']) await click(label);
+    expect(rootNavigation.jump.mock.calls.slice(1).map(call => call[1].clue.occurrenceId)).toEqual(Array(4).fill(repeat));
+    expect(rootNavigation.jump.mock.calls[2]?.[1].clue.source).toEqual({ kind: 'timeline-event', id: layerId });
+    expect(host.textContent).toContain('原采纳出镜未记录');
     await click('保留当前值');
     expect(comparison()).toBeNull();
     expect(host.textContent).toContain('未写入');

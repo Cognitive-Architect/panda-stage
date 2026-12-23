@@ -73,6 +73,8 @@ async function executeGenesisScript(
     const capture = { projectRoot: before.projectRoot, project: before.project,
       baseRevision: before.revision, openInstanceId: instanceId };
     const existing = command.name === 'script.apply' ? command.planToken : undefined;
+    if (command.inheritDirectorPreferences === false && (existing || command.direction || command.update || command.directorPreview?.variant === 'alternate'))
+      return fail('INVALID_REQUEST', '原稿排练须在不指定导演风格的新镜头计划中选择，确认已有令牌时不可另传。');
     if (existing && (command.adaptation || command.update?.sourceRevision)) return fail('INVALID_REQUEST',
       '原著证据和来源修订范围须随计划提交；确认已有令牌时不可另传。');
     const alternatePreview = command.directorPreview?.variant === 'alternate';
@@ -90,7 +92,7 @@ async function executeGenesisScript(
       styleId: command.direction.alternateStyleId, alternateStyleId: command.direction.styleId, keepTake: true } : command.direction;
     const planned = existing ? undefined : await actions.plan({
       ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
-      speechPace: command.speechPace, direction, ...(baselineChosen ? { directorBaseline: true } : {}), extendShotForPerformance: command.extendShotForPerformance,
+      speechPace: command.speechPace, direction, ...(command.inheritDirectorPreferences === false && { inheritDirectorPreferences: false as const }), ...(baselineChosen ? { directorBaseline: true } : {}), extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
       excludedDirectiveIds: command.excludedDirectiveIds, update: command.update, sharedBackground: command.sharedBackground,
       adaptation: command.adaptation,
@@ -120,6 +122,7 @@ async function executeGenesisScript(
         ...(planned.plan.adaptationPreview ? { adaptationPreview: {
           version: planned.plan.adaptationPreview.adaptation.version, provisionalBindings: planned.plan.adaptationPreview.bindings,
           mode: planned.plan.adaptationPreview.adaptation.mode, outcomeChecks: planned.plan.adaptationPreview.outcomeChecks,
+          unboundLinks: planned.plan.adaptationPreview.unboundLinks,
         } } : {}),
         ...(planned.update ? { update: planned.update } : summarizeScriptPlan(planned.plan, command.includeBindings ? before.project : undefined)), changed: false, revision: before.revision, dirty: before.dirty } };
     }

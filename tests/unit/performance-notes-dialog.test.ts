@@ -107,9 +107,16 @@ it('keeps a legacy receipt and records a replacement Action separately at the sa
     expect(share()?.checked).toBe(false);
     await act(async () => share()?.click());
     await select('用途', 'counterexample');
-    expect(share()).toBeUndefined();
+    expect(share()?.checked).toBe(false);
+    const permission = (text:string) => [...host.querySelectorAll('label')].find(label=>label.textContent?.includes(text))?.querySelector<HTMLInputElement>('input');
+    const retain=permission('缺源时仍可查这条反例理由');
+    const borrow=permission('可为明确新用途只借本段动作');
+    expect(retain?.checked).toBe(false); expect(borrow?.checked).toBe(false);
+    await act(async()=>{retain?.click();borrow?.click();share()?.click();});
     await select('用途', 'example');
     expect(share()?.checked).toBe(false);
+    expect(permission('缺源时仍可查这条反例理由')).toBeUndefined();
+    expect(permission('可为明确新用途只借本段动作')).toBeUndefined();
     await setText('剧情用途（选填）', '开门表演');
     await press('认可本段');
     const approved = calls.mock.calls.map(([request]) => request.command).find(command => command.action === 'approve-resource');
@@ -297,4 +304,124 @@ it('refreshes recommendations after an expired frame lookup and keeps the query 
     host.remove();
     vi.unstubAllGlobals();
   }
+});
+
+it('passes explicit opening habit and story time through the formal workbench query, showing a local exception', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const bridge = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'e2', label: '第二集' }] } };
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+      ...(command.habitKey && { habit: { key: command.habitKey, status: 'exception',
+        candidates: [{ resourceRecordId: 'local', episodeId: 'e2', approval: { note: '拿蛋糕' } }],
+        yielded: [{ reason: 'higher-scope', recommendation: { resourceRecordId: 'habit', episodeId: 'e1', approval: { note: '抱臂' } } }],
+      } }) } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    const area = host.querySelector('[aria-label="开镜习惯"]')!;
+    const [key, time] = Array.from(area.querySelectorAll('input'));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(key, '休息手势');
+      key!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(time, '25');
+      time!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(bridge.mock.calls.map(([request]) => request.command)).toContainEqual(expect.objectContaining({
+      action: 'query', episodeId: 'e2', openingShotId: IDS.shot, habitKey: '休息手势', storyTime: 25,
+    }));
+    expect(area.textContent).toContain('局部例外，保留原习惯');
+    expect(area.textContent).toContain('拿蛋糕');
+    expect(area.textContent).toContain('较低范围让位：抱臂');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('uses the same guarded suggestion decision command for a held conjecture and a local approval in the workbench', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = graphicFaceProject();
+  const examples = ['one','two'].map(id => ({ resourceRecordId: id, episodeId: id, shotId: IDS.shot,
+    reason: '原始理由 ' + id, reasonAuthor: '原导演' }));
+  const reviewToken = 'a'.repeat(64), dispositionHash = 'b'.repeat(64);
+  let disposition: import('../../src/shared/desktop-automation-series-api').SeriesStyleDecisionView | undefined;
+  let historicalOnly = false;
+  const bridge = vi.fn(async ({ command }: { command: DesktopSeriesCommand }) => {
+    WorkbenchPerformanceCommandSchema.parse(command);
+    if (command.action === 'performance-context') return { ok: true, data: { links: [{ seriesId: 'series', episodeId: 'current', label: '本集' }] } };
+    if (command.action === 'decide-style-suggestion') {
+      disposition = { key: 'c'.repeat(64), reviewToken, episodeId: 'current', style: '慢揭晓', purpose: '揭晓',
+        conditions: '普通戏', state: command.decision === 'hold' ? 'held' : 'local-approved',
+        director: command.director, method: command.method, hadHabit: command.decision !== 'hold', examples: examples.map(row => ({ ...row, evidenceStatus: 'verified' })),
+        counterexamples: [], constraints: [], witnesses: [] };
+      return { ok: true, data: { status: disposition.state } };
+    }
+    if (command.action === 'query') return { ok: true, data: { resources: [], recommendations: [], counterexamples: [], excludedRecommendations: [],
+      styleSuggestions: command.recommendationStyle && !historicalOnly ? [{ status: 'pending-review', reviewToken, style: '慢揭晓',
+        purpose: '揭晓', conditions: '普通戏', examples, counterexamples: [], constraints: [], ...(disposition && { disposition, dispositionHash }) }] : [],
+      styleDecisions: disposition ? [{ ...disposition, dispositionHash, ...(historicalOnly && { examples: [
+        { evidenceStatus: 'withdrawn' }, { evidenceStatus: 'excluded', reason: '已许可留存的手法文字' },
+      ] }) }] : [],
+    } };
+    return { ok: true, data: {} };
+  });
+  vi.stubGlobal('pandaStage', { project: { seriesPerformance: bridge } });
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  const input = (parent: ParentNode, label: string) => {
+    const node = [...parent.querySelectorAll('label')].find(row =>
+      row.firstChild?.textContent === label)?.querySelector<HTMLInputElement>('input');
+    if (!node) throw new Error(`Missing input: ${label}`);
+    return node;
+  };
+  const fill = (parent: ParentNode, label: string, value: string) => act(async () => {
+    const node = input(parent, label);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const click = (parent: ParentNode, label: string) => act(async () =>
+    [...parent.querySelectorAll('button')].find(element => element.textContent === label)!.click());
+  try {
+    await act(async () => root.render(createElement(PerformanceNotesDialog, {
+      snapshot: { project, projectRoot: '/saved.pandastage', dirty: false, revision: 1 },
+      shotId: IDS.shot, openInstanceId: 1, onClose: vi.fn(),
+    })));
+    await fill(host, '本集查找的风格（选填）', '慢揭晓');
+    let area = host.querySelector('[aria-label="待确认的风格建议"]')!;
+    await fill(area, '确认人', '现在导演');
+    await fill(area, '手法 / 猜想', '等半拍');
+    await click(area, '保留猜想（不生效）');
+    expect(bridge.mock.calls.map(([row]) => row.command)).toContainEqual(expect.objectContaining({
+      action: 'decide-style-suggestion', decision: 'hold', reviewToken, director: '现在导演', method: '等半拍',
+    }));
+    expect(host.textContent).toContain('猜想（不生效）');
+    area = host.querySelector('[aria-label="待确认的风格建议"]')!;
+    const select = [...area.querySelectorAll('label')].find(row => row.firstChild?.textContent === '代表例片')!.querySelector('select')!;
+    await act(async () => { select.value = 'one'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await fill(area, '习惯键', '揭晓停顿');
+    await fill(area, '故事时间起', '0');
+    await fill(area, '故事时间止（不含）', '100');
+    await click(area, '认可此局部范围');
+    expect(bridge.mock.calls.map(([row]) => row.command)).toContainEqual(expect.objectContaining({
+      action: 'decide-style-suggestion', decision: 'local-approve', reviewToken, expectedDispositionHash: dispositionHash,
+      representativeResourceId: 'one', habitScope: { kind: 'habit', key: '揭晓停顿', story: { start: 0, end: 100 },
+        target: { kind: 'work', episodeId: 'current' } },
+    }));
+    expect(host.textContent).toContain('局部认可');
+    historicalOnly = true;
+    await fill(host, '本集查找的风格（选填）', '');
+    await fill(host, '本集查找的风格（选填）', '慢揭晓');
+    const history = host.querySelector('[aria-label="已保存的风格决定"]')!;
+    expect(history.textContent).toContain('已撤认');
+    expect(history.textContent).toContain('本次不适用／停荐');
+    expect(history.textContent).toContain('已许可留存的手法文字');
+    expect(history.textContent).not.toContain('原始理由 one');
+  } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

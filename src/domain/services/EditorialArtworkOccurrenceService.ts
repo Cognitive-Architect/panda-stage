@@ -4,6 +4,8 @@ import { editorialClock, editorialSequence, editorialView } from '../selectors/e
 import { artworkReturnShotBlock } from './ShotArtworkReturnService';
 import { saveEditorialSequence, sequencesReferencingShot } from './EditorialSequenceService';
 import { ShotService } from './ShotService';
+import { contactHandBones } from '../character-semantic-slots';
+import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 
 /** Explicitly separate a repeated editorial appearance before editing its art.
@@ -50,11 +52,47 @@ export function separateArtworkOccurrence(project: Project, sequenceId: string, 
   };
   const parent = (key: LayerParentKey | undefined) => key && ({ ...key,
     parentLayerId: key.parentLayerId === null ? null : id(key.parentLayerId) });
+  const remapCatch = (pass: ContactPass) => {
+    const timing = pass.catchTiming;
+    if (!timing) throw Error('接住回执缺少生成依据；未分离原出场。');
+    const oldProp = source.layers.find(layer => layer.id === pass.layerId);
+    const newProp = copied.layers.find(layer => layer.id === id(pass.layerId));
+    const oldMark = oldProp?.contactMarks?.find(mark => mark.id === timing.markId && mark.kind === 'grip');
+    const newMark = newProp?.contactMarks?.find(mark => mark.id === timing.markId && mark.kind === 'grip');
+    const oldReceiver = source.layers.find(layer => layer.id === timing.receiverId);
+    const newReceiver = copied.layers.find(layer => layer.id === id(timing.receiverId));
+    const oldCharacter = oldReceiver?.source.kind === 'character' ? oldReceiver.source.characterId : undefined;
+    const character = project.characters.find(row => row.id === oldCharacter);
+    if (oldProp?.source.kind !== 'asset' || newProp?.source.kind !== 'asset' ||
+        oldProp.source.assetId !== timing.propAssetId || newProp.source.assetId !== timing.propAssetId ||
+        !oldMark || !newMark || stableReceiptJson(oldMark) !== stableReceiptJson(newMark) ||
+        oldMark.start.x !== timing.gripPoint.x || oldMark.start.y !== timing.gripPoint.y ||
+        !oldReceiver || newReceiver?.source.kind !== 'character' || newReceiver.source.characterId !== oldCharacter ||
+        character?.mode !== 'adaptive-parts')
+      throw Error('接住回执的道具、握点或接手角色身份已改变；未分离原出场。');
+    const oldHand = contactHandBones(resolveEffectiveRig(character, oldReceiver)).find(bone => bone.id === timing.handId);
+    const newHand = contactHandBones(resolveEffectiveRig(character, newReceiver)).find(bone => bone.id === timing.handId);
+    if (!oldHand || !newHand || stableReceiptJson(oldHand) !== stableReceiptJson(newHand))
+      throw Error('接住回执的手部结构无法在独立出场中核实；未分离原出场。');
+    const giverId = timing.flight.releaseFromActorId;
+    const copiedGiverId = giverId && id(giverId);
+    if (giverId) {
+      const oldGiver = source.layers.find(layer => layer.id === giverId);
+      const newGiver = copied.layers.find(layer => layer.id === copiedGiverId);
+      if (oldGiver?.source.kind !== 'character' || newGiver?.source.kind !== 'character' ||
+          oldGiver.source.characterId !== newGiver.source.characterId)
+        throw Error('脱手角色身份无法在独立出场中核实；未分离原出场。');
+    }
+    return { ...timing, receiverId: newReceiver.id, flight: { ...timing.flight, releaseFromActorId: copiedGiverId } };
+  };
   const remapPass = (pass: ContactPass): ContactPass => {
     if (pass.shotId !== source.id) throw Error('接触回执归属不一致；未分离原出场。');
     return { ...pass, shotId: copied.id, layerId: id(pass.layerId),
       parents: pass.parents.map(key => ({ ...key, before: parent(key.before), after: parent(key.after) })),
       locks: pass.locks.map(lock => ({ ...lock, layerId: id(lock.layerId) })),
+      ...(pass.kind === 'catch' && { catchTiming: remapCatch(pass) }),
+      ...(pass.seatTiming && { seatTiming: { ...pass.seatTiming, seatLayerId: id(pass.seatTiming.seatLayerId),
+        limbs: pass.seatTiming.limbs?.map(limb => ({ ...limb, layerId: id(limb.layerId) })) } }),
       ...(pass.handoffTiming && { handoffTiming: { ...pass.handoffTiming,
         first: { ...pass.handoffTiming.first, actorId: id(pass.handoffTiming.first.actorId) },
         second: { ...pass.handoffTiming.second, actorId: id(pass.handoffTiming.second.actorId) },

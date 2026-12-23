@@ -64,6 +64,23 @@ describe('ExportTaskSurface', () => {
     expect(markup).not.toContain('含提示');
   });
 
+  it('shows actual segment size and retention independently of stream bitrate', () => {
+    const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
+      onCancel: vi.fn(), onHide: vi.fn(), onRetryCurrentContent: vi.fn(), onRetrySameSnapshot: vi.fn(),
+      onRevealOutput: vi.fn(), onStartNewExport: vi.fn(), open: true,
+      task: { status: 'completed', completedFrames: 12, totalFrames: 12, issues: [], segmentRecoveryRanges: [
+        { fromFrame: 0, endFrameExclusive: 12, outcome: 'encoded', reason: 'no-indexed-match' },
+      ], segmentEvidence: { targetVideoBitrateKbps: 6500, segmentByteLimit: 2097152,
+        segments: [{ fromFrame: 0, endFrameExclusive: 12, estimated: 'no-indexed-match', outcome: 'encoded',
+          redrawReason: 'no-indexed-match', cacheIdentity: 'key', bytes: 123, retention: 'write-budget' }] } },
+    }));
+    expect(markup).toContain('6500 kbps');
+    expect(markup).toContain('123 字节');
+    expect(markup).toContain('写入预算不足');
+    expect(markup).toContain('未知');
+    expect(markup).not.toContain('cacheIdentity');
+  });
+
   it('displays the full selectable recovery path and directory action on failure', () => {
     const recoveryPath = 'D:\\工程 01\\.panda-old-example\\旧成片.mp4';
     const markup = renderToStaticMarkup(createElement(ExportTaskSurface, {
