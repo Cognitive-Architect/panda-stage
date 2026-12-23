@@ -591,6 +591,48 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
     expect(await series({ ...check, packet: SeriesPerformanceHandoffPacketSchema.parse(alias.packet) }, receivingScope))
       .toMatchObject({ ok: true, data: { rows: [{ status: 'mapping-ready', resourceRecordId: 'handoff-alias' }] } });
     expect(await readFile(path.join(otherRoot, 'project.json'), 'utf8')).toBe(receiverBefore);
+    expect(await series({ ...mainSearch, terms: ['开门表演'] })).toMatchObject({ ok: true, data: {
+      rows: expect.arrayContaining([expect.objectContaining({ sourceEpisodeId: 'e1', resourceRecordId: 'handoff-alias', status: 'verified' })]),
+    } });
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+async function linkedPerformancePair(folder: string) {
+  const projects = new ProjectService();
+  const root = path.join(folder, 'source.pandastage');
+  const { actionId, event, staged } = await stagePerformance(projects, root);
+  const otherRoot = path.join(folder, 'other.pandastage');
+  const otherProject = (await projects.create(otherRoot, { name: '另一集' })).project;
+  const series = createDesktopAutomationSeries({ userData: folder });
+  const data = async (command: Spec) => {
+    const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
+    if (!result.ok) throw new Error(result.message);
+    return result.data;
+  };
+  await data({ action: 'link-episode', episode: { episodeId: 'e1', projectId: staged.id, projectRoot: root,
+    productionOrder: 1, label: '第一集', story: { start: 0, end: 1000 } } });
+  await data({ action: 'link-episode', episode: { episodeId: 'e2', projectId: otherProject.id, projectRoot: otherRoot,
+    productionOrder: 2, label: '第二集', story: { start: 1000, end: 2000 } } });
+  const resource = { episodeId: 'e1', kind: 'character-action' as const, resourceId: actionId,
+    status: 'unused-candidate' as const, recordedBy: 'Editor', suitability: '开门表演' };
+  const chosen = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
+  const mainSearch = { name: 'series.continuity', seriesId: 'series', action: 'search-performances', episodeId: 'e2' } as const;
+  return { projects, root, staged, otherRoot, otherProject, series, data, resource, chosen, mainSearch };
+}
+
+it('finds the later approved performance beyond the first 24 saved sources', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-paging-'));
+  try {
+    const { projects, staged: current, series, data, resource, chosen, mainSearch } = await linkedPerformancePair(folder);
+    const performance = { ...chosen, reasonAuthor: 'Agent draft', purpose: '开门表演', conditions: '普通戏不要僵直', usage: 'example' as const };
+    const id = 'handoff-alias';
+    await data({ action: 'save-resource', resource: { ...resource, id, selection: chosen } });
+    const proof = await data({ action: 'review-performance', resourceRecordId: id });
+    await data({ action: 'approve-resource', resourceRecordId: id,
+      expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
+      approval: { scope: { kind: 'series' }, director: 'Director', note: '开门', performance } });
     // A fixed per-request I/O window must not bury later approved works.
     // All are real saved sources linked by exact identity; no paths come from the search input.
     for (let index = 0; index < 24; index++) {
@@ -623,26 +665,8 @@ it('proves a real saved Action use and preserves it across approval withdrawal, 
 it('publishes only the reviewed range and permitted text to another episode, preserving the local audit', async () => {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-scope-'));
   try {
-    const projects = new ProjectService();
-    const root = path.join(folder, 'source.pandastage');
+    const { root, otherRoot, otherProject, series, data, resource, chosen, mainSearch } = await linkedPerformancePair(folder);
     const unavailableRoot = path.join(folder, 'offline.pandastage');
-    const { actionId, event, staged } = await stagePerformance(projects, root);
-    const otherRoot = path.join(folder, 'other.pandastage');
-    const otherProject = (await projects.create(otherRoot, { name: '另一集' })).project;
-    const series = createDesktopAutomationSeries({ userData: folder });
-    const data = async (command: Spec) => {
-      const result = await series({ name: 'series.continuity', seriesId: 'series', ...command });
-      if (!result.ok) throw new Error(result.message);
-      return result.data;
-    };
-    await data({ action: 'link-episode', episode: { episodeId: 'e1', projectId: staged.id, projectRoot: root,
-      productionOrder: 1, label: '第一集', story: { start: 0, end: 1000 } } });
-    await data({ action: 'link-episode', episode: { episodeId: 'e2', projectId: otherProject.id, projectRoot: otherRoot,
-      productionOrder: 2, label: '第二集', story: { start: 1000, end: 2000 } } });
-    const resource = { episodeId: 'e1', kind: 'character-action' as const, resourceId: actionId,
-      status: 'unused-candidate' as const, recordedBy: 'Editor', suitability: '开门表演' };
-    const chosen = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: event.id, startMs: 100, endMs: 300 };
-    const mainSearch = { name: 'series.continuity', seriesId: 'series', action: 'search-performances', episodeId: 'e2' } as const;
     const rangeRecordId = 'exact-range-approved-action';
     const recordedSelection = { ...chosen, comparisonId: '旧区间对照备注' };
     const updateRange = (selection: typeof recordedSelection, draft: { suitability: string; scope?: string; recordedBy?: string }) =>
