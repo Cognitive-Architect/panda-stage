@@ -558,7 +558,10 @@ it('discovers stream controls before opening a desktop and from the same live st
     const offline = JSON.parse(help);
     expect(offline).toMatchObject({ ok: true, data: { name: 'stream', commands: {
       sessions: { name: 'sessions' }, 'inspect-session': { name: 'inspect-session' }, bind: { name: 'bind' },
-      watch: { name: 'watch' }, unwatch: { name: 'unwatch' },
+      watch: { name: 'watch', parameters: expect.stringContaining('Only production-context supports delta and resumeFrom'),
+        intervalMs: { default: 500, minimum: 250, maximum: 10000, type: 'integer' },
+        timeoutMs: { default: 300000, minimum: 1000, maximum: 1800000, type: 'integer' },
+      }, unwatch: { name: 'unwatch' },
     } } });
     expect((await client.send({ name: 'help', command: 'stream' })).result).toEqual(offline);
     expect((await client.send({ name: 'help', command: 'stream', unexpected: true })).result.ok).toBe(false);
@@ -1202,7 +1205,21 @@ it('watches verified shot and object snapshots without replaying unrelated revis
     const shot = { name: 'watch', projection: { name: 'query', snapshot: identity, target: { kind: 'shot', shotId: IDS.shot } },
       intervalMs: 250, timeoutMs: 4000 };
     const object = { ...shot, projection: { ...shot.projection, target: { kind: 'object', shotId: IDS.shot, layerId: IDS.layerAsset } } };
+    const help = (await client.send({ name: 'help', command: 'stream' })).result.data.commands.watch;
+    expect(help.intervalMs).toEqual({ default: 500, minimum: 250, maximum: 10000, type: 'integer' });
+    expect(help.timeoutMs).toEqual({ default: 300000, minimum: 1000, maximum: 1800000, type: 'integer' });
+    for (const bounds of [{}, { intervalMs: 250, timeoutMs: 1000 }, { intervalMs: 10000, timeoutMs: 1800000 }]) {
+      const accepted = await client.send({ name: 'watch', projection: object.projection, ...bounds });
+      expect(accepted.result).toMatchObject({ ok: true, data: { initial: { object: { id: IDS.layerAsset } } } });
+      expect((await client.send({ name: 'unwatch', watchId: accepted.id })).result).toMatchObject({ ok: true, data: { released: true } });
+    }
+    for (const invalid of [{ intervalMs: 249 }, { intervalMs: 10001 }, { intervalMs: 250.5 },
+      { timeoutMs: 999 }, { timeoutMs: 1800001 }, { timeoutMs: '1000' }]) {
+      expect((await client.send({ ...object, ...invalid })).result).toMatchObject({ ok: false, message: expect.stringContaining('intervalMs 250–10000') });
+    }
+    expect((await client.send({ ...object, status: { name: 'job.status', jobId: randomUUID() } })).result.ok).toBe(false);
     expect((await client.send({ ...object, delivery: 'delta' })).result.ok).toBe(false);
+    expect((await client.send({ ...object, delivery: 'delta', resumeFrom: { contextToken: randomUUID(), revision } })).result.ok).toBe(false);
     const watchShot = await client.send(shot), watchObject = await client.send(object);
     expect(watchShot.result).toMatchObject({ ok: true, data: { sequence: 0, initial: { revision, shot: { id: IDS.shot } } } });
     expect(watchObject.result).toMatchObject({ ok: true, data: { sequence: 0, initial: { revision, object: { id: IDS.layerAsset } } } });
