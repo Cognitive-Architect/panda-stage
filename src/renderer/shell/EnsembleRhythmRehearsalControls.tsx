@@ -11,7 +11,7 @@ import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Run = (action: Action) => Promise<Record<string, unknown>>;
-type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown; cameraFraming?: { keyTimeMs: number; coverage: string }; partnerEvidence?: { reactionStartMs: number; offsetMs: number; contact?: {frame:number; gapPx:number} } };
+type Candidate = { id: string; version: number; label: string; changed: number; sharedImpact?: unknown; cameraFraming?: { keyTimeMs: number; coverage: string }; handoffEvidence?: { firstFrame:number;secondFrame:number;flightEndFrame:number;maxResidual:number }; partnerEvidence?: { reactionStartMs: number; offsetMs: number; contact?: {frame:number; gapPx:number} } };
 
 /** Two selected source beats, two explicit local cues; no old actor or sound copied. */
 export function EnsembleRhythmRehearsalControls({ project, shot, revision, blocked, dispatch, release }: {
@@ -33,6 +33,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const [heelLift, setHeelLift] = useState(10);
   const [footDelay, setFootDelay] = useState(0);
   const [seatStart, setSeatStart] = useState('');
+  const [handoffKey, setHandoffKey] = useState('');
   const [partner, setPartner] = useState<EnsemblePartnerReaction>();
   const [hand, setHand] = useState('');
   const [grip, setGrip] = useState('');
@@ -98,8 +99,14 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
   const cameraActors = shot.layers.filter(row => row.source.kind === 'character');
   const validFraming = !cameraTime && !cameraActor || cameraKeys.some(row => String(row.timeMs) === cameraTime) &&
     cameraActors.some(row => row.id === cameraActor);
+  const partnerEvent = shot.timelineEvents.find(row => row.id === partner?.eventId);
+  const handoffs = selected && partnerEvent && !partner?.contact ? shot.layers.flatMap(prop =>
+    (prop.contactPasses ?? []).filter(pass => pass.kind === 'handoff' && pass.handoffTiming && !pass.handoffLink && !pass.handoffSource &&
+      [selected.event.layerId,partnerEvent.layerId].every(id => [pass.handoffTiming!.first.actorId,pass.handoffTiming!.second.actorId].includes(id)))
+      .map(pass => ({ prop, pass, key: prop.id + ':' + pass.startMs }))) : [];
+  const currentHandoff = handoffs.find(row=>row.key===handoffKey);
   const ready = !!from && !!to && from.offsetMs < to.offsetMs && Number.isInteger(duration) && duration > to.offsetMs &&
-    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip && validFoot && validFraming && (!seatStart || !!seat) &&
+    duration <= 3_600_000 && !!dialogueId && !!anchor && anchor !== moving && !!selected && validGrip && validFoot && validFraming && (!seatStart || !!seat) && (!handoffKey || !!currentHandoff) &&
     (!partner || !partner.contact || !!partner.contact.actorPartId && !!partner.contact.partnerPartId &&
       Number.isSafeInteger(partner.contact.offsetFrames) && partner.contact.offsetFrames >= 0 && partner.contact.offsetFrames <= 120);
   if (!recipes.length || !movingCues.length) return null;
@@ -117,7 +124,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
         {marks.map(row => <option key={row.id} value={row.id}>{row.label} · {row.offsetMs} ms</option>)}</select></label>
       <label>本镜固定第一接点<select value={anchor} onChange={e => setAnchor(e.target.value)}><option value="">选择已绑定接点</option>
         {cues.map(row => <option key={row.id} value={row.id}>{row.name} · {effectDriverTime(shot, row.driver)} ms</option>)}</select></label>
-      <label>新演员第二接点<select value={moving} onChange={e => { setMoving(e.target.value); setHand(''); setGrip(''); setSeatStart(''); setPartner(undefined); setFootMarker(''); setFootBone(''); setGroundMark(''); }}><option value="">选择已有动作关联</option>
+      <label>新演员第二接点<select value={moving} onChange={e => { setMoving(e.target.value); setHand(''); setGrip(''); setSeatStart(''); setPartner(undefined); setFootMarker(''); setFootBone(''); setGroundMark(''); setHandoffKey(''); }}><option value="">选择已有动作关联</option>
         {movingCues.map(({ cue, event }) => <option key={cue.id} value={cue.id}>{cue.name} · {shot.layers.find(row => row.id === event.layerId)?.name}</option>)}</select></label>
       {seatPasses.length > 0 && <label>随节奏重算入座<select value={seatStart} onChange={e => setSeatStart(e.target.value)}>
         <option value="">不选入座段</option>{seatPasses.map(row => <option key={row.startMs} value={row.startMs}>
@@ -155,7 +162,10 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
       {cameraTime && <label>构图居中演员<select value={cameraActor} onChange={e => setCameraActor(e.target.value)}>
         <option value="">明确选演员</option>{cameraActors.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>}
       {cameraTime && <small>仅按本版动作覆盖的所选机位帧重算演员几何中心；倍率、旋转和其他机位键保留。</small>}
-      <EnsemblePartnerReactionFields project={project} shot={shot} actorEventId={selected?.event.id} value={partner} onChange={setPartner}/>
+      <EnsemblePartnerReactionFields project={project} shot={shot} actorEventId={selected?.event.id} value={partner} onChange={value=>{setPartner(value);setHandoffKey('');}}/>
+      {handoffs.length>0 && <label>重算双手交接<select value={handoffKey} onChange={e=>setHandoffKey(e.target.value)}>
+        <option value="">保留原交接约束</option>{handoffs.map(({prop,pass,key})=><option key={key} value={key}>{prop.name} · {pass.startMs} ms</option>)}
+      </select></label>}
       <Button disabled={!ready} onClick={() => dispatch(async run => {
         if (!alive.current || registering.current || owner.current) return;
         registering.current = true;
@@ -168,6 +178,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
             ...(partner && { partner }),
             ...(selectedCycle && selectedGround && { foot: { markerId: selectedCycle.heel.id, landingMarkerId: selectedCycle.landing.id,
               footBoneId: footBone, supportLayerId: selectedGround.layer.id, supportMarkId: selectedGround.mark.id, heelLiftDeg: heelLift, delayFrames: footDelay } }),
+            ...(currentHandoff && {handoff:{propId:currentHandoff.prop.id,startMs:currentHandoff.pass.startMs}}),
             ...(hand && selectedGrip && { grip: { handBoneId: hand, targetLayerId: selectedGrip.layer.id, gripMarkId: selectedGrip.mark.id,
               approachOffsetFrames: approach, contactOffsetFrames: contact, recoveryOffsetFrames: recovery } }) });
           const id = String(result.setId);
@@ -182,6 +193,7 @@ export function EnsembleRhythmRehearsalControls({ project, shot, revision, block
       <label>采纳理由<input value={note} maxLength={160} onChange={e => setNote(e.target.value)}/></label>
       {group.candidates.map(row => <div key={row.id}><span>{row.label}</span>
         {row.cameraFraming && <small>{row.cameraFraming.keyTimeMs} ms · 已核对演员几何中心，仍需看片</small>}
+        {row.handoffEvidence && <small>交接 F{row.handoffEvidence.firstFrame}／F{row.handoffEvidence.secondFrame} · 末帧 F{row.handoffEvidence.flightEndFrame} · 最大握点偏差 {row.handoffEvidence.maxResidual.toFixed(1)} px</small>}
         {row.partnerEvidence && <p>同伴反应 {row.partnerEvidence.reactionStartMs} ms · {row.partnerEvidence.offsetMs} ms 相对新演员
           {row.partnerEvidence.contact && <> · F{row.partnerEvidence.contact.frame} 标点距离 {row.partnerEvidence.contact.gapPx.toFixed(1)} px</>}</p>}
         <Button disabled={blocked} variant="secondary" onClick={() => dispatch(async run => {

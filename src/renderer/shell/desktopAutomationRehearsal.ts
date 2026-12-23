@@ -1,5 +1,6 @@
+import { prepareEnsembleHandoff, replanEnsembleHandoff } from '../../domain/services/EnsembleHandoffService';
 import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
-import { assertEnsembleRhythmFootSelection, replanEnsembleRhythmFoot } from '../../domain/services/EnsembleRhythmFootService';
+import { assertEnsembleRhythmFootSelection, assertEnsembleRhythmFootUnchanged, replanEnsembleRhythmFoot } from '../../domain/services/EnsembleRhythmFootService';
 import type { ContactPass } from '../../domain/models/layer';
 import { planSeatSupport } from '../../domain/services/SeatSupportService';
 import { clearGeneratedContactPass } from '../../domain/services/GeneratedContactPass';
@@ -934,6 +935,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         try { rhythmBase = clearGeneratedContactPass(base, pass); seatTiming = pass.seatTiming; }
         catch (error) { return { ok: false, code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : '入座生成键已变化，请重新核对。' }; }
       }
+      let handoff: ReturnType<typeof prepareEnsembleHandoff> | undefined;
+      if (action.handoff) {
+        if (!action.partner || action.partner.contact) return { ok: false, code: 'INVALID_REQUEST',
+          message: '双手道具交接须选择同伴动作；已保存握点代替独立图片标点。' };
+        try {
+          handoff = prepareEnsembleHandoff(rhythmBase, action.shotId, action.actorEventId, action.partner.eventId, action.handoff);
+          rhythmBase = handoff.project;
+        } catch (error) { return { ok: false, code: 'INVALID_REQUEST', message: error instanceof Error ? error.message : '交接依据已变化。' }; }
+      }
       const shot = rhythmBase.shots.find(row => row.id === action.shotId);
       const anchor = shot?.effectCues?.find(row => row.id === action.anchorCueId);
       const moving = shot?.effectCues?.find(row => row.id === action.movingCueId);
@@ -942,13 +952,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const actor = layer && resolveLayerCharacter(rhythmBase, layer);
       const source = event?.type === 'character-action' && actor?.mode === 'adaptive-parts' && actor.actions?.find(row => row.id === event.actionId);
       const movedEvents = new Set([event?.id, action.partner?.eventId, ...moving?.eventIds ?? []].filter((id): id is string => !!id));
-      const touched = new Set([event?.layerId, ...moving?.layerIds ?? [], ...shot?.timelineEvents.filter(row => movedEvents.has(row.id)).map(row => row.layerId) ?? [],
+      const touched = new Set([event?.layerId, handoff?.propId, ...moving?.layerIds ?? [], ...shot?.timelineEvents.filter(row => movedEvents.has(row.id)).map(row => row.layerId) ?? [],
         ...moving?.parentKeys?.map(row => row.layerId) ?? []].filter((id): id is string => !!id));
       const referencesLayer = (id: string | null | undefined) => !!id && touched.has(id);
       // Existing actor locks are preserved and re-evaluated against the
       // shifted native pose only in the explicitly selected grip workflow.
       const supportedOwner = shot?.layers.some(owner => touched.has(owner.id) && ((owner.endEffectorLocks?.length &&
-        !((action.grip || seatTiming || action.foot) && owner.id === layer?.id && owner.endEffectorLocks.every(lock => lock.space === 'stage' && (lock.weight ?? 1) === 1))) ||
+        !(((action.grip || seatTiming || action.foot) && owner.id === layer?.id || handoff && [handoff.actor.layerId, handoff.partner.layerId].includes(owner.id)) && owner.endEffectorLocks.every(lock => lock.space === 'stage' && (lock.weight ?? 1) === 1))) ||
         owner.contactPasses?.length || owner.doorGrip ||
         owner.parentLayerId || owner.parentKeys?.length ||
         (!(action.foot && owner.id === layer?.id) && shot.timelineMarkers?.some(row => row.footContact?.layerId === owner.id))));
@@ -998,6 +1008,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         assertEnsembleRhythmFootSelection(base, shot.id, event.id, action.foot);
       }
+      if (handoff && (moving.driver.edge !== 'start' || moving.layerIds.some(id => [handoff!.actor.layerId, handoff!.partner.layerId].includes(id)) ||
+        shot.timelineEvents.some(row => row.id !== event.id && movedEvents.has(row.id) && row.id !== action.partner!.eventId &&
+          [handoff!.actor.layerId, handoff!.partner.layerId].includes(row.layerId))))
+        return { ok: false, code: 'INVALID_REQUEST', message: '交接重排仅移动两段明确演员动作，不额外移动演员根键。' };
       if (action.cameraFraming) assertEnsembleRhythmCameraKey(base, shot.id, action.cameraFraming);
       const [lock] = action.selection.lockedIntervals;
       if (!lock) throw Error('请选择相邻原节拍。');
@@ -1005,9 +1019,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         shotIds: [shot.id], scopeOptions: action.grip || action.foot ? { allowSharedDefinitions: true } : {}, candidates: new Map(),
         ...((action.grip || seatTiming || action.foot) && { ensembleGrip: true as const }), ...(action.cameraFraming && { ensembleFraming: true as const }),
         ...(action.partner && { ensemblePartner: true as const }) };
-      const originalPartner = action.partner && planEnsemblePartnerReaction(base, base, shot.id, event.id, action.partner);
+      const originalPartner = action.partner && planEnsemblePartnerReaction(base, base, shot.id, event.id, action.partner, !!handoff);
       const candidates: (ReturnType<typeof summary> & { cameraFraming?: Omit<ReturnType<typeof reframeEnsembleRhythmCamera>, 'project'>;
-        partnerEvidence?: ReturnType<typeof planEnsemblePartnerReaction>['evidence'] })[] =
+        partnerEvidence?: ReturnType<typeof planEnsemblePartnerReaction>['evidence']; handoffEvidence?: ReturnType<typeof replanEnsembleHandoff>['evidence'] })[] =
         [{ ...summary(makeCandidate(set, 'A · 保留新戏原版', base, []), base), ...(originalPartner && { partnerEvidence: originalPartner.evidence }) }];
       const limitations: string[] = [];
       const clocks = new Set<number>();
@@ -1022,17 +1036,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (!from || !to || from.targetFrame >= to.targetFrame || from.timeMs !== effectDriverTime(shot, anchor.driver))
             throw Error('原节奏第一点须精确对应本镜已固定接点；此版不移动它。');
           if (to.timeMs === effectDriverTime(shot, moving.driver) || clocks.has(to.timeMs)) throw Error('本版与已有演法时点相同。');
-          if (seatTiming) {
+          if (seatTiming || handoff) {
             const shifted = followEffectCues(rhythmBase, editor.edit(rhythmBase, { name: 'effects.retime', shotId: shot.id,
               cueId: moving.id, targetTimeMs: to.timeMs }));
             const moved = shifted.shots.find(row => row.id === shot.id)!.timelineEvents.find(row => row.id === event.id);
             if (!moved || frameTimeMs(frameIndexForTimeMs(moved.startMs, base.fps), base.fps) !== moved.startMs)
               throw Error('新入座接点不在正式帧网格。');
             const delta = frameIndexForTimeMs(moved.startMs, base.fps) - frameIndexForTimeMs(event.startMs, base.fps);
-            const approachFrame = seatTiming.approachFrame + delta, sitFrame = seatTiming.sitFrame + delta;
-            const releaseFrame = seatTiming.releaseFrame + delta, recoveryFrame = seatTiming.recoveryFrame + delta;
-            const replanned = planSeatSupport(shifted, { ...seatTiming, shotId: shot.id, layerId: layer.id,
-              approachFrame, sitFrame, releaseFrame, recoveryFrame }).project;
+            const replanned = seatTiming ? planSeatSupport(shifted, { ...seatTiming, shotId: shot.id, layerId: layer.id,
+              approachFrame: seatTiming.approachFrame + delta, sitFrame: seatTiming.sitFrame + delta,
+              releaseFrame: seatTiming.releaseFrame + delta, recoveryFrame: seatTiming.recoveryFrame + delta }).project : shifted;
             const retimeBundle = crypto.randomUUID();
             const changes = rehearsalChanges(base, replanned, [shot.id], set.scopeOptions);
             const following = changeKeys(changes.filter(change => change.path[2] && 'field' in change.path[2] && change.path[2].field === 'audioClips'));
@@ -1073,7 +1086,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             candidate = makeCandidate(set, label, replanned, [], prior.changes, false, pathKeys(prior.followingPaths),
               [], undefined, [], prior.retimeBaseline?.[0]);
           }
-          const partner = action.partner && planEnsemblePartnerReaction(base, candidate.project, shot.id, event.id, action.partner);
+          const partner = action.partner && planEnsemblePartnerReaction(handoff ? rhythmBase : base, candidate.project, shot.id, event.id, action.partner, !!handoff);
           if (partner) {
             const retimed = candidate;
             set.candidates.delete(retimed.id);
@@ -1081,6 +1094,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             const changes = rehearsalChanges(base, partner.project, set.shotIds, set.scopeOptions).map(change => ({ ...change, retimeBundle: bundle }));
             candidate = makeCandidate(set, label, partner.project, [], changes, false, pathKeys(retimed.followingPaths),
               [], undefined, [], retimed.retimeBaseline?.[0]);
+          }
+          const handoffPlan = handoff && replanEnsembleHandoff(handoff, candidate.project, shot.id);
+          if (handoffPlan) {
+            const prior = candidate;
+            if (action.foot) assertEnsembleRhythmFootUnchanged(prior.project, handoffPlan.project, shot.id, event.id, action.foot);
+            set.candidates.delete(prior.id);
+            const retimeBundle = crypto.randomUUID();
+            const changes = rehearsalChanges(base, handoffPlan.project, set.shotIds, set.scopeOptions).map(change => ({ ...change, retimeBundle }));
+            candidate = makeCandidate(set, label, handoffPlan.project, [], changes, false, pathKeys(prior.followingPaths),
+              [], undefined, [], prior.retimeBaseline?.[0]);
           }
           if (action.grip || seatTiming || action.foot) {
             // Check every affected native frame for unrelated pre-existing fixed
@@ -1117,7 +1140,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               [], undefined, [], prior.retimeBaseline?.[0]);
           }
           clocks.add(to.timeMs);
-          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }), ...(partner && { partnerEvidence: partner.evidence }) });
+          candidates.push({ ...summary(candidate, base), ...(cameraFraming && { cameraFraming }), ...(partner && { partnerEvidence: partner.evidence }), ...(handoffPlan && { handoffEvidence: handoffPlan.evidence }) });
         } catch (error) {
           if (candidate) set.candidates.delete(candidate.id);
           limitations.push(label + '：' + (error instanceof Error ? error.message : '无法试演。'));

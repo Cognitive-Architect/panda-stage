@@ -38,7 +38,7 @@ function sample(project: Project, shot: Shot, actor: CharacterActionEvent, partn
 }
 
 export function planEnsemblePartnerReaction(base: Project, candidate: Project, shotId: string, actorId: string,
-  input: EnsemblePartnerReaction) {
+  input: EnsemblePartnerReaction, allowStageLocks = false) {
   const original = base.shots.find(row => row.id === shotId), shot = candidate.shots.find(row => row.id === shotId);
   if (!original || !shot) throw Error('同伴镜头已不存在。');
   const actor = characterEvent(original, actorId), partner = characterEvent(original, input.eventId);
@@ -48,7 +48,8 @@ export function planEnsemblePartnerReaction(base: Project, candidate: Project, s
   const a = actorLayer && resolveLayerCharacter(base, actorLayer), b = partnerLayer && resolveLayerCharacter(base, partnerLayer);
   if (!actor || !partner || !nextActor || !nextPartner || !actorLayer || !partnerLayer ||
     actor.layerId === partner.layerId || !a || !b || a.id === b.id || a.mode !== 'adaptive-parts' || b.mode !== 'adaptive-parts' ||
-    partner.referencePhase || partnerLayer.locked || partnerLayer.endEffectorLocks?.length ||
+    partner.referencePhase || partnerLayer.locked || partnerLayer.endEffectorLocks?.some(lock =>
+      !allowStageLocks || lock.space !== 'stage' || (lock.weight ?? 1) !== 1) ||
     !b.actions?.some(action => action.id === partner.actionId && 'kind' in action && action.kind === 'layered') ||
     JSON.stringify(partner) !== JSON.stringify(nextPartner) ||
     original.effectCues?.some(row => row.driver.kind === 'event' && row.driver.id === partner.id || row.eventIds.includes(partner.id)) ||

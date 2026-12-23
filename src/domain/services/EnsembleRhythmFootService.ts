@@ -148,3 +148,44 @@ export function replanEnsembleRhythmFoot(base: Project, candidate: Project, shot
       stableReceiptJson(shot.timelineMarkers?.filter(row => !ids.has(row.id)))) throw Error('其他足部标记会被改动，本版未采用。');
   return result;
 }
+
+/** A later handoff may add hand IK locks; it must not invalidate the earlier exact foot solve. */
+export function assertEnsembleRhythmFootUnchanged(before: Project, after: Project, shotId: string, eventId: string, input: EnsembleRhythmFootSelection) {
+  const expected = selection(before, shotId, eventId, input), actual = selection(after, shotId, eventId, input);
+  if (before.fps !== after.fps || expected.layer.id !== actual.layer.id ||
+      stableReceiptJson(expected.markers) !== stableReceiptJson(actual.markers) ||
+      stableReceiptJson(expected.mark) !== stableReceiptJson(actual.mark))
+    throw Error('交接会改变已核对的足部标记或地面；请分开试演。');
+  const first = Math.min(...expected.markers.map(row => frameIndexForTimeMs(row.timeMs, before.fps)));
+  const last = Math.max(...expected.markers.map(row => frameIndexForTimeMs(row.timeMs, before.fps)));
+  if (last - first > 120) throw Error('联合足部支撑核对超过120帧。');
+  const sampler = (project: Project, info: ReturnType<typeof selection>) => {
+    const prepared = prepareShot(project, info.shot);
+    const center = createCharacterPartAnimationClip(project, shotId, info.layer.id).adaptiveBasis.fixedCharacterCenter;
+    return (timeMs: number) => {
+      const layers = evaluatePreparedShotAtTime(prepared, timeMs).layers;
+      const actor = layers.find(row => row.id === info.layer.id), ground = layers.find(row => row.id === info.support.id);
+      if (!actor?.visible || actor.opacity <= 0 || actor.parentSpaceUnavailable || actor.parentAttachmentFallback ||
+          actor.effectiveCameraSpace === 'screen' || !ground?.visible || ground.opacity <= 0 || ground.parentSpaceUnavailable ||
+          ground.parentAttachmentFallback || ground.effectiveCameraSpace === 'screen' ||
+          Math.abs((actor.effectiveDepth ?? 0) - (ground.effectiveDepth ?? 0)) > 1e-6)
+        throw Error('交接后足部或地面不再具有可核对的世界坐标。');
+      const stage = characterEndEffectorLayerStageMatrix(actor, center);
+      return [...expected.leg].map(id => {
+        const bone = actor.characterBonePose?.find(row => row.boneId === id);
+        if (!bone) throw Error('交接改变了已核对的腿链。');
+        return multiplyAffineMatrices(stage, bone.world);
+      }).concat(characterEndEffectorLayerStageMatrix(ground, { x: 0, y: 0 }));
+    };
+  };
+  const old = sampler(before, expected), next = sampler(after, actual);
+  for (let frame = first; frame <= last; frame++) {
+    const at = frameTimeMs(frame, before.fps);
+    for (const time of frame < last ? [at, Math.floor((at + frameTimeMs(frame + 1, before.fps)) / 2)] : [at]) {
+      const a = old(time), b = next(time);
+      if (a.some((matrix, index) => (['a','b','c','d','tx','ty'] as const).some(key =>
+        Math.abs(matrix[key] - b[index]![key]) > 1e-6)))
+        throw Error('联合交接改变了已核对的腿链支撑；请分开试演。');
+    }
+  }
+}

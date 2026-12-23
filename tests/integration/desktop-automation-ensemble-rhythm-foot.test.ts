@@ -116,6 +116,12 @@ it('recomputes an explicitly selected current foot cycle against native remapped
       const held=matrix(preview!,8+delta);
       expect(Math.hypot(held.tx+32*held.a-(toeWorld.x+40),held.ty+32*held.b-toeWorld.y)).toBeLessThan(.75);
       expect(finalShot.camera?.keys[0]).toEqual(before.project.shots[0]!.camera?.keys[0]);
+      const {assertEnsembleRhythmFootUnchanged}=await import('../../src/domain/services/EnsembleRhythmFootService');
+      const footSolved=preview!;
+      expect(()=>assertEnsembleRhythmFootUnchanged(footSolved,footSolved,shotId,actorEvent.id,start.foot)).not.toThrow();
+      const movedGeometry=ProjectSchema.parse({...footSolved,shots:footSolved.shots.map(shot=>shot.id!==shotId?shot:{...shot,
+        layers:shot.layers.map(row=>row.id!==layerId?row:{...row,x:row.x+2})})});
+      expect(()=>assertEnsembleRhythmFootUnchanged(footSolved,movedGeometry,shotId,actorEvent.id,start.foot)).toThrow('腿链支撑');
     }
     expect(run({kind:'release',setId:combined.data.setId})).toMatchObject({ok:true});
     expect(editor.getSnapshot()).toBe(before);
