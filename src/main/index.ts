@@ -407,7 +407,7 @@ async function initialize(): Promise<void> {
         asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
       // Allow for each media set, its upload and the window itself.
       return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
-    });
+    }, event => idleRendering?.predictionSlot(event));
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,

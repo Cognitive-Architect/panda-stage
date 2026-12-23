@@ -28,6 +28,9 @@ const idle = z.object({
     ranges: z.array(z.object({ shotId: z.uuid().optional(), fromFrame: count,
       endFrameExclusive: count, source: z.enum(['retained', 'restored']) })).max(MAX_EXPORT_SEGMENT_COUNT),
   }).optional(),
+  prediction: z.object({
+    limit: count.max(2), pendingSlots: count.max(2), hitSlots: count, hitFrames: count, unusedSlots: count, unusedFrames: count,
+  }).optional(),
   timing: z.object({
     finishedAttemptMs: count, interruptedAttemptMs: count, skippedOrFailedMs: count,
     lastInterruptDrainMs: count.optional(),

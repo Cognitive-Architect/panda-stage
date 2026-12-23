@@ -17,7 +17,7 @@ import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheck
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
-  runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment,
+  runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
 import { independentWebmAdapter, sameWebmFrames } from './export-independent-webm';
 import { frozenVisualInputs, visualManifest } from './export-visual-inputs';
@@ -267,6 +267,11 @@ export interface FullProbeExportHandle {
   completion: Promise<FullProbeExportResult>;
 }
 
+export type IdlePredictionEvent = VerifiedSegmentSlot & {
+  projectRoot: string; projectId: string; openInstanceId: number; revision: number;
+  kind: 'predicted-write' | 'foreground-read' | 'slot-write';
+  anchorShotId?: string;
+};
 export interface IdleRenderResult {
   firstSegment?: { shotId: string; timeMs: number };
   status: 'ready' | 'partial' | 'skipped';
@@ -284,6 +289,7 @@ export type IdleProgress = (completed: number, total: number, retained?: number,
 
 interface ActiveJob {
   idleHints?: IdleShotHints;
+  idlePredictionLimit?: number;
   idleProgress?: IdleProgress;
   idleRetainedFrames?: number;
   idleResume?: IdleResume;
@@ -357,6 +363,7 @@ export class ExportService {
     private readonly onCacheClear?: (root: string, projectId: string, all: boolean) => void,
     private readonly publishedVisuals = new ExportVisualCache(),
     private readonly drawingHelper?: (project: FrozenExportInput['candidate']['project'], slot: 1 | 2) => FrameRenderer | undefined,
+    private readonly onIdlePrediction?: (event: IdlePredictionEvent) => void,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
   }
@@ -402,7 +409,7 @@ export class ExportService {
 
   /** Private work never claims an output or presents a formal export progress dialog. */
   async renderIdle(input: FrozenExportInput, signal: AbortSignal, progress: IdleProgress,
-    hints?: IdleShotHints): Promise<IdleRenderResult> {
+    hints?: IdleShotHints, predictionLimit = 0): Promise<IdleRenderResult> {
     const { candidate } = input;
     const { project, scope, renderSettings: settings } = candidate;
     const { shots, durationMs, sampleDurationMs } = scope ? resolveExportScope(project, scope) :
@@ -421,6 +428,7 @@ export class ExportService {
     if (this.activeJob || this.foregroundOwnsRenderer || this.foregroundRequest || this.cacheChange) return skip('busy');
     const active = this.createJob({ durationMs, fps: settings.fps, totalFrames, idleProgress: progress });
     active.idleHints = hints;
+    active.idlePredictionLimit = predictionLimit;
     const abort = () => this.cancelJob(active.jobId);
     signal.addEventListener('abort', abort, { once: true });
     try {
@@ -2088,6 +2096,7 @@ export class ExportService {
       const webmSegments = Boolean(webmAlpha && !idle && !videoSupply && record.totalFrames > settings.fps * 2 &&
         adapter.encodePngStream && adapter.inspectIndependentWebm && adapter.joinIndependentWebmSegments && cachePlan?.slotLimit !== 0);
       let firstSegment: IdleRenderResult['firstSegment'];
+      const foregroundPredictionReads: IdlePredictionEvent[] = [];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
       const shotPayload = webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
@@ -2119,7 +2128,7 @@ export class ExportService {
           visualReuse = reuse;
           try {
             if (rangeOwner && shotPayload === 'rgba') visualReuse?.applyPlan(rangeOwner, rangeFrames);
-            const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints);
+            const schedule = segmentSchedule(plan, frameSchedule, idle, active.idleHints, active.idlePredictionLimit);
             const webm = webmSegments ? independentWebmAdapter({
               encodePngStream: adapter.encodePngStream!.bind(adapter),
               inspectIndependentWebm: adapter.inspectIndependentWebm!.bind(adapter),
@@ -2131,6 +2140,19 @@ export class ExportService {
               ...(idle && { retainedIdleSegment: (range: RetainedIdleSegment) => {
                 sealedSegments.push(range);
                 active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, [...sealedSegments]);
+              } }),
+              ...(this.onIdlePrediction && { verifiedSlot: (slot: VerifiedSegmentSlot, kind: 'read' | 'written' | 'stale-write') => {
+                if ((idle || webm) && kind === 'read') return;
+                const predicted = idle && kind === 'written' && schedule.predictions.some(chunk =>
+                  chunk.shotId === slot.shotId && chunk.from === slot.fromFrame);
+                const event: IdlePredictionEvent = { ...slot, projectRoot: input.candidate.projectRoot, projectId: project.id,
+                  openInstanceId: input.candidate.openInstanceId, revision: input.candidate.revision,
+                  kind: predicted ? 'predicted-write' : kind === 'read' ? 'foreground-read' : 'slot-write',
+                  ...(predicted && { anchorShotId: active.idleHints?.focus?.shotId }) };
+                // A verified read can still be followed by a failed concat,
+                // fallback or rejected publication. Credit only delivered work.
+                if (kind === 'read') foregroundPredictionReads.push(event);
+                else this.onIdlePrediction?.(event);
               } }),
               drawingWorkers: shortDelivery ? undefined : () => record.drawing?.workers ?? 1,
               ...(webm ? { container: 'webm' as const } : { verifiedSegments: this.verifiedSegments }),
@@ -2460,6 +2482,7 @@ export class ExportService {
         repeatedSegmentFrames: render.repeatedSegmentFrames ?? 0,
       };
       if (record.exportStats.segmentEvidence && route === 'segments') {
+        for (const event of foregroundPredictionReads) this.onIdlePrediction?.(event);
         this.previousSegmentReceipt = { owner, evidence: structuredClone(record.exportStats.segmentEvidence) };
       }
       if (trace) console.info('PANDA_STAGE_O1_EXPORT ' + JSON.stringify({

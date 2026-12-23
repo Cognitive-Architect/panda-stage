@@ -9,11 +9,11 @@ import type { IdleRenderAction, IdleRenderPlan } from '../../shared/export-idle'
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
 import type { RetainedIdleSegment } from './export-independent-mp4';
-import type { ExportService, IdleProgress, IdleRenderResult } from './ExportService';
+import type { ExportService, IdleProgress, IdleRenderResult, IdlePredictionEvent } from './ExportService';
 
 type Identity = { root: string; projectId: string; instanceId: number };
 type Target = Identity & { revision: number };
-type Work = Target & { plan: IdleRenderPlan };
+type Work = Target & { plan: IdleRenderPlan; predictionLimit?: number };
 type Render = (work: Work, signal: AbortSignal, progress: IdleProgress) => Promise<IdleRenderResult>;
 type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
 type ScopeEvidence = {
@@ -24,7 +24,9 @@ type ScopeEvidence = {
 type AttemptTiming = {
   finishedAttemptMs: number; interruptedAttemptMs: number; skippedOrFailedMs: number; lastInterruptDrainMs?: number;
 };
+type Prediction = { pending: Map<number, IdlePredictionEvent>; hitSlots: number; hitFrames: number; unusedSlots: number; unusedFrames: number };
 type Task = Work & {
+  prediction?: Prediction;
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
   result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number; checkpointIdentity?: string;
   timing: AttemptTiming; interruptedAt?: number; sealedSegments?: readonly RetainedIdleSegment[];
@@ -66,7 +68,10 @@ export class IdleRenderService {
     if (action.kind === 'schedule') {
       this.cancelTask();
       this.task = { ...target, plan: action, phase: 'waiting', completedFrames: 0, totalFrames: 0, interruptions: 0,
-        timing: { finishedAttemptMs: 0, interruptedAttemptMs: 0, skippedOrFailedMs: 0 } };
+        timing: { finishedAttemptMs: 0, interruptedAttemptMs: 0, skippedOrFailedMs: 0 },
+        ...(action.scope.kind === 'project' && action.hints?.followEditor && { prediction: {
+          pending: new Map(), hitSlots: 0, hitFrames: 0, unusedSlots: 0, unusedFrames: 0,
+        } }) };
       this.arm();
     }
     const task = this.task;
@@ -76,6 +81,8 @@ export class IdleRenderService {
       return { phase: 'cancelled' as const };
     }
     if (action.kind === 'focus' && task.plan.hints?.followEditor) {
+      if (task.plan.hints.focus?.shotId !== action.focus.shotId)
+        this.expirePredictions(task, event => event.shotId !== action.focus.shotId);
       task.plan = { ...task.plan, hints: { ...task.plan.hints, focus: action.focus } };
       if (task.phase === 'preparing' || task.phase === 'rendering') this.activity();
     }
@@ -85,6 +92,7 @@ export class IdleRenderService {
       this.interrupt();
     } else if (action.kind === 'resume' && task.phase === 'paused') {
       if (task.revision !== target.revision) {
+        this.expirePredictions(task);
         task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
         this.preserveInterruptedPrefix(task);
       }
@@ -96,6 +104,11 @@ export class IdleRenderService {
       ...(task.plan.hints && { hints: task.plan.hints }),
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
       timing: { ...task.timing },
+      ...(task.prediction && { prediction: {
+        limit: this.predictionLimit(task), pendingSlots: task.prediction.pending.size,
+        hitSlots: task.prediction.hitSlots, hitFrames: task.prediction.hitFrames,
+        unusedSlots: task.prediction.unusedSlots, unusedFrames: task.prediction.unusedFrames,
+      } }),
       ...(task.evidence && task.retainedFrames !== undefined && { journaledPrefixFrames: task.retainedFrames }),
       ...(task.sealedSegments?.length && { sealedSegmentProgress: {
         revision: task.revision, verifiedFrames: sealedFrameCount(task),
@@ -111,7 +124,10 @@ export class IdleRenderService {
     const task = this.task;
     if (!task || root !== task.root) return;
     if (task.projectId !== projectId || task.instanceId !== instanceId) { this.cancelTask(); return; }
-    if (task.revision !== revision) task.sealedSegments = undefined;
+    if (task.revision !== revision) {
+      this.expirePredictions(task);
+      task.sealedSegments = undefined;
+    }
     task.revision = revision;
     // Preparation still requires the exact revision. Active attempts and stopped
     // prefixes remain eligible only when the scoped Shot, clock and shared inputs agree.
@@ -133,6 +149,7 @@ export class IdleRenderService {
   rendererInvalidated() {
     const task = this.task;
     if (!task) return;
+    this.expirePredictions(task);
     task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
     task.completedFrames = task.totalFrames = 0;
     task.result = task.reason = undefined;
@@ -162,6 +179,49 @@ export class IdleRenderService {
     task.phase = 'waiting';
     this.interrupt();
     this.arm();
+  }
+
+  // A slot is a prediction only after the native encoder actually seals it.
+  // Record consumption only on a verified foreground slot read (not a lookup
+  // or focus hint). Unused means the prediction window closed without that
+  // observed benefit; it doesn't assert the underlying bytes were deleted.
+  private predictionLimit(task: Task) {
+    const prediction = task.prediction;
+    if (!prediction) return 0;
+    const excess = Math.max(0, prediction.unusedSlots - prediction.hitSlots);
+    return excess >= 2 ? 0 : excess === 1 ? 1 : 2;
+  }
+
+  private expirePredictions(task: Task, predicate: (event: IdlePredictionEvent) => boolean = () => true) {
+    const prediction = task.prediction;
+    if (!prediction) return;
+    for (const [slot, event] of prediction.pending) if (predicate(event)) {
+      prediction.pending.delete(slot);
+      prediction.unusedSlots++;
+      prediction.unusedFrames += event.frames;
+    }
+  }
+
+  predictionSlot(event: IdlePredictionEvent) {
+    const task = this.task;
+    const prediction = task?.prediction;
+    if (!task || !prediction) return;
+    const scoped = same(task, { root: event.projectRoot, projectId: event.projectId, instanceId: event.openInstanceId }) &&
+      task.revision === event.revision;
+    const previous = prediction.pending.get(event.slot);
+    const exact = previous && previous.key === event.key && previous.digest === event.digest;
+    if (event.kind === 'foreground-read') {
+      if (scoped && exact && previous.shotId === event.shotId && previous.frames === event.frames) {
+        prediction.pending.delete(event.slot);
+        prediction.hitSlots++;
+        prediction.hitFrames += event.frames;
+      }
+      return;
+    }
+    if (previous && !exact) this.expirePredictions(task, row => row.slot === event.slot);
+    if (event.kind === 'predicted-write' && event.shotId && scoped && task.phase === 'rendering' &&
+        task.plan.hints?.focus?.shotId === event.anchorShotId && !prediction.pending.has(event.slot) && prediction.pending.size < this.predictionLimit(task))
+      prediction.pending.set(event.slot, event);
   }
 
   private preserveInterruptedPrefix(task: Task) {
@@ -222,7 +282,8 @@ export class IdleRenderService {
     task.result = undefined;
     try {
       const { root, projectId, instanceId, revision, plan } = task;
-      const work = { root, projectId, instanceId, revision, plan };
+      const predictionLimit = Math.max(0, this.predictionLimit(task) - (task.prediction?.pending.size ?? 0));
+      const work = { root, projectId, instanceId, revision, plan, predictionLimit };
       task.sealedSegments = undefined; // Every new attempt must recheck the slots.
       const evidence = this.scopeEvidence(work, revision);
       if (!evidence || !isDeepStrictEqual(task.evidence, evidence)) task.retainedFrames = undefined;
@@ -286,7 +347,7 @@ export class IdleRenderService {
 /** The private selection must never replace the editor's open export dialog.
  * Reuse the exact same preparation checks and the one foreground renderer. */
 export function idleRenderer(options: ExportPreparationServiceOptions, service: Pick<ExportService, 'renderIdle'>): Render {
-  return async ({ root, projectId, instanceId, revision, plan }, signal, progress) => {
+  return async ({ root, projectId, instanceId, revision, plan, predictionLimit }, signal, progress) => {
     const snapshot = options.getCurrentProjectSnapshot(root);
     const skip = (reason: string): IdleRenderResult => ({ status: 'skipped', reason, totalFrames: 0,
       renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0, elapsedMs: 0 });
@@ -317,7 +378,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
         signal.throwIfAborted();
         const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
           project: deliveryPicture(input.candidate.project, plan.edition) } } : input;
-        return await service.renderIdle(cut, signal, progress, plan.hints);
+        return await service.renderIdle(cut, signal, progress, plan.hints, predictionLimit);
       } finally { await preparation.finalizeCandidateExport(id); }
     } finally {
       signal.removeEventListener('abort', cancel);

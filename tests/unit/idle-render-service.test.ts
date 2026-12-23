@@ -377,3 +377,50 @@ it('disowns both ready and paused raster evidence without resetting the idle pla
   finish();
   await vi.advanceTimersByTimeAsync(1);
 });
+
+it('charges only sealed predicted slots, shrinks after unused windows, and resumes normal idle work after foreground release', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  const anchor = project.shots[0]!.id;
+  const next = '10000000-0000-4000-8000-000000000001';
+  const previous = '10000000-0000-4000-8000-000000000002';
+  const unrelated = '10000000-0000-4000-8000-000000000003';
+  const limits: (number | undefined)[] = [];
+  let end!: () => void;
+  const service = new IdleRenderService(async (work, signal, report) => {
+    limits.push(work.predictionLimit);
+    report(1, 90);
+    await new Promise<void>(resolve => { end = resolve; });
+    signal.throwIfAborted();
+    return ready;
+  }, () => true);
+  const event = (shotId: string, slot: number) => ({ kind: 'predicted-write' as const,
+    projectRoot: target.root, projectId: target.projectId, openInstanceId: target.instanceId, revision: target.revision,
+    anchorShotId: anchor, shotId, fromFrame: 0, slot, frames: 12, digest: 'bytes-' + slot, key: 'key-' + slot,
+  });
+  service.command(target, { ...schedule, hints: { followEditor: true, focus: { shotId: anchor, timeMs: 0 } } });
+  await vi.advanceTimersByTimeAsync(400);
+  service.predictionSlot(event(next, 1));
+  service.predictionSlot(event(previous, 2));
+  service.predictionSlot({ ...event(next, 1), kind: 'foreground-read', openInstanceId: 999 });
+  service.predictionSlot({ ...event(next, 1), kind: 'foreground-read', digest: 'changed' });
+  expect(status(service)).toMatchObject({ prediction: { pendingSlots: 2, hitSlots: 0, unusedSlots: 0 } });
+  // Global cache allocation can overwrite a physical slot even from
+  // an unrelated, shotless compatibility job; it is never a prediction hit.
+  service.predictionSlot({ ...event(next, 1), kind: 'slot-write', shotId: undefined,
+    projectRoot: 'D:/b', key: 'replacement', digest: 'replacement-bytes' });
+  expect(status(service)).toMatchObject({ prediction: { pendingSlots: 1, unusedSlots: 1, limit: 1 } });
+  service.setForeground(target, true);
+  service.command(target, { kind: 'focus', focus: { shotId: unrelated, timeMs: 0 } });
+  expect(status(service)).toMatchObject({ phase: 'waiting', prediction: { limit: 0, pendingSlots: 0, unusedSlots: 2, unusedFrames: 24 } });
+  end();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(limits).toEqual([2]);
+  service.setForeground(target, false);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(limits).toEqual([2, 0]);
+  end();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status(service)).toMatchObject({ phase: 'ready', prediction: { limit: 0, unusedSlots: 2 } });
+  service.stop();
+});

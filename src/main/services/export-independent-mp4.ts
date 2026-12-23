@@ -323,26 +323,38 @@ async function ownedFolder(directory: string): Promise<boolean> {
 /** Background rendering can visit approved scenes first, with the original
  * frame numbers and source times. The muxer always receives timeline order. */
 export function segmentSchedule(plan: Layout[], frames: () => Iterable<ProjectFrameScheduleEntry>, idle: boolean,
-  hints?: IdleShotHints) {
-  if (!idle || (!hints && !plan.some(chunk => chunk.priority))) return { layout: plan, frames };
+  hints?: IdleShotHints, predictionLimit = 0) {
+  if (!idle || (!hints && !plan.some(chunk => chunk.priority))) return { layout: plan, frames, predictions: [] as Layout[] };
   const first = new Map([...new Set(hints?.first)].map((id, index) => [id, index]));
   const later = new Set(hints?.later);
   const focus = hints?.focus;
   const near = focus && [...plan].reverse().find(chunk => chunk.shotId === focus.shotId &&
     (chunk.localStartMs ?? 0) <= focus.timeMs);
+  // Only the first approved, cacheable segment of the immediate next/previous
+  // shot gets a speculative priority. Respect explicit first/later decisions.
+  const shotIds = [...new Set(plan.flatMap(chunk => chunk.shotId ? [chunk.shotId] : []))];
+  const focusIndex = focus ? shotIds.indexOf(focus.shotId) : -1;
+  const adjacent = focusIndex < 0 ? [] : [shotIds[focusIndex + 1], shotIds[focusIndex - 1]];
+  const predictions = adjacent.slice(0, Math.max(0, Math.min(2, predictionLimit))).flatMap(id => {
+    if (!id || first.has(id) || later.has(id)) return [];
+    const chunk = plan.find(row => row.shotId === id && row.priority && row.cacheable !== false);
+    return chunk ? [chunk] : [];
+  });
   const rank = (chunk: Layout) => {
     const id = chunk.shotId;
     if (id && first.has(id)) return first.get(id)!;
-    if (id && later.has(id)) return first.size + 4;
+    if (id && later.has(id)) return first.size + 6;
     if (chunk === near) return first.size;
-    if (chunk.priority) return first.size + 1;
-    if (id && id === focus?.shotId) return first.size + 2;
-    return first.size + 3;
+    const prediction = predictions.indexOf(chunk);
+    if (prediction >= 0) return first.size + 1 + prediction;
+    if (chunk.priority) return first.size + 3;
+    if (id && id === focus?.shotId) return first.size + 4;
+    return first.size + 5;
   };
   const layout = [...plan].sort((a, b) => rank(a) - rank(b));
-  if (layout.every((chunk, index) => chunk === plan[index])) return { layout: plan, frames };
+  if (layout.every((chunk, index) => chunk === plan[index])) return { layout: plan, frames, predictions };
   return {
-    layout,
+    layout, predictions,
     frames: function* () {
       // Bounded by maximumSegments. Keep only frame descriptors, not pixels.
       const timeline = [...frames()];
@@ -422,11 +434,13 @@ function compareSegmentHistory(current: ExportSegmentEvidence, previous: ExportS
   }
 }
 
+export type VerifiedSegmentSlot = { shotId?: string; key: string; digest: string; frames: number; slot: number; fromFrame: number };
 export type RetainedIdleSegment = { shotId?: string; fromFrame: number; endFrameExclusive: number;
   source: 'retained' | 'restored' };
 export async function runIndependentMp4<T>(options: {
   idle?: boolean;
   retainedIdleSegment?: (range: RetainedIdleSegment) => void;
+  verifiedSlot?: (event: VerifiedSegmentSlot, kind: 'written' | 'stale-write' | 'read') => void;
   container?: 'mp4' | 'webm';
   verifiedSegments?: Map<string, SegmentDecoderProof>;
   previousEvidence?: ExportSegmentEvidence;
@@ -604,12 +618,19 @@ export async function runIndependentMp4<T>(options: {
               if (writes > 0 && cache) {
                 const retained = await retainEvidence(evidence, file, cache);
                 evidence.legacyMigration = retained === 'retained-written' ? 'written' : 'write-failed';
-                if (retained === 'retained-written') evidence.retention = retained;
+                if (retained === 'retained-written') {
+                  evidence.retention = retained;
+                  if (cache.verifiedDigest) options.verifiedSlot?.({ shotId: chunk.shotId, key, digest: cache.verifiedDigest,
+                    frames: chunk.count, fromFrame: chunk.from, slot: slotIndex }, 'stale-write');
+                }
               }
             }
             // A same-job repeated range is not a separately sealed durable slot.
-            if (repeatOf === undefined && !signal.aborted && verifyRoute())
+            if (repeatOf === undefined && !signal.aborted && verifyRoute()) {
               options.retainedIdleSegment?.({ ...range, source: 'restored' });
+              if (chunk.shotId && !checked?.legacy && checked?.cache.verifiedDigest)
+                options.verifiedSlot?.({ shotId: chunk.shotId, key, digest: checked.cache.verifiedDigest, frames: chunk.count, fromFrame: chunk.from, slot: slotIndex }, 'read');
+            }
             recoveryRanges.push({ ...range, outcome: 'reused', source: repeatOf === undefined ? 'retained' : 'same-job' });
           } else {
             const reason = repeatOf !== undefined ? 'repeat-link-unavailable' :
@@ -669,9 +690,15 @@ export async function runIndependentMp4<T>(options: {
           if (evidence.retention !== 'not-eligible' && evidence.retention !== 'slot-budget') {
             evidence.retention = await retainEvidence(evidence, file, destination);
             if (destination) remember(proofKey(destination.verifiedDigest, chunk), found);
-            if (evidence.retention === 'retained-written' && !signal.aborted && verifyRoute())
-              options.retainedIdleSegment?.({ shotId: chunk.shotId, fromFrame: chunk.from,
+            if (evidence.retention === 'retained-written') {
+              const current = !signal.aborted && verifyRoute();
+              if (current) options.retainedIdleSegment?.({ shotId: chunk.shotId, fromFrame: chunk.from,
                 endFrameExclusive: chunk.from + chunk.count, source: 'retained' });
+              const match = matches[layout.indexOf(chunk)];
+              if (destination?.verifiedDigest && match && match.slot >= 0)
+                options.verifiedSlot?.({ shotId: chunk.shotId, key: match.key, digest: destination.verifiedDigest,
+                  frames: chunk.count, fromFrame: chunk.from, slot: match.slot }, current ? 'written' : 'stale-write');
+            }
           }
         }).catch(error => { finishFailure = { stage: pendingStage, error }; });
         stream = undefined;

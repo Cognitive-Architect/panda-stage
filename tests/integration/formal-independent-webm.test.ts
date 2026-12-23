@@ -8,7 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
-import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { IdleRenderService } from '../../src/main/services/IdleRenderService';
+import { ExportService, type FrameRenderer, type IdlePredictionEvent } from '../../src/main/services/ExportService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { readSegmentSlots } from '../../src/main/services/export-cache-budget';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -71,7 +72,7 @@ it('retains closed transparent WebM frames across exact retry, tail edit, damage
       width, height, fps, audio: true, transparent: true }, 'webm');
     const manifest = media.map(asset => ({ assetId: asset.assetId, kind: asset.kind, mimeType: asset.mimeType,
       sha256: createHash('sha256').update(asset.bytes!).digest('hex') }));
-    const create = (cache?: string, beforeCapture?: (frame: number, service: ExportService) => Promise<void>) => {
+    const create = (cache?: string, beforeCapture?: (frame: number, service: ExportService) => Promise<void>, prediction?: (event: IdlePredictionEvent) => void) => {
       let loaded: ExportLoadFormalRequest;
       let captures: number[] = [];
       const renderer: FrameRenderer = {
@@ -90,21 +91,23 @@ it('retains closed transparent WebM frames across exact retry, tail edit, damage
         },
         cancelJob: () => true,
       };
-      const service = new ExportService(renderer, fs, adapter, cache ? new ExportVisualIntermediate(cache, 'webm-alpha-proof') : undefined);
-      return { deliver: async (name: string, project: Project, overwriteApproved = false) => {
-        const outputPath = path.join(root, name + '.webm');
+      const service = new ExportService(renderer, fs, adapter, cache ? new ExportVisualIntermediate(cache, 'webm-alpha-proof') : undefined,
+        undefined, undefined, undefined, prediction);
+      return { service, deliver: async (name: string, project: Project, overwriteApproved = false, format: 'mp4' | 'webm' = 'webm') => {
+        const outputPath = path.join(root, name + '.' + format);
         const targetIdentity = overwriteApproved ? await readDeliveryIdentity(outputPath) : null;
         if (overwriteApproved) expect(targetIdentity).not.toBeNull();
         captures = [];
         const input = { media, candidate: {
-          project, projectId: project.id, projectRoot: root, openInstanceId: 1, dirtyAtCapture: false,
+          project, projectId: project.id, projectRoot: root, openInstanceId: 1, revision: 0, dirtyAtCapture: false,
           cameraMode: 'static', mediaManifest: manifest, outputIntent: { targetPath: targetIdentity?.canonicalPath ?? outputPath,
             fileName: path.basename(outputPath), selectionId: randomUUID(), overwriteApproved, targetIdentity },
-          renderSettings: settings,
+          renderSettings: format === 'webm' ? settings : configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+            width, height, fps, audio: false, transparent: false }, 'mp4'),
         } } as unknown as FrozenExportInput;
         const result = await service.startFormalExport(input,
           overwriteApproved ? () => assertFrozenOutputUnchanged(input.candidate) : async () => {}).completion;
-        const decoded = await adapter.readIndependentWebmFrames(outputPath, { width, height, frameCount }, new AbortController().signal);
+        const decoded = format === 'webm' ? await adapter.readIndependentWebmFrames(outputPath, { width, height, frameCount }, new AbortController().signal) : [];
         return { result, outputPath, decoded, captures: [...captures] };
       } };
     };
@@ -234,5 +237,46 @@ it('retains closed transparent WebM frames across exact retry, tail edit, damage
     expect(unsupported.result.deliveryWarnings?.join('；')).toContain('独立片段未通过适用范围');
     expect(unsupported.result.probe).toMatchObject({ frameCount, audioCodecName: 'opus' });
     expect(await readFile(cold.outputPath)).toEqual(oldBytes);
+    // The actual MP4 and transparent WebM allocators share physical cache slots.
+    // Limit this separate cache to two slots, then write two MP4 GOPs and replace
+    // them with WebM. A real native write must retire any pending MP4 prediction.
+    const crossCache = path.join(root, 'cross-format-cache');
+    const target = { root, projectId: initial.id, instanceId: 1, revision: 0 };
+    const anchor = randomUUID();
+    const mp4Writes: IdlePredictionEvent[] = [];
+    const webmEvents: IdlePredictionEvent[] = [];
+    let started!: () => void;
+    let release!: () => void;
+    const entering = new Promise<void>(resolve => { started = resolve; });
+    const idle = new IdleRenderService(async (_work, _signal, progress) => {
+      progress(1, 72);
+      started();
+      await new Promise<void>(resolve => { release = resolve; });
+      return { status: 'partial', totalFrames: 72, renderedFrames: 0, encoderInputFrames: 0, encodedReuseFrames: 0, elapsedMs: 0 };
+    }, () => true);
+    try {
+      const seed = create(crossCache, undefined, event => mp4Writes.push(event));
+      await seed.service.manageExportCache({ kind: 'configure', policy: { profile: 'custom', segmentMiB: 4, memoryMiB: 8 } }, root, initial.id);
+      vi.stubEnv('PANDA_STAGE_EXPORT_INDEPENDENT_MP4', '1');
+      const mp4 = await seed.deliver('mp4-slot-seed', initial, false, 'mp4');
+      expect(mp4.result.exportStats?.route).toBe('segments');
+      const writes = mp4Writes.filter(event => event.kind === 'slot-write');
+      expect(writes).toHaveLength(2);
+      idle.command(target, { kind: 'schedule', scope: { kind: 'project' }, mode: 'full',
+        hints: { followEditor: true, focus: { shotId: anchor, timeMs: 0 } } });
+      await entering;
+      // Prime the policy with the main seam's actual written key, digest and slot.
+      idle.predictionSlot({ ...writes[0]!, shotId: original.id, kind: 'predicted-write', anchorShotId: anchor });
+      expect(idle.command(target, { kind: 'status' })).toMatchObject({ prediction: { pendingSlots: 1, unusedSlots: 0 } });
+      const webm = create(crossCache, undefined, event => { webmEvents.push(event); idle.predictionSlot(event); });
+      await webm.deliver('webm-slot-overwrite', initial);
+      const overwritten = webmEvents.find(event => event.slot === writes[0]!.slot && event.kind === 'slot-write');
+      expect(overwritten).toBeDefined();
+      expect(overwritten!.key).not.toBe(writes[0]!.key);
+      expect(webmEvents.every(event => event.kind === 'slot-write')).toBe(true);
+      expect(idle.command(target, { kind: 'status' })).toMatchObject({ prediction: {
+        pendingSlots: 0, hitSlots: 0, unusedSlots: 1, unusedFrames: writes[0]!.frames,
+      } });
+    } finally { idle.stop(); release?.(); vi.unstubAllEnvs(); }
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 120_000);
