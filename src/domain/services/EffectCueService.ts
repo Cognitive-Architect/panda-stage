@@ -1,6 +1,7 @@
 import { evaluateManualCamera, setShotCameraKey } from '../shot-camera';
 import type { Project, Shot } from '../models';
 import { ProjectSchema } from '../models/project';
+import { assertShotEditable } from '../models/shotFinal';
 import { effectDriverTime, normalizeEffectCues, FootContactEditSchema, type FootContact, type FootContactEdit, type EffectCue, type EffectDriver } from '../models/effectCue';
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
@@ -250,15 +251,20 @@ export interface ResolvedClipSyncPoint {
   outOfTrimRange: boolean;
 }
 
+function clipSourceRange(clip: Pick<Shot['audioClips'][number], 'startMs' | 'endMs' | 'offsetMs'>) {
+  const durationMs = clip.endMs - clip.startMs;
+  return { durationMs, sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + durationMs };
+}
+
 /** Manual in-clip sync point takes priority over automatic first-onset suggestion. */
 export function resolveClipSyncPoint(
   clip: Pick<Shot['audioClips'][number], 'startMs' | 'endMs' | 'offsetMs' | 'syncPointSourceMs'>,
   onsetSuggestion?: { sourceTimeMs: number; shotTimeMs: number; leadingSilenceMs: number },
 ): ResolvedClipSyncPoint | undefined {
-  const clipDuration = clip.endMs - clip.startMs;
+  const { sourceStartMs, sourceEndMs } = clipSourceRange(clip);
   if (clip.syncPointSourceMs !== undefined) {
-    const outOfTrimRange = clip.syncPointSourceMs < clip.offsetMs || clip.syncPointSourceMs > clip.offsetMs + clipDuration;
-    const preRollMs = clip.syncPointSourceMs - clip.offsetMs;
+    const outOfTrimRange = clip.syncPointSourceMs < sourceStartMs || clip.syncPointSourceMs > sourceEndMs;
+    const preRollMs = clip.syncPointSourceMs - sourceStartMs;
     return {
       origin: 'manual',
       sourceTimeMs: clip.syncPointSourceMs,
@@ -283,19 +289,22 @@ export function setAudioClipSyncPoint(
   clipId: string,
   syncPointSourceMs: number | null,
 ): Project {
+  assertShotEditable(project, shotId);
   const shot = findShot(project, shotId);
   const clip = shot.audioClips.find(row => row.id === clipId);
   if (!clip) throw new Error('找不到要设置片内响点的音频片段。');
+  if (clip.role === 'dialogue' || shot.dialogues.some(line => line.audioClipId === clipId)) {
+    throw new Error('仅支持非对白音效设置片内响点。');
+  }
   if (syncPointSourceMs === null) {
     if (clip.syncPointSourceMs === undefined) return project;
     const nextClip = { ...clip };
     delete nextClip.syncPointSourceMs;
     return update(project, { ...shot, audioClips: shot.audioClips.map(row => row.id === clipId ? nextClip : row) });
   }
-  const clipDuration = clip.endMs - clip.startMs;
-  const sourceEndMs = clip.offsetMs + clipDuration;
-  if (!Number.isSafeInteger(syncPointSourceMs) || syncPointSourceMs < clip.offsetMs || syncPointSourceMs > sourceEndMs) {
-    throw new Error(`片内响点须位于当前裁切范围 [${clip.offsetMs}ms, ${sourceEndMs}ms] 内。`);
+  const { sourceStartMs, sourceEndMs } = clipSourceRange(clip);
+  if (!Number.isSafeInteger(syncPointSourceMs) || syncPointSourceMs < sourceStartMs || syncPointSourceMs > sourceEndMs) {
+    throw new Error(`片内响点须位于当前裁切范围 [${sourceStartMs}ms, ${sourceEndMs}ms] 内。`);
   }
   if (clip.syncPointSourceMs === syncPointSourceMs) return project;
   return update(project, {
@@ -321,6 +330,12 @@ export function planAlignAudioClipSyncPointToCue(
   clipId: string,
   options?: { syncPointSourceMs?: number; cueOffsetMs?: number },
 ): AlignAudioClipSyncPointResult {
+  try {
+    assertShotEditable(project, shotId);
+  } catch (error) {
+    return { ok: false, project, impactShotMs: 0, preRollMs: 0, shortfallMs: 0,
+      reason: error instanceof Error ? error.message : '镜头已定稿，无法调整音效响点。' };
+  }
   const shot = findShot(project, shotId);
   const cue = shot.effectCues?.find(row => row.id === cueId);
   const driverTime = cue && effectDriverTime(shot, cue.driver);
@@ -337,21 +352,20 @@ export function planAlignAudioClipSyncPointToCue(
   if (!clip || clip.role === 'dialogue' || shot.dialogues.some(line => line.audioClipId === clipId)) {
     return { ok: false, project, impactShotMs: driverTime, preRollMs: 0, shortfallMs: 0, reason: '仅支持非对白关联音效的片内响点对位。' };
   }
-  const clipDuration = clip.endMs - clip.startMs;
-  const sourceEndMs = clip.offsetMs + clipDuration;
+  const { durationMs: clipDuration, sourceStartMs, sourceEndMs } = clipSourceRange(clip);
   const syncPointSourceMs = options?.syncPointSourceMs ?? clip.syncPointSourceMs;
   if (syncPointSourceMs === undefined || !Number.isSafeInteger(syncPointSourceMs) ||
-      syncPointSourceMs < clip.offsetMs || syncPointSourceMs > sourceEndMs) {
+      syncPointSourceMs < sourceStartMs || syncPointSourceMs > sourceEndMs) {
     return {
       ok: false,
       project,
       impactShotMs: driverTime,
       preRollMs: 0,
       shortfallMs: 0,
-      reason: `片内响点不在当前裁切范围 [${clip.offsetMs}ms, ${sourceEndMs}ms] 内，请重新选点。`,
+      reason: `片内响点不在当前裁切范围 [${sourceStartMs}ms, ${sourceEndMs}ms] 内，请重新选点。`,
     };
   }
-  const preRollMs = syncPointSourceMs - clip.offsetMs;
+  const preRollMs = syncPointSourceMs - sourceStartMs;
   const cueOffsetMs = Math.round(options?.cueOffsetMs ?? 0);
   const targetImpactMs = driverTime + cueOffsetMs;
   const nextStartMs = targetImpactMs - preRollMs;
@@ -490,7 +504,7 @@ export function followEffectCues(previous: Project, edited: Project,
       }), audioClips: shot.audioClips.map(clip => {
         if (!audioIds.has(clip.id)) return clip;
         const oldClip = old.audioClips.find(row => row.id === clip.id);
-        if (oldClip && clip.startMs - oldClip.startMs !== delta && clip.startMs + delta < 0) {
+        if (clip.syncPointSourceMs !== undefined && oldClip && clip.startMs - oldClip.startMs !== delta && clip.startMs + delta < 0) {
           throw new Error(`音效“${clip.name}”片头放不下前奏（差额 ${-(clip.startMs + delta)}ms），保留原版。`);
         }
         return { ...clip, startMs: shift(clip.startMs, oldClip?.startMs), endMs: shift(clip.endMs, oldClip?.endMs) };
