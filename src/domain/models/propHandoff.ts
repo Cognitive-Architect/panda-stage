@@ -34,3 +34,10 @@ export const AuthoredPropCatchSchema = z.strictObject({
   }).optional(),
 });
 export type AuthoredPropCatch = z.infer<typeof AuthoredPropCatchSchema>;
+
+/** Reversible evidence for a locally generated, not cross-cut catch. */
+export const GeneratedPropCatchTimingSchema = AuthoredPropCatchSchema.omit({ propId: true }).extend({
+  flight: AuthoredPropCatchSchema.shape.flight.unwrap().omit({ editorialCut: true }),
+  launch: z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
+  propAssetId: IdSchema, gripPoint: z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
+});

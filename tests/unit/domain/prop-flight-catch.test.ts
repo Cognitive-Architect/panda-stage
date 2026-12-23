@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { evaluateShotAtTime } from '../../../src/domain/evaluate-shot-at-time';
 import { evaluatedLayerWorldMatrix, resolveLayerParentBindingAtTime } from '../../../src/domain/layer-parent-space';
 import { ProjectSchema } from '../../../src/domain/models/project';
+import { separateArtworkOccurrence } from '../../../src/domain/services/EditorialArtworkOccurrenceService';
+import { saveEditorialSequence } from '../../../src/domain/services/EditorialSequenceService';
+import { bindEffectCue, setEffectMarker } from '../../../src/domain/services/EffectCueService';
+import { planEffectCueRetime } from '../../../src/domain/services/EffectCueRetimeService';
 import { planAuthoredPropCatch } from '../../../src/domain/services/PropHandoffService';
 import { DialogueService } from '../../../src/domain/services/DialogueService';
 import { LayerMotionService } from '../../../src/domain/services/LayerMotionService';
@@ -78,4 +82,39 @@ describe('targeted native catch flight', () => {
       .toThrow('对白绑定的位移键');
     expect(JSON.stringify(anchored)).toBe(frozen);
   });
+  it('remaps both catch and giver identity on independent repeated occurrence and replans only the duplicate', () => {
+    const { project, shotId, input } = handoffFixture();
+    const held = new LayerService().setParent(project, shotId, input.propId, input.first.actorId, 0);
+    const catchMs = frameTimeMs(12);
+    const caught = planAuthoredPropCatch(held, shotId, { propId: input.propId, receiverId: input.second.actorId,
+      handId: input.second.handId, markId: input.second.markId, frame: 12, releaseFrame: 16,
+      flight: { startFrame: 6, liftPx: 60, releaseFromActorId: input.first.actorId } }).project;
+    const marked = setEffectMarker(caught, shotId, { name: '接住', timeMs: catchMs });
+    const bound = bindEffectCue(marked.project, shotId, { name: '接住', driver: { kind: 'marker', id: marked.marker.id },
+      layerIds: [input.propId], eventIds: [], audioClipIds: [] }).project;
+    const original = bound.shots.find(row => row.id === shotId)!;
+    const sequenceId = crypto.randomUUID(), secondOccurrenceId = crypto.randomUUID();
+    const repeated = saveEditorialSequence(bound, { id: sequenceId, name: '重复出场', occurrences: [
+      { id: crypto.randomUUID(), shotId, sourceInMs: 0, sourceOutMs: original.durationMs },
+      { id: secondOccurrenceId, shotId, sourceInMs: 0, sourceOutMs: original.durationMs },
+    ] });
+    const separated = separateArtworkOccurrence(repeated, sequenceId, secondOccurrenceId);
+    const copy = separated.shots.find(row => row.id !== shotId)!;
+    const remapped = (id: string) => copy.layers[original.layers.findIndex(row => row.id === id)]!;
+    const copiedProp = remapped(input.propId), copiedReceiver = remapped(input.second.actorId), copiedGiver = remapped(input.first.actorId);
+    expect(copiedProp.contactPasses?.[0]).toMatchObject({ kind: 'catch', shotId: copy.id, layerId: copiedProp.id, catchTiming: {
+      receiverId: copiedReceiver.id, handId: input.second.handId, markId: input.second.markId, flight: { releaseFromActorId: copiedGiver.id },
+    } });
+    expect(copiedReceiver.id).not.toBe(input.second.actorId);
+    expect(copiedGiver.id).not.toBe(input.first.actorId);
+    const planned = planEffectCueRetime(separated, copy.id, copy.effectCues![0]!.id, frameTimeMs(14));
+    expect(planned.receipt.conflicts).toEqual([]);
+    expect(planned.project.shots.find(row => row.id === shotId)).toEqual(original);
+    const changed = planned.project.shots.find(row => row.id === copy.id)!.layers.find(row => row.id === copiedProp.id)!;
+    expect(changed.contactPasses?.[0]?.catchTiming).toMatchObject({ frame: 14, releaseFrame: 18, receiverId: copiedReceiver.id });
+    expect(resolveLayerParentBindingAtTime(changed, frameTimeMs(5)).parentLayerId).toBe(copiedGiver.id);
+    expect(resolveLayerParentBindingAtTime(changed, frameTimeMs(13)).parentLayerId).toBeUndefined();
+    expect(resolveLayerParentBindingAtTime(changed, frameTimeMs(14)).parentLayerId).toBe(copiedReceiver.id);
+  });
+
 });

@@ -674,8 +674,44 @@ export function planAuthoredPropCatch(project: Project, shotId: string, raw: Aut
   assertPropFlightVisible(result.project, shotId, prop.id, startMs, releaseMs, flight.outputFps);
   const staged = flight.editorialCut ? splitPropFlightAtCut(result.project, shotId, prop.id,
     [actor.id, ...(giver ? [giver.id] : [])], flight.editorialCut, flight.startFrame, input.releaseFrame, flight.outputFps) : undefined;
-  return { ...result, generatedFlight: { startFrame: flight.startFrame, liftPx: flight.liftPx, launch, destination },
-    ...(staged && { project: staged.project, split: staged.split }) };
+  const localFlight = { startFrame: flight.startFrame, liftPx: flight.liftPx, speedMode: flight.speedMode,
+    releaseFromActorId: flight.releaseFromActorId, outputFps: flight.outputFps };
+  const recorded = staged ? staged.project : recordGeneratedContactPass(project, result.project, {
+    kind: 'catch', shotId, layerId: prop.id, startMs, endMs: releaseMs,
+    catchTiming: { receiverId: input.receiverId, handId: input.handId, markId: input.markId,
+      frame: input.frame, releaseFrame: input.releaseFrame, flight: localFlight, launch, propAssetId: prop.source.assetId, gripPoint: mark.start },
+  });
+  return { ...result, project: recorded, generatedFlight: { startFrame: flight.startFrame, liftPx: flight.liftPx, launch, destination },
+    ...(staged && { split: staged.split }) };
+}
+
+/** Rebuild only a newly generated local catch from its exact reversible
+ * proof. The launch does not move, and the existing native solver must prove
+ * the new catch and hold against the current performer. */
+export function retimeGeneratedPropCatch(project: Project, shotId: string, propId: string, fromMs: number, toMs: number) {
+  const shot = project.shots.find(row => row.id === shotId);
+  const prop = shot?.layers.find(row => row.id === propId);
+  const pass = prop?.contactPasses?.length === 1 ? prop.contactPasses[0] : undefined;
+  const timing = pass?.catchTiming;
+  const targetFrame = frameIndexForTimeMs(toMs);
+  if (!shot || !prop || !pass || pass.kind !== 'catch' || !timing || pass.shotId !== shotId || pass.layerId !== propId ||
+      pass.handoffLink || pass.handoffSource || frameTimeMs(timing.frame) !== fromMs || frameTimeMs(targetFrame) !== toMs ||
+      frameTimeMs(timing.flight.startFrame) !== pass.startMs || frameTimeMs(timing.releaseFrame) !== pass.endMs)
+    throw new Error('没有与此标记精确对应的本镜头生成接住记录；请重新编排，不移动原键。');
+  const { launch, propAssetId, gripPoint, ...authored } = timing;
+  const currentMark = prop.contactMarks?.find(mark => mark.id === timing.markId && mark.kind === 'grip');
+  if (prop.source.kind !== 'asset' || prop.source.assetId !== propAssetId || !currentMark ||
+      currentMark.start.x !== gripPoint.x || currentMark.start.y !== gripPoint.y)
+    throw new Error('道具素材或握点已经手修；保留原演法。');
+  const cleared = clearGeneratedContactPass(project, pass);
+  const clearedShot = cleared.shots.find(row => row.id === shotId)!;
+  const clearedProp = clearedShot.layers.find(row => row.id === propId)!;
+  const currentLaunch = pivot(visible(pose(cleared, clearedShot, pass.startMs), clearedProp));
+  if (Math.hypot(currentLaunch.x - launch.x, currentLaunch.y - launch.y) > 1e-5)
+    throw new Error('脱手起点已经手修或变化；保留原演法。');
+  const next = planAuthoredPropCatch(cleared, shotId, { ...authored, propId, frame: targetFrame,
+    releaseFrame: timing.releaseFrame + targetFrame - timing.frame });
+  return next;
 }
 
 /** Verify the actual output-grid samples and the native authored poses. */
