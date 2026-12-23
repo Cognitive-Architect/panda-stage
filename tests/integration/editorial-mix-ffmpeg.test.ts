@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { clipObservationPcmPrefix } from '../../src/shared/wave-audio-metadata';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 const run = promisify(execFile);
 
@@ -101,5 +102,38 @@ it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('renders one identical real 
     const original = await render(input.sourceSequenceId);
     expect(original.byteLength).toBeGreaterThan(80_000);
     for (const version of cut.sequenceIds) expect(await render(version)).toEqual(original);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}, 30_000);
+
+
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('cuts one actual mixed waveform at the exact common frame/sample boundaries', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-shared-wave-'));
+  try {
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg';
+    const adapter = new FFmpegAdapter({ ffmpegPath: executable, ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+    const source = path.join(directory, 'source.wav'), full = path.join(directory, 'full.wav');
+    await run(executable, ['-v', 'error', '-f', 'lavfi', '-i', 'aevalsrc=sin(2*PI*(180*t+90*t*t)):s=48000:d=2', source]);
+    const assetId = randomUUID();
+    await adapter.renderObservationSoundtrack(buildFormalExportAudioMixPlan(1000, [
+      { clipId: randomUUID(), assetId, role: 'bgm', sourcePath: source, startMs: 550, endMs: 1000, offsetMs: 0, volume: .5 },
+      { clipId: randomUUID(), assetId, role: 'sfx', sourcePath: source, startMs: 650, endMs: 800, offsetMs: 100, volume: .4 },
+    ]), full, new AbortController().signal);
+    const decode = async (file: string) => (await run(executable, ['-v', 'error', '-i', file, '-map', '0:a:0', '-f', 's16le', '-'],
+      { encoding: 'buffer', maxBuffer: 1_000_000 })).stdout;
+    const frozen = await readFile(full);
+    const complete = await decode(full);
+    expect(complete.length).toBe(48000 * 2);
+    for (const count of [12,18]) {
+      const candidate = path.join(directory, count + '.wav');
+      await writeFile(candidate, clipObservationPcmPrefix(frozen, count, 24, 24));
+      const prefix = await decode(candidate);
+      expect(prefix.length).toBe(count * 2000 * 2);
+      expect(prefix).toEqual(complete.subarray(0,prefix.length));
+      expect(prefix.subarray(0,24000 * 2).every(value => value === 0)).toBe(true);
+      if (count === 18) expect(prefix.subarray(26400 * 2).some(value => value !== 0)).toBe(true);
+    }
+    expect(() => clipObservationPcmPrefix(frozen, 12, 24, 25)).toThrow();
+    expect(() => clipObservationPcmPrefix(frozen.subarray(0,-1), 12, 24, 24)).toThrow();
+    expect(() => clipObservationPcmPrefix(frozen, 12, 29, 24)).toThrow();
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 30_000);

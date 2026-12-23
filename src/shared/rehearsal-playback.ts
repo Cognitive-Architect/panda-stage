@@ -5,6 +5,7 @@ import { ExportObservationRegionSchema, MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REH
 const RehearsalPlaybackTailSchema = z.strictObject({
   afterFrame: z.int().nonnegative(),
   more: z.literal(true).optional(),
+  progressiveAudio: z.literal(true).optional(),
   lanes: z.array(z.strictObject({
     frames: z.array(z.strictObject({
       frameIndex: z.int().nonnegative(),

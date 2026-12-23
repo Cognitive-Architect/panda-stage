@@ -16,6 +16,7 @@ import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-she
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import type { RehearsalPlaybackTail } from '../../src/shared/rehearsal-playback';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
@@ -130,10 +131,12 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   let collidePlayback = false;
   let dropPriorityFrame = false;
   let dropDefaultLaneOpeningAudio = false;
+  let soundtrackRenders = 0;
   let defaultOpeningAudioPath: string | undefined;
   const observation = createDesktopFrameObservationJobs({
     getActiveJobId: service.getActiveJobId.bind(service), getJob: service.getJob.bind(service), cancelJob: service.cancelJob.bind(service),
     renderObservationSoundtrack: async (...args) => {
+      soundtrackRenders++;
       const outPath = args[1];
       const result = await service.renderObservationSoundtrack(...args);
       if (dropDefaultLaneOpeningAudio) {
@@ -512,6 +515,59 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     } })).rejects.toThrow('This jobId belongs to another command.');
     expect(observation.has(collidedJobId)).toBe(false);
     reserveExportOnObserve = reservedExportId = undefined;
+    if (testAudio) {
+      // An actual frozen FFmpeg mix feeds all cumulative playable WAVs. Each
+      // comparison round waits for the three-lane intersection, not just A.
+      const progressive = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 3),
+        continuous: { startFrame: 20, endFrame: 43, previewInitialPlayback: true } };
+      const start = renderedTimes.length;
+      const mixStart = soundtrackRenders;
+      let page: string | undefined;
+      let finalTail: Promise<RehearsalPlaybackTail | null> | undefined;
+      const middles: RehearsalPlaybackTail[] = [];
+      onRenderedTime = async () => {
+        if (renderedTimes.length === start + 37) {
+          const result = observation.controls(progressive.jobId, root, session, revision, 'open');
+          if (!result.ok) throw new Error(result.message);
+          page = result.data.playbackPath as string;
+          finalTail = observation.playbackTail(progressive.jobId, root, session, revision, page)?.(middle => middles.push(middle));
+        }
+        if (renderedTimes.length === start + 55) {
+          expect(middles[0]).toMatchObject({ afterFrame: 31, more: true, progressiveAudio: true });
+          expect(middles[0]!.lanes.every(lane => lane.audioSrc && lane.frames.length === 6)).toBe(true);
+          const status = observation.inspect({ name: 'job.status', jobId: progressive.jobId });
+          expect(status).toMatchObject({ ok: true, data: { status: 'running', playbackAvailable: false } });
+        }
+      };
+      await run('rehearsal', { session, action: progressive });
+      await observation.whenSettled(progressive.jobId);
+      onRenderedTime = undefined;
+      expect(renderedTimes.length - start).toBe(72);
+      expect(soundtrackRenders - mixStart).toBe(3);
+      expect(middles).toHaveLength(1);
+      const final = await finalTail;
+      expect(final).toMatchObject({ afterFrame: 37, progressiveAudio: true });
+      expect(final!.lanes.map(lane => lane.frames.map(frame => frame.frameIndex))).toEqual(
+        Array.from({ length: 3 }, () => [38, 39, 40, 41, 42, 43]));
+      const html = await readFile(page!, 'utf8');
+      const initialSources = [...html.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match => match[1]!);
+      expect(initialSources).toHaveLength(3);
+      const readPcm = async (relative: string, count: number) => {
+        const bytes = await readFile(path.resolve(path.dirname(page!), decodeURIComponent(relative)));
+        const wave = readWaveMetadata(bytes)!;
+        expect(wave.sampleRate).toBe(48000);
+        expect(wave.dataBytes / wave.blockAlign).toBe(count * 2000);
+        return bytes.subarray(wave.dataOffset!, wave.dataOffset! + wave.dataBytes);
+      };
+      for (let i = 0; i < 3; i++) {
+        const opening = await readPcm(initialSources[i]!, 12);
+        const middle = await readPcm(middles[0]!.lanes[i]!.audioSrc!, 18);
+        const full = await readPcm(final!.lanes[i]!.audioSrc!, 24);
+        expect(opening).toEqual(middle.subarray(0, opening.length));
+        expect(middle).toEqual(full.subarray(0, middle.length));
+      }
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+    }
     const workBeforePriority = renderedTimes.length;
     const prioritized = { ...continuousAction, jobId: randomUUID(), candidateIds: continuousCandidates.slice(0, 4),
       continuous: { startFrame: 20, endFrame: 34, priorityFrames: [27], previewInitialPlayback: true } };

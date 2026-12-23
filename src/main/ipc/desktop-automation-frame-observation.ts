@@ -8,6 +8,7 @@ import { localFontSession } from '../services/export-visual-inputs';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
 import { editorialCaptionReuseKey, editorialShotPoseProof, flatMotionProof, flatShotProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
+import { clipObservationPcmPrefix } from '../../shared/wave-audio-metadata';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
@@ -379,10 +380,11 @@ type Batch = {
   prefixPlayback?: { owner: Job; path: string; frames: number[]; soundtracks: Soundtrack[]; silentPath?: string;
     candidates: Parameters<typeof comparisonHtml>[2]; variants: Map<string, string> };
   intermediatePlayback?: Promise<number>;
+  progressiveAudio?: true;
   referenceFiles?: { owner: Job; files: Set<string> };
   reference?: { real: { frame: number; sourceTimeMs: number }[]; aligned: { frame: number; sourceTimeMs: number; deltaMs: number }[] };
   continuousRows?: Map<string, { characterId?: string; contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
-    borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack;
+    borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack; intermediateSoundtrack?: Soundtrack;
     editorialPosition?: ReturnType<typeof editorialReviewPosition>;
     audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
   soundtrackCancellation?: AbortController;
@@ -919,9 +921,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         });
         const reusedFrameCount = batch.cutFrameKeys && [...available.entries()].filter(([index, { job }]) =>
           continuous.peerFrames?.get(index)?.job === job || continuous.borrowedFrames?.get(index) === job).length;
-        const audioPath = !missing.length && continuous.soundtrack &&
+        const sharedReady = !batch.progressiveAudio || batch.assessment.every(item =>
+          retained.get(item.id)?.size === batch.continuousFrames!.length);
+        const audioPath = sharedReady && !missing.length && continuous.soundtrack &&
           verifiedFrameReader(continuous.soundtrack.owner)(continuous.soundtrack.path);
-        const audioError = continuous.audioError ?? (continuous.soundtrack && !audioPath
+        const audioError = continuous.audioError ?? (continuous.soundtrack && !audioPath && (sharedReady || batch.status !== 'running')
           ? missing.length ? '本版画格不齐，完整同期声不可试听。' : '本版同期声已失效，只能静音查看。'
           : undefined);
         const followFallbackFrames = batch.methodTrial && batch.status !== 'running'
@@ -1750,7 +1754,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const priority = new Set(batch.priorityFrames?.map(frame => sampleTime(frame, frozenBaseline.project.fps)));
       const prefixTimes = action.continuous?.previewInitialPlayback && !batch.alignment && !batch.audit &&
         common && common.length > MAX_OBSERVATION_SAMPLES ? new Set(common.slice(0, MAX_OBSERVATION_SAMPLES)) : undefined;
-      // Split one silent remainder into two common rounds, keeping the same
+      // Split the remainder into two possible common rounds, keeping the same
       // captures and pixel budget. Following crops need later frame evidence.
       const intermediateCount = prefixTimes && !action.continuous?.follow &&
         common!.length > MAX_OBSERVATION_SAMPLES + 1
@@ -1760,6 +1764,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (intermediateCount) batch.intermediatePlayback = new Promise(resolve => { signalIntermediate = resolve; });
       let useIntermediate = false;
       const silentLanes = new Set<string>();
+      const progressiveLanes = new Set<string>();
+      let intermediateAudioFailed = false;
+      const fps = frozenBaseline.project.fps;
+      const progressiveEligible = intermediateCount > 0 && !acrossShots &&
+        [MAX_OBSERVATION_SAMPLES, intermediateCount, frameIndexes!.length].every(count =>
+          Number.isSafeInteger(count * 48000 / fps) &&
+          frameTimeMs(frameIndexes![0]! + count, fps) - common![0]! === count * 1000 / fps);
+
       const rows = (stage: 'priority' | 'prefix' | 'intermediate' | 'remainder') =>
         variants.map((variant, index) => ({ variant, index, stage }));
       const schedule = [
@@ -2153,13 +2165,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   }
                 }
               } catch { /* Full playback is unaffected. */ }
-              useIntermediate = Boolean(batch.prefixPlayback) && silentLanes.size === variants.length;
+              if (progressiveEligible && progressiveLanes.size > 0 && variants.every(variant => silentLanes.has(variant.id) || progressiveLanes.has(variant.id))) batch.progressiveAudio = true;
+              useIntermediate = Boolean(batch.prefixPlayback) && (silentLanes.size === variants.length || batch.progressiveAudio === true);
               if (!useIntermediate) signalIntermediate?.(0);
             }
             continue;
           }
           if (entry.stage === 'publish-intermediate') {
-            if (useIntermediate) signalIntermediate?.(intermediateCount);
+            if (useIntermediate) signalIntermediate?.(intermediateAudioFailed ? 0 : intermediateCount);
             continue;
           }
           const { variant, index, stage } = entry;
@@ -2257,7 +2270,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
               }
-              if (priorityOnly || stage === 'intermediate') continue;
+              if (priorityOnly) continue;
+              if (stage === 'intermediate') {
+                if (batch.progressiveAudio && progressiveLanes.has(variant.id)) {
+                  try {
+                    const mix = continuousSoundtrack(preview, target, times[0]!, frameIndexes![intermediateCount - 1]!);
+                    if (mix) continuous.intermediateSoundtrack = await sliceSoundtrack(continuous.soundtrack!, intermediateCount, fps);
+                  } catch { intermediateAudioFailed = true; }
+                }
+                continue;
+              }
               const follow = action.continuous?.follow;
               if (follow) {
                 const manual = new Map(follow.tracks?.find(track => track.candidateId === variant.id)?.frames.map(frame => [frame.frameIndex, frame.points]));
@@ -2280,7 +2302,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   const mix = audible
                     ? selectExportAudioGroups(audible.audition, audible.range).some(group => group.clips.length) ? audible : undefined
                     : continuousSoundtrack(preview, target, times[0]!, audibleFrames.at(-1)!);
-                  if (!mix) continue;
+                  if (!mix && !(initial && progressiveEligible)) continue;
                   const retained = retainedContinuousFrames(batch, variant.id);
                   if (audibleFrames.some(frame => !retained.has(frame))) {
                     const message = '本版画格不齐，完整同期声不可试听。';
@@ -2288,6 +2310,22 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                     else continuous.audioError = message;
                     continue;
                   }
+                  if (initial && progressiveEligible && frameTimeMs(frameIndexes!.at(-1)! + 1, fps) <= target.durationMs && !silentLanes.has(variant.id)) {
+                    try {
+                      const full = continuousSoundtrack(preview, target, times[0]!, frameIndexes!.at(-1)!);
+                      if (full) {
+                        const file = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, full, batch, false, variant.id);
+                        if (!file) throw new Error('No frozen full waveform.');
+                        continuous.soundtrack = { owner, path: file };
+                        // Validate even a silent opening against the same frozen byte source.
+                        const prefix = await sliceSoundtrack(continuous.soundtrack, MAX_OBSERVATION_SAMPLES, fps, frameIndexes!.length);
+                        if (mix) continuous.prefixSoundtrack = prefix;
+                        progressiveLanes.add(variant.id);
+                        continue;
+                      }
+                    } catch { /* Unsupported waveform; use the existing opening/full route. */ }
+                  }
+                  if (!mix) continue;
                   const soundtrack = await prepareContinuousSoundtrack(owner, frozenBaseline, preview, mix, batch, initial, variant.id);
                   if (soundtrack) {
                     if (initial) continuous.prefixSoundtrack = { owner, path: soundtrack };
@@ -2501,6 +2539,24 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           candidates.map(candidate => ({ ...candidate, audioPath: undefined, audioError: '开头同期声失效，当前为静音预览。' })),
           register, currentBatch.id + '-start-muted', undefined, { ...prefix, muted: true });
       }
+    }
+
+    async function sliceSoundtrack(sound: Soundtrack, count: number, fps: number, fullCount?: number): Promise<Soundtrack> {
+      const { owner, path: source } = sound;
+      const original = owner.owned?.files.get(source);
+      if (!original || original.size > 32n * 1024n * 1024n || !verifiedFrameReader(owner)(source))
+        throw new Error('Observation waveform was unavailable.');
+      const bytes = await readCapturedFrame(owner, source, batch, { offset: 0, length: Number(original.size) });
+      if (!bytes) throw new Error('Observation waveform changed.');
+      const prefix = clipObservationPcmPrefix(bytes, count, fps, fullCount);
+      const file = path.join(owner.owned!.directory, 'soundtrack-prefix-' + randomUUID() + '.wav');
+      const output = await open(file, 'wx');
+      try {
+        await output.writeFile(prefix);
+        owner.owned!.files.set(file, await output.stat({ bigint: true }));
+      } finally { await output.close(); }
+      if (!verifiedFrameReader(owner)(file)) throw new Error('Observation prefix changed.');
+      return { owner, path: file };
     }
 
     function continuousSoundtrack(project: Project, target: Shot, startTimeMs: number, endFrame: number) {
@@ -2964,8 +3020,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           if (needed.slice(0, to).some(frameIndex => !retained.has(frameIndex))) return null;
           const lane = batch.continuousRows!.get(item.id)!;
           const muted = silent || lostMask?.[lanes.length] === '1';
-          const sound = !muted && !more && lane.soundtrack;
+          const sound = !muted && (more ? lane.intermediateSoundtrack : lane.soundtrack);
           const audio = sound && verifiedFrameReader(sound.owner)(sound.path);
+          if (more && sound && !audio) return null;
+          if (more && batch.progressiveAudio && lane.soundtrack && !verifiedFrameReader(lane.soundtrack.owner)(lane.soundtrack.path)) return null;
           lanes.push({
             frames: frameNumbers.map((frameIndex, index) => ({
               frameIndex, src: relativePlaybackSource(directory, retained.get(frameIndex)!.frame.path),
@@ -2975,7 +3033,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             audioError: lane.audioError ?? (sound && !audio ? '补齐画格的同期声已失效；只能静音查看这版。' : undefined),
           });
         }
-        return { afterFrame: needed[from - 1]!, lanes, ...(more && { more }) };
+        return { afterFrame: needed[from - 1]!, lanes, ...(more && { more }), ...(batch.progressiveAudio && { progressiveAudio: true }) };
       };
       return async publishIntermediate => {
         let from = prefix.frames.length;
