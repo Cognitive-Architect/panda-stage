@@ -8,7 +8,7 @@ import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '..
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
 import { planEditorialCueRetime, planEditorialCueRetimeBatch } from '../../domain/services/EditorialCueRetimeService';
-import { inspectPropPickupContinuity, planPropPickupComparison } from '../../domain/services/PropPickupContinuityService';
+import { adoptPropPickup, inspectPropPickupContinuity, planPropPickupComparison, planShorterPropPickup, shortenPropPickup, withdrawPropPickup } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { applyEditorialTransitionChoice, planEditorialTransitionChoice } from '../../domain/services/EditorialTransitionChoiceService';
@@ -1160,8 +1160,20 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       if (action.kind === 'pickup.inspect') return outcome(current.revision, inspectPropPickupContinuity(project, action.input));
-      if (action.kind === 'pickup.compare') {
-        const plan = planPropPickupComparison(project, action.input);
+      if (action.kind === 'pickup.apply' || action.kind === 'pickup.shorten') {
+        const result = action.kind === 'pickup.apply' ? adoptPropPickup(project, action.input, action.expectedPlanDigest) :
+          shortenPropPickup(project, action.sequenceId, action.occurrenceId, action.takeId, action.pickupFrame, action.expectedPlanDigest);
+        editorProjectStore.editProject(() => result.project, action.kind === 'pickup.apply' ? '采纳本次出镜的拾取' : '缩短本次出镜的拾取');
+        return outcome(current.revision, { ...result.receipt, selected: result.selected });
+      }
+      if (action.kind === 'pickup.withdraw') {
+        const original = withdrawPropPickup(project, action.sequenceId, action.occurrenceId, action.takeId);
+        editorProjectStore.editProject(() => original, '撤回本次出镜的拾取');
+        return outcome(current.revision, { status: 'pickup-withdrawn' });
+      }
+      if (action.kind === 'pickup.compare' || action.kind === 'pickup.shorten-plan') {
+        const plan = action.kind === 'pickup.compare' ? planPropPickupComparison(project, action.input) :
+          planShorterPropPickup(project, action.sequenceId, action.occurrenceId, action.takeId, action.pickupFrame);
         if (!('candidate' in plan) || !plan.candidate) return outcome(current.revision, plan.receipt);
         const view = action.preview === 'proposal' ? plan.candidate : action.preview === 'original' ? plan.original : undefined;
         return outcome(current.revision, { ...plan.receipt, previewed: !!view &&

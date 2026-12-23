@@ -18,3 +18,12 @@ export const PropPickupComparisonSchema = PropPickupContinuitySchema.extend({
   pickupFrame: z.int().min(3).max(86_400),
 }).refine(input => input.pickupFrame > input.landingFrame, 'The authored pickup must follow the missed landing.');
 export type PropPickupComparison = z.infer<typeof PropPickupComparisonSchema>;
+
+/** Identifies one separately adopted native take; no second motion/history store. */
+export const PropPickupSelectionSchema = z.strictObject({
+  input: PropPickupComparisonSchema,
+  takeId: IdSchema,
+  originalTakeId: IdSchema,
+  takeDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  sourceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});

@@ -5,6 +5,7 @@ import { SceneCutReceiptSchema } from './editorialCameraCut';
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from './editorialPresentation';
 import { EditorialAudioMixSchema } from './editorialAudioMix';
 import { z } from 'zod';
+import { PropPickupSelectionSchema } from './propPickupContinuity';
 import { IdSchema, NameSchema } from './common';
 
 const Time = z.number().int().nonnegative().safe();
@@ -27,6 +28,7 @@ export const EditorialOccurrenceSchema = z.strictObject({
   dialogueOffsetMs: z.number().int().min(-20_000).max(20_000).optional(),
   selectionReason: z.string().trim().min(1).max(240).optional(),
   selectionReasonTakeId: IdSchema.optional(),
+  pickupSelection: PropPickupSelectionSchema.optional(),
   rehearsalDraft: z.strictObject({ draftId: IdSchema, takeId: IdSchema }).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,

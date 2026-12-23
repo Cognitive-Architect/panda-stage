@@ -7,7 +7,7 @@ import type { Layer } from '../models/layer';
 import { ProjectSchema, type Project } from '../models/project';
 import { PropPickupComparisonSchema, type PropPickupComparison, type PropPickupContinuity } from '../models/propPickupContinuity';
 import type { Shot } from '../models/shot';
-import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { resolveDirectCutOutputSamples } from '../selectors/projectTime';
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
@@ -17,6 +17,12 @@ import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { planAuthoredPropTailHold } from './PropHandoffService';
 import { shotTakeOverrides } from './RehearsalChanges';
 import { pointThroughContactMatrix } from './LayerContactMarkService';
+import { saveEditorialSequence } from './EditorialSequenceService';
+import { assertShotEditable } from '../models/shotFinal';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 import { hasVisibleMappedPalm } from './prop-contact-visuals';
 
 type Hand = PropPickupContinuity['incomingHand'];
@@ -66,9 +72,15 @@ export function inspectPropPickupContinuity(project: Project, input: PropPickupC
   const detail = { sequenceId: input.sequenceId, outgoing: { occurrenceId: input.outgoingOccurrenceId, shotId: left.shot.id, layerId: input.outgoingPropId },
     incoming: { occurrenceId: input.incomingOccurrenceId, shotId: right.shot.id, layerId: input.incomingPropId }, cutMs: right.startMs };
   const candidate = (reason: string) => ({ status: 'candidate-only' as const, reason, ...detail });
+  if (left.occurrence?.pickupSelection && left.occurrence.takeId === left.occurrence.pickupSelection.takeId &&
+      left.occurrence.pickupSelection.input.incomingOccurrenceId === input.incomingOccurrenceId) {
+    const selected = left.occurrence.pickupSelection;
+    return { ...detail, status: 'candidate-only' as const, reason: '这次出镜已有独立拾取方案；请从现有方案核对、缩短或撤回。', selected };
+  }
   if (left.rate !== 1 || right.rate !== 1 || left.reverse || right.reverse || left.sourceInMs !== 0 ||
     left.sourceOutMs !== left.shot.durationMs || right.sourceInMs !== 0 || right.transitionMs || left.endMs !== right.startMs ||
-    left.occurrence?.exchange?.gap || right.occurrence?.exchange?.gap || left.occurrence?.takeId || right.occurrence?.takeId || left.occurrence?.rehearsalDraft || right.occurrence?.rehearsalDraft || left.shot.sharedSceneLink || right.shot.sharedSceneLink) {
+    left.occurrence?.exchange?.gap || right.occurrence?.exchange?.gap || left.occurrence?.takeId || right.occurrence?.takeId || left.occurrence?.rehearsalDraft || right.occurrence?.rehearsalDraft ||
+    left.occurrence?.selectionReasonTakeId || left.occurrence?.selectionReason || left.shot.sharedSceneLink || right.shot.sharedSceneLink) {
     return candidate('选段、变速、独立表演版本、共享场景或重叠切点需要逐镜核对。');
   }
   const before = left.shot.layers.find(row => row.id === input.outgoingPropId);
@@ -208,6 +220,9 @@ export function planPropPickupComparison(project: Project, raw: PropPickupCompar
   const span = editorialClock(original).spans.find(row => row.occurrence?.id === proof.outgoing.occurrenceId)!;
   const actor = outgoing.layers.find(row => row.id === input.outgoingHand.actorLayerId);
   const blocked = (reason: string) => ({ receipt: { ...proof, status: 'candidate-only' as const, reason } });
+  const authoredSource = project.genesisScriptSources?.find(row => row.id === input.sourceId);
+  if (effectiveMuseAdaptationMode(authoredSource, outgoing.id) === 'faithful')
+    return blocked('忠实原文模式先保留缺口，不增加未经确认的拾起表演。');
   if (!actor || actor.source.kind !== 'character' || actor.source.characterId !== proof.incomingHeld.characterId ||
       input.outgoingHand.handBoneId !== input.incomingHand.handBoneId) {
     return blocked('请选择前镜同一人物同一真手骨及确切握点；不猜测新的交接。');
@@ -245,8 +260,105 @@ export function planPropPickupComparison(project: Project, raw: PropPickupCompar
     editorialSequences: original.editorialSequences?.map(sequence => sequence.id !== input.sequenceId ? sequence : ({
       ...sequence, occurrences: sequence.occurrences.map(row => row.id !== input.outgoingOccurrenceId ? row : ({ ...row, takeId })),
     })) });
-  return { original, candidate, startTimeMs: span.startMs + proof.evidence.approach[0]!.timeMs,
+  const takeDigest = pickupTakeDigest(set.takes.find(row => row.id === takeId)!.overrides);
+  // Replanning may generate a different temporary UUID but must match the
+  // exact native source, evaluated occurrence, and complete proposed take
+  // that the caller compared. A digest of only override keys is insufficient.
+  const nextSpan = editorialClock(original).spans[span.index + 1]!;
+  const candidateSpan = editorialClock(candidate).spans[span.index]!;
+  const planDigest = pickupTakeDigest({
+    input, projectId: project.id, fps: project.fps, source: authoredSource,
+    sourceShot: outgoing, sourceState: span.shot, sourceOccurrence: span.occurrence,
+    targetState: nextSpan.shot, targetOccurrence: nextSpan.occurrence,
+    sourceStartMs: span.startMs, targetStartMs: nextSpan.startMs,
+    asset: project.assets.find(row => row.id === proof.assetId),
+    dependencies: collectProjectResourceClosure({ ...project, shots: project.shots.map(row =>
+      row.id === outgoing.id ? candidateSpan.shot : row.id === nextSpan.shot.id ? nextSpan.shot : row) },
+      [{ kind: 'whole-shot', id: outgoing.id }, { kind: 'whole-shot', id: nextSpan.shot.id }]),
+    proof, compared, takeDigest, candidateState: candidateSpan.shot,
+  });
+  return { original, candidate, planDigest, startTimeMs: span.startMs + proof.evidence.approach[0]!.timeMs,
     receipt: { ...proof, status: 'pickup-comparison' as const, pickupAtMs: compared.pickupAtMs,
       heldUntilFrame: hold.releaseFrame, maxSampledHoldGapPx: hold.maxHoldGapPx, transientTakeId: takeId,
-      nativeModelOnly: true, applied: false, sourceShotUnchanged: true } };
+      nativeModelOnly: true, applied: false, sourceShotUnchanged: true, planDigest } };
+}
+
+
+function pickupTakeDigest(value: unknown) {
+  return bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson(value))));
+}
+
+/** Exact source baseline for an adopted occurrence's reversible pin.
+ * Ignore the newly retained native take list (other candidates are independent),
+ * but bind all material source and adjacent editorial geometry. */
+function pickupSourceDigest(project: Project, input: PropPickupComparison) {
+  const clock = editorialClock(editorialView(project, input.sequenceId));
+  const left = clock.spans.find(span => span.occurrence?.id === input.outgoingOccurrenceId);
+  const right = left && clock.spans[left.index + 1];
+  if (!left || !right || right.occurrence?.id !== input.incomingOccurrenceId) throw Error('原切镜不再存在。');
+  return pickupTakeDigest({
+    projectId: project.id, fps: project.fps,
+    left, right, source: project.genesisScriptSources?.find(row => row.id === input.sourceId),
+    dependencies: collectProjectResourceClosure({ ...project, shots: project.shots.map(row =>
+      row.id === left.shot.id ? left.shot : row.id === right.shot.id ? right.shot : row) },
+      [{ kind: 'whole-shot', id: left.shot.id }, { kind: 'whole-shot', id: right.shot.id }]),
+  });
+}
+
+/** Adopt only a reviewed native occurrence-local take, never the source shot. */
+export function adoptPropPickup(project: Project, input: PropPickupComparison, expectedPlanDigest: string) {
+  const plan = planPropPickupComparison(project, input);
+  if (!('candidate' in plan) || !plan.candidate || plan.planDigest !== expectedPlanDigest) throw Error('拾取候选已变化或未通过核对，请重新比较。');
+  const sequence = editorialSequence(project, input.sequenceId)!;
+  const occurrence = sequence.occurrences.find(row => row.id === input.outgoingOccurrenceId)!;
+  const set = plan.candidate.shotTakes!.find(row => row.shotId === occurrence.shotId)!;
+  const take = set.takes.find(row => row.id === plan.receipt.transientTakeId)!;
+  const selected = { input, takeId: take.id, originalTakeId: set.activeId, takeDigest: pickupTakeDigest(take.overrides), sourceDigest: pickupSourceDigest(project, input) };
+  const shotTakes = plan.candidate.shotTakes!.map(row => row !== set ? row : { ...row, takes: row.takes.map(item => item.id !== take.id ? item : { ...item, name: `拾取 F${input.pickupFrame} · ${take.id}` }) });
+  const candidate = saveEditorialSequence({ ...project, shotTakes }, { ...sequence,
+    occurrences: sequence.occurrences.map(row => row.id !== occurrence.id ? row : { ...row, takeId: take.id, pickupSelection: selected }) });
+  return { project: candidate, selected, receipt: { ...plan.receipt, applied: true, status: 'pickup-adopted' as const } };
+}
+
+/** Return to the exact source used for the comparison. Keep the take itself
+ * as a native saved alternative; never delete a later manual edit or peer pin. */
+function originalForPickupEdit(project: Project, sequenceId: string, occurrenceId: string, expectedTakeId: string) {
+  const sequence = editorialSequence(project, sequenceId);
+  const occurrence = sequence?.occurrences.find(row => row.id === occurrenceId);
+  const selected = occurrence?.pickupSelection;
+  if (!sequence || !occurrence || !selected || selected.takeId !== expectedTakeId || occurrence.takeId !== selected.takeId ||
+      selected.input.sequenceId !== sequenceId || selected.input.outgoingOccurrenceId !== occurrenceId) throw Error('没有这次出镜的独立拾取记录。');
+  if (occurrence.selectionReasonTakeId || occurrence.selectionReason || occurrence.rehearsalDraft)
+    throw Error('这次出镜后来附有独立版本认可或排练记录；保留原记录，不自动改绑。');
+  assertShotEditable(project, occurrence.shotId);
+  const set = project.shotTakes?.find(row => row.shotId === occurrence.shotId);
+  const take = set?.takes.find(row => row.id === selected.takeId);
+  if (!take || set?.activeId !== selected.originalTakeId || pickupTakeDigest(take.overrides) !== selected.takeDigest)
+    throw Error('源方案或拾取方案后来已有编辑；保留现状，请重新比较。');
+  const incoming = sequence.occurrences[sequence.occurrences.indexOf(occurrence) + 1];
+  if (!incoming || incoming.id !== selected.input.incomingOccurrenceId || incoming.transitionIn?.preserveTiming)
+    throw Error('原切点已变化或锁定；保留现有方案。');
+  assertShotEditable(project, incoming.shotId);
+  const original = saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row => row.id !== occurrenceId ? row :
+    { ...row, takeId: undefined, pickupSelection: undefined }) });
+  if (pickupSourceDigest(original, selected.input) !== selected.sourceDigest)
+    throw Error('原镜或相邻出镜的内容、范围、速度或切点后来已修改；保留现有拾取供重新比较。');
+  return { original, selected };
+}
+
+/** Shorten only the inserted hold at another confirmed, later contact frame.
+ * Actor movement remains authored. If there is no later real grip, no edit. */
+export function planShorterPropPickup(project: Project, sequenceId: string, occurrenceId: string, expectedTakeId: string, pickupFrame: number) {
+  const { original, selected } = originalForPickupEdit(project, sequenceId, occurrenceId, expectedTakeId);
+  if (pickupFrame <= selected.input.pickupFrame) throw Error('缩短拾取持有须选择更晚的实际握持帧。');
+  const input = { ...selected.input, pickupFrame };
+  const plan = planPropPickupComparison(original, input);
+  return plan.candidate ? { ...plan, original: editorialView(project, sequenceId), input, base: original } : { ...plan, input, base: original };
+}
+export function shortenPropPickup(project: Project, sequenceId: string, occurrenceId: string, expectedTakeId: string, pickupFrame: number, expectedPlanDigest: string) {
+  const plan = planShorterPropPickup(project, sequenceId, occurrenceId, expectedTakeId, pickupFrame);
+  return adoptPropPickup(plan.base, plan.input, expectedPlanDigest);
+}
+export function withdrawPropPickup(project: Project, sequenceId: string, occurrenceId: string, expectedTakeId: string) {
+  return originalForPickupEdit(project, sequenceId, occurrenceId, expectedTakeId).original;
 }
