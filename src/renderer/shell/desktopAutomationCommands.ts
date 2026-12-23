@@ -9,7 +9,7 @@ import { applyScriptLineRevision, planScriptLineRevision } from '../../domain/sc
 import { describeScriptLineVoiceRevision, planScriptLineVoiceRevision } from '../../domain/scene/scriptLineVoiceRevision';
 import { applyEnsembleRhythm, planEnsembleRhythm } from '../../domain/actions/ensemble-rhythm';
 import { assertEditorialVoicePreserved, crosscutVoiceTrimImpact } from '../../domain/services/EditorialVoiceGuard';
-import { planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
+import { editorialCueRetimeAlternativeDigest, planEditorialCueRetime, planEditorialCueRetimeBatch, withdrawEditorialCueRetime } from '../../domain/services/EditorialCueRetimeService';
 import { adoptPropPickup, inspectPropPickupContinuity, planPropPickupComparison, planShorterPropPickup, shortenPropPickup, withdrawPropPickup } from '../../domain/services/PropPickupContinuityService';
 import { inspectDialogueAlignment } from './desktopAutomationDialogueAlignment';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
@@ -1816,19 +1816,32 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'editorial.cue-retime-batch.plan' || command.name === 'editorial.cue-retime-batch.apply') {
       const plan = planEditorialCueRetimeBatch(current.project, command.input);
       const ready = plan.receipt.status === 'ready';
-      if (command.name === 'editorial.cue-retime-batch.apply' && ready)
-        editorProjectStore.editProject(() => plan.project, '一次采纳整段接点改时');
       const mode = command.name === 'editorial.cue-retime-batch.plan' ? command.preview : undefined;
-      const view = mode && (mode === 'original' || ready) ? editorialView(mode === 'original' ? current.project : plan.project, command.input.sequenceId) : undefined;
+      const acceptance = command.name === 'editorial.cue-retime-batch.apply' ? command.acceptAlternativeDigest : undefined;
+      const alternative = plan.alternative;
+      const alternativeDigest = alternative && editorialCueRetimeAlternativeDigest(current.revision, alternative.receipt.digest, command.session);
+      if (acceptance && alternativeDigest !== acceptance)
+        throw Error('带声备选已变化或不可用，重新核对后再采纳。');
+      if (command.name === 'editorial.cue-retime-batch.apply') {
+        if (acceptance && alternative)
+          editorProjectStore.editProject(() => alternative.project, '一次采纳带声折中演法');
+        else if (ready) editorProjectStore.editProject(() => plan.project, '一次采纳整段接点改时');
+      }
+      const chosen = mode === 'original' ? current.project : mode === 'candidate' && ready ? plan.project :
+        mode === 'alternative' ? alternative?.project : undefined;
+      const view = chosen && editorialView(chosen, command.input.sequenceId);
       const first = view && editorialClock(view).spans[0];
+      const steps = mode === 'alternative' ? alternative?.receipt.steps : plan.receipt.status === 'ready' ? plan.receipt.steps : undefined;
       const previewed = !!first && !!view && previewDraft(view, first.shot.id, 'project',
-        plan.receipt.status === 'ready' ? { width: view.width, height: view.height, fit: 'contain',
-          startTimeMs: Math.max(0, Math.min(...plan.receipt.steps.flatMap(step => [step.fromFrame, step.toFrame]))
+        steps?.length ? { width: view.width, height: view.height, fit: 'contain',
+          startTimeMs: Math.max(0, Math.min(...steps.flatMap(step => [step.fromFrame, step.toFrame]))
             * 1000 / plan.receipt.fps - 600) } : undefined);
       // Planned Take IDs are transient; only adopted receipts identify saved Takes.
       const receipt = plan.receipt.status === 'ready' && command.name === 'editorial.cue-retime-batch.plan'
         ? { ...plan.receipt, takes: undefined } : plan.receipt;
-      return outcome(current.revision, { ...receipt, wouldChange: ready, ...(mode ? { previewed: previewed ? mode : false } : {}) });
+      return outcome(current.revision, { ...receipt, wouldChange: ready || Boolean(acceptance),
+        ...(alternative && { alternative: { ...alternative.receipt, digest: alternativeDigest, takes: acceptance ? alternative.receipt.takes : undefined },
+          ...(acceptance && { alternativeApplied: true }) }), ...(mode ? { previewed: previewed ? mode : false } : {}) });
     }
     if (command.name === 'editorial.cue-retime.withdraw') {
       editorProjectStore.editProject(project => withdrawEditorialCueRetime(project, command.sequenceId, command.occurrenceId, command.takeId), '撤回本次出镜改时');

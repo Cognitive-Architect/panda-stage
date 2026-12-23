@@ -4,7 +4,7 @@ import { characterBoneProtectedPartIds, IDENTITY_CHARACTER_BONE_MATRIX } from '.
 import { resolveCharacterPartAttachmentAtTime, resolveCharacterPartInstanceBaseSource } from '../character-part-instance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { evaluateLayerPreTrackState, evaluatePreparedShotAtTime } from '../evaluate-shot-at-time';
-import { effectDriverTime, type EffectRetimeAudioPolicy } from '../models/effectCue';
+import { effectDriverTime, type EffectCue, type EffectRetimeAudioPolicy } from '../models/effectCue';
 import type { Layer } from '../models/layer';
 import type { TimelineEvent } from '../models/timeline-event';
 import { ProjectSchema, type Project } from '../models/project';
@@ -14,6 +14,7 @@ import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../selectors/l
 import { assertShotEditable } from '../models/shotFinal';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 import { editorialClock, editorialSequence, editorialView, type EditorialSpan } from '../selectors/editorialClock';
+import { selectExportAudioGroups } from '../selectors/editorialMix';
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { planEffectCueRetime } from './EffectCueRetimeService';
@@ -438,8 +439,7 @@ function retimeSweeps(project: Project, span: EditorialSpan, after: EditorialSpa
 }
 
 /** Rehearse explicit native moves in order, publish exactly one complete candidate, or keep the original. */
-export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueRetimeBatch) {
-  const input = EditorialCueRetimeBatchSchema.parse(raw);
+function planEditorialCueRetimeBatchAttempt(project: Project, input: EditorialCueRetimeBatch) {
   const view = editorialView(project, input.sequenceId);
   const durationMs = editorialClock(view).durationMs;
   const totalFrames = exportFrameIndexAtOrAfter(durationMs, project.fps);
@@ -507,4 +507,104 @@ export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueR
   return { project: candidate, receipt: { status: 'ready' as const, sequenceId: input.sequenceId, fps: project.fps,
     declaredProtectedFrames: protectedFrames, checkedSteps: rows.length, steps: rows,
     takes: [...finalTakes].map(([occurrenceId, takeId]) => ({ occurrenceId, takeId })) } };
+}
+
+/** Exact authored records directly referenced by an omitted cue. */
+function cueEvidence(shot: EditorialSpan['shot'], cue: EffectCue) {
+  const driver = cue.driver;
+  const events = shot.timelineEvents.filter(row => cue.eventIds.includes(row.id) || driver.kind === 'event' && row.id === driver.id);
+  const layers = new Set([...cue.layerIds, cue.sourceLayerId, cue.anchorLayerId,
+    ...cue.parentKeys?.map(key => key.layerId) ?? [], ...events.map(row => row.layerId)]);
+  return { driverTime: effectDriverTime(shot, driver), events,
+    layers: shot.layers.filter(row => layers.has(row.id)),
+    markers: shot.timelineMarkers?.filter(row => driver.kind === 'marker' && row.id === driver.id),
+    anchors: shot.dialogueAnchors?.filter(row => driver.kind === 'dialogue-anchor' && row.id === driver.id),
+    audio: shot.audioClips.filter(row => cue.audioClipIds.includes(row.id) || driver.kind === 'audio' && row.id === driver.id),
+    dialogues: shot.dialogues.filter(row => cue.dialogueIds?.includes(row.id) || driver.kind === 'dialogue' && row.id === driver.id),
+    camera: cue.cameraKeyTimes?.length ? shot.camera : undefined,
+  };
+}
+
+export function editorialCueRetimeAlternativeDigest(revision: number, planDigest: string,
+  session: { sessionId: string; projectId: string; instanceId: number }) {
+  return digest({ contract: 'cue-retime-alternative-1', revision, planDigest,
+    sessionId: session.sessionId, projectId: session.projectId, instanceId: session.instanceId });
+}
+
+/** Preserve the failed, exact request as blocked. A separately named voiced
+ * compromise is offered only if the same native planner verifies the entire
+ * revised request with all original protections. It is never auto-adopted. */
+export function planEditorialCueRetimeBatch(project: Project, raw: EditorialCueRetimeBatch) {
+  const input = EditorialCueRetimeBatchSchema.parse(raw);
+  const original = planEditorialCueRetimeBatchAttempt(project, input);
+  if (original.receipt.status === 'ready') return { ...original, alternative: undefined };
+  const conflict = original.receipt.conflict;
+  const index = conflict.step - 1;
+  const step = input.steps[index]!;
+  type Choice = { kind: 'reduced-shift' | 'retain-occurrence' | 'retain-cue'; acceptedDeltaFrames: number; steps: EditorialCueRetimeBatch['steps'] };
+  const choices: Choice[] = [];
+  // Try at most two smaller same-direction offsets, without borrowing or
+  // authorizing secondary motion. Do not infer a different audio policy.
+  for (const delta of new Set([Math.trunc(step.deltaFrames / 2), Math.sign(step.deltaFrames)])) {
+    if (delta && delta !== step.deltaFrames) choices.push({ kind: 'reduced-shift', acceptedDeltaFrames: delta,
+      steps: input.steps.map((row, i) => i === index ? { ...row, deltaFrames: delta, secondary: undefined } : row) });
+  }
+  // If the requested cue cannot move, keep its authored timing and all
+  // directly bound records. Re-plan the remaining explicit steps from the
+  // original (not a partially mutated draft), even in the same occurrence.
+  choices.push({ kind: input.steps.filter(row => row.occurrenceId === step.occurrenceId).length === 1
+    ? 'retain-occurrence' : 'retain-cue', acceptedDeltaFrames: 0, steps: input.steps.filter((_, i) => i !== index) });
+
+  for (const choice of choices) {
+    if (!choice.steps.length) continue;
+    try {
+      const candidate = planEditorialCueRetimeBatchAttempt(project, { ...input, steps: choice.steps });
+      if (candidate.receipt.status !== 'ready') continue;
+      if (choice.kind !== 'reduced-shift') {
+        const read = (model: Project) => editorialClock(editorialView(model, input.sequenceId)).spans
+          .find(span => span.occurrence?.id === step.occurrenceId);
+        const before = read(project), after = read(candidate.project);
+        if (!before || !after) continue;
+        if (choice.kind === 'retain-occurrence') {
+          if (stableReceiptJson(before) !== stableReceiptJson(after)) continue;
+        } else {
+          // Preserve exact authored cue ownership, without claiming that other
+          // moves in the same shot cannot change pixels around this cue.
+          const cue = before.shot.effectCues?.find(row => row.id === step.cueId);
+          if (!cue || stableReceiptJson(cue) !== stableReceiptJson(after.shot.effectCues?.find(row => row.id === cue.id)) ||
+              stableReceiptJson(cueEvidence(before.shot, cue)) !== stableReceiptJson(cueEvidence(after.shot, cue))) continue;
+        }
+      }
+      // A voiced alternative must retain the actual original dialogue/audio
+      // records and cuts. Existing native shift protection handles overlaps,
+      // fixed sounds and manually protected frames; never mute to get a pass.
+      const before = editorialClock(editorialView(project, input.sequenceId));
+      const after = editorialClock(editorialView(candidate.project, input.sequenceId));
+      if (before.spans.length !== after.spans.length || before.spans.some((span, i) => {
+        const next = after.spans[i]!;
+        const voices = (shot: typeof span.shot) => shot.audioClips.filter(clip => clip.role === 'dialogue' ||
+          shot.dialogues.some(dialogue => dialogue.audioClipId === clip.id));
+        return span.occurrence?.id !== next.occurrence?.id || span.startMs !== next.startMs || span.endMs !== next.endMs ||
+          stableReceiptJson(span.shot.dialogues) !== stableReceiptJson(next.shot.dialogues) ||
+          stableReceiptJson(voices(span.shot)) !== stableReceiptJson(voices(next.shot));
+      })) continue;
+      const view = editorialView(candidate.project, input.sequenceId);
+      const sound = selectExportAudioGroups(view).flatMap(group => group.clips).filter(clip => clip.volume > 0 &&
+        (!clip.gainEnvelope?.length || clip.gainEnvelope.some(point => point.gain > 0)) &&
+        view.assets.some(asset => asset.id === clip.assetId && asset.kind === 'audio'));
+      if (!sound.length) continue;
+      const { steps, takes } = candidate.receipt;
+      const summary = { kind: choice.kind, requestedStep: conflict.step,
+        originalDeltaFrames: step.deltaFrames, acceptedDeltaFrames: choice.acceptedDeltaFrames, soundClipCount: sound.length, steps };
+      return { ...original, alternative: {
+        project: candidate.project, receipt: { ...summary,
+          digest: digest([project.id, input, summary]), takes },
+      } };
+    } catch {
+      // Optional compromise cannot turn a valid blocked receipt into a
+      // command failure. Unverifiable native plans/projections are omitted.
+      continue;
+    }
+  }
+  return { ...original, alternative: undefined };
 }

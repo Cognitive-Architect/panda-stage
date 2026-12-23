@@ -29,6 +29,7 @@ export function EditorialCueRetimeBatchPanel({ snapshot, sequence, disabled }: {
   const [notice, setNotice] = useState('');
   const actual = draft?.snapshot === snapshot ? draft : undefined;
   const result = actual?.plan.receipt;
+  const alternative = actual?.plan.alternative;
   const option = result?.status === 'blocked' ? result.conflict.secondaryOption : undefined;
   const clear = () => { setDraft(undefined); setNotice(''); };
   const patchStep = (index: number, patch: Partial<Step>) => {
@@ -115,18 +116,31 @@ export function EditorialCueRetimeBatchPanel({ snapshot, sequence, disabled }: {
             }),
           }))}>只授权此项次要位移让时并重新核对</Button>
         </>}
-        {actual && bridge && (['original', 'candidate'] as const).map(mode => <Button variant="secondary" key={mode} disabled={mode === 'candidate' && result.status !== 'ready'}
+        {result.status === 'blocked' && <p>{alternative ? (
+          alternative.receipt.kind === 'reduced-shift'
+            ? `带声备选：第 ${alternative.receipt.requestedStep} 项由 ${alternative.receipt.originalDeltaFrames} 帧改为 ${alternative.receipt.acceptedDeltaFrames} 帧，其他请求与保护区不变。`
+            : alternative.receipt.kind === 'retain-occurrence'
+              ? `带声备选：第 ${alternative.receipt.requestedStep} 项出镜原样保留，其他已核对请求不变。`
+              : `带声备选：第 ${alternative.receipt.requestedStep} 项保持原接点与关联声，其余请求重新核对。`
+        ) : '未找到可核对的安全带声备选，原版保留。'}</p>}
+        {actual && bridge && (['original', 'candidate', ...(alternative ? ['alternative' as const] : [])] as const).map(mode => <Button variant="secondary" key={mode} disabled={mode === 'candidate' && result.status !== 'ready'}
           onClick={() => run(() => {
-            const view = editorialView(mode === 'candidate' ? actual.plan.project : snapshot.project, sequence.id);
+            const source = mode === 'candidate' ? actual.plan.project : mode === 'alternative' ? alternative?.project : snapshot.project;
+            if (!source) throw Error('带声备选不可用。');
+            const view = editorialView(source, sequence.id);
+            const previewSteps = mode === 'alternative' ? alternative?.receipt.steps : result.status === 'ready' ? result.steps : undefined;
             const first = editorialClock(view).spans[0];
             if (!first || !bridge.preview(view, first.shot.id, 'project', { width: view.width, height: view.height, fit: 'contain',
-              startTimeMs: result.status === 'ready' ? Math.max(0, Math.min(...result.steps.map(step => Math.min(step.fromFrame, step.toFrame))) * 1000 / result.fps - 600)
-                : Math.max(0, (spans.find(row => row.occurrence?.id === result.conflict.occurrenceId)?.startMs ?? 0) - 600) })) throw Error('请先关闭其他预览。');
-          })}>{mode === 'original' ? '跨镜试播原版' : '跨镜试播完整候选'}</Button>)}
+              startTimeMs: previewSteps?.length ? Math.max(0, Math.min(...previewSteps.map(step => Math.min(step.fromFrame, step.toFrame))) * 1000 / result.fps - 600)
+                : result.status === 'blocked' ? Math.max(0, (spans.find(row => row.occurrence?.id === result.conflict.occurrenceId)?.startMs ?? 0) - 600) : 0 })) throw Error('请先关闭其他预览。');
+          })}>{mode === 'original' ? '跨镜试播原版' : mode === 'alternative' ? '跨镜试播带声备选' : '跨镜试播完整候选'}</Button>)}
         {actual && <Button disabled={result.status !== 'ready'} onClick={() => run(() => {
           if (result.status !== 'ready') return;
           editorProjectStore.editProject(() => actual.plan.project, '一次采纳整段接点改时'); clear();
         })}>一次采纳完整候选</Button>}
+        {alternative && <Button onClick={() => run(() => {
+          editorProjectStore.editProject(() => alternative.project, '一次采纳带声折中演法'); clear();
+        })}>一次采纳带声备选</Button>}
         <Button variant="secondary" onClick={clear}>取消双接点改时</Button>
       </>}
     </fieldset>
