@@ -189,12 +189,13 @@ export function ProductPreviewOverlay({
     if (!comparison || !original.activeEditorialSequenceId) return [];
     try { return sceneCutPreviewAngles(original, original.activeEditorialSequenceId); } catch { return []; }
   }, [comparison, original]);
-  const project = useMemo(() => audition ? audition.variants.find(row => row.id === auditionVersion)?.project ?? original :
-    comparison && currentVersion ? editorialView(original, currentVersion) : original,
-    [audition, auditionVersion, comparison, original, currentVersion]);
+  const auditionProject = audition ? audition.variants.find(row => row.id === auditionVersion)?.project ?? original : undefined;
+  const project = useMemo(() => auditionProject ?? (comparison && currentVersion ? editorialView(original, currentVersion) : original),
+    [auditionProject, comparison, original, currentVersion]);
   // Visual version switches never replace or re-seek the original sound transport.
-  const listeningProject = useMemo(() => audition ? project : comparison ? editorialView(original, comparison.sourceSequenceId) : original,
-    [audition, project, comparison, original]);
+  // Only a different native audition take changes both picture and listening.
+  const listeningProject = useMemo(() => auditionProject ?? (comparison ? editorialView(original, comparison.sourceSequenceId) : original),
+    [auditionProject, comparison, original]);
   const [previewDirtyRectsEnabled] = useState(() => typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get(PRODUCT_PREVIEW_DIRTY_RECTS_QUERY) === '1');
   const incrementalPreview = previewDirtyRectsEnabled && !draftProject && !embedded && !outputLayerId && !previewClip;
