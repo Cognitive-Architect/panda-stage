@@ -9,6 +9,7 @@ import { LayerEffectStackSchema } from './layerEffectStack';
 import { ParticleEmitterSchema, isGeometricParticleAppearance } from './particleEmitter';
 import { CompositionPlaybackSchema } from './compositionPlayback';
 import { CompositionParameterOverridesSchema } from './compositionParameters';
+import { OrdinaryPopShakeRecordSchema } from './ordinaryLayerPerformance';
 import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
@@ -482,6 +483,7 @@ export const LayerSchema = z
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),
     creativeActionBindings: z.array(CreativeActionBindingSchema).optional(),
+    ordinaryPopShakes: z.array(OrdinaryPopShakeRecordSchema).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
     characterAppearance: LayerCharacterAppearanceSchema.optional(),
     parkedRigPerformance: ParkedRigPerformanceSchema.optional(),

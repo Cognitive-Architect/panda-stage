@@ -3,7 +3,7 @@ import {
   LayerMotionService, readTargetAuthoredKeyValues, resolveStagePickOccurrence, stagePickTakeId, targetTracks, verifyStagePickTarget,
   type LayerMotionValues, type Project,
 } from '../../domain';
-import { captureSecondShake, planOrdinaryLayerPopShake, planSecondShakeRevision } from '../../domain/ordinary-layer-performance';
+import { recordOrdinaryPopShake, planOrdinaryLayerPopShake, applySecondShakeRevision } from '../../domain/ordinary-layer-performance';
 import { saveEditorialSequence } from '../../domain/services/EditorialSequenceService';
 import { insertIsolatedPlacementGuards, planLayerPointKeys } from '../../domain/services/LayerPointPlacement';
 import { shotTakeOverrides } from '../../domain/services/RehearsalChanges';
@@ -132,22 +132,18 @@ export function applyDesktopLayerKeyframe(
     const withHold = plan.holdBeforeStart ? applyDesktopLayerKeyframe(next.project, {
       ...command, edit: { kind: 'easing', ...plan.holdBeforeStart, curve: { kind: 'preset', easing: 'step' } },
     }).project : next.project;
-    return { ...next, project: withHold, label: '生成图片弹入双抖演出', value: {
-      ...next.value, action: edit.kind, phases: plan.phases,
-      secondShakeReceipt: captureSecondShake(withHold, shotId, layerId, plan.phases.secondShake[0]!, edit.shakeFrames),
+    const { kind: action, ...parameters } = edit;
+    const recorded = recordOrdinaryPopShake(withHold, shotId, layerId, parameters, plan.phases.secondShake[0]!);
+    return { ...next, project: recorded.project, label: '生成图片弹入双抖演出', value: {
+      ...next.value, action, phases: plan.phases, secondShakeReceipt: recorded.receipt,
     } };
   }
 
   if (edit.kind === 'revise-second-shake') {
-    const keys = planSecondShakeRevision(project, shotId, layerId, edit.receipt, edit.amplitude);
-    const next = edit.preview ? project : applyDesktopLayerKeyframe(project, {
-      ...command, edit: { kind: 'replace-authored', keys },
-    }).project;
-    return { project: next, label: '仅返工图片第二抖', value: {
-      shotId, layerId, action: edit.kind, timeDomain: 'shot-local', preview: !!edit.preview, keys,
-      ...(!edit.preview && {
-        secondShakeReceipt: captureSecondShake(next, shotId, layerId, edit.receipt.startFrame, edit.receipt.shakeFrames),
-      }),
+    const candidate = applySecondShakeRevision(project, shotId, layerId, edit.receipt, edit.amplitude);
+    return { project: edit.preview ? project : candidate.project, label: '仅返工图片第二抖', value: {
+      shotId, layerId, action: edit.kind, timeDomain: 'shot-local', preview: !!edit.preview, keys: candidate.keys,
+      ...(!edit.preview && { secondShakeReceipt: candidate.receipt }),
     } };
   }
 

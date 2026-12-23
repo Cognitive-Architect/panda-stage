@@ -93,6 +93,7 @@ import { CharacterActionAtTimeControl } from '../features/properties/CharacterAc
 import { BatchLayerControls } from '../features/properties/BatchLayerControls';
 import { BatchPropertyControls } from '../features/properties/BatchPropertyControls';
 import { LayerEffectsPreviewControl } from '../features/properties/LayerEffectsPreviewControl';
+import { OrdinaryPopShakeControl } from '../features/properties/OrdinaryPopShakeControl';
 import { LayerCoverageMaskControl } from '../features/properties/LayerCoverageMaskControl';
 import { PinWarpControl } from '../features/properties/PinWarpControl';
 import { ActorPerformanceOptions } from '../features/properties/ActorPerformanceOptions';
@@ -939,6 +940,8 @@ export function RightInspector({
         layer={selection.layer}
         shot={currentShot}
       />
+      {snapshot && ordinaryImage && <OrdinaryPopShakeControl key={`pop-shake:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <DoorGripControl key={`door:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
         snapshot={snapshot} layer={selection.layer} shot={currentShot} suspended={editingSuspended} onPreview={onPreviewDraft} />}
       {snapshot && <PropHandoffControl key={"handoff:" + projectInstance + ":" + currentShot.id + ":" + selection.layer.id}

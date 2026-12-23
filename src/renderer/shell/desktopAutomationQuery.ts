@@ -747,6 +747,8 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       id: entryId, name, source, parentLayerId: parentLayerId ?? null, placeholder: visualPlaceholder === true, locked,
       authored: { x, y, scaleX, scaleY, rotationDeg, flipX, opacity, visible },
       motionTrackCount: entry.shotMotion?.tracks.length ?? 0,
+      ...(entry === layer && entry.ordinaryPopShakes && { ordinaryPopShakes: entry.ordinaryPopShakes.filter(row =>
+        row.receipt.projectId === project.id && row.receipt.shotId === shot.id && row.receipt.layerId === entry.id) }),
       ...(source.kind === 'animation' ? {
         animationPlayback: entry.animationPlayback, startTimeMs: entry.startTimeMs,
         animationFirstFrame: entry.animationFirstFrame, animationSourceRange: entry.animationSourceRange,

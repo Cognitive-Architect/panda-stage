@@ -283,6 +283,7 @@ function cloneShotContent(
       const cloned = structuredClone(layer);
       delete cloned.creativeActionBindings;
       delete cloned.contactPasses;
+      delete cloned.ordinaryPopShakes;
       if (cloned.shotMotion) cloned.shotMotion.tracks = cloned.shotMotion.tracks.map(track => ({
         ...track, keys: track.keys.map(remapAnchorKey),
       }));
