@@ -1045,12 +1045,12 @@ async function setupComplexEditorialFixture(options?: {
         const actor = evaluated.layers.find(l => l.id === compositeLayerId);
         const actorWorldX = actor ? evaluatedLayerWorldMatrix(actor).tx : 0;
         let captionMode = 0;
-        let captionHash = 0;
+        let captionMarker = 0;
         if (options?.encodeCaptionState) {
           const captions = sequenceSubtitleCaptions(frozen.project, request.timeMs);
           if (captions !== undefined) {
             captionMode = captions.length === 0 ? 1 : 2;
-            captionHash = captions.length === 0 ? 0 : createHash('sha256').update(JSON.stringify(captions)).digest()[0]!;
+            captionMarker = captions.length === 0 ? 0 : captions[0]!.text === '开场字幕' ? 1 : captions[0]!.text === '修改后字幕' ? 2 : 3;
           }
         }
         const data = new Uint8Array([
@@ -1059,7 +1059,7 @@ async function setupComplexEditorialFixture(options?: {
           mapped.shotLocalTimeMs & 0xff,
           255,
           captionMode,
-          captionHash,
+          captionMarker,
           0,
           255,
           0, 0, 0, 0, 0, 0, 0, 0,
@@ -1074,15 +1074,19 @@ async function setupComplexEditorialFixture(options?: {
 
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 8 };
-  const sender = { id: 24, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
-    const request = DesktopAutomationRendererRequestSchema.parse(raw);
-    const result = executeDesktopAutomation(request, () => false);
-    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
-      hasProject: true, dirty: false, paused: false, busy: false,
-      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
-    };
-    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
-  } };
+  function makeSender(id: number, channel: EventEmitter) {
+    const sender = { id, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+      const request = DesktopAutomationRendererRequestSchema.parse(raw);
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false,
+        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+      };
+      channel.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+    } };
+    return sender;
+  }
+  const sender = makeSender(24, ipc);
   const renderedTimes: number[] = [];
   const service = new ExportService(makeRenderer(renderedTimes), new FileSystemService(directory), ff);
   let observation: ReturnType<typeof createDesktopFrameObservationJobs> | undefined;
@@ -1149,15 +1153,7 @@ async function setupComplexEditorialFixture(options?: {
       return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
     }, freshDir, undefined, undefined, undefined, undefined, () => undefined);
     const freshIpc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-    const freshSender = { id: 25, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
-      const request = DesktopAutomationRendererRequestSchema.parse(raw);
-      const result = executeDesktopAutomation(request, () => false);
-      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
-        hasProject: true, dirty: false, paused: false, busy: false,
-        navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
-      };
-      freshIpc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender: freshSender, senderFrame }, { requestId: request.requestId, result });
-    } };
+    const freshSender = makeSender(25, freshIpc);
     const freshClose = await startDesktopAutomation({ ipcMain: freshIpc as unknown as IpcMain, cliFile: 'panda-live.cjs',
       userData: freshDir, appVersion: 'test', frameObservation: freshObservation,
       getWindow: () => ({ isDestroyed: () => false, webContents: freshSender }) as unknown as BrowserWindow });
@@ -1429,13 +1425,15 @@ it('reuses unchanged occurrences under empty subtitleCues: [] and partial subtit
       const jSwitch = (await run('job.status', { jobId: switchJobId })).data;
       expect(jSwitch.status).toBe('completed');
       expect(jSwitch.candidates[0].pictureFrames).toEqual({ reused: 0, freshlyCaptured: 120 });
-      const switchedF0 = await readPixel(jSwitch.candidates[0].frames[0].path);
-      if (scenario.name === 'empty') {
-        expect(switchedF0[4]).toBe(0); // native shot subtitle state, never borrowed [] (1)
-      } else {
-        const oldF0 = await readPixel(j2.candidates[1].frames[0].path);
-        expect(switchedF0[4]).toBe(2);
-        expect(switchedF0[5]).not.toBe(oldF0[5]); // new cue hash, never borrowed old cue
+      const native = scenario.name === 'empty';
+      const oldF0 = await readPixel(j2.candidates[1].frames[0].path);
+      expect([...oldF0.slice(4, 6)]).toEqual(native ? [1, 0] : [2, 1]);
+      expect(jSwitch.candidates).toHaveLength(2);
+      for (const version of jSwitch.candidates) {
+        const opening = await readPixel(version.frames[0].path);
+        const gap = await readPixel(version.frames[24].path);
+        expect([...opening.slice(4, 6)]).toEqual(native ? [0, 0] : [2, 2]);
+        expect([...gap.slice(4, 6)]).toEqual(native ? [0, 0] : [1, 0]);
       }
     } finally {
       await ctx.cleanup();

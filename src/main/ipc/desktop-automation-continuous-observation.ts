@@ -222,30 +222,26 @@ function pumpDecodeQueue(){
       notifyOpeningWaiter();
       continue;
     }
-    promise.then(()=>{
+    // A stalled image must not hold the only slot. Ignore late callbacks.
+    let settled=false;
+    const finish=ok=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timeout);
       inflightDecodes--;
       if(entry.gen===gen){
         entry.warming=false;
-        if(entry.image.complete){
-          if(entry.image.naturalWidth>0){
-            entry.decoded=true;
-            onSharedImageReady(entry.src);
-          }else{
-            entry.failed=true;
-          }
+        if(!ok||(entry.image.complete&&!entry.image.naturalWidth))entry.failed=true;
+        else if(entry.image.complete){
+          entry.decoded=true;
+          onSharedImageReady(entry.src);
         }
         notifyOpeningWaiter();
       }
       pumpDecodeQueue();
-    },()=>{
-      inflightDecodes--;
-      if(entry.gen===gen){
-        entry.warming=false;
-        entry.failed=true;
-        notifyOpeningWaiter();
-      }
-      pumpDecodeQueue();
-    });
+    };
+    const timeout=setTimeout(()=>finish(false),OPENING_PREDECODE_TIMEOUT_MS);
+    promise.then(()=>finish(true),()=>finish(false));
   }
 }
 function retainRepeatingSrcs(colPositions,backwards){
@@ -447,6 +443,7 @@ function renderLoop(){
   if(!loopRange.hidden)loopFrames.textContent='F'+columns[0].frames[loopStart].frameIndex+'–F'+columns[0].frames[loopEnd].frameIndex;
 }
 let index=${Math.max(0, candidates[0]?.frames.findIndex(frame => frame.frameIndex === initialFrame) ?? 0)}, playing=false, clock=0, start=0, scheduled=null, audioEpoch=0;
+const pictureLoading='正在准备画面…';
 const audioLoading='正在准备同期声…';
 let pendingSeek=null, seekRedraw=null;
 function draw(canvas,img,box,cachedCtx){
@@ -757,7 +754,7 @@ function syncAudio(waitForOpening){
   }
   if(playing){
     const openingReady=waitForOpening?predecodeOpeningPromise(epoch):null;
-    audioStatus.textContent=openingReady?'正在预解码开头画面…':audioLoading;
+    audioStatus.textContent=openingReady?pictureLoading:audioLoading;
     beginAudioPlayback(epoch,openingReady);
   }
 }
@@ -767,7 +764,7 @@ function stop(){
   pendingReplay=false;
   decodeQueue.length=0;
   finishStall();
-  if(heldAtFrontier||audioStatus.textContent===audioLoading||audioStatus.textContent==='正在预解码开头画面…')audioStatus.textContent='';
+  if(heldAtFrontier||audioStatus.textContent===audioLoading||audioStatus.textContent===pictureLoading)audioStatus.textContent='';
   heldAtFrontier=false;invalidateClock();updateWindow();updatePlayControls();renderMetrics();
 }
 function move(value){

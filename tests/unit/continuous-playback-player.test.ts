@@ -816,7 +816,7 @@ describe('comparisonHtml playback continuity and isolation', () => {
       // Audio metadata loads immediately, while audio.play() waits for opening decode.
       expect(player.audio.getAttribute('src')).toBe('a.wav');
       expect(player.audio.play).not.toHaveBeenCalled();
-      expect(document.getElementById('audio-status')!.textContent).toBe('正在预解码开头画面…');
+      expect(document.getElementById('audio-status')!.textContent).toBe('正在准备画面…');
       // Pausing during opening pre-decode cancels audio startup completely.
       play.click();
       await flushMicrotasks();
@@ -911,12 +911,20 @@ describe('comparisonHtml playback continuity and isolation', () => {
       const stalled = mountPlayer(comparisonHtml('/tmp/out', 24, [{ label: '原版', audioPath: '/tmp/out/a.wav', frames: stalledFrames }]));
       try {
         const proto = Object.getPrototypeOf(stalled.images[0]!);
-        proto.decode = () => new Promise<void>(() => { /* intentionally stalled */ });
+        const pending: Array<() => void> = [];
+        proto.decode = () => new Promise<void>(resolve => pending.push(resolve));
         stalled.loadAllAssignedImages();
         document.getElementById('play')!.click();
         expect(stalled.audio.play).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(1500);
         expect(stalled.audio.play).toHaveBeenCalledTimes(1);
+        expect(pending).toHaveLength(2);
+        pending[0]!(); // late completion cannot release the second frame's slot
+        await flushMicrotasks();
+        expect(pending).toHaveLength(2);
+        pending[1]!();
+        await flushMicrotasks();
+        expect(pending).toHaveLength(3);
       } finally {
         stalled.cleanup();
       }
