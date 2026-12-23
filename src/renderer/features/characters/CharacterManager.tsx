@@ -2,6 +2,7 @@ import type { CharacterAppearanceLaunch } from '../actions/actionWorkbench';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { writeCharacterDrop } from '../assets/AssetDropPayload';
 import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
+import { CharacterPlacementFields, defaultCharacterPlacementDraft, parseCharacterPlacementDraft } from './CharacterPlacementFields';
 import { CharacterAppearanceSwapDialog } from './CharacterAppearanceSwapDialog';
 import {
   assertCharacterAppearanceConfirmed, characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
@@ -1336,6 +1337,26 @@ export function CharacterManager({
                 leaveAssembly: () => true,
                 reportStatus: setStatus,
               });
+            }}
+            onPlaceWithOptions={(characterId) => {
+              const expectedSnapshot = editorProjectStore.getSnapshot();
+              const expectedShotId = shotStore.getCurrentShotId();
+              const expectedProjectInstanceId = editorProjectStore.getProjectInstanceId();
+              const target = expectedSnapshot?.project.shots.find(shot => shot.id === expectedShotId);
+              const character = expectedSnapshot?.project.characters.find(row => row.id === characterId);
+              if (!expectedSnapshot || !target || !character) { setStatus('请先选择镜头和角色。'); return false; }
+              let draft = defaultCharacterPlacementDraft(expectedSnapshot.project, character);
+              void (async () => {
+                const confirmed = await requestConfirm({ title: `摆放 ${character.name}`, confirmLabel: '加入镜头',
+                  description: <CharacterPlacementFields initial={draft} shot={target} onChange={next => { draft = next; }} /> });
+                if (!confirmed) return;
+                try {
+                  placeCharacterInCurrentShot({ characterId, getCurrentCharacterId: () => characterId,
+                    defaultTransformPending: false, leaveAssembly: () => true, reportStatus: setStatus,
+                    expectedSnapshot, expectedShotId, expectedProjectInstanceId, placement: parseCharacterPlacementDraft(draft) });
+                } catch (error) { setStatus(describeError(error)); }
+              })();
+              return true;
             }}
             onRename={(characterId, name) => {
               try {

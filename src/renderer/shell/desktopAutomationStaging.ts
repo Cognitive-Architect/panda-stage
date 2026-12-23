@@ -2,6 +2,7 @@ import {
   evaluateLayerPreTrackState, evaluateShotAtTime, LAYER_MAX_SCALE, LAYER_MIN_SCALE, LayerService,
   normalizeLayerRotation, PositionProjectService, recognizePositionChain, ShotService, type Layer, type Project, type Shot,
 } from '../../domain';
+import { placeLayerWithOptions } from '../../domain/services/LayerPlacementService';
 import { editShotApproval, shotApproval } from '../../domain/services/ShotFinalService';
 import { editShotTake, listShotTakes } from '../../domain/services/ShotTakeService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -190,54 +191,10 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     const parentKeys = edit.kind.startsWith('parent-key.') ? next.shots.find(item => item.id === shotId)?.layers.find(item => item.id === layerId)?.parentKeys ?? [] : undefined;
     return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind, ...(parentKeys ? { parentKeys } : {}) } };
   }
-  const { source, initialScale, depth, cameraSpace } = command;
-  if ((initialScale !== undefined || depth || cameraSpace !== undefined) && (source.kind === 'control' || (source.kind === 'image' && source.asBackground))) {
-    throw new Error('Control and Background Layers must use their native placement defaults.');
-  }
-  const contentInDepthOrder = depth ? shot.layers.filter(layer => layer.id !== shot.backgroundLayerId)
-    .sort((left, right) => left.zIndex - right.zIndex) : [];
-  const anchorIndex = depth ? contentInDepthOrder.findIndex(layer => layer.id === depth.layerId) : -1;
-  if (depth && anchorIndex === -1) throw new Error('The placement depth anchor is not a content Layer in this Shot.');
-  const position = command.position ?? { x: project.width / 2, y: project.height / 2 };
-  const placed = (() => {
-    switch (source.kind) {
-      case 'control':
-        if (command.position) throw new Error('Control Layers are placed at the stage center.');
-        return layers.createControl(project, shotId);
-      case 'image':
-        assertAssetAvailable(source.assetId);
-        return layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position });
-      case 'animation':
-        return layers.createFromAnimation(project, shotId, { animationId: source.animationId, startTimeMs: source.startTimeMs, position });
-      case 'character': {
-        const character = project.characters.find(item => item.id === source.characterId);
-        if (!character) throw new Error('Character not found in the current Project.');
-        if (character.mode === 'adaptive-parts') return layers.createFromAdaptiveCharacter(project, shotId, character.id, position, source.expressionId);
-        const expression = character.expressions.find(item => item.id === (source.expressionId ?? character.defaultExpressionId));
-        if (!expression) throw new Error('Expression not available on the selected Character.');
-        if (expression.assetId) assertAssetAvailable(expression.assetId);
-        return layers.createFromAsset(project, shotId, {
-          version: 2, type: 'character-expression', characterId: character.id, expressionId: expression.id,
-          ...(expression.assetId ? { assetId: expression.assetId } : {}), position,
-        });
-      }
-    }
-  })();
-  let next = source.kind === 'image' && source.asBackground ? layers.setBackground(placed.project, shotId, placed.layer.id) : placed.project;
-  if (initialScale !== undefined) {
-    next = applyBaseTransform(next, next.shots.find(candidate => candidate.id === shotId)!, placed.layer, {
-      kind: 'transform', scope: 'base', mode: 'absolute', transform: { scaleX: initialScale, scaleY: initialScale },
-    });
-  }
-  if (cameraSpace !== undefined) next = layers.setCameraAttachment(next, shotId, placed.layer.id, cameraSpace === 'screen');
-  // A new content Layer starts at the front. Inserting it just behind
-  // the anchor (or its immediate successor) uses the native depth order.
-  const insertBefore = depth && contentInDepthOrder[anchorIndex + (depth.side === 'in-front-of' ? 1 : 0)];
-  if (insertBefore) next = layers.reorder(next, shotId, placed.layer.id, { toLayerId: insertBefore.id });
+  const { source, initialScale, depth, cameraSpace, position } = command;
+  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace }, assertAssetAvailable, layers);
   const value: Record<string, unknown> = { shotId, layerId: placed.layer.id, ...(cameraSpace !== undefined && { cameraSpace }) };
-  if (initialScale !== undefined || depth) {
-    const layer = next.shots.find(candidate => candidate.id === shotId)!.layers.find(candidate => candidate.id === placed.layer.id)!;
-    Object.assign(value, { transform: authoredTransform(layer), zIndex: layer.zIndex });
-  }
-  return { project: next, label: '放入镜头', value };
+  if (initialScale !== undefined || depth) Object.assign(value, { transform: authoredTransform(placed.layer), zIndex: placed.layer.zIndex });
+
+  return { project: placed.project, label: '放入镜头', value };
 }

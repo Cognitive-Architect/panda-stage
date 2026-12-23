@@ -50,6 +50,7 @@ import {
   type RadialBurstInput,
   type SetParentKeyOptions,
 } from '../../domain';
+import { placeLayerWithOptions, type LayerPlacementOptions } from '../../domain/services/LayerPlacementService';
 import type { AffineMatrix2D } from '../../shared/affine-matrix';
 import {
   EditorProjectStore,
@@ -103,6 +104,12 @@ export class LayerStore {
       'Create layer',
       false,
     );
+  }
+
+  placeCharacter(characterId: string, options: LayerPlacementOptions): Layer {
+    return this.commitCreatedLayer((project, shotId) => placeLayerWithOptions(project, shotId,
+      { kind: 'character', characterId }, options, assetId => this.editorStore.assertAssetNotDeleting(assetId), this.service),
+    '放入角色', false);
   }
 
   setBackground(layerId: string): Project {

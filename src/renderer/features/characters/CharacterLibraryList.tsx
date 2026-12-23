@@ -42,6 +42,7 @@ interface CharacterLibraryListProps {
   onSelect(id: string): void;
   onEdit(id: string): boolean;
   onPlace(id: string): void;
+  onPlaceWithOptions?(id: string): boolean;
   onRename(id: string, name: string): void;
   onDelete(id: string): void;
   onPromote?(id: string): void;
@@ -51,7 +52,7 @@ interface CharacterLibraryListProps {
 
 export function CharacterLibraryList({
   characters, projectKey, browseState, selectedId, visible, hasCurrentShot, thumbnails, onThumbnailError,
-  onSelect, onEdit, onPlace, onRename, onDelete, onPromote, onReplaceAppearance, onDragCharacter,
+  onSelect, onEdit, onPlace, onPlaceWithOptions, onRename, onDelete, onPromote, onReplaceAppearance, onDragCharacter,
 }: CharacterLibraryListProps): React.JSX.Element {
   const saved = browseState?.current?.projectKey === projectKey ? browseState.current : null;
   const [placeholderOnly, setPlaceholderOnly] = useState(saved?.placeholderOnly ?? false);
@@ -165,6 +166,8 @@ export function CharacterLibraryList({
         const commands: AssetObjectCommand[] = [
           { id: 'edit', label: '编辑', run: edit },
           { id: 'place', label: '加入当前镜头', reason: hasCurrentShot ? undefined : '请先选择镜头', run: () => onPlace(id) },
+          ...(onPlaceWithOptions ? [{ id: 'place-precise', label: '指定位置加入镜头', reason: hasCurrentShot ? undefined : '请先选择镜头',
+            run: () => onPlaceWithOptions(id) }] : []),
           ...(onReplaceAppearance && character.appearanceStatus === 'placeholder' && character.mode !== 'composite' ? [
             { id: 'replace-appearance', label: '兼容换源', run: () => onReplaceAppearance(id) },
           ] : []),
