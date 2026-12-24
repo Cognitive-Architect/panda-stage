@@ -120,6 +120,30 @@ it('keeps cumulative coverage separate from a committed slice and a clean worksp
     const slice = validationPlan({ head, requested: sliceBase, local: true });
     expect(slice.files).toEqual(['src/domain/latest.ts']);
     expect(slice.kind).toBe('related');
+    const combined = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(combined.files).toHaveLength(41);
+    expect(combined.kind).toBe('full');
+    expect(combined.feedback).toMatchObject({ base: sliceBase, kind: 'related', files: ['src/domain/latest.ts'] });
+    expect(combined.pendingFiles).toHaveLength(40);
+    const cloud = validationPlan({ head, requested: base, sliceRequested: sliceBase, event: 'pull_request', draft: true, expectedHead: head });
+    expect(cloud.feedback.kind).toBe('related');
+    expect(cloud.docsOnly).toBe(false);
+    const unavailable = validationPlan({ head, requested: base, sliceRequested: 'invalid', local: true });
+    expect(unavailable.feedback.kind).toBe('full');
+
+    // Staged and unstaged changes remain visible even if the worktree has
+    // restored the base contents of a staged file.
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = false;\n');
+    git('add', 'src/domain/latest.ts');
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
+    const staged = validationPlan({ head, requested: head, local: true });
+    expect(staged.files).toEqual(['src/domain/latest.ts']);
+    git('add', 'src/domain/latest.ts');
+    writeFileSync(join(domain, 'latest.ts'), "import './prior-7';\nexport const latest = true;\n");
+    const related = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(related.feedback.files).toEqual(['src/domain/latest.ts', 'src/domain/prior-7.ts']);
+    expect(related.pendingFiles).toHaveLength(39);
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
 
     // A clean workspace alone cannot confirm coverage of the committed slice.
     const clean = spawnSync(process.execPath, [script, 'local'], {
@@ -208,5 +232,44 @@ it('reports a broken link and still reaches the selected business check', () => 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('README.md: invalid link missing.md');
     expect(result.stderr).toContain('business failure');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('does not claim a staged deletion checked when a worktree copy is recreated', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-index-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir });
+    git('init', '-q');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, 'README.md'), '# baseline');
+    git('add', '.'); git('commit', '-qm', 'base');
+    git('rm', '--cached', 'README.md');
+    const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD', SLICE_BASE_SHA: '' },
+    });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toContain('"status":"pending"');
+    expect(result.stdout).toContain('"indexConflicts":["README.md"]');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('detects newly broken incoming links after removing a previously tracked documentation target', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-doc-delete-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir });
+    git('init', '-q');
+    mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'docs'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, 'README.md'), '[guide](docs/guide.md)\n[old](old.md)\n[bad encoding](old%x.md)');
+    writeFileSync(join(dir, 'docs/guide.md'), '# guide');
+    git('add', '.'); git('commit', '-qm', 'base');
+    git('rm', 'docs/guide.md');
+    const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD', SLICE_BASE_SHA: '' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('README.md: invalid link docs/guide.md');
+    expect(result.stderr).not.toContain('invalid link old.md');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

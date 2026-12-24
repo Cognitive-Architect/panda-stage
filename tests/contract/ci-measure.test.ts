@@ -66,3 +66,19 @@ it('counts a scope-expansion validation failure without claiming selected feedba
   const result=summarizeRun({...run,conclusion:'failure'},all([expanded,job('Final CI result',50,60,'failure')]));
   expect(result).toMatchObject({selectedFeedback:null,firstFailedCheckCompletion:{seconds:24},finalCompleteSeconds:null});
 });
+
+it('preserves complete paginated jobs and distinguishes an observed first error from check completion and agent receipt', () => {
+  const jobs = normalJobs();
+  const pages = [ { total_count: jobs.length, jobs: jobs.slice(0, 4) }, { total_count: jobs.length, jobs: jobs.slice(3) } ];
+  const observed = [
+    { run: run.id, attempt: 1, jobId: jobs[1]!.id, kind: 'first-error-log', at: t(21), fragment: 'original line' },
+    { run: run.id, attempt: 1, jobId: jobs[1]!.id, kind: 'agent-received-feedback', at: t(27) },
+  ];
+  expect(summarizeRun(run, pages, undefined, observed)).toMatchObject({ paginationComplete: true,
+    firstErrorLog: { seconds: 21, fragment: 'original line' }, agentReceivedFeedback: { seconds: 27 },
+    selectedFeedback: { seconds: 25 }, queueSeconds: 10 });
+  expect(summarizeRun(run, pages.slice(0, 1))).toMatchObject({ paginationComplete: false,
+    firstErrorLog: null, agentReceivedFeedback: null });
+  expect(() => summarizeRun(run, pages, undefined, [{ ...observed[0], attempt: 2 }])).toThrow(/identity/);
+  expect(() => summarizeRun(run, [pages[0], { ...pages[1], jobs: [{ ...jobs[3], conclusion: 'failure' }] }])).toThrow(/duplicate/);
+});
