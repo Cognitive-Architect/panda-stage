@@ -38,7 +38,7 @@ it('keeps a ten-frame closed native repeat and explicit phase stable in forward/
   const repeat = LayerProceduralControllersSchema.parse([{ ...path, repeat: { periodFrames: 10, phaseFrames: 0 } }]);
   const phase = LayerProceduralControllersSchema.parse([{ ...path, repeat: { periodFrames: 10, phaseFrames: 3 } }]);
   const shotOf = (p: typeof project) => p.shots[0]!;
-  const sample = (p: typeof project, frame: number, id = IDS.layerAsset) =>
+  const sample = (p: typeof project, frame: number, id: string = IDS.layerAsset) =>
     evaluateShotAtTime(shotOf(p), frameTimeMs(frame), p).layers.find(row => row.id === id)!;
   const point = (p: typeof project, frame: number) => {
     const row = sample(p, frame); return { x: row.x, y: row.y };
