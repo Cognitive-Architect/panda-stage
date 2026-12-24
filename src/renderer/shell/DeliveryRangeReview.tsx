@@ -54,7 +54,7 @@ export function DeliveryRangeReview({ item, previous, disabled, jump }: { item: 
       {previous && previous.jobId !== item.jobId && <Button variant="secondary" disabled={disabled || pending}
         onClick={() => void read(undefined, 0, true)}>核对旧版并继承等同声明</Button>}
       {inheritance && <p role="status">{inheritance.status === 'inherited' ? '旧版冻结范围及文件内容相同，已继承声明。'
-        : '不能证明旧版等同；保留本版已有声明，以下出镜及相邻切口仍需按本版核验：' + inheritance.affected.map(row => row.index + 1).join('、')}</p>}
+        : (inheritance.status === 'partial-inherited' ? '已继承实际媒体等同的局部范围；仍需核验：' : '不能证明旧版等同；保留本版已有声明，以下出镜及相邻切口仍需按本版核验：') + inheritance.affected.map(row => row.index + 1).join('、')}</p>}
       <p>实际文件：{coverage.recordedFrames ?? '未知'} 帧；冻结范围：{coverage.expectedFrames} 帧。仅记录人工声明，非整片签收。</p>
       {coverage.occurrences.map(row => <details key={row.occurrenceId}>
         <summary>出镜 {row.index + 1} · {row.shotName}</summary>

@@ -1,6 +1,6 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { equivalentDeliveryScope, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
+import { equivalentDeliveryRanges, equivalentDeliveryScope, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -11,6 +11,7 @@ import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryFormat, typ
 import { QueueSubmissionSchema, type QueueAction, type QueueIndex, type QueueItem, type QueueSubmission } from '../../shared/export-queue';
 import { type DeliveryProcessor, derivativeExtension } from './delivery-processor';
 import { DeliveryError } from './delivery-review';
+import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { Derivative, Master } from '../../shared/export-review';
 import { deliveryMedia } from './delivery-media';
 import { readDeliveryIdentity, sameTargetIdentity, assertFrozenOutputUnchanged, type FrozenExportInput, type TrackedProjectSnapshot } from './ExportPreparationService';
@@ -106,7 +107,8 @@ export class ExportQueue {
     private readonly onCompleted?: (output: string) => void,
     private readonly onPriority?: () => void,
     private readonly processDelivery?: DeliveryProcessor,
-    private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>) {}
+    private readonly inspectAudioWindow?: (input: string, window: DeliveryAudioWindow) => Promise<DeliveryAudioWindowEvidence>,
+    private readonly readReviewMedia?: FFmpegAdapter['readDeliveryReviewMedia']) {}
 
   async open() {
     const index = await this.store.load();
@@ -566,6 +568,34 @@ export class ExportQueue {
           })];
           inheritedSource = previous;
           result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'inherited', affected: [] };
+        }
+        else if (this.readReviewMedia && previous.format === 'mp4' && item.format === 'mp4' && previous.media && item.media &&
+            JSON.stringify(previous.media) === JSON.stringify(item.media) && equivalentDeliveryScope(sourceArchive, archive, true) &&
+            previous.media.audioOffsetMs === (previous.media.audio ? 0 : undefined) &&
+            (!previous.media.audio || (previous.media.audioLengthDeltaMs ?? -1) >= 0) &&
+            previous.media.warnings.length === 0) {
+          // Explicit local review only. Compare actual decoded pixels and the
+          // complete decoded audio stream; never use structural digests as proof.
+          try {
+            const current = async (candidate: QueueItem) => sameTargetIdentity(candidate.sourceIdentity!,
+              await readDeliveryIdentity(candidate.outputPath).catch(() => null));
+            if (await current(previous) && await current(item)) {
+              const oldMedia = await this.readReviewMedia(previous.outputPath, previous.media);
+              const newMedia = await this.readReviewMedia(item.outputPath, item.media);
+              if (oldMedia.display === newMedia.display && oldMedia.sound === newMedia.sound && await current(previous) && await current(item)) {
+                const source = previous.deliveryRangeReview.declarations;
+                const inherited = equivalentDeliveryRanges(source, oldMedia.frames, newMedia.frames, stored);
+                if (inherited?.length) {
+                  declarations = [...stored, ...inherited];
+                  inheritedSource = previous;
+                  const coverage = locateDeclaredDeliveryRanges(archive, declarations, item.media);
+                  result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'partial-inherited',
+                    affected: coverage.occurrences.filter(row => Object.values(row.unchecked).some(ranges => ranges.length))
+                      .map(({ occurrenceId, index }) => ({ occurrenceId, index })) };
+                }
+              }
+            }
+          } catch { /* Unknown proof: preserve existing review without inheriting it. */ }
         }
       }
     }

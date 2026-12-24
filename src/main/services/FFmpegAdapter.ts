@@ -1526,6 +1526,59 @@ export class FFmpegAdapter {
     };
   }
 
+  /** Explicit review-only proof for short ordinary MP4 masters. Decode the actual
+   * video and audio clocks; reject unsupported streams, display transforms and
+   * truncated proof tables instead of treating authored data as media evidence. */
+  async readDeliveryReviewMedia(file: string, expected: import('../../shared/export-review').DeliveryMedia) {
+    if (!expected.frames || expected.frames > 6000 || expected.video !== 'h264' ||
+        expected.durationMs > 250_000 || expected.audio && expected.audio !== 'aac') throw Error('Unsupported review media.');
+    const signal = AbortSignal.timeout(90_000);
+    const input = ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov'];
+    const probe = await this.runProcess(this.ffprobePath, ['-v', 'error', ...input, '-show_streams', '-of', 'json', file], { signal });
+    const { streams } = JSON.parse(probe.stdout) as { streams: Array<Record<string, unknown>> };
+    const v = streams?.find(row => row.codec_type === 'video'), a = streams?.find(row => row.codec_type === 'audio');
+    const vtb = typeof v?.time_base === 'string' && /^1\/([1-9][0-9]*)$/u.exec(v.time_base);
+    const rate = vtb ? Number(vtb[1]) : 0, step = rate / expected.fps;
+    if (probe.code !== 0 || probe.stderr.trim() || !v || streams.length !== (a ? 2 : 1) || Boolean(a) !== Boolean(expected.audio) ||
+        v.codec_name !== 'h264' || v.pix_fmt !== 'yuv420p' || v.width !== expected.width || v.height !== expected.height ||
+        v.start_pts !== 0 || v.side_data_list || (v.tags as Record<string, unknown> | undefined)?.rotate ||
+        v.sample_aspect_ratio !== '1:1' || !Number.isSafeInteger(step) || step <= 0 ||
+        (a && (a.codec_name !== 'aac' || a.start_pts !== 0 || a.side_data_list))) throw Error('Unverified MP4 review clock or streams.');
+    const decode = async (args: string[]) => {
+      const result = await this.runProcess(this.ffmpegPath, ['-nostdin', '-v', 'error', '-xerror', ...input, '-copyts', '-i', file,
+        ...args, '-f', 'framehash', '-hash', 'sha256', 'pipe:1'], { signal, packetTable: true });
+      if (result.code !== 0 || result.stderr.trim() || !result.stdout.startsWith('#format: frame checksums') ||
+          !result.stdout.includes('#hash: SHA256') || !result.stdout.endsWith('\n')) throw Error('Unverified decoded review media.');
+      return result.stdout.replace(/\r/g, '');
+    };
+    const rows = (proof: string) => proof.split('\n').filter(line => line.trim() && !line.startsWith('#')).map(line => {
+      const [stream, dts, pts, duration, size, hash, ...extra] = line.split(',').map(value => value.trim());
+      if (stream !== '0' || dts !== pts || extra.length || !/^[a-f0-9]{64}$/u.test(hash ?? '') ||
+          ![pts, duration, size].every(value => /^\d+$/u.test(value ?? '') && Number.isSafeInteger(Number(value)))) throw Error('Invalid review frame hash.');
+      return { pts: Number(pts), duration: Number(duration), size: Number(size), hash: hash! };
+    });
+    const picture = await decode(['-map', '0:v:0', '-an', '-vsync', '0', '-c:v', 'rawvideo', '-enc_time_base', '1:' + rate]);
+    const frames = rows(picture);
+    if (!picture.includes('#tb 0: 1/' + rate + '\n') || frames.length !== expected.frames ||
+        frames.some((row, index) => row.pts !== index * step || row.duration !== step || row.size !== expected.width * expected.height * 3 / 2))
+      throw Error('Unverified video frame clock.');
+    let sound: string | null = null;
+    if (a) {
+      const sampleRate = Number(a.sample_rate), channels = Number(a.channels);
+      const proof = await decode(['-map', '0:a:0', '-vn', '-c:a', 'pcm_f32le']);
+      const samples = rows(proof);
+      let end = 0;
+      if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0 || !Number.isSafeInteger(channels) || channels <= 0 ||
+          !proof.includes('#tb 0: 1/' + sampleRate + '\n') || !samples.length ||
+          samples.some(row => { const invalid = row.pts !== end || row.duration <= 0 || row.size !== row.duration * channels * 4; end += row.duration; return invalid; }) ||
+          end < Math.ceil(expected.durationMs * sampleRate / 1000)) throw Error('Unverified audio extent or clock.');
+      sound = createHash('sha256').update(proof).digest('hex');
+    }
+    const display = JSON.stringify([v.pix_fmt, v.color_range, v.color_space, v.color_transfer, v.color_primaries, v.chroma_location,
+      v.field_order, v.sample_aspect_ratio, a?.sample_rate, a?.channels, a?.channel_layout]);
+    return { frames: frames.map(row => row.hash), sound, display };
+  }
+
   async inspectDeliveryAudioWindow(input: string, window: DeliveryAudioWindow) {
     const signal = AbortSignal.timeout(20_000);
     return inspectDeliveryAudioWindow(args => this.runProcess(this.ffmpegPath, args, { signal }), input, window);

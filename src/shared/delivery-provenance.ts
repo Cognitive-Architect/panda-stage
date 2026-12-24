@@ -100,7 +100,7 @@ export const DeliveryProvenanceResultSchema = z.discriminatedUnion('status', [
     transition: EditorialTransitionSchema.extend({ progress: z.number().min(0).max(1) }).optional(),
     sound: z.array(Sound.omit({ gainEnvelope: true }).extend({ sourceTimeMs: Scalar, gain: Scalar })).max(128),
     omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(), reviewRangeCoverage: DeliveryReviewRangeCoverageSchema.optional(),
-    reviewInheritance: z.strictObject({ sourceJobId: z.uuid(), status: z.enum(['inherited', 'not-equivalent', 'source-unavailable']),
+    reviewInheritance: z.strictObject({ sourceJobId: z.uuid(), status: z.enum(['inherited', 'partial-inherited', 'not-equivalent', 'source-unavailable']),
       affected: z.array(z.strictObject({ occurrenceId: z.uuid(), index: Time })).max(2048) }).optional(),
   }),
 ]);

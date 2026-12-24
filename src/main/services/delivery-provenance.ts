@@ -7,7 +7,7 @@ import { editorialClock, editorialSequence, editorialView, type EditorialSpan } 
 import { gainEnvelopeAt, selectEditorialAudioBus, selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialSourceTime } from '../../domain/selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../../domain/timeline/frame-grid';
-import { DeliveryProvenanceArchiveSchema } from '../../shared/delivery-provenance';
+import { DELIVERY_REVIEW_RANGE_CAPACITY, DeliveryProvenanceArchiveSchema } from '../../shared/delivery-provenance';
 import type { DeliveryProvenanceAction, DeliveryProvenanceArchive, DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import type { DeliveryMedia } from '../../shared/export-review';
 import type { ExportPreparationCandidate } from '../../shared/export-preparation-types';
@@ -264,10 +264,58 @@ export function locateDeclaredDeliveryRanges(archive: DeliveryProvenanceArchive,
 /** Archive provenance is necessary but not sufficient for rendered equivalence.
  * Compare full frozen scope, including transitions and all audio origins, without
  * treating labels, per-shot digests or a probe as a pixel/audio proof. */
-export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive): boolean {
+export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive, ignorePictureContent = false): boolean {
   const scope = ({ jobId, revision, capturedAt, ...rest }: DeliveryProvenanceArchive) => {
     void jobId; void revision; void capturedAt;
-    return rest;
+    return ignorePictureContent ? { ...rest, picture: rest.picture.map(({ contentSha256, ...span }) => { void contentSha256; return span; }) } : rest;
   };
   return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
+}
+
+/** Retain only complete subintervals with equal decoded pixels and proof of
+ * their immediate neighbor frames. The entire audio clock and samples must
+ * already have been proven equal. The frozen occurrence grid is unchanged. */
+export function equivalentDeliveryRanges(declarations: readonly Range[], before: readonly string[], after: readonly string[],
+  stored: readonly Range[] = [], capacity = DELIVERY_REVIEW_RANGE_CAPACITY): Range[] | undefined {
+  if (before.length !== after.length || stored.length > capacity) return undefined;
+  const equal = (frame: number) => frame < 0 || frame >= before.length || before[frame] === after[frame];
+  const proven: Frames[] = [];
+  for (let frame = 0; frame < before.length; frame++) {
+    if (!equal(frame - 1) || !equal(frame) || !equal(frame + 1)) continue;
+    const last = proven.at(-1);
+    if (last?.endFrame === frame) last.endFrame++;
+    else proven.push({ startFrame: frame, endFrame: frame + 1 });
+  }
+  const known = new Set(stored.map(row => JSON.stringify(row)));
+  const seen = new Set<string>();
+  const result: Range[] = [];
+  // Bound the amount of duplicate intersection work, too: many overlapping,
+  // differently bounded historical declarations may yield identical fragments.
+  // This is an explicit proof budget; exceeding it keeps the old declarations.
+  let remainingIntersections = capacity * 8;
+  for (const declaration of declarations) {
+    if (declaration.startFrame < 0 || declaration.endFrame > before.length) continue;
+    const key = JSON.stringify(declaration);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let left = 0, right = proven.length;
+    while (left < right) {
+      const mid = (left + right) >>> 1;
+      if (proven[mid]!.endFrame <= declaration.startFrame) left = mid + 1;
+      else right = mid;
+    }
+    for (let i = left; i < proven.length; i++) {
+      const interval = proven[i]!;
+      if (interval.startFrame >= declaration.endFrame) break;
+      if (--remainingIntersections < 0) return undefined;
+      const row = { ...declaration, startFrame: Math.max(declaration.startFrame, interval.startFrame),
+        endFrame: Math.min(declaration.endFrame, interval.endFrame) };
+      const fragment = JSON.stringify(row);
+      if (known.has(fragment)) continue;
+      if (stored.length + result.length >= capacity) return undefined;
+      known.add(fragment);
+      result.push(row);
+    }
+  }
+  return result;
 }

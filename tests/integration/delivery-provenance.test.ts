@@ -23,7 +23,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { equivalentDeliveryRanges, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
 import { buildProject } from '../unit/domain/testProject';
 import { DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
 import { QueueReceiptSchema } from '../../src/shared/export-queue';
@@ -404,3 +404,85 @@ it('records 65 distinct occurrences in bounded additions without losing earlier 
         unchecked: expect.objectContaining({ picture: [{ startFrame: 1536, endFrame: 1560 }] }) })]) } });
   } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
 }, 20_000);
+
+it('inherits only decoded equal half-open review intervals after a one-frame MP4 change', async () => {
+  const folder = await mkdtemp(path.join(tmpdir(), 'panda-delivery-local-review-'));
+  const root = path.join(folder, 'source.pandastage');
+  const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+    ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+  const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+    ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
+  const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+  const oldId = randomUUID(), newId = randomUUID(), audioId = randomUUID();
+  const wav = path.join(folder, 'audio.wav');
+  const start = (({ candidate }: FrozenExportInput) => ({
+    jobId: randomUUID(), completion: (async () => {
+      const outputPath = candidate.outputIntent.targetPath;
+      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=2',
+        '-i', wav, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
+        '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+        ...(outputPath.endsWith('changed-audio.mp4') ? ['-af', 'volume=0.5'] : []), '-t', '2', outputPath]);
+      return { outputPath, probe: await adapter.probeVideo(outputPath) };
+    })(),
+  })) as ExportService['startFormalExport'];
+  const store = new ExportQueueStore(path.join(folder, 'queue'), {
+    encryptStringAsync: async value => Buffer.from(value),
+    decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null });
+  const queue = new ExportQueue(store, { ...exporter(), startFormalExport: start }, undefined, undefined, undefined, undefined, undefined,
+    adapter.readDeliveryReviewMedia.bind(adapter));
+  try {
+    const diagnostic = pcmWav();
+    for (let i = 44; i < diagnostic.length; i += 2) diagnostic.writeInt16LE((i * 271 % 2048) - 1024, i);
+    await writeFile(wav, diagnostic);
+    const service = new ProjectService();
+    const created = await service.create(root, { name: '局部复查' });
+    const seed = new ShotService().create(created.project, { name: '重复镜头', durationMs: 1000 });
+    const shot = seed.shots.at(-1)!, sequenceId = randomUUID(), first = randomUUID(), repeat = randomUUID();
+    const project = ProjectSchema.parse({ ...seed, shots: [shot], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '两次出镜', occurrences: [
+        { id: first, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+        { id: repeat, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+      ] }] });
+    const saved = await service.save(root, project, 1);
+    await queue.open();
+    let edited = saved;
+    for (const [jobId, name] of [[oldId, 'old.mp4'], [newId, 'new.mp4'], [audioId, 'changed-audio.mp4']] as const) {
+      if (jobId === newId) edited = await service.save(root, ProjectSchema.parse({ ...saved.project, shots: [{ ...saved.project.shots[0]!,
+        camera: { mode: 'manual', keys: [{ timeMs: 417, centerX: 300, centerY: 300, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }] } }] }), 2);
+      const version = jobId === oldId ? saved : edited;
+      await queue.submit(root, { project: version.project, revision: jobId === oldId ? 1 : 2, dirty: false, openInstanceId: 1 }, {
+        jobId, outputPath: path.join(folder, name), target: { format: 'mp4', scope: { kind: 'sequence', sequenceId } },
+      });
+      await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+        { timeout: 10_000, interval: 25 });
+    }
+    const declarations = [first, repeat].map((occurrenceId, i) => ({
+      occurrenceId, startFrame: i * 24, endFrame: (i + 1) * 24, note: '人工声明', disposition: 'unresolved' as const,
+      pictureViewed: true, soundListened: true, subtitlesChecked: true, cutsChecked: true,
+    }));
+    await queue.provenance({ kind: 'provenance', jobId: oldId, timeMs: 0, reviewRangePatch: { kind: 'append', declarations }, expectedReviewRangeVersion: 0 });
+    const result = DeliveryProvenanceResultSchema.parse(await queue.provenance({ kind: 'provenance', jobId: newId, timeMs: 0,
+      inheritReviewFromJobId: oldId, expectedReviewRangeVersion: 0 }));
+    expect(result).toMatchObject({ reviewInheritance: { status: 'partial-inherited', affected: [{ occurrenceId: first, index: 0 }] },
+      reviewRangeCoverage: { wholeFilm: 'not-certified', recordVersion: 1,
+        occurrences: [{ occurrenceId: first, unchecked: { picture: [{ startFrame: 9, endFrame: 12 }], subtitles: [{ startFrame: 9, endFrame: 12 }] } },
+          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], cuts: [] } }] } });
+    expect(await queue.provenance({ kind: 'provenance', jobId: audioId, timeMs: 0, inheritReviewFromJobId: oldId,
+      expectedReviewRangeVersion: 0 })).toMatchObject({ reviewInheritance: { status: 'not-equivalent' },
+      reviewRangeCoverage: { recordVersion: 0, rangeTotal: 0 } });
+  } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
+}, 40_000);
+
+it('bounds fragmented inheritance with existing declarations and duplicate historical ranges', () => {
+  const row = { occurrenceId: randomUUID(), startFrame: 0, endFrame: 12, note: '旧版人工记录',
+    disposition: 'unresolved' as const, pictureViewed: true, soundListened: true, subtitlesChecked: true, cutsChecked: true };
+  const before = Array.from({ length: 12 }, () => 'same');
+  const after = before.map((value, index) => index === 3 || index === 8 ? 'changed' : value);
+  const existing = { ...row, startFrame: 0, endFrame: 2 };
+  expect(equivalentDeliveryRanges([row], before, after, [existing], 2)).toBeUndefined();
+  expect(equivalentDeliveryRanges([row, row], before, after, [existing], 3)).toEqual([
+    { ...row, startFrame: 5, endFrame: 7 }, { ...row, startFrame: 10, endFrame: 12 },
+  ]);
+  expect(existing).toEqual({ ...row, startFrame: 0, endFrame: 2 });
+});
