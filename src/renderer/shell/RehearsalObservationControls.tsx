@@ -362,7 +362,7 @@ export interface RehearsalObservationControlsProps {
   reachBones?: readonly { key: string; label: string; layerId: string; boneId: string }[];
   currentFrame: number;
   frameCount: number;
-  output: { width: number; height: number };
+  output: NonNullable<ObserveRehearsalAction['output']>;
   stageSize?: { width: number; height: number };
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
@@ -460,7 +460,7 @@ export function RehearsalObservationControls({
   const [format, setFormat] = useState<'default' | '720p' | 'native'>('default');
   const [cropWidth, setCropWidth] = useState<number>();
   const [cropHeight, setCropHeight] = useState<number>();
-  const output = format === '720p' ? { width: 1280, height: 720 } : format === 'native' && stageSize ? stageSize : defaultOutput;
+  const output: NonNullable<ObserveRehearsalAction['output']> = format === '720p' ? { width: 1280, height: 720 } : format === 'native' && stageSize ? stageSize : defaultOutput;
   const followWidth = cropWidth ?? Math.max(2, Math.round(output.width * .38));
   const followHeight = cropHeight ?? Math.max(2, Math.round(output.height * .42));
   const followInvalid = Boolean(followTargets?.length && (!Number.isInteger(followWidth) || followWidth < 2 || followWidth > output.width ||

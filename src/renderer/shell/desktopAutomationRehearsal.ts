@@ -118,7 +118,7 @@ type SequencePlan = {
 type Set = {
   occurrenceKey?: { input: OccurrenceKeyReworkInput; review?: { revision: number; source: Project;
     plan: Extract<ReturnType<typeof planOccurrenceKeyRework>, { status: 'ready' }>; viewed: boolean };
-    accepted?: { revision: number; takeId: string }; conflict?: string; acceptedArchive?: RehearsalDraft };
+    accepted?: { revision: number; takeId: string }; conflict?: string; acceptedArchive?: RehearsalDraft; explicitAcceptedArchiveId?: string };
   ensembleGrip?: true;
   ensembleFraming?: true;
   ensemblePartner?: true;

@@ -9,7 +9,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
 import { bindEffectCue } from '../../src/domain/services/EffectCueService';
-import { ProjectSchema } from '../../src/domain';
+import { ProjectSchema, type Project } from '../../src/domain';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import {
   applyShotTakeComposition,

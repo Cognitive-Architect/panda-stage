@@ -219,7 +219,7 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
     await change(group().querySelector('select')!, sequenceId + ':' + occurrenceId);
     await act(async () => selectionStore.toggleLayerSelection(layers[1]!));
     expect(selectionStore.getSelectedLayerId()).toBe(layers[0]);
-    expect(selectionStore.getSelectedTimeItems()).toEqual(selected.filter(item => item.layerId === layers[0]));
+    expect(selectionStore.getSelectedTimeItems()).toEqual(selected.filter(item => item.kind === 'property-key' && item.layerId === layers[0]));
     expect(group().querySelector('select')!.value).toBe('');
     expect(button('preview').disabled).toBe(true);
     await change(group().querySelector('select')!, sequenceId + ':' + secondOccurrence);
@@ -228,7 +228,7 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
     await act(async () => { expect(editor.undo()).toBe(true); });
     expect(group().querySelector('select')!.value).toBe(sequenceId + ':' + secondOccurrence);
     expect(group().querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
-    expect(selectionStore.getSelectedTimeItems().every(item => item.layerId === layers[0])).toBe(true);
+    expect(selectionStore.getSelectedTimeItems().every(item => item.kind === 'property-key' && item.layerId === layers[0])).toBe(true);
     await act(async () => { expect(editor.redo()).toBe(true); });
     expect(group().querySelector('select')!.value).toBe(sequenceId + ':' + secondOccurrence);
     // Explicitly selecting keys from B again is a legal key-only multi-track group.
