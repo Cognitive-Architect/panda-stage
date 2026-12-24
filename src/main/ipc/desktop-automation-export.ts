@@ -4,7 +4,7 @@ import { lstat, open } from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { productionExportSourceDigest } from './desktop-automation-production-recovery';
-import { publishPortableProjectSeal, readPortableProjectSealChunk, sealPortableProject } from '../services/portable-project-seal';
+import { type PortableProductionProgress, publishPortableProjectSeal, readPortableProjectSealChunk, sealPortableProject } from '../services/portable-project-seal';
 import type { Project } from '../../domain';
 import type { ProductionCheck } from '../../shared/export-production-check';
 import type { ExportCacheAction } from '../../shared/export-cache';
@@ -394,8 +394,11 @@ export function createDesktopExportJobs(
       return ok({ ...describe(job), accepted });
     },
     request(command: Exclude<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>, projectRoot: string,
-      captureProductionExport = false, canSealPackage?: () => boolean): DesktopAutomationResult {
+      captureProductionExport = false, canSealPackage?: () => boolean,
+      captureProgress?: () => Promise<PortableProductionProgress>): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
+      if (command.name === 'project.save-as' && command.sourceOperationId && (!command.sealPackage || !captureProgress))
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Select a stopped source operation only when sealing a saved copy.' };
       if (command.name === 'export.start' || command.name === 'export.mode') {
         if (!existing || existing.projectId !== command.session.projectId ||
           existing.instanceId !== command.session.instanceId) return missing();
@@ -458,7 +461,10 @@ export function createDesktopExportJobs(
         };
         job.copySettlement = projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
           project: snapshot.project, revision: snapshot.revision, openInstanceId: job.instanceId }, assertOpenInstance, command.sealPackage ? async (root, project) => {
-            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision);
+            const progress = command.sourceOperationId ? await captureProgress!() : undefined;
+            if (progress && (progress.operationId !== command.sourceOperationId || progress.originProjectId !== job.projectId ||
+                progress.sourceRevision !== job.revision)) throw Error('PRODUCTION_CHECKPOINT_CHANGED');
+            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision, progress);
             const file = await publishPortableProjectSeal(root, seal);
             job.package = { sha256: seal.sha256, totalBytes: seal.bytes.length, file };
           } : undefined).then((copy) => {

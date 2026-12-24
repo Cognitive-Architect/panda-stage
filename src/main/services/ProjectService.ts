@@ -4,7 +4,7 @@ import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } 
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
-import { comparePortableDependencies, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
+import { comparePortableDependencies, inspectPortableProgress, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import {
@@ -388,9 +388,10 @@ export class ProjectService {
   }
 
   async inspectPortableCopy(packagePath: string, sha256: string) {
-    const { entries, project, ...identity } = await readPortableProjectSeal(packagePath, sha256);
+    const { entries, project, progress, ...identity } = await readPortableProjectSeal(packagePath, sha256);
     return { ...identity, assetFiles: entries.size, shotCount: project.shots.length,
-      productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false };
+      productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
+      ...(progress && { sourceProgress: progress, authorization: 'not-established' }) };
   }
 
   async readPortableCopyChunk(request: { packagePath: string; sha256: string; byteOffset?: number; byteLimit?: number }) {
@@ -421,7 +422,7 @@ export class ProjectService {
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
       sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
-      productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false };
+      productionState: sealed.progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
 
   async inspectReceivedPortableCopy(request: { projectRoot: string; projectId: string; sha256: string; operationIds?: string[];
@@ -435,9 +436,11 @@ export class ProjectService {
         ? await comparePortableDependencies(root, project, base,
           await readPortableProjectSeal(request.latePackage.packagePath, request.latePackage.sha256),
           request.latePackage.shotOffset, request.latePackage.assetOffset) : undefined;
+      const sourceProgress = await inspectPortableProgress(root, project, base);
       return { receipt, confirmed: ['local-package-and-receiver-id-match'], operationState: 'unknown',
-        originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: 'unknown', next: 'query-original-owner-only' })),
-        notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: 'not-transferred',
+        originalOperations: (request.operationIds ?? []).map(operationId => ({ operationId, status: operationId === sourceProgress?.operationId ? 'source-progress-only' : 'unknown', next: 'query-original-owner-only' })),
+        ...(sourceProgress && { sourceProgress }),
+        notStartedByReceipt: ['automatic-operation-replay', 'automatic-payment'], productionState: sourceProgress ? 'source-progress-only' : 'not-transferred',
         resumeAvailable: false, authorization: 'not-established', ...(comparison && { comparison }) };
     });
   }

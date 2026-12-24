@@ -6,6 +6,12 @@ import { saveEditorialSequence } from '../../src/domain/services/EditorialSequen
 import { commitEditorialTransitionChoice, planEditorialTransitionChoice, discardEditorialTransitionReceipt } from '../../src/domain/services/EditorialTransitionChoiceService';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
+import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { capturePortableProductionProgress, createProductionRecoveryStore, productionRoot, type ProductionRecoveryJournal } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { ProductionScriptSchema } from '../../src/shared/structured-script-input';
+import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { sealPortableProject } from '../../src/main/services/portable-project-seal';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -445,4 +451,151 @@ it('allows portable copy handoff only from the authenticated socket command sche
     expect(DesktopAutomationSocketCommandSchema.safeParse(command).success).toBe(true);
     expect(DesktopRehearsalWorkbenchCommandSchema.safeParse(command).success).toBe(false);
   }
+});
+
+it('seals only selected stopped native production evidence, independently rechecks target dependencies, and never imports execution authority', async () => {
+  const sourceParent = await realpath(workspace()), recipient = await realpath(workspace());
+  const service = new ProjectService();
+  const created = await service.create(join(sourceParent, 'Origin.pandastage'), { name: 'Origin' });
+  const fixture = buildProject();
+  const original = ProjectSchema.parse({ ...fixture, id: created.project.id,
+    assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath, sha256: createHash('sha256').update(asset.id).digest('hex') })) });
+  for (const asset of original.assets) {
+    const name = join(created.projectRoot, asset.relativePath);
+    await mkdir(dirname(name), { recursive: true });
+    await writeFile(name, asset.id);
+  }
+  const image = original.assets.find(asset => asset.kind === 'image')!;
+  const binding = { kind: 'image' as const, assetId: image.id };
+  const script = '镜头：原杯\n道具：原杯';
+  const formal = planScriptPerformance(original, script, { overrides: { scene: { '1': { props: { '0': binding } } } } });
+  const saved = captureGenesisScriptSource(formal)!;
+  const shotId = formal.createdShotIds[0]!;
+  const layerId = saved.shots.find(row => row.id === shotId)!.layers.find(layer =>
+    layer.source.kind === 'asset' && layer.source.assetId === image.id)!.id;
+  const origin = await service.save(created.projectRoot, saved);
+  const operationId = randomUUID(), unknownId = randomUUID();
+  const slot = { blockIndex: 1, kind: 'prop' as const, index: 0 };
+  const plan = ProductionScriptSchema.parse({ units: [
+    { id: 'prior', script, slotAliases: { cup: slot } },
+    { id: 'depend', dependsOn: ['prior'], script: '镜头：续作\n道具：原杯', slotReferences: [{ target: slot, unitId: 'prior', alias: 'cup' }] },
+    { id: 'unknown', importMedia: { path: join(sourceParent, 'private-local.wav') } },
+    { id: 'independent', script: '镜头：独立' },
+  ] });
+  const journal: ProductionRecoveryJournal = { version: 1, operationId, signature: 'never-transfer-this-signature',
+    root: await productionRoot(origin.projectRoot), projectId: saved.id, baseRevision: 0, status: 'stopped', plan,
+    units: [{ id: 'prior', state: 'settled', proof: { kind: 'shots', ids: [shotId] },
+      step: { id: 'prior', status: 'succeeded', shotIds: [shotId], slotAliases: { cup: { shotId, layerId, binding } } } },
+    { id: 'depend', state: 'pending' }, { id: 'unknown', state: 'unknown', original: { requestId: unknownId } },
+    { id: 'independent', state: 'pending' }] };
+  const store = createProductionRecoveryStore(sourceParent);
+  const readDirector = async () => { throw Error('Unexpected director read'); };
+  await store.write({ ...journal, status: 'active' });
+  await expect(capturePortableProductionProgress(store, operationId, origin.projectRoot, origin.project, 3, readDirector)).rejects.toThrow('stopped');
+  await store.write(journal);
+  const progress = await capturePortableProductionProgress(store, operationId, origin.projectRoot, origin.project, 3, readDirector);
+  expect(progress.units.map(row => [row.id, row.state])).toEqual([
+    ['prior', 'verified'], ['depend', 'unstarted'], ['unknown', 'unknown'], ['independent', 'unstarted'],
+  ]);
+  const snapshot = { project: origin.project, revision: 3, dirty: false, openInstanceId: 1 };
+  const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: () => snapshot });
+  const jobs = createDesktopExportJobs(preparation, {
+    getActiveJobId: () => null, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null,
+  }, async () => { throw Error('A seal must never start export.'); }, () => snapshot, service);
+  const command = { name: 'project.save-as' as const, session: { sessionId: randomUUID(), projectId: saved.id, instanceId: 1 },
+    expectedRevision: 3, jobId: randomUUID(), parentDirectory: sourceParent, projectName: 'PortableProgress',
+    sourceOperationId: operationId, sealPackage: true as const };
+  const capture = () => capturePortableProductionProgress(store, operationId, origin.projectRoot, origin.project, 3, readDirector);
+  try {
+    expect(jobs.request({ ...command, sealPackage: undefined }, origin.projectRoot, false, () => true, capture))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(jobs.request(command, origin.projectRoot, false, () => true, capture)).toMatchObject({ ok: true, data: { phase: 'copying' } });
+    await jobs.whenCopySettled(command.jobId);
+    expect(jobs.inspect({ name: 'job.status', jobId: command.jobId })).toMatchObject({ ok: true, data: { status: 'completed' } });
+  } finally { preparation.dispose(); }
+  const bytes = await readFile(join(sourceParent, 'PortableProgress.pandastage', 'portable-project-seal.json'));
+  expect(bytes.toString()).not.toContain('never-transfer-this-signature');
+  expect(bytes.toString()).not.toContain('private-local.wav');
+  const file = join(recipient, 'package.json'), sha256 = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(file, bytes);
+  const received = await service.receivePortableCopy({ packagePath: file, sha256, parentDirectory: recipient, projectName: 'ReceivedProgress' });
+  const inspect = () => new ProjectService().inspectReceivedPortableCopy({ projectRoot: received.projectRoot,
+    projectId: received.projectId, sha256, operationIds: [operationId, randomUUID()] });
+  expect(await inspect()).toMatchObject({ productionState: 'source-progress-only', resumeAvailable: false,
+    authorization: 'not-established', sourceProgress: { checkpointDigest: progress.checkpointDigest,
+      units: [expect.objectContaining({ id: 'prior', managedAssets: [{ assetId: image.id, state: 'verified' }] }),
+        expect.objectContaining({ id: 'depend', next: 'explicit-target-authorization-required', blockedByManagedAssets: [] }),
+        expect.objectContaining({ id: 'unknown', original: { requestId: unknownId }, next: 'query-original-owner-only' }),
+        expect.objectContaining({ id: 'independent', blockedByManagedAssets: [] })] } });
+  await writeFile(join(received.projectRoot, image.relativePath), 'wrong bytes');
+  expect(await inspect()).toMatchObject({ sourceProgress: { units: [
+    expect.objectContaining({ id: 'prior', blockedByManagedAssets: [image.id] }),
+    expect.objectContaining({ id: 'depend', blockedByManagedAssets: [image.id] }),
+    expect.objectContaining({ id: 'unknown' }),
+    expect.objectContaining({ id: 'independent', blockedByManagedAssets: [] }),
+  ] } });
+  await writeFile(join(received.projectRoot, image.relativePath), image.id);
+  expect((await inspect()).sourceProgress?.units[1]?.blockedByManagedAssets).toEqual([]);
+  expect(await store.read(operationId)).toEqual(journal);
+  expect(await createProductionRecoveryStore(recipient).read(operationId)).toBeNull();
+  expect((await service.openReadOnly(origin.projectRoot)).project).toEqual(origin.project);
+  // Late source evidence must never overwrite the independently retained base.
+  await store.write({ ...journal, units: journal.units.map(unit => unit.id === 'unknown' ? { ...unit, state: 'failed' } : unit) });
+  const lateOrigin = await service.save(origin.projectRoot, ProjectSchema.parse({ ...origin.project, name: '原端续作回执' }));
+  const lateProgress = await capturePortableProductionProgress(store, operationId, origin.projectRoot, lateOrigin.project, 4, readDirector);
+  const lateCopy = await service.saveAsCopy({ projectRoot: origin.projectRoot, parentDirectory: sourceParent, projectName: 'LateProgress',
+    project: lateOrigin.project, revision: 4, openInstanceId: 1 }, () => undefined);
+  const late = await sealPortableProject(lateCopy.projectRoot, lateCopy.project, origin.projectRoot, lateOrigin.project, 4, lateProgress);
+  const latePath = join(recipient, 'late-progress.json');
+  await writeFile(latePath, late.bytes);
+  const beforeTarget = await service.openReadOnly(received.projectRoot);
+  expect(await service.inspectReceivedPortableCopy({ projectRoot: received.projectRoot, projectId: received.projectId, sha256,
+    latePackage: { packagePath: latePath, sha256: late.sha256 } })).toMatchObject({
+    comparison: { sourceProgressComparison: { operationId, baseCheckpointDigest: progress.checkpointDigest,
+      lateCheckpointDigest: lateProgress.checkpointDigest, applied: false, units: expect.arrayContaining([
+        { id: 'unknown', baseState: 'unknown', lateState: 'failed' },
+      ]) } },
+  });
+  expect((await inspect()).sourceProgress?.units[2]?.state).toBe('unknown');
+  expect(await service.openReadOnly(received.projectRoot)).toEqual(beforeTarget);
+});
+
+it('rechecks three selected asset IDs referencing one retained file within the unique-file budget', async () => {
+  const sourceParent = await realpath(workspace()), recipient = await realpath(workspace());
+  const service = new ProjectService();
+  const created = await service.create(join(sourceParent, 'Aliased.pandastage'), { name: 'Aliased' });
+  const bytes = Buffer.alloc(3 * 1024 * 1024, 42);
+  const relativePath = 'assets/shared.wav';
+  const contentSha256 = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(join(created.projectRoot, relativePath), bytes);
+  const assetIds = [randomUUID(), randomUUID(), randomUUID()];
+  const source = await service.save(created.projectRoot, ProjectSchema.parse({ ...created.project,
+    assets: assetIds.map((id, index) => ({ id, name: 'Shared ' + index, kind: 'audio', relativePath,
+      mimeType: 'audio/wav', durationMs: 1000, sha256: contentSha256 })) }));
+  const operationId = randomUUID();
+  const store = createProductionRecoveryStore(sourceParent);
+  const plan = ProductionScriptSchema.parse({ units: assetIds.map((assetId, index) => ({
+    id: 'use' + index, script: '镜头：续作', audioByOrdinal: { '1': { audioAssetId: assetId } },
+  })) });
+  await store.write({ version: 1, operationId, signature: 'local-checkpoint', root: await productionRoot(source.projectRoot),
+    projectId: source.project.id, baseRevision: 0, status: 'stopped', plan,
+    units: assetIds.map((_id, index) => ({ id: 'use' + index, state: 'pending' })) });
+  const progress = await capturePortableProductionProgress(store, operationId, source.projectRoot, source.project, 3,
+    async () => { throw Error('Unexpected director read'); });
+  const copy = await service.saveAsCopy({ projectRoot: source.projectRoot, parentDirectory: sourceParent,
+    projectName: 'SharedCopy', project: source.project, revision: 3, openInstanceId: 1 }, () => undefined);
+  const seal = await sealPortableProject(copy.projectRoot, copy.project, source.projectRoot, source.project, 3, progress);
+  const file = join(recipient, 'package.json');
+  await writeFile(file, seal.bytes);
+  const received = await service.receivePortableCopy({ packagePath: file, sha256: seal.sha256, parentDirectory: recipient, projectName: 'SharedReceived' });
+  const inspect = () => service.inspectReceivedPortableCopy({ projectRoot: received.projectRoot, projectId: received.projectId, sha256: seal.sha256 });
+  expect((await inspect()).sourceProgress?.units.map(row => row.managedAssets)).toEqual(
+    assetIds.map(assetId => [{ assetId, state: 'verified' }]));
+  const originalTarget = (await service.openReadOnly(received.projectRoot)).project;
+  await service.save(received.projectRoot, ProjectSchema.parse({ ...originalTarget, assets: originalTarget.assets.map(asset =>
+    asset.id === assetIds[1] ? { ...asset, sha256: 'a'.repeat(64) } : asset) }));
+  expect((await inspect()).sourceProgress?.units.map(row => row.blockedByManagedAssets)).toEqual([[], [assetIds[1]], []]);
+  await service.save(received.projectRoot, originalTarget);
+  await writeFile(join(received.projectRoot, relativePath), 'altered');
+  expect((await inspect()).sourceProgress?.units.map(row => row.blockedByManagedAssets)).toEqual(assetIds.map(id => [id]));
 });

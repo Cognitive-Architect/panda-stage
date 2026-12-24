@@ -8,6 +8,7 @@ import type { DirectorReceipt } from '../../shared/desktop-automation-director-a
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
 import { animationTargetIdentity, ShotMotionSchema } from '../../domain/models/animationCore';
 import { observeDirectorRootTrackEvidence, observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
+import type { PortableProductionProgress } from '../services/portable-project-seal';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
@@ -431,4 +432,35 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
         return { ...row, ...(blockedBy && { blockedBy }) };
       }),
       eligible, conditional: journal.status === 'cancelled' ? [] : conditional }, steps };
+}
+
+/** Selected native checkpoint projection, never a copied executable plan or
+ * journal. External result paths, signatures, and dispatch credentials stay
+ * in the original recovery owner. The recipient must authorize new work. */
+export async function capturePortableProductionProgress(store: ReturnType<typeof createProductionRecoveryStore>,
+  operationId: string, root: string, project: Project, revision: number,
+  readDirector: (reviewId: string) => Promise<DirectorReceipt>): Promise<PortableProductionProgress> {
+  const journal = await store.read(operationId);
+  if (!journal || journal.root !== await productionRoot(root) || journal.projectId !== project.id ||
+      journal.status === 'active' || typeof journal.plan === 'string' || !('units' in journal.plan))
+    throw Error('Select an existing stopped production checkpoint for this saved Project.');
+  const checkpointDigest = digest(journal);
+  const evidence = await inspectProductionRestart(journal, project, readDirector);
+  const plan = journal.plan.units;
+  const units: PortableProductionProgress['units'] = evidence.data.units.map((row, index) => {
+    const unit = plan[index]!;
+    const inputs = productionUnitInputs(unit, id => evidence.steps.get(id));
+    const assets = [...Object.values(row.step?.slotAliases ?? {}), ...inputs.requiredSlots.flatMap(item => item.slot ? [item.slot] : [])]
+      .flatMap(slot => slot.binding.kind === 'image' ? [slot.binding.assetId] : []);
+    const state = row.state === 'verified' ? row.step?.status === 'succeeded' ? 'verified' : 'partial'
+      : row.state === 'pending' ? (journal.status === 'cancelled' ? 'cancelled' : 'unstarted') : row.state;
+    return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(row.original && { original: row.original }),
+      assetIds: [...new Set([...assets, ...('script' in unit ? Object.values(unit.audioByOrdinal ?? {})
+        .flatMap(audio => audio.audioAssetId && project.assets.some(asset => asset.id === audio.audioAssetId) ? [audio.audioAssetId] : []) : [])])],
+      ...(row.blockedBy && { sourceBlocker: row.blockedBy }) };
+  });
+  const after = await store.read(operationId);
+  if (!after || digest(after) !== checkpointDigest) throw Error('Production checkpoint changed while sealing.');
+  return { operationId, originProjectId: project.id, sourceRevision: revision, sourceStatus: journal.status,
+    checkpointDigest, planDigest: digest(journal.plan), units };
 }

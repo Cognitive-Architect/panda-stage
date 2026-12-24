@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 import { canonicalFeedbackRoot, createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
 import { feedbackDraftPreview, rankFeedbackDrafts } from '../../shared/production-feedback-draft';
-import { createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
+import { capturePortableProductionProgress, createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -2791,7 +2791,10 @@ export async function startDesktopAutomation(options: {
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
           root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
-            : jobs.request(command, root, false, canSealPackage));
+            : jobs.request(command, root, false, canSealPackage, command.name === 'project.save-as' && command.sourceOperationId
+              ? async () => capturePortableProductionProgress(recoveryStore, command.sourceOperationId!, root,
+                await savedProductionProject(root, command.session.projectId), command.expectedRevision,
+                reviewId => directorReviews.get(command.session.projectId, root, reviewId)) : undefined));
         return;
       }
       if (command.name === 'asset.import' && !options.importAssets) {

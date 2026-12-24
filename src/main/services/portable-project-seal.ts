@@ -5,10 +5,11 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
+import { ProductionRecoveryBlockerSchema } from '../../shared/structured-script-input';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 // A deliberately bounded, self-contained manifest + bytes, not a directory
-// reference. No cache, recovery, account credentials or arbitrary files enter.
+// reference. No executable recovery journal, credentials or arbitrary files enter.
 const MAX_PACKAGE_BYTES = 8 * 1024 * 1024;
 const PACKAGE_FILENAME = 'portable-project-seal.json';
 const RECEIPT_FILENAME = 'portable-project-receipt.json';
@@ -71,7 +72,8 @@ async function readPortableFile(canonical: string, parts: string[], limit: numbe
 }
 
 /** Called inside the existing native copy transaction, before publication. */
-export async function sealPortableProject(root: string, project: Project, sourceRoot: string, origin: Project, revision: number) {
+export async function sealPortableProject(root: string, project: Project, sourceRoot: string, origin: Project, revision: number,
+  progress?: PortableProductionProgress) {
   assertPortable(project);
   const source = await canonicalDirectory(sourceRoot);
   const manifest = await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES);
@@ -102,16 +104,39 @@ export async function sealPortableProject(root: string, project: Project, source
   }
   if (!(await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES)).equals(manifest)) throw denied();
   const bytes = Buffer.from(JSON.stringify({ version: 1, kind: 'project-copy', originProjectId: origin.id, revision,
-    projectId: project.id, entries }));
+    projectId: project.id, entries, ...(progress && { progress: PortableProductionProgressSchema.parse(progress) }) }));
   if (bytes.length > MAX_PACKAGE_BYTES) throw denied();
   return { bytes, sha256: digest(bytes) };
 }
 
 
+const unitId = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
+const PortableProductionProgressSchema = z.strictObject({
+  operationId: z.uuid(), originProjectId: z.uuid(), sourceRevision: z.int().nonnegative().safe(),
+  planDigest: z.hash('sha256'), checkpointDigest: z.hash('sha256'),
+  sourceStatus: z.enum(['stopped', 'cancelled']),
+  units: z.array(z.strictObject({
+    id: unitId, dependsOn: z.array(unitId).max(31),
+    state: z.enum(['verified', 'partial', 'unknown', 'unstarted', 'failed', 'cancelled']),
+    original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional(),
+    assetIds: z.array(z.uuid()).max(128),
+    sourceBlocker: ProductionRecoveryBlockerSchema.optional(),
+  })).min(1).max(32),
+}).refine(progress => {
+  const seen = new Set<string>();
+  return progress.units.every(unit => {
+    if (seen.has(unit.id) || unit.dependsOn.some(id => !seen.has(id)) || new Set(unit.assetIds).size !== unit.assetIds.length) return false;
+    seen.add(unit.id);
+    return true;
+  });
+}, 'Portable progress must follow the original plan.');
+export type PortableProductionProgress = z.infer<typeof PortableProductionProgressSchema>;
+
 const PackageSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('project-copy'), originProjectId: z.uuid(),
   revision: z.number().int().nonnegative().safe(), projectId: z.uuid(),
   entries: z.array(z.strictObject({ relativePath: z.string().min(1), sha256: z.hash('sha256'), bytesBase64: z.string() })).min(1),
+  progress: PortableProductionProgressSchema.optional(),
 });
 const portableParts = (relativePath: string) => {
   const parts = relativePath.split('/');
@@ -122,7 +147,7 @@ const portableParts = (relativePath: string) => {
 };
 
 /** Recipient verifies explicitly chosen immutable local bytes, never a source path
- * supplied by the package. The manifest contains no operation/authorization journal. */
+ * supplied by the package. The optional read-only progress summary is never execution authorization. */
 async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   if (!path.isAbsolute(packagePath) || path.extname(packagePath).toLowerCase() !== '.json') throw denied();
   const absolute = path.resolve(packagePath);
@@ -146,7 +171,9 @@ async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   if (!manifest) throw denied();
   const project = ProjectSchema.parse(JSON.parse(manifest.toString('utf8')));
   assertPortable(project);
-  if (project.id !== envelope.projectId) throw denied();
+  if (project.id !== envelope.projectId || (envelope.progress &&
+      (envelope.progress.originProjectId !== envelope.originProjectId || envelope.progress.sourceRevision !== envelope.revision ||
+        envelope.progress.units.some(unit => unit.assetIds.some(id => !project.assets.some(asset => asset.id === id)))))) throw denied();
   entries.delete('project.json');
   const expected = new Set<string>();
   for (const asset of project.assets) {
@@ -158,12 +185,12 @@ async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   }
   if (expected.size !== entries.size || [...entries.keys()].some(name => !expected.has(name))) throw denied();
   return { project, entries, originProjectId: envelope.originProjectId, sealedProjectId: envelope.projectId,
-    revision: envelope.revision, sha256: expectedSha256, bytes };
+    revision: envelope.revision, sha256: expectedSha256, bytes, progress: envelope.progress };
 }
 
 export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
-  const { project, entries, originProjectId, sealedProjectId, revision, sha256 } = await readVerifiedSeal(packagePath, expectedSha256);
-  return { project, entries, originProjectId, sealedProjectId, revision, sha256 };
+  const { project, entries, originProjectId, sealedProjectId, revision, sha256, progress } = await readVerifiedSeal(packagePath, expectedSha256);
+  return { project, entries, originProjectId, sealedProjectId, revision, sha256, ...(progress && { progress }) };
 }
 
 /** Persist the exact original envelope in the explicitly chosen, newly created
@@ -267,8 +294,60 @@ export async function comparePortableDependencies(root: string, current: Project
     const before = sealedAsset(base, asset(base.project)), local = await assetBytes(asset(current)), incoming = sealedAsset(late, asset(late.project));
     assets.push({ assetId, status: status(before, local, incoming) });
   }
-  return { shots, assets, sourceRevision: late.revision, shotTotal: shotIds.length, assetTotal: assetIds.length,
+  const sourceProgressComparison = base.progress && late.progress && base.progress.operationId === late.progress.operationId &&
+      base.progress.planDigest === late.progress.planDigest &&
+      stableReceiptJson(base.progress.units.map(({ id, dependsOn }) => ({ id, dependsOn }))) ===
+      stableReceiptJson(late.progress.units.map(({ id, dependsOn }) => ({ id, dependsOn }))) ? {
+      operationId: base.progress.operationId, baseCheckpointDigest: base.progress.checkpointDigest,
+      lateCheckpointDigest: late.progress.checkpointDigest, units: base.progress.units.map(unit => ({
+        id: unit.id, baseState: unit.state,
+        lateState: late.progress!.units.find(candidate => candidate.id === unit.id)?.state ?? 'unknown',
+      })), applied: false, authorization: 'not-established',
+    } : undefined;
+  return { shots, assets, ...(sourceProgressComparison && { sourceProgressComparison }), sourceRevision: late.revision, shotTotal: shotIds.length, assetTotal: assetIds.length,
     nextShotOffset: shotOffset + shots.length < shotIds.length ? shotOffset + shots.length : null,
     nextAssetOffset: assetOffset + assets.length < assetIds.length ? assetOffset + assets.length : null, applied: false, authorization: 'not-established',
     scope: 'saved-shot-data-and-managed-asset-bytes', wholeProjectEquivalent: false };
+}
+
+/** Independently recheck only the explicitly evidenced managed asset bindings.
+ * This is not a complete dependency closure or permission to resume a plan. */
+export async function inspectPortableProgress(root: string, current: Project, base: PortableContent) {
+  const progress = base.progress;
+  if (!progress) return undefined;
+  const canonical = await canonicalDirectory(root);
+  const assetStates = new Map<string, 'verified' | 'missing-or-changed'>();
+  const reads = new Map<string, { bytes: Buffer; sha256: string } | undefined>();
+  let remaining = MAX_PACKAGE_BYTES;
+  for (const id of new Set(progress.units.flatMap(unit => unit.assetIds))) {
+    const asset = current.assets.find(row => row.id === id);
+    const original = base.project.assets.find(row => row.id === id);
+    const expected = original && base.entries.get(original.relativePath.replace(/\\/gu, '/'));
+    let verified = false;
+    if (asset && original && expected && asset.relativePath === original.relativePath) {
+      const relative = asset.relativePath.replace(/\\/gu, '/');
+      // Multiple catalog IDs may refer to one physical retained asset. The
+      // package budget counts unique files, not the number of bindings.
+      if (!reads.has(relative)) {
+        try {
+          const bytes = await readPortableFile(canonical, portableParts(relative), remaining);
+          remaining -= bytes.length;
+          reads.set(relative, { bytes, sha256: digest(bytes) });
+        } catch { reads.set(relative, undefined); }
+      }
+      const read = reads.get(relative);
+      verified = !!read && read.bytes.equals(expected) && (!asset.sha256 || read.sha256 === asset.sha256);
+    }
+    assetStates.set(id, verified ? 'verified' : 'missing-or-changed');
+  }
+  return { ...progress, evidenceScope: 'source-recovery-receipt-and-selected-managed-asset-bindings',
+    sourceEvidence: 'package-bound-source-recovery-only', authorization: 'not-established',
+    units: progress.units.map(unit => ({
+      ...unit, managedAssets: unit.assetIds.map(assetId => ({ assetId, state: assetStates.get(assetId)! })),
+      blockedByManagedAssets: unit.assetIds.filter(id => assetStates.get(id) !== 'verified'),
+      next: unit.state === 'unknown' ? 'query-original-owner-only' : unit.state !== 'unstarted' ? 'review-source-receipt-only'
+        : unit.assetIds.some(id => assetStates.get(id) !== 'verified') ? 'restore-selected-managed-dependency'
+          : unit.sourceBlocker ? 'resolve-original-dependency' : 'explicit-target-authorization-required',
+    })),
+  };
 }
