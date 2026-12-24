@@ -58,6 +58,52 @@ const StagedOverlap = z.strictObject({
   ...Range.shape,
   reason: z.string().trim().min(1).max(120),
 });
+// Directly specified source-space coordinates; no inference from unrelated pixel crops.
+const EyeRegion = z.strictObject({ x: z.number().finite(), y: z.number().finite(), width: z.number().finite().positive(), height: z.number().finite().positive() });
+const MarkedGripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().min(1).max(200), x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
+export const RehearsalOcclusionRuleSchema = z.strictObject({
+  occluderLayerId: z.uuid(), subjectLayerId: z.uuid(), eyeRegion: EyeRegion,
+  eyeRegionSpace: z.enum(['display', 'subject-head']).optional(),
+  ignoredFrames: z.array(Frame).max(24).optional(),
+}).refine(row => row.occluderLayerId !== row.subjectLayerId);
+export const RehearsalGripRuleSchema = z.strictObject({
+  referenceId: z.uuid(), handPoint: MarkedGripPoint, propPoint: MarkedGripPoint,
+  gripStartFrame: Frame, releaseFrame: Frame, slipThresholdPx: z.number().finite().nonnegative().optional(),
+  occludedFrames: z.array(Frame).max(24).optional(),
+  // A directorial declaration is an annotation only. Native offset measurements remain visible.
+  intentionalOffsetFrames: z.array(Frame).max(24).optional(),
+}).refine(row => row.gripStartFrame < row.releaseFrame &&
+  row.handPoint.layerId !== row.propPoint.layerId &&
+  [...row.occludedFrames ?? [], ...row.intentionalOffsetFrames ?? []].every(frame => frame >= row.gripStartFrame && frame < row.releaseFrame));
+
+const NativeInterval = z.strictObject({ firstFrame: Frame, lastFrame: Frame });
+const UnknownNativeInterval = NativeInterval.extend({ reason: z.string() });
+const NativePeak = z.strictObject({ frame: Frame, timeMs: Frame });
+const ReviewDigest = z.string().regex(/^[a-f0-9]{64}$/);
+export const RehearsalPerformanceReviewSchema = z.strictObject({
+  eye: z.strictObject({
+    input: RehearsalOcclusionRuleSchema,
+    firstFrame: Frame, lastFrame: Frame,
+    status: z.enum(['clear', 'occluded', 'unverified']),
+    evidence: z.literal('geometric-suspicion'),
+    checkDigest: ReviewDigest.optional(),
+    peak: NativePeak.extend({ overlapRatio: z.number().min(0).max(1), adjacentFrames: z.tuple([Frame, Frame]) }).optional(),
+    suspiciousRanges: z.array(NativeInterval.extend({ peakFrame: Frame, peakTimeMs: Frame, peakOverlapRatio: z.number().min(0).max(1) })).max(24),
+    ignoredFrames: z.array(Frame).max(24), checkedRanges: z.array(NativeInterval).max(24), unverifiedRanges: z.array(UnknownNativeInterval).max(24),
+  }).optional(),
+  grip: z.strictObject({
+    input: RehearsalGripRuleSchema, referenceVersion: Frame.positive().optional(),
+    status: z.enum(['clear', 'slip-detected', 'partial-unverifiable', 'unverifiable']),
+    evidence: z.literal('stage-world-grip-offset'),
+    checkDigest: ReviewDigest.optional(),
+    peak: NativePeak.extend({ addedSlipPx: z.number().nonnegative() }).optional(),
+    peakNeighborFrames: z.array(Frame).max(3), verifiableRanges: z.array(NativeInterval).max(24),
+    unverifiableRanges: z.array(UnknownNativeInterval).max(24),
+    slipFrames: z.array(NativePeak.extend({ addedSlipPx: z.number().nonnegative() })).max(24),
+  }).optional(),
+});
+export type RehearsalPerformanceReview = z.infer<typeof RehearsalPerformanceReviewSchema>;
+
 export const RehearsalObservationAuditSchema = z.strictObject({
   // Explicit fixed ground contract. A moving prop or intentional slide is
   // not automatically treated as stationary, even when a contact is inferred.
@@ -73,6 +119,8 @@ export const RehearsalObservationAuditSchema = z.strictObject({
   intentionalSlide: z.strictObject({ layerId: z.uuid(), boneId: z.uuid().optional(), ...Range.shape }).optional(),
   stagedOverlap: StagedOverlap.refine(row => row.layerIds[0] !== row.layerIds[1] && row.startFrame <= row.endFrame).optional(),
   contactSound: RehearsalContactSoundSchema.optional(),
+  eyeOcclusion: RehearsalOcclusionRuleSchema.optional(),
+  gripSlip: RehearsalGripRuleSchema.optional(),
   notes: z.array(Note).max(16).optional(),
   pictureComparison: z.strictObject({ referenceId: z.uuid(), candidateId: z.uuid(),
     region: ReviewPixelRegionSchema.optional(), locationLayerId: z.uuid().optional() })
@@ -138,6 +186,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   supportUnchecked: z.array(Range).max(24), supportEvidence: RehearsalSupportEvidenceSchema.optional(), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
   intentionalSlideStatus: z.enum(['applied', 'not-applied']).optional(),
   stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
+  performanceReview: RehearsalPerformanceReviewSchema.optional(),
   pictureReview: z.literal('not-inspected'),
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),
   soundReview: z.enum(['available-not-listened', 'not-captured']),

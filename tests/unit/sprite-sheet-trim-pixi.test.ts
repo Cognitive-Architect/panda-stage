@@ -1,3 +1,4 @@
+import { deflateSync } from 'node:zlib';
 import path from 'node:path';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -446,4 +447,27 @@ describe('S03-B transparent trim, output scale, padding/extrusion, and PixiJS mu
       await rm(parent, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+
+it('rejects duplicate IHDR, excessive dimensions and excess inflated scanline bytes before allocating a raster', () => {
+  const png = encodeRgbaPng({ width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) });
+  const signatureAndHeader = png.subarray(0, 33);
+  const chunk = (name: string, bytes: Uint8Array) => {
+    const result = Buffer.alloc(12 + bytes.length);
+    result.writeUInt32BE(bytes.length);
+    result.write(name, 4, 'ascii');
+    result.set(bytes, 8);
+    return result;
+  };
+  const duplicate = Buffer.concat([signatureAndHeader, png.subarray(8, 33), png.subarray(33)]);
+  expect(() => decodeRgbaPng(duplicate, 4)).toThrow(/IHDR/);
+  const excessive = Uint8Array.from(png);
+  new DataView(excessive.buffer).setUint32(16, 3);
+  expect(() => decodeRgbaPng(excessive, 2)).toThrow(/budget/);
+  // A 1x1 RGBA raster needs exactly 5 inflated scanline bytes. Six is
+  // enough to prove the bounded zlib call without a large test bomb.
+  const oversizedStream = Buffer.concat([signatureAndHeader, chunk('IDAT', deflateSync(new Uint8Array(6))), chunk('IEND', new Uint8Array())]);
+  expect(() => decodeRgbaPng(oversizedStream, 4)).toThrow();
+  expect(decodeRgbaPng(png, 1).data).toEqual(new Uint8Array([0, 0, 0, 255]));
 });

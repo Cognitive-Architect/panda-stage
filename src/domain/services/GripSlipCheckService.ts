@@ -115,6 +115,22 @@ function groupUnverifiable(entries: readonly { frame: number; reason: string }[]
 export function inspectGripSlip(project: Project, input: GripSlipCheckInput): GripSlipCheckReport {
   const shot = project.shots.find(row => row.id === input.shotId);
   if (!shot) throw new Error('找不到目标镜头。');
+  const { baseline, candidate } = resolveGripSlipVersions(project, shot, input);
+  return inspectGripSlipVersions({ ...baseline, project }, { ...candidate, project }, input);
+}
+
+/** Same native comparison engine for two independently frozen rehearsal lanes.
+ * These IDs are the caller's actual frozen lane identities, not persisted Takes. */
+export function inspectGripSlipVersions(
+  baseline: { id: string; shot: Shot; project: Project },
+  candidate: { id: string; shot: Shot; project: Project },
+  input: GripSlipCheckInput,
+): GripSlipCheckReport {
+  const project = candidate.project;
+  if (baseline.id === candidate.id || baseline.project.id !== project.id || baseline.project.fps !== project.fps ||
+      baseline.shot.id !== input.shotId || candidate.shot.id !== input.shotId) {
+    throw new Error('两份独立版本须使用同一镜头及时间基准。');
+  }
   if (!Number.isSafeInteger(input.gripStartFrame) || !Number.isSafeInteger(input.releaseFrame) ||
       input.gripStartFrame < 0 || input.releaseFrame <= input.gripStartFrame) {
     throw new Error('请指定合法的握住帧与松手帧（松手帧须晚于握住帧）。');
@@ -129,7 +145,6 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
     }
   }
 
-  const { baseline, candidate } = resolveGripSlipVersions(project, shot, input);
   const baselineShot = baseline.shot, candidateShot = candidate.shot;
   if (input.occludedFrames?.some(frame => !Number.isSafeInteger(frame) || frame < 0)) {
     throw new Error('遮挡帧须为非负整数。');
@@ -157,8 +172,8 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
       unverifiableEntries.push({ frame, reason: '握点被遮挡，请回到真实画面查看。' });
       continue;
     }
-    const bh = sampleGripPoint(project, baselineShot, input.handPoint, timeMs);
-    const bp = sampleGripPoint(project, baselineShot, input.propPoint, timeMs);
+    const bh = sampleGripPoint(baseline.project, baselineShot, input.handPoint, timeMs);
+    const bp = sampleGripPoint(baseline.project, baselineShot, input.propPoint, timeMs);
     const ch = sampleGripPoint(project, candidateShot, input.handPoint, timeMs);
     const cp = sampleGripPoint(project, candidateShot, input.propPoint, timeMs);
     if (!bh.position || !bp.position || !ch.position || !cp.position) {
@@ -197,7 +212,7 @@ export function inspectGripSlip(project: Project, input: GripSlipCheckInput): Gr
     firstFrame: endFrame, lastFrame: input.releaseFrame - 1, reason: '画格超出镜头时长，无法核对握点。',
   });
   const checkDigest = bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson({
-    fps: project.fps, shotId: shot.id, handPoint: input.handPoint, propPoint: input.propPoint,
+    fps: project.fps, shotId: input.shotId, handPoint: input.handPoint, propPoint: input.propPoint,
     baselineTakeId: baseline.id, candidateTakeId: candidate.id,
     gripStartFrame: input.gripStartFrame, releaseFrame: input.releaseFrame, slipThresholdPx,
     samples, unverifiableRanges,

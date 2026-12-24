@@ -480,7 +480,11 @@ const ObserveRehearsalActionSchema = z.strictObject({
       priorityFrames.every(frame => frame >= startFrame && frame <= endFrame))) &&
     [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
-    (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true),
+    (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true) &&
+    (!audit?.eyeOcclusion || !projectTimeline && !editorialSequenceId &&
+      (audit.eyeOcclusion.ignoredFrames?.every(frame => frame >= startFrame && frame <= endFrame) ?? true)) &&
+    (!audit?.gripSlip || !projectTimeline && !editorialSequenceId &&
+      audit.gripSlip.gripStartFrame >= startFrame && audit.gripSlip.releaseFrame <= endFrame + 1),
     'Select up to 24 Shot frames or 120 consecutive project or sequence frames.').optional(),
   perCandidateSamples: z.array(z.strictObject({
     candidateId: z.uuid(), samples: ObservationSamplesSchema,
@@ -499,6 +503,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     a.candidateVersions.every((row, i) => row.id === a.candidateIds[i])), 'Match the selected candidate IDs and versions exactly.')
   .refine(a => !a.continuous || (a.delivery !== 'geometry' && !a.region &&
     (a.continuous.audit?.notes?.every(note => a.candidateIds.includes(note.candidateId)) ?? true) &&
+    (!a.continuous.audit?.gripSlip || (a.candidateIds.length >= 2 && a.candidateIds.includes(a.continuous.audit.gripSlip.referenceId))) &&
     (() => {
       const range = a.continuous!;
       const trial = range.methodTrial;

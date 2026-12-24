@@ -4,7 +4,7 @@ import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary
 import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
 import { EditorialRangeSupportSchema, formatEditorialFrameSpan, type editorialReviewTargets } from '../../shared/rehearsal-editorial-observation';
 import { DEFAULT_OBSERVATION_OUTPUT_SIZE, MAX_PROJECT_REHEARSAL_FRAMES, ObservationReachProbeSchema, ObservationSamplesSchema, observationRegionFits } from '../../shared/desktop-frame-observation';
-import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
+import { AuthoredReviewIssueLabels, AuthoredReviewIssueSchema, EditorialReviewClueSchema, EditorialReviewEvidenceSchema, ReviewPixelRegionSchema, RehearsalAuditGroupSchema, RehearsalAuditReportSchema, RehearsalOcclusionRuleSchema, RehearsalGripRuleSchema, type AuthoredReviewSource, type RehearsalAuditFinding, type RehearsalAuditLocator, type RehearsalAuditReport } from '../../shared/rehearsal-observation-audit';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { z } from 'zod';
 import type { DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -138,13 +138,13 @@ const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
   'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移',
 };
-function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditReport;
-  jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void }) {
+function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump }: { report: RehearsalAuditReport;
+  jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void; performanceReferenceJump?: (finding: RehearsalAuditLocator) => void; eyeReferenceJump?: (finding: RehearsalAuditLocator) => void }) {
   const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
     startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
   const slideApplied = report.intentionalSlideStatus === 'applied' && !!report.intentionalSlide?.boneId &&
     report.intentionalSlide.boneId === report.supportEvidence?.boneId && report.intentionalSlide.layerId === report.supportEvidence?.layerId;
-  return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length} 项</summary>
+  return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length + (report.performanceReview?.eye?.peak ? 1 : 0) + (report.performanceReview?.grip?.peak ? 1 : 0)} 项</summary>
     <p>留有画格：{format(report.retainedFrames) || '无'}。成像、遮挡和听感未自动检查。</p>
     {report.pictureEvidence && (() => {
       const evidence = report.pictureEvidence;
@@ -157,6 +157,32 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
           {referenceJump && <Button variant="secondary" onClick={() => referenceJump({ timeMs: change.timeMs,
             layerIds: evidence.locationLayerId ? [evidence.locationLayerId] : [] })}>回到原版同帧</Button>}
         </p>}
+      </section>;
+    })()}
+    {report.performanceReview?.eye && (() => {
+      const eye = report.performanceReview.eye, peak = eye.peak;
+      const retained = peak && report.retainedFrames.some(range => peak.frame >= range.startFrame && peak.frame <= range.endFrame);
+      return <section aria-label="眼部遮挡几何疑点">
+        <p>眼部遮挡几何疑点（非像素裁判） · {{ clear: '未见几何疑点', occluded: '发现几何疑点', unverified: '未能核对' }[eye.status]}</p>
+        <p>已核几何：{eye.checkedRanges.map(range => 'F' + range.firstFrame + '–F' + range.lastFrame).join('、') || '无'}。</p>
+        {eye.input.ignoredFrames?.length ? <p>声明故意遮眼 F{eye.input.ignoredFrames.join('、F')}；实际几何相叠但略过提示 F{eye.ignoredFrames.join('、F') || '无'}。</p> : null}
+        {eye.unverifiedRanges.map(range => <p key={range.firstFrame}>未查 F{range.firstFrame}–F{range.lastFrame}：{range.reason}</p>)}
+        {peak && <p>峰帧 F{peak.frame} · {(peak.overlapRatio * 100).toFixed(1)}% 几何眼框相叠
+          {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位遮挡峰帧</Button>}{eyeReferenceJump && <Button variant="secondary" onClick={() => eyeReferenceJump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>回原版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
+      </section>;
+    })()}
+    {report.performanceReview?.grip && (() => {
+      const grip = report.performanceReview.grip, peak = grip.peak;
+      const retained = peak && report.retainedFrames.some(range => peak.frame >= range.startFrame && peak.frame <= range.endFrame);
+      const layers = [grip.input.handPoint.layerId, grip.input.propPoint.layerId];
+      return <section aria-label="握持滑动疑点">
+        <p>握持滑动（舞台世界握点，非像素裁判） · [F{grip.input.gripStartFrame}, F{grip.input.releaseFrame}) ·
+          {{ clear: '未见新增滑动', 'slip-detected': '发现新增滑动', 'partial-unverifiable': '部分未核', unverifiable: '未能核对' }[grip.status]}</p>
+        {grip.input.intentionalOffsetFrames?.length ? <p>声明故意偏移 F{grip.input.intentionalOffsetFrames.join('、F')}；不抹去实际测量。</p> : null}
+        {grip.unverifiableRanges.map(range => <p key={range.firstFrame}>未查 F{range.firstFrame}–F{range.lastFrame}：{range.reason}</p>)}
+        {peak && <p>峰帧 F{peak.frame} · 新增偏移 {peak.addedSlipPx.toFixed(1)} px
+          {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: layers })}>定位握持峰帧</Button>}
+          {performanceReferenceJump && <Button variant="secondary" onClick={() => performanceReferenceJump({ timeMs: peak.timeMs, layerIds: layers })}>回参考版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
       </section>;
     })()}
     {report.outsideSelection.length > 0 && <p>窗口以外未查：{format(report.outsideSelection)}。</p>}
@@ -396,6 +422,8 @@ export function RehearsalObservationControls({
   const [pictureCandidate, setPictureCandidate] = useState('');
   const [pictureLayer, setPictureLayer] = useState('');
   const [pictureRegion, setPictureRegion] = useState('');
+  const [performanceDraft, setPerformanceDraft] = useState({ scope: '', eyeLayer: '', subject: '', region: '', ignored: '',
+    handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' });
   const [noteFrame, setNoteFrame] = useState(currentFrame);
   const [noteCandidate, setNoteCandidate] = useState('');
   const chosen = candidates.filter((candidate, i) => choice ? choice.has(candidate.id) : i < 2);
@@ -410,6 +438,25 @@ export function RehearsalObservationControls({
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
   const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => row.id)]);
+  const perf = performanceDraft.scope === overlapScope ? performanceDraft : { scope: overlapScope, eyeLayer: '', subject: '', region: '', ignored: '',
+    handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' };
+  const setPerf = (key: keyof typeof perf, value: string) => setPerformanceDraft({ ...perf, [key]: value });
+  const optionalNumbers = (value: string) => value.trim() ? numbers(value) : [];
+  const regionParts = optionalNumbers(perf.region), hand = optionalNumbers(perf.handPoint), prop = optionalNumbers(perf.propPoint);
+  const wantsEye = Boolean(perf.eyeLayer || perf.subject || perf.region || perf.ignored);
+  const wantsGrip = Boolean(perf.handLayer || perf.handPart || perf.handPoint || perf.propLayer || perf.propPart || perf.propPoint ||
+    perf.gripStart || perf.release || perf.occluded || perf.intentional);
+  const eyeRule = RehearsalOcclusionRuleSchema.safeParse({ occluderLayerId: perf.eyeLayer, subjectLayerId: perf.subject,
+    eyeRegion: { x: regionParts[0], y: regionParts[1], width: regionParts[2], height: regionParts[3] }, eyeRegionSpace: 'display', ignoredFrames: optionalNumbers(perf.ignored) });
+  const gripRule = RehearsalGripRuleSchema.safeParse({ referenceId: setId,
+    handPoint: { layerId: perf.handLayer, partId: perf.handPart, x: hand[0], y: hand[1] },
+    propPoint: { layerId: perf.propLayer, partId: perf.propPart, x: prop[0], y: prop[1] },
+    gripStartFrame: perf.gripStart.trim() ? Number(perf.gripStart) : first, releaseFrame: perf.release.trim() ? Number(perf.release) : last + 1,
+    occludedFrames: optionalNumbers(perf.occluded), intentionalOffsetFrames: optionalNumbers(perf.intentional) });
+  const performanceInvalid = (wantsEye && (!eyeRule.success || regionParts.length !== 4 ||
+      optionalNumbers(perf.ignored).some(frame => frame < first || frame > last))) ||
+    (wantsGrip && (!gripRule.success || hand.length !== 2 || prop.length !== 2 || !chosen.length ||
+      gripRule.data.gripStartFrame < first || gripRule.data.releaseFrame > last + 1));
   const overlap = overlapDraft.scope === overlapScope ? overlapDraft : { scope: overlapScope, first: '', second: '', reason: '' };
   const overlapRequested = Boolean(overlap.first || overlap.second || overlap.reason.trim());
   const overlapValid = overlap.first !== overlap.second && Boolean(overlap.reason.trim()) &&
@@ -642,8 +689,10 @@ export function RehearsalObservationControls({
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
-    if (to < from || (audit && ((overlapRequested && !overlapValid) || (loopSeam && !!support && to === from)))) return;
+    if (to < from || (audit && (performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && to === from)))) return;
     const rules = audit ? {
+      ...(wantsEye && eyeRule.success && { eyeOcclusion: eyeRule.data }),
+      ...(wantsGrip && gripRule.success && { gripSlip: gripRule.data }),
       ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
         startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
       ...(support?.boneId && loopSeam && from < to ? { loopSeam: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}),
@@ -1029,6 +1078,20 @@ export function RehearsalObservationControls({
           onChange={event => setOverlapDraft({ ...overlap, reason: event.currentTarget.value })} /></label>
         {overlapRequested && !overlapValid && <p role="alert">须选择两个不同图层并填写理由。</p>}
       </details>}
+      {!!auditLayers && auditLayers.length > 1 && <details><summary>眼部遮挡及握持滑动（明确对象及源坐标）</summary>
+        {([['eyeLayer', '遮挡物'], ['subject', '眼部角色'], ['handLayer', '手所在图层'], ['propLayer', '道具图层']] as const).map(([key, label]) =>
+          <label key={key}>{label}<select value={perf[key]} disabled={busy} onChange={event => setPerf(key, event.currentTarget.value)}>
+            <option value="">不指定</option>{auditLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
+          </select></label>)}
+        {([['region', '眼框舞台显示坐标 x,y,宽,高', '120,80,32,16'], ['ignored', '故意遮眼帧（逗号分隔）', ''],
+          ['handPart', '手部件 ID', ''], ['handPoint', '手握点（部件归一化 x,y）', '0.5,0.5'],
+          ['propPart', '道具部件 ID', ''], ['propPoint', '道具握点（部件归一化 x,y）', '0.5,0.5'],
+          ['gripStart', '握住帧（含，默认窗口首帧）', String(first)], ['release', '松手帧（不含，默认窗口尾帧之后）', String(last + 1)],
+          ['occluded', '已知遮挡帧（逗号分隔）', ''], ['intentional', '故意偏移帧（保留测量）', '']] as const).map(([key, label, placeholder]) =>
+          <label key={key}>{label}<input value={perf[key]} placeholder={placeholder} maxLength={200} disabled={busy}
+            onChange={event => setPerf(key, event.currentTarget.value)} /></label>)}
+        {performanceInvalid && <p role="alert">请选择有效的图层、框或握点及窗口；握持比较至少需一个候选。</p>}
+      </details>}
       {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
         onChange={event => setSoundKey(event.target.value)}><option value="">不核排程</option>
         {soundChecks.map(({ cueId, clipId, label }) =>
@@ -1066,7 +1129,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && first === last) ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || performanceInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && first === last) ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>
@@ -1166,7 +1229,17 @@ export function RehearsalObservationControls({
           jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
           referenceJump={row.audit.pictureEvidence && jumpToAudit ? finding =>
             jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,
-              receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined} />}
+              receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined}
+          eyeReferenceJump={row.id !== setId && row.audit.performanceReview?.eye?.peak && jumpToAudit &&
+            receipt.candidates.find(candidate => candidate.id === setId)?.audit?.retainedFrames.some(range =>
+              row.audit!.performanceReview!.eye!.peak!.frame >= range.startFrame && row.audit!.performanceReview!.eye!.peak!.frame <= range.endFrame) ? finding =>
+              jumpToAudit(row.audit!.shotId, finding, receipt.revision, setId, receipt.candidates.find(candidate => candidate.id === setId)?.version) : undefined}
+          performanceReferenceJump={row.audit.performanceReview?.grip?.referenceVersion && jumpToAudit &&
+            receipt.candidates.find(candidate => candidate.id === row.audit!.performanceReview!.grip!.input.referenceId)?.audit?.retainedFrames.some(range =>
+              row.audit!.performanceReview!.grip!.peak && row.audit!.performanceReview!.grip!.peak!.frame >= range.startFrame &&
+              row.audit!.performanceReview!.grip!.peak!.frame <= range.endFrame) ? finding =>
+            jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.performanceReview!.grip!.input.referenceId,
+              row.audit!.performanceReview!.grip!.referenceVersion) : undefined} />}
         {!running && row.alignment && <details><summary>落脚与关联位置</summary>
           <ul>{row.alignment.contacts.map(contact => <li key={contact.markerId}>
             {contact.side === 'left' ? '左脚' : '右脚'} {contact.occurrence} · {footContactPhaseLabel[contact.phase]} · {contact.timeMs} ms

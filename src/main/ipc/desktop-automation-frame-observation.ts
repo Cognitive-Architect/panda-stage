@@ -1,3 +1,4 @@
+import { readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView } from '../../shared/receipt-mode';
 import { assertEditorialReviewRange, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
@@ -14,7 +15,7 @@ import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-au
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
-import type { EditorialReviewClue, RehearsalObservationAudit } from '../../shared/rehearsal-observation-audit';
+import type { EditorialReviewClue, RehearsalObservationAudit, RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
@@ -407,7 +408,7 @@ type Batch = {
     borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack; intermediateSoundtrack?: Soundtrack;
     editorialPosition?: ReturnType<typeof editorialReviewPosition>;
     editorialTechniqueSamples?: ReturnType<typeof editorialTechniqueSamples>;
-    audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
+    audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string>; performanceReview?: RehearsalPerformanceReview }>;
   soundtrackCancellation?: AbortController;
 
   sheet?: { owner: Job; contactSheetPath: string; manifestPath: string }; sheetError?: string;
@@ -869,7 +870,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const lane = batch.assessment.find(row => row.id === id)!;
     const comparison = batch.audit.rules.pictureComparison;
     const reference = comparison?.candidateId === id && batch.assessment.find(row => row.id === comparison.referenceId);
-    return { ...report, authoredNotes: report.authoredNotes.map(note => ({
+    return { ...report, ...(continuous.performanceReview && { performanceReview: continuous.performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
       ...note, evidence: {
         candidateVersion: lane.version,
         picture: available.has(note.frame) ? 'retained-not-inspected' as const : 'missing' as const,
@@ -1581,6 +1582,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       (note.region && !observationRegionFits(note.region, renderSettings.width, renderSettings.height)) ||
       (note.layerId && !shot.layers.some(layer => layer.id === note.layerId)))) {
       return fail('INVALID_REQUEST', '审片记录需要所选镜头内的对象和成像范围内的区域。');
+    }
+    const performance = action.continuous?.audit;
+    const reviewLayers = [
+      ...(performance?.eyeOcclusion ? [performance.eyeOcclusion.occluderLayerId, performance.eyeOcclusion.subjectLayerId] : []),
+      ...(performance?.gripSlip ? [performance.gripSlip.handPoint.layerId, performance.gripSlip.propPoint.layerId] : []),
+    ];
+    if (action.layerIds && reviewLayers.some(id => !action.layerIds!.includes(id))) {
+      return fail('INVALID_REQUEST', '眼部和握持审查对象必须属于所选渲染图层；请取消局部图层过滤或补齐对象。');
     }
     const overlap = action.continuous?.audit?.stagedOverlap;
     if (overlap?.layerIds.some(id => !shot.layers.some(layer => layer.id === id))) {
@@ -2346,6 +2355,20 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                 }) ?? []);
                 const sound = batch.audit.rules.contactSound;
                 if (sound) continuous.auditAudio = readAuditAudioClock(target, preview.fps, sound);
+                if (!continuous.performanceReview && (batch.audit.rules.eyeOcclusion || batch.audit.rules.gripSlip)) {
+                  const referenceVariant = variants.find(item => item.id === batch.audit!.rules.gripSlip?.referenceId && item.id !== variant.id);
+                  const referenceRow = referenceVariant && batch.assessment.find(item => item.id === referenceVariant.id);
+                  let reference: Parameters<typeof readRehearsalPerformanceReview>[6];
+                  if (referenceVariant && referenceRow) {
+                    try {
+                      const prepared = projectVariant(referenceVariant, frozenBaseline);
+                      reference = { id: referenceRow.id, version: referenceRow.version, project: prepared.preview, shot: prepared.target };
+                    } catch { /* Failed projection must not block observation. */ }
+                  }
+                  continuous.performanceReview = await readRehearsalPerformanceReview(projectRoot, batch.frozenMedia, batch.audit.rules,
+                    { id: row.id, version: row.version, project: preview, shot: target },
+                    batch.continuousFrames![0]!, batch.continuousFrames!.at(-1)!, reference, action.cameraMode ?? 'static');
+                }
               }
               if (!priorityOnly && batch.alignment) {
                 const { layerId } = batch.alignment;
@@ -2929,7 +2952,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }));
         return [{ candidateId: lane.id, candidateVersion: lane.version, geometryIncomplete: audit.geometryIncomplete,
           geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, loopSeamEvidence: audit.loopSeamEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
-          authoredNotes: audit.authoredNotes, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
+          authoredNotes: audit.authoredNotes, performanceReview: audit.performanceReview, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
       type Reason = 'focus' | 'priority' | 'recorded-pixel-change' | 'audit-evidence' | 'evaluation-signal' | 'boundary' | 'sample';
@@ -2947,6 +2970,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         nominate(frame, 'audit-evidence');
       };
       for (const lane of auditedLanes) {
+        if (lane.performanceReview?.eye?.peak) nominateAudit(lane.candidateId, lane.performanceReview.eye.peak.frame);
+        if (lane.performanceReview?.grip?.peak) {
+          nominateAudit(lane.candidateId, lane.performanceReview.grip.peak.frame);
+          nominateAudit(lane.performanceReview.grip.input.referenceId, lane.performanceReview.grip.peak.frame);
+        }
         if (lane.supportEvidence?.peakChecked) nominateAudit(lane.candidateId, lane.supportEvidence.peakChecked.frame);
         if (lane.loopSeamEvidence?.result.status === 'checked') {
           nominateAudit(lane.candidateId, lane.loopSeamEvidence.startFrame);

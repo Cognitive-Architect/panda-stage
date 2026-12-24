@@ -1284,6 +1284,30 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     unblock();
     await done;
     expect(captures.slice(4)).toEqual([1, 5, 6, 7, 4, 8, 3].map(frame => frameTimeMs(frame, project.fps)));
+    // Both existing review services are returned through the same native
+    // observation receipt and bounded Agent summary, with no new command.
+    const review = { ...action, jobId: randomUUID(), continuous: { startFrame: 10, endFrame: 11, audit: {
+      eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg,
+        eyeRegion: { x: 499, y: 609, width: 2, height: 2 }, ignoredFrames: [10] },
+      gripSlip: { referenceId: started.setId, handPoint: { layerId: IDS.layerBg, partId: IDS.layerBg + ':whole-image', x: 0.5, y: 0.5 },
+        propPoint: { layerId: IDS.layerAsset, partId: IDS.layerAsset + ':whole-image', x: 0.5, y: 0.5 },
+        gripStartFrame: 10, releaseFrame: 11, intentionalOffsetFrames: [10] },
+    } } };
+    await run('rehearsal', { session, action: review });
+    await observation.whenSettled(review.jobId);
+    const reviewed = (await run('job.status', { jobId: review.jobId })).data;
+    expect(reviewed.candidates[0].audit.performanceReview.eye).toMatchObject({
+      evidence: 'geometric-suspicion', firstFrame: 10, lastFrame: 11, checkedRanges: [{ firstFrame: 10, lastFrame: 11 }], unverifiedRanges: [],
+    });
+    expect(reviewed.candidates[1].audit.performanceReview.grip).toMatchObject({
+      evidence: 'stage-world-grip-offset', status: 'slip-detected', peak: { frame: 10, addedSlipPx: 20 },
+      verifiableRanges: [{ firstFrame: 10, lastFrame: 10 }], input: { intentionalOffsetFrames: [10], releaseFrame: 11 },
+    });
+    const summarized = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId: IDS.shot,
+      jobId: review.jobId, budget: { level: 'custom', maxImages: 1 } })).data;
+    expect(summarized.auditEvidence.candidates[1].performanceReview).toEqual(reviewed.candidates[1].audit.performanceReview);
+    await expect(run('rehearsal', { session, action: { ...review, jobId: randomUUID(),
+      continuous: { ...review.continuous, endFrame: 9 } } })).rejects.toThrow();
     expect(editorProjectStore.getSnapshot()).toBe(before);
   } finally {
     observation.cancelActiveCapture();

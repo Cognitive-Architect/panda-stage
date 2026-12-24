@@ -141,7 +141,7 @@ it('shows a first retained audit hint and sends exact original and candidate ide
       setId, shotId, revision: 5, session, candidates: [{ id: candidateId, label: '候选' }], currentFrame: 20,
       frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId, boneId }, { layerId, boneId: candidateId }], submit, jumpToAudit,
     })));
-    const select = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('本段固定骨点'))!.querySelector('select')!;
+    const select = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('本段审查骨点'))!.querySelector('select')!;
     await act(async () => {
       select.value = layerId + ':' + boneId;
       select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1308,4 +1308,74 @@ it('keeps a method guess, trial approval and explicit activation distinct in the
     await act(async () => button('恢复停用方法').click());
     expect(readFollowMethodLibrary(editorProjectStore.getSnapshot()!.project)?.active?.method).toEqual(method);
   } finally { act(() => root.unmount()); editorProjectStore.clear(); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('submits explicitly selected eye and grip audit scope and returns exact retained peak version locators', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const hand = crypto.randomUUID(), prop = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const locate = vi.fn();
+  const audit = { shotId, requested: { startFrame: 10, endFrame: 28 }, retainedFrames: [{ startFrame: 10, endFrame: 28 }],
+    outsideSelection: [], missingFrames: [], geometryLayerIds: [hand, prop], geometryIncomplete: false,
+    supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured', soundClock: 'not-requested',
+    findings: [], omittedFindings: 0, authoredNotes: [] };
+  const submit = vi.fn(async (action: Parameters<Parameters<typeof RehearsalObservationControls>[0]['submit']>[0]) => {
+    const requested = action.kind === 'observe' ? action.continuous?.audit : undefined;
+    return { ok: true as const, data: { revision: 4, status: 'completed', playbackAvailable: true,
+      candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
+        { id: candidateId, version: 3, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit: { ...audit,
+          performanceReview: {
+            eye: { input: requested?.eyeOcclusion, firstFrame: 10, lastFrame: 28, status: 'occluded', evidence: 'geometric-suspicion',
+              checkDigest: 'a'.repeat(64), suspiciousRanges: [{ firstFrame: 11, lastFrame: 11, peakFrame: 11, peakTimeMs: 458, peakOverlapRatio: 0.5 }],
+              peak: { frame: 11, timeMs: 458, overlapRatio: 0.5, adjacentFrames: [10, 12] }, ignoredFrames: [10],
+              checkedRanges: [{ firstFrame: 10, lastFrame: 27 }], unverifiedRanges: [{ firstFrame: 28, lastFrame: 28, reason: '复杂素材' }] },
+            grip: { input: requested?.gripSlip, referenceVersion: 1, status: 'slip-detected', evidence: 'stage-world-grip-offset',
+              checkDigest: 'b'.repeat(64), peak: { frame: 12, timeMs: 500, addedSlipPx: 20 }, peakNeighborFrames: [11, 12],
+              verifiableRanges: [{ firstFrame: 10, lastFrame: 12 }], unverifiableRanges: [], slipFrames: [{ frame: 12, timeMs: 500, addedSlipPx: 20 }] },
+          } } }] } };
+  });
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, { setId, shotId, revision: 4, session,
+      candidates: [{ id: candidateId, version: 3, label: '候选' }], currentFrame: 10, frameCount: 60, output: { width: 320, height: 240 },
+      auditLayers: [{ id: hand, label: '手' }, { id: prop, label: '袋' }], submit, jumpToAudit: locate })));
+    const labelControl = <T extends HTMLInputElement | HTMLSelectElement>(text: string, selector: string): T =>
+      [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith(text))!.querySelector(selector)!;
+    const select = async (text: string, value: string) => {
+      const node = labelControl<HTMLSelectElement>(text, 'select');
+      await act(async () => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+    };
+    const fill = async (text: string, value: string) => {
+      const node = labelControl<HTMLInputElement>(text, 'input');
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      await act(async () => { setValue.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); });
+    };
+    await select('遮挡物', prop); await select('眼部角色', hand);
+    await fill('眼框舞台', '100,200,40,20'); await fill('故意遮眼帧', '10');
+    await select('手所在图层', hand); await select('道具图层', prop);
+    await fill('手部件 ID', hand + ':whole-image'); await fill('道具部件 ID', prop + ':whole-image');
+    await fill('手握点', '0.5,0.5'); await fill('道具握点', '0.5,0.5');
+    await fill('松手帧', '13'); await fill('故意偏移帧', '12');
+    const button = [...host.querySelectorAll('button')].find(row => row.textContent === '取帧并查疑点')!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    const action = submit.mock.calls[0]![0];
+    expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action }).success).toBe(true);
+    expect(action).toMatchObject({ continuous: { audit: { eyeOcclusion: { occluderLayerId: prop, subjectLayerId: hand,
+      ignoredFrames: [10], eyeRegion: { x: 100, y: 200, width: 40, height: 20 } },
+      gripSlip: { referenceId: setId, gripStartFrame: 10, releaseFrame: 13, intentionalOffsetFrames: [12] } } } });
+    expect(host.textContent).toContain('未查 F28–F28：复杂素材');
+    const press = async (text: string) => act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === text)!.click());
+    await press('定位遮挡峰帧'); await press('回原版同帧'); await press('定位握持峰帧'); await press('回参考版同帧');
+    expect(locate.mock.calls.map(call => [call[1].timeMs, call[3], call[4]])).toEqual([
+      [458, candidateId, 3], [458, setId, 1], [500, candidateId, 3], [500, setId, 1],
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
 });

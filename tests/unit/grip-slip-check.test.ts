@@ -1,3 +1,7 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readRehearsalPerformanceReview } from '../../src/main/ipc/desktop-automation-performance-review';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { RehearsalPerformanceReviewSchema } from '../../src/shared/rehearsal-observation-audit';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
 import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
@@ -280,4 +284,60 @@ describe('grip slip inspection (#2140)', () => {
     } finally { editorProjectStore.clear(); }
   });
 
+});
+
+
+it('adapts actual frozen rehearsal lanes to the same native occlusion and grip checks without editing the project', async () => {
+  const f = buildHeldBagFixture();
+  const bag = f.project.shots[0]!.layers.find(row => row.id === f.bagLayerId)!;
+  if (bag.source.kind !== 'asset') throw new Error('fixture');
+  // Source has only the bottom half opaque. Authored layer rectangle alone
+  // intersects the eye ROI, while the actual transparent top does not.
+  const pixels = new Uint8Array(120 * 120 * 4);
+  pixels.fill(255, 120 * 60 * 4);
+  const bytes = encodeRgbaPng({ width: 120, height: 120, data: pixels });
+  const project = ProjectSchema.parse({ ...f.project, assets: f.project.assets.map(asset =>
+    asset.id === (bag.source as { assetId: string }).assetId ? { ...asset, sha256: createHash('sha256').update(bytes).digest('hex') } : asset) });
+  const before = JSON.stringify(project);
+  const candidate = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id !== f.shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id !== f.bagLayerId ? layer : { ...layer,
+      shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({ ...track, keys: track.keys.map(key =>
+        key.timeMs === frameTimeMs(5, 24) ? { ...key, value: 160 } : key) })) },
+    }),
+  }) });
+  const reference = { id: randomUUID(), version: 1, project, shot: project.shots[0]! };
+  const lane = { id: randomUUID(), version: 2, project: candidate, shot: candidate.shots[0]! };
+  const media = { getByteLength: async () => bytes.length, read: async () => ({ bytes, mimeType: 'image/png' }) };
+  const rules = {
+    eyeOcclusion: { occluderLayerId: f.bagLayerId, subjectLayerId: f.handLayerId,
+      eyeRegion: { x: 220, y: 252, width: 10, height: 10 }, ignoredFrames: [1] },
+    gripSlip: { referenceId: reference.id, handPoint: f.handPoint, propPoint: f.propPoint,
+      gripStartFrame: 0, releaseFrame: 10, occludedFrames: [3], intentionalOffsetFrames: [5] },
+  };
+  const report = await readRehearsalPerformanceReview('', media, rules, lane, 0, 10, reference, 'static');
+  expect(RehearsalPerformanceReviewSchema.parse(report)).toEqual(report);
+  expect(report.eye).toMatchObject({ status: 'clear', ignoredFrames: [], evidence: 'geometric-suspicion', unverifiedRanges: [] });
+  expect(report.grip).toMatchObject({ status: 'slip-detected', referenceVersion: 1, peak: { frame: 5 },
+    peakNeighborFrames: [4, 5, 6], slipFrames: [{ frame: 5 }], input: { intentionalOffsetFrames: [5] },
+    unverifiableRanges: [{ firstFrame: 3, lastFrame: 3 }],
+    verifiableRanges: [{ firstFrame: 0, lastFrame: 2 }, { firstFrame: 4, lastFrame: 9 }] });
+  const corrected = await readRehearsalPerformanceReview('', media, rules,
+    { ...lane, project, shot: project.shots[0]!, version: 3 }, 0, 10, reference, 'static');
+  expect(corrected.grip?.status).toBe('partial-unverifiable');
+  expect(corrected.grip?.checkDigest).not.toBe(report.grip?.checkDigest);
+  const missing = await readRehearsalPerformanceReview('', { ...media, read: async () => { throw new Error('missing'); } },
+    rules, lane, 0, 10, undefined, 'static');
+  expect(missing.eye?.status).toBe('unverified');
+  expect(missing.grip).toMatchObject({ status: 'unverifiable', unverifiableRanges: [{ firstFrame: 0, lastFrame: 9 }] });
+  // An acTL chunk before IDAT disqualifies the same otherwise valid alpha
+  // source. Match the actual bytes' hash to exercise the still-image guard.
+  const animated = Buffer.alloc(20); animated.writeUInt32BE(8); animated.write('acTL', 4); animated.writeUInt32BE(2, 8);
+  const animatedBytes = Buffer.concat([bytes.subarray(0, 33), animated, bytes.subarray(33)]);
+  const moving = ProjectSchema.parse({ ...candidate, assets: candidate.assets.map(asset =>
+    asset.id === (bag.source as { assetId: string }).assetId ? { ...asset, sha256: createHash('sha256').update(animatedBytes).digest('hex') } : asset) });
+  const animatedReport = await readRehearsalPerformanceReview('', { getByteLength: async () => animatedBytes.length,
+    read: async () => ({ bytes: animatedBytes, mimeType: 'image/png' }) }, rules,
+    { ...lane, project: moving, shot: moving.shots[0]! }, 0, 10, reference, 'static');
+  expect(animatedReport.eye?.status).toBe('unverified');
+  expect(JSON.stringify(project)).toBe(before);
 });
