@@ -26,7 +26,7 @@ import type { directorMotionKeyLocator, DirectorReviewLocation } from './desktop
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { auditSourceActiveAt, matchesAuditNoteSource, readAuditSupportPoint } from '../domain/services/rehearsalObservationAudit';
-import type { AuthoredReviewSource, EditorialReviewClue, EditorialContinuityEvidence } from './rehearsal-observation-audit';
+import type { AuthoredReviewSource, EditorialReviewClue, EditorialContinuityEvidence, EditorialReviewEvidenceSchema } from './rehearsal-observation-audit';
 import { resolveExportScope } from './export-types';
 import { resolveActiveSkinIdAtTime, resolveLayerCharacter, activeRiglessAppearance, resolveEffectiveRig } from '../domain/selectors/layerCharacterAppearance';
 
@@ -421,7 +421,12 @@ export function editorialContinuityEvidence(audition:Project,clue:EditorialRevie
   } catch {return unavailable('原生关节或道具场景求值不可用。');}
 }
 
-export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {
+type EditorialReviewEvidence = z.infer<typeof EditorialReviewEvidenceSchema>;
+type EditorialReviewPosition = Pick<EditorialReviewEvidence, 'authored' | 'technique'> & {
+  position: NonNullable<EditorialReviewEvidence['position']>;
+};
+
+export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue): EditorialReviewPosition | undefined {
   const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
   if (!sample) return;
   const { timeMs, sourceTimeMs, shot, span, transition } = sample;
