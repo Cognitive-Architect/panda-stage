@@ -1667,7 +1667,7 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
     ...alternatives.map((id, i) => ({ ...originalAsset, id, name: '画稿' + i, relativePath: 'alt-' + i + '.png' })),
   ].map(async asset => {
     const relativePath = 'assets/' + asset.relativePath;
-    const bytes = alternateBytes[alternatives.indexOf(asset.id)] ?? png;
+    const bytes = alternateBytes[alternatives.findIndex(id => id === asset.id)] ?? png;
     await writeFile(path.join(root, relativePath), bytes);
     return { ...asset, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
   }));

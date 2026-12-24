@@ -32,7 +32,7 @@ it('keeps search text while invalidating displayed and unfinished observations o
     purpose: '练习片段', reason: '理由', conditions: '室内', scope: 'series', status: 'verified',
     source: { actorName: '演员', layerName: '角色图层', shotName: '旧镜', actionName: '走路',
       startMs: 100, endMs: 200, identities: [], expressionEventCount: 0,
-      context: { manualCameraAtStart: { zoom: 1 }, authoredAudio: [{ name: '脚步' }],
+      context: { frameWindow: { startFrame: 3, endFrame: 4, fps: 24 }, manualCameraAtStart: { zoom: 1 }, authoredAudio: [{ name: '脚步' }],
         occurrence: { startMs: 100, token: 'approved-example' } } },
   }], nextOffset: null, sourceOffset: 0, nextSourceOffset: null } };
   const submit = () => act(async () => container.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })));
@@ -73,6 +73,19 @@ it('keeps search text while invalidating displayed and unfinished observations o
     invoke.mockResolvedValueOnce(found);
     await submit();
     expect(container.textContent).toContain('可核对');
+
+    const observeWindow = () => act(async () => [...container.querySelectorAll('button')]
+      .find(row => row.textContent?.startsWith('核对获准起始连续画格'))!.click());
+    const frames = [{ png: 'data:image/png;base64,fixture', shotTimeMs: 125 }];
+    invoke.mockResolvedValueOnce({ ok: true, data: { frames, audio: {
+      status: 'retained-not-listened', wav: 'data:audio/wav;base64,fixture', startMs: 125, endMs: 167,
+    } } });
+    await observeWindow();
+    expect(container.querySelector('audio')?.getAttribute('src')).toBe('data:audio/wav;base64,fixture');
+    invoke.mockResolvedValueOnce({ ok: true, data: { frames, audio: { status: 'retained-not-listened' } } });
+    await observeWindow();
+    expect(container.querySelector('audio')).toBeNull();
+    expect(container.textContent).toContain('无声画格，不是有声回放');
 
     invoke.mockResolvedValueOnce({ ok: false, code: 'REVISION_CONFLICT', message: '认可已失效，请重新查找。' });
     await act(async () => [...container.querySelectorAll('button')].find(row => row.textContent === '回看这次出镜首帧')!.click());

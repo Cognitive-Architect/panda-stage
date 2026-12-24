@@ -415,15 +415,32 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
   const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
   const oldId = randomUUID(), newId = randomUUID(), audioId = randomUUID();
   const wav = path.join(folder, 'audio.wav'), audioMaster = path.join(folder, 'same-audio.m4a'), otherAudio = path.join(folder, 'other-audio.m4a');
-  const start = (({ candidate }: FrozenExportInput) => ({
-    jobId: randomUUID(), completion: (async () => {
+  const start: ExportService['startFormalExport'] = ({ candidate }, assertOutputTargetUnchanged) => {
+    const jobId = randomUUID();
+    return { jobId, completion: (async () => {
+      const started = performance.now();
+      const before = process.memoryUsage();
       const outputPath = candidate.outputIntent.targetPath;
+      await assertOutputTargetUnchanged();
       await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=2',
         '-i', outputPath.endsWith('changed-audio.mp4') ? otherAudio : audioMaster, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
         '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-t', '2', outputPath]);
-      return { outputPath, probe: await adapter.probeVideo(outputPath) };
-    })(),
-  })) as ExportService['startFormalExport'];
+      const probe = await adapter.probeVideo(outputPath);
+      if (probe.frameCount === null) throw Error('Fixture did not produce a probeable frame count');
+      const elapsedMs = performance.now() - started;
+      const after = process.memoryUsage();
+      return { jobId, status: 'completed' as const, phase: 'finished' as const,
+        outputDirectory: null, projectDirectory: candidate.projectRoot, outputPath, probe,
+        durationMs: Math.round(probe.durationSeconds * 1000), totalFrames: probe.frameCount,
+        completedFrames: probe.frameCount, error: null, elapsedMs,
+        // The fixture bypasses renderer/frame writes; only FFmpeg produces media.
+        render: { peakPendingWrites: 0, totalBytes: 0, elapsedMs: 0, memory: {
+          heapUsedStart: before.heapUsed, heapUsedEnd: after.heapUsed, heapUsedPeak: Math.max(before.heapUsed, after.heapUsed),
+          rssStart: before.rss, rssEnd: after.rss, rssPeak: Math.max(before.rss, after.rss),
+        } },
+      };
+    })() };
+  };
   const store = new ExportQueueStore(path.join(folder, 'queue'), {
     encryptStringAsync: async value => Buffer.from(value),
     decryptStringAsync: async value => ({ result: value.toString(), shouldReEncrypt: false }),

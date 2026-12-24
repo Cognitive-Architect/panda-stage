@@ -106,10 +106,17 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
           setFlashback({...prepared,receiverVersion:target.version});
         } else setFlashback(prepared);
       }
-      else if (command.frameWindow && Array.isArray(response.data.frames) && label) setWindowFrames({
-        label, frames: response.data.frames as SavedWindow['frames'],
-        ...(response.data.audio && (response.data.audio as SavedWindow['audio'])?.status === 'retained-not-listened' && { audio: response.data.audio as SavedWindow['audio'] }),
-      });
+      else if (command.frameWindow && Array.isArray(response.data.frames) && label) {
+        const audio = response.data.audio;
+        const retained = typeof audio === 'object' && audio !== null && 'status' in audio &&
+          audio.status === 'retained-not-listened' && 'wav' in audio && typeof audio.wav === 'string' &&
+          'startMs' in audio && typeof audio.startMs === 'number' && Number.isFinite(audio.startMs) &&
+          'endMs' in audio && typeof audio.endMs === 'number' && Number.isFinite(audio.endMs);
+        setWindowFrames({
+          label, frames: response.data.frames as SavedWindow['frames'],
+          ...(retained ? { audio: { status: 'retained-not-listened' as const, wav: audio.wav, startMs: audio.startMs, endMs: audio.endMs } } : {}),
+        });
+      }
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { if (serial === request.current) setBusy(false); }
