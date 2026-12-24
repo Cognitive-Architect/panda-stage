@@ -510,6 +510,8 @@ export class LayerSelectionStore {
   private timeSelectionContext: SelectionContext | null = null;
   private timeSelectionAnchorId: string | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly editingScopeListeners = new Set<Listener>();
+  private observedEditingContext: Pick<SelectionContext, 'projectInstanceId' | 'shotId' | 'editingScope'> | null = null;
   private readonly unsubscribeEditor: () => void;
   private readonly unsubscribeShot: () => void;
 
@@ -520,6 +522,7 @@ export class LayerSelectionStore {
       'getCurrentShotId' | 'subscribe'
     >,
   ) {
+    this.observeEditingScope(this.currentContext());
     this.unsubscribeEditor = editorStore.subscribeChanges(change => {
       const shotId = currentShot.getCurrentShotId();
       if (change.instanceChanged || change.shotListChanged ||
@@ -533,6 +536,16 @@ export class LayerSelectionStore {
       this.reconcileSelection(),
     );
   }
+
+  /**
+   * Read-only invalidation signal for view focus. The selection owner already
+   * observes the editing context; consumers need no Project subscription.
+   * Ordinary Shot changes retain the existing ShotStore navigation signal.
+   */
+  readonly subscribeEditingScopeInvalidated = (listener: Listener): (() => void) => {
+    this.editingScopeListeners.add(listener);
+    return () => this.editingScopeListeners.delete(listener);
+  };
 
   readonly getSelectedLayerId = (): string | null =>
     this.selectedLayerId;
@@ -1036,6 +1049,7 @@ export class LayerSelectionStore {
     this.unsubscribeEditor();
     this.unsubscribeShot();
     this.listeners.clear();
+    this.editingScopeListeners.clear();
   }
 
   private currentShotValue(): Shot | null {
@@ -1089,8 +1103,24 @@ export class LayerSelectionStore {
         set.takes.some(take => take.id === row.takeId))));
   }
 
+  private observeEditingScope(context: SelectionContext | null): void {
+    const previous = this.observedEditingContext;
+    this.observedEditingContext = context && {
+      projectInstanceId: context.projectInstanceId, shotId: context.shotId, editingScope: context.editingScope,
+    };
+    if (previous?.projectInstanceId !== context?.projectInstanceId ||
+        (previous?.shotId === context?.shotId && previous?.editingScope !== context?.editingScope)) {
+      for (const listener of this.editingScopeListeners) listener();
+    }
+  }
+
   private reconcileSelection(unchangedSourceTakeEdit = false): void {
     const context = this.currentContext();
+    this.reconcileSelectionInContext(context, unchangedSourceTakeEdit);
+    this.observeEditingScope(context);
+  }
+
+  private reconcileSelectionInContext(context: (SelectionContext & { shot: Shot }) | null, unchangedSourceTakeEdit: boolean): void {
     if (this.selectedTimeItems.length > 0) {
       if (
         !context ||

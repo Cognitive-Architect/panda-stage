@@ -4,9 +4,8 @@ import {
   isValidFrameTime,
   lastValidFrameTime,
   resolveTimelineFrameTime,
-  stagePickEditingScope,
 } from '../../../domain';
-import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import type { FlaGraphicExposureSelection } from '../canvas/flaGraphicEditScope';
 import {
@@ -213,8 +212,7 @@ export class TimelineUiStore {
   private state: TimelineUiState = { ...INITIAL_STATE };
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeShot: () => void;
-  private readonly unsubscribeProject: () => void;
-  private observedEditingScope = this.currentEditingScope();
+  private readonly unsubscribeEditingScope: () => void;
   private observedShotId: string | null = shotStore.getCurrentShotId();
 
   constructor() {
@@ -224,27 +222,14 @@ export class TimelineUiStore {
       const shotId = shotStore.getCurrentShotId();
       if (shotId === this.observedShotId) return;
       this.observedShotId = shotId;
-      this.observedEditingScope = this.currentEditingScope();
       this.resetForShot();
     });
-    this.unsubscribeProject = editorProjectStore.subscribeChanges(change => {
-      if (!change.instanceChanged && !change.changedFields.some(field =>
-        field === 'shotTakes' || field === 'editorialSequences' || field === 'activeEditorialSequenceId')) return;
-      const scope = this.currentEditingScope();
-      if (change.instanceChanged || this.observedEditingScope !== scope) {
-        this.observedEditingScope = scope;
-        // A same-ID object in another Take/occurrence is not the old focus.
-        if (this.state.focusedTrackLayerId !== null || this.state.trackFilter === 'selected') {
-          this.patch({ focusedTrackLayerId: null, ...(this.state.trackFilter === 'selected' ? { trackFilter: 'all' } : {}) });
-        }
+    this.unsubscribeEditingScope = selectionStore.subscribeEditingScopeInvalidated(() => {
+      // A same-ID object in another Take/occurrence is not the old focus.
+      if (this.state.focusedTrackLayerId !== null || this.state.trackFilter === 'selected') {
+        this.patch({ focusedTrackLayerId: null, ...(this.state.trackFilter === 'selected' ? { trackFilter: 'all' } : {}) });
       }
     });
-  }
-
-  private currentEditingScope(): string | null {
-    const shotId = shotStore.getCurrentShotId();
-    const project = editorProjectStore.getEditingSnapshot()?.project;
-    return shotId && project ? stagePickEditingScope(project, shotId).key : null;
   }
 
   readonly getSnapshot = (): TimelineUiState => this.state;
@@ -672,7 +657,7 @@ export class TimelineUiStore {
 
   dispose(): void {
     this.unsubscribeShot();
-    this.unsubscribeProject();
+    this.unsubscribeEditingScope();
     this.listeners.clear();
   }
 }

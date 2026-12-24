@@ -10,6 +10,29 @@ import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProje
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
 describe('LayerSelectionStore project boundary', () => {
+  it('notifies editing-scope invalidation even without a selected layer, not on unrelated source edits', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const project = editShotTake(buildProject(), IDS.shot, { kind: 'fork', name: '第二次' });
+    editor.open('D:/scope-notification', project);
+    let notifications = 0;
+    const stop = selection.subscribeEditingScopeInvalidated(() => { notifications++; });
+    try {
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      editor.updateProject(ProjectSchema.parse({ ...project, name: '同一工程' }));
+      expect(notifications).toBe(0);
+      const current = editor.getSnapshot()!.project;
+      const other = current.shotTakes![0]!.takes.find(take => take.id !== current.shotTakes![0]!.activeId)!;
+      editor.updateProject(editShotTake(current, IDS.shot, { kind: 'switch', takeId: other.id }));
+      expect(notifications).toBe(1);
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      stop();
+      editor.clear();
+      expect(notifications).toBe(1);
+    } finally { stop(); selection.dispose(); shots.dispose(); }
+  });
+
   it('does not carry an exact group or time selection into another take even when content IDs match', () => {
     const editor = new EditorProjectStore();
     const shots = new ShotStore(editor, new ShotService());
