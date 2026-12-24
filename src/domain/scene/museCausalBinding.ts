@@ -44,6 +44,8 @@ export function confirmMuseCausalBinding(project: Project, request: MuseCausalBi
 
 export function withdrawMuseCausalBinding(project: Project, sourceId: string, operationId: string) {
   const source = owner(project, sourceId);
+  if (source.causalCuts?.some(row=>row.bindingMigration?.after.request.operationId===operationId))
+    throw Error('此绑定属于已采纳剪法；请先撤回整次迁移。');
   if (!source.causalBindings?.some(row => row.request.operationId === operationId)) throw Error('找不到原绑定。');
   return ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources!.map(row =>
     row.id === sourceId ? {...row, causalBindings:row.causalBindings!.filter(binding => binding.request.operationId !== operationId)} : row) });

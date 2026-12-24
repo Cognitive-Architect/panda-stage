@@ -122,14 +122,29 @@ export type MuseCausalBindingReceipt = z.infer<typeof MuseCausalBindingReceiptSc
 export const MuseCausalShortenSchema = z.strictObject({
   sourceId: z.uuid(), review: MuseCausalReviewSchema, operationId: z.uuid(),
   sourceOutMs: beat.optional(), removeOccurrence: z.literal(true).optional(),
-}).refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined, 'Choose either exact duplicate-tail removal or shortening.');
+  migration: z.strictObject({bindingOperationId:z.uuid(),target:MuseCausalBindingSchema,atMs:beat}).optional(),
+}).refine(row => row.removeOccurrence ? row.sourceOutMs === undefined : row.sourceOutMs !== undefined && !row.migration, 'Choose either exact duplicate-tail removal or shortening.');
 export type MuseCausalShorten = z.infer<typeof MuseCausalShortenSchema>;
 export const MuseCausalCutReceiptSchema = z.strictObject({
   request: MuseCausalShortenSchema, projectId: z.uuid(), priorOutMs: beat,
   removedOccurrence: EditorialOccurrenceSchema.optional(),
+  bindingMigration: z.strictObject({before:MuseCausalBindingReceiptSchema,after:MuseCausalBindingReceiptSchema}).optional(),
   beforeDigest: z.hash('sha256'), afterDigest: z.hash('sha256'),
 }).refine(row => row.request.removeOccurrence ? !!row.removedOccurrence && row.removedOccurrence.id === row.request.review.affectedOccurrenceIds[0] &&
-  row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.');
+  row.removedOccurrence.sourceOutMs === row.priorOutMs : !row.removedOccurrence, 'Removed occurrence must match the selected tail.').refine(row=>Boolean(row.bindingMigration)===Boolean(row.request.migration),
+'Migration must retain both exact author binding versions.').refine(row=>{
+  const migration=row.request.migration, pair=row.bindingMigration;
+  if (!migration||!pair) return !migration&&!pair;
+  const {before,after}=pair;
+  return [before,after].every(binding=>binding.request.operationId===migration.bindingOperationId&&
+    binding.request.sourceId===row.request.sourceId&&binding.request.sourceVersion===row.request.review.sourceVersion&&
+    binding.request.sequenceId===row.request.review.sequenceId&&binding.channel==='picture')&&
+    before.request.binding.occurrenceId===row.removedOccurrence?.id&&
+    before.request.binding.clueKey===migration.target.clueKey&&before.request.binding.cueIndex===migration.target.cueIndex&&
+    before.request.binding.role==='prop'&&migration.target.role==='prop'&&(!before.request.binding.mustKeep||migration.target.mustKeep)&&
+    JSON.stringify(after.request.binding)===JSON.stringify(migration.target)&&after.atMs===migration.atMs&&before.atMs>after.atMs&&
+    !!before.pictureAsset&&JSON.stringify(before.pictureAsset)===JSON.stringify(after.pictureAsset);
+},'Migration must retain the selected cue, original source and exact target.');
 
 /** One explicitly selected existing prop; no inference from names or source text. */
 export const MusePropRevisionReviewSchema = z.strictObject({

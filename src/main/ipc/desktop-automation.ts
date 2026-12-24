@@ -1,3 +1,4 @@
+import { applyMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
@@ -2651,6 +2652,35 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name==='script.causal-cut'&&command.action.kind==='apply'&&command.action.request.migration) {
+        if (!readyWindow) {reply(failure('UNAVAILABLE','正式工程窗口不可用。'));return;}
+        const action=command.action;
+        readObservationScope(readyWindow,command.session,command.expectedRevision,scope=>{
+          if(!scope.ok){reply(scope);return;}
+          const live=()=>{
+            const snapshot=options.readLiveProjectSnapshot?.(scope.root);
+            return snapshot?.openInstanceId===command.session.instanceId&&snapshot.project.id===command.session.projectId&&
+              snapshot.revision===command.expectedRevision?snapshot.project:undefined;
+          };
+          void(async()=>{
+            const project=live();
+            if(!project){reply(failure('STALE_SESSION','工程已切换。'));return;}
+            const {receipt}=applyMuseCausalShorten(project,action.request,action.expectedDigest);
+            const asset=receipt.bindingMigration?.after.pictureAsset;
+            if(!asset){reply(failure('INVALID_REQUEST','迁移素材未核实。'));return;}
+            const pin=await pinProjectMedia(scope.root,project,new Set([asset.assetId]));
+            if(!gridMediaReady(pin)||pin.rows[0]?.sha256!==asset.sha256){reply(failure('REVISION_CONFLICT','原著实际图片已变化或不可读。'));return;}
+            readObservationScope(readyWindow,command.session,command.expectedRevision,current=>{
+              if(!current.ok){reply(current);return;}
+              if(current.root!==scope.root||!isDeepStrictEqual(live(),project)||socket.destroyed){
+                if(!socket.destroyed)reply(failure('STALE_SESSION','工程已切换。'));return;
+              }
+              dispatch(readyWindow,{...command,name:'script.causal-cut.verified',action});
+            });
+          })().catch(error=>{if(!socket.destroyed)reply(failure('COMMAND_FAILED',error instanceof Error?error.message:'迁移核验失败。'));});
+        });
+        return;
+      }
       if (command.name === 'script.causal-binding' && command.action.kind === 'confirm') {
         if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
         const action = command.action;
@@ -4794,7 +4824,8 @@ export async function startDesktopAutomation(options: {
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
           : collectRehearsalReceipt
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'The candidate confirmation is not yet proven. Look up its original selection; do not repeat it.' }
-          : command.name === 'script.prop-revision.verified' || command.name === 'script.causal-binding.verified' ||
+          : command.name === 'script.prop-revision.verified' || command.name === 'script.causal-binding.verified' || command.name==='script.causal-cut.verified' ||
+            command.name==='script.causal-cut'&&command.action.kind==='withdraw' ||
             command.name === 'script.causal-binding' && command.action.kind === 'withdraw'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '原著操作结果暂未确认，请核对原操作记录，不要重复提交。' }
           : command.name === 'asset.delete'
@@ -4918,7 +4949,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
-    const museCommand = command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name === 'query' && 'snapshot' in command.data
+    const museCommand = command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut' || command.data.name === 'query' && 'snapshot' in command.data
       ? command.data : undefined;
     if (museCommand) {
       const window = options.getWindow();
@@ -4957,7 +4988,7 @@ export async function startDesktopAutomation(options: {
         chunks.push(chunk);
       });
       let sent = false;
-      const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding') && command.data.action.kind !== 'plan';
+      const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
       const transportFailure = (message: string): DesktopAutomationResult => unknownMuseWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '原著操作回执未能确认，请核对原操作记录，不要重复提交。' }
         : failure('UNAVAILABLE', message);

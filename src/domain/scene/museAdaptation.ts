@@ -316,7 +316,7 @@ export function selectMuseSourceForNewScript(project: Project, query: MuseSource
 }
 
 /** Read-only author proposal, not a structural edit or verified visual/audio result. */
-export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview, allowExplicitLegacyProp = false, actualPictureHashes?: ReadonlyMap<string, string>) {
+export function previewMuseCausalReview(project: Project, source: GenesisScriptSource, request: MuseCausalReview, allowExplicitLegacyProp = false, actualPictureHashes?: ReadonlyMap<string, string>, migrationClock?: {binding:MuseCausalReview['bindings'][number];atMs:number}) {
   const adaptation = source.adaptation;
   if (!adaptation || adaptation.version !== request.sourceVersion) throw Error('原著版本已经变化，请重新选择依据。');
   const sequence = editorialSequence(project, request.sequenceId);
@@ -340,11 +340,15 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
         status: 'unknown' as const, reasonUnknown: '已确认的原著提示已不在当前版本。' };
       throw Error('只可使用留存版本中的确切线索提示。');
     }
+    const migrated = confirmed && source.causalCuts?.some(cut=>cut.bindingMigration &&
+      stableReceiptJson(cut.bindingMigration.after)===stableReceiptJson(confirmed));
+    const atMs = migrationClock && bindingKey(migrationClock.binding)===bindingKey(binding) ? migrationClock.atMs :
+      migrated ? confirmed!.atMs : cue.atMs;
     const related = adaptation.claims.filter(row => clue.claimKeys.includes(row.key));
     const sourceKeys = [...new Set(related.flatMap(row => row.sourceKeys))];
     const span = spans.find(row => row.occurrence?.id === binding.occurrenceId);
     const base = { ...binding, confirmationId: confirmed?.request.operationId, channel: cue.channel, sourceKeys, sourceOccurred: clue.occurred,
-      sourceReveal: clue.sourceReveal, knowledge: clue.knowledge, disposition: cue.disposition, atMs: cue.atMs };
+      sourceReveal: clue.sourceReveal, knowledge: clue.knowledge, disposition: cue.disposition, atMs: atMs };
     const declared = (source.adaptationBindings ?? []).filter(row => row.shotId === binding.shotId &&
       adaptation.links[row.index]?.clueKeys?.includes(clue.key));
     const baseline = source.shots.find(item => item.shotId === binding.shotId);
@@ -357,8 +361,8 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
     const activeTake = project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? null;
     const takeId = span.occurrence?.takeId ?? activeTake;
     if (binding.takeId !== takeId) return unknown('演法身份不符。');
-    const position = mapProjectTime(view, cue.atMs);
-    if (cue.atMs < span.startMs || cue.atMs >= span.endMs || position.occurrenceId !== binding.occurrenceId ||
+    const position = mapProjectTime(view, atMs);
+    if (atMs < span.startMs || atMs >= span.endMs || position.occurrenceId !== binding.occurrenceId ||
         position.transition || span.occurrence?.dialogueOffsetMs || span.reverse || span.rate !== 1)
       return unknown('当前提示时刻不在该单独可核的出镜范围内。');
     const local = position.shotLocalTimeMs;
@@ -371,7 +375,7 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
       : cue.channel === 'dialogue' || cue.channel === 'narration'
         ? !!line && declared.some(row => row.dialogueId === line.id) && inRange(line, local) &&
           isNarratorDialogue(line) === (cue.channel === 'narration')
-        : cue.channel === 'subtitle' ? inRange(sequence.subtitleCues?.find(row => row.id === binding.targetId), cue.atMs)
+        : cue.channel === 'subtitle' ? inRange(sequence.subtitleCues?.find(row => row.id === binding.targetId), atMs)
         : !sequence.audioMix && !!clip && !clip.muted && clip.volume > 0 && inRange(clip, local);
     if (!matches) return unknown('原生对象或提示区间未核实。');
     let pictureAsset: { assetId: string; sha256: string; mediaEvidence: 'registered-only' | 'actual-file-digest' } | undefined;
@@ -419,7 +423,7 @@ export function previewMuseCausalReview(project: Project, source: GenesisScriptS
     if (confirmed && (confirmed.request.sourceVersion !== adaptation.version || confirmed.proof !== proof))
       return unknown('已确认的原著提示或原生对象版本已变化；保留原绑定待核。');
     return { ...base, proof, ...(pictureAsset && { pictureAsset }), status: 'located' as const, locator: { sequenceId: sequence.id, occurrenceId: binding.occurrenceId,
-      shotId: span.shot.id, takeId, projectTimeMs: cue.atMs, shotTimeMs: local,
+      shotId: span.shot.id, takeId, projectTimeMs: atMs, shotTimeMs: local,
       // Editor's native Shot navigation is not a player for inactive Takes.
       canOpenShot: activeTake === takeId } };
   });

@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { ProjectSchema, type Project } from '../models/project';
-import { MuseCausalCutReceiptSchema, type MuseCausalShorten } from '../models/museAdaptation';
+import { MuseCausalCutReceiptSchema, MuseCausalBindingReceiptSchema, type MuseCausalShorten } from '../models/museAdaptation';
 import { editorialClock, editorialSequence, editorialView } from '../selectors/editorialClock';
 import { readShotTake } from '../services/RehearsalChanges';
 import type { Shot } from '../models/shot';
@@ -62,7 +62,8 @@ function identity(project: Project, request: MuseCausalShorten) {
   if (!source?.adaptation || !sequence) throw Error('原采纳对象已变化。');
   return digest([project.id, source.adaptation, source.adaptationBindings, source.shots, sequence,
     project.assets, project.characters, project.animations, project.shots, project.shotTakes,
-    project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id).map(row => ({ ...row, causalBindings: undefined }))]);
+    project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id).map(row => ({ ...row, causalBindings: undefined })),
+    ...(request.migration?[source.causalBindings?.find(row=>row.request.operationId===request.migration!.bindingOperationId)]:[])]);
 }
 export function planMuseCausalShorten(project: Project, request: MuseCausalShorten) {
   const { source, adaptation, sequence, occurrence, shot } = basis(project, request);
@@ -82,7 +83,7 @@ export function planMuseCausalShorten(project: Project, request: MuseCausalShort
   const retainedCopy = request.removeOccurrence ? sequence.occurrences.slice(-2, -1).find(row =>
     row.shotId === occurrence.shotId && row.sourceInMs === occurrence.sourceInMs &&
     row.sourceOutMs === occurrence.sourceOutMs && digest({ ...row, id: occurrence.id }) === digest(occurrence)) : undefined;
-  if (request.removeOccurrence && (!retainedCopy || report.rows.some(row => row.occurrenceId === occurrence.id) ||
+  if (request.removeOccurrence && !request.migration && (!retainedCopy || report.rows.some(row => row.occurrenceId === occurrence.id) ||
       source.causalCuts?.length || source.propRevisions?.some(row => row.request.review.occurrenceId === occurrence.id)))
     throw Error('末次出镜没有完全相同的保留副本，或仍有确切因果依据；请保留原版。');
   const out = request.removeOccurrence ? occurrence.sourceOutMs : request.sourceOutMs!;
@@ -107,7 +108,26 @@ export function planMuseCausalShorten(project: Project, request: MuseCausalShort
       shot.dialogueAnchors?.length || shot.effectCues?.length || shot.recurringRules?.length ||
       shot.timelineMarkers?.length || shot.reviewMarks?.length || shot.retainedBeyondDuration)
     throw Error('所选镜头有独立动画键、复杂时间关系或锚点，须另行规划。');
-  const next = saveEditorialSequence(project, { ...sequence, occurrences: request.removeOccurrence
+  const migration=request.migration;
+  const oldBinding=migration&&source.causalBindings?.find(row=>row.request.operationId===migration.bindingOperationId);
+  if (migration) {
+    const old=oldBinding?.request.binding,target=migration.target;
+    const clue=adaptation.clues.find(row=>row.key===old?.clueKey);
+    const cue=old&&clue?.cues[old.cueIndex];
+    const oldRow=report.rows.find(row=>row.confirmationId===migration.bindingOperationId);
+    if (!request.removeOccurrence||!oldBinding||!old||!clue||cue?.channel!=='picture'||old.role!=='prop'||!oldBinding.pictureAsset||
+        oldRow?.status!=='located'||old.occurrenceId!==occurrence.id||target.occurrenceId===occurrence.id||
+        target.clueKey!==old.clueKey||target.cueIndex!==old.cueIndex||target.role!==old.role||old.mustKeep&&!target.mustKeep||
+        migration.atMs>=oldBinding.atMs||cue.disposition!=='intentional-early'&&migration.atMs<clue.adaptationRevealMs||
+        report.rows.filter(row=>row.occurrenceId===occurrence.id).length!==1||source.causalCuts?.length||
+        source.propRevisions?.length||
+        protection.actions.some(row=>row.dialogueId||row.outcome||!row.clueKeys.length||row.clueKeys.some(key=>key!==clue.key)||
+          row.sourceKeys.some(key=>!oldBinding.sourceKeys.includes(key)))||
+        shot.dialogues.length||shot.audioClips.length||shot.timelineEvents.length||
+        shot.layers.some(layer=>layer.id!==old.targetId&&layer.id!==shot.backgroundLayerId))
+      throw Error('无法保留独有末场的所有原著依据、声画或独立场景内容；请选择保留。');
+  }
+  let next = saveEditorialSequence(project, { ...sequence, occurrences: request.removeOccurrence
     ? sequence.occurrences.slice(0, -1) : sequence.occurrences.map(row => row.id === occurrence.id ? { ...row, sourceOutMs: out } : row) });
   // Native sequence save must not normalize unrelated occurrences as a side effect.
   const editedSequence = editorialSequence(next, sequence.id)!;
@@ -115,13 +135,47 @@ export function planMuseCausalShorten(project: Project, request: MuseCausalShort
       digest(sequence.occurrences.filter(row => row.id !== occurrence.id))) throw Error('其他出镜会被同时改变，请保留原版。');
   const end = editorialClock(editorialView(next, sequence.id)).durationMs;
   if (adaptation.clues.some(clue => clue.adaptationRevealMs >= end ||
-      clue.knowledge.some(row => row.atMs >= end) || clue.cues.some(row => row.atMs >= end)))
+      clue.knowledge.some(row => row.atMs >= end) || clue.cues.some((row,index) => row.atMs >= end &&
+        !(oldBinding&&clue.key===oldBinding.request.binding.clueKey&&index===oldBinding.request.binding.cueIndex))))
     throw Error('缩短会丢失已保存的原著提示、知情或揭晓时刻。');
-  const post = previewMuseCausalReview(next, source, retainedCopy ? { ...request.review, affectedOccurrenceIds: [retainedCopy.id] } : request.review);
-  if (post.rows.some(row => row.status !== 'located') || post.unresolved.length ||
-      digest(report.rows) !== digest(post.rows)) throw Error('缩短后原依据定位已变化。');
+  let bindingMigration: {before:NonNullable<typeof oldBinding>;after:NonNullable<typeof oldBinding>}|undefined;
+  if (migration&&oldBinding) {
+    const target=migration.target;
+    const targetShot=next.shots.find(row=>row.id===target.shotId);
+    const targetBaseline=source.shots.find(row=>row.shotId===target.shotId);
+    if (!targetShot||target.takeId!==null||targetShot.sharedSceneLink||
+        project.shotFinals?.some(row=>row.shotId===targetShot.id)||project.shotTakes?.some(row=>row.shotId===targetShot.id)||
+        targetBaseline?.snapshot!==stableReceiptJson(targetShot)||
+        targetShot.layers.find(row=>row.id===target.targetId)?.locked||migration.atMs>=end||
+        !source.adaptationBindings?.some(binding=>binding.shotId===target.shotId&&
+          adaptation.links[binding.index]?.action==='keep'&&adaptation.links[binding.index]?.clueKeys?.includes(target.clueKey)&&
+          oldBinding.sourceKeys.every(key=>adaptation.links[binding.index]!.sourceKeys.includes(key)))||
+        source.causalBindings?.some(row=>row.request.operationId!==oldBinding.request.operationId&&
+          row.request.binding.clueKey===target.clueKey&&row.request.binding.cueIndex===target.cueIndex))
+      throw Error('迁移目标不是明确、未手修且可单独定位的原著镜头。');
+    const without={...source,causalBindings:source.causalBindings!.filter(row=>row.request.operationId!==oldBinding.request.operationId)};
+    const keptBindings=request.review.bindings.filter(row=>row.occurrenceId!==occurrence.id);
+    const review={...request.review,affectedOccurrenceIds:[target.occurrenceId],bindings:[...keptBindings,target]};
+    const post=previewMuseCausalReview(next,without,review,false,undefined,{binding:target,atMs:migration.atMs});
+    const row=post.rows.find(row=>row.clueKey===target.clueKey&&row.cueIndex===target.cueIndex&&
+      row.occurrenceId===target.occurrenceId&&row.targetId===target.targetId&&row.role===target.role);
+    if (!row||row.status!=='located'||!row.pictureAsset||
+        row.pictureAsset.assetId!==oldBinding.pictureAsset!.assetId||row.pictureAsset.sha256!==oldBinding.pictureAsset!.sha256||
+        post.unresolved.length||post.rows.some(row=>row.status!=='located')||
+        digest(report.rows.filter(row=>row.confirmationId!==oldBinding.request.operationId))!==digest(post.rows.filter(item=>item!==row)))
+      throw Error('迁移后有其他依据变化，或无法核对同一原著素材；保留原版。');
+    const after=MuseCausalBindingReceiptSchema.parse({...oldBinding,request:{...oldBinding.request,binding:target},
+      proof:row.proof,atMs:migration.atMs});
+    bindingMigration={before:oldBinding,after};
+    next=ProjectSchema.parse({...next,genesisScriptSources:next.genesisScriptSources!.map(row=>row.id===source.id?
+      {...row,causalBindings:row.causalBindings!.map(entry=>entry.request.operationId===oldBinding.request.operationId?after:entry)}:row)});
+  } else {
+    const post = previewMuseCausalReview(next, source, retainedCopy ? { ...request.review, affectedOccurrenceIds: [retainedCopy.id] } : request.review);
+    if (post.rows.some(row => row.status !== 'located') || post.unresolved.length ||
+        digest(report.rows) !== digest(post.rows)) throw Error('缩短后原依据定位已变化。');
+  }
   const receipt = MuseCausalCutReceiptSchema.parse({ request, projectId: project.id, priorOutMs: occurrence.sourceOutMs, ...(request.removeOccurrence && { removedOccurrence: occurrence }),
-    beforeDigest: identity(project, request), afterDigest: identity(next, request) });
+    beforeDigest: identity(project, request), afterDigest: identity(next, request), bindingMigration });
   return { project: ProjectSchema.parse({ ...next, genesisScriptSources: next.genesisScriptSources!.map(row => row.id === source.id
     ? { ...row, causalCuts: [...(row.causalCuts ?? []), receipt] } : row) }), receipt };
 }
@@ -131,6 +185,14 @@ export function applyMuseCausalShorten(project: Project, request: MuseCausalShor
   if (prior) {
     if (digest(prior.request) !== digest(request) || prior.projectId !== project.id || prior.beforeDigest !== expectedDigest ||
         identity(project, request) !== prior.afterDigest) throw Error('原采纳记录已变化。');
+    if(prior.bindingMigration) {
+      const owner=project.genesisScriptSources!.find(row=>row.id===request.sourceId)!;
+      const expected=prior.bindingMigration.after;
+      const review=previewMuseCausalReview(project,owner,{...request.review,
+        affectedOccurrenceIds:[expected.request.binding.occurrenceId],bindings:[]});
+      if(!review.rows.some(row=>row.confirmationId===expected.request.operationId&&row.status==='located'&&row.proof===expected.proof))
+        throw Error('已迁移原著依据失效；请核对当前剪法。');
+    }
     return { project, receipt: prior };
   }
   const plan = planMuseCausalShorten(project, request);
@@ -144,11 +206,25 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
     throw Error('原采纳记录已变化，保留手修。');
   const sequence = editorialSequence(project, receipt.request.review.sequenceId)!;
   assertNoSavedDependants(project, sequence.id);
-  const next = receipt.removedOccurrence ? saveEditorialSequence(project, { ...sequence,
+  let next = receipt.removedOccurrence ? saveEditorialSequence(project, { ...sequence,
     occurrences: [...sequence.occurrences, receipt.removedOccurrence] }) :
     saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row =>
       row.id === receipt.request.review.affectedOccurrenceIds[0] ? { ...row, sourceOutMs: receipt.priorOutMs } : row) });
+  if (receipt.bindingMigration) {
+    const {before,after}=receipt.bindingMigration;
+    if (!source.causalBindings?.some(row=>stableReceiptJson(row)===stableReceiptJson(after))) throw Error('已迁移绑定发生变化。');
+    next=ProjectSchema.parse({...next,genesisScriptSources:next.genesisScriptSources!.map(row=>row.id===sourceId?
+      {...row,causalBindings:row.causalBindings!.map(entry=>entry.request.operationId===after.request.operationId?before:entry)}:row)});
+  }
   if (identity(next, receipt.request) !== receipt.beforeDigest) throw Error('无法准确恢复原剪法。');
+  if(receipt.bindingMigration) {
+    const expected=receipt.bindingMigration.before;
+    const restoredOwner=next.genesisScriptSources!.find(row=>row.id===sourceId)!;
+    const review=previewMuseCausalReview(next,restoredOwner,{...receipt.request.review,
+      affectedOccurrenceIds:[expected.request.binding.occurrenceId],bindings:[]});
+    if(!review.rows.some(row=>row.confirmationId===expected.request.operationId&&row.status==='located'&&row.proof===expected.proof))
+      throw Error('原著依据不能精确恢复；保留当前剪法。');
+  }
   // New metadata bindings do not change the exact sequence inverse, but a
   // withdrawal may not invalidate a currently located confirmed cue.
   for (const owner of project.genesisScriptSources ?? []) {
@@ -156,10 +232,12 @@ export function withdrawMuseCausalShorten(project: Project, sourceId: string, op
     if (!stored.length || !owner.adaptation) continue;
     const before = previewMuseCausalReview(project, owner, { sourceVersion: owner.adaptation.version,
       sequenceId: sequence.id, affectedOccurrenceIds: [sequence.occurrences[0]!.id], operation:'delete-scene', bindings:[] });
-    const after = previewMuseCausalReview(next, owner, { sourceVersion: owner.adaptation.version,
+    const restoredOwner=next.genesisScriptSources!.find(row=>row.id===owner.id)!;
+    const after = previewMuseCausalReview(next, restoredOwner, { sourceVersion: owner.adaptation.version,
       sequenceId: sequence.id, affectedOccurrenceIds: [sequence.occurrences[0]!.id], operation:'delete-scene', bindings:[] });
     for (const binding of before.rows) {
-      if (!binding.confirmationId || binding.status !== 'located') continue;
+      if (!binding.confirmationId || binding.status !== 'located'||
+          binding.confirmationId===receipt.bindingMigration?.after.request.operationId) continue;
       const restored = after.rows.find(row => row.confirmationId === binding.confirmationId);
       if (!restored || restored.status !== 'located' || restored.proof !== binding.proof)
         throw Error('撤回将改变新确认的原著依据；保留当前剪法。');

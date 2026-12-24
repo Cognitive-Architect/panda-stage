@@ -12,6 +12,7 @@ import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorte
 import { DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema, DesktopRehearsalWorkbenchCommandSchema, type DesktopRehearsalWorkbenchCommand, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectSchema } from '../../src/domain';
+import { MuseCausalCutReceiptSchema } from '../../src/domain/models/museAdaptation';
 import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
 import * as museAdaptationScene from '../../src/domain/scene/museAdaptation';
 import { planMuseCausalBinding, confirmMuseCausalBinding, withdrawMuseCausalBinding } from '../../src/domain/scene/museCausalBinding';
@@ -111,6 +112,84 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const canonical = ProjectSchema.parse({ ...project, shots: [simpleShot] });
   const simple = ProjectSchema.parse({ ...canonical, genesisScriptSources: project.genesisScriptSources!.map(row =>
     ({ ...row, shots: row.shots.map(entry => ({ ...entry, snapshot: stableReceiptJson(canonical.shots[0]!) })) })) });
+  // Original cue in a unique, static repair-shop tail; explicit earlier same
+  // registered object, not duplicate Shot or inferred name. Immutable original
+  // chapter 35/80 clues and intentional-early disposition survive.
+  const tailShotId=crypto.randomUUID(),tailLayerId=crypto.randomUUID();
+  const tailShot=ProjectSchema.parse({...canonical,shots:[{...canonical.shots[0]!,id:tailShotId,name:'修表铺',
+    backgroundLayerId:null,layers:[{...canonical.shots[0]!.layers.find(row=>row.id===originalProp.id)!,id:tailLayerId}],
+    dialogues:[],audioClips:[],timelineEvents:[]}],editorialSequences:undefined,genesisScriptSources:undefined}).shots[0]!;
+  const uniqueTail=ProjectSchema.parse({...simple,shots:[...simple.shots,tailShot],
+    editorialSequences:simple.editorialSequences!.map(row=>({...row,occurrences:row.occurrences.map(occ=>occ.id===duplicateOccurrenceId?
+      {...occ,shotId:tailShotId}:occ)})),
+    genesisScriptSources:simple.genesisScriptSources!.map(row=>({...row,shots:[...row.shots,{...row.shots[0]!,shotId:tailShotId,
+      name:tailShot.name,scriptName:tailShot.name,layerIds:[tailLayerId],dialogues:[],snapshot:stableReceiptJson(tailShot)}],
+      originalPictureAssets:[...row.originalPictureAssets!,{shotId:tailShotId,layerId:tailLayerId,assetId:propAsset,sha256:'a'.repeat(64)}],
+      adaptation:{...row.adaptation!,clues:row.adaptation!.clues.map(clue=>({...clue,adaptationRevealMs:400,
+        knowledge:clue.knowledge.map(knowledge=>({...knowledge,atMs:300}))})),
+        links:[...row.adaptation!.links,{block:2,sourceKeys:['ledger'],clueKeys:['clue'],action:'keep',reason:'明确画面证据'}]},
+      adaptationBindings:[...row.adaptationBindings!,{index:1,shotId:tailShotId}]}))});
+  const oldTail={...causal.bindings[1]!,shotId:tailShotId,targetId:tailLayerId,role:'prop' as const};
+  const tailConfirmation={sourceId,sourceVersion:'V1',sequenceId,operationId:crypto.randomUUID(),binding:oldTail};
+  const originalTailProof=planMuseCausalBinding(uniqueTail,tailConfirmation);
+  const confirmedTail=confirmMuseCausalBinding(uniqueTail,tailConfirmation,originalTailProof.proof).project;
+  const migrationReview={...causal,bindings:[causal.bindings[0]!]};
+  const migrationRequest={sourceId,operationId:crypto.randomUUID(),review:migrationReview,removeOccurrence:true as const,
+    migration:{bindingOperationId:tailConfirmation.operationId,target:{...oldTail,shotId:shot.id,occurrenceId,targetId:originalProp.id},atMs:300}};
+  expect(()=>planMuseCausalShorten(confirmedTail,{...migrationRequest,migration:undefined})).toThrow();
+  expect(()=>planMuseCausalShorten(confirmedTail,{...migrationRequest,migration:{...migrationRequest.migration,
+    target:{...migrationRequest.migration.target,targetId:manualProp}}})).toThrow();
+  // Visual foreshadowing permission does not allow moving a character's
+  // knowledge before the retained knowledge opportunity (300ms).
+  const knowledgeConfirmation={...tailConfirmation,binding:{...oldTail,role:'knowledge' as const}};
+  const knowledgeProof=planMuseCausalBinding(uniqueTail,knowledgeConfirmation);
+  const knowledgeTail=confirmMuseCausalBinding(uniqueTail,knowledgeConfirmation,knowledgeProof.proof).project;
+  expect(()=>planMuseCausalShorten(knowledgeTail,{...migrationRequest,migration:{...migrationRequest.migration,
+    target:{...migrationRequest.migration.target,role:'knowledge'},atMs:100}})).toThrow(/无法保留独有末场/);
+  const planMigration=planMuseCausalShorten(confirmedTail,migrationRequest);
+  for (const role of ['knowledge','payoff','motivation'] as const) {
+    const receipt=structuredClone(planMigration.receipt);
+    receipt.request.migration!.target.role=role;
+    receipt.bindingMigration!.before.request.binding.role=role;
+    receipt.bindingMigration!.after.request.binding.role=role;
+    expect(MuseCausalCutReceiptSchema.safeParse(receipt).success).toBe(false);
+  }
+  expect(planMigration.project.editorialSequences![0]!.occurrences).toHaveLength(1);
+  expect(planMigration.project.shots).toEqual(confirmedTail.shots);
+  expect(planMigration.project.genesisScriptSources![0]!.adaptation).toEqual(confirmedTail.genesisScriptSources![0]!.adaptation);
+  expect(planMigration.receipt.bindingMigration).toMatchObject({before:{atMs:700},after:{atMs:300}});
+  const afterMigration=readMuseAdaptation(planMigration.project,{kind:'script-source',sourceId,
+    causalReview:{...migrationReview,affectedOccurrenceIds:[occurrenceId]}})!.causalReview!;
+  expect(afterMigration.unresolved).toEqual([]);
+  expect(afterMigration.rows).toMatchObject([{status:'located',confirmationId:tailConfirmation.operationId,atMs:300},
+    {status:'located',atMs:200}]);
+  editorProjectStore.open('causal-migrate.pandastage',confirmedTail);
+  const migrationSession=crypto.randomUUID();
+  const migrationCall=(action:unknown,name='script.causal-cut')=>executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId:migrationSession,requestId:crypto.randomUUID(),appVersion:'test',deadlineMs:Date.now()+5000,
+    command:{name,expectedRevision:editorProjectStore.getSnapshot()!.revision,session:{sessionId:migrationSession,
+      projectId:confirmedTail.id,instanceId:editorProjectStore.getProjectInstanceId()!},action}}),()=>false);
+  const migrationApply={kind:'apply',request:migrationRequest,expectedDigest:planMigration.receipt.beforeDigest};
+  expect(migrationCall(migrationApply)).toMatchObject({ok:false});
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  expect(migrationCall(migrationApply,'script.causal-cut.verified')).toMatchObject({ok:true,data:{status:'applied'}});
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(migrationCall(migrationApply,'script.causal-cut.verified')).toMatchObject({ok:true});
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const migrated=editorProjectStore.getSnapshot()!.project;
+  const migrationDir=await mkdtemp(path.join(tmpdir(),'panda-migration-'));
+  try {
+    let initialId=true;
+    const service=new ProjectService({createId:()=>{if(initialId){initialId=false;return migrated.id;}return crypto.randomUUID();}});
+    const root=path.join(migrationDir,'migrated.pandastage');
+    await service.create(root,{name:'migrated'});await service.save(root,migrated);
+    const restored=withdrawMuseCausalShorten((await service.openReadOnly(root)).project,sourceId,migrationRequest.operationId);
+    expect(restored.editorialSequences).toEqual(confirmedTail.editorialSequences);
+    expect(restored.genesisScriptSources![0]!.causalBindings).toEqual([originalTailProof]);
+  } finally {await rm(migrationDir,{recursive:true,force:true});}
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings).toEqual([originalTailProof]);
+  editorProjectStore.clear();
   // Explicit original-version prop cue, one isolated occurrence and a separately
   // registered same-size replacement: native feasibility without a Project write.
   const replacementAsset = crypto.randomUUID(), thirdAsset = crypto.randomUUID(), boundPropId = crypto.randomUUID();

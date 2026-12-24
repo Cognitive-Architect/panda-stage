@@ -1104,6 +1104,13 @@ export const DesktopMuseCausalBindingCommandSchema = z.strictObject({ name: z.li
   ]) });
 export type DesktopMuseCausalBindingCommand = z.infer<typeof DesktopMuseCausalBindingCommandSchema>;
 
+export const DesktopMuseCausalCutCommandSchema = z.strictObject({ name: z.literal('script.causal-cut'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('plan'), request: MuseCausalShortenSchema }),
+    z.strictObject({ kind: z.literal('apply'), request: MuseCausalShortenSchema, expectedDigest: z.hash('sha256') }),
+    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
+  ]) });
+export type DesktopMuseCausalCutCommand=z.infer<typeof DesktopMuseCausalCutCommandSchema>;
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopEditorialRevealSchema,
   DesktopCameraBorrowSchema,
@@ -1885,11 +1892,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),
   DesktopMusePropRevisionCommandSchema,
   DesktopMuseCausalBindingCommandSchema,
-  z.strictObject({ name: z.literal('script.causal-cut'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('plan'), request: MuseCausalShortenSchema }),
-    z.strictObject({ kind: z.literal('apply'), request: MuseCausalShortenSchema, expectedDigest: z.hash('sha256') }),
-    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
-  ]) }),
+  DesktopMuseCausalCutCommandSchema,
   z.strictObject({ name: z.literal('script.rule-upgrade.apply'), ...Scene, expectedRevision: TimeMsSchema,
     sourceId: z.uuid(), ruleUpgrade: MuseRuleUpgradeSchema }),
   z.strictObject({ name: z.literal('script.rework.list'), ...Scene, sourceId: z.uuid() }),
@@ -2138,6 +2141,8 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   appVersion: z.string(),
   deadlineMs: z.number().int().positive(),
   command: z.discriminatedUnion('name', [...DesktopAutomationCommandSchema.options,
+    z.strictObject({name:z.literal('script.causal-cut.verified'),...Scene,expectedRevision:TimeMsSchema,
+      action:z.strictObject({kind:z.literal('apply'),request:MuseCausalShortenSchema,expectedDigest:z.hash('sha256')})}),
     z.strictObject({ name: z.literal('script.causal-binding.verified'), ...Scene, expectedRevision: TimeMsSchema,
       action: z.strictObject({ kind: z.literal('confirm'), request: MuseCausalBindingRequestSchema, expectedProof: z.hash('sha256'), confirm: z.literal(true) }) }),
     z.strictObject({ name: z.literal('script.prop-revision.verified'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
@@ -2177,7 +2182,7 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopReferenceFootContactSchema,
   DesktopProductionComparisonWorkbenchSchema,
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
-  DesktopMusePropRevisionCommandSchema, DesktopMuseCausalBindingCommandSchema, DesktopMuseCausalWorkbenchQuerySchema,
+  DesktopMusePropRevisionCommandSchema, DesktopMuseCausalBindingCommandSchema, DesktopMuseCausalCutCommandSchema, DesktopMuseCausalWorkbenchQuerySchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
     action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore' ||
       (action.kind === 'detail' && action.receiptMode === 'brief')),

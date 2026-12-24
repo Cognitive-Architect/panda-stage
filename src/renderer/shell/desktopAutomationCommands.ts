@@ -1350,6 +1350,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (result.project !== current.project) editorProjectStore.editProject(() => result.project, '确认原著因果绑定');
       return outcome(current.revision, { status:'confirmed', receipt:result.receipt });
     }
+    if (command.name === 'script.causal-cut.verified') {
+      const {action}=command;
+      if (!action.request.migration) return fail('INVALID_REQUEST','未指定需核验的迁移。');
+      const result=applyMuseCausalShorten(current.project,action.request,action.expectedDigest);
+      if (result.project!==current.project) editorProjectStore.editProject(()=>result.project,'采纳原著删场因果迁移');
+      return outcome(current.revision,{status:'applied',mediaFilesChecked:true,receipt:result.receipt});
+    }
     if (command.name === 'script.causal-cut') {
       if (command.expectedRevision !== current.revision) return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
       const { action } = command;
@@ -1357,6 +1364,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         editorProjectStore.editProject(() => withdrawMuseCausalShorten(current.project, action.sourceId, action.operationId), '撤回原著因果剪法');
         return outcome(current.revision, { status: 'withdrawn' });
       }
+      if (action.kind==='apply'&&action.request.migration) return fail('INVALID_REQUEST','迁移须由 Main 核验实际素材。');
       const result = action.kind === 'plan' ? planMuseCausalShorten(current.project, action.request) :
         applyMuseCausalShorten(current.project, action.request, action.expectedDigest);
       if (action.kind === 'apply' && result.project !== current.project)

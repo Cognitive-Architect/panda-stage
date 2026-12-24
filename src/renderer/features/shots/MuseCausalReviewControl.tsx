@@ -12,7 +12,7 @@ import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
-import { invokeProp, invokeBinding, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite } from './museReviewWorkbench';
+import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
 const ROLE = { motivation: '动机', prop: '道具', knowledge: '角色获知', payoff: '伏笔回收' };
@@ -68,6 +68,9 @@ function Review({ snapshot, source, disabled }: {
     } finally { busyRef.current = false; if (mounted.current) setBusy(false); }
   };
   const [out, setOut] = useState('');
+  const [migrationOccurrence,setMigrationOccurrence]=useState('');
+  const [migrationTarget,setMigrationTarget]=useState('');
+  const [migrationAt,setMigrationAt]=useState('');
   const [revision, setRevision] = useState<MusePropRevisionReview['compare']>();
   const [propKey, setPropKey] = useState('');
   const [replacement, setReplacement] = useState('');
@@ -151,6 +154,12 @@ function Review({ snapshot, source, disabled }: {
   const priorVersion = selectedProp && (source.propRevisions ?? []).filter(receipt =>
     receipt.request.review.occurrenceId === selectedProp.row.occurrenceId && receipt.request.review.targetId === selectedProp.row.targetId)
     .at(-1)?.request.review.compare.version;
+  const migrationBinding=affected.length===1&&source.causalBindings?.filter(row=>row.request.sequenceId===sequenceId&&
+    row.request.binding.occurrenceId===affected[0]&&row.pictureAsset);
+  const soleMigration=Array.isArray(migrationBinding)&&migrationBinding.length===1&&migrationBinding[0]?.request.binding.role==='prop'?migrationBinding[0]:undefined;
+  const migrationSpan=spanFor(migrationOccurrence);
+  const migrationTargets=migrationSpan?.shot.layers.filter(row=>row.source.kind==='asset'&&row.source.assetId===soleMigration?.pictureAsset?.assetId&&
+    source.shots.find(entry=>entry.shotId===migrationSpan.shot.id)?.layerIds.includes(row.id))??[];
   return <details><summary>明确原著因果与出镜影响</summary>
     <fieldset disabled={disabled || busy}>
       <legend>选择需要复查的因果依据</legend>
@@ -205,7 +214,9 @@ function Review({ snapshot, source, disabled }: {
         return <Button key={receipt.request.operationId} variant="secondary" onClick={() => {
           try {
             actual();
-            editorProjectStore.editProject(() => withdrawMuseCausalShorten(project, source.id, receipt.request.operationId), '撤回原著因果缩短');
+            if(receipt.bindingMigration){void run(async()=>{await invokeCausalCut(snapshot,{kind:'withdraw',sourceId:source.id,
+            operationId:receipt.request.operationId,confirm:true},isCurrent);invalidate();});return;}
+          editorProjectStore.editProject(() => withdrawMuseCausalShorten(project, source.id, receipt.request.operationId), '撤回原著因果缩短');
             invalidate();
           } catch (failure) { fail(failure, '无法撤回。'); }
         }}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}（原源尾 {receipt.priorOutMs}ms）</Button>;
@@ -316,16 +327,37 @@ function Review({ snapshot, source, disabled }: {
                 operationId: crypto.randomUUID(), removeOccurrence: true }).receipt); setError('');
             } catch (failure) { setCut(undefined); fail(failure, '保留原版。'); }
           }}>预览删除重复末场</Button>
-          {cut && <><p>{cut.request.removeOccurrence ? '仅移除重复末场出镜，原镜头及前一副本保留' :
-            '末次出镜源尾 ' + cut.priorOutMs + 'ms → ' + cut.request.sourceOutMs + 'ms'}，已核定位不变；待导演审片。</p>
+          {soleMigration && <details><summary>明确迁移独有末场的原著画面依据</summary>
+            <label>保留的目标出镜<select value={migrationOccurrence} onChange={event=>{setMigrationOccurrence(event.target.value);setMigrationTarget('');setCut(undefined);}}>
+              <option value="">请选择</option>{spans.filter(span=>span.occurrence&&span.occurrence.id!==affected[0]&&
+                span.startMs<soleMigration.atMs).map(span=><option key={span.occurrence!.id} value={span.occurrence!.id}>{spanName(span)}</option>)}
+            </select></label>
+            <label>同一原著素材的目标对象<select value={migrationTarget} onChange={event=>{setMigrationTarget(event.target.value);setCut(undefined);}}>
+              <option value="">请选择</option>{migrationTargets.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}
+            </select></label>
+            <label>新提示作品时刻（毫秒）<input type="number" min={0} value={migrationAt} onChange={event=>{setMigrationAt(event.target.value);setCut(undefined);}}/></label>
+            <Button variant="secondary" disabled={!migrationSpan||!migrationTargets.some(row=>row.id===migrationTarget)||!/^\d+$/u.test(migrationAt)} onClick={()=>{
+              try {actual();if(!migrationSpan)throw Error('未选目标。');
+                setCut(planMuseCausalShorten(project,{sourceId:source.id,review:preview.request,operationId:crypto.randomUUID(),removeOccurrence:true,
+                  migration:{bindingOperationId:soleMigration.request.operationId,
+                    target:{...soleMigration.request.binding,occurrenceId:migrationOccurrence,shotId:migrationSpan.shot.id,
+                      takeId:takeFor(migrationSpan),targetId:migrationTarget},atMs:Number(migrationAt)}}).receipt);
+                setError('');
+              } catch(failure){setCut(undefined);fail(failure,'保留原版。');}
+            }}>预览迁移并删除末场</Button>
+          </details>}
+          {cut && <><p>{cut.request.migration ? '移除独有末场出镜并迁移明确的原著画面依据，原镜头及原著记录保留' :
+            cut.request.removeOccurrence ? '仅移除重复末场出镜，原镜头及前一副本保留' :
+            '末次出镜源尾 ' + cut.priorOutMs + 'ms → ' + cut.request.sourceOutMs + 'ms'}，{cut.request.migration?'仅明确迁移的定位变化':'已核定位不变'}；待导演审片。</p>
             <Button onClick={() => void run(async () => {
               setCut(undefined);
               const report = await queryCausalEvidence(snapshot, source, cut.request.review, isCurrent);
               actual();
               if (report.unresolved.length) throw Error('原著依据已变化，请重新比较。');
-              editorProjectStore.editProject(() => applyMuseCausalShorten(project, cut.request, cut.beforeDigest).project, '采纳原著因果缩短');
+              if(cut.request.migration) await invokeCausalCut(snapshot,{kind:'apply',request:cut.request,expectedDigest:cut.beforeDigest},isCurrent);
+              else editorProjectStore.editProject(() => applyMuseCausalShorten(project, cut.request, cut.beforeDigest).project, '采纳原著因果缩短');
               invalidate();
-            })}>采纳{cut.request.removeOccurrence ? '删除重复末场' : '安全缩短'}</Button>
+            })}>采纳{cut.request.migration?'迁移并删除末场':cut.request.removeOccurrence ? '删除重复末场' : '安全缩短'}</Button>
             <Button variant="secondary" onClick={() => setCut(undefined)}>取消本次剪辑预览</Button>
           </>}
         </>}

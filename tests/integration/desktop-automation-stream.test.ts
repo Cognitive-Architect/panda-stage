@@ -2760,6 +2760,47 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect(await wire.rehearsal(nativeCommand({ kind: 'withdraw', confirm: true, sourceId: sourceRecordId,
       operationId: nativeRequest.operationId }))).toMatchObject({ ok: true, data: { status: 'withdrawn' } });
     expect(editorProjectStore.getSnapshot()!.project).toEqual(clean);
+    const tailId=randomUUID(),tailOccurrence=randomUUID(),tailLayer=randomUUID();
+    const tail=ProjectSchema.parse({...clean,editorialSequences:undefined,genesisScriptSources:undefined,
+      shots:[{...clean.shots[0]!,id:tailId,name:'repair shop',backgroundLayerId:null,
+        layers:[{...clean.shots[0]!.layers.find(row=>row.id===IDS.layerAsset)!,id:tailLayer}]}]}).shots[0]!;
+    const migrationBase=ProjectSchema.parse({...clean,shots:[...clean.shots,tail],
+      editorialSequences:clean.editorialSequences!.map(row=>({...row,occurrences:[...row.occurrences,
+        {id:tailOccurrence,shotId:tailId,sourceInMs:0,sourceOutMs:500}]})),
+      genesisScriptSources:clean.genesisScriptSources!.map(row=>({...row,shots:[...row.shots,{...row.shots[0]!,
+        shotId:tailId,layerIds:[tailLayer],snapshot:stableReceiptJson(tail)}],
+        originalPictureAssets:[...row.originalPictureAssets!,{shotId:tailId,layerId:tailLayer,assetId:sourceId,sha256:assets[0]!.sha256}],
+        adaptation:{...row.adaptation!,clues:row.adaptation!.clues.map(clue=>({...clue,cues:clue.cues.map(cue=>({...cue,atMs:600}))})),
+          links:[...row.adaptation!.links,{block:2,sourceKeys:['excerpt'],clueKeys:['clue'],action:'keep',reason:'explicit evidence'}]},
+        adaptationBindings:[...row.adaptationBindings!,{index:1,shotId:tailId}]}))});
+    editorProjectStore.open(root,migrationBase);
+    const tailBinding={...bindingRequest,operationId:randomUUID(),binding:{...bindingRequest.binding,shotId:tailId,
+      occurrenceId:tailOccurrence,targetId:tailLayer}};
+    const tailPlan=await wire.rehearsal(bindNative({kind:'plan',request:tailBinding}));
+    expect(tailPlan).toMatchObject({ok:true,data:{status:'preview-only'}});
+    expect(await wire.rehearsal(bindNative({kind:'confirm',request:tailBinding,expectedProof:tailPlan.data.receipt.proof,confirm:true})))
+      .toMatchObject({ok:true,data:{status:'confirmed'}});
+    const cutCommand=(action:unknown)=>({name:'script.causal-cut',session:nativeScope(),
+      expectedRevision:editorProjectStore.getSnapshot()!.revision,action});
+    const migrationRequest={sourceId:sourceRecordId,operationId:randomUUID(),removeOccurrence:true,
+      review:{...causalQuery.target.causalReview,affectedOccurrenceIds:[tailOccurrence],bindings:[]},
+      migration:{bindingOperationId:tailBinding.operationId,target:bindingRequest.binding,atMs:200}};
+    const cutPlan=await wire.rehearsal(cutCommand({kind:'plan',request:migrationRequest}));
+    expect(cutPlan).toMatchObject({ok:true,data:{status:'preview-only'}});
+    const cutApply=cutCommand({kind:'apply',request:migrationRequest,expectedDigest:cutPlan.data.receipt.beforeDigest});
+    const beforeMigration=editorProjectStore.getSnapshot();
+    expect(await wire.rehearsal({...cutApply,name:'script.causal-cut.verified'})).toMatchObject({ok:false,code:'INVALID_REQUEST'});
+    await writeFile(path.join(root,assets[0]!.relativePath),replacement);
+    expect(await wire.rehearsal(cutApply)).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(editorProjectStore.getSnapshot()).toBe(beforeMigration);
+    await writeFile(path.join(root,assets[0]!.relativePath),original);
+    expect(await wire.rehearsal(cutApply)).toMatchObject({ok:true,data:{status:'applied',mediaFilesChecked:true}});
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences![0]!.occurrences).toHaveLength(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    expect(await wire.rehearsal(cutCommand({kind:'withdraw',sourceId:sourceRecordId,operationId:migrationRequest.operationId,confirm:true})))
+      .toMatchObject({ok:true,data:{status:'withdrawn'}});
+    expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(migrationBase.editorialSequences);
+
   } finally {
     client.stop();
     wire.stop();

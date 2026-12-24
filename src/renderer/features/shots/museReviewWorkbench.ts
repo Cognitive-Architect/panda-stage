@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { type DesktopMusePropRevisionCommand, DesktopMusePropRevisionCommandSchema,
-  DesktopMuseCausalWorkbenchQuerySchema, DesktopMuseCausalBindingCommandSchema, type DesktopMuseCausalBindingCommand, type DesktopRehearsalWorkbenchCommand } from '../../../shared/desktop-automation-api';
-import { type MuseCausalReview, type MusePropRevisionRequest, MusePropRevisionReceiptSchema, MuseCausalBindingReceiptSchema, type MuseCausalBindingRequest } from '../../../domain/models/museAdaptation';
+  DesktopMuseCausalWorkbenchQuerySchema, DesktopMuseCausalBindingCommandSchema, type DesktopMuseCausalBindingCommand, DesktopMuseCausalCutCommandSchema, type DesktopMuseCausalCutCommand, type DesktopRehearsalWorkbenchCommand } from '../../../shared/desktop-automation-api';
+import { type MuseCausalReview, type MusePropRevisionRequest, MusePropRevisionReceiptSchema, MuseCausalBindingReceiptSchema, type MuseCausalBindingRequest, MuseCausalCutReceiptSchema } from '../../../domain/models/museAdaptation';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
 import { previewMuseCausalReview } from '../../../domain/scene/museAdaptation';
 import { stableReceiptJson } from '../../../domain/scene/stable-receipt-json';
@@ -117,5 +117,19 @@ export async function invokeBinding(snapshot: EditorProjectSnapshot, action: Des
     if (data.status !== 'confirmed' || !parsed.success || parsed.data.proof !== action.expectedProof ||
         stableReceiptJson(parsed.data.request) !== stableReceiptJson(action.request)) throw new UncertainMuseWrite();
   } else if (action.kind === 'withdraw' && data.status !== 'withdrawn') throw new UncertainMuseWrite();
+  return data;
+}
+
+
+export async function invokeCausalCut(snapshot:EditorProjectSnapshot,action:DesktopMuseCausalCutCommand['action'],isCurrent:()=>boolean) {
+  const data=await invoke(snapshot,session=>DesktopMuseCausalCutCommandSchema.parse({
+    name:'script.causal-cut',session,expectedRevision:snapshot.revision,action,
+  }),isCurrent,action.kind!=='plan');
+  if(action.kind==='apply'){
+    const parsed=MuseCausalCutReceiptSchema.safeParse(data.receipt);
+    if(data.status!=='applied'||data.mediaFilesChecked!==true||!parsed.success||
+        parsed.data.projectId!==snapshot.project.id||parsed.data.beforeDigest!==action.expectedDigest||
+        stableReceiptJson(parsed.data.request)!==stableReceiptJson(action.request)) throw new UncertainMuseWrite();
+  } else if(action.kind==='withdraw'&&data.status!=='withdrawn') throw new UncertainMuseWrite();
   return data;
 }
