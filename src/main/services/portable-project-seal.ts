@@ -17,6 +17,27 @@ const identity = (stat: BigIntStats) => stat.isFile() && stat.nlink === 1n
   ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : undefined;
 const denied = () => Error('The selected saved copy cannot be sealed safely within the portable package limit.');
 
+// Native Windows realpath can expand an ordinary 8.3 ancestor (for example
+// TEMP's RUNNER~1). Accept only verified directory identity, never a junction
+// or symbolic link, before returning the canonical spelling.
+async function canonicalDirectory(directory: string) {
+  const absolute = path.resolve(directory);
+  const canonical = await realpath(absolute);
+  if (key(canonical) === key(absolute)) return canonical;
+  if (process.platform !== 'win32') throw denied();
+  const original = await lstat(absolute, { bigint: true });
+  const sameDirectory = (stat: BigIntStats) =>
+    stat.isDirectory() && !stat.isSymbolicLink() && stat.dev === original.dev && stat.ino === original.ino;
+  if (!sameDirectory(original) || !sameDirectory(await lstat(canonical, { bigint: true }))) throw denied();
+  for (let component = absolute; component !== path.dirname(component); component = path.dirname(component)) {
+    const info = await lstat(component);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw denied();
+  }
+  if (key(await realpath(absolute)) !== key(canonical) ||
+      !sameDirectory(await lstat(absolute, { bigint: true }))) throw denied();
+  return canonical;
+}
+
 function assertPortable(value: unknown): void {
   if (typeof value === 'string' && /^(?:[A-Za-z]:[\\/]|[\\/]|file:)/iu.test(value)) throw denied();
   if (Array.isArray(value)) value.forEach(assertPortable);
@@ -51,12 +72,10 @@ async function readPortableFile(canonical: string, parts: string[], limit: numbe
 /** Called inside the existing native copy transaction, before publication. */
 export async function sealPortableProject(root: string, project: Project, sourceRoot: string, origin: Project, revision: number) {
   assertPortable(project);
-  const source = await realpath(sourceRoot);
-  if (key(source) !== key(path.resolve(sourceRoot))) throw denied();
+  const source = await canonicalDirectory(sourceRoot);
   const manifest = await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES);
   if (stableReceiptJson(ProjectSchema.parse(JSON.parse(manifest.toString('utf8')))) !== stableReceiptJson(origin)) throw denied();
-  const canonical = await realpath(root);
-  if (key(canonical) !== key(path.resolve(root))) throw denied();
+  const canonical = await canonicalDirectory(root);
   const entries: { relativePath: string; sha256: string; bytesBase64: string }[] = [];
   const paths = new Set<string>();
   let remaining = MAX_PACKAGE_BYTES;
@@ -106,8 +125,7 @@ const portableParts = (relativePath: string) => {
 async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   if (!path.isAbsolute(packagePath) || path.extname(packagePath).toLowerCase() !== '.json') throw denied();
   const absolute = path.resolve(packagePath);
-  const parent = path.dirname(absolute);
-  if (key(await realpath(parent)) !== key(parent)) throw denied();
+  const parent = await canonicalDirectory(path.dirname(absolute));
   const bytes = await readPortableFile(parent, [path.basename(absolute)], MAX_PACKAGE_BYTES);
   if (digest(bytes) !== expectedSha256) throw denied();
   const envelope = PackageSchema.parse(JSON.parse(bytes.toString('utf8')));
@@ -151,8 +169,8 @@ export async function readPortableProjectSeal(packagePath: string, expectedSha25
  * copy root. Called inside the native copy transaction; no second copy or
  * caller-selected extra pathname, and no overwrite of an existing file. */
 export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes: Buffer; sha256: string }) {
-  const canonical = await realpath(copyRoot);
-  if (key(canonical) !== key(path.resolve(copyRoot)) || digest(seal.bytes) !== seal.sha256 ||
+  const canonical = await canonicalDirectory(copyRoot);
+  if (digest(seal.bytes) !== seal.sha256 ||
       seal.bytes.length > MAX_PACKAGE_BYTES) throw denied();
   const file = path.join(canonical, PACKAGE_FILENAME);
   const handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);

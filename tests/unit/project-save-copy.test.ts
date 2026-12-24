@@ -5,7 +5,7 @@ import { buildProject } from './domain/testProject';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { commitEditorialTransitionChoice, planEditorialTransitionChoice, discardEditorialTransitionReceipt } from '../../src/domain/services/EditorialTransitionChoiceService';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { sealPortableProject } from '../../src/main/services/portable-project-seal';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -325,8 +325,17 @@ it('receives only exact sealed bytes as a new independent local project without 
   const copy = await service.saveAsCopy({ projectRoot: origin.projectRoot, parentDirectory: sourceParent,
     projectName: 'Portable', project: origin.project, revision: 3, openInstanceId: 1 }, () => undefined);
   const seal = await sealPortableProject(copy.projectRoot, copy.project, origin.projectRoot, origin.project, 3);
+  // A path alias to a genuinely redirected ancestor is not a Windows 8.3
+  // spelling alias. Never seal or read a package through that directory.
+  const redirectedSource = join(recipient, 'redirected-source');
+  await symlink(sourceParent, redirectedSource, 'junction');
+  await expect(sealPortableProject(copy.projectRoot, copy.project,
+    join(redirectedSource, 'Origin.pandastage'), origin.project, 3)).rejects.toThrow();
   const file = join(recipient, 'package.json');
   await writeFile(file, seal.bytes);
+  const redirectedRecipient = join(sourceParent, 'redirected-recipient');
+  await symlink(recipient, redirectedRecipient, 'junction');
+  await expect(service.inspectPortableCopy(join(redirectedRecipient, 'package.json'), seal.sha256)).rejects.toThrow();
   expect(await service.inspectPortableCopy(file, seal.sha256)).toMatchObject({
     originProjectId: origin.project.id, sealedProjectId: copy.project.id, revision: 3,
     productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false,

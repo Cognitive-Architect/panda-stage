@@ -336,7 +336,7 @@ it('copies a native Project through Main with the full source media closure and 
   expect(JSON.parse(Buffer.from(envelope.entries[0].bytesBase64, 'base64').toString())).toEqual(copy.project);
   expect(bytes.toString('utf8')).not.toContain(dir);
   const packagePath = sealed.data.packagePath as string;
-  expect(packagePath).toBe(path.join(dir, '交接 封存.pandastage', 'portable-project-seal.json'));
+  expect(packagePath).toBe(path.join(await realpath(dir), '交接 封存.pandastage', 'portable-project-seal.json'));
   expect(await readFile(packagePath)).toEqual(bytes);
   // A fresh owner (no job map) can re-read exact original bytes in three ranges.
   const reopenedProjects = new ProjectService();
