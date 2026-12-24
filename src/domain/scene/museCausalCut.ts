@@ -28,7 +28,7 @@ function basis(project: Project, request: MuseCausalShorten) {
       occurrence.intentionalAirborne?.length || occurrence.rehearsalDraft || occurrence.selectionReason || occurrence.selectionReasonTakeId ||
       project.shotTakes?.some(row => row.shotId === shot.id) || shot.sharedSceneLink)
     throw Error('存在复杂出镜、时钟或已确认剪辑选择；保留原版。');
-  return { source, sequence, occurrence, shot };
+  return { source, adaptation: source.adaptation, sequence, occurrence, shot };
 }
 function identity(project: Project, request: MuseCausalShorten) {
   const { source, sequence } = basis(project, request);
@@ -37,7 +37,7 @@ function identity(project: Project, request: MuseCausalShorten) {
     project.shotFinals, project.genesisScriptSources?.filter(row => row.id !== source.id)]);
 }
 export function planMuseCausalShorten(project: Project, request: MuseCausalShorten) {
-  const { source, sequence, occurrence, shot } = basis(project, request);
+  const { source, adaptation, sequence, occurrence, shot } = basis(project, request);
   if (source.causalCuts?.some(row => row.request.operationId === request.operationId)) throw Error('操作编号已使用。');
   if (project.genesisScriptSources?.some(row => row.id !== source.id && row.adaptation?.clues.length))
     throw Error('另有来源的时间线索尚未核验；保留原版。');
@@ -72,7 +72,7 @@ export function planMuseCausalShorten(project: Project, request: MuseCausalShort
   const next = saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row =>
     row.id === occurrence.id ? { ...row, sourceOutMs: out } : row) });
   const end = editorialClock(editorialView(next, sequence.id)).durationMs;
-  if (source.adaptation.clues.some(clue => clue.adaptationRevealMs >= end ||
+  if (adaptation.clues.some(clue => clue.adaptationRevealMs >= end ||
       clue.knowledge.some(row => row.atMs >= end) || clue.cues.some(row => row.atMs >= end)))
     throw Error('缩短会丢失已保存的原著提示、知情或揭晓时刻。');
   const post = previewMuseCausalReview(next, source, request.review);
