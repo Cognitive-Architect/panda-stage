@@ -381,22 +381,25 @@ it('opens the playable prefix and scoped priority stills without advertising com
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockResolvedValue({
     ok: true, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [20],
       priorityFramesReady: true, prefixPlaybackFrames: [20, 21],
-      candidates: [{ id: candidateId, label: '候选 A', completedFrames: 2, totalFrames: 19, missing: [] }] },
+      candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 2, totalFrames: 19, missing: [] },
+        { id: candidateId, version: 1, label: '候选 A', completedFrames: 2, totalFrames: 19, missing: [] }] },
   });
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {
       setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
-      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId: setId }], submit,
     })));
     const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label)!;
     await act(async () => button('连续对照').click());
     const action = submit.mock.calls[0]![0];
     preload.invoke.mockResolvedValue({ ok: true, data: { jobId: action.jobId, frameIndex: 20, rows: [
-      { id: setId, label: '原版', pngBase64: 'aGVsbG8=' },
-      { id: candidateId, label: '候选 A', pngBase64: 'aGVsbG8=' },
+      { id: setId, version: 1, width: 320, height: 240, label: '原版', pngBase64: 'aGVsbG8=' },
+      { id: candidateId, version: 1, width: 320, height: 240, label: '候选 A', pngBase64: 'aGVsbG8=' },
     ] } });
     expect(button('播放对照')).toBeUndefined();
     expect(action.continuous?.previewInitialPlayback).toBe(true);
+    expect(action.continuous?.follow).toMatchObject({ width: 122, height: 101 });
+    expect(action.output).toEqual({ width: 320, height: 240 });
     await act(async () => button('先看开头').click());
     expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL, {
       operation: 'open', jobId: action.jobId, session, expectedRevision: 4,
@@ -408,7 +411,22 @@ it('opens the playable prefix and scoped priority stills without advertising com
     expect([...host.querySelectorAll('img')].map(img => [img.alt, img.src])).toEqual([
       ['原版 · F20', 'data:image/png;base64,aGVsbG8='], ['候选 A · F20', 'data:image/png;base64,aGVsbG8='],
     ]);
+    expect(host.textContent).toContain('客户端呈现未证实');
+    expect(host.textContent).not.toContain('视口相交并经过绘制机会');
     await act(async () => button('收起优先画格').click());
+    expect(host.querySelector('img')).toBeNull();
+    // A late read from the earlier drag must not replace the latest selection.
+    let resolveOld!: (value: unknown) => void;
+    preload.invoke.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    await act(async () => button('查看 F20 对照').click());
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A' }],
+      currentFrame: 21, frameCount: 72, output: { width: 320, height: 240 }, followTargets: [{ layerId: setId }], submit,
+    })));
+    await act(async () => resolveOld({ ok: true, data: { jobId: action.jobId, frameIndex: 20, rows: [
+      { id: setId, version: 1, width: 320, height: 240, label: '原版', pngBase64: 'aGVsbG8=' },
+      { id: candidateId, version: 1, width: 320, height: 240, label: '候选 A', pngBase64: 'aGVsbG8=' },
+    ] } }));
     expect(host.querySelector('img')).toBeNull();
   } finally {
     await act(async () => root.unmount());
@@ -524,7 +542,7 @@ it('expires a missing observation without advertising stale frames or blocking a
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
   const receipt = { revision: 4, status: 'running', playbackAvailable: false,
     priorityFrames: [20], priorityFramesReady: true, prefixPlaybackFrames: [20, 21],
-    candidates: [{ ...candidates[0]!, completedFrames: 2, totalFrames: 19, missing: [{ startFrame: 22, endFrame: 38 }] }],
+    candidates: [{ id: setId, label: '原版' }, ...candidates].map(row => ({ ...row, version: 1, completedFrames: 2, totalFrames: 19, missing: [{ startFrame: 22, endFrame: 38 }] })),
   };
   const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>()
     .mockResolvedValueOnce({ ok: true, data: receipt })
@@ -532,7 +550,7 @@ it('expires a missing observation without advertising stale frames or blocking a
     .mockResolvedValueOnce({ ok: true, data: { ...receipt, status: 'running' } });
   preload.invoke.mockImplementation(async (_channel, request) =>
     request.operation === 'read-priority'
-      ? { ok: true, data: { jobId: request.jobId, frameIndex: 20, rows: [{ id: setId, label: '原版', pngBase64: 'aGVsbG8=' }] } }
+      ? { ok: true, data: { jobId: request.jobId, frameIndex: 20, rows: [setId, ...candidates.map(row => row.id)].map(id => ({ id, version: 1, width: 320, height: 240, label: '预览', pngBase64: 'aGVsbG8=' })) } }
       : { ok: false, code: 'NOT_FOUND', message: '此排练观察不属于当前工程与版本。' });
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, {

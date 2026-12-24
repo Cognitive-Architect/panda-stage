@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+export const DEFAULT_OBSERVATION_OUTPUT_SIZE = { width: 640, height: 360 } as const;
 export const MAX_OBSERVATION_SAMPLES = 12;
 export const MAX_PROJECT_REHEARSAL_FRAMES = 120;
 export const MAX_OBSERVATION_FRAME_CHUNK_BYTES = 48 * 1024;

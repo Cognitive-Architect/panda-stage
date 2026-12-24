@@ -732,8 +732,10 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(priorityResult.candidates.every((row: { completedFrames: number }) => row.completedFrames === 15)).toBe(true);
     const stills = await observation.readPriorityFrame(prioritized.jobId, root, session, revision, 27);
     if (!stills.ok) throw new Error(stills.message);
-    const pngs = stills.data.rows as { id: string; pngBase64: string }[];
+    const pngs = stills.data.rows as { id: string; version: number; width: number; height: number; pngBase64: string }[];
     expect(pngs.map(row => row.id)).toEqual(prioritized.candidateIds);
+    expect(pngs.every(row => row.version > 0 && row.width === 2 && row.height === 2)).toBe(true);
+    expect(readiness.clientPresentation).toBe('not-observed-by-main');
     for (const row of pngs) expect(decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')))
       .toMatchObject({ width: 2, height: 2 });
     expect(stills.data).not.toHaveProperty('playbackPath');

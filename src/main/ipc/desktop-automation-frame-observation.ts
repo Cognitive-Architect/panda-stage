@@ -37,7 +37,7 @@ import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/R
 import type { ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
-import { ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
+import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
 import { distanceOutsideAuthoredBox, summarizeAuthoredReach } from '../../domain/services/authoredReach';
 import { resolveLayerBoneAttachmentLocalMatrix } from '../../domain/layer-attachment';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOutputConfiguration } from '../../shared/export-output-profile';
@@ -474,7 +474,7 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
 }
 
 function renderSettingsFor(output: ObservationCommand['output']): ExportOutputConfiguration {
-  return { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: output?.width ?? 640, height: output?.height ?? 360,
+  return { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: output?.width ?? DEFAULT_OBSERVATION_OUTPUT_SIZE.width, height: output?.height ?? DEFAULT_OBSERVATION_OUTPUT_SIZE.height,
     fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false };
 }
 
@@ -896,10 +896,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const playback = verifiedPlayback(batch, retained);
     const progress = batch.progress && (({ admittedAt: _, ...evidence }) => {
       void _;
-      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence };
+      return { basis: 'main-admission-to-verified-artifacts' as const, ...evidence,
+        clientPresentation: 'not-observed-by-main' as const };
     })(batch.progress);
     const motionEpoch = batch.motionCandidateId && batch.status === 'completed' ? readVisualEpoch?.() : undefined;
-    let priorityFramesReady = true;
+    const priorityFramesReady = !batch.priorityFrames || (batch.assessment.length > 0 &&
+      batch.assessment.every(row => batch.priorityFrames!.every(frame => retained.get(row.id)?.has(frame))));
     const description = {
     jobId: batch.id, kind: 'rehearsal-observation', status: batch.status, revision: batch.revision,
     ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }),
@@ -931,7 +933,6 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const continuous = batch.continuousRows?.get(id);
       if (continuous) {
         const available = retained.get(id)!;
-        if (batch.priorityFrames?.some(frame => !available.has(frame))) priorityFramesReady = false;
         const missing: { startFrame: number; endFrame: number }[] = [];
         const frames = batch.continuousFrames!.map((frameIndex, offset) => {
           const frame = available.get(frameIndex);
@@ -3017,7 +3018,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       if (!baseline || baseline.revision !== expectedRevision || baseline.openInstanceId !== session.instanceId ||
           baseline.project.id !== session.projectId) return fail('STALE_SESSION', '工程已变更，请重新观察。');
       const verified = new Map<string, ObservedFrame>();
-      const rows: { id: string; label: string; pngBase64: string }[] = [];
+      const rows: { id: string; version: number; label: string; width: number; height: number; pngBase64: string }[] = [];
       let remainingBytes = 12 * 1024 * 1024;
       let remainingPixels = 8 * 1024 * 1024;
       for (const row of batch.assessment) {
@@ -3033,7 +3034,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         if (!bytes) return fail('NOT_FOUND', '优先画格已不可读，请补取缺帧。');
         remainingBytes -= bytes.length;
         verified.set(row.id, captured.frame);
-        rows.push({ id: row.id, label: row.label, pngBase64: bytes.toString('base64') });
+        rows.push({ id: row.id, version: row.version, label: row.label, width: captured.frame.width,
+          height: captured.frame.height, pngBase64: bytes.toString('base64') });
       }
       if (!sameSnapshot(getSnapshot(root), baseline) || accessibleBatch(jobId) !== batch) {
         return fail('STALE_SESSION', '工程或观察已变更，请重新观察。');
