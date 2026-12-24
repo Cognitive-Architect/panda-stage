@@ -1864,10 +1864,15 @@ export const DesktopExportCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('job.cancel'), jobId: z.uuid() }),
 ]);
 export type DesktopExportCommand = z.infer<typeof DesktopExportCommandSchema>;
-/** Read only a bounded portion of the original published video result. */
+/** Read only a bounded portion of an original immutable job result. */
 export const DesktopVideoResultReadCommandSchema = z.strictObject({ name: z.literal('job.result.read'), ...Scene,
-  expectedRevision: TimeMsSchema, jobId: z.uuid(), nativeJobId: z.uuid(),
-  byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
+  expectedRevision: TimeMsSchema, jobId: z.uuid(), nativeJobId: z.uuid().optional(),
+  kind: z.enum(['video', 'diagnostic', 'project-package']).optional(),
+  sha256: z.hash('sha256').optional(),
+  byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional(),
+}).refine(command => !command.kind || command.kind === 'video'
+  ? Boolean(command.nativeJobId) && !command.sha256 : Boolean(command.sha256),
+  'Use the exact original video or immutable sealed result reference.');
 export type DesktopVideoResultReadCommand = z.infer<typeof DesktopVideoResultReadCommandSchema>;
 const LibraryExtensions = z.array(z.enum(['png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'fla'])).min(1).max(8);
 const LibrarySearchPhrase = z.string().trim().max(260);

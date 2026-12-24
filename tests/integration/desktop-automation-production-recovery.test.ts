@@ -1024,6 +1024,30 @@ it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie 
       });
       await rejected({ ...request, outputPath: path.join(dir, 'other.mp4') }, 'INVALID_REQUEST');
       await rejected({ ...request, expectedRevision: 1 }, 'REVISION_CONFLICT');
+      const diagnosticRef = (await wire.run('job.status', { jobId })).data.diagnosticRef;
+      expect(diagnosticRef).toMatchObject({ kind: 'diagnostic', jobId, nativeJobId, expectedRevision: 0,
+        mimeType: 'application/json', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      const { totalBytes: diagnosticSize, mimeType: diagnosticMime, ...diagnosticIdentity } = diagnosticRef;
+      const diagnosticRequest = { ...diagnosticIdentity, session: wire.session(), byteLimit: 71 };
+      const diagnosticChunks = [(await wire.run('job.result.read', diagnosticRequest)).data];
+      while (diagnosticChunks.at(-1)!.nextOffset !== null) {
+        diagnosticChunks.push((await reconnected('job.result.read', {
+          ...diagnosticRequest, byteOffset: diagnosticChunks.at(-1)!.nextOffset,
+        })).data);
+      }
+      const diagnosticBytes = Buffer.concat(diagnosticChunks.map(chunk => Buffer.from(chunk.chunkBase64, 'base64')));
+      expect(diagnosticBytes.length).toBe(diagnosticSize);
+      expect(diagnosticChunks[0]).toMatchObject({ mimeType: diagnosticMime, sha256: diagnosticRef.sha256 });
+      expect(createHash('sha256').update(diagnosticBytes).digest('hex')).toBe(diagnosticRef.sha256);
+      const diagnostic = JSON.parse(diagnosticBytes.toString('utf8'));
+      expect(diagnostic).toMatchObject({ version: 1, jobId, nativeJobId, status: 'completed',
+        completedFrames: 12, evidence: { mediaProbe: true, publishedVideo: true } });
+      expect(diagnosticBytes.toString('utf8')).not.toContain(dir);
+      expect((await wire.run('job.status', { jobId })).data.diagnosticRef).toEqual(diagnosticRef);
+      await rejected({ ...diagnosticRequest, sha256: '0'.repeat(64) }, 'NOT_FOUND');
+      await rejected({ ...diagnosticRequest, byteOffset: diagnosticSize }, 'INVALID_REQUEST');
+      await rejected({ ...diagnosticRequest, kind: 'project-package' }, 'UNAVAILABLE');
+
       await writeFile(outputPath, Buffer.alloc(bytes.length, 17));
       await rejected(request, 'NOT_FOUND');
       // Simulate a different Project instance with the same project id and
@@ -1032,6 +1056,8 @@ it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie 
       editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
       await rejected(request, 'STALE_SESSION');
       await rejected({ ...request, session: wire.session() }, 'STALE_SESSION');
+      await rejected(diagnosticRequest, 'STALE_SESSION');
+      await rejected({ ...diagnosticRequest, session: wire.session() }, 'STALE_SESSION');
       expect(started).toHaveBeenCalledTimes(1);
       return;
     }

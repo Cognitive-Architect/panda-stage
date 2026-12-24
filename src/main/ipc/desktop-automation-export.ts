@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { lstat, open } from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
@@ -40,6 +41,8 @@ type Job = {
   launchSettlement?: Promise<void>;
   nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
   media?: Omit<FullProbeExportResult['probe'], 'raw'>;
+  cleanupPending?: boolean;
+  diagnostic?: { bytes: Buffer; sha256: string; nativeJobId?: string };
 };
 const ok = (data: Receipt): DesktopAutomationResult => ({ ok: true, data });
 const missing = (): DesktopAutomationResult => ({ ok: false, code: 'NOT_FOUND', message: 'No matching CLI export job.' });
@@ -66,6 +69,37 @@ export function createDesktopExportJobs(
         !Number.isSafeInteger(size) || size <= 0) return;
     return { nativeJobId: native.jobId, identity, file, size, mimeType };
   };
+  /** Seal only terminal, structured evidence; never include arbitrary messages,
+   * native logs, output/working paths, or raw probe data. A retry invalidates
+   * the old attempt reference before dispatch; a read cannot create a seal. */
+  const sealDiagnostic = (job: Job, native: ReturnType<typeof exporter.getJob>, status: string) => {
+    if (job.cleanupPending || !['completed', 'failed', 'cancelled'].includes(status)) return;
+    if (!job.diagnostic) {
+      const bytes = Buffer.from(JSON.stringify({
+        version: 1, sealId: randomUUID(), jobId: job.id, projectId: job.projectId, revision: job.revision,
+        nativeJobId: native?.jobId, status,
+        ...(native && { phase: native.phase, completedFrames: native.completedFrames,
+          totalFrames: native.totalFrames, durationMs: native.durationMs, incomplete: native.incomplete === true }),
+        evidence: {
+          mediaProbe: Boolean(job.media), publishedVideo: Boolean(publishedVideo(job)),
+          preparationIssueCount: job.issues?.length ?? null,
+          errorRecorded: Boolean(job.error || native?.error), originalErrorRecorded: Boolean(native?.originalError),
+          cleanupErrorRecorded: Boolean(native?.cleanupError),
+          diagnosticCount: native?.diagnostics?.length ?? null,
+          deliveryWarningCount: native?.deliveryWarnings?.length ?? null,
+        },
+        ...(native?.exportStats && { work: {
+          elapsedMs: native.exportStats.elapsedMs, renderedFrames: native.exportStats.renderedFrames,
+          visualReuseFrames: native.exportStats.visualReuseFrames, encodedReuseFrames: native.exportStats.encodedReuseFrames,
+          encoderInputFrames: native.exportStats.encoderInputFrames, route: native.exportStats.route,
+        } }),
+      }), 'utf8');
+      job.diagnostic = { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), nativeJobId: native?.jobId };
+    }
+    const seal = job.diagnostic;
+    return { kind: 'diagnostic' as const, jobId: job.id, nativeJobId: seal.nativeJobId,
+      expectedRevision: job.revision, sha256: seal.sha256, totalBytes: seal.bytes.length, mimeType: 'application/json' };
+  };
   const describe = (job: Job) => {
     const native = job.nativeJobId ? exporter.getJob(job.nativeJobId) : null;
     const candidate = job.candidate;
@@ -75,6 +109,10 @@ export function createDesktopExportJobs(
       ? preparation.peekSnapshotRetryStatus(candidate.snapshotId) : undefined;
     const expired = current === 'pending' && !retry?.available;
     const published = publishedVideo(job);
+    // Expiry is an availability projection of a prepared snapshot, not a
+    // settled CLI job. Its cleanup may still be running, and a subsequent
+    // cancellation may be the authoritative terminal outcome.
+    const diagnosticRef = sealDiagnostic(job, native, current);
     return {
       jobId: job.id, status: expired ? 'failed' : current, phase: expired ? 'expired' : native?.phase ?? job.phase,
       cancelling: job.cancelling === true || native?.status === 'cancelling',
@@ -94,6 +132,7 @@ export function createDesktopExportJobs(
       ...(job.nativeCopy && { copy: job.nativeCopy }),
       ...(job.issues && { issues: job.issues }), ...(job.error && { error: job.error }),
       ...(job.nativeJobId && { nativeJobId: job.nativeJobId }),
+      ...(diagnosticRef && { diagnosticRef }),
       ...(published && { resultRef: { jobId: job.id, nativeJobId: published.nativeJobId,
         expectedRevision: job.revision, totalBytes: published.size, mimeType: published.mimeType } }),
       ...(native?.drawing && { drawing: native.drawing }),
@@ -111,9 +150,13 @@ export function createDesktopExportJobs(
     phase === 'preparing' || phase === 'starting');
 
   async function discard(job: Job, candidate: FrozenReceipt): Promise<void> {
+    job.cleanupPending = true;
     try { await preparation.discard(undefined, candidate.snapshotId); }
     catch { job.error = 'Could not release the formal export snapshot; consult the desktop export diagnostics.'; }
-    job.candidate = undefined;
+    finally {
+      job.candidate = undefined;
+      job.cleanupPending = false;
+    }
   }
 
   function launch(job: Job): void {
@@ -122,6 +165,7 @@ export function createDesktopExportJobs(
     job.phase = 'starting';
     job.error = undefined;
     job.nativeJobId = undefined;
+    job.diagnostic = undefined;
     job.media = undefined;
     job.launchSettlement = startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
       job.media = { codecName: media.codecName, pixelFormat: media.pixelFormat,
@@ -164,8 +208,8 @@ export function createDesktopExportJobs(
       }
       selectionId = selection.selectionId;
       if (job.cancelling) {
-        job.phase = 'cancelled';
         await preparation.discard(selectionId);
+        job.phase = 'cancelled';
         return;
       }
       const prepared = await preparation.prepare({
@@ -237,7 +281,7 @@ export function createDesktopExportJobs(
       return { size: size!, mtime: mtime!, ctime: ctime!, inode: inode!, device: device! };
     },
     async readPublishedVideo(command: DesktopVideoResultReadCommand, root: string): Promise<DesktopAutomationResult> {
-      const { jobId, nativeJobId, session, expectedRevision, byteOffset = 0,
+      const { jobId, nativeJobId, session, expectedRevision, kind = 'video', sha256, byteOffset = 0,
         byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES } = command;
       const job = jobs.get(jobId);
       const rootKey = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
@@ -247,16 +291,31 @@ export function createDesktopExportJobs(
           current.revision === expectedRevision;
       };
       if (!job) return { ok: false, code: 'NOT_FOUND',
-        message: 'The original video job is unavailable or expired. Inspect its original saved delivery receipt; do not repeat the export automatically.' };
+        message: 'The original result job is unavailable or expired. Inspect its original saved delivery receipt; do not repeat the export automatically.' };
       if (job.sessionId !== session.sessionId || job.projectId !== session.projectId ||
           job.instanceId !== session.instanceId || job.revision !== expectedRevision ||
           rootKey(job.projectRoot) !== rootKey(root) || !matchesSnapshot()) return { ok: false, code: 'STALE_SESSION',
-        message: 'The original video result is not bound to the current Project version. Query the original job in its original scope; do not repeat the export.' };
+        message: 'The original result is not bound to the current Project version. Query the original job in its original scope; do not repeat the export.' };
+      const validRange = (size: number) => Number.isSafeInteger(byteOffset) && byteOffset >= 0 && byteOffset < size &&
+        Number.isSafeInteger(byteLimit) && byteLimit >= 1 && byteLimit <= MAX_OBSERVATION_FRAME_CHUNK_BYTES;
+      if (kind !== 'video') {
+        if (kind === 'project-package') return { ok: false, code: 'UNAVAILABLE',
+          message: 'No sealed project package reader is available. A project directory is not a package result.' };
+        const seal = job.diagnostic;
+        if (!seal || seal.nativeJobId !== nativeJobId || seal.sha256 !== sha256) return { ok: false, code: 'NOT_FOUND',
+          message: 'No matching immutable diagnostic result. Read its original job.status reference.' };
+        if (!validRange(seal.bytes.length))
+          return { ok: false, code: 'INVALID_REQUEST', message: 'Read a valid byte range from the original result reference.' };
+        const bytes = seal.bytes.subarray(byteOffset, byteOffset + byteLimit);
+        const next = byteOffset + bytes.length;
+        return ok({ kind, jobId, nativeJobId, revision: expectedRevision, sha256, mimeType: 'application/json',
+          byteOffset, byteCount: bytes.length, totalBytes: seal.bytes.length,
+          nextOffset: next < seal.bytes.length ? next : null, chunkBase64: bytes.toString('base64') });
+      }
       const published = publishedVideo(job);
       if (!published || published.nativeJobId !== nativeJobId) return { ok: false, code: 'NOT_FOUND',
         message: 'No readable original completed video matches this reference. Check job.status before requesting a fresh reference.' };
-      if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= published.size ||
-          !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
+      if (!validRange(published.size)) {
         return { ok: false, code: 'INVALID_REQUEST', message: 'Read a valid byte range from the original result reference.' };
       }
       const identity = (stat: BigIntStats): string | undefined =>

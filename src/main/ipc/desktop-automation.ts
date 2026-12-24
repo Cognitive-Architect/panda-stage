@@ -247,7 +247,7 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
     : { status: 'blocked', reason: 'NO_PROJECT' };
   if (name === 'animation.frame.read') return context.hasProject ? { status: 'conditional', reason: 'ANIMATION_FRAME_REQUIRED' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
-  if (name === 'job.result.read') return context.hasProject ? { status: 'conditional', reason: 'ORIGINAL_VIDEO_RESULT_REQUIRED' }
+  if (name === 'job.result.read') return context.hasProject ? { status: 'conditional', reason: 'ORIGINAL_RESULT_REQUIRED' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
   if (name === 'asset.image.read') return context.hasProject ? { status: 'conditional', reason: 'IMAGE_OR_VIDEO_SAMPLE_REQUIRED' }
     : { status: 'blocked', reason: 'NO_PROJECT' };
@@ -334,7 +334,7 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
       expectedRevision: 0, jobId: '550e8400-e29b-41d4-a716-446655440002',
       nativeJobId: '550e8400-e29b-41d4-a716-446655440003', byteOffset: 0 },
-    note: 'Use the original job.status resultRef and the matching current session. Continue from nextOffset; do not re-export.' },
+    note: 'Use the original job.status resultRef or diagnosticRef (kind and sha256) and the matching current session. Continue from nextOffset; do not re-export.' },
   ] : name === 'production.submit' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
@@ -2404,7 +2404,7 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'job.result.read') {
         const read = options.exportJobs?.readPublishedVideo;
-        if (!read) reply(failure('UNAVAILABLE', 'Formal video result reading is unavailable.'));
+        if (!read) reply(failure('UNAVAILABLE', 'Formal result reading is unavailable.'));
         else authorizeProject(readyWindow, command.session, command.expectedRevision, async root => {
           const result = await read(command, root);
           if (!result.ok) return result;

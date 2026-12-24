@@ -7,7 +7,7 @@ import { ProjectSchema } from '../../src/domain';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import type { ExportService } from '../../src/main/services/ExportService';
-import { DesktopExportCommandSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopExportCommandSchema, DesktopVideoResultReadCommandSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject } from './domain/testProject';
 
 const roots: string[] = [];
@@ -44,7 +44,7 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     return jobs.request(command, root);
   };
   const status = (jobId: string) => request({ name: 'job.status', jobId });
-  return { root, project, request, status, parameters, session, preparation, start, getActiveJobId, setDrawingMode,
+  return { root, project, request, status, parameters, session, preparation, start, getActiveJobId, setDrawingMode, jobs,
     changeRevision: () => { revision += 1; } };
 }
 
@@ -68,6 +68,38 @@ describe('CLI over formal export preparation (native renderer start observed at 
     await vi.waitFor(() => expect(h.request(speed)).toMatchObject({ ok: true, data: { accepted: true } }));
     expect(h.setDrawingMode).toHaveBeenCalledWith(native.jobId, 'quiet');
     expect(h.request({ ...speed, session: { ...h.session, instanceId: 8 } })).toMatchObject({ ok: false });
+  });
+
+  it('waits for cancelled snapshot cleanup before sealing immutable diagnostics', async () => {
+    const h = await harness();
+    const jobId = randomUUID();
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'pending.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { phase: 'prepared' } }));
+    let rejectCleanup!: (error: Error) => void;
+    const discard = vi.spyOn(h.preparation, 'discard').mockImplementationOnce(() =>
+      new Promise<boolean>((_, reject) => { rejectCleanup = reject; }));
+    expect(h.request({ name: 'job.cancel', jobId })).toMatchObject({ ok: true, data: { status: 'cancelled' } });
+    expect(h.status(jobId)).not.toHaveProperty('data.diagnosticRef');
+    rejectCleanup(Error('Private output directory could not be removed'));
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: {
+      status: 'cancelled', error: expect.any(String), diagnosticRef: { sha256: expect.any(String) },
+    } }));
+    expect(discard).toHaveBeenCalledTimes(1);
+    const state = h.status(jobId);
+    if (!state.ok) throw Error(state.message);
+    // This frozen reference now includes settled cleanup evidence, not a
+    // premature success receipt. A terminal status query is idempotent.
+    expect(h.status(jobId)).toEqual(state);
+    const read = await h.jobs.readPublishedVideo(DesktopVideoResultReadCommandSchema.parse({
+      name: 'job.result.read', jobId, ...h.parameters, kind: 'diagnostic',
+      sha256: (state.data.diagnosticRef as { sha256: string }).sha256,
+    }), h.root);
+    if (!read.ok) throw Error(read.message);
+    const diagnostic = Buffer.from(read.data.chunkBase64 as string, 'base64').toString('utf8');
+    expect(JSON.parse(diagnostic)).toMatchObject({ status: 'cancelled', evidence: { errorRecorded: true } });
+    expect(diagnostic).not.toContain('Private output directory');
+    discard.mockRestore();
   });
 
   it('keeps optional estimates separate from actual receipts and leaves failures exportable', async () => {
@@ -140,7 +172,21 @@ describe('CLI over formal export preparation (native renderer start observed at 
     expect(h.status(jobId)).toMatchObject(expired);
     expect(h.status(jobId)).toMatchObject(expired);
     expect(h.request({ name: 'export.start', jobId, session: h.session, retry: true })).toMatchObject(expired);
+    expect(h.status(jobId)).not.toHaveProperty('data.diagnosticRef');
     expect(h.start).not.toHaveBeenCalled();
+    expect(h.request({ name: 'job.cancel', jobId })).toMatchObject({ ok: true, data: { status: 'cancelled' } });
+    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: {
+      status: 'cancelled', diagnosticRef: { sha256: expect.any(String) },
+    } }));
+    const settled = h.status(jobId);
+    if (!settled.ok) throw Error(settled.message);
+    const read = await h.jobs.readPublishedVideo(DesktopVideoResultReadCommandSchema.parse({
+      name: 'job.result.read', jobId, ...h.parameters, kind: 'diagnostic',
+      sha256: (settled.data.diagnosticRef as { sha256: string }).sha256,
+    }), h.root);
+    if (!read.ok) throw Error(read.message);
+    expect(JSON.parse(Buffer.from(read.data.chunkBase64 as string, 'base64').toString('utf8')))
+      .toMatchObject({ status: 'cancelled' });
   });
 
   it('blocks default overwrite, respects GUI selection/jobs, and cancels a pending native snapshot', async () => {
@@ -240,6 +286,23 @@ it('copies a native Project through Main with the full source media closure and 
   const conflict = { ...command, jobId: randomUUID() };
   jobs.request(conflict, source);
   expect(await settledStatus(conflict.jobId)).toMatchObject({ ok: true, data: { status: 'failed' } });
+  const failed = await settledStatus(conflict.jobId);
+  if (!failed.ok) throw Error(failed.message);
+  const ref = failed.data.diagnosticRef;
+  expect(ref).toMatchObject({ kind: 'diagnostic', jobId: conflict.jobId, expectedRevision: 5 });
+  const request = DesktopVideoResultReadCommandSchema.parse({
+    name: 'job.result.read', session: command.session, kind: 'diagnostic', jobId: conflict.jobId,
+    expectedRevision: 5, sha256: (ref as { sha256: string }).sha256,
+  });
+  const received = await jobs.readPublishedVideo(request, source);
+  if (!received.ok) throw Error(received.message);
+  const diagnostic = Buffer.from(received.data.chunkBase64 as string, 'base64').toString('utf8');
+  expect(JSON.parse(diagnostic)).toMatchObject({ status: 'failed', evidence: { errorRecorded: true } });
+  expect(diagnostic).not.toContain(dir);
+  expect(diagnostic).not.toContain('成品 副本');
+  expect(await jobs.readPublishedVideo(request, output)).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+  expect(await jobs.readPublishedVideo({ ...request, sha256: '0'.repeat(64) }, source)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
   expect((await projects.openReadOnly(output)).project.id).toBe(reopened.project.id);
 
   await rm(path.join(source, fixture.assets[0]!.relativePath));
