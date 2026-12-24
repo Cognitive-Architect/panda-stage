@@ -15,7 +15,8 @@ function fixture() {
   };
   mkdirSync(join(dir, 'scripts'));
   copyFileSync('scripts/ci-local.cjs', join(dir, 'scripts/ci-local.cjs'));
-  const scripts = { 'verify:a': 'pnpm build && electron scripts/verify-a.cjs', 'verify:b': 'pnpm build && electron scripts/verify-b.cjs' };
+  const scripts = { 'verify:a': 'pnpm build && electron scripts/verify-a.cjs', 'verify:b': 'pnpm build && electron scripts/verify-b.cjs',
+    'verify:alternate': 'pnpm build && electron scripts/verify-a.cjs alternate' };
   write('package.json', JSON.stringify({ scripts }));
   write('pnpm-lock.yaml', 'fixture lock v1');
   write('tsconfig.json', '{}'); write('tsconfig.electron.json', '{}'); write('eslint.config.mjs', 'export default []');
@@ -213,6 +214,22 @@ describe('Flash CI local calculation cache and verifier batch (FC14–FC17)', ()
       expect(f.run(names, sameSession)).toEqual(commands);
       expect(f.run(names, sameSession)).toEqual(commands);
       expect(f.output()).toContain('"status":"inputs-and-artifacts-match"');
+      expect(f.output()).toContain('"commandMatches":true');
+    } finally { f.close(); }
+  });
+
+  it.each([
+    ['verify:b', ['scripts/verify-b.cjs']],
+    ['verify:alternate', ['scripts/verify-a.cjs', 'alternate']],
+  ] as const)('distinguishes a changed verifier script or argument list (%s)', (name, args) => {
+    const f = fixture();
+    try {
+      const sameSession = { CI_LOCAL_SESSION: 'test-same-session' };
+      expect(f.run(['verify','verify:a'], sameSession)).toEqual([['build'],['exec','electron','scripts/verify-a.cjs']]);
+      expect(f.run(['verify',name], sameSession)).toEqual([['build'],['exec','electron',...args]]);
+      expect(f.output()).toContain('"status":"missing-or-changed"');
+      expect(f.output()).toContain('"commandMatches":false');
+      expect(f.output()).toContain('"action":"build-normally"');
     } finally { f.close(); }
   });
 

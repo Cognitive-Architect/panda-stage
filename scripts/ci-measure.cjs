@@ -80,16 +80,49 @@ function jobSnapshot(payload) {
   return { jobs: [...byId.values()], total };
 }
 
-function reportedObservations(run, jobs, observations, created) {
+function reportedObservations(run, jobs, observations, created, paginationComplete) {
   if (observations === undefined) return { firstErrorLog: null, agentReceivedFeedback: null };
   if (!Array.isArray(observations)) throw Error('Invalid feedback observations');
   const allowed = ['first-error-log', 'agent-received-feedback'];
-  const entries = observations.map(item => {
-    if (item.run !== run.id || item.attempt !== run.run_attempt || !jobs.some(job => job.id === item.jobId) ||
-      !allowed.includes(item.kind) || seconds(time(item.at), created) === null) throw Error('Feedback observation identity or time mismatch');
-    return { ...item, seconds: seconds(time(item.at), created) };
+  const entries = observations.flatMap(item => {
+    const job = jobs.find(job => job.id === item.jobId);
+    if (item.run !== run.id || item.attempt !== run.run_attempt || !job ||
+      !allowed.includes(item.kind)) throw Error('Feedback observation identity mismatch');
+    const at = time(item.at), start = time(job.started_at), end = time(job.completed_at);
+    const elapsed = seconds(at, created);
+    // A log must fall within its own job, not merely within the workflow.
+    // Missing or contradictory timestamps cannot establish an observation.
+    // Feedback delivery can lag job completion; it is not a log timestamp.
+    if (job.conclusion === 'skipped' || job.status === 'skipped' || elapsed === null || seconds(start, created) === null || seconds(at, start) === null ||
+      seconds(end, start) === null || (item.kind === 'first-error-log' && at > end)) return [];
+    return [{ ...item, seconds: elapsed }];
   }).sort((a,b) => a.seconds - b.seconds);
-  return { firstErrorLog: entries.find(item => item.kind === allowed[0]) ?? null,
+  const first = entries.find(item => item.kind === allowed[0]);
+  let firstErrorLog = null;
+  if (first) {
+    const job = jobs.find(job => job.id === first.jobId);
+    const at = time(first.at);
+    const runningAtError = [], unknownJobWindows = [];
+    for (const other of jobs) {
+      if (other.conclusion === 'skipped' || other.status === 'skipped') continue;
+      const start = time(other.started_at), end = time(other.completed_at);
+      const identity = { jobId: other.id, name: other.name };
+      if (seconds(start, created) === null || seconds(end, start) === null) {
+        // A missing boundary cannot prove that a task was running at the
+        // observed instant; a known future start rules it out.
+        if (start === null || end !== null || start <= at) unknownJobWindows.push(identity);
+      } else if (start <= at && at < end) runningAtError.push(identity);
+    }
+    const text = value => typeof value === 'string' && value.trim() ? value : null;
+    // Diagnostic details are supplied observations, not inferred from elapsed
+    // time. Preserve the original fragment and command; unknown stays null.
+    firstErrorLog = { ...first, head: run.head_sha, job: job.name, jobLink: job.html_url ?? null,
+      location: text(first.location), fragment: text(first.fragment), possibleCause: text(first.possibleCause),
+      rerunCommand: Array.isArray(first.rerunCommand) && first.rerunCommand.length &&
+        first.rerunCommand.every(arg => typeof arg === 'string') ? first.rerunCommand : text(first.rerunCommand),
+      runningAtError, unknownJobWindows, jobSnapshotComplete: paginationComplete };
+  }
+  return { firstErrorLog,
     agentReceivedFeedback: entries.find(item => item.kind === allowed[1]) ?? null };
 }
 
@@ -145,7 +178,7 @@ function summarizeRun(run, payload, blocked, observations) {
     cumulativeRetryFinalSeconds: eligible && !firstAttempt ? seconds(time(final.completed_at), created) : null,
     agentBlockedSeconds: blockedSeconds(blocked),
     selectedFeedback: feedback ? { result: feedback.conclusion, seconds: seconds(feedback.at, created) } : null,
-    ...reportedObservations(run, jobs, observations, created),
+    ...reportedObservations(run, jobs, observations, created, paginationComplete),
     firstFailedCheckCompletion: failure ? { job: failure.job, step: failure.step, seconds: seconds(failure.at, created) } : null,
     // Occupancy from completed jobs only. Overlap counts on separate machines;
     // prior attempts/other cancelled runs require their own exported job records.

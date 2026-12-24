@@ -201,18 +201,23 @@ function observePreviousBuild(candidate, args, shadow) {
     process.execPath, process.version, process.platform, process.arch,
     // Environment is hashed, never logged or persisted as raw values.
     Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b))])).digest('hex');
+  // Compare the parsed Electron script and ordered arguments independently
+  // from candidate/environment and artifacts. Older records lack this proof.
+  const commandIdentity = createHash('sha256').update(JSON.stringify(args)).digest('hex');
+  const commandMatches = typeof shadow.previous?.commandIdentity === 'string'
+    ? shadow.previous.commandIdentity === commandIdentity : null;
   const artifacts = buildFingerprint();
   console.log('Build shadow ' + JSON.stringify({ candidateHead: candidate.split(':')[0],
-    status: shadow.previous?.identity === identity && artifacts && shadow.previous.artifacts === artifacts
-      ? 'inputs-and-artifacts-match' : 'missing-or-changed', action: 'build-normally' }));
-  return { file: shadow.file, identity };
+    status: shadow.previous?.identity === identity && commandMatches && artifacts && shadow.previous.artifacts === artifacts
+      ? 'inputs-and-artifacts-match' : 'missing-or-changed', commandMatches, action: 'build-normally' }));
+  return { file: shadow.file, identity, commandIdentity };
 }
 
 function recordBuildShadow(shadow, artifacts, candidate) {
   if (!shadow || !artifacts || cleanCandidate() !== candidate || buildFingerprint() !== artifacts) return;
   const temporary = shadow.file + '.tmp';
   try {
-    writeFileSync(temporary, JSON.stringify({ identity: shadow.identity, artifacts }));
+    writeFileSync(temporary, JSON.stringify({ identity: shadow.identity, commandIdentity: shadow.commandIdentity, artifacts }));
     renameSync(temporary, shadow.file);
   } catch { /* optional timing/identity record only */ }
   finally { try { rmSync(temporary, { force: true }); } catch { /* optional */ } }
