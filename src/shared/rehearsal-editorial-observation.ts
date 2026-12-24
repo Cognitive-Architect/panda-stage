@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Layer } from '../domain/models/layer';
+import type { Shot } from '../domain/models/shot';
 import type { TimelineEvent } from '../domain/models/timeline-event';
 import { z } from 'zod';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
@@ -99,6 +100,20 @@ function airborneEventIdentity(project: Project, actor: Layer, event: TimelineEv
   return bytesToHex(sha256(stableReceiptJson({ content, action, animation })));
 }
 
+// New declarations pin the exact effective actor registration as well as the
+// event. Legacy declarations retain their previous event-only validity.
+function airborneActorIdentity(project: Project, shot: Shot, actor: Layer, sourceTimeMs: number) {
+  const source = actor.source;
+  if (source.kind !== 'character') return;
+  const definition = project.characters.find(row => row.id === source.characterId);
+  const skinId = resolveActiveSkinIdAtTime(definition, actor, shot.timelineEvents, sourceTimeMs);
+  const effective = resolveLayerCharacter(project, actor, skinId);
+  if (!effective) return;
+  const { name: _name, defaultVoiceProfileId: _voice, subtitleStylePreference: _subtitle, ...registration } = effective;
+  void _name; void _voice; void _subtitle;
+  return bytesToHex(sha256(stableReceiptJson({ source, appearance: actor.characterAppearance, skinId, registration })));
+}
+
 export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {
   const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
   if (!sample) return;
@@ -110,7 +125,7 @@ export function editorialReviewPosition(audition: Project, shotId: string, clue:
   const declaration = saved ?? clue.technique;
   const technique = declaration && (() => {
     const kind = 'intentional-airborne' as const;
-    const recorded = saved ? { recorded: true as const } : {};
+    const recorded = saved ? { recorded: true as const, reason: saved.reason } : {};
     const unavailable = { kind, ...recorded, status: 'unavailable' as const };
     const takeId = span?.occurrence?.takeId ?? audition.shotTakes?.find(row => row.shotId === shotId)?.activeId ?? null;
     if (saved && (saved.projectId !== audition.id || saved.sequenceId !== audition.activeEditorialSequenceId ||
@@ -121,7 +136,8 @@ export function editorialReviewPosition(audition: Project, shotId: string, clue:
       row.id === clue.source?.id && row.layerId === actor?.id && (row.type === 'character-action' || row.type === 'move'));
     if (!event || transition || !actor || actor.source.kind !== 'character' || saved &&
       (event.type !== saved.eventType || actor.source.characterId !== saved.characterId ||
-        airborneEventIdentity(audition, actor, event) !== saved.eventIdentity)) return unavailable;
+        airborneEventIdentity(audition, actor, event) !== saved.eventIdentity ||
+        (saved.actorIdentity !== undefined && airborneActorIdentity(audition, shot, actor, sourceTimeMs) !== saved.actorIdentity))) return unavailable;
     const sourceStartMs = event.startMs + (declaration.startOffsetMs ?? 0);
     const sourceEndMs = declaration.endOffsetMs === undefined ? event.endMs : event.startMs + declaration.endOffsetMs;
     if (sourceEndMs <= sourceStartMs || sourceEndMs > event.endMs) return unavailable;
@@ -152,14 +168,28 @@ export function saveIntentionalAirborne(project: Project, sequenceId: string, sh
       event.startMs + (clue.technique.startOffsetMs ?? 0) >= event.endMs)
     throw new Error('当前实际出镜、演法或事件无法核对，未保存声明。');
   const eventIdentity = airborneEventIdentity(audition, actor, event);
-  if (!eventIdentity) throw new Error('原生角色动作定义未核验，未保存声明。');
+  const actorIdentity = airborneActorIdentity(audition, sample.shot, actor, sample.sourceTimeMs);
+  if (!eventIdentity || !actorIdentity) throw new Error('原生角色动作定义未核验，未保存声明。');
   const value = IntentionalAirborneDeclarationSchema.parse({ projectId: project.id, sequenceId, occurrenceId: occurrence.id,
-    shotId, takeId: effectiveTake, layerId: actor.id, characterId: actor.source.characterId, eventId: event.id, eventType: event.type, eventIdentity,
+    shotId, takeId: effectiveTake, layerId: actor.id, characterId: actor.source.characterId, eventId: event.id, eventType: event.type, eventIdentity, actorIdentity,
     startOffsetMs: clue.technique.startOffsetMs, endOffsetMs: clue.technique.endOffsetMs, reason: clue.note });
   return saveEditorialSequence(project, { ...sequence, occurrences: sequence.occurrences.map(row => row.id !== occurrence.id ? row : {
     ...row, intentionalAirborne: [...(row.intentionalAirborne ?? []).filter(entry =>
       entry.layerId !== value.layerId || entry.eventId !== value.eventId), value],
   }) });
+}
+
+// Frozen native sample annotation, not an anomaly exemption. A neighboring
+// occurrence (even the same Shot/take) is never marked as this declaration.
+export function editorialTechniqueSamples(audition: Project, shotId: string, clue: EditorialReviewClue,
+  frames: readonly number[]) {
+  const selected = editorialReviewPosition(audition, shotId, clue);
+  if (!clue.technique && !selected?.technique) return;
+  return frames.map(frame => {
+    const position = editorialReviewPosition(audition, shotId, { ...clue, frame });
+    return { frame, ...(position?.technique && { technique: position.technique }),
+      status: !position ? 'outside-occurrence' as const : position.technique?.status ?? 'unavailable' as const };
+  });
 }
 
 // The live Player is distinct from the frozen candidate comparison. Preserve

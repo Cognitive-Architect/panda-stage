@@ -16,6 +16,7 @@ export const EditorialRangeSchema = z.strictObject({ startMs: Time, endMs: Time 
 export const IntentionalAirborneDeclarationSchema = z.strictObject({
   projectId: IdSchema, sequenceId: IdSchema, occurrenceId: IdSchema, shotId: IdSchema,
   takeId: IdSchema.nullable(), layerId: IdSchema, characterId: IdSchema, eventId: IdSchema, eventIdentity: z.hash('sha256'),
+  actorIdentity: z.hash('sha256').optional(),
   eventType: z.enum(['character-action', 'move']), startOffsetMs: Time.max(10_000).optional(),
   endOffsetMs: Time.positive().max(10_000).optional(), reason: z.string().trim().min(1).max(180),
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);

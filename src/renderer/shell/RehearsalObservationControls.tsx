@@ -1141,6 +1141,10 @@ export function RehearsalObservationControls({
             'outside-window': '不在故意腾空时段',
             unavailable: '无同一演员的明确腾空事件依据',
           })[row.editorialEvidence.technique.status])}
+          {row.editorialEvidence.technique?.reason && (' · 原声明：' + row.editorialEvidence.technique.reason)}
+          {row.editorialEvidence.techniqueSamples && (' · 邻帧声明：' + row.editorialEvidence.techniqueSamples.map(sample =>
+            'F' + sample.frame + ' ' + ({ 'declared-in-window': '有意声明', 'outside-window': '窗外',
+              'outside-occurrence': '其他出镜', unavailable: '未知', 'frame-missing': '缺帧' })[sample.status]).join('；') + '（不豁免其他检查）')}
           {' · '}{row.editorialEvidence.picture === 'retained' ? '邻帧已取得，未判断构图' : '画格不全'}
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}

@@ -22,6 +22,7 @@ const EditorialTechnique = z.strictObject({
 const EditorialTechniqueEvidence = z.strictObject({
   kind: z.literal('intentional-airborne'), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
   sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(), recorded: z.literal(true).optional(),
+  reason: z.string().optional(),
 });
 export const EditorialReviewClueSchema = z.strictObject({
   occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),
@@ -34,6 +35,12 @@ export const EditorialReviewEvidenceSchema = z.strictObject({
   position: z.strictObject({ occurrenceId: z.uuid(), shotId: z.uuid(), takeId: z.uuid().optional(),
     frame: Frame, timeMs: Frame, sourceTimeMs: Frame }).optional(),
   authored: z.enum(['matched', 'unavailable', 'not-requested']), technique: EditorialTechniqueEvidence.optional(),
+  // Each sampled frame keeps its own scope: declaration metadata does not suppress
+  // measurements or imply an actual visible airborne pose.
+  techniqueSamples: z.array(z.strictObject({ frame: Frame,
+    technique: EditorialTechniqueEvidence.optional(),
+    status: z.enum(['declared-in-window', 'outside-window', 'unavailable', 'outside-occurrence', 'frame-missing']),
+  })).max(3).optional(),
   picture: z.enum(['retained', 'incomplete']),
   sound: z.enum(['retained-not-listened', 'unavailable', 'not-captured']),
 });

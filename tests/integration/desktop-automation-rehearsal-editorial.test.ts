@@ -288,6 +288,22 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
       expect((await ff.probeAudioFile(lane.audioPath)).durationSeconds).toBeCloseTo(0.125, 2);
     }
     expect(await readFile(clue.playbackPath, 'utf8')).toContain('let index=1, playing=false');
+    // A request-scoped technique for a non-actor/non-motion event cannot
+    // qualify; another occurrence is explicitly not this intended target.
+    const unknownIntent = { ...review, jobId: randomUUID(), continuous: {
+      ...review.continuous, editorialReview: { ...editorialReview, technique: { kind: 'intentional-airborne' } },
+    } };
+    await run('rehearsal', { session, action: unknownIntent });
+    await observation.whenSettled(unknownIntent.jobId);
+    const intentResult = (await run('job.status', { jobId: unknownIntent.jobId })).data;
+    for (const lane of intentResult.candidates) {
+      expect(lane.editorialEvidence.techniqueSamples.map((sample: { frame: number; status: string }) => [sample.frame, sample.status]))
+        .toEqual([[5, 'outside-occurrence'], [6, 'unavailable'], [7, 'unavailable']]);
+    }
+    await unlink(intentResult.candidates[1].frames[1].path);
+    const missingIntent = (await run('job.status', { jobId: unknownIntent.jobId })).data;
+    expect(missingIntent.candidates[1].editorialEvidence.techniqueSamples[1]).toEqual({ frame: 6, status: 'frame-missing' });
+
     await unlink(clue.candidates[1].frames[1].path);
     const partial = (await run('job.status', { jobId: review.jobId })).data;
     expect(partial.playbackAvailable).toBe(false);

@@ -1,5 +1,5 @@
 import { projectReceiptView } from '../../shared/receipt-mode';
-import { assertEditorialReviewRange, editorialReviewPosition, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
+import { assertEditorialReviewRange, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { exportFrameTimeMs } from '../../domain/timeline/frame-grid';
@@ -403,6 +403,7 @@ type Batch = {
   continuousRows?: Map<string, { characterId?: string; contacts?: FootContactObservation[]; jobs: Job[]; regions: (ExportObservationRegion | null)[];
     borrowedFrames?: Map<number, Job>; peerFrames?: Map<number, { frame: ObservedFrame; job: Job }>; soundtrack?: Soundtrack; prefixSoundtrack?: Soundtrack; intermediateSoundtrack?: Soundtrack;
     editorialPosition?: ReturnType<typeof editorialReviewPosition>;
+    editorialTechniqueSamples?: ReturnType<typeof editorialTechniqueSamples>;
     audioError?: string; prefixAudioError?: string; auditAudio?: AuditAudioClock; finalShotFrame?: number; noteSources?: Set<string> }>;
   soundtrackCancellation?: AbortController;
 
@@ -983,6 +984,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         })();
         const editorialEvidence = batch.editorialReview && {
           ...continuous.editorialPosition,
+          ...(continuous.editorialTechniqueSamples && { techniqueSamples: continuous.editorialTechniqueSamples.map(sample =>
+            available.has(sample.frame) ? sample : { frame: sample.frame, status: 'frame-missing' as const }) }),
           ...(batch.editorialReview.technique && !continuous.editorialPosition?.technique && {
             technique: { kind: batch.editorialReview.technique.kind, status: 'unavailable' as const },
           }),
@@ -2244,8 +2247,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
             if (batch.continuousRows) {
               const continuous = batch.continuousRows.get(variant.id)!;
-              if (editorialReview && editorial) continuous.editorialPosition =
-                editorialReviewPosition(editorial.audition, action.shotId, editorialReview);
+              if (editorialReview && editorial) {
+                continuous.editorialPosition = editorialReviewPosition(editorial.audition, action.shotId, editorialReview);
+                continuous.editorialTechniqueSamples = editorialTechniqueSamples(editorial.audition, action.shotId, editorialReview, frameIndexes!);
+              }
               if (editorial && !batch.editorialSupport?.blockedRanges.length) {
                 const candidateSupport = inspectEditorialRangeSupport(editorial.audition, frameIndexes![0]!, frameIndexes!.at(-1)!, action.shotId, editorialOccurrenceId);
                 if (candidateSupport.blockedRanges.length) batch.editorialSupport = candidateSupport;
