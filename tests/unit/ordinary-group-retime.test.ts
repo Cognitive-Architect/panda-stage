@@ -214,6 +214,39 @@ it('actual curve panel adopts occurrence group, then selects one private Take ra
     await act(async () => { expect(editor.redo()).toBe(true); });
     expect(selectionStore.isLayerSelectionScopeBound()).toBe(true);
     expect(selectionStore.getSelectionAnchorLayerId()).toBe(layers[2]);
+    // Removing B with A still primary invalidates the old private two-object rows.
+    await act(async () => selectionStore.setSelectedLayerIds([layers[0]!, layers[1]!], layers[0]!));
+    await change(group().querySelector('select')!, sequenceId + ':' + occurrenceId);
+    await act(async () => selectionStore.toggleLayerSelection(layers[1]!));
+    expect(selectionStore.getSelectedLayerId()).toBe(layers[0]);
+    expect(selectionStore.getSelectedTimeItems()).toEqual(selected.filter(item => item.layerId === layers[0]));
+    expect(group().querySelector('select')!.value).toBe('');
+    expect(button('preview').disabled).toBe(true);
+    await change(group().querySelector('select')!, sequenceId + ':' + secondOccurrence);
+    expect(group().querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    // Undo belongs to the first occurrence, not the current explicit second one.
+    await act(async () => { expect(editor.undo()).toBe(true); });
+    expect(group().querySelector('select')!.value).toBe(sequenceId + ':' + secondOccurrence);
+    expect(group().querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    expect(selectionStore.getSelectedTimeItems().every(item => item.layerId === layers[0])).toBe(true);
+    await act(async () => { expect(editor.redo()).toBe(true); });
+    expect(group().querySelector('select')!.value).toBe(sequenceId + ':' + secondOccurrence);
+    // Explicitly selecting keys from B again is a legal key-only multi-track group.
+    await act(async () => selectionStore.selectTimeItems(selected));
+    await change(group().querySelector('select')!, sequenceId + ':' + secondOccurrence);
+    expect(group().querySelectorAll('input[type="checkbox"]')).toHaveLength(2);
+    // Same coordinates with changed actual keys require a fresh occurrence selection.
+    const prior = editor.getSnapshot()!.project;
+    await act(async () => editor.updateProject(ProjectSchema.parse({ ...prior,
+      shots: prior.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id === layers[0] ? {
+        ...layer, shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({ ...track, keys: track.keys.map((key, i) =>
+          i === 2 ? { ...key, value: 37 } : key) })) },
+      } : layer) })),
+    })));
+    expect(group().querySelector('select')!.value).toBe('');
+    expect(button('preview').disabled).toBe(true);
+    await act(async () => selectionStore.restoreLayerSelection([layers[0]!], layers[0]!, layers[2]!, true));
+    expect(selectionStore.isLayerSelectionScopeBound()).toBe(true);
     const otherSequence = randomUUID();
     await act(async () => editor.updateProject(ProjectSchema.parse({ ...second,
       activeEditorialSequenceId: otherSequence,

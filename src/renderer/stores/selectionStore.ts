@@ -1304,6 +1304,18 @@ export class LayerSelectionStore {
       this.selectedCharacterNodeId = null;
       this.selectedBoneId = null;
     }
+    // Removing a member from the layer group while keeping its primary
+    // also withdraws that member's selected property keys. Do not constrain
+    // deliberate key-only groups spanning tracks outside the layer group.
+    if (setChanged && !primaryChanged) {
+      const removed = this.selectedLayerIds.filter(id => !layerIds.includes(id));
+      const remaining = this.selectedTimeItems.filter(ref => ref.kind !== 'property-key' || !removed.includes(ref.layerId));
+      if (remaining.length !== this.selectedTimeItems.length) {
+        this.selectedTimeItems = remaining;
+        if (!remaining.some(ref => timelineTimeSelectionKey(ref) === this.timeSelectionAnchorId)) this.timeSelectionAnchorId = null;
+        if (!remaining.length) this.timeSelectionContext = null;
+      }
+    }
     this.selectedLayerIds = layerIds;
     this.selectedLayerId = primaryLayerId;
     this.selectionAnchorLayerId = anchorLayerId;

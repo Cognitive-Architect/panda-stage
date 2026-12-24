@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import type { AnimationKey, Shot } from '../../../domain';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { AnimationKey, Project, Shot } from '../../../domain';
+import { stagePickEditingScope } from '../../../domain';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
 import { planOrdinaryPositionGroupRetime } from '../../../domain/ordinary-layer-performance';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
@@ -20,6 +21,10 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const [frames, setFrames] = useState('0');
   const [offset, setOffset] = useState('2');
   const [location, setLocation] = useState('');
+  const [binding, setBinding] = useState('');
+  const liveBinding = useRef('');
+  useEffect(() => () => { liveBinding.current = ''; }, []);
+  const selectedLayers = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
   const [localRows, setLocalRows] = useState<LocalRange[]>([]);
   const [protection, setProtection] = useState('');
   const [protectStart, setProtectStart] = useState('');
@@ -45,6 +50,34 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
   const sourceRows = [...groups.values()].map(row => ({ ...row, expectedKeys: [...row.expectedKeys].sort((a, b) => a.timeMs - b.timeMs) }));
   const target = locations.find(row => row.id === location);
   const span = target && editorialClock(editorialView(snapshot.project, target.sequenceId)).spans.find(row => row.occurrence?.id === target.occurrenceId);
+  // Seal the source authorization and the actual occurrence-private tracks, not
+  // just their time coordinates. A replacement Take may have the same times.
+  function seal(project: Project, id: string, ranges: readonly LocalRange[], timeRefs: readonly TimelineTimeSelectionRef[],
+    layerIds: readonly string[]) {
+    const chosen = locations.find(row => row.id === id);
+    const sequence = project.editorialSequences?.find(row => row.id === chosen?.sequenceId);
+    const materialized = sequence && editorialClock(editorialView(project, sequence.id)).spans
+      .find(row => row.occurrence?.id === chosen?.occurrenceId);
+    if (!materialized?.occurrence || materialized.shot.id !== shot.id) return '';
+    const takeId = materialized.occurrence.takeId ?? project.shotTakes?.find(set => set.shotId === shot.id)?.activeId ?? null;
+    const tracks = ranges.map(range => materialized.shot.layers.find(row => row.id === range.layerId)?.shotMotion?.tracks
+      .find(row => row.target.kind === 'layer' && row.target.layerId === range.layerId && row.property === range.property)?.keys);
+    const source = project.shots.find(row => row.id === shot.id);
+    const sourceKeys = timeRefs.map(ref => ref.kind === 'property-key' ?
+      source?.layers.find(row => row.id === ref.layerId)?.shotMotion?.tracks.find(row => row.target.kind === 'layer' &&
+        row.target.layerId === ref.layerId && row.property === ref.property)?.keys.find(key => key.timeMs === ref.timeMs) : null);
+    return JSON.stringify([renderOwner, shot.id, stagePickEditingScope(project, shot.id).key, id,
+      takeId, materialized.occurrence.sourceInMs, materialized.occurrence.sourceOutMs,
+      materialized.occurrence.rate, materialized.occurrence.reverse, timeRefs, sourceKeys, layerIds, tracks]);
+  }
+  const currentBinding = target ? seal(snapshot.project, location, localRows, selected, selectedLayers) : '';
+  const validBinding = !!binding && binding === currentBinding;
+  useEffect(() => {
+    if (location && !validBinding) {
+      liveBinding.current = '';
+      setBinding(''); setLocation(''); setLocalRows([]); setProtection('');
+    }
+  }, [location, validBinding]);
   const keysFor = (range: LocalRange) => span?.shot.layers.find(row => row.id === range.layerId)?.shotMotion?.tracks
     .find(row => row.target.kind === 'layer' && row.target.layerId === range.layerId && row.property === range.property)?.keys ?? [];
   const rows = target ? localRows.filter(row => row.enabled).map(row => ({
@@ -52,7 +85,7 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     expectedKeys: row.startMs !== '' && row.endMs !== '' ? keysFor(row).filter(key => key.timeMs >= Number(row.startMs) && key.timeMs <= Number(row.endMs)) : [],
   })) : sourceRows;
   const objects = [...new Set(rows.map(row => row.layerId))];
-  const eligible = rows.length > 0 && rows.every(row => row.expectedKeys.length >= 2) &&
+  const eligible = (!target || validBinding) && rows.length > 0 && rows.every(row => row.expectedKeys.length >= 2) &&
     (target ? localRows.filter(row => row.enabled).every(row => keysFor(row).some(key => key.timeMs === Number(row.startMs)) &&
       keysFor(row).some(key => key.timeMs === Number(row.endMs))) :
       rows.reduce((n, row) => n + row.expectedKeys.length, 0) === selected.length);
@@ -69,14 +102,18 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     const chosen = locations.find(row => row.id === id);
     const materialized = chosen && editorialClock(editorialView(snapshot.project, chosen.sequenceId)).spans
       .find(row => row.occurrence?.id === chosen.occurrenceId)?.shot;
-    setLocalRows(sourceRows.map(row => {
+    const nextRows = sourceRows.map(row => {
       const keys = materialized?.layers.find(item => item.id === row.layerId)?.shotMotion?.tracks
         .find(track => track.target.kind === 'layer' && track.property === row.property && track.target.layerId === row.layerId)?.keys;
       const first = row.expectedKeys[0]!.timeMs, last = row.expectedKeys.at(-1)!.timeMs;
       const same = JSON.stringify(keys?.filter(key => key.timeMs >= first && key.timeMs <= last)) === JSON.stringify(row.expectedKeys);
       return { layerId: row.layerId, property: row.property, enabled: true,
         startMs: same ? String(first) : '', endMs: same ? String(last) : '' };
-    }));
+    });
+    setLocalRows(nextRows);
+    const nextBinding = seal(snapshot.project, id, nextRows, selected, selectedLayers);
+    liveBinding.current = nextBinding;
+    setBinding(nextBinding);
     setProtection('');
   }
   function setRange(index: number, changes: Partial<LocalRange>) {
@@ -108,7 +145,8 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
     try {
       const state = editorProjectStore.getSnapshot(), owner = editorProjectStore.getProjectInstanceId();
       if (!state || state.revision !== snapshot.revision || state.project.id !== snapshot.project.id ||
-        owner !== renderOwner || shotStore.getCurrentShotId() !== shot.id || selectionStore.getSelectedLayerId() !== layerId)
+        owner !== renderOwner || (target && seal(state.project, location, localRows, selectionStore.getSelectedTimeItems(),
+          selectionStore.getSelectedLayerIds()) !== binding) || shotStore.getCurrentShotId() !== shot.id || selectionStore.getSelectedLayerId() !== layerId)
         throw Error('选择已变化，请重新预览。');
       const input = makeInput();
       const result = planOrdinaryPositionGroupRetime(state.project, shot.id, input);
@@ -124,6 +162,8 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
       if (!preview || !ownsDraft || !state || preview.owner !== editorProjectStore.getProjectInstanceId() ||
         preview.revision !== state.revision || shotStore.getCurrentShotId() !== shot.id ||
         selectionStore.getSelectedLayerId() !== layerId ||
+        (target && seal(state.project, location, localRows, selectionStore.getSelectedTimeItems(),
+          selectionStore.getSelectedLayerIds()) !== binding) ||
         JSON.stringify(preview.input) !== JSON.stringify(makeInput())) throw Error('预览已失效，请重新预览。');
       if (preview.result.project !== state.project) {
         const originalSelection = selectionStore.getSelectedTimeItems();
@@ -154,18 +194,29 @@ export function OrdinaryGroupRetimeControls({ snapshot, shot, layerId, selected,
             if (moved) nextTimeAnchor = timelineTimeSelectionKey({ ...anchor, timeMs: moved.timeMs });
           }
         }
+        const previousBinding = binding;
+        const nextBinding = target ? seal(preview.result.project, location, nextLocal, nextSelection, originalLayerIds) : '';
         const restore = (keys: readonly TimelineTimeSelectionRef[], timeAnchor: string | null) => {
           if (editorProjectStore.getProjectInstanceId() !== owner || shotStore.getCurrentShotId() !== shot.id) return;
           if (originalPrimary) selectionStore.restoreLayerSelection(originalLayerIds, originalPrimary, originalLayerAnchor, originalScopeBound);
           selectionStore.selectTimeItems(keys, { anchorId: timeAnchor });
           timelineUiStore.seek(originalTime, shot.durationMs);
         };
+        const restoreBound = (expected: string, next: string, ranges: LocalRange[], keys: readonly TimelineTimeSelectionRef[], anchor: string | null) => {
+          if (!target) { restore(keys, anchor); return; }
+          const project = editorProjectStore.getSnapshot()?.project;
+          if (!project || liveBinding.current !== expected || editorProjectStore.getProjectInstanceId() !== owner ||
+            shotStore.getCurrentShotId() !== shot.id ||
+            seal(project, location, ranges, keys, originalLayerIds) !== next) return;
+          restore(keys, anchor);
+          liveBinding.current = next; setBinding(next); setLocalRows(ranges);
+        };
         editorProjectStore.updateProject(preview.result.project, '错帧与组选段变速', {}, {
-          afterUndo: () => { restore(originalSelection, originalTimeAnchor); if (target) setLocalRows(originalLocal); },
-          afterRedo: () => { restore(nextSelection, nextTimeAnchor); if (target) setLocalRows(nextLocal); },
+          afterUndo: () => restoreBound(nextBinding, previousBinding, originalLocal, originalSelection, originalTimeAnchor),
+          afterRedo: () => restoreBound(previousBinding, nextBinding, nextLocal, nextSelection, nextTimeAnchor),
         });
         restore(nextSelection, nextTimeAnchor);
-        if (target) setLocalRows(nextLocal);
+        if (target) { liveBinding.current = nextBinding; setBinding(nextBinding); setLocalRows(nextLocal); }
       }
       setPreview(undefined); onDraft?.(null); setError('');
       setProtection('');
