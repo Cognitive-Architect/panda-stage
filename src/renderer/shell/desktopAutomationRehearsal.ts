@@ -1,4 +1,4 @@
-import { planOccurrenceSound, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
+import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
 import { planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
@@ -166,7 +166,7 @@ type Editor = {
   voiceLevelVerified?: true;
   mainRepairBudget?: MainRepairBudget;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
-  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true) => boolean;
+  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true, soundAudition?: OccurrenceSoundAuditionPlan) => boolean;
   readPreviewGeneration?: () => number | undefined;
   verifiedSoundAssetId?: string;
   commit: (project: Project, label?: string) => number;
@@ -972,7 +972,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.kind === 'occurrence-sound-preview') {
         // The pinned occurrence is in the editorial timeline; its original source stays untouched.
         const view = editorialView(choice.plan.project, proposal.sequenceId);
-        if (!editor.preview(view, choice.plan.shotId, undefined, 'project', choice.plan.startMs, true))
+        const audition = planOccurrenceSoundAudition(set.base, proposal.sequenceId, proposal.occurrenceId,
+          proposal.cueId, [...proposal.choices.values()], action.candidateTakeId);
+        if (!editor.preview(view, choice.plan.shotId, undefined, 'project', audition.window.startMs, true, audition))
           return { ok: false, code: 'COMMAND_FAILED', message: '无法打开当前出场试听。' };
         set.soundTrialPreview = editor.readPreviewGeneration();
         proposal.viewed.add(action.candidateTakeId);

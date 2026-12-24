@@ -331,6 +331,34 @@ export function planOccurrenceSound(project: Project, input: OccurrenceSoundInpu
     startMs: span.startMs, clip: alternate.audioClips.find(row => row.id === clip.id)! };
 }
 
+export type OccurrenceSoundAuditionPlan = {
+  initialTakeId: string;
+  window: { startMs: number; endMs: number };
+  reason: string;
+  variants: { id: string; label: string; project: Project }[];
+};
+
+/** All choices are already verified by the native occurrence planner. Keep
+ * one output-clock window within the exclusive appearance, with the same
+ * picture and untouched other sounds, and no write to the formal Project. */
+export function planOccurrenceSoundAudition(base: Project, sequenceId: string, occurrenceId: string,
+  cueId: string, choices: readonly { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }[],
+  initialTakeId: string): OccurrenceSoundAuditionPlan {
+  const { span, soleStart, soleEnd } = resolveOccurrenceExclusiveBounds(base, sequenceId, occurrenceId);
+  const cue = span.shot.effectCues?.find(row => row.id === cueId);
+  if (!cue || span.rate !== 1 || !choices.some(row => row.plan.takeId === initialTakeId))
+    throw Error('原响点试听范围已变化。');
+  const at = editorialTimeForSource(span, cue.lastDriverMs);
+  // A short shared interval around the marked beat, including the early
+  // cue's lead-in, never entering the adjacent cut or transition.
+  const startMs = Math.max(soleStart, at - 750);
+  const endMs = Math.min(soleEnd, at + 750);
+  if (endMs <= startMs) throw Error('此响点没有独占试听区间。');
+  const labels = { 'early-three': '提前三帧', 'on-beat': '正拍', mute: '指定音效静音', detach: '解除跟随' };
+  return { initialTakeId, window: { startMs, endMs }, reason: '同一出场响点',
+    variants: choices.map(row => ({ id: row.plan.takeId, label: labels[row.mode], project: editorialView(row.plan.project, sequenceId) })) };
+}
+
 type BatchPlanRow = ReturnType<typeof planEditorialCueRetime>['receipt'] & { fixedOmitted: number; followingOmitted: number };
 const MAX_BATCH_PREVIEW_FOLLOWERS = 24;
 type Sweep = { kind: 'event' | 'audio' | 'marker'; id: string; startFrame: number; endFrame: number };

@@ -714,12 +714,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource) => {
+      preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource, soundAudition) => {
         if (verifyLiveSource && (!canonical || editorProjectStore.getSnapshot() !== canonical)) return false;
         const geometry: EditorialPreviewGeometry | undefined = startPausedAtMs !== undefined || verifyLiveSource ? {
           width: project.width, height: project.height, fit: 'contain',
           ...(startPausedAtMs !== undefined && { startTimeMs: startPausedAtMs, startPaused: true }),
           ...(verifyLiveSource && canonical && { readOnlySource: canonical.project }),
+          ...(soundAudition && { soundAudition }),
         } : undefined;
         return previewDraft(project, shotId, range ?? (geometry ? 'shot' : undefined), geometry, retained);
       },

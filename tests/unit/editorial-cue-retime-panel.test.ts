@@ -9,7 +9,7 @@ import { buildProject, IDS } from './domain/testProject';
 import { ProjectSchema } from '../../src/domain/models/project';
 import { bindEffectCue, setEffectMarker } from '../../src/domain/services/EffectCueService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
-import { planOccurrenceSound, planEditorialCueRetime, withdrawEditorialCueRetime } from '../../src/domain/services/EditorialCueRetimeService';
+import { planOccurrenceSound, planEditorialCueRetime, withdrawEditorialCueRetime, type OccurrenceSoundAuditionPlan } from '../../src/domain/services/EditorialCueRetimeService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 
@@ -126,10 +126,10 @@ it('pins a second occurrence sound while preserving source and follows exact off
   editorProjectStore.open('/sound-occurrence-fixture',bound.project);
   const snapshot=editorProjectStore.getSnapshot()!, sessionId=crypto.randomUUID();
   const session={sessionId,projectId:bound.project.id,instanceId:editorProjectStore.getProjectInstanceId()!};
-  let generation: number | undefined, shown: typeof bound.project | undefined;
+  let generation: number | undefined, shown: typeof bound.project | undefined, audition: OccurrenceSoundAuditionPlan | undefined;
   const dispatch=(action: Record<string,unknown>, verified?: string)=>executeDesktopAutomation(
     DesktopAutomationRendererRequestSchema.parse({sessionId,requestId:crypto.randomUUID(),appVersion:'test',deadlineMs:Date.now()+5000,
-      command:{name:'rehearsal',session,action}}), candidate=>{shown=candidate;generation=1;return true;},verified,
+      command:{name:'rehearsal',session,action}}), (candidate,_shot,_range,geometry)=>{shown=candidate;audition=geometry?.soundAudition;generation=1;return true;},verified,
       undefined,undefined,undefined,'static',()=>generation);
   try {
     const startAction={kind:'occurrence-sound-start',expectedRevision:snapshot.revision,input:{
@@ -145,6 +145,10 @@ it('pins a second occurrence sound while preserving source and follows exact off
     expect(dispatch(accept,soundId).ok).toBe(false);
     expect(dispatch({kind:'occurrence-sound-preview',...target},soundId).ok).toBe(true);
     expect(editorialClock(shown!).spans[1]!.shot.audioClips[0]!.startMs).toBe(325);
+    expect(audition).toMatchObject({initialTakeId:candidateTakeId,window:{startMs:1000,endMs:2000},
+      variants:[{label:'提前三帧'},{label:'正拍'},{label:'指定音效静音'}]});
+    expect(audition!.variants.map(row=>editorialClock(row.project).spans[1]!.shot.audioClips[0]!.startMs)).toEqual([325,450,450]);
+    expect(audition!.variants.map(row=>editorialClock(row.project).spans[1]!.shot.layers)).toEqual([second.layers,second.layers,second.layers]);
     expect(dispatch(accept,soundId).ok).toBe(false);
     generation=undefined;
     expect(dispatch(accept).ok).toBe(false);
