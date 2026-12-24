@@ -2270,6 +2270,32 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           decision?.status ?? (selected ? 'selected' : measured?.status === 'scored' ? 'not-selected' : measured?.status ?? 'not-measured'),
           ...(decision && { separation: decision }) };
       }) : undefined;
+      // This is a read-only transition from native point/clock evidence to
+      // the existing formal observation command. It does not start a job or
+      // assert retained render/audio evidence (which belongs to Main).
+      const observationProposal = ranking && screening && {
+        stages: {
+          preparation: { readyIds: ready.map(row => row.id), failedIds: scoped.filter(row => row.status === 'failed').map(row => row.id),
+            pendingIds: scoped.filter(row => row.status === 'pending').map(row => row.id),
+            releasedIds: scoped.filter(row => row.status === 'released').map(row => row.id) },
+          measurement: { measuredIds: evidence.filter(row => row.status === 'scored' || row.status === 'insufficient-evidence').map(row => row.id),
+            unmeasuredIds: scoped.filter(row => !evidence.some(item => item.id === row.id && (item.status === 'scored' || item.status === 'insufficient-evidence'))).map(row => row.id) },
+          observation: { status: 'not-requested', retainedIds: recommendations.map(row => row.id),
+            omittedIds: scoped.filter(row => !recommendations.some(item => item.id === row.id)).map(row => row.id),
+            pixelCheckedIds: [], audioListenedIds: [] },
+        },
+        ...(recommendations.length && {
+          nextKeyframe: { action: { kind: 'observe', setId: set.id, expectedRevision: set.revision,
+            shotId: ranking.geometry.shotId, candidateIds: recommendations.map(row => row.id),
+            samples: { kind: 'frames', frameIndexes: [ranking.geometry.frameIndex] } },
+            candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
+            requiresNewJobId: true, maximumPictures: recommendations.length,
+            reason: 'verify-proposed-world-point-with-real-keyframe' },
+        }),
+        ...(ranking.sound && { continuousSound: { status: 'window-and-audition-not-requested',
+          shotId: ranking.sound.shotId, cueId: ranking.sound.cueId, clipId: ranking.sound.clipId,
+          candidateIds: recommendations.map(row => row.id) } }),
+      };
       return result({ status: 'batch-shortlist', ...batchProgress(set),
         basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
           contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',
@@ -2282,7 +2308,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           ...(retained && { measurement: { scope: 'current-session', maxNewMeasurements, newMeasurements, reusedMeasurements,
             basisReset, remainingIds, status: remainingIds.length ? 'paused-budget' : 'eligible-complete',
             provisional: remainingIds.length > 0 || scoped.some(row => row.status === 'pending') } }),
-          ...(screening && { screening, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
+          ...(screening && { screening, observationProposal, scope: ranking.allPrepared ? 'all-prepared-in-plan' : 'explicit-list',
             ...(diverse && { diversity: { ...diverse, selectedDirections: directions.size, requestedDirections: limit,
               unfilledSlots: Math.max(0, limit - directions.size),
               ...(diversityStatus === 'full-slate' || diversityStatus === 'measured-exhausted'

@@ -842,6 +842,19 @@ it('screens every prepared batch beyond twelve and does not rename near-identica
         expect.objectContaining({ id: ids[17], status: 'failed', decision: 'not-ready', error: expect.any(String) }),
         expect.objectContaining({ id: ids[18], status: 'pending', decision: 'not-ready' }),
       ]) } } });
+  if (!slate.ok) throw Error(slate.message);
+  const proposal = (slate.data.ranking as { observationProposal: { nextKeyframe: { action: Record<string, unknown> } } }).observationProposal;
+  expect(proposal).toMatchObject({ stages: {
+    preparation: { failedIds: [ids[17]], pendingIds: [ids[18]] },
+    measurement: { measuredIds: ids.slice(0, 16) },
+    observation: { status: 'not-requested', retainedIds: [0,12,13,14,15].map(i => ids[i]),
+      pixelCheckedIds: [], audioListenedIds: [] },
+  }, nextKeyframe: { requiresNewJobId: true, maximumPictures: 5,
+    action: { kind: 'observe', setId, expectedRevision, shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [12] } } } });
+  expect(DesktopAutomationRendererRequestSchema.safeParse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action: { ...proposal.nextKeyframe.action, jobId: randomUUID() } },
+  }).success).toBe(true);
   // An omitted candidate remains in the same native batch and can be reviewed again.
   expect(run({ kind: 'compare', setId, candidateIds: [ids[1]] })).toMatchObject({ ok: true });
   for (const id of [ids[14], ids[15]]) expect(run({ kind: 'release', setId, candidateId: id })).toMatchObject({ ok: true });
@@ -1262,6 +1275,18 @@ it('expands a compact parameter grid to 100 stable native rehearsal rows without
     expect(preview?.shots[0]?.camera?.keys).toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, zoom: 2 })]));
     expect(preview?.shots[0]?.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys)
       .toEqual(expect.arrayContaining([expect.objectContaining({ timeMs: 500, value: 100 })]));
+    const all = Array.from({ length: 100 }, (_, i) => (status(i).rows as { id: string }[])[0]!.id);
+    for (let offset = 0; offset < 99; offset += 8)
+      data({ ...alter, candidateIds: all.slice(offset, Math.min(99, offset + 8)) });
+    const ranking = { allPrepared: true, geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12,
+      target: { x: 500, y: 600 }, scalePx: 10, weight: 1 } };
+    const allMeasured = data({ kind: 'batch-shortlist', setId: planId, ranking });
+    expect(allMeasured).toMatchObject({ ready: 100, ranking: { candidatesRequested: 100, candidatesMeasured: 100,
+      observationProposal: { stages: { preparation: { readyIds: all }, measurement: { measuredIds: all, unmeasuredIds: [] },
+        observation: { pixelCheckedIds: [], audioListenedIds: [] } } } } });
+    expect(data({ kind: 'batch-shortlist', setId: planId, ranking: { ...ranking,
+      geometry: { ...ranking.geometry, weight: 2 }, maxNewMeasurements: 0 } })).toMatchObject({
+      ranking: { measurement: { newMeasurements: 0, reusedMeasurements: 100 } } });
     expect(editorProjectStore.getSnapshot()).toBe(initial);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
