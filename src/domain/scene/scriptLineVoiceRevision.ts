@@ -260,7 +260,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
               if (!seenFollowableEvents.has(event.id)) {
                 seenFollowableEvents.add(event.id);
                 const followsManual = manualPerformancePolicy === 'follow-dialogue' &&
-                  (input.followPerformanceEventIds === undefined || followPerformanceEventIds.has(event.id));
+                  followPerformanceEventIds.has(event.id);
                 borrowConflicts.push({ kind: 'manual-mouth-pose', severity: 'warning', dialogueId: row.id, dialogueText: row.text,
                   eventId: event.id, startMs: event.startMs, endMs: event.endMs,
                   label: `后续对白“${row.text}”含手调口型（${event.startMs}–${event.endMs}ms）` + (!followsManual && event.startMs < row.startMs + borrowMs ? '，保留原位将解除对白关联' : '') });
