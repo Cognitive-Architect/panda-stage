@@ -716,15 +716,18 @@ export async function startDesktopAutomation(options: {
       eligibleUnitCount: data.eligible.length,
     });
     const compact = () => ({
-      ...data, units: data.units.map(({ output, ...unit }) => ({
-        ...unit, ...(output && { output: { kind: output.kind, jobId: output.jobId, pathWithheld: true } }),
-      })),
+      ...data, units: data.units.map(unit => {
+        if (!('output' in unit)) return unit;
+        const { output, ...rest } = unit;
+        return { ...rest, ...(output && { output: { kind: output.kind, jobId: output.jobId, pathWithheld: true } }) };
+      }),
       nextAction: { name: 'production.status', session, operationId: data.operationId, receiptMode: 'standard' },
     });
     return projectReceiptView(data, mode, {
       brief: compact, diagnosticData: compact, evidenceSummary,
-      evidenceChecks: () => ({ checkpoint: 'read', units: data.units.map(({ id, state, exportEvidence }) =>
-        ({ id, state, ...(exportEvidence && { exportEvidence }) })), ownerQuality: 'not-recorded' }),
+      evidenceChecks: () => ({ checkpoint: 'read', units: data.units.map(unit =>
+        ({ id: unit.id, state: unit.state, ...('exportEvidence' in unit && unit.exportEvidence && { exportEvidence: unit.exportEvidence }) })),
+        ownerQuality: 'not-recorded' }),
     });
   }
 
