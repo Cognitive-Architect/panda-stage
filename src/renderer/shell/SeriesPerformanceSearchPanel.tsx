@@ -10,6 +10,35 @@ import type { DirectorStyleComparison } from '../../shared/director-intent-rehea
 const statuses = { verified: '可核对', stale: '来源内容已变化', unavailable: '本机读不到原件', mismatched: '原工程身份不符' } as const;
 const scopeLabels = { series: '本系列', work: '仅本集' } as const;
 type Result = { rows: SeriesPerformanceSearchRow[]; nextOffset: number | null; sourceOffset: number; nextSourceOffset: number | null };
+type SavedWindow = { label: string; frames: { png: string; shotTimeMs: number }[];
+  audio?: { status: 'retained-not-listened'; wav: string; startMs: number; endMs: number } };
+
+function SavedWindowPlayback({ value }: { value: SavedWindow }) {
+  const [index, setIndex] = useState(0);
+  const audio = useRef<HTMLAudioElement>(null);
+  const sound = value.audio;
+  useLayoutEffect(() => {
+    let animation = 0;
+    const tick = () => {
+      const player = audio.current;
+      if (player && sound) {
+        const ms = sound.startMs + player.currentTime * 1000;
+        let next = 0;
+        for (let i = 1; i < value.frames.length; i++) if (value.frames[i]!.shotTimeMs <= ms) next = i;
+        setIndex(next);
+      }
+      animation = requestAnimationFrame(tick);
+    };
+    if (sound) tick();
+    return () => cancelAnimationFrame(animation);
+  }, [sound, value.frames]);
+  return <section aria-label="连续获准画格"><p>{value.label}（{sound ? '获准范围同期声，尚未试听核验' : '无声画格，不是有声回放'}）</p>
+    {sound && <><img src={value.frames[index]?.png} alt={(value.frames[index]?.shotTimeMs ?? sound.startMs) + 'ms'} width={320}/>
+      <audio ref={audio} src={sound.wav} controls preload="metadata" aria-label="获准范围同期声"/></>}
+    {value.frames.map(frame => <figure key={frame.shotTimeMs}><img src={frame.png} alt={frame.shotTimeMs + 'ms'} width={240}/><figcaption>{frame.shotTimeMs}ms</figcaption></figure>)}
+  </section>;
+}
+
 type Flashback = {sourceToken:string;shotId:string;selection:ProjectResourceImportSelection;sourceEpisode:string;sourceSkinName:string;sourceRange:{startMs:number;endMs:number};note:string;items:{supported:boolean;reason?:string}[]};
 
 export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, permissionEpoch, onSourceInvalidated, onChooseReference }: {
@@ -33,7 +62,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
   const [input, setInput] = useState('');
   const [result, setResult] = useState<Result>();
   const [still, setStill] = useState<{ png: string; label: string }>();
-  const [windowFrames, setWindowFrames] = useState<{ label: string; frames: { png: string; shotTimeMs: number }[] }>();
+  const [windowFrames, setWindowFrames] = useState<SavedWindow>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef(0);
@@ -78,7 +107,8 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
         } else setFlashback(prepared);
       }
       else if (command.frameWindow && Array.isArray(response.data.frames) && label) setWindowFrames({
-        label, frames: response.data.frames as { png: string; shotTimeMs: number }[],
+        label, frames: response.data.frames as SavedWindow['frames'],
+        ...(response.data.audio && (response.data.audio as SavedWindow['audio'])?.status === 'retained-not-listened' && { audio: response.data.audio as SavedWindow['audio'] }),
       });
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
     } catch (cause) { if (serial === request.current) setError(cause instanceof Error ? cause.message : String(cause)); }
@@ -183,7 +213,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       <Button disabled={busy || !flashback.items.some(row=>row.supported)} onClick={()=>void applyFlashback()}>{flashback.selection.kind==='whole-shot'?'确认独立新镜':'确认只借动作'}</Button>
       <Button disabled={busy} variant="secondary" onClick={()=>setFlashback(undefined)}>取消</Button>
     </section>}
-    {windowFrames && <section aria-label="连续获准画格"><p>{windowFrames.label}（无声画格，不是有声回放）</p>{windowFrames.frames.map(frame => <figure key={frame.shotTimeMs}><img src={frame.png} alt={frame.shotTimeMs + 'ms'} width={240}/><figcaption>{frame.shotTimeMs}ms</figcaption></figure>)}</section>}
+    {windowFrames && <SavedWindowPlayback value={windowFrames}/>}
     {still && <figure><img src={still.png} alt={still.label} width={384}/><figcaption>{still.label}</figcaption></figure>}
   </details>;
 }

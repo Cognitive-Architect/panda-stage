@@ -10,7 +10,7 @@ import { localFontSession } from '../services/export-visual-inputs';
 import { isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
 import { editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
-import { clipObservationPcmPrefix } from '../../shared/wave-audio-metadata';
+import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-audio-metadata';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
@@ -51,7 +51,7 @@ import type { ExportService } from '../services/ExportService';
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
 type ObservationAuthorization = { key: string; isCurrent: () => Promise<boolean> };
-type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean };
+type SavedObservation = { root: string; snapshot: Snapshot; sourceVersion: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; approvedEndMs?: number };
 type JobCommand = { name: 'job.status' | 'job.cancel'; jobId: string };
 type RendererOwner = Pick<ExportService, 'getActiveJobId' | 'getJob' | 'cancelJob' | 'startPngSequenceExport'> &
   Partial<Pick<ExportService, 'renderObservationSoundtrack'>>;
@@ -295,7 +295,7 @@ type PairedFrame = {
 type Job = {
   id: string; signature: string; comparisonKey: string; projectId: string; instanceId: number; revision: number;
   shotId: string; count: number; milestones?: Milestone[]; status: 'running' | 'completed' | 'failed' | 'cancelled';
-  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization; protectedWindow?: boolean;
+  saved?: SavedObservation; savedVersion?: string; authorization?: ObservationAuthorization; protectedWindow?: boolean; soundtrack?: { path: string; startMs: number; endMs: number };
   rehearsal?: { baseline: Snapshot; project: Project };
   flatRendererEpoch?: string;
   recordMotionFrames?: true;
@@ -1313,6 +1313,51 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         });
         job.comparison = { jobId: prior.id, snapshotId: prior.snapshotId, revision: prior.revision, frames: pairs };
       }
+      // A saved window may audition only its completely approved frame intervals.
+      // Freeze the formal audio mix independently of the PNG-only snapshot; its
+      // manifest must still match the saved project's declared bytes.
+      if (job.protectedWindow && job.saved?.approvedEndMs !== undefined && exporter.renderObservationSoundtrack) {
+        const project = editorialView(snapshot.project);
+        const shot = project.shots.find(row => row.id === job.shotId)!;
+        const startMs = times[0]!;
+        const endMs = frameTimeMs(frameIndexForTimeMs(times.at(-1)!, project.fps) + 1, project.fps);
+        if (endMs <= job.saved.approvedEndMs && endMs <= shot.durationMs && await canDeliver(job)) {
+          const shotScope = resolveExportScope(project, { kind: 'shot', shotId: shot.id });
+          const scope = { kind: 'range' as const, startMs: shotScope.startMs + startMs, endMs: shotScope.startMs + endMs };
+          if (selectExportAudioGroups(project, resolveExportScope(project, scope)).some(group => group.clips.length)) {
+            const audioStore = makePreparation(OBSERVATION_IMAGE_BUDGET, undefined, { root: projectRoot, baseline: snapshot, project });
+            let audioSelection: string | undefined;
+            let audioSnapshot: string | undefined;
+            try {
+              const selected = await audioStore.selectOutput({ projectRoot, projectId: job.projectId, projectName: project.name,
+                openInstanceId: job.instanceId }, path.join(outputPath, 'soundtrack-plan.mp4'));
+              if (selected.status !== 'selected') throw new Error('Audio selection unavailable');
+              audioSelection = selected.selectionId;
+              const ready = await audioStore.prepare({ selectionId: audioSelection, attemptId: randomUUID(), projectRoot,
+                projectId: job.projectId, openInstanceId: job.instanceId, revision: snapshot.revision, dirty: false,
+                project, cameraMode: cmd.cameraMode ?? 'static', scope }, { audioBus: 'mix' });
+              if (ready.status !== 'PREPARATION_READY') throw new Error('Audio preparation unavailable');
+              audioSnapshot = ready.candidate.snapshotId;
+              if (ready.candidate.mediaManifest.some(entry =>
+                project.assets.find(asset => asset.id === entry.assetId)?.sha256 !== entry.sha256)) throw new Error('Audio source changed');
+              const input = await audioStore.acquireCandidateForExport(audioSnapshot);
+              const file = path.join(outputPath, 'soundtrack-' + randomUUID() + '.wav');
+              if (!job.cancelling && await canDeliver(job) &&
+                  await exporter.renderObservationSoundtrack(input, file, AbortSignal.timeout(30_000))) {
+                const stat = await lstat(file, { bigint: true });
+                if (stat.isFile() && job.owned && sameDirectoryIdentity(await lstat(outputPath, { bigint: true }), job.owned.identity)) {
+                  job.owned.files.set(file, stat);
+                  if (await canDeliver(job)) job.soundtrack = { path: file, startMs, endMs };
+                }
+              }
+            } catch { /* A missing or unsupported soundtrack never implies that the picture is unavailable. */ }
+            finally {
+              if (audioSnapshot) await audioStore.finalizeCandidateExport(audioSnapshot).catch(() => undefined);
+              else if (audioSelection) await audioStore.discard(audioSelection).catch(() => undefined);
+            }
+          }
+        }
+      }
       job.outputPath = completed.outputPath;
       terminal = 'completed';
     } catch (error) {
@@ -1349,7 +1394,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     jobs.get(job.id) === job;
 
   function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
-    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key]);
+    const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key, saved?.approvedEndMs]);
     const existing = jobs.get(cmd.jobId);
     if (consumers.has(cmd.jobId)) return fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
     const batch = batches.get(cmd.jobId);
@@ -3048,14 +3093,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     requestRehearsal,
     /** Main only: caller has revalidated a specific saved source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
-      shotId: string; timeMs: number; frameIndexes?: number[]; authorization?: ObservationAuthorization }): DesktopAutomationResult {
-      const { jobId, root, sourceVersion, project, shotId, timeMs, frameIndexes, authorization } = input;
+      shotId: string; timeMs: number; frameIndexes?: number[]; approvedEndMs?: number; authorization?: ObservationAuthorization }): DesktopAutomationResult {
+      const { jobId, root, sourceVersion, project, shotId, timeMs, frameIndexes, authorization, approvedEndMs } = input;
       if (frameIndexes && (!authorization || !frameIndexes.length || frameIndexes.length > 6 || frameIndexes.some((frame, i) => frame !== frameIndexes[0]! + i)))
         return fail('INVALID_REQUEST', 'Protected frame windows must be contiguous and authorized.');
       const snapshot: Snapshot = { project, dirty: false, revision: 0, openInstanceId: 1 };
       return request({ name: 'observe.frames', jobId, shotId, expectedRevision: 0,
         session: { sessionId: project.id, projectId: project.id, instanceId: 1 },
-        samples: frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization, protectedWindow: Boolean(frameIndexes) });
+        samples: frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'times', timesMs: [timeMs] } }, root, { root, snapshot, sourceVersion, authorization, protectedWindow: Boolean(frameIndexes), approvedEndMs });
     },
     async readSavedFrameWindow(jobId: string) {
       const job = jobs.get(jobId);
@@ -3071,6 +3116,19 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         frames.push({ shotTimeMs: frame.shotTimeMs, png: 'data:image/png;base64,' + bytes.toString('base64') });
       }
       return await canDeliver(job) ? frames : undefined;
+    },
+    async readSavedSoundtrack(jobId: string) {
+      const job = jobs.get(jobId);
+      if (!job?.savedVersion || !job.authorization || !job.protectedWindow) return;
+      await job.completion;
+      const sound = job.soundtrack;
+      if (!sound || job.status !== 'completed' || !await canDeliver(job)) return;
+      const bytes = await readCapturedFrame(job, sound.path);
+      const wave = bytes && readWaveMetadata(bytes);
+      if (!bytes || !wave || Math.abs(wave.durationSeconds * 1000 - (sound.endMs - sound.startMs)) > 1 ||
+          !await canDeliver(job)) return;
+      return { status: 'retained-not-listened' as const, startMs: sound.startMs, endMs: sound.endMs,
+        wav: 'data:audio/wav;base64,' + bytes.toString('base64') };
     },
     async readSavedStill(jobId: string) {
       const job = jobs.get(jobId);

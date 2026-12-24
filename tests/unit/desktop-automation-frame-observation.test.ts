@@ -9,6 +9,8 @@ import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { readWaveMetadata } from '../../src/shared/wave-audio-metadata';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import {
   DesktopAutomationCommandSchema, DesktopAutomationSocketCommandSchema,
@@ -43,7 +45,7 @@ async function fixture(run: (setup: {
   reopenProject(): void;
   readProject(): Project;
 }) => Promise<void>, authored = false, animated = false, canLeaseRenderer = () => true,
-  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project) {
+  waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>, projectOverride?: Project, actualSound = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-observe-test-'));
   const base = buildProject();
   const original = { ...base.shots[0]!, backgroundLayerId: null, layers: [] };
@@ -59,6 +61,18 @@ async function fixture(run: (setup: {
       startMs: 0, endMs: 1500, from: { x: 120, y: 90 }, to: { x: 270, y: 90 }, easing: 'linear' }],
   } : {}) };
   let project = projectOverride ?? ProjectSchema.parse({ ...base, assets: [], characters: [], voiceProfiles: [], shots: [original, second] });
+  if (actualSound) {
+    const bytes = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+    const id = randomUUID();
+    await mkdir(path.join(root, 'assets'), { recursive: true });
+    await writeFile(path.join(root, 'assets/voice.wav'), bytes);
+    project = ProjectSchema.parse({ ...project,
+      assets: [{ id, name: 'Existing audio fixture', kind: 'audio', mimeType: 'audio/wav', relativePath: 'assets/voice.wav',
+        durationMs: 250, sha256: createHash('sha256').update(bytes).digest('hex') }],
+      shots: project.shots.map(shot => shot.id !== secondShotId ? shot : { ...shot, audioClips: [
+        { id: randomUUID(), name: 'Existing audio fixture', assetId: id, role: 'sfx', startMs: 0, endMs: 250, offsetMs: 0, volume: 1 },
+      ] }) });
+  }
   if (authored) project = new DialogueService().createManyTimed(project, { shotId: secondShotId, lines: [{
     text: '开始。', speakerType: 'narrator', startMs: 500, endMs: 1000, durationMode: 'manual',
   }] }).project;
@@ -94,7 +108,9 @@ async function fixture(run: (setup: {
     releaseJob,
     cancelJob: () => true,
   };
-  const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'native')));
+  const exporter = new ExportService(renderer, new FileSystemService(path.join(root, 'native')), actualSound ? new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg', ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe',
+  }) : undefined);
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
     : { project, revision, dirty: true, openInstanceId: instanceId }, root, canLeaseRenderer, waitForRenderer);
   const request: DesktopFrameObservationCommand = {
@@ -306,6 +322,25 @@ describe('formal desktop frame observation', () => {
       expect(await observation.inspectAuthorized(status)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
       expect(await observation.readSavedFrameWindow(jobId)).toBeUndefined();
     });
+  });
+
+  it.runIf(process.env.PANDA_STAGE_REAL_MIX === '1')('renders only approved saved soundtrack intervals from the existing managed audio fixture', async () => {
+    await fixture(async ({ root, observation, readProject }) => {
+      let allowed = true;
+      const input = { jobId, root, sourceVersion: 'saved-version', project: readProject(), shotId: secondShotId, timeMs: 42,
+        frameIndexes: [1, 2], approvedEndMs: 125, authorization: { key: 'approved-performance-window', isCurrent: async () => allowed } };
+      expect(data(observation.requestSaved(input))).toMatchObject({ jobId, status: 'running' });
+      await observation.whenSettled(jobId);
+      const sound = await observation.readSavedSoundtrack(jobId);
+      expect(sound).toMatchObject({ status: 'retained-not-listened', startMs: 42, endMs: 125 });
+      expect(readWaveMetadata(Buffer.from(sound!.wav.split(',')[1]!, 'base64'))?.durationSeconds).toBeCloseTo(0.083, 3);
+      expect(data(await observation.inspectAuthorized({ name: 'job.status', jobId }))).not.toHaveProperty('soundtrack');
+      expect(data(observation.requestSaved({ ...input, jobId: secondJobId, approvedEndMs: 100 }))).toMatchObject({ status: 'running' });
+      await observation.whenSettled(secondJobId);
+      expect(await observation.readSavedSoundtrack(secondJobId)).toBeUndefined();
+      allowed = false;
+      expect(await observation.readSavedSoundtrack(jobId)).toBeUndefined();
+    }, false, false, undefined, undefined, undefined, true);
   });
 
   it('captures twelve requested frames with a pixel crop after the whole formal scene is composed', async () => {

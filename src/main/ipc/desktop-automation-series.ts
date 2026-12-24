@@ -479,7 +479,7 @@ function statusOf(resource: Resource): Resource['status'] {
 /** App-local continuity metadata; native projects are opened only through the read-only service. */
 export function createDesktopAutomationSeries(options: {
   userData: string; projectService?: Pick<ProjectService, 'openReadOnly'>;
-  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill' | 'readSavedFrameWindow'>>;
+  frameObservation?: Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestSaved'> & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'readSavedStill' | 'readSavedFrameWindow' | 'readSavedSoundtrack'>>;
   exportUsesJobId?: (jobId: string) => boolean;
   voiceAuditionRenderer?: SeriesVoiceAuditionRenderer;
   selectFlashback?: (...args: Parameters<ProjectResourceImportService['selectSourceProject']>) => ReturnType<ProjectResourceImportService['selectSourceProject']>;
@@ -1426,7 +1426,7 @@ export function createDesktopAutomationSeries(options: {
       return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to another command.' };
     }
     return options.frameObservation.requestSaved({ project: pinned.project, root, sourceVersion: version,
-      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs, ...(frameIndexes && { frameIndexes }),
+      jobId: request.jobId, shotId: request.shotId, timeMs: request.timeMs, ...(frameIndexes && { frameIndexes, approvedEndMs: window!.endMs }),
       ...(authorizationKey && matchEvidence && { authorization: { key: authorizationKey,
         isCurrent: async () => {
           const current = await pinnedPerformanceEpisode(episode);
@@ -1753,13 +1753,14 @@ export function createDesktopAutomationSeries(options: {
     if (!observed.ok) return observed;
     if (command.frameWindow) {
       const frames = await options.frameObservation?.readSavedFrameWindow?.(command.jobId);
+      const audio = await options.frameObservation?.readSavedSoundtrack?.(command.jobId);
       const current = await pinnedPerformanceEpisode(episode);
       if (current.status !== 'verified' || !await matchSavedApproval(current.project, current.root)) {
         return { ok: false, code: 'REVISION_CONFLICT', message: '表演认可或保存来源已变化，请重新查找。' };
       }
       if (!frames) return reject('连续画格尚不可用或超出单次读取容量，请缩短范围。');
       return ok({ jobId: command.jobId, shotId: selected.shotId, sourceToken: selected.token, fps: current.project.fps,
-        frames, audio: { status: 'not-rendered', reason: '本次仅提供获准的连续画格，不作为有声或原速播放凭证。' } });
+        frames, audio: audio ?? { status: 'not-rendered', reason: '本次仅提供获准的连续画格，不作为有声或原速播放凭证。' } });
     }
     if (!workbench) return observed;
     const png = await options.frameObservation?.readSavedStill?.(command.jobId);
