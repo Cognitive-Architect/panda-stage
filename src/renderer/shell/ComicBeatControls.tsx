@@ -2,9 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
-import type { ComicPerfCue } from '../../domain/models/comicPerfCue';
+import { ComicListenerTrialAuthorizationSchema, type ComicListenerTrialAuthorization, type ComicPerfCue } from '../../domain/models/comicPerfCue';
 import { canMuteComicEffect, comicInnerVoiceClip } from '../../domain/services/ComicPerfCueService';
 import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
+import { stagePickEditingScope } from '../../domain/services/StagePickService';
+import { characterTemplateHeadParts } from '../../domain/services/CharacterMotionTemplateService';
+import { resolveLayerCharacter } from '../../domain/selectors/layerCharacterAppearance';
 import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
@@ -12,11 +15,16 @@ type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Candidate = { id: string; version: number; label: string; changed: number };
 
 /** One explicit comic beat, three native rehearsal versions on the same shot clock. */
-export function ComicBeatControls({ shot, characters = [], revision, blocked, dispatch, release }: {
-  shot: Shot; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
+export function ComicBeatControls({ shot, project, characters = [], revision, blocked, dispatch, release }: {
+  shot: Shot; project?: Project; characters?: Project['characters']; revision: number; blocked: boolean; dispatch: (task: (run: Run) => Promise<void>) => void; release: (setId: string) => Promise<void>;
 }) {
+  const [soundSelection, setSoundSelection] = useState('');
   const [reeditId, setReeditId] = useState('');
   const [reactionId, setReaction] = useState('');
+  const [listenLineId, setListenLine] = useState('');
+  const [knowledge, setKnowledge] = useState<NonNullable<ComicPerfCue['listenerGaze']>['knowledge'] | ''>('');
+  const [gaze, setGaze] = useState({ listener: '', target: '', head: '', eye: '', hold: 4, travel: 4 });
+  const [listenReactionId, setListenReaction] = useState('');
   const [effects, setEffects] = useState<string[]>([]);
   const [dialogueId, setDialogue] = useState('');
   const [visualDialogueId, setVisualDialogue] = useState('');
@@ -32,7 +40,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
   const [face, setFace] = useState('');
   const [mouth, setMouth] = useState<'keep' | 'freeze-rest'>('keep');
   const [overlayScope, setOverlayScope] = useState<'eyes' | 'style' | 'spirit'>('spirit');
-  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[] }>();
+  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[]; listenerTrial?: boolean; listenerAuthorization?: ComicListenerTrialAuthorization; soundTrial?: boolean }>();
   const [seen, setSeen] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
   const [partial, setPartial] = useState<string>();
@@ -47,11 +55,35 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
       if (group) void group.release(group.id).catch(() => undefined);
     };
   }, []);
+  const soundScope = project && stagePickEditingScope(project, shot.id);
+  const soundOptions = (shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(id => {
+    const clip = shot.audioClips.find(row => row.id === id && row.role === 'sfx');
+    return clip ? [{ cue, clip, key: cue.id + ':' + clip.id }] : [];
+  }));
+  const selectedSound = soundOptions.find(row => row.key === soundSelection);
+  const actualOccurrence = soundScope?.occurrences[0];
+  const soundScopeReady = soundScope && (!soundScope.sequenceId || soundScope.occurrences.length === 1 &&
+    actualOccurrence?.rate === 1 && !actualOccurrence.reverse && actualOccurrence.sourceInMs === 0 && actualOccurrence.sourceOutMs === shot.durationMs);
   const line = shot.dialogues.find(row => row.id === dialogueId);
   const visualLine = shot.dialogues.find(row => row.id === visualDialogueId);
   const voiceClip = line && comicInnerVoiceClip(shot, line.id);
   const canMuteVoice = !!voiceClip && !voiceClip.muted && voiceClip.volume > 0;
   const availableEffects = shot.audioClips.filter(clip => !clip.muted && clip.volume > 0 && canMuteComicEffect(shot, clip.id));
+  const listenLine = shot.dialogues.find(row => row.id === listenLineId);
+  const listenerChoices = shot.timelineEvents.filter(row => (row.type === 'character-action' || row.type === 'expression' && row.comicCue?.cue.dialogueId === listenLineId) && listenLine?.speakerLayerId &&
+    listenLine.speakerLayerId !== row.layerId && shot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
+  const listenerReaction = listenerChoices.find(row => row.id === listenReactionId);
+  const gazeActors = project ? shot.layers.flatMap(layer => {
+    const actor = resolveLayerCharacter(project, layer);
+    if (layer.locked || layer.id === listenLine?.speakerLayerId || actor?.mode !== 'adaptive-parts') return [];
+    const heads = characterTemplateHeadParts(actor, layer);
+    return heads.length ? [{ layer, actor, heads }] : [];
+  }) : [];
+  const gazeActor = gazeActors.find(row => row.layer.id === gaze.listener);
+  const gazeTargets = shot.layers.filter(layer => layer.id !== shot.backgroundLayerId &&
+    (layer.source.kind === 'asset' || layer.source.kind === 'animation'));
+  const knowledgeLabels = { saw: '已看见', heard: '已听见', misread: '误解', pretends: '假装知道', unaware: '尚不知情' } as const;
+  const trialModeReady = !!listenLine && !!knowledge && (!!listenerReaction || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
   const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
   const soundIds = effects.filter(id => availableEffects.some(clip => clip.id === id));
   const visualReady = !visual || !!visualLine && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
@@ -163,8 +195,91 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
       })}>{reeditId ? '比较新触发与原版' : performanceMode ? '同场试播三种演法' : (hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
+      {project && <details><summary>指定音效响点三版</summary>
+        <label>已绑定的动作音效<select value={soundSelection} onChange={event => setSoundSelection(event.target.value)}>
+          <option value="">选择明确的已授权音效</option>{soundOptions.map(({ cue, clip, key }) => <option key={key} value={key}>{cue.name} · {clip.name} · {clip.syncPointSourceMs === undefined ? '缺片内响点' : clip.syncPointSourceMs + 'ms'}{cue.lockedAudioClipIds?.includes(clip.id) ? ' · 锁定' : ''}</option>)}
+        </select></label>
+        {!soundScopeReady && <p>当前出场与演法不唯一、变速或片段裁切，不能试演。</p>}
+        <p>同画面、同原声底：提前三帧、正拍、仅静音所选音效。原版另供参照，不在此采纳。</p>
+        <Button disabled={blocked || !selectedSound || !soundScopeReady || selectedSound.clip.syncPointSourceMs === undefined || !!selectedSound.cue.lockedAudioClipIds?.includes(selectedSound.clip.id)}
+          onClick={() => dispatch(async run => {
+            if (!selectedSound || !soundScopeReady || !soundScope) return;
+            const source = { cueId: selectedSound.cue.id, clipId: selectedSound.clip.id, takeId: soundScope.takeId,
+              ...(actualOccurrence && { sequenceId: actualOccurrence.sequenceId, occurrenceId: actualOccurrence.occurrenceId }) };
+            const variants = [{ mode: 'early-three', label: '提前三帧' }, { mode: 'on-beat', label: '正拍' }, { mode: 'mute', label: '仅该音效静音' }] as const;
+            const data = await run({ kind: 'start', goal: '同画面指定音效响点试听', shotIds: [shot.id], expectedRevision: revision,
+              variants: variants.map(({ mode, label }) => ({ label, operations: [{ name: 'shot.comic-cue' as const, shotId: shot.id,
+                input: { soundTrial: { ...source, mode } } }] })) });
+            const id = String(data.setId);
+            if (!life.current) { await release(id); return; }
+            owned.current = { id, release };
+            setGroup({ id, revision, candidates: data.candidates as Candidate[], soundTrial: true });
+            setSeen([]); setNotice(''); setPartial(undefined);
+          })}>试听三个响点方案</Button>
+      </details>}
+      <details><summary>听者反应三版</summary>
+        <label>触发对白原声<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setListenReaction(''); setKnowledge(''); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
+          <option value="">选择对白</option>{shot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
+            <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
+        <label>作者知情标记<select value={knowledge} onChange={event => setKnowledge(event.target.value as typeof knowledge)}>
+          <option value="">明确听者知情状态</option>{Object.entries(knowledgeLabels).map(([value, label]) =>
+            <option key={value} value={value}>{label}</option>)}</select></label>
+        <label>独立听者动作<select value={listenReactionId} onChange={event => {
+          setListenReaction(event.target.value); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' }));
+        }}>
+          <option value="">选择对白首帧已编排的独立反应</option>{listenerChoices.map(row => <option key={row.id} value={row.id}>
+            {shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.type === 'character-action' ? row.name || '动作' : '表情'} · {row.startMs}–{row.endMs} ms</option>)}</select></label>
+        {project && gazeActors.length > 0 && <details><summary>独立眼神 / 停顿</summary>
+          <label>听者<select value={gaze.listener} onChange={event => {
+            setListenReaction(''); setGaze(previous => ({ ...previous, listener: event.target.value, target: '', head: '', eye: '' }));
+          }}><option value="">选择分件角色</option>{gazeActors.map(row => <option key={row.layer.id} value={row.layer.id}>{row.layer.name}</option>)}</select></label>
+          {gazeActor && <>
+            <label>目光目标<select value={gaze.target} onChange={event => setGaze(previous => ({ ...previous, target: event.target.value }))}>
+              <option value="">选择实际道具</option>{gazeTargets.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+            <label>头部参考<select value={gaze.head} onChange={event => setGaze(previous => ({ ...previous, head: event.target.value, eye: '' }))}>
+              <option value="">选择头部</option>{gazeActor.heads.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+            <label>独立眼睛<select value={gaze.eye} onChange={event => setGaze(previous => ({ ...previous, eye: event.target.value }))}>
+              <option value="">选择可编辑通道</option><option value="head-only">无独立瞳孔 · 偏头</option>
+              {gazeActor.actor.parts.filter(part => part.visible && part.partId !== gaze.head &&
+                part.partId !== gazeActor.actor.faceBinding?.targetPartId && !gazeActor.actor.faceBinding?.replacePartIds.includes(part.partId))
+                .map(part => <option key={part.partId} value={part.partId}>{part.displayName || '普通部件'}</option>)}</select></label>
+            <label>持续帧数<input type="number" min={1} max={120} value={gaze.hold} onChange={event => setGaze(previous => ({ ...previous, hold: Number(event.target.value) }))} /></label>
+            <label>移动幅度（像素）<input type="number" min={1} max={200} value={gaze.travel} onChange={event => setGaze(previous => ({ ...previous, travel: Number(event.target.value) }))} /></label>
+          </>}
+        </details>}
+        <p>{listenerReaction ? '原编排、晚两帧、略去所选反应。' : '保留原版、立即看向目标、停顿两帧再看。'} 只调整指定通道；不猜剧情。</p>
+        <Button disabled={blocked || !trialModeReady} onClick={() => dispatch(async run => {
+          if (!listenLine || !knowledge) return;
+          const inputs: ComicPerfCue[] = listenerReaction ? (['delay-two', 'omit'] as const).map(mode => ({
+            listenerReaction: { dialogueId: listenLine.id, listenerLayerId: listenerReaction.layerId, eventId: listenerReaction.id, knowledge, mode },
+          })) : (['immediate', 'pause-two'] as const).map(mode => ({ listenerGaze: {
+            dialogueId: listenLine.id, listenerLayerId: gaze.listener, targetLayerId: gaze.target, originPartId: gaze.head,
+            ...(gaze.eye !== 'head-only' && { eyePartId: gaze.eye }), knowledge, holdFrames: gaze.hold, travel: gaze.travel, mode,
+          } }));
+          const data = await run({ kind: 'start', goal: '比较明确听者反应节奏 · 作者标记：' + knowledgeLabels[knowledge], shotIds: [shot.id], expectedRevision: revision,
+            variants: inputs.map((input, index) => ({ label: String(index + 1), operations: [
+              { name: 'shot.comic-cue' as const, shotId: shot.id, input },
+            ] })) });
+          const id = String(data.setId);
+          if (!life.current) { await release(id); return; }
+          const candidates = [...data.candidates as Candidate[]];
+          // Blind comparison presentation only; native IDs retain ownership.
+          for (let index = candidates.length - 1; index > 0; index--) {
+            const other = Math.floor(Math.random() * (index + 1));
+            [candidates[index], candidates[other]] = [candidates[other]!, candidates[index]!];
+          }
+          owned.current = { id, release };
+          const authorization = ComicListenerTrialAuthorizationSchema.safeParse(data.comicListenerTrial);
+          setGroup({ id, revision, candidates: candidates.map((candidate, index) => ({ ...candidate, label: `方案 ${index + 1}` })),
+            listenerTrial: true, ...(authorization.success && { listenerAuthorization: authorization.data }) });
+          setSeen([]); setNotice(''); setPartial(undefined);
+        })}>匿名比较三版</Button>
+      </details>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
+      {group.listenerTrial && <p data-testid="comic-listener-authorization">作者知情：{group.listenerAuthorization?.selection.knowledge
+        ? knowledgeLabels[group.listenerAuthorization.selection.knowledge] : '未标记（旧试演）'}</p>}
+      {group.soundTrial && <p>请先关闭当前试听窗口，再切换方案或结束试演。</p>}
       {group.candidates.map(candidate => <div key={candidate.id}>
         <span>{candidate.label}</span>
         <Button variant="secondary" disabled={blocked || revision !== group.revision} onClick={() => dispatch(async run => {
@@ -173,8 +288,14 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
           setPartial(undefined);
           if (result.status === 'previewed') setSeen(previous => [...previous, candidate.id]);
         })}>原速带声回看</Button>
-        {candidate.changed > 0 && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
+        {!group.soundTrial && (candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
           onClick={() => dispatch(async run => {
+            if (group.listenerTrial && candidate.changed === 0) {
+              await run({ kind: 'release', setId: group.id });
+              if (owned.current?.id === group.id) owned.current = undefined;
+              if (life.current) { setNotice('保留原版。'); setGroup(undefined); }
+              return;
+            }
             const result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
               ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
             if (result.status === 'confirmed') {

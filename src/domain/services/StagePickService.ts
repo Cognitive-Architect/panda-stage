@@ -244,6 +244,31 @@ export function listShotOccurrences(project: Project, shotId: string): StagePick
   }
 }
 
+/**
+ * Scope represented by the ordinary editing canvas. Multiple appearances
+ * sharing its active Take remain ambiguous, not independently editable.
+ * The key changes when the active sequence, Take or represented source ranges
+ * change; unrelated clips or their output order do not invalidate selection.
+ */
+export function stagePickEditingScope(project: Project, shotId: string) {
+  const takeId = stagePickTakeId(project, shotId) ?? null;
+  const occurrences = listShotOccurrences(project, shotId).filter(row => (row.takeId ?? null) === takeId);
+  const sequenceId = project.activeEditorialSequenceId ?? null;
+  const key = JSON.stringify([sequenceId, takeId, occurrences.map(row =>
+    [row.occurrenceId, row.sourceInMs, row.sourceOutMs, row.rate, row.reverse]).sort()]);
+  return { takeId, sequenceId, occurrences, key };
+}
+
+/** Source canvas selection never resolves one appearance of a repeated Take.
+ * A unique appearance additionally needs the current source frame in range. */
+export function stagePickSelectionLocation(project: Project, shotId: string, timeMs: number) {
+  const scope = stagePickEditingScope(project, shotId);
+  const occurrence = scope.occurrences.length === 1 ? scope.occurrences[0] : undefined;
+  const represented = occurrence && timeMs >= occurrence.sourceInMs && timeMs < occurrence.sourceOutMs ? occurrence : undefined;
+  return { ...scope, represented, occurrenceStatus: represented ? 'unique' as const :
+    scope.occurrences.length > 1 ? 'ambiguous' as const : 'source-only' as const };
+}
+
 /** Return the single unambiguous active occurrence of `shotId`, or undefined when none or multiple exist. */
 export function uniqueActiveOccurrence(project: Project, shotId: string): StagePickOccurrence | undefined {
   const matches = listShotOccurrences(project, shotId);

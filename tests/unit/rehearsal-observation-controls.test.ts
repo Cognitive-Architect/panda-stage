@@ -50,6 +50,12 @@ it('watches the current beat with neighboring shots at project time, leaving the
       candidateIds: [setId, candidateId], continuous: { projectTimeline: true, startFrame: 2428,
         endFrame: 2547, priorityFrames: [2461], previewInitialPlayback: true },
     }));
+    const target = [...host.querySelectorAll('button')].find(row => row.textContent === '先看当前拍附近')!;
+    await act(async () => target.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { projectTimeline: true, startFrame: 2428, endFrame: 2547,
+        priorityFrames: [2461], previewInitialPlayback: 'target' },
+    }));
     const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
     expect([start?.value, end?.value]).toEqual(['11', '29']);
   } finally {
@@ -372,6 +378,46 @@ it('records one candidate and only borrows after refreshing proof for the same r
   }
 });
 
+it('revokes a target-local opening when the selected beat changes without cancelling the full context', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [89],
+    priorityFramesReady: true, prefixPlaybackFrames: [83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94],
+    candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 12, totalFrames: 120, missing: [] },
+      { id: candidateId, version: 1, label: '候选 A', completedFrames: 12, totalFrames: 120, missing: [] }] } }));
+  const render = async (currentFrame: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
+    setId, shotId, revision: 4, session, candidates: [{ id: candidateId, version: 1, label: '候选 A' }],
+    currentFrame, frameCount: 120, projectWindow: { first: 0, after: 120, total: 120, fps: 24 },
+    output: { width: 640, height: 360 }, submit,
+  })));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  try {
+    await render(89);
+    await act(async () => button('先看当前拍附近')!.click());
+    let late!: (value: unknown) => void;
+    preload.invoke.mockImplementationOnce(() => new Promise(resolve => { late = resolve; }));
+    preload.invoke.mockResolvedValue({ ok: true, data: {} });
+    await act(async () => button('播放目标附近')!.click());
+    const open = vi.mocked(preload.invoke).mock.calls.at(-1)![1];
+    expect(open).toMatchObject({ operation: 'open-target-preview' });
+    await render(95);
+    expect(button('播放目标附近')).toBeUndefined();
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL,
+      { operation: 'invalidate-target-preview', jobId: open.jobId, session, expectedRevision: 4 });
+    await act(async () => late({ ok: true, data: { opened: true } }));
+    expect(button('播放目标附近')).toBeUndefined();
+    await render(89);
+    expect(button('播放目标附近')).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());host.remove();vi.unstubAllGlobals();
+  }
+});
+
 it('opens the playable prefix and scoped priority stills without advertising complete playback', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', preload.api);
@@ -413,8 +459,24 @@ it('opens the playable prefix and scoped priority stills without advertising com
     expect([...host.querySelectorAll('img')].map(img => [img.alt, img.src])).toEqual([
       ['原版 · F20', 'data:image/png;base64,aGVsbG8='], ['候选 A · F20', 'data:image/png;base64,aGVsbG8='],
     ]);
+    const roi = host.querySelector('[data-observation-job]')!;
+    expect(roi.getAttribute('data-observation-job')).toBe(action.jobId);
+    expect(roi.getAttribute('data-observation-frame')).toBe('20');
+    expect(roi.getAttribute('data-observation-viewport-opportunity')).toBe('unknown');
+    expect([...roi.querySelectorAll('[data-observation-lane]')].map(row => [
+      row.getAttribute('data-observation-lane'), row.getAttribute('data-observation-version'), row.getAttribute('data-observation-decode'),
+    ])).toEqual([[setId, '1', 'unknown'], [candidateId, '1', 'unknown']]);
     expect(host.textContent).toContain('客户端呈现未证实');
     expect(host.textContent).not.toContain('视口相交并经过绘制机会');
+    await act(async () => button('收起优先画格').click());
+    preload.invoke.mockResolvedValueOnce({ ok: true, data: { jobId: action.jobId, frameIndex: 20, rows: [
+      { id: setId, version: 1, width: 320, height: 240, label: '原版', pngBase64: 'aGVsbG8=' },
+    ], missingRows: [{ id: candidateId, version: 1, label: '候选 A', reason: 'missing' }] } });
+    await act(async () => button('查看 F20 对照').click());
+    expect([...host.querySelectorAll('img')].map(img => img.alt)).toEqual(['原版 · F20']);
+    expect(host.textContent).toContain('缺失画格 · F20');
+    expect(host.querySelector('[data-observation-lane="' + candidateId + '"]')?.getAttribute('data-observation-availability')).toBe('missing');
+    expect(host.querySelector('[data-observation-job]')?.getAttribute('data-observation-viewport-opportunity')).toBe('unknown');
     await act(async () => button('收起优先画格').click());
     expect(host.querySelector('img')).toBeNull();
     // A late read from the earlier drag must not replace the latest selection.
@@ -1046,7 +1108,7 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     const btn3 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 3 秒')!;
     await act(async () => btn3.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 72, endFrame: 143, priorityFrames: [96], previewInitialPlayback: true },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 72, endFrame: 143, priorityFrames: [96, 95, 97], previewInitialPlayback: true },
     }));
     const usableBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '查看可用片段 F72–F119')!;
     expect(host.textContent).toContain('F120–F125 过渡叠加了视频源');
@@ -1057,11 +1119,28 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     }));
     // Retrying the recommended usable segment keeps the transition location & reason hint visible.
     expect(host.textContent).toContain('原选段暂不支持：F120–F125 过渡叠加了视频源');
+    const local = [...details.querySelectorAll('button')].find(b => b.textContent === '先看目标附近')!;
+    await act(async () => local.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96, 95, 97], previewInitialPlayback: 'target' },
+    }));
     const btn5 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 5 秒')!;
     await act(async () => btn5.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96], previewInitialPlayback: true },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96, 95, 97], previewInitialPlayback: true },
     }));
+    const target = [...details.querySelectorAll('label')].find(label => label.textContent?.startsWith('目标序列帧'))!.querySelector('input')!;
+    const updateTarget = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      updateTarget.call(target, '110'); target.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => btn5.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: expect.objectContaining({ priorityFrames: [110, 109, 111], editorialOccurrenceId: secondOcc }),
+    }));
+    await act(async () => {
+      updateTarget.call(target, '96'); target.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     const manual = [...details.querySelectorAll('button')].find(b => b.textContent === '跨切连续对照')!;
     await act(async () => manual.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -1091,7 +1170,7 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     expect(tailBtn).toBeDefined();
     await act(async () => tailBtn.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
-      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 99, priorityFrames: [96], previewInitialPlayback: true },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 0, endFrame: 99, priorityFrames: [96, 95, 97], previewInitialPlayback: true },
     }));
   } finally {
     await act(async () => root.unmount());
@@ -1317,23 +1396,34 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
   const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);
-  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID(), adjacentId = crypto.randomUUID();
   const hand = crypto.randomUUID(), prop = crypto.randomUUID();
   const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
   const locate = vi.fn();
-  const audit = { shotId, requested: { startFrame: 10, endFrame: 28 }, retainedFrames: [{ startFrame: 10, endFrame: 28 }],
-    outsideSelection: [], missingFrames: [], geometryLayerIds: [hand, prop], geometryIncomplete: false,
+  const read = vi.fn(async (request: { jobId: string; frameIndex: number }) => ({ ok: true as const, data: {
+    jobId: request.jobId, frameIndex: request.frameIndex,
+    rows: [{ id: setId, version: 1, label: '原版', width: 320, height: 240, pngBase64: 'AA==' }],
+    missingRows: [{ id: candidateId, version: 3, label: '候选', reason: 'missing' }],
+  } }));
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsalObservationControl: read } });
+  const audit = { shotId, requested: { startFrame: 10, endFrame: 28 }, retainedFrames: [{ startFrame: 11, endFrame: 28 }],
+    outsideSelection: [], missingFrames: [{ startFrame: 10, endFrame: 10 }], geometryLayerIds: [hand, prop], geometryIncomplete: false,
     supportUnchecked: [], pictureReview: 'not-inspected', soundReview: 'not-captured', soundClock: 'not-requested',
     findings: [], omittedFindings: 0, authoredNotes: [] };
   const submit = vi.fn(async (action: Parameters<Parameters<typeof RehearsalObservationControls>[0]['submit']>[0]) => {
     const requested = action.kind === 'observe' ? action.continuous?.audit : undefined;
-    return { ok: true as const, data: { revision: 4, status: 'completed', playbackAvailable: true,
+    if (action.kind === 'observe' && action.shotId === adjacentId) return { ok: true as const, data: {
+      revision: 4, status: 'completed', playbackAvailable: true, priorityFrames: [10],
+      candidates: [{ id: setId, version: 1, label: '前镜原版', completedFrames: 12, totalFrames: 12, missing: [] }],
+    } };
+    return { ok: true as const, data: { revision: 4, status: 'completed', playbackAvailable: true, priorityFrames: [10],
       candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 19, totalFrames: 19, missing: [], audit },
         { id: candidateId, version: 3, label: '候选', completedFrames: 19, totalFrames: 19, missing: [], audit: { ...audit,
           performanceReview: {
             eye: { input: requested?.eyeOcclusion, firstFrame: 10, lastFrame: 28, status: 'occluded', evidence: 'geometric-suspicion',
               checkDigest: 'a'.repeat(64), suspiciousRanges: [{ firstFrame: 11, lastFrame: 11, peakFrame: 11, peakTimeMs: 458, peakOverlapRatio: 0.5 }],
-              peak: { frame: 11, timeMs: 458, overlapRatio: 0.5, adjacentFrames: [10, 12] }, ignoredFrames: [10],
+              peak: { frame: 11, timeMs: 458, overlapRatio: 0.5, adjacentFrames: [10, 12] },
+              peakPictureFrames: [{ frame: 11, timeMs: 458 }, { frame: 10, timeMs: 417 }, { frame: 12, timeMs: 500 }], ignoredFrames: [10],
               checkedRanges: [{ firstFrame: 10, lastFrame: 27 }], unverifiedRanges: [{ firstFrame: 28, lastFrame: 28, reason: '复杂素材' }] },
             grip: { input: requested?.gripSlip, referenceVersion: 1, status: 'slip-detected', evidence: 'stage-world-grip-offset',
               checkDigest: 'b'.repeat(64), peak: { frame: 12, timeMs: 500, addedSlipPx: 20 }, peakNeighborFrames: [11, 12],
@@ -1342,7 +1432,8 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
   });
   try {
     await act(async () => root.render(createElement(RehearsalObservationControls, { setId, shotId, revision: 4, session,
-      candidates: [{ id: candidateId, version: 3, label: '候选' }], currentFrame: 10, frameCount: 60, output: { width: 320, height: 240 },
+      candidates: [{ id: candidateId, version: 3, label: '候选' }], currentFrame: 10, frameCount: 60, output: { width: 320, height: 240 }, stageSize: { width: 640, height: 480 },
+      adjacentShots: { previous: { id: adjacentId, label: '前镜', frameCount: 60 } },
       auditLayers: [{ id: hand, label: '手' }, { id: prop, label: '袋' }], submit, jumpToAudit: locate })));
     const labelControl = <T extends HTMLInputElement | HTMLSelectElement>(text: string, selector: string): T =>
       [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith(text))!.querySelector(selector)!;
@@ -1372,8 +1463,43 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
     expect(host.textContent).toContain('未查 F28–F28：复杂素材');
     const press = async (text: string) => act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === text)!.click());
     await press('定位遮挡峰帧'); await press('回原版同帧'); await press('定位握持峰帧'); await press('回参考版同帧');
+    expect([...host.querySelectorAll('button')].some(row => row.textContent === '选择 F10 留档对照')).toBe(false);
+    expect(host.textContent).toContain('无可读取的对照画格');
+    await press('定位 F12 邻帧');
+    expect(host.textContent).toContain('像素是否挡眼仍未知');
+    await press('选择 F12 留档对照');
+    await press('查看 F12 对照');
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ operation: 'read-priority', frameIndex: 12, expectedRevision: 4 }));
+    expect(host.querySelector('img[alt="原版 · F12"]')).not.toBeNull();
+    expect(host.querySelector('img[alt="候选 · F12"]')).toBeNull();
+    const image = host.querySelector<HTMLImageElement>('img[alt="原版 · F12"]')!;
+    Object.defineProperties(image, { naturalWidth: { value: 320 }, naturalHeight: { value: 240 } });
+    vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, left: 0, top: 0, width: 320, height: 240,
+      right: 320, bottom: 240, toJSON: () => ({}) });
+    await act(async () => image.dispatchEvent(new Event('load', { bubbles: true })));
+    await press('在 原版 图上标注眼框');
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 10, clientY: 20 })));
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 60 })));
+    expect(labelControl<HTMLInputElement>('眼框舞台', 'input').value).toBe('20,40,60,80');
+    expect(submit).toHaveBeenCalledTimes(1);
+    await press('在 原版 图上标注手框');
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 10, clientY: 20 })));
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 60 })));
+    expect(labelControl<HTMLInputElement>('眼框舞台', 'input').value).toBe('20,40,60,80');
+    await press('返回优先画格');
+    expect(host.querySelector('img')).toBeNull();
+    expect([...host.querySelectorAll('button')].some(row => row.textContent === '返回优先画格')).toBe(false);
+    await press('取帧并查疑点');
+    expect(submit.mock.calls.at(-1)?.[0]).toMatchObject({ continuous: { audit: {
+      eyeOcclusion: { regionKind: 'hand', eyeRegion: { x: 20, y: 40, width: 60, height: 80 } },
+    } } });
+    await press('查看前镜原版');
+    expect(submit.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'observe', shotId: adjacentId });
+    expect(host.querySelector('img')).toBeNull();
+    expect([...host.querySelectorAll('button')].some(row => row.textContent?.includes('图上标注眼框'))).toBe(false);
+    expect(labelControl<HTMLInputElement>('眼框舞台', 'input').value).toBe('20,40,60,80');
     expect(locate.mock.calls.map(call => [call[1].timeMs, call[3], call[4]])).toEqual([
-      [458, candidateId, 3], [458, setId, 1], [500, candidateId, 3], [500, setId, 1],
+      [458, candidateId, 3], [458, setId, 1], [500, candidateId, 3], [500, setId, 1], [500, candidateId, 3],
     ]);
   } finally {
     await act(async () => root.unmount());
@@ -1444,6 +1570,134 @@ it('asks Main for the native silhouette window by exact Parts and shows the miss
     expect(host.textContent).toContain('F114 · 2.00 px');
     expect(host.textContent).toContain('部件可见贡献未知');
     expect(host.textContent).toContain('未知帧不桥接');
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('does not offer a fresh read of an old target or obsolete comparison lanes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const sequenceId = crypto.randomUUID(), occurrenceId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockImplementation(async action => ({
+    ok: true, data: { revision: 4, status: 'completed', playbackAvailable: false,
+      priorityFrames: action.continuous?.priorityFrames, priorityFramesReady: true,
+      candidates: action.candidateIds.map(id => ({ id, label: id === setId ? '原版' : '候选 A', version: 1,
+        completedFrames: 120, totalFrames: 120, missing: [] })) },
+  }));
+  const click = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  try {
+    await act(async () => root.render(createElement(RehearsalObservationControls, {
+      setId, shotId, revision: 4, session, candidates: [{ id: candidateId, label: '候选 A', version: 1 }],
+      currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, submit,
+      editorialObservation: { id: sequenceId, label: '出镜', frameCount: 120, fps: 24,
+        reviewOccurrences: [{ id: occurrenceId, label: '第二次出镜', first: 72, last: 119 }] },
+    })));
+    const target = [...host.querySelectorAll('label')].find(label => label.textContent?.startsWith('目标序列帧'))!.querySelector('input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    const setTarget = (value: string) => act(async () => { setter.call(target, value); target.dispatchEvent(new Event('input', { bubbles: true })); });
+    await setTarget('89');
+    await act(async () => click('连看 5 秒')!.click());
+    expect(click('查看 F89 对照')).toBeDefined();
+    preload.invoke.mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '旧目标读失败' });
+    await act(async () => click('查看 F89 对照')!.click());
+    expect(host.textContent).toContain('旧目标读失败');
+    await setTarget('100');
+    expect(click('查看 F89 对照')).toBeUndefined();
+    expect(host.textContent).not.toContain('旧目标读失败');
+    await setTarget('89');
+    expect(host.textContent).not.toContain('旧目标读失败');
+    expect(click('查看 F89 对照')).toBeDefined();
+    const candidate = [...host.querySelectorAll('label')].find(label => label.textContent === '候选 A' && label.querySelector('input[type=checkbox]'))!.querySelector('input')!;
+    await act(async () => candidate.click());
+    expect(click('查看 F89 对照')).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it('pins a direct editorial hand or eye marker to its clicked lane, frame and current observation job', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const [setId, shotId, a, b, actor, prop, sequence, occurrence] = Array.from({ length: 8 }, () => crypto.randomUUID()) as string[];
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  let bVersion = 7;
+  const lanes = () => [{ id: setId!, label: '原版', version: 1 }, { id: a!, label: '候选 A', version: 3 }, { id: b!, label: '候选 B', version: bVersion }];
+  const submit = vi.fn<Parameters<typeof RehearsalObservationControls>[0]['submit']>().mockImplementation(async action => ({
+    ok: true, data: { jobId: action.jobId, revision: 4, status: 'completed', playbackAvailable: false,
+      priorityFrames: action.continuous?.priorityFrames, priorityFramesReady: true,
+      candidates: lanes().filter(row => action.candidateIds.includes(row.id)).map(row => ({ ...row, completedFrames: 120, totalFrames: 120, missing: [] })) },
+  }));
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsalObservationControl: vi.fn(async (request: { jobId: string; frameIndex: number }) => ({
+    ok: true, data: { jobId: request.jobId, frameIndex: request.frameIndex,
+      rows: lanes().map(row => ({ ...row, width: 320, height: 240, pngBase64: 'AA==' })) },
+  })) } });
+  const render = () => act(async () => root.render(createElement(RehearsalObservationControls, {
+    setId: setId!, shotId: shotId!, revision: 4, session, candidates: lanes().slice(1),
+    currentFrame: 20, frameCount: 72, output: { width: 320, height: 240 }, stageSize: { width: 640, height: 480 },
+    editorialObservation: { id: sequence!, label: '作品', frameCount: 120, fps: 24,
+      reviewOccurrences: [{ id: occurrence!, label: '第二次出镜', first: 72, last: 119 }] },
+    auditLayers: [{ id: actor!, label: '角色' }, { id: prop!, label: '道具' }], submit,
+  })));
+  const button = (text: string) => [...host.querySelectorAll('button')].find(row => row.textContent === text)!;
+  const press = (text: string) => act(async () => button(text).click());
+  const control = (text: string, selector: string) => [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(text))!.querySelector(selector)!;
+  const select = (text: string, value: string) => act(async () => {
+    const node = control(text, 'select') as HTMLSelectElement;
+    node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const fill = (text: string, value: string) => act(async () => {
+    const node = control(text, 'input') as HTMLInputElement;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  async function mark(lane: string, kind: '手' | '眼') {
+    await press('查看 F89 对照');
+    const image = host.querySelector<HTMLImageElement>('img[alt="' + lane + ' · F89"]')!;
+    Object.defineProperties(image, { naturalWidth: { value: 320 }, naturalHeight: { value: 240 } });
+    vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, left: 0, top: 0, width: 320, height: 240,
+      right: 320, bottom: 240, toJSON: () => ({}) });
+    await act(async () => image.dispatchEvent(new Event('load', { bubbles: true })));
+    await press('在 ' + lane + ' 图上标注' + kind + '框');
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 10, clientY: 20 })));
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 60 })));
+  }
+  try {
+    await render();
+    await fill('目标序列帧', '89');
+    await select('遮挡物', prop!); await select('眼部角色', actor!);
+    await press('连看 5 秒');
+    await mark('候选 B', '手');
+    const check = '查所选出镜眼框与真实画格';
+    expect(button(check).disabled).toBe(false);
+    await press(check);
+    const action = submit.mock.calls.at(-1)![0];
+    expect(DesktopAutomationCommandSchema.safeParse({ name: 'rehearsal', session, action }).success).toBe(true);
+    expect(action).toMatchObject({ candidateVersions: lanes().map(({ id, version }) => ({ id, version })),
+      continuous: { priorityFrames: [89], audit: { eyeOcclusion: { regionKind: 'hand' },
+        pictureComparison: { referenceId: setId, candidateId: b, region: { x: 10, y: 20, width: 30, height: 40 } } } } });
+    expect(button(check).disabled).toBe(true); // new job, same frame
+    await mark('候选 B', '眼');
+    expect(button(check).disabled).toBe(false);
+    bVersion++;
+    await render();
+    expect(button(check).disabled).toBe(true);
+    bVersion--;
+    await render();
+    expect(button(check).disabled).toBe(true); // A→B→A does not resurrect
+    await press('连看 5 秒'); await mark('原版', '眼');
+    expect(button(check).disabled).toBe(true); // original is not candidate A
+    await select('与原版逐帧比像素', a!);
+    expect(button(check).disabled).toBe(false);
+    await fill('目标序列帧', '90'); await fill('目标序列帧', '89');
+    expect(button(check).disabled).toBe(true);
+    await fill('眼框舞台', '20,40,60,82'); // manually enter an explicit shared ROI
+    expect(button(check).disabled).toBe(false);
   } finally {
     await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }

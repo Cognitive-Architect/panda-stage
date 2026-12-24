@@ -1,13 +1,20 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRehearsalDraftStore } from '../../src/main/ipc/desktop-automation-rehearsal-drafts';
+import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { describe, expect, it } from 'vitest';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
 import { bindEffectCue } from '../../src/domain/services/EffectCueService';
-import { ProjectSchema } from '../../src/domain';
+import { ProjectSchema, type Project } from '../../src/domain';
 import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import {
   applyShotTakeComposition,
   planOccurrenceTakeComposition,
+  planOccurrenceKeyRework,
   planShotTakeComposition,
 } from '../../src/domain/services/ShotTakeComposeService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
@@ -358,4 +365,199 @@ it.each([true, false])('uses the actual pause source when base timing is explici
   expect(shot.audioClips.find(c => c.id === line.audioClipId)?.startMs).toBe(start);
   expect(plan.sources.pauses.takeId).toBe(explicit ? f.takeAId : f.takeCId);
   expect(plan.sources.voice.takeId).toBe(f.takeCId);
+});
+
+it('rebuilds an old permitted second appearance key on the latest take, preserving independent hand edits', async () => {
+  const f = buildShot9ThreeTakesFixture();
+  const sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), middle = crypto.randomUUID(), last = crypto.randomUUID();
+  const property = 'transform.offsetX' as const;
+  const track = { target: { kind: 'layer' as const, layerId: IDS.layerAsset }, property,
+    keys: [0, 500, 708, 1000, 2000].map(timeMs => ({ timeMs, value: 440, interpolationToNext: 'linear' as const })) };
+  const live = ProjectSchema.parse({ ...f.project, shotTakes: [], shots: [
+    { ...f.project.shots[0]!, layers: f.project.shots[0]!.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [track] } } : layer) },
+    { ...f.project.shots[0]!, id: crypto.randomUUID(), name: '17' },
+  ] });
+  const shotId = live.shots[0]!.id;
+  const scoped = ProjectSchema.parse({ ...live, activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '16→17→16', occurrences: [
+    { id: first, shotId, sourceInMs: 0, sourceOutMs: 2000 },
+    { id: middle, shotId: live.shots[1]!.id, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
+    { id: last, shotId, sourceInMs: 0, sourceOutMs: 2000 },
+  ] }] });
+  const request = { projectId: scoped.id, sequenceId, occurrenceId: last, shotId, layerId: IDS.layerAsset, property, keyTimeMs: 708, startMs: 500, endMs: 1001, value: 460 };
+  // Reject old or newly introduced incoming overlap, and outgoing overlap too.
+  const incoming = ProjectSchema.parse({ ...scoped, editorialSequences: scoped.editorialSequences!.map(sequence => ({
+    ...sequence, occurrences: sequence.occurrences.map(occurrence => occurrence.id === last ? {
+      ...occurrence, transitionIn: { kind: 'dissolve', durationMs: 900 },
+    } : occurrence),
+  })) });
+  expect(planOccurrenceKeyRework(incoming, incoming, request)).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, incoming, request)).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(incoming, scoped, request)).toMatchObject({ status: 'conflict' });
+  const outgoing = ProjectSchema.parse({ ...scoped, editorialSequences: scoped.editorialSequences!.map(sequence => ({
+    ...sequence, occurrences: sequence.occurrences.map(occurrence => occurrence.id === first ? {
+      ...occurrence, sourceOutMs: 1500,
+    } : occurrence.id === middle ? { ...occurrence, transitionIn: { kind: 'dissolve', durationMs: 900 } } : occurrence),
+  })) });
+  expect(planOccurrenceKeyRework(outgoing, outgoing, { ...request, occurrenceId: first })).toMatchObject({ status: 'conflict' });
+  const edited = ProjectSchema.parse({ ...scoped, shots: scoped.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, timelineEvents: shot.timelineEvents.map(event => event.id === f.exprId ? { ...event, startMs: 1292, endMs: 1292 } : event),
+  }) });
+  const result = planOccurrenceKeyRework(scoped, edited, request);
+  expect(result.status).toBe('ready');
+  if (result.status !== 'ready') throw Error('expected rebase');
+  const spans = editorialClock(result.candidateProject).spans;
+  expect(spans[0]!.shot).toEqual(edited.shots[0]);
+  expect(spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
+  expect(spans[2]!.shot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value).toBe(460);
+  expect(edited.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value).toBe(440);
+  const collision = ProjectSchema.parse({ ...edited, shots: edited.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [{ ...track,
+      keys: track.keys.map(key => key.timeMs === 500 ? { ...key, value: 450 } : key) }] } } : layer),
+  }) });
+  expect(planOccurrenceKeyRework(scoped, collision, request)).toMatchObject({ status: 'conflict' });
+  const verticalTrack = { ...track, property: 'transform.offsetY' as const };
+  const withTracks = (project: Project, tracks: typeof track[] | (typeof track | typeof verticalTrack)[]) => ProjectSchema.parse({
+    ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : { ...shot,
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks } } : layer),
+    }),
+  });
+  const oldMulti = withTracks(scoped, [track, verticalTrack]);
+  const liveX = { ...track, keys: track.keys.map(key => key.timeMs === 2000 ? { ...key, timeMs: 1917, value: 490 } : key) };
+  const liveY = { ...verticalTrack, keys: verticalTrack.keys.map(key => key.timeMs === 708 ? { ...key, value: 470 } : key) };
+  const independent = withTracks(edited, [liveX, liveY]);
+  const rebased = planOccurrenceKeyRework(oldMulti, independent, request);
+  if (rebased.status !== 'ready') throw Error(rebased.reason);
+  const rebasedShot = editorialClock(rebased.candidateProject).spans[2]!.shot;
+  expect(rebasedShot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks).toEqual([
+    { ...liveX, keys: liveX.keys.map(key => key.timeMs === 708 ? { ...key, value: 460 } : key) }, liveY,
+  ]);
+  expect(editorialClock(rebased.candidateProject).spans[0]!.shot).toEqual(independent.shots[0]);
+  const insertedNeighbor = { ...track, keys: [...track.keys, { timeMs: 625, value: 441, interpolationToNext: 'linear' as const }]
+    .sort((a, b) => a.timeMs - b.timeMs) };
+  expect(planOccurrenceKeyRework(oldMulti, withTracks(edited, [insertedNeighbor, liveY]), request)).toMatchObject({ status: 'conflict' });
+  const pinned = crypto.randomUUID(), active = crypto.randomUUID();
+  const scopedPin = ProjectSchema.parse({ ...scoped, shotTakes: [{ shotId, activeId: active,
+    takes: [{ id: active, name: '原版', overrides: [] }, { id: pinned, name: '第二出场', overrides: [] }] }],
+    editorialSequences: scoped.editorialSequences!.map(seq => ({ ...seq, occurrences: seq.occurrences.map(occ =>
+      occ.id === last ? { ...occ, takeId: pinned } : occ) })),
+  });
+  const pinnedLive = ProjectSchema.parse({ ...scopedPin, shotTakes: scopedPin.shotTakes!.map(set => ({
+    ...set, takes: set.takes.map(take => take.id === pinned ? { ...take,
+      overrides: shotTakeOverrides(scoped.shots[0]!, edited.shots[0]!) } : take),
+  })) });
+  const pinnedResult = planOccurrenceKeyRework(scopedPin, pinnedLive, request);
+  if (pinnedResult.status !== 'ready') throw Error(pinnedResult.reason);
+  const pinnedSpans = editorialClock(pinnedResult.candidateProject).spans;
+  expect(pinnedSpans[0]!.shot).toEqual(scoped.shots[0]);
+  expect(pinnedSpans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
+  expect(pinnedResult.candidateProject.shotTakes!.find(set => set.shotId === shotId)?.takes.slice(0, 2)).toEqual(pinnedLive.shotTakes![0]!.takes);
+  const sameKey = ProjectSchema.parse({ ...edited, shots: edited.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, shotMotion: { tracks: [{ ...track,
+      keys: track.keys.map(key => key.timeMs === 708 ? { ...key, value: 470 } : key) }] } } : layer),
+  }) });
+  expect(planOccurrenceKeyRework(scoped, sameKey, request)).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, startMs: 600 })).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 750, endMs: 775 }] })).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 1100, endMs: 1200 }] })).toMatchObject({ status: 'ready' });
+  const folder = await mkdtemp(join(tmpdir(), 'panda-occurrence-rework-'));
+  editorProjectStore.open(folder, scoped);
+  try {
+    let session = { sessionId: crypto.randomUUID(), projectId: scoped.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object, rehearsalDraft?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      rehearsalDraft, sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), (project, actualShotId, range, geometry) => {
+      expect(actualShotId).toBe(shotId);
+      expect(range).toBe('project');
+      expect(geometry?.startTimeMs).toBe(3708);
+      // Read-only preview uses actual selected occurrence with hand editing preserved.
+      expect(editorialClock(project).spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
+      return true;
+    });
+    const currentRevision = () => editorProjectStore.getSnapshot()!.revision;
+    const started = run({ kind: 'occurrence-key-start', input: request, expectedRevision: currentRevision() });
+    if (!started.ok) throw Error(started.message);
+    expect(started.data.status).toBe('occurrence-key-proposed');
+    const setId = started.data.setId;
+    expect(run({ kind: 'occurrence-key-find', expectedRevision: currentRevision(), sequenceId, occurrenceId: last }))
+      .toMatchObject({ ok: true, data: { rows: [{ setId, scope: request }] } });
+    expect(run({ kind: 'occurrence-key-find', expectedRevision: currentRevision(), sequenceId, occurrenceId: first }))
+      .toMatchObject({ ok: true, data: { rows: [] } });
+    // Explicit hand change through the same history owner before proposal review.
+    editorProjectStore.editProject(() => edited, '导演手调');
+    const liveBefore = editorProjectStore.getSnapshot()!.project;
+    const reviewed = run({ kind: 'occurrence-key-review', setId, preview: 'candidate', expectedRevision: currentRevision() });
+    if (!reviewed.ok) throw Error(reviewed.message);
+    expect(reviewed.data).toMatchObject({ status: 'occurrence-key-reviewed', previewed: true });
+    expect(editorProjectStore.getSnapshot()!.project).toBe(liveBefore);
+    const confirmed = run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId,
+      confirm: true, expectedRevision: currentRevision() });
+    expect(confirmed).toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: reviewed.data.candidateTakeId } });
+    const adopted = editorProjectStore.getSnapshot()!.project;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+    expect(editorialClock(reopened).spans[0]!.shot).toEqual(liveBefore.shots[0]);
+    expect(editorialClock(reopened).spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
+    expect(editorialClock(reopened).spans[2]!.shot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value).toBe(460);
+    expect(run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId,
+      confirm: true, expectedRevision: currentRevision() })).toMatchObject(confirmed);
+    expect(editorProjectStore.getSnapshot()!.project).toBe(adopted);
+    expect(run({ kind: 'occurrence-key-accept', setId, candidateTakeId: crypto.randomUUID(),
+      confirm: true, expectedRevision: currentRevision() })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    if (!confirmed.ok) throw Error(confirmed.message);
+    const automatic = RehearsalDraftSchema.parse(confirmed.data.retainedDraft);
+    expect(automatic).toMatchObject({ id: setId, occurrenceKeyArchive: { decision: 'accepted', takeId: reviewed.data.candidateTakeId } });
+    const retained = run({ kind: 'retain', setId, candidateId: setId, expectedRevision: currentRevision() });
+    if (!retained.ok) throw Error(retained.message);
+    const draft = RehearsalDraftSchema.parse(retained.data.retainedDraft);
+    expect(draft.occurrenceKeyArchive).toMatchObject({ decision: 'accepted', takeId: reviewed.data.candidateTakeId,
+      input: request });
+    expect(await createRehearsalDraftStore(folder).retain(scoped.id, folder, draft)).toBe('stored');
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
+    const historicalDecision = run({ kind: 'occurrence-key-review', setId, expectedRevision: currentRevision(), preview: 'candidate' });
+    expect(historicalDecision).toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted',
+      takeId: reviewed.data.candidateTakeId, currentPinMatches: false, currentRevision: currentRevision() } });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
+    expect(run({ kind: 'release', setId })).toMatchObject({ ok: true });
+    editorProjectStore.clear(); editorProjectStore.open(folder, reopened);
+    session = { ...session, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+    const reloaded = await createRehearsalDraftStore(folder).resume(scoped.id, folder, draft.id);
+    const archive = run({ kind: 'resume', draftId: draft.id, expectedRevision: currentRevision() }, reloaded);
+    expect(archive).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', archive: draft.occurrenceKeyArchive } });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(reopened);
+  } finally { editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
+
+  const dependencies = (change: (layers: typeof scoped.shots[number]['layers']) => typeof scoped.shots[number]['layers']) =>
+    ProjectSchema.parse({ ...scoped, shots: scoped.shots.map(shot => shot.id === shotId ? { ...shot, layers: change(shot.layers) } : shot) });
+  const onTarget = (change: Partial<typeof scoped.shots[number]['layers'][number]>) =>
+    dependencies(layers => layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, ...change } : layer));
+  const emitter = { ...DEFAULT_PARTICLE_EMITTER, space: 'world' as const };
+  const anchoredParticles = dependencies(layers => [...layers, {
+    ...layers.find(layer => layer.id === IDS.layerAsset)!, id: crypto.randomUUID(), name: '粒子',
+    shotMotion: undefined, particleEmitter: { ...emitter, anchor: { layerId: IDS.layerAsset, target: { kind: 'object' } } },
+    zIndex: 99,
+  }]);
+  const masked = dependencies(layers => [...layers, {
+    ...layers.find(layer => layer.id === IDS.layerAsset)!, id: crypto.randomUUID(), name: '遮罩',
+    shotMotion: undefined, maskTargets: [IDS.layerAsset], zIndex: 99,
+  }]);
+  const nowMoves = ProjectSchema.parse({ ...edited, shots: edited.shots.map(shot => shot.id !== shotId ? shot : {
+    ...shot, timelineEvents: [...shot.timelineEvents, { id: crypto.randomUUID(), layerId: IDS.layerAsset,
+      type: 'move', startMs: 500, endMs: 900, from: { x: 0, y: 0 }, to: { x: 20, y: 0 }, easing: 'linear' }],
+  }) });
+  expect(planOccurrenceKeyRework(scoped, nowMoves, request)).toMatchObject({ status: 'conflict' });
+  const authorOwned = (fields: object) => ProjectSchema.parse({ ...scopedPin,
+    editorialSequences: scopedPin.editorialSequences!.map(seq => ({ ...seq, occurrences:
+      seq.occurrences.map(occ => occ.id !== last ? occ : { ...occ, ...fields }) })),
+  });
+  const chosen = authorOwned({ selectionReason: '手调确认', selectionReasonTakeId: pinned });
+  const drafted = authorOwned({ rehearsalDraft: { draftId: crypto.randomUUID(), takeId: pinned } });
+  const cueChosen = authorOwned({ cueRetimeSelection: { sequenceId, occurrenceId: last, takeId: pinned, activeTakeId: active,
+    previousTakeId: active, takeDigest: 'a'.repeat(64), priorDigest: 'b'.repeat(64) } });
+  for (const protectedOccurrence of [chosen, drafted, cueChosen]) {
+    expect(planOccurrenceKeyRework(protectedOccurrence, protectedOccurrence, request)).toMatchObject({ status: 'conflict' });
+  }
+  for (const complex of [onTarget({ maskTargets: [] }), onTarget({ particleEmitter: emitter }), anchoredParticles, masked]) {
+    expect(planOccurrenceKeyRework(complex, complex, request)).toMatchObject({ status: 'conflict' });
+  }
 });

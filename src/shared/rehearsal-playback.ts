@@ -24,5 +24,5 @@ export function parseRehearsalPlaybackTail(input: unknown): RehearsalPlaybackTai
   return parsed.success ? parsed.data : null;
 }
 
-export type RehearsalPlaybackSource = (publishIntermediate?: (tail: RehearsalPlaybackTail) => void) =>
-  Promise<RehearsalPlaybackTail | null>;
+export type RehearsalPlaybackSource = ((publishIntermediate?: (tail: RehearsalPlaybackTail) => void, signal?: AbortSignal) =>
+  Promise<RehearsalPlaybackTail | null>) & { isCurrent?: () => boolean };

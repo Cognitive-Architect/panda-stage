@@ -23,6 +23,12 @@ it.each([false,true])('from the selected line compares timing, previews without 
   let voiced = service.setTiming(model, { shotId: shot.id, dialogueId: line!.id, startMs: 0, endMs: 1000 });
   voiced = service.setTiming(voiced, { shotId: shot.id, dialogueId: next!.id, startMs: 1200, endMs: 2000 });
   voiced = service.bindAudio(voiced, { shotId: shot.id, dialogueId: line!.id, assetId: old, sourceStartMs: 0, sourceEndMs: 500 });
+  const cueId = crypto.randomUUID(), sfxId = crypto.randomUUID();
+  voiced = ProjectSchema.parse({ ...voiced, shots: voiced.shots.map(s => s.id !== shot.id ? s : {
+    ...s, audioClips: [...s.audioClips, { id: sfxId, name: '拳声', assetId: old, role: 'sfx', startMs: 550, endMs: 650, offsetMs: 0, volume: 0.8 }],
+    effectCues: [{ id: cueId, name: '跟后句', driver: { kind: 'dialogue', id: next!.id, edge: 'start' }, lastDriverMs: 1200,
+      layerIds: [], eventIds: [], audioClipIds: [sfxId] }],
+  }) });
   let aId: string | undefined;
   if (withTakes) {
     voiced = editShotTake(voiced, shot.id, { kind: 'fork', name: 'B' });
@@ -68,11 +74,28 @@ it.each([false,true])('from the selected line compares timing, previews without 
     await choose(long); await click('比较时段方案');
     expect(rootNode.textContent).toContain('相邻对白：下一句。');
     expect(button('采纳保留版').disabled).toBe(true); expect(button('采纳调整版').disabled).toBe(true);
+    expect(button('试听借尾版').disabled).toBe(true); expect(button('采纳借尾版').disabled).toBe(true);
+    await act(() => {
+      const sound = rootNode.querySelector<HTMLSelectElement>('select[aria-label="声音归属 拳声"]')!;
+      sound.value = 'follow'; sound.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click('比较时段方案');
     expect(button('试听借尾版').disabled).toBe(false); expect(button('采纳借尾版').disabled).toBe(false);
+    // Explicit-only with no approved ranges must refuse the very same borrow.
+    const only = [...rootNode.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .find(row => row.parentElement?.textContent?.includes('仅借明确获准区间'))!;
+    await act(() => only.click());
+    await click('比较时段方案');
+    expect(button('采纳借尾版').disabled).toBe(true);
+    expect(rootNode.textContent).toContain('差额 0.3s');
+    expect(editor.getSnapshot()).toBe(before);
+    await act(() => only.click());
+    await click('比较时段方案');
     await click('试听借尾版');
     expect(preview).toHaveBeenCalledOnce();
     expect(preview.mock.calls[0]![0].shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: 1500 });
     expect(preview.mock.calls[0]![0].shots[0]!.dialogues[1]).toMatchObject({ startMs: 1500, endMs: 2300 });
+    expect(preview.mock.calls[0]![0].shots[0]!.audioClips.find(row => row.id === sfxId)).toMatchObject({ startMs: 850, endMs: 950, volume: 0.8 });
     expect(editor.getSnapshot()).toBe(before);
     preview.mockClear();
     await choose(short); await click('比较时段方案');

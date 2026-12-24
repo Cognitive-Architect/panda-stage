@@ -11,6 +11,7 @@ import {
   resolveCharacterBoneTree,
   resolveCharacterArmChains,
   resolveSemanticLayerIdsInShot,
+  stagePickEditingScope,
   sameAnimationTarget,
   type AnimationProperty,
   type AnimationTargetRef,
@@ -100,7 +101,7 @@ export function timelineTimeSelectionKey(ref: TimelineTimeSelectionRef): string 
   }
 }
 
-function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef): boolean {
+export function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef): boolean {
   switch (ref.kind) {
     case 'property-key': {
       const layer = shot.layers.find((l) => l.id === ref.layerId);
@@ -160,6 +161,12 @@ interface SelectionContext {
   projectId: string;
   projectRoot: string;
   shotId: string;
+  editingScope: string;
+  takeId: string | null;
+  /** Remember a proven source-base materialization for its Undo. */
+  materializedBaseTakeId?: string;
+  /** Explicit appearance/group selection; ordinary single picks remain source-layer selection. */
+  scopeBound?: boolean;
 }
 
 export interface CharacterInstanceEditScope {
@@ -503,6 +510,8 @@ export class LayerSelectionStore {
   private timeSelectionContext: SelectionContext | null = null;
   private timeSelectionAnchorId: string | null = null;
   private readonly listeners = new Set<Listener>();
+  private readonly editingScopeListeners = new Set<Listener>();
+  private observedEditingContext: Pick<SelectionContext, 'projectInstanceId' | 'shotId' | 'editingScope'> | null = null;
   private readonly unsubscribeEditor: () => void;
   private readonly unsubscribeShot: () => void;
 
@@ -513,12 +522,14 @@ export class LayerSelectionStore {
       'getCurrentShotId' | 'subscribe'
     >,
   ) {
+    this.observeEditingScope(this.currentContext());
     this.unsubscribeEditor = editorStore.subscribeChanges(change => {
       const shotId = currentShot.getCurrentShotId();
       if (change.instanceChanged || change.shotListChanged ||
           (shotId !== null && change.changedShotIds.includes(shotId)) ||
-          change.changedFields.some(field => field === 'characters' || field === 'animations' || field === 'assets')) {
-        this.reconcileSelection();
+          change.changedFields.some(field => field === 'characters' || field === 'animations' || field === 'assets' || field === 'shotTakes' || field === 'editorialSequences' || field === 'activeEditorialSequenceId')) {
+        this.reconcileSelection(Boolean(shotId && !change.instanceChanged &&
+          change.changedFields.includes('shotTakes') && !change.changedShotIds.includes(shotId)));
       }
     });
     this.unsubscribeShot = currentShot.subscribe(() =>
@@ -526,11 +537,32 @@ export class LayerSelectionStore {
     );
   }
 
+  /**
+   * Read-only invalidation signal for view focus. The selection owner already
+   * observes the editing context; consumers need no Project subscription.
+   * Ordinary Shot changes retain the existing ShotStore navigation signal.
+   */
+  readonly subscribeEditingScopeInvalidated = (listener: Listener): (() => void) => {
+    this.editingScopeListeners.add(listener);
+    return () => this.editingScopeListeners.delete(listener);
+  };
+
   readonly getSelectedLayerId = (): string | null =>
     this.selectedLayerId;
 
   /** Unified formal layer selection set (primary + multi-select; background is always singleton). */
   readonly getSelectedLayerIds = (): readonly string[] => this.selectedLayerIds;
+
+  /** The existing owner distinguishes occurrence-bound and ordinary source picks. */
+  readonly isLayerSelectionScopeBound = (): boolean => this.selectedContext?.scopeBound === true;
+
+  /** Restore a previously validated task return address using the same active owner. */
+  readonly restoreLayerSelection = (ids: readonly string[], primary: string, anchor: string | null, scopeBound: boolean): void => {
+    const context = this.currentContext();
+    if (!context || !ids.includes(primary) || !ids.every(id => context.shot.layers.some(layer => layer.id === id))) return;
+    if (ids.includes(context.shot.backgroundLayerId ?? '') && ids.length !== 1) return;
+    this.applySelection(ids, primary, anchor && anchor !== context.shot.backgroundLayerId && context.shot.layers.some(layer => layer.id === anchor) ? anchor : null, context, scopeBound);
+  };
 
   /** Stable range anchor for Shift+Click range selection. */
   readonly getSelectionAnchorLayerId = (): string | null => this.selectionAnchorLayerId;
@@ -652,7 +684,8 @@ export class LayerSelectionStore {
   };
 
   /** Replaces the unified selection with an explicit list of content layer IDs. */
-  readonly setSelectedLayerIds = (layerIds: readonly string[], primaryLayerId?: string | null): void => {
+  readonly setSelectedLayerIds = (layerIds: readonly string[], primaryLayerId?: string | null,
+    options: { readonly bindToEditingScope?: boolean } = {}): void => {
     const context = this.currentContext();
     if (!context) return;
     const validContentIds = new Set(
@@ -675,7 +708,7 @@ export class LayerSelectionStore {
       this.selectionAnchorLayerId && nextIds.includes(this.selectionAnchorLayerId)
         ? this.selectionAnchorLayerId
         : nextPrimary;
-    this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+    this.applySelection(nextIds, nextPrimary, nextAnchor, context, options.bindToEditingScope);
   };
 
   /**
@@ -691,6 +724,7 @@ export class LayerSelectionStore {
       layerId,
       this.selectionAnchorLayerId ?? layerId,
       context,
+      this.selectedContext?.scopeBound,
     );
     return true;
   };
@@ -717,6 +751,7 @@ export class LayerSelectionStore {
       nextPrimary,
       this.selectionAnchorLayerId ?? nextPrimary,
       context,
+      this.selectedContext?.scopeBound,
     );
     return nextPrimary;
   };
@@ -1025,6 +1060,7 @@ export class LayerSelectionStore {
     this.unsubscribeEditor();
     this.unsubscribeShot();
     this.listeners.clear();
+    this.editingScopeListeners.clear();
   }
 
   private currentShotValue(): Shot | null {
@@ -1057,22 +1093,51 @@ export class LayerSelectionStore {
       (candidate) => candidate.id === shotId,
     );
     if (!snapshot || !shot) return null;
+    const scope = stagePickEditingScope(snapshot.project, shot.id);
     return {
       projectInstanceId: this.editorStore.getProjectInstanceId(),
       projectId: snapshot.project.id,
       projectRoot: snapshot.projectRoot,
       shotId: shot.id,
+      editingScope: scope.key,
+      takeId: scope.takeId,
       shot,
     };
   }
 
-  private reconcileSelection(): void {
+  private hasOriginalInactiveOccurrence(shotId: string): boolean {
+    const project = this.editorStore.getEditingSnapshot()?.project;
+    const set = project?.shotTakes?.find(item => item.shotId === shotId);
+    return Boolean(set && set.takes[0]?.id === set.activeId &&
+      project?.editorialSequences?.some(sequence => sequence.occurrences.some(row =>
+        row.shotId === shotId && row.takeId && row.takeId !== set.activeId && !row.exchange?.gap &&
+        set.takes.some(take => take.id === row.takeId))));
+  }
+
+  private observeEditingScope(context: SelectionContext | null): void {
+    const previous = this.observedEditingContext;
+    this.observedEditingContext = context && {
+      projectInstanceId: context.projectInstanceId, shotId: context.shotId, editingScope: context.editingScope,
+    };
+    if (previous?.projectInstanceId !== context?.projectInstanceId ||
+        (previous?.shotId === context?.shotId && previous?.editingScope !== context?.editingScope)) {
+      for (const listener of this.editingScopeListeners) listener();
+    }
+  }
+
+  private reconcileSelection(unchangedSourceTakeEdit = false): void {
     const context = this.currentContext();
+    this.reconcileSelectionInContext(context, unchangedSourceTakeEdit);
+    this.observeEditingScope(context);
+  }
+
+  private reconcileSelectionInContext(context: (SelectionContext & { shot: Shot }) | null, unchangedSourceTakeEdit: boolean): void {
     if (this.selectedTimeItems.length > 0) {
       if (
         !context ||
         context.projectInstanceId !== this.timeSelectionContext?.projectInstanceId ||
-        context.shotId !== this.timeSelectionContext?.shotId
+        context.shotId !== this.timeSelectionContext?.shotId ||
+        context.editingScope !== this.timeSelectionContext?.editingScope
       ) {
         this.clearTimeSelection();
       } else {
@@ -1093,18 +1158,46 @@ export class LayerSelectionStore {
     if (this.selectedLayerIds.length === 0 && !this.selectedLayerId && !this.selectionAnchorLayerId) {
       return;
     }
-    // Switching project, switching shot, or reopening the same path (new projectInstanceId)
-    // clears all stale selection, range anchor, and sub-selection session state.
+    // Occurrence-only adoption can materialize the pre-existing live source
+    // as the first active original Take and later Undo that representation.
+    // This is not an A→B Take switch: require actual unchanged Shot content,
+    // an inactive referenced appearance and (on Undo) the same proven base.
+    const previous = this.selectedContext;
+    const materializingBase = Boolean(context && previous && !previous.scopeBound &&
+      unchangedSourceTakeEdit && previous.takeId === null && context.takeId &&
+      this.hasOriginalInactiveOccurrence(context.shotId));
+    const removingMaterializedBase = Boolean(context && previous && !previous.scopeBound &&
+      unchangedSourceTakeEdit && context.takeId === null && previous.takeId !== null &&
+      previous.materializedBaseTakeId === previous.takeId);
+    // Switching project, Shot, real Take or bound appearance invalidates
+    // old layer identities even when the new objects use the same IDs.
     if (
       !context ||
       !this.selectedContext ||
       context.projectInstanceId !== this.selectedContext.projectInstanceId ||
       context.projectId !== this.selectedContext.projectId ||
       context.projectRoot !== this.selectedContext.projectRoot ||
-      context.shotId !== this.selectedContext.shotId
+      context.shotId !== this.selectedContext.shotId ||
+      (context.takeId !== this.selectedContext.takeId && !materializingBase && !removingMaterializedBase) ||
+      (this.selectedContext.scopeBound && context.editingScope !== this.selectedContext.editingScope)
     ) {
       this.applySelection([], null, null, null);
       return;
+    }
+
+    // An ordinary single-layer pick addresses the source layer. Changing the
+    // represented editorial occurrence must not disable its existing source
+    // tools (which separately validate their exact occurrence/preview scope).
+    // Time/action selections, unlike the source object, cannot cross scopes.
+    if (context.editingScope !== this.selectedContext.editingScope) {
+      this.selectedContext = { ...context, scopeBound: false,
+        ...(materializingBase && context.takeId ? { materializedBaseTakeId: context.takeId } :
+          !removingMaterializedBase && previous?.materializedBaseTakeId ? { materializedBaseTakeId: previous.materializedBaseTakeId } : {}) };
+      // An instance tool can have a saved outer group from the previous
+      // occurrence. Never restore it when exiting back to the source object.
+      this.characterInstanceOuterSelection = null;
+      this.selectRootKeys([]);
+      this.selectCharacterAction(null);
     }
 
     const instanceScope = this.characterInstanceEditScope;
@@ -1149,7 +1242,7 @@ export class LayerSelectionStore {
       nextPrimary !== this.selectedLayerId ||
       nextAnchor !== this.selectionAnchorLayerId
     ) {
-      this.applySelection(remainingIds, nextPrimary, nextAnchor, context);
+      this.applySelection(remainingIds, nextPrimary, nextAnchor, context, this.selectedContext.scopeBound);
       return;
     }
 
@@ -1187,10 +1280,19 @@ export class LayerSelectionStore {
     primaryLayerId: string | null,
     anchorLayerId: string | null,
     context: SelectionContext | null,
+    bindToEditingScope = false,
   ): boolean {
     const primaryChanged = primaryLayerId !== this.selectedLayerId;
     const setChanged = !sameSelectionIds(layerIds, this.selectedLayerIds);
     const anchorChanged = anchorLayerId !== this.selectionAnchorLayerId;
+    // Even clicking/selecting the same singleton can explicitly switch
+    // between source-layer and occurrence-bound selection.
+    const scopeBound = bindToEditingScope || layerIds.length > 1;
+    const materializedBaseTakeId = !scopeBound && context?.takeId === this.selectedContext?.takeId &&
+      context?.projectInstanceId === this.selectedContext?.projectInstanceId &&
+      context?.shotId === this.selectedContext?.shotId ? this.selectedContext?.materializedBaseTakeId : undefined;
+    this.selectedContext = context && { ...context, scopeBound,
+      ...(materializedBaseTakeId ? { materializedBaseTakeId } : {}) };
     if (!primaryChanged && !setChanged && !anchorChanged) return false;
 
     if (this.characterInstanceEditScope && (primaryChanged || setChanged)) {
@@ -1202,11 +1304,21 @@ export class LayerSelectionStore {
       this.selectedCharacterNodeId = null;
       this.selectedBoneId = null;
     }
+    // Removing a member from the layer group while keeping its primary
+    // also withdraws that member's selected property keys. Do not constrain
+    // deliberate key-only groups spanning tracks outside the layer group.
+    if (setChanged && !primaryChanged) {
+      const removed = this.selectedLayerIds.filter(id => !layerIds.includes(id));
+      const remaining = this.selectedTimeItems.filter(ref => ref.kind !== 'property-key' || !removed.includes(ref.layerId));
+      if (remaining.length !== this.selectedTimeItems.length) {
+        this.selectedTimeItems = remaining;
+        if (!remaining.some(ref => timelineTimeSelectionKey(ref) === this.timeSelectionAnchorId)) this.timeSelectionAnchorId = null;
+        if (!remaining.length) this.timeSelectionContext = null;
+      }
+    }
     this.selectedLayerIds = layerIds;
     this.selectedLayerId = primaryLayerId;
     this.selectionAnchorLayerId = anchorLayerId;
-    this.selectedContext = context;
-
     if (primaryChanged) {
       this.selectedRootKeyTimes = [];
       this.selectedCharacterActionId = null;

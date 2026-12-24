@@ -205,6 +205,14 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
     project = service.bindAudio(project, { shotId: shot.id, dialogueId: line1!.id, assetId: oldAsset!.id, sourceStartMs: 0, sourceEndMs: 600 });
     project = service.bindAudio(project, { shotId: shot.id, dialogueId: line2!.id, assetId: nextAsset!.id, sourceStartMs: 0, sourceEndMs: 500 });
     project = service.update(project, { shotId: shot.id, dialogueId: line2!.id, subtitleWindow: { startMs: 620, endMs: 1080 } });
+    const sfxClipId = randomUUID(), independentClipId = randomUUID(), cueId = randomUUID();
+    project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
+      ...s, audioClips: [...s.audioClips,
+        { id: sfxClipId, name: '绑定响点', assetId: oldAsset!.id, role: 'sfx', startMs: 300, endMs: 500, offsetMs: 0, volume: 0.7 },
+        { id: independentClipId, name: '独立响点', assetId: nextAsset!.id, role: 'sfx', startMs: 100, endMs: 300, offsetMs: 0, volume: 0.6 }],
+      effectCues: [{ id: cueId, name: '跟句声音', driver: { kind: 'dialogue', id: line2!.id, edge: 'start' },
+        lastDriverMs: 600, layerIds: [], eventIds: [], audioClipIds: [sfxClipId] }],
+    }) });
     await projects.save(root, project);
     editor.open(root, (await projects.openReadOnly(root)).project);
     const before = editor.getSnapshot()!;
@@ -213,26 +221,44 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
       analyzeMouthPoses: (r: unknown) => native.analyzeMouthPoses(r), cancelMouthPoseAnalysis: async (id: string) => { native.cancelMouthPoseAnalysis(id); } };
     const sessionId = randomUUID(), session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
     let seen: typeof project | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply') {
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: 1300}], authorized = true) {
       const request = DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
         command: { session, sourceId: source.id, shotId: shot.id, dialogueId: line1!.id, text: '首句。', expectedCurrentText: '首句。',
-          assetId: longAsset!.id, mode: 'borrow-tail', subtitleOpening: 'keep', expectedRevision: before.revision, name },
+          assetId: longAsset!.id, mode: 'borrow-tail', subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges, ...(authorized ? { soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] } : {}) },
       });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
     }
+    expect(await call('dialogue.script-line.voice.apply', [], [{ startMs: 1100, endMs: 1211 }])).toMatchObject({ ok: false, message: expect.stringContaining('差 14ms') });
+    expect(await call('dialogue.script-line.voice.apply', [{ startMs: 700, endMs: 710 }])).toMatchObject({ ok: false, message: expect.stringContaining('作者保护区间') });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    expect(await call('dialogue.script-line.voice.apply', [], [{startMs: 1100, endMs: 1300}], false)).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(before);
     const previewRes = await call('dialogue.script-line.voice.preview');
     expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode: 'borrow-tail', borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
     expect(seen?.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });
+    expect(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toMatchObject({ startMs: 425, endMs: 625, volume: 0.7, offsetMs: 0 });
+    expect(seen?.shots[0]!.audioClips.find(row => row.id === independentClipId)).toMatchObject({ startMs: 100, endMs: 300, volume: 0.6 });
     expect(editor.getSnapshot()).toBe(before);
     expect(editor.history.getSnapshot().undoCount).toBe(0);
 
+    // The following dialogue's bound WAV is retimed, even without a
+    // generated-mouth authorization. A same-revision source substitution
+    // after successful preview must not be accepted into History.
+    await writeFile(path.join(root, nextAsset!.relativePath), oldBytes);
+    expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('无法核验') });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    await writeFile(path.join(root, nextAsset!.relativePath), nextBytes);
     const applyRes = await call('dialogue.script-line.voice.apply');
     expect(applyRes).toMatchObject({ ok: true, data: { changed: true, mode: 'borrow-tail' } });
     const accepted = editor.getSnapshot()!.project;
     expect(accepted.shots[0]!.durationMs).toBe(4000);
+    expect(accepted.shots[0]!.audioClips.find(row => row.id === sfxClipId)).toEqual(seen?.shots[0]!.audioClips.find(row => row.id === sfxClipId));
+    expect(accepted.shots[0]!.effectCues![0]!.lastDriverMs).toBe(725);
     expect(accepted.shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: 725 });
     expect(accepted.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });
     await projects.save(root, accepted);

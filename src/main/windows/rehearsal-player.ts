@@ -5,6 +5,7 @@ import { parseRehearsalPlaybackTail, type RehearsalPlaybackSource, type Rehearsa
 
 export async function openRehearsalPlayer(file: string, tail?: RehearsalPlaybackSource, editor?: BrowserWindow): Promise<string> {
   if (!tail) return shell.openPath(file);
+  if (tail.isCurrent && !tail.isCurrent()) return 'unavailable';
   const window = new BrowserWindow({
     width: 1120, height: 780, show: false,
     webPreferences: {
@@ -20,7 +21,8 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
   window.removeMenu();
   const closePlayer = () => { if (!window.isDestroyed()) window.destroy(); };
   editor?.once('closed', closePlayer);
-  window.once('closed', () => editor?.removeListener('closed', closePlayer));
+  const lifetime = new AbortController();
+  window.once('closed', () => { lifetime.abort(); editor?.removeListener('closed', closePlayer); });
   try {
     await window.loadFile(file);
   } catch {
@@ -28,6 +30,7 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
     return 'unavailable';
   }
   if (window.isDestroyed()) return '';
+  if (tail.isCurrent && !tail.isCurrent()) { window.destroy(); return 'unavailable'; }
   window.show();
   // A closed viewer never cancels the job or affects another open viewer.
   let finished = false;
@@ -37,6 +40,6 @@ export async function openRehearsalPlayer(file: string, tail?: RehearsalPlayback
     finished = !parsed?.more;
     window.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_PLAYBACK_TAIL, parsed);
   };
-  void tail(deliver).catch(() => null).then(deliver).catch(() => { /* Closed while delivering. */ });
+  void tail(deliver, lifetime.signal).catch(() => null).then(deliver).catch(() => { /* Closed while delivering. */ });
   return '';
 }

@@ -136,3 +136,24 @@ export function saveWorkbenchLayout(api: DockviewApi) {
     // The editor remains usable if application preferences cannot be written.
   }
 }
+
+export type WorkbenchTask = 'staging' | 'audio' | 'review';
+
+/** Temporary task geometry, not a parallel editor. Business panels remain parked by EditorWorkbench. */
+export function taskWorkbenchLayout(api: DockviewApi, task: Exclude<WorkbenchTask, 'staging'>) {
+  api.clear();
+  addWorkbenchPanel(api, 'stage');
+  addWorkbenchPanel(api, 'timeline', {
+    position: { direction: 'below' },
+    initialHeight: Math.round(api.height * (task === 'audio' ? 0.60 : 0.24)),
+  });
+  if (task === 'audio') {
+    addWorkbenchPanel(api, 'assets', {
+      position: { referencePanel: 'stage', direction: 'left' }, initialWidth: 260,
+    });
+    addWorkbenchPanel(api, 'props', {
+      position: { referencePanel: 'stage', direction: 'right' }, initialWidth: 275,
+    });
+  }
+  api.getPanel(task === 'audio' ? 'timeline' : 'stage')?.api.setActive();
+}

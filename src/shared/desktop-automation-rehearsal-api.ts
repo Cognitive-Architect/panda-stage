@@ -1,5 +1,7 @@
+import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
+import { ComicListenerTrialReceiptSchema } from '../domain/models/comicPerfCue';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
 import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
@@ -20,7 +22,7 @@ import { AnimationInterpolationSchema, TransformAnimationPropertySchema } from '
 import { ManualCameraPoseSchema } from '../domain/models/shotCamera';
 import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema, ObservationSilhouetteProbeSchema, ObservationSilhouetteWindowSchema } from './desktop-frame-observation';
 
-import { RehearsalSelectorSchema } from '../domain/models/shotTake';
+import { RehearsalSelectorSchema, ShotTakeSetSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
 export const ArtworkVersionSchema = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
 export const ShotArtworkVersionsSchema = z.strictObject({
@@ -164,6 +166,7 @@ export const RehearsalBatchRankingSchema = z.strictObject({
   // is atomic; time is checked at the next safe candidate boundary.
   maxMeasurementMs: z.int().min(0).max(10_000).optional(),
   stopAtError: z.number().min(0).max(100_000).optional(),
+  observationNeighbors: z.literal(true).optional(),
   // A direction label alone cannot prove an actually different performance.
   diversity: z.strictObject({ minimumDistancePx: z.number().positive().max(100_000),
     minimumOffsetMs: z.number().positive().max(20_000).optional() }).optional(),
@@ -307,8 +310,18 @@ export const RehearsalDraftSchema = z.strictObject({
   retainedForConfirmation: z.literal(true).optional(),
   assemblyHandRepair: AssemblyHandRepairOperationGuardSchema.optional(),
   historicalConflict: z.literal(true).optional(),
+  occurrenceKeyArchive: z.strictObject({ input: OccurrenceKeyReworkInputSchema,
+    baselineRevision: TimeMsSchema, decision: z.enum(['proposed', 'conflict', 'accepted']),
+    conflict: z.string().max(500).optional(), takeId: z.uuid().optional(), acceptedRevision: TimeMsSchema.optional(),
+  }).optional(),
+  occurrenceKeyComparison: z.strictObject({
+    baselineDigest: z.string().regex(/^[a-f0-9]{64}$/u), candidateDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+    baselineTakeId: z.uuid().optional(), baselineTakeSet: ShotTakeSetSchema.optional(),
+    candidateTakeId: z.uuid(), candidateTakeSet: ShotTakeSetSchema,
+  }).optional(),
   adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),
+  comicListenerTrial: ComicListenerTrialReceiptSchema.optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
   comicLiveArtwork: z.array(ArtworkVersionSchema).min(1).max(32).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
   comicChoiceConfirmed: ComicChoiceConfirmedSchema.optional(),
@@ -338,7 +351,10 @@ export const RehearsalDraftSchema = z.strictObject({
   omittedImageCount: z.int().nonnegative().optional(),
   unfrozenMedia: z.array(z.strictObject({ id: z.uuid(), kind: z.enum(['audio', 'video']), name: z.string().max(240) })).max(128).optional(),
   unfrozenMediaCount: z.int().nonnegative().optional(),
-}).refine(draft => !draft.comicLiveArtwork || (draft.liveComicCue && draft.retainedForConfirmation),
+}).refine(draft => !draft.comicListenerTrial || (draft.liveComicCue && draft.retainedForConfirmation &&
+  draft.shotIds.length === 1 && draft.shotIds[0] === draft.comicListenerTrial.authorization.shotId && draft.comicListenerTrial.mode !== 'original'),
+'A listener comparison receipt belongs to the exact native confirmation candidate.')
+.refine(draft => !draft.comicLiveArtwork || (draft.liveComicCue && draft.retainedForConfirmation),
 'A live comic artwork guard belongs only to the native confirmation path.')
 .refine(draft => !draft.comicChoiceHistory || (draft.liveComicCue && draft.retainedForConfirmation &&
   draft.shotIds.length === 1 && draft.shotIds[0] === draft.comicChoiceHistory.shotId &&
@@ -391,6 +407,21 @@ export const RehearsalDraftSchema = z.strictObject({
 ).refine(draft => !draft.baselineShots ||
   (new Set(draft.baselineShots.map(shot => shot.id)).size === draft.shotIds.length &&
     draft.baselineShots.every(shot => draft.shotIds.includes(shot.id))), 'Retained baseline Shots must match the declared scope.'
+).refine(draft => !draft.occurrenceKeyArchive || draft.historicalConflict === true &&
+  draft.shotIds.length === 1 && draft.shotIds[0] === draft.occurrenceKeyArchive.input.shotId &&
+  draft.projectId === draft.occurrenceKeyArchive.input.projectId &&
+  !draft.allowSharedScenes && !draft.allowSharedDefinitions &&
+  (draft.occurrenceKeyArchive.decision === 'accepted' ? Boolean(draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision !== undefined)
+    : !draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision === undefined),
+  'Occurrence archives describe facts, never authorize source changes.'
+).refine(draft => !draft.occurrenceKeyComparison || Boolean(draft.occurrenceKeyArchive &&
+  draft.occurrenceKeyArchive.decision !== 'conflict' &&
+  draft.occurrenceKeyComparison.candidateTakeSet.shotId === draft.shotIds[0] &&
+  (!draft.occurrenceKeyComparison.baselineTakeSet || draft.occurrenceKeyComparison.baselineTakeSet.shotId === draft.shotIds[0]) &&
+  draft.occurrenceKeyComparison.candidateTakeSet.takes.some(take => take.id === draft.occurrenceKeyComparison!.candidateTakeId) &&
+  (!draft.occurrenceKeyComparison.baselineTakeId || draft.occurrenceKeyComparison.baselineTakeSet?.takes.some(take => take.id === draft.occurrenceKeyComparison!.baselineTakeId)) &&
+  (draft.occurrenceKeyArchive.decision !== 'accepted' || draft.occurrenceKeyArchive.takeId === draft.occurrenceKeyComparison.candidateTakeId)),
+  'Playback comparison belongs to the exact historical occurrence and take.'
 ).refine(draft => !draft.historicalConflict || Boolean(draft.baselineShots), 'A read-only conflict draft must retain its original Shots.'
 ).refine(draft => !draft.imageLayerSources?.some(source =>
   !draft.shotIds.includes(source.shotId) || ![...draft.images ?? [], ...draft.videos ?? []].some(image => image.id === source.assetId)),
@@ -501,6 +532,7 @@ export const ScreeningObservationJournalSchema = z.strictObject({
   jobs: z.array(z.strictObject({
     jobId: z.uuid(), receiptId: z.uuid(), shotId: z.uuid(), pictures: z.int().positive(),
     frameIndexes: z.array(z.int().nonnegative()).min(1).max(24), continuous: z.boolean(),
+    observationScope: z.hash('sha256').optional(),
     candidateVersions: z.array(z.strictObject({ id: z.uuid(), version: z.int().positive() })).min(1).max(5),
     sessionId: z.uuid(), instanceId: z.int().nonnegative(), revision: z.int().nonnegative(),
     evidence: ScreeningObservationEvidenceSchema.optional(),
@@ -530,7 +562,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     reuseUnchangedShot: z.literal(true).optional(),
     flatMotionReuse: z.strictObject({ candidateId: z.uuid(), sourceCandidateId: z.uuid().optional() }).optional(),
     priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
-    previewInitialPlayback: z.boolean().optional(),
+    previewInitialPlayback: z.union([z.boolean(), z.literal('target')]).optional(),
     replaceQueuedJobId: z.uuid().optional(),
     alignFootContactLayerId: z.uuid().optional(),
     audit: RehearsalObservationAuditSchema.optional(),
@@ -547,8 +579,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
       occludedFrames: z.array(z.int().nonnegative()).max(24).optional(),
       tracks: FollowTracksSchema.optional(),
     }).optional(),
-  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
+  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, previewInitialPlayback, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
     !(projectTimeline && editorialSequenceId) &&
+    (previewInitialPlayback !== 'target' || (!!priorityFrames?.length && !audit && !alignFootContactLayerId && !follow)) &&
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
     (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
     (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || replaceQueuedJobId) &&
@@ -559,7 +592,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true) &&
-    (!audit?.eyeOcclusion || !projectTimeline && !editorialSequenceId &&
+    (!audit?.eyeOcclusion || !projectTimeline && (!editorialSequenceId || endFrame - startFrame < 24) &&
       (audit.eyeOcclusion.ignoredFrames?.every(frame => frame >= startFrame && frame <= endFrame) ?? true)) &&
     (!audit?.gripSlip || !projectTimeline && !editorialSequenceId &&
       audit.gripSlip.gripStartFrame >= startFrame && audit.gripSlip.releaseFrame <= endFrame + 1),
@@ -602,7 +635,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
   'Project playback uses the native cut and full composed frames.')
   .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
     Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialOccurrenceId', 'editorialReview', 'startFrame', 'endFrame',
-      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'reuseOf'])].includes(key))),
+      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'reuseOf', 'audit'])].includes(key)) &&
+    (!a.continuous.audit || Boolean(a.continuous.editorialOccurrenceId && a.continuous.audit.eyeOcclusion &&
+      Object.keys(a.continuous.audit).every(key => ['eyeOcclusion', 'pictureComparison'].includes(key))))),
   'Editorial comparison uses a bounded sequence range, not individual Shot probes or partial retries.')
   .refine(a => !a.continuous?.editorialOccurrenceId || Boolean(a.continuous.editorialSequenceId && !a.continuous.editorialReview),
   'Selecting an editorial occurrence requires a non-review editorial sequence range.')
@@ -617,8 +652,9 @@ export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema
 
 const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative() };
 export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
-  z.strictObject({ operation: z.enum(['status', 'cancel', 'open']), ...observationControlScope }),
+  z.strictObject({ operation: z.enum(['status', 'cancel', 'open', 'open-target-preview', 'invalidate-target-preview']), ...observationControlScope }),
   z.strictObject({ operation: z.literal('read-priority'), ...observationControlScope, frameIndex: z.int().nonnegative() }),
+  z.strictObject({ operation: z.literal('read-occlusion-picture'), ...observationControlScope, candidateId: z.uuid(), candidateVersion: z.int().positive(), frameIndex: z.int().nonnegative() }),
   z.strictObject({ operation: z.literal('start-silhouette'), ...observationControlScope, shotId: z.uuid(),
     samples: ObservationSilhouetteWindowSchema, silhouetteProbe: ObservationSilhouetteProbeSchema }),
   z.strictObject({ operation: z.enum(['status-silhouette', 'cancel-silhouette']), ...observationControlScope }),
@@ -663,6 +699,21 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
+    z.strictObject({ kind: z.literal('occurrence-sound-ack'), setId: z.uuid(), acceptanceReceipt: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-sound-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-sound-start'), expectedRevision: TimeMsSchema,
+      input: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid(), cueId: z.uuid(), clipId: z.uuid(),
+        takeId: z.uuid().nullable(), sourceSha256: z.hash('sha256'), sourceAssetId: z.uuid(), detach: z.literal(true).optional() }) }),
+    z.strictObject({ kind: z.literal('occurrence-sound-preview'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      candidateTakeId: z.uuid(), sourceAssetId: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-sound-accept'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      candidateTakeId: z.uuid(), sourceAssetId: z.uuid(), confirm: z.literal(true) }),
+    z.strictObject({ kind: z.literal('occurrence-key-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-key-start'), expectedRevision: TimeMsSchema, input: OccurrenceKeyReworkInputSchema }),
+    z.strictObject({ kind: z.literal('occurrence-key-review'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      preview: z.enum(['original', 'candidate']).optional() }),
+    z.strictObject({ kind: z.literal('occurrence-key-accept'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      candidateTakeId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('ensemble-rhythm-start'), expectedRevision: TimeMsSchema, shotId: z.uuid(),
       selection: EnsembleRhythmSelectionSchema, anchorCueId: z.uuid(), movingCueId: z.uuid(), actorEventId: z.uuid(),
       cameraFraming: z.strictObject({ layerId: z.uuid(), keyTimeMs: TimeMsSchema }).optional(),
@@ -775,7 +826,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       expectedRevision: z.number().int().nonnegative(), shotId: z.uuid(), layerId: z.uuid(),
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),
     z.strictObject({ kind: z.literal('retain'), setId: z.uuid(), candidateId: z.uuid(), draftId: RehearsalDraftIdSchema.optional(), expectedRevision: z.number().int().nonnegative() }),
-    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative() }),
+    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(), occurrencePreview: z.strictObject({ variant: z.enum(['original', 'candidate']), sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional() }),
     z.strictObject({ kind: z.literal('list-drafts'), expectedRevision: z.int().nonnegative(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(50).optional() }),
     z.strictObject({ kind: z.literal('discard-draft'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(),

@@ -41,3 +41,10 @@ it('distinguishes requested, returned and readable frame counts, and certifies o
     evidenceChecks: { picture: 'verified-readable' },
   });
 });
+
+it('retains target-ready timing separately from all priorities without claiming client presentation', () => {
+  const progress = { basis: 'main-admission-to-verified-artifacts', targetReadableMs: 800,
+    prioritiesReadableMs: 1200, clientPresentation: 'not-observed-by-main' };
+  expect(batchObservationStatusView({ jobId: 'batch', kind: 'rehearsal-observation', progress, candidates: [] }, 'diagnostic'))
+    .toMatchObject({ progress });
+});

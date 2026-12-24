@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { missingScreeningObservation, screeningCoverage, type ScreeningCoverageLedger } from '../../src/shared/screening-observation-coverage';
+import { missingScreeningObservation, screeningCoverage, screeningObservationScope, type ScreeningCoverageLedger } from '../../src/shared/screening-observation-coverage';
 import type { ObserveRehearsalAction, ScreeningObservationEvidence } from '../../src/shared/desktop-automation-rehearsal-api';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 
@@ -11,7 +11,7 @@ it('does not substitute stills, disjoint windows, incomplete audio or stale vers
     durationMs: frameTimeMs(5, fps) - frameTimeMs(2, fps) };
   const job = (continuous: boolean, frameIndexes: number[], lane: ScreeningObservationEvidence['candidates'][number],
     scope = shotId): ScreeningCoverageLedger['jobs'][number] => ({
-    continuous, frameIndexes, shotId: scope, candidateVersions: [{ id: lane.id, version: lane.version }],
+    continuous, frameIndexes, shotId: scope, observationScope: screeningObservationScope(action), candidateVersions: [{ id: lane.id, version: lane.version }],
     evidence: { status: 'completed', elapsedMs: 1, candidates: [lane] },
   });
   const action: ObserveRehearsalAction = {
@@ -33,10 +33,57 @@ it('does not substitute stills, disjoint windows, incomplete audio or stale vers
     checkedIds: [id], action: { candidateIds: [otherId], candidateVersions: [{ id: otherId, version: 1 }] },
   });
   expect(screeningCoverage(action, { jobs: [...base, complete], invalidatedCandidateIds: [id] }, fps, 500).checkedIds).toEqual([]);
-  // A multi-frame discrete request can have a partially acquired lane; don't
-  // offer it as a mixed repeat unless its missing samples are explicitly split.
+  const changedCue = { ...action, continuous: { ...action.continuous!, audit: {
+    contactSound: { ...action.continuous!.audit!.contactSound!, clipId: crypto.randomUUID() },
+  } } };
+  expect(screeningCoverage(changedCue, { jobs: [complete] }, fps, 500))
+    .toEqual({ checkedIds: [], overlappingIds: [] });
+  // Partial stills are individually verifiable, unlike coherent audio.
+  // Offer only missing frames of the first lane, never a mixed repeat.
   const discrete: ObserveRehearsalAction = { ...action, continuous: undefined, samples: { kind: 'frames', frameIndexes: frames } };
-  expect(missingScreeningObservation(discrete, { jobs: [partial] }, fps, 500)).toEqual({
-    checkedIds: [], overlappingIds: [id], action: undefined,
+  const partialJob = { ...partial, continuous: false, observationScope: screeningObservationScope(discrete) };
+  const remaining = missingScreeningObservation(discrete, { jobs: [partialJob] }, fps, 500);
+  expect(remaining).toMatchObject({
+    checkedIds: [], overlappingIds: [id], partialIds: [id], missingIds: [otherId],
+    action: { candidateIds: [id], samples: { kind: 'frames', frameIndexes: [4] } },
   });
+  expect(screeningCoverage(remaining.action!, { jobs: [partialJob] }, fps, 500).overlappingIds).toEqual([]);
+  const completeOther = { ...partialJob, candidateVersions: [{ id: otherId, version: 1 }],
+    evidence: { status: 'completed' as const, elapsedMs: 1, candidates: [{ id: otherId, version: 1, frames: samples }] } };
+  expect(missingScreeningObservation(discrete, { jobs: [partialJob, completeOther] }, fps, 500)).toMatchObject({
+    checkedIds: [otherId], partialIds: [id], missingIds: [],
+    action: { candidateIds: [id], samples: { kind: 'frames', frameIndexes: [4] } },
+  });
+  expect(missingScreeningObservation(discrete, { jobs: [partialJob, completeOther] }, fps, 500, 0).action).toBeUndefined();
+  expect(missingScreeningObservation(discrete, { jobs: [] }, fps, 500, 2).action).toMatchObject({
+    candidateIds: [id], samples: { kind: 'frames', frameIndexes: [2, 3] },
+  });
+  const last = { ...partialJob, frameIndexes: [4], evidence: { status: 'completed' as const, elapsedMs: 1,
+    candidates: [{ ...version, frames: samples.slice(2) }] } };
+  expect(missingScreeningObservation(discrete, { jobs: [partialJob, last] }, fps, 500)).toMatchObject({
+    checkedIds: [id], partialIds: [], missingIds: [otherId],
+    action: { candidateIds: [otherId], samples: { kind: 'frames', frameIndexes: frames } },
+  });
+});
+
+it('only counts historical captures for the exact requested output and audit scope', () => {
+  const id = crypto.randomUUID(), version = { id, version: 1 }, shotId = crypto.randomUUID();
+  const action: ObserveRehearsalAction = { kind: 'observe', setId: crypto.randomUUID(), jobId: crypto.randomUUID(),
+    shotId, expectedRevision: 1, candidateIds: [id], candidateVersions: [version],
+    samples: { kind: 'frames', frameIndexes: [2] }, output: { width: 2, height: 2 } };
+  const job: ScreeningCoverageLedger['jobs'][number] = { shotId, continuous: false, frameIndexes: [2], candidateVersions: [version],
+    observationScope: screeningObservationScope(action), evidence: { status: 'completed', elapsedMs: 1,
+      candidates: [{ ...version, frames: [{ timeMs: frameTimeMs(2, 24), sha256: 'a'.repeat(64) }] }] } };
+  expect(screeningCoverage(action, { jobs: [job] }, 24, 500).checkedIds).toEqual([id]);
+  for (const change of [
+    { output: { width: 640, height: 360 } },
+    { output: { width: 2, height: 2, fit: 'crop' as const } },
+    { output: { width: 2, height: 2, transparent: true } },
+    { cameraMode: 'speaker-focus' as const },
+  ]) expect(missingScreeningObservation({ ...action, ...change }, { jobs: [job] }, 24, 500))
+    .toMatchObject({ checkedIds: [], overlappingIds: [], action: { candidateIds: [id] } });
+  expect(screeningCoverage(action, { jobs: [{ ...job, observationScope: undefined }] }, 24, 500))
+    .toEqual({ checkedIds: [], overlappingIds: [] });
+  expect(screeningObservationScope({ ...action, output: undefined })).toBe(screeningObservationScope({
+    ...action, output: { width: 640, height: 360, fit: 'fit', transparent: false } }));
 });

@@ -1,10 +1,17 @@
+import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
+export type { OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
+import { verifyVisibleHandMark } from './ReviewMarkService';
+import { inspectGripSlip, inspectGripSlipVersions, resolveGripSlipVersions } from './GripSlipCheckService';
+import { frameTimeMs } from '../timeline/frame-grid';
 import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
 import { ShotTakeSetSchema, type ShotTakeSet } from '../models/shotTake';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
+import { resolveOccurrenceExclusiveBounds } from './EditorialCueRetimeService';
+import { editAnimationPropertyKey } from './AnimationPropertyCurveService';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
-import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
+import { applyRehearsalChanges, rehearsalChanges, readShotTake, shotTakeOverrides } from './RehearsalChanges';
 
 export type ShotTakeComposeChannel = 'pauses' | 'voice' | 'expressions' | 'audio' | 'motion';
 
@@ -437,4 +444,192 @@ export function applyOccurrenceTakeComposition(
     throw new Error(planned.plan.conflicts[0]?.reason ?? '当前出场合版存在冲突，未写入。');
   }
   return { project: planned.candidateProject, takeId: planned.takeId, plan: planned.plan };
+}
+
+/** R11: the ordinary root horizontal key owns only its neighboring segments.
+ * Retain every other current field; allow independent Y and distant X keys
+ * only on ordinary unbaked root tracks with unchanged anchor bindings. Grip
+ * proof still demands the original exact layer because it certifies geometry. */
+function sameOrdinaryReworkBasis(original: Shot['layers'][number] | undefined, current: Shot['layers'][number],
+  keyTimeMs: number, gripProof: boolean) {
+  if (!original) return false;
+  if (stableReceiptJson(original) === stableReceiptJson(current)) return true;
+  if (gripProof || !original.shotMotion || !current.shotMotion) return false;
+  const split = ({ shotMotion, ...layer }: Shot['layers'][number]) => ({ layer,
+    basis: { ...shotMotion, tracks: undefined },
+    tracks: shotMotion?.tracks ?? [] });
+  const old = split(original), live = split(current);
+  if (stableReceiptJson([old.layer, old.basis]) !== stableReceiptJson([live.layer, live.basis]) ||
+    original.shotMotion.graphicBasis || original.shotMotion.adaptiveBasis || original.shotMotion.nodeBases) return false;
+  const isIndependent = (track: typeof old.tracks[number]) => track.target.kind === 'layer' &&
+    track.target.layerId === current.id && !track.localControllerBakeId &&
+    (track.property === 'transform.offsetX' || track.property === 'transform.offsetY');
+  // Other tracks are still exact dependencies; no arbitrary target additions.
+  if (stableReceiptJson(old.tracks.filter(track => !isIndependent(track))) !==
+      stableReceiptJson(live.tracks.filter(track => !isIndependent(track)))) return false;
+  const select = (tracks: typeof old.tracks) => tracks.filter(isIndependent);
+  const oldTracks = select(old.tracks), liveTracks = select(live.tracks);
+  if (stableReceiptJson(oldTracks.map(({ target, property }) => ({ target, property }))) !==
+      stableReceiptJson(liveTracks.map(({ target, property }) => ({ target, property })))) return false;
+  const anchors = (tracks: typeof old.tracks) => tracks.map(track => track.keys.filter(key => !!key.dialogueAnchorId));
+  if (stableReceiptJson(anchors(oldTracks)) !== stableReceiptJson(anchors(liveTracks))) return false;
+  function neighborhood(tracks: typeof old.tracks) {
+    const keys = tracks.find(track => track.property === 'transform.offsetX')?.keys;
+    const i = keys?.findIndex(key => key.timeMs === keyTimeMs) ?? -1;
+    return keys && i > 0 && i < keys.length - 1 ? keys.slice(i - 1, i + 2) : undefined;
+  }
+  const originalKeys = neighborhood(oldTracks);
+  return !!originalKeys && stableReceiptJson(originalKeys) === stableReceiptJson(neighborhood(liveTracks));
+}
+
+/** Source-local half-open permission, interpreted using the pinned output occurrence clock.
+ * Read-only, explicitly authorized adjustment of an existing ordinary
+ * horizontal motion key in one occurrence. The frozen project is the
+ * proposal's original basis, never substituted with a current scalar value.
+ * Adoption/version ownership belongs to the existing editor transaction. */
+export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: OccurrenceKeyReworkInput,
+  createId = () => crypto.randomUUID()) {
+  const conflict = (reason: string) => ({ status: 'conflict' as const, reason,
+    occurrenceId: raw.occurrenceId, layerId: raw.layerId, property: raw.property,
+    startMs: raw.startMs, endMs: raw.endMs });
+  try {
+    const input = OccurrenceKeyReworkInputSchema.parse(raw);
+    if (frozen.id !== input.projectId || current.id !== input.projectId || input.property !== 'transform.offsetX' ||
+      ![input.keyTimeMs, input.startMs, input.endMs, input.value].every(Number.isFinite) ||
+      input.startMs >= input.endMs) return conflict('缺少明确的出场、对象、属性或时间授权。');
+    const resolve = (project: Project) => {
+      const { span, picked, existing: take, sourceMin, sourceMax } =
+        resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+      if (span.shot.id !== input.shotId || input.startMs < sourceMin || input.endMs > sourceMax)
+        throw Error('出场授权跨越共享转场区间。');
+      if (picked.cueRetimeSelection || picked.intentionalAirborne?.length || picked.intentionalMisses?.length)
+        throw Error('已存在作者选版、保护或返工收据；须先明确授权处置原收据。');
+      return { span, take, occurrence: picked, clock: [span.startMs, span.endMs, span.sourceInMs, span.sourceOutMs, span.rate,
+        picked.takeId ?? take?.activeId, picked.transitionIn] };
+    };
+    const old = resolve(frozen), live = resolve(current);
+    assertShotEditable(current, input.shotId);
+    if (stableReceiptJson(old.clock) !== stableReceiptJson(live.clock) ||
+      stableReceiptJson(old.occurrence) !== stableReceiptJson(live.occurrence) ||
+      input.startMs < live.span.sourceInMs || input.endMs > live.span.sourceOutMs) return conflict('出场或剪辑时钟已变化。');
+    const getLayer = (shot: Shot) => shot.layers.find(layer => layer.id === input.layerId);
+    const originalLayer = getLayer(old.span.shot), layer = getLayer(live.span.shot);
+    if (!layer || layer.locked || layer.source.kind !== 'asset' || layer.parentLayerId || layer.parentKeys?.length ||
+      layer.animationTimeLink || layer.maskTargets !== undefined || layer.pinWarp || layer.particleEmitter ||
+      layer.parentSpaceOffset || layer.parentAttachment || layer.proceduralMotion || layer.effectStack?.length || layer.visualEffects ||
+      layer.contactMarks || layer.contactPasses?.length || layer.doorGrip || layer.endEffectorLocks || layer.controllerTracks?.length ||
+      [old.span.shot, live.span.shot].some(shot => shot.recurringRules?.length ||
+        shot.timelineEvents.some(event => event.layerId === layer.id) || shot.layers.some(row =>
+        row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+        row.maskTargets?.includes(layer.id) || row.particleEmitter?.anchor?.layerId === layer.id ||
+        row.animationTimeLink?.sourceLayerId === layer.id ||
+        row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) ||
+        shot.effectCues?.some(cue => cue.layerIds.includes(layer.id) || cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id)) ||
+      !sameOrdinaryReworkBasis(originalLayer, layer, input.keyTimeMs, !!input.gripProof)) return conflict('对象或动作相关依赖已变更，或当前路径不支持。');
+    const assetId = layer.source.assetId;
+    const asset = current.assets.find(row => row.id === assetId);
+    const oldAsset = frozen.assets.find(row => row.id === asset?.id);
+    if (!asset || asset.kind !== 'image' || stableReceiptJson(asset) !== stableReceiptJson(oldAsset)) return conflict('素材身份不一致。');
+    const target = { kind: 'layer' as const, layerId: layer.id };
+    const track = layer.shotMotion?.tracks.find(row => row.target.kind === 'layer' && row.target.layerId === layer.id && row.property === input.property);
+    const index = track?.keys.findIndex(key => key.timeMs === input.keyTimeMs) ?? -1;
+    const key = track?.keys[index], before = track?.keys[index - 1], after = track?.keys[index + 1];
+    if (!key || !before || !after || key.dialogueAnchorId || before.timeMs < input.startMs || after.timeMs >= input.endMs)
+      return conflict('关键帧的相邻插值范围超出授权，或者缺少稳定原键。');
+    if (input.protectedRanges?.some(range => range.endMs > live.span.shot.durationMs ||
+      range.startMs <= after.timeMs && range.endMs > before.timeMs))
+      return conflict('关键帧的相邻插值与导演保护区间重叠。');
+    const grip = input.gripProof;
+    if (grip) {
+      if (grip.propPoint.layerId !== layer.id || grip.propPoint.partId !== layer.id + ':whole-image' ||
+        grip.handPoint.layerId === layer.id || grip.handPoint.partId !== grip.handPoint.layerId + ':whole-image' ||
+        grip.candidateTakeId !== live.clock[5] || grip.candidateTakeId !== old.clock[5] ||
+        input.startMs < frameTimeMs(grip.gripStartFrame, current.fps) ||
+        input.endMs > frameTimeMs(grip.releaseFrame, current.fps))
+        return conflict('手工握点、当前演法或持握授权不匹配；复杂握持暂不自动返工。');
+      const checkInput = { ...grip, shotId: input.shotId };
+      const oldCheck = inspectGripSlip(frozen, checkInput), liveCheck = inspectGripSlip(current, checkInput);
+      const peak = liveCheck.worstSlipFrame;
+      if (!peak || liveCheck.unverifiableRanges.length || oldCheck.checkDigest !== grip.checkDigest ||
+        liveCheck.checkDigest !== grip.checkDigest || peak.timeMs !== input.keyTimeMs ||
+        Math.abs(peak.baseline.offset.dy - peak.candidate.offset.dy) > 1e-6 ||
+        Math.abs(input.value - (key.value + peak.baseline.offset.dx - peak.candidate.offset.dx)) > 1e-6)
+        return conflict('握点证据、最差帧或最小横移修正不匹配；需重新检查。');
+      if (grip.visibleHandMarkId && (!oldCheck.worstSlipFrame || ![frozen, current].every((project, index) =>
+        verifyVisibleHandMark(project, input.shotId, grip.visibleHandMarkId!, {
+          sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, candidateTakeId: grip.candidateTakeId,
+          handLayerId: grip.handPoint.layerId, propLayerId: grip.propPoint.layerId, timeMs: input.keyTimeMs,
+          hand: (index === 0 ? oldCheck.worstSlipFrame! : peak).candidate.hand,
+        })))) return conflict('实际可见手框已失效或握点不在已核验的画格区域。');
+      if (!asset.sha256 || asset.usage !== 'prop') return conflict('道具素材身份未登记。');
+      let gripAssetBasis: string | undefined;
+      for (const project of [frozen, current]) {
+        const source = project.shots.find(row => row.id === input.shotId)!;
+        const versions = resolveGripSlipVersions(project, source, grip);
+        for (const shot of [versions.baseline.shot, versions.candidate.shot]) {
+          const hand = shot.layers.find(row => row.id === grip.handPoint.layerId);
+          const handAssetId = hand?.source.kind === 'asset' ? hand.source.assetId : undefined;
+          const handAsset = project.assets.find(row => row.id === handAssetId);
+          const prop = shot.layers.find(row => row.id === layer.id);
+          const rigid = (row: Shot['layers'][number] | undefined) => row && row.source.kind === 'asset' &&
+            !row.parentLayerId && !row.parentKeys?.length && !row.parentSpaceOffset && !row.parentAttachment &&
+            !row.animationTimeLink && row.maskTargets === undefined && !row.pinWarp && !row.particleEmitter &&
+            !row.visualEffects && !row.effectStack?.length && !row.adjustment && !row.proceduralMotion &&
+            !row.contactMarks && !row.contactPasses?.length && !row.doorGrip && !row.endEffectorLocks &&
+            !row.controllerTracks?.length && !row.creativeActionBindings?.length && !row.ordinaryPopShakes?.length &&
+            !row.depthKeys?.length && row.cameraSpace !== 'screen' &&
+            !shot.layers.some(other => other.maskTargets?.includes(row.id) || other.parentLayerId === row.id ||
+              other.parentKeys?.some(key => key.parentLayerId === row.id) ||
+              other.particleEmitter?.anchor?.layerId === row.id || other.animationTimeLink?.sourceLayerId === row.id) &&
+            !shot.timelineEvents.some(event => event.layerId === row.id) &&
+            !shot.effectCues?.some(cue => cue.layerIds.includes(row.id) || cue.sourceLayerId === row.id || cue.anchorLayerId === row.id) &&
+            !shot.recurringRules?.length;
+          if (!rigid(hand) || !rigid(prop) || !handAsset || handAsset.kind !== 'image' || !handAsset.sha256 || hand?.parentLayerId === layer.id ||
+            prop?.source.kind !== 'asset' || prop.source.assetId !== assetId)
+            return conflict('手工握点的普通图像或依赖无法验证。');
+          const basis = stableReceiptJson(handAsset);
+          if (gripAssetBasis !== undefined && basis !== gripAssetBasis)
+            return conflict('手工握点的图像身份已变化。');
+          gripAssetBasis = basis;
+        }
+      }
+    }
+    const materialize = (project: Project, shot: Shot): Project => ({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row) });
+    const base = materialize(frozen, old.span.shot), latest = materialize(current, live.span.shot);
+    const proposed = editAnimationPropertyKey(base, { shotId: input.shotId, target, property: input.property, keyTimeMs: input.keyTimeMs }, { value: input.value });
+    const changes = rehearsalChanges(base, proposed, [input.shotId]);
+    if (!changes.length) return conflict('没有实际动作差异。');
+    const rebased = applyRehearsalChanges(latest, changes, { requireSemanticBaseline: true });
+    if (rebased.conflicts.length) return { ...conflict('原值或语义依赖已变化。'), conflicts: rebased.conflicts };
+    const source = current.shots.find(row => row.id === input.shotId)!;
+    const alternate = rebased.project.shots.find(row => row.id === input.shotId)!;
+    if (grip) {
+      const sourceVersions = resolveGripSlipVersions(current, source, grip);
+      const baseline = { ...sourceVersions.baseline, project: current };
+      const beforeCheck = inspectGripSlip(current, { ...grip, shotId: input.shotId });
+      const corrected = inspectGripSlipVersions(baseline, { id: grip.candidateTakeId, shot: alternate, project: current },
+        { ...grip, shotId: input.shotId });
+      if (corrected.status !== 'clear' || corrected.samples.length !== beforeCheck.samples.length ||
+        corrected.samples.some((sample, index) => {
+          const before = beforeCheck.samples[index]!;
+          return sample.addedSlipPx > before.addedSlipPx + 1e-6 ||
+            stableReceiptJson(sample.candidate.hand) !== stableReceiptJson(before.candidate.hand);
+        })) return conflict('单键横移不能安全消除本段滑动，未建立候选。');
+    }
+    const set = live.take ?? { shotId: source.id, activeId: createId(), takes: [] };
+    const prior = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+    const takeId = createId();
+    const label = '局部返工 ' + takeId;
+    const candidateProject = ProjectSchema.parse({ ...current,
+      shotTakes: [...(current.shotTakes ?? []).filter(row => row.shotId !== source.id),
+        { ...set, takes: [...prior, { id: takeId, name: label, overrides: shotTakeOverrides(source, alternate) }] }],
+      editorialSequences: current.editorialSequences!.map(sequence => sequence.id !== input.sequenceId ? sequence : {
+        ...sequence, occurrences: sequence.occurrences.map(row => row.id !== input.occurrenceId ? row : {
+          ...row, takeId,
+        }),
+      }),
+    });
+    return { status: 'ready' as const, candidateProject, takeId, changes, occurrenceId: input.occurrenceId,
+      preserved: '当前其它对象及其手调、其它出场与原源镜保持不变' };
+  } catch (error) { return conflict(error instanceof Error ? error.message : '候选无法重建。'); }
 }

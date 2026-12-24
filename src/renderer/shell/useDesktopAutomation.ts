@@ -1,3 +1,4 @@
+import { verifyCreativeIntentAudio } from '../features/timeline/verifyCreativeIntentAudio';
 import { executeRecordingDecision } from './desktopAutomationRecordingReview';
 import { executeKneeAuditionApply } from './KneeAuditionAutomation';
 import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './desktopAutomationDialogueSplice';
@@ -43,7 +44,7 @@ interface EditorTransportState {
   previewOpen: boolean;
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
-type EditorState = { autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
+type EditorState = { readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -102,12 +103,33 @@ export function useDesktopAutomation(state: EditorState): void {
         const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
             && request.command.action.observeAfter && syncAssetImport
           ? (async () => {
-              const result = executeDesktopAutomationEdit(request, latest.current.previewDraft);
+              const result = executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration);
               const snapshot = editorProjectStore.getSnapshot();
               if (result.ok && result.data.status === 'confirmed' && snapshot && snapshot.revision === result.data.revision) {
                 try { await syncAssetImport(snapshot); } catch { /* Main still verifies the revision before capture. */ }
               }
               return result;
+            })()
+          : !expired && request.command.name === 'rehearsal' && (request.command.action.kind === 'occurrence-sound-start' ||
+              request.command.action.kind === 'occurrence-sound-preview' || request.command.action.kind === 'occurrence-sound-accept')
+          ? (async () => {
+              const command = request.command as Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
+              const action = command.action;
+              const snapshot = editorProjectStore.getSnapshot();
+              if (!snapshot || command.session.projectId !== snapshot.project.id ||
+                  command.session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+                  !('expectedRevision' in action) || action.expectedRevision !== snapshot.revision)
+                return { ok: false as const, code: 'REVISION_CONFLICT' as const, message: '工程已变化。' };
+              const assetId = action.kind === 'occurrence-sound-start' ? action.input.sourceAssetId :
+                action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept' ? action.sourceAssetId : undefined;
+              try {
+                if (!assetId) throw Error('音效原件不明确。');
+                await verifyCreativeIntentAudio(snapshot, assetId);
+                if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程或编辑授权已变化。');
+                return executeDesktopAutomation(request, latest.current.previewDraft, assetId, undefined, undefined, undefined, 'static', latest.current.readPreviewGeneration);
+              } catch (error) {
+                return { ok: false as const, code: 'COMMAND_FAILED' as const, message: error instanceof Error ? error.message : '原件核对失败。' };
+              }
             })()
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
@@ -184,7 +206,7 @@ export function useDesktopAutomation(state: EditorState): void {
           });
           return;
         }
-        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft) });
+        bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration) });
       }
     }
 

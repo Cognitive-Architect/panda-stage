@@ -7,7 +7,7 @@ import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { exportFrameIndexAtOrAfter, frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
-import { reviewPosition } from '../../domain/services/ReviewMarkService';
+import { reviewPosition, intentionalOcclusionStatus } from '../../domain/services/ReviewMarkService';
 import { buildStagePickToken, describeStageLayerTarget, resolveStagePickOccurrence, resolveStagePickStack } from '../../domain/services/StagePickService';
 import { inspectSharedSceneViews, previewSharedDoorContinuation, previewSharedScenePush, sharedSceneChangedShots } from '../../domain/services/SharedSceneContinuityService';
 import { updateSharedSceneDefaultCamera, updateSharedSceneMember } from '../../domain/services/SharedSceneService';
@@ -469,7 +469,7 @@ function readSnapshot(sessionId: string, snapshot: EditorProjectSnapshot, instan
       const marks = (shot.reviewMarks ?? []).filter(mark => (!target.layerId || mark.target?.layerId === target.layerId) &&
         intersects(mark.range ?? { startMs: mark.timeMs, endMs: mark.timeMs }, target));
       return ok({ shotId: shot.id, ...projectPage(marks, target, mark => [mark.target?.name, mark.text].join(' '),
-        mark => ({ ...mark, frame: frameIndexForTimeMs(mark.timeMs), ...reviewPosition(project, shot, mark) })) });
+        mark => ({ ...mark, frame: frameIndexForTimeMs(mark.timeMs), ...reviewPosition(project, shot, mark), occlusionIntentStatus: intentionalOcclusionStatus(project, shot, mark) })) });
     }
     case 'part-motion':
       try { return ok(readPartMotion(project, target)); }

@@ -615,6 +615,40 @@ afterEach(() => {
  * G2 — stable session + internal timeline production linkage.
  * ------------------------------------------------------------------------- */
 
+it('displays the actual selected group source or unique occurrence in visible canvas chrome (#2257 R14)', () => {
+  const fixture = buildThreeFrameNativeProject();
+  const shot = fixture.project.shots.find(row => row.id === fixture.shotId)!;
+  const second = { ...shot.layers.find(row => row.id === fixture.layerId)!,
+    id: '12900000-0000-4000-8000-000000000091', zIndex: 999 };
+  const sequenceId = '12900000-0000-4000-8000-000000000092';
+  const first = { id: '12900000-0000-4000-8000-000000000093', shotId: shot.id,
+    sourceInMs: 0, sourceOutMs: shot.durationMs };
+  const project = ProjectSchema.parse({ ...fixture.project,
+    shots: fixture.project.shots.map(row => row.id === shot.id ? { ...row, layers: [...row.layers, second] } : row),
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '试拍序列', occurrences: [first] }],
+  });
+  const harness = mountCanvasStage({ ...fixture, project });
+  const getLabel = () => harness.container.querySelector<HTMLOutputElement>('[data-testid="canvas-selection-location"]');
+  act(() => {
+    timelineUiStore.seek(0, shot.durationMs);
+    selectionStore.toggleLayerSelection(second.id);
+  });
+  expect(getLabel()?.textContent).toBe('试拍序列 · 出场 1');
+  expect(getLabel()?.closest('[hidden]')).toBeNull();
+  const repeated = ProjectSchema.parse({ ...project, editorialSequences: [{ id: sequenceId, name: '试拍序列',
+    occurrences: [first, { ...first, id: '12900000-0000-4000-8000-000000000094' }] }] });
+  act(() => editorProjectStore.updateProject(repeated));
+  expect(getLabel()).toBeNull();
+  act(() => {
+    selectionStore.select(fixture.layerId);
+    selectionStore.toggleLayerSelection(second.id);
+  });
+  expect(getLabel()?.textContent).toBe('重复出场 · 仅源图层');
+  expect(getLabel()?.closest('[hidden]')).toBeNull();
+  act(() => selectionStore.clear());
+  expect(getLabel()).toBeNull();
+});
+
 describe('issue #1527 nested scope exposure continuity in real CanvasStage', () => {
   it.each([true, false])('falls back locally on held exposure without clearing 500ms (authoring=%s)', (authoring) => {
     const fixture = buildHeldNativeProject();

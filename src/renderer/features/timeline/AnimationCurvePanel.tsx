@@ -1,7 +1,7 @@
 import { NumericField } from '../../ui/NumericField';
 import { snapBezierHandleY } from './curveHandleSnapping';
 import './curveNumericFields.css';
-import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import {
   RICH_EASING_DIRECTIONS, RICH_EASING_FAMILIES, animationTargetIdentity, bakeRichEasingToPropertySegments,
   characterFaceAndMouthPartIds, editAnimationPropertyKey, editOpacityEventKey, evaluateAnimationEase,
@@ -16,6 +16,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
+import { OrdinaryGroupRetimeControls } from './OrdinaryGroupRetimeControls';
 import { AnimationKeyRangeControls } from './AnimationKeyRangeControls';
 import type { AnimationCurveDraft } from './AnimationCurveDraft';
 import { commitDiscreteKeyEasing } from './dopeSheetEditing';
@@ -128,6 +129,26 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       ],
     });
   }
+  const draftOwnerRef = useRef<'group' | 'curve' | null>(null);
+  const [draftOwner, setDraftOwner] = useState<'group' | 'curve' | null>(null);
+  const publishCurveDraft = useCallback((value: AnimationCurveDraft | null) => {
+    draftOwnerRef.current = value ? 'curve' : null;
+    setDraftOwner(draftOwnerRef.current);
+    onDraft?.(value);
+  }, [onDraft]);
+  const publishGroupDraft = useCallback((value: AnimationCurveDraft | null) => {
+    if (!value && draftOwnerRef.current !== 'group') return;
+    if (value) {
+      const active = drag.current;
+      drag.current = null;
+      if (active && svg.current?.hasPointerCapture(active.pointer)) svg.current.releasePointerCapture(active.pointer);
+      setHandles(undefined);
+      setRichDraft(null);
+    }
+    draftOwnerRef.current = value ? 'group' : null;
+    setDraftOwner(draftOwnerRef.current);
+    onDraft?.(value);
+  }, [onDraft]);
   const [trackId, setTrackId] = useState('');
   const [keyTime, setKeyTime] = useState(0);
   const [handles, setHandles] = useState<AnimationBezier>();
@@ -253,15 +274,15 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   useEffect(() => () => onDraft?.(null), [onDraft]);
   useEffect(() => {
     if (!hasStaleRichDraft) return;
-    onDraft?.(null);
+    publishCurveDraft(null);
     if (!richDraftOnLayer) setRichDraft(null);
-  }, [hasStaleRichDraft, richDraftOnLayer, onDraft]);
+  }, [hasStaleRichDraft, richDraftOnLayer, publishCurveDraft]);
 
   function cancel(): void {
     const active = drag.current;
     drag.current = null;
     if (active && svg.current?.hasPointerCapture(active.pointer)) svg.current.releasePointerCapture(active.pointer);
-    onDraft?.(null);
+    publishCurveDraft(null);
     setHandles(undefined);
     setRichDraft(null);
   }
@@ -314,7 +335,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       active.handles = active.initial;
       active.draft = undefined;
       setHandles(undefined);
-      onDraft?.(null);
+      publishCurveDraft(null);
       return;
     }
     const x = clamp((location.x - chart.left) / chart.width);
@@ -333,7 +354,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         timeMs: Math.round(key.timeMs + (next.timeMs - key.timeMs) * Math.min(0.95, Math.max(0.05, x))),
       };
       setHandles(adjusted);
-      onDraft?.(active.draft);
+      publishCurveDraft(active.draft);
       setError('');
     } catch (cause) {
       cancel();
@@ -360,7 +381,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       try {
         const project = edit({ curveToNext: { bezier: nextPoints } }, state.project);
         setHandles(nextPoints);
-        onDraft?.({ project, projectInstanceId: instance, revision: state.revision, shotId: shot.id, layerId: layer.id,
+        publishCurveDraft({ project, projectInstanceId: instance, revision: state.revision, shotId: shot.id, layerId: layer.id,
           timeMs: Math.round((key.timeMs + next.timeMs) / 2) });
       } catch (cause) {
         cancel();
@@ -404,7 +425,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       : [];
     if (!applicability.applicable || keyTimesMs.length < 2) {
       setRichDraft(null);
-      onDraft?.(null);
+      publishCurveDraft(null);
       return;
     }
     try {
@@ -429,7 +450,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         keyTimesMs,
         presetId,
       });
-      onDraft?.({
+      publishCurveDraft({
         project: result.project,
         projectInstanceId: instance,
         revision: state.revision,
@@ -440,7 +461,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       setError('');
     } catch (cause) {
       setRichDraft(null);
-      onDraft?.(null);
+      publishCurveDraft(null);
       setError(cause instanceof Error ? cause.message : '无法预览丰富缓动。');
     }
   }
@@ -451,7 +472,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       ? current(richDraft.revision, richDraft.projectInstanceId)
       : current();
     if (!state) {
-      onDraft?.(null);
+      publishCurveDraft(null);
       return;
     }
     if (richDraft && (
@@ -464,7 +485,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       richDraft.keyTimesMs.length !== richKeyTimes.length ||
       !richDraft.keyTimesMs.every((timeMs, idx) => timeMs === richKeyTimes[idx])
     )) {
-      onDraft?.(null);
+      publishCurveDraft(null);
       return;
     }
     try {
@@ -476,7 +497,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         keyTimesMs: richKeyTimes,
       });
       setRichDraft(null);
-      onDraft?.(null);
+      publishCurveDraft(null);
       if (result.project !== state.project) {
         editorProjectStore.updateProject(result.project, '应用丰富缓动');
       }
@@ -517,7 +538,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     const stop = () => { if (drag.current) cancel(); };
     window.addEventListener('blur', stop);
     return () => window.removeEventListener('blur', stop);
-  }, [onDraft]);
+  }, [publishCurveDraft]);
 
   function cancelPropertyDraft(): void {
     cancel();
@@ -531,7 +552,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   return <section className="animation-curve-panel" aria-label="属性曲线" onKeyDown={(event) => {
     if (event.key !== 'Escape') return;
     event.stopPropagation();
-    if (drag.current || richDraft !== null || hasStaleRichSelection || trackMissing) {
+    if (draftOwner === 'group' || drag.current || richDraft !== null || hasStaleRichSelection || trackMissing) {
       cancelPropertyDraft();
     } else onClose?.();
   }}>
@@ -826,6 +847,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       <Button data-testid="retime-range-apply" disabled={layer.locked || staleReverseRange || startMs >= endMs ||
         (rangeMode !== 'reverse' && (!Number.isSafeInteger(rangeFrames) ||
           (rangeMode === 'move' ? rangeFrames === 0 : rangeFrames < 1)))} onClick={retime}>应用到当前属性</Button>
+      <OrdinaryGroupRetimeControls snapshot={snapshot} shot={shot} layerId={layer.id} selected={selectedTimeItems} ownsDraft={draftOwner === 'group'} onDraft={publishGroupDraft} />
       <AnimationKeyRangeControls
         key={String(instance) + shot.id + layer.id}
         track={track} snapshot={snapshot} shotId={shot.id} durationMs={shot.durationMs}

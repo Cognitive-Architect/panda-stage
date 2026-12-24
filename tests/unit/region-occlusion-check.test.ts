@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { readRigidOcclusionContour } from '../../src/main/ipc/desktop-automation-occlusion-contour';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { readEditorialEyeReview, readRehearsalPerformanceReview } from '../../src/main/ipc/desktop-automation-performance-review';
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { inspectRegionOcclusion } from '../../src/domain/services/RegionOcclusionCheckService';
@@ -239,4 +243,93 @@ describe('region occlusion inspection (#2139)', () => {
       editorProjectStore.clear();
     }
   });
+});
+
+
+it('keeps a transparent interior and semi-transparent source as geometric suspicion, never actual eye-cover proof', async () => {
+  const f = buildBagFlightFixture();
+  const data = new Uint8Array(200 * 200 * 4);
+  // Authored opaque bounds include the clear interior; no rectangle can decide
+  // whether this ring actually covers the eyes after compositing.
+  for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) {
+    const edge = x < 20 || x >= 180 || y < 20 || y >= 180;
+    data[(y * 200 + x) * 4 + 3] = edge ? 128 : 0;
+  }
+  const png = encodeRgbaPng({ width: 200, height: 200, data });
+  const project = ProjectSchema.parse({ ...f.project, assets: f.project.assets.map(asset => asset.id === f.bagAssetId
+    ? { ...asset, sha256: createHash('sha256').update(png).digest('hex') } : asset) });
+  const lane = { id: f.shotId, version: 1, project, shot: project.shots[0]! };
+  const rules = { eyeOcclusion: { occluderLayerId: f.bagLayerId, subjectLayerId: IDS.layerChar,
+    eyeRegion: { x: 470, y: 270, width: 60, height: 60 } } };
+  const known = await readRehearsalPerformanceReview('test', { getByteLength: async () => png.length,
+    read: async () => ({ bytes: png, mimeType: 'image/png' }) }, rules, lane, 8, 12, undefined, 'static');
+  expect(known.eye).toMatchObject({ evidence: 'geometric-suspicion', status: 'occluded',
+    peak: { frame: 10 }, peakPictureFrames: [10, 9, 11].map(frame => ({ frame, timeMs: frameTimeMs(frame, 24) })) });
+  const missing = await readRehearsalPerformanceReview('test', { getByteLength: async () => png.length,
+    read: async () => { throw Error('fixture missing'); } }, rules, lane, 8, 12, undefined, 'static');
+  expect(missing.eye).toMatchObject({ evidence: 'geometric-suspicion', status: 'unverified' });
+  expect(missing.eye?.peakPictureFrames).toBeUndefined();
+});
+
+it('binds output eye evidence to the selected repeated appearance and never rounds foreign or off-grid frames', async () => {
+  const f = buildBagFlightFixture();
+  const png = encodeRgbaPng({ width: 200, height: 200, data: new Uint8Array(200 * 200 * 4).fill(255) });
+  const sequenceId = '70000000-0000-4000-8000-000000000010';
+  const first = '70000000-0000-4000-8000-000000000011', second = '70000000-0000-4000-8000-000000000012';
+  const project = ProjectSchema.parse({ ...f.project, assets: f.project.assets.map(asset => asset.id === f.bagAssetId
+    ? { ...asset, sha256: createHash('sha256').update(png).digest('hex') } : asset),
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复出镜', occurrences: [
+      { id: first, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 500 },
+      { id: second, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1000 },
+    ] }] });
+  const rules = { eyeOcclusion: { occluderLayerId: f.bagLayerId, subjectLayerId: IDS.layerChar,
+    eyeRegion: { x: 470, y: 270, width: 60, height: 60 } } };
+  const media = { getByteLength: async () => png.length, read: async () => ({ bytes: png, mimeType: 'image/png' }) };
+  const lane = { id: first, version: 2, project, shot: project.shots[0]! };
+  const result = await readEditorialEyeReview('test', media, rules, lane, [9, 21, 22], sequenceId, second, 'static');
+  expect(result.eye).toMatchObject({
+    outputScope: { sequenceId, occurrenceId: second, candidateId: first, candidateVersion: 2 },
+    peak: { frame: 21, timeMs: 875 },
+    checkedRanges: [{ firstFrame: 21, lastFrame: 21 }],
+    unverifiedRanges: [{ firstFrame: 9, lastFrame: 9 }, { firstFrame: 22, lastFrame: 22 }],
+  });
+});
+
+it('checks actual retained pixels against opaque rigid silhouettes, retaining notch, same-color and semitransparent distinctions', async () => {
+  const base = buildProject();
+  const frontId = '70000000-0000-4000-8000-000000000020';
+  const red = [220, 10, 10, 255], blue = [10, 10, 220, 255];
+  const back = encodeRgbaPng({ width: 4, height: 4, data: Uint8Array.from(Array.from({ length: 16 }, () => red).flat()) });
+  const frontData = Uint8Array.from(Array.from({ length: 16 }, (_, i) => i === 1 ? [0, 0, 0, 0]
+    : i === 2 ? red : i === 3 ? [10, 10, 220, 128] : blue).flat());
+  const front = encodeRgbaPng({ width: 4, height: 4, data: frontData });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const source = base.assets.find(asset => asset.id === IDS.assetBg)!;
+  const project = ProjectSchema.parse({ ...base, assets: [
+    ...base.assets.filter(asset => asset.id !== IDS.assetBg), { ...source, width: 4, height: 4, sha256: hash(back) },
+    { ...source, id: frontId, relativePath: 'assets/occluder.png', width: 4, height: 4, sha256: hash(front) },
+  ], shots: [{ ...base.shots[0]!, backgroundLayerId: null, timelineEvents: [], dialogues: [], layers: [
+    { ...base.shots[0]!.layers[0]!, x: 102, y: 102 },
+    { ...base.shots[0]!.layers[1]!, x: 102, y: 102, source: { kind: 'asset', assetId: frontId } },
+  ] }] });
+  const shot = project.shots[0]!;
+  const data = new Uint8Array(project.width * project.height * 4);
+  for (let y = 100; y < 104; y++) for (let x = 100; x < 104; x++) {
+    const i = (y - 100) * 4 + x - 100;
+    data.set(i === 1 || i === 2 ? red : i === 3 ? [115, 10, 115, 255] : blue, (y * project.width + x) * 4);
+  }
+  const output = encodeRgbaPng({ width: project.width, height: project.height, data });
+  const media = { getByteLength: async (_root: string, asset: typeof source) => asset.id === frontId ? front.length : back.length,
+    read: async (_root: string, _project: typeof project, asset: typeof source) => ({ bytes: asset.id === frontId ? front : back, mimeType: 'image/png' }) };
+  const rule = { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, eyeRegion: { x: 100, y: 100, width: 4, height: 4 } };
+  const actual = await readRigidOcclusionContour('test', media, project, shot, 0, 0, rule, output, 'static');
+  expect(actual).toMatchObject({ coveredPixels: 13, exposedPixels: 1, unknownPixels: 2, pngSha256: hash(output) });
+  // A source-matching alpha footprint is not evidence if the composed colors differ.
+  data.set(red, (100 * project.width + 100) * 4);
+  const changed = encodeRgbaPng({ width: project.width, height: project.height, data });
+  expect(await readRigidOcclusionContour('test', media, project, shot, 0, 0, rule, changed, 'static'))
+    .toMatchObject({ coveredPixels: 12, exposedPixels: 1, unknownPixels: 3 });
+  expect(await readRigidOcclusionContour('test', media, project, { ...shot, layers: [
+    ...shot.layers, { ...shot.layers[1]!, id: '70000000-0000-4000-8000-000000000021' },
+  ] }, 0, 0, rule, output, 'static')).toBeUndefined();
 });

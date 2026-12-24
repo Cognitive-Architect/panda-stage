@@ -7,10 +7,11 @@ import {
   editAnimationPropertyKey, editOpacityEventKey, evaluateShotAtTime,
   keySelectedAnimationTargets,
   retimeAnimationPropertyRange,
+  DialogueService,
   type AnimationInterpolation,
 } from '../../../src/domain';
 import { animationCoreFixture } from '../../helpers/animationCoreFixture';
-import { IDS } from './testProject';
+import { buildProject, IDS } from './testProject';
 
 describe('Animation Core V0 persisted contract', () => {
   it('round-trips an opacity curve while preserving legacy interval evaluation', () => {
@@ -53,6 +54,34 @@ describe('Animation Core V0 persisted contract', () => {
     expect(keys('hold', 6)[3]!.interpolationToNext).toBe('step');
     expect(() => keys('scale', 36)).toThrow('遇到其他关键帧');
     expect(track.keys.map(({ timeMs }) => timeMs)).toEqual([0, 500, 750, 1000, 2000]);
+  });
+  it('protects native dialogue-bound keys during property-range retiming without blocking independent edits', () => {
+    const dialogueId = '71000000-0000-4000-8000-000000000004';
+    const anchorId = '71000000-0000-4000-8000-000000000005';
+    const project = new DialogueService({ createId: () => dialogueId }).create(buildProject(), {
+      shotId: IDS.shot, text: '击中', pointTimeMs: 0, speakerType: 'narrator',
+    });
+    const shot = project.shots[0]!;
+    const layer = shot.layers.find(({ id }) => id === IDS.layerAsset)!;
+    const target = { kind: 'layer' as const, layerId: layer.id };
+    const property = 'transform.offsetX' as const;
+    layer.shotMotion = { tracks: [{ target, property, keys: [0, 500, 750, 1000, 2000].map((timeMs, index) => ({
+      timeMs, value: index * 10, interpolationToNext: 'linear', ...(timeMs === 750 ? { dialogueAnchorId: anchorId } : {}),
+    })) }] };
+    shot.dialogueAnchors = [{ id: anchorId, dialogueId, edge: 'start', offsetMs: 750,
+      target: { kind: 'motion', layerId: layer.id, keyCount: 1 } }];
+    const valid = ProjectSchema.parse(project);
+    const before = JSON.stringify(valid);
+    const address = { shotId: shot.id, target, property };
+    expect(() => retimeAnimationPropertyRange(valid, address, { startMs: 500, endMs: 750, mode: 'hold', frames: 1 })).toThrow('对白锚点');
+    expect(() => retimeAnimationPropertyRange(valid, address, { startMs: 500, endMs: 1000, mode: 'move', frames: -1 })).toThrow('对白锚点');
+    expect(() => retimeAnimationPropertyRange(valid, address, { startMs: 500, endMs: 1000, mode: 'scale', frames: 18 })).toThrow('对白锚点');
+    expect(JSON.stringify(valid)).toBe(before);
+    const legal = retimeAnimationPropertyRange(valid, address, { startMs: 750, endMs: 1000, mode: 'scale', frames: 5 });
+    const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(legal)));
+    expect(saved.shots[0]!.dialogueAnchors).toEqual(valid.shots[0]!.dialogueAnchors);
+    expect(saved.shots[0]!.layers.find(({ id }) => id === layer.id)!.shotMotion!.tracks[0]!.keys[2])
+      .toEqual(valid.shots[0]!.layers.find(({ id }) => id === layer.id)!.shotMotion!.tracks[0]!.keys[2]);
   });
   it('inserts one sampled key per selected track while preserving curved and stepped motion', () => {
     const { project, layerId } = animationCoreFixture();

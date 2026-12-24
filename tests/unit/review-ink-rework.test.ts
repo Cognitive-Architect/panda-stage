@@ -262,3 +262,59 @@ it('shows occurrence selector and plain Chinese conflict labels without internal
     vi.unstubAllGlobals();
   }
 });
+
+
+it('navigates past historical marks in another occurrence in both directions without mutating them', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const sequenceId = randomUUID(), oldSequenceId = randomUUID(), occurrenceId = randomUUID(), oldOccurrenceId = randomUUID();
+  let project = ProjectSchema.parse({ ...buildProject(), activeEditorialSequenceId: sequenceId,
+    editorialSequences: [
+      { id: sequenceId, name: '当前序列', occurrences: [{ id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 }] },
+      { id: oldSequenceId, name: '历史序列', occurrences: [{ id: oldOccurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 }] },
+    ],
+  });
+  for (const [frame, text, occurrence] of [
+    [1, 'A', { sequenceId, occurrenceId }],
+    [2, 'B', { sequenceId: oldSequenceId, occurrenceId: oldOccurrenceId }],
+    [3, 'C', { sequenceId, occurrenceId }],
+  ] as const) {
+    project = editReviewMarks(project, IDS.shot, { action: 'add', tool: 'ellipse',
+      points: [{ x: 10, y: 20 }, { x: 30, y: 40 }], timeMs: frameTimeMs(frame), text, occurrence,
+      layerId: IDS.layerAsset });
+  }
+  const transform = calculateViewportTransform({ width: 960, height: 540 }, 'fit');
+  const render = async () => {
+    const snap = editorProjectStore.getSnapshot()!;
+    await act(async () => root.render(createElement(ReviewInk, {
+      shot: snap.project.shots[0]!, snapshot: snap, instanceId: editorProjectStore.getProjectInstanceId()!,
+      timeMs: timelineUiStore.getSnapshot().currentTimeMs, camera: false, transform, hit: () => IDS.layerAsset,
+      onCamera: () => undefined, onClose: () => undefined,
+    })));
+  };
+  try {
+    editorProjectStore.open('review-ink-history.pandastage', project);
+    shotStore.select(IDS.shot);
+    timelineUiStore.seek(frameTimeMs(1), 3000);
+    await render();
+    expect(host.querySelector<HTMLInputElement>('[aria-label="批注内容"]')?.value).toBe('A');
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="下一条批注"]')!.click());
+    await render();
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(frameTimeMs(3));
+    expect(host.querySelector<HTMLInputElement>('[aria-label="批注内容"]')?.value).toBe('C');
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="上一条批注"]')!.click());
+    await render();
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(frameTimeMs(1));
+    expect(host.querySelector<HTMLInputElement>('[aria-label="批注内容"]')?.value).toBe('A');
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.reviewMarks).toEqual(project.shots[0]!.reviewMarks);
+    expect(host.textContent).toContain('另有 1 条历史批注');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    editorProjectStore.clear();
+    selectionStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

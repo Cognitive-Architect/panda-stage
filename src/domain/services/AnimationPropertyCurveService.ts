@@ -303,6 +303,7 @@ export function retimeAnimationPropertyRange(
     keys.splice(start, end - start + 1, ...reversed, selected.at(-1)!);
   } else if (range.mode === 'hold') {
     const endKey = keys[end]!;
+    if (endKey.dialogueAnchorId) throw Error('不能移动或覆盖对白锚点；请使用对白关联调整。');
     keys[end] = { timeMs: endKey.timeMs, value: endKey.value, interpolationToNext: 'step' };
     keys.splice(end + 1, 0, { ...endKey, timeMs: frameTimeMs(endFrame + range.frames) });
   } else {
@@ -312,6 +313,7 @@ export function retimeAnimationPropertyRange(
       const frame = range.mode === 'move' ? position + range.frames
         : startFrame + Math.round((position - startFrame) * range.frames / (endFrame - startFrame));
       if (frame < 0) throw new Error('选段不能移动到镜头外。');
+      if (key.dialogueAnchorId && frame !== position) throw Error('不能移动或覆盖对白锚点；请使用对白关联调整。');
       keys[index] = { ...key, timeMs: frameTimeMs(frame) };
     }
   }

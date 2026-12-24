@@ -19,6 +19,7 @@ export interface EditorialPreviewGeometry {
   /** Internal guard for a transient Project comparison; never a command-supplied model. */
   readOnlySource?: Project;
   takeAudition?: import('../../../domain/services/EditorialSequenceService').EditorialTakeAudition;
+  soundAudition?: import('../../../domain/services/EditorialCueRetimeService').OccurrenceSoundAuditionPlan;
   sceneCutEdits?: 'saved-version';
 }
 

@@ -15,9 +15,10 @@ export const RevealPointSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('subtitle'), ...ShotRef, dialogueId: IdSchema }),
   z.strictObject({ kind: z.literal('sequence-subtitle'), cueId: IdSchema }),
 ]);
+export const EditorialCharacterKnowledgeStateSchema = z.enum(['saw', 'heard', 'misread', 'pretends', 'unaware']);
 const Knowledge = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('character'), characterId: IdSchema,
-    state: z.enum(['saw', 'heard', 'misread', 'pretends', 'unaware']),
+    state: EditorialCharacterKnowledgeStateSchema,
     at: RevealPointSchema, note: Note.optional() }),
   z.strictObject({ kind: z.literal('narrator'), at: RevealPointSchema, note: Note.optional() }),
 ]);

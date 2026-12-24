@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { LayerMotionService, ProjectSchema, migrateProject, ShotService, upsertCharacterActionEvent } from '../../src/domain';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerSelectionStore } from '../../src/renderer/stores/selectionStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
@@ -9,6 +10,93 @@ import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProje
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
 describe('LayerSelectionStore project boundary', () => {
+  it('notifies editing-scope invalidation even without a selected layer, not on unrelated source edits', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const project = editShotTake(buildProject(), IDS.shot, { kind: 'fork', name: '第二次' });
+    editor.open('D:/scope-notification', project);
+    let notifications = 0;
+    const stop = selection.subscribeEditingScopeInvalidated(() => { notifications++; });
+    try {
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      editor.updateProject(ProjectSchema.parse({ ...project, name: '同一工程' }));
+      expect(notifications).toBe(0);
+      const current = editor.getSnapshot()!.project;
+      const other = current.shotTakes![0]!.takes.find(take => take.id !== current.shotTakes![0]!.activeId)!;
+      editor.updateProject(editShotTake(current, IDS.shot, { kind: 'switch', takeId: other.id }));
+      expect(notifications).toBe(1);
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      stop();
+      editor.clear();
+      expect(notifications).toBe(1);
+    } finally { stop(); selection.dispose(); shots.dispose(); }
+  });
+
+  it('does not carry an exact group or time selection into another take even when content IDs match', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const base = new LayerMotionService().applyTransform(buildProject(), {
+      shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 1000, autoKey: true,
+    }, { x: 100 });
+    try {
+      editor.open('D:/take-group', editShotTake(base, IDS.shot, { kind: 'fork', name: '第二次' }));
+      selection.select(IDS.layerChar);
+      selection.toggleLayerSelection(IDS.layerAsset);
+      selection.selectRootKeys([1000]);
+      expect(selection.getSelectedLayerIds()).toEqual([IDS.layerChar, IDS.layerAsset]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([1000]);
+      const current = editor.getSnapshot()!.project;
+      const other = current.shotTakes![0]!.takes.find(take => take.id !== current.shotTakes![0]!.activeId)!;
+      editor.updateProject(editShotTake(current, IDS.shot, { kind: 'switch', takeId: other.id }));
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([]);
+    } finally { selection.dispose(); shots.dispose(); }
+  });
+
+  it('clears an ordinary singleton when switching to an identical-content alternate Take', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    try {
+      editor.open('D:/single-take', buildProject());
+      selection.select(IDS.layerAsset);
+      editor.updateProject(editShotTake(editor.getSnapshot()!.project, IDS.shot, { kind: 'fork', name: '第二次' }));
+      // Explicitly forking an active alternate is not original-base materialization.
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      selection.select(IDS.layerAsset);
+      const current = editor.getSnapshot()!.project;
+      const other = current.shotTakes![0]!.takes.find(take => take.id !== current.shotTakes![0]!.activeId)!;
+      editor.updateProject(editShotTake(current, IDS.shot, { kind: 'switch', takeId: other.id }));
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+    } finally { selection.dispose(); shots.dispose(); }
+  });
+
+  it('keeps an ordinary source-layer pick but clears its time keys when a sequence is removed', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const sequenceId = '00000000-0000-4000-8000-000000000991';
+    const occurrenceId = '00000000-0000-4000-8000-000000000992';
+    const base = new LayerMotionService().applyTransform(buildProject(), {
+      shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 1000, autoKey: true,
+    }, { x: 100 });
+    const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '作品', occurrences: [{
+        id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1500,
+      }] }] });
+    try {
+      editor.open('D:/source-selection', project);
+      selection.select(IDS.layerAsset);
+      selection.selectRootKeys([1000]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([1000]);
+      editor.updateProject(ProjectSchema.parse({ ...project, activeEditorialSequenceId: undefined, editorialSequences: undefined }));
+      expect(selection.getSelectedLayerIds()).toEqual([IDS.layerAsset]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([]);
+    } finally { selection.dispose(); shots.dispose(); }
+  });
+
   it('owns precise root-key selection as session state and reconciles deletion/layer/reopen boundaries', () => {
     const editor = new EditorProjectStore();
     const shots = new ShotStore(editor, new ShotService());

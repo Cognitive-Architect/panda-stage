@@ -129,7 +129,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
   const service = new ExportService(renderer, new FileSystemService(dir), testAudio ? sound : undefined);
   let dropFirstChunkFrame = false;
   let collidePlayback = false;
-  let dropPriorityFrame = false;
+  let dropPriorityFrame: number | undefined;
   let dropDefaultLaneOpeningAudio = false;
   let soundtrackRenders = 0;
   let defaultOpeningAudioPath: string | undefined;
@@ -153,10 +153,11 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     },
     startPngSequenceExport: (...args) => {
       const job = service.startPngSequenceExport(...args);
-      if (dropPriorityFrame) {
-        dropPriorityFrame = false;
+      if (dropPriorityFrame !== undefined) {
+        const missingPriority = dropPriorityFrame;
+        dropPriorityFrame = undefined;
         return { ...job, completion: job.completion.then(async result => {
-          await unlink(path.join(result.outputPath, 'frame_000000.png'));
+          await unlink(path.join(result.outputPath, 'frame_' + String(missingPriority).padStart(6, '0') + '.png'));
           return result;
         }) };
       }
@@ -691,7 +692,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     onRenderedTime = undefined;
     expect(firstRound).toMatchObject({ ok: true, data: { status: 'running', priorityFramesReady: true,
       progress: { basis: 'main-admission-to-verified-artifacts', firstReadableFrameMs: expect.any(Number),
-        prioritiesReadableMs: expect.any(Number) },
+        targetReadableMs: expect.any(Number), prioritiesReadableMs: expect.any(Number) },
       candidates: Array.from({ length: 4 }, () => expect.objectContaining({ completedFrames: 1,
         frames: expect.arrayContaining([expect.objectContaining({ frameIndex: 27, path: expect.any(String) })]) })) } });
     expect(firstDigest).toMatchObject({ ok: true, data: { status: 'running', imageReferences: 4,
@@ -752,7 +753,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(priorityResult).toMatchObject({ status: 'completed', completedCandidates: 4,
       priorityFrames: [27], priorityFramesReady: true,
       progress: { projectionBuilds: 4, projectionReuses: testAudio ? 8 : 12,
-        firstReadableFrameMs: expect.any(Number), prioritiesReadableMs: expect.any(Number),
+        firstReadableFrameMs: expect.any(Number), targetReadableMs: expect.any(Number), prioritiesReadableMs: expect.any(Number),
         firstPlayableMs: expect.any(Number), fullReadyMs: expect.any(Number), settledMs: expect.any(Number),
         ...(testAudio && { firstAudiblePlayableMs: expect.any(Number) }) },
     });
@@ -770,9 +771,9 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect(reopened.progress.reopenedAtMs).toEqual(expect.any(Number));
     expect(reopened.progress.reopenedAtMs).toBeGreaterThanOrEqual(reopened.progress.fullReadyMs);
     const readiness = priorityResult.progress;
-    expect([readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
+    expect([readiness.firstReadableFrameMs, readiness.targetReadableMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
       readiness.fullReadyMs, readiness.settledMs]).toEqual([
-      readiness.firstReadableFrameMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
+      readiness.firstReadableFrameMs, readiness.targetReadableMs, readiness.prioritiesReadableMs, readiness.firstPlayableMs,
       readiness.fullReadyMs, readiness.settledMs,
     ].sort((a, b) => a - b));
     const priorityWork = renderedTimes.slice(workBeforePriority);
@@ -1031,11 +1032,12 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
 
     const damaged = { ...prioritized, jobId: randomUUID() };
     const beforeDamaged = renderedTimes.length;
-    dropPriorityFrame = true;
+    dropPriorityFrame = 0;
     expect((await run('rehearsal', { session, action: damaged })).ok).toBe(true);
     await observation.whenSettled(damaged.jobId);
     const damagedResult = (await run('job.status', { jobId: damaged.jobId })).data;
     expect(damagedResult).toMatchObject({ status: 'partial', priorityFramesReady: false });
+    expect(damagedResult.progress).not.toHaveProperty('targetReadableMs');
     expect(damagedResult.progress).not.toHaveProperty('prioritiesReadableMs');
     expect(damagedResult.progress).not.toHaveProperty('firstPlayableMs');
     expect(damagedResult.progress).not.toHaveProperty('fullReadyMs');
@@ -1052,6 +1054,20 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     expect((await run('job.status', { jobId: repairedPriority.jobId })).data)
       .toMatchObject({ status: 'completed', priorityFramesReady: true });
     expect(renderedTimes.slice(beforeRepair)).toEqual([frameTimeMs(27, project.fps)]);
+
+    // A missing neighbor does not erase a verified target milestone. This
+    // is measured at the priority stage boundary, not individual PNG capture
+    // or physical window presentation.
+    const damagedNeighbor = { ...prioritized, jobId: randomUUID(),
+      continuous: { ...prioritized.continuous, priorityFrames: [27, 28] } };
+    dropPriorityFrame = 1;
+    expect((await run('rehearsal', { session, action: damagedNeighbor })).ok).toBe(true);
+    await observation.whenSettled(damagedNeighbor.jobId);
+    const neighborResult = (await run('job.status', { jobId: damagedNeighbor.jobId })).data;
+    expect(neighborResult).toMatchObject({ status: 'partial', priorityFramesReady: false,
+      priorityFrames: [27, 28], progress: { targetReadableMs: expect.any(Number), clientPresentation: 'not-observed-by-main' } });
+    expect(neighborResult.progress).not.toHaveProperty('prioritiesReadableMs');
+    expect(neighborResult.candidates[0].missing).toEqual([{ startFrame: 28, endFrame: 28 }]);
 
     // Flash F01.1 frame order: yield a readable four-version F121
     // before any of the other 56 final window captures.
@@ -1372,6 +1388,7 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     const reviewed = (await run('job.status', { jobId: review.jobId })).data;
     expect(reviewed.candidates[0].audit.performanceReview.eye).toMatchObject({
       evidence: 'geometric-suspicion', firstFrame: 10, lastFrame: 11, checkedRanges: [{ firstFrame: 10, lastFrame: 11 }], unverifiedRanges: [],
+      peakPictureFrames: [{ frame: 11, timeMs: frameTimeMs(11, project.fps) }, { frame: 10, timeMs: frameTimeMs(10, project.fps) }],
     });
     expect(reviewed.candidates[1].audit.performanceReview.grip).toMatchObject({
       evidence: 'stage-world-grip-offset', status: 'slip-detected', peak: { frame: 10, addedSlipPx: 20 },
@@ -1380,6 +1397,27 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     const summarized = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId: IDS.shot,
       jobId: review.jobId, budget: { level: 'custom', maxImages: 1 } })).data;
     expect(summarized.auditEvidence.candidates[1].performanceReview).toEqual(reviewed.candidates[1].audit.performanceReview);
+    const visualSummary = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId: IDS.shot,
+      jobId: review.jobId, budget: { level: 'custom', maxImages: 4 } })).data;
+    expect(visualSummary.groups).toEqual(expect.arrayContaining([10, 11].map(frameIndex => expect.objectContaining({
+      frameIndex, completeGroup: true, references: expect.arrayContaining(reviewed.candidates.map((candidate: { id: string; version: number }) =>
+        expect.objectContaining({ candidateId: candidate.id, candidateVersion: candidate.version,
+          read: expect.objectContaining({ jobId: review.jobId, shotId: IDS.shot, frameIndex, candidateId: candidate.id }) }))) }))));
+    // Existing GUI verified dual-image read is allowed only at the nominated
+    // audited peak and neighbors, even if no explicit priority was requested.
+    expect(await observation.readPriorityFrame(review.jobId, root, session, revision, 10)).toMatchObject({
+      ok: true, data: { jobId: review.jobId, frameIndex: 10, rows: expect.arrayContaining(reviewed.candidates.map((candidate: { id: string; version: number }) =>
+        expect.objectContaining({ id: candidate.id, version: candidate.version, pngBase64: Buffer.from(png).toString('base64') }))) },
+    });
+    expect(await observation.readPriorityFrame(review.jobId, root, session, revision, 9)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    for (const group of visualSummary.groups) for (const reference of group.references) {
+      const args = { jobId: reference.read.jobId, shotId: reference.read.shotId, candidateId: reference.read.candidateId, frameIndex: reference.read.frameIndex };
+      const read = (await run('rehearsal.frame.read', { ...args, session, expectedRevision: revision })).data;
+      expect(read).toMatchObject({ jobId: review.jobId, candidateId: reference.candidateId, frameIndex: group.frameIndex,
+        shotTimeMs: frameTimeMs(group.frameIndex, project.fps), mimeType: 'image/png' });
+      expect(Buffer.from(read.chunkBase64, 'base64')).toEqual(Buffer.from(png));
+    }
+
     await expect(run('rehearsal', { session, action: { ...review, jobId: randomUUID(),
       continuous: { ...review.continuous, endFrame: 9 } } })).rejects.toThrow();
     expect(editorProjectStore.getSnapshot()).toBe(before);

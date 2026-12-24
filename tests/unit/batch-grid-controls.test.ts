@@ -5,6 +5,8 @@ import { expect, it, vi } from 'vitest';
 import { BatchGridControls } from '../../src/renderer/shell/BatchGridControls';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { screeningObservationScope } from '../../src/shared/screening-observation-coverage';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from './domain/testProject';
 import { ShotService, type Project } from '../../src/domain';
@@ -284,7 +286,7 @@ it('offers only two new candidates after a real native rerank overlaps three acq
   }), () => false);
   type Observe = Parameters<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>[0];
   const jobs: { jobId: string; shotId: string; status: string; frameIndexes: number[];
-    candidateVersions: { id: string; version: number }[]; continuous: boolean;
+    candidateVersions: { id: string; version: number }[]; continuous: boolean; observationScope: string;
     evidence: { elapsedMs: number; status: 'completed'; candidates: { id: string; version: number; frames: { timeMs: number; sha256: string }[] }[] } }[] = [];
   const budget = () => ({ imageLimit: 24, timeLimitMs: 60_000,
     reservedPictures: jobs.reduce((n, job) => n + job.candidateVersions.length, 0),
@@ -313,15 +315,17 @@ it('offers only two new candidates after a real native rerank overlaps three acq
       return result.data;
     });
   };
+  let partialOnce = false;
   const submitObservation = vi.fn(async (action: Observe) => {
     expect(action.samples?.kind).toBe('frames');
     const frames = action.samples?.kind === 'frames' ? action.samples.frameIndexes : [];
     const candidateVersions = action.candidateVersions!;
     jobs.push({ jobId: action.jobId, shotId: action.shotId, status: 'historical-verified-bytes',
-      frameIndexes: frames, continuous: false, candidateVersions,
+      frameIndexes: frames, continuous: false, candidateVersions, observationScope: screeningObservationScope(action),
       evidence: { elapsedMs: 1, status: 'completed', candidates: candidateVersions.map(version => ({
-        ...version, frames: frames.map(() => ({ timeMs: 0, sha256: 'a'.repeat(64) })),
+        ...version, frames: (partialOnce && version.id === candidateVersions.at(-1)?.id ? [] : frames).map(frame => ({ timeMs: frameTimeMs(frame, project.fps), sha256: 'a'.repeat(64) })),
       })) } });
+    partialOnce = false;
     return { ok: true as const, data: { revision: initial.revision, status: 'completed', playbackAvailable: false,
       candidates: candidateVersions.map(version => ({ ...version, label: '候选', completedFrames: 1, totalFrames: 1, retainedFrameCount: 1, missing: [] })) } };
   });
@@ -364,6 +368,22 @@ it('offers only two new candidates after a real native rerank overlaps three acq
     expect(submitObservation.mock.calls[1]![0].candidateIds).toEqual(second.filter(id => !first.has(id)));
     await click('核对原观察任务');
     expect(budget().acquiredPictures).toBe(7);
+    expect(button('取初选关键画格')).toBeUndefined();
+    const neighbors = [...host.querySelectorAll('label')].find(item => item.textContent?.includes('同时检查前后相邻画格'))!.querySelector('input')!;
+    await act(async () => neighbors.click());
+    await click('仅重排已有实测');
+    expect(host.textContent).toContain('部分已有画格 5 个方案');
+    partialOnce = true;
+    await click('取初选关键画格');
+    expect(submitObservation.mock.calls[2]![0].samples).toEqual({ kind: 'frames', frameIndexes: [1] });
+    await click('核对原观察任务');
+    expect(host.textContent).toContain('本轮 4 个方案的关键画格已核验');
+    expect(host.textContent).toContain('部分已有画格 1 个方案');
+    await click('取初选关键画格');
+    expect(submitObservation.mock.calls[3]![0]).toMatchObject({
+      candidateIds: [submitObservation.mock.calls[2]![0].candidateIds.at(-1)], samples: { kind: 'frames', frameIndexes: [1] },
+    });
+    await click('核对原观察任务');
     expect(button('取初选关键画格')).toBeUndefined();
     expect(editorProjectStore.getSnapshot()).toBe(initial);
   } finally {

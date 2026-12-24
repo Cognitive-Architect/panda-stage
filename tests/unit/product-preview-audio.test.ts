@@ -279,6 +279,56 @@ function internals(transport: ProductPreviewAudioTransport) {
     reads: Map<string, Promise<AudioBuffer>>; voices: Map<string, unknown> };
 }
 
+it('never schedules samples past a local audition boundary or reads future adjacent audio', async () => {
+  const { project, context, readAudio, transport } = setup(buildAudioProject());
+  const asset = project.assets.find(row => row.id === AUDIO_ID)!;
+  project.assets.push({ ...asset, id: AUDIO_B_ID });
+  const shot = project.shots[0]!;
+  const crossing = shot.audioClips[0]!;
+  shot.audioClips = [crossing, { ...shot.audioClips[1]!, id: SFX_B_ID, role: 'sfx',
+    startMs: 700, endMs: 900 },
+    { ...shot.audioClips[1]!, id: SFX_A_ID, role: 'sfx', assetId: AUDIO_B_ID, startMs: 800, endMs: 950 }];
+  try {
+    const window = { startMs: 550, endMs: 750 };
+    transport.sync({ ...projectTimeInput(project, 600), playbackWindow: window });
+    await flush();
+    // Even if the visual RAF never runs again, WebAudio has only 150 ms
+    // to play rather than the whole remaining 400 ms source clip.
+    expect(context.sources).toHaveLength(2);
+    expect(context.sources[0]!.start).toHaveBeenCalledWith(10, 0.2, 0.15);
+    expect(context.sources[1]!.start).toHaveBeenCalledWith(10.1, 0.5, 0.05);
+    expect(readAudio).toHaveBeenCalledTimes(1);
+    expect(readAudio.mock.calls[0]![0].assetId).toBe(AUDIO_ID);
+    context.currentTime = 10.2;
+    transport.sync({ ...projectTimeInput(project, 800), playbackWindow: window });
+    await flush();
+    expect(context.sources).toHaveLength(2);
+    expect(context.sources[0]!.stop).toHaveBeenCalledOnce();
+    expect(context.sources[1]!.stop).toHaveBeenCalledOnce();
+    expect(readAudio).toHaveBeenCalledTimes(1);
+  } finally { transport.dispose(); }
+});
+
+it('drops a pending local audition decode when the independent master clock crosses its boundary', async () => {
+  const project = buildAudioProject(), context = new FakeContext();
+  const pending = deferred<AssetPreviewAudioReadResponse>();
+  const readAudio = vi.fn((request: AssetPreviewAudioReadRequest) => pending.promise.then(() => readyResponse(request)));
+  const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio });
+  let position = 600;
+  const input = { ...projectTimeInput(project, position), playbackWindow: { startMs: 550, endMs: 750 },
+    readMasterSnapshot: (sampledAtMs: number) => projectTimeInput(project, position).readMasterSnapshot(sampledAtMs) };
+  try {
+    transport.sync(input);
+    await flush();
+    expect(readAudio).toHaveBeenCalledOnce();
+    // No new sync tick: the previous decode may resolve after the clip window.
+    position = 760; context.currentTime = 10.16;
+    pending.resolve(readyResponse({ projectRoot: PROJECT_ROOT, assetId: AUDIO_ID, sha256: 'c'.repeat(64) }));
+    await flush();
+    expect(context.sources).toHaveLength(0);
+  } finally { transport.dispose(); }
+});
+
 describe('Product Preview Shot-local multi-clip mixer — #659', () => {
   it('creates only one default native context, resumes it and supports gain 0..2', async () => {
     const context = new FakeContext();

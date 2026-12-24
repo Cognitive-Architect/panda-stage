@@ -12,6 +12,11 @@ import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { recordRetainedOcclusionPicture } from '../../src/domain/services/ReviewMarkService';
+import { readRigidOcclusionContour } from '../../src/main/ipc/desktop-automation-occlusion-contour';
+import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
+import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
@@ -3807,10 +3812,19 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
     ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
   } : null;
   let rendered = 0;
+  const outputs = new Map<string, { width: number; height: number }>();
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw Error('expected formal capture'); },
-    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
-    renderFrame: async request => { rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) }; },
+    loadFormal: async request => {
+      const { width, height } = request.renderSettings!;
+      outputs.set(request.jobId, { width, height });
+      return { jobId: request.jobId, acknowledged: true };
+    },
+    renderFrame: async request => {
+      rendered++;
+      const { width, height } = outputs.get(request.jobId)!;
+      return { ...request, width, height, pngBytes: new Uint8Array(encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(180) })) };
+    },
     cancelJob: () => true,
   };
   const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), readLive, dir);
@@ -3825,13 +3839,13 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
   const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
   const setId = randomUUID();
-  const rank = (target: number, receiptId: string, maxNewMeasurements: number) => gui({
-    kind: 'batch-shortlist', setId, limit: 5, ranking: { allPrepared: true, maxNewMeasurements,
+  const rank = (target: number, receiptId: string, maxNewMeasurements: number, neighbors = false) => gui({
+    kind: 'batch-shortlist', setId, limit: 5, ranking: { allPrepared: true, maxNewMeasurements, ...(neighbors && { observationNeighbors: true }),
       geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: target, y: 600 }, scalePx: 100, weight: 1 } },
     retainScreening: { receiptId, expectedRevision: revision },
   });
   const capture = (action: object, receiptId: string, jobId: string) => gui({
-    ...action, jobId, output: { width: 2, height: 2 }, screening: { receiptId, imageLimit: 12, timeLimitMs: 60_000 },
+    ...action, jobId, screening: { receiptId, imageLimit: 12, timeLimitMs: 60_000 },
   });
   try {
     expect(await gui({ kind: 'start-batch', planId: setId, expectedRevision: revision, goal: '七版重叠初选',
@@ -3877,11 +3891,35 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
       { jobId: firstJob, pictures: 5 }, { jobId: secondJob, pictures: 2 },
     ] } });
     expect(rendered).toBe(7);
-    const third = await rank(570, randomUUID(), 0);
+    const thirdReceipt = randomUUID(), third = await rank(570, thirdReceipt, 0);
     if (!third.ok) throw Error(third.message);
     expect(proposalOf(third.data)).not.toHaveProperty('nextKeyframe');
     expect(new Set(proposalOf(third.data).stages.observation.pixelCheckedIds)).toEqual(new Set(ids.slice(2)));
     expect(rendered).toBe(7);
+    // Paid small output must not be confused with this exact default output.
+    const differentJob = randomUUID();
+    const differentlySized = { ...secondProposal.nextKeyframe!.action, output: { width: 2, height: 2 } };
+    expect(await capture(differentlySized, thirdReceipt, differentJob)).toMatchObject({ ok: true });
+    await observation.whenSettled(differentJob);
+    expect(rendered).toBe(9);
+    expect(await capture(differentlySized, thirdReceipt, randomUUID())).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(rendered).toBe(9);
+    const fourthReceipt = randomUUID(), fourth = await rank(570, fourthReceipt, 0, true);
+    if (!fourth.ok) throw Error(fourth.message);
+    const fourthProposal = proposalOf(fourth.data);
+    expect(fourthProposal.stages.observation).toMatchObject({ pixelCheckedIds: [], pixelPartialIds: expect.arrayContaining(ids.slice(2)), pixelMissingIds: [] });
+    expect(fourthProposal.nextKeyframe!.action).toMatchObject({ samples: { kind: 'frames', frameIndexes: [11, 13] } });
+    expect(fourthProposal.nextKeyframe!.maximumPictures).toBe(2);
+    const fourthJob = randomUUID();
+    expect(await capture(fourthProposal.nextKeyframe!.action, fourthReceipt, fourthJob)).toMatchObject({ ok: true });
+    await observation.whenSettled(fourthJob);
+    expect(rendered).toBe(11);
+    const fifthReceipt = randomUUID(), fifth = await rank(570, fifthReceipt, 0, true);
+    if (!fifth.ok) throw Error(fifth.message);
+    const fifthProposal = proposalOf(fifth.data);
+    expect(fifthProposal.stages.observation).toMatchObject({ pixelCheckedIds: fourthProposal.nextKeyframe!.action.candidateIds });
+    expect(fifthProposal.nextKeyframe!.maximumPictures).toBe(1);
+    expect(fifthProposal.nextKeyframe!.action).toMatchObject({ samples: { kind: 'frames', frameIndexes: [11] } });
     expect(editorProjectStore.getSnapshot()).toBe(initial);
   } finally {
     wire.stop(); observation.cancelActiveCapture(); editorProjectStore.clear();
@@ -4065,4 +4103,412 @@ it.each(['rerank', 'capacity'])('preserves paid screening through exact archival
     active.wire.stop(); editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it.each([false, true])('archives an occurrence-key acceptance that settles after its CLI connection closes, without replay (proposed ID already retained: %s)', async (proposedIdRetained) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-accept-'));
+  const root = path.join(dir, 'episode.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '出场返工' });
+  const fixture = buildProject();
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const sound = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+  const imageHash = createHash('sha256').update(plate).digest('hex'), soundHash = createHash('sha256').update(sound).digest('hex');
+  const soundId = randomUUID();
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const property = 'transform.offsetX' as const;
+  const project = ProjectSchema.parse({
+    ...fixture, id: created.project.id,
+    assets: [...fixture.assets.map(asset => ({ ...asset, ...(asset.kind === 'image' && { width: 16, height: 12 }), sha256: imageHash, relativePath: 'assets/' + asset.relativePath })),
+      { id: soundId, name: '声音', kind: 'audio', relativePath: 'assets/retained.wav', mimeType: 'audio/wav', durationMs: 250, sha256: soundHash }],
+    shots: fixture.shots.map(shot => ({ ...shot, audioClips: [{ id: randomUUID(), name: '响点', assetId: soundId, startMs: 500, endMs: 700, role: 'sfx', offsetMs: 0, volume: 1 }], layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : {
+      ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property,
+        keys: [0, 500, 1000, 1500].map(timeMs => ({ timeMs, value: 30, interpolationToNext: 'linear' })) }] },
+    }) })),
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '出场', occurrences: [
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
+      { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
+    ] }],
+  });
+  for (const asset of project.assets) await writeFile(path.join(root, asset.relativePath), asset.kind === 'audio' ? sound : plate);
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  let finishAccept: (() => void) | undefined;
+  let dispatches = 0;
+  const playback: { project: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[0];
+    retained: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[4] }[] = [];
+  const preview: Parameters<typeof executeDesktopAutomation>[1] = (view, _shot, _range, _geometry, retained) => {
+    playback.push({ project: view, retained }); return true;
+  };
+  const wire = await openWire(dir, request => {
+    if (request.command.name === 'rehearsal' && request.command.action.kind === 'occurrence-key-accept') {
+      dispatches++;
+      return new Promise(resolve => { finishAccept = () => resolve(executeDesktopAutomation(request, preview)); });
+    }
+    const result = executeDesktopAutomation(request, preview);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
+  const { port, credential } = JSON.parse(await readFile(wire.file, 'utf8'));
+  let session = { projectId: project.id, sessionId: wire.sessionId, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action: {
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, ...action,
+  } });
+  const socket = createConnection({ host: '127.0.0.1', port });
+  try {
+    const proposed = await send({ kind: 'occurrence-key-start', input: {
+      projectId: project.id, sequenceId, occurrenceId, shotId: IDS.shot, layerId: IDS.layerAsset,
+      property, keyTimeMs: 1000, startMs: 500, endMs: 1501, value: 50,
+    } });
+    expect(proposed).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
+    const setId = proposed.data.setId;
+    const reviewed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true } });
+    const candidateTakeId = reviewed.data.candidateTakeId;
+    const proposedDraftId = proposedIdRetained ? setId : randomUUID();
+    expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: proposedDraftId })).toMatchObject({ ok: true });
+    socket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, command: {
+      name: 'rehearsal', session, action: { kind: 'occurrence-key-accept', setId, candidateTakeId, confirm: true,
+        expectedRevision: editorProjectStore.getSnapshot()!.revision },
+    } }) + '\n');
+    await vi.waitFor(() => expect(finishAccept).toBeDefined());
+    const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    socket.destroy();
+    await closed;
+    // Let Main process the peer close before the dispatched write settles.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    finishAccept!();
+    await vi.waitFor(async () => expect(await send({ kind: 'list-drafts', offset: 0, limit: 24 }))
+      .toMatchObject({ ok: true, data: { summaries: expect.arrayContaining([expect.objectContaining({
+        id: setId, occurrenceKeyArchive: expect.objectContaining({ decision: proposedIdRetained ? 'proposed' : 'accepted',
+          ...(!proposedIdRetained && { takeId: candidateTakeId }), input: expect.any(Object) }),
+      })]) } }));
+    expect(dispatches).toBe(1);
+    await vi.waitFor(() => expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1));
+    expect(await send({ kind: 'occurrence-key-review', setId }))
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: true, archiveStatus: proposedIdRetained ? 'unavailable' : 'retained' } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(await send({ kind: 'occurrence-key-review', setId, expectedRevision: editorProjectStore.getSnapshot()!.revision - 1 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' }))
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: false, archiveStatus: proposedIdRetained ? 'unavailable' : 'retained' } });
+    if (!proposedIdRetained) expect(await send({ kind: 'discard-draft', draftId: setId })).toMatchObject({ ok: true });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'unavailable' } });
+    const explicitDraftId = randomUUID();
+    expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: explicitDraftId })).toMatchObject({ ok: true, data: { draftId: explicitDraftId } });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
+    expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: proposedDraftId })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
+    if (!proposedIdRetained) {
+      expect(await send({ kind: 'discard-draft', draftId: proposedDraftId })).toMatchObject({ ok: true });
+      expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
+    }
+    const implicit = await send({ kind: 'retain', setId, candidateId: setId });
+    expect(implicit).toMatchObject({ ok: true, data: { draftId: proposedIdRetained ? explicitDraftId : setId } });
+    const savedDraftId = implicit.data.draftId;
+    expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: savedDraftId, reused: true } });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: savedDraftId, currentPinMatches: false } });
+    if (proposedIdRetained) {
+      expect(await send({ kind: 'resume', draftId: setId })).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', archive: { decision: 'proposed' } } });
+      // Another readable receipt for the same take at a different accepted
+      // revision must not satisfy the exact historical acceptance lookup.
+      const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+      const store = createRehearsalDraftStore(dir);
+      const accepted = await store.get(project.id, root, explicitDraftId);
+      expect(await store.retain(project.id, root, { ...accepted, id: candidateTakeId, occurrenceKeyArchive: {
+        ...accepted.occurrenceKeyArchive!, acceptedRevision: accepted.occurrenceKeyArchive!.acceptedRevision! + 1,
+      } })).toBe('stored');
+      expect(await send({ kind: 'discard-draft', draftId: explicitDraftId })).toMatchObject({ ok: true });
+      const absent = await send({ kind: 'occurrence-key-review', setId });
+      expect(absent).toMatchObject({ ok: true, data: { archiveStatus: 'unavailable' } });
+      expect(absent.data).not.toHaveProperty('draftId');
+      const [fallback, concurrent] = await Promise.all([
+        send({ kind: 'retain', setId, candidateId: setId }), send({ kind: 'retain', setId, candidateId: setId }),
+      ]);
+      expect(fallback).toMatchObject({ ok: true, data: { draftId: expect.any(String) } });
+      expect(concurrent).toMatchObject({ ok: true, data: { draftId: fallback.data.draftId } });
+      expect([fallback.data.reused, concurrent.data.reused].sort()).toEqual([false, true]);
+      const listed = await send({ kind: 'list-drafts', offset: 0, limit: 24 });
+      expect(listed.data.total).toBe(3); // the proposed archive, wrong-revision archive, and one exact fallback
+      expect([setId, candidateTakeId]).not.toContain(fallback.data.draftId);
+      expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: fallback.data.draftId, reused: true } });
+      expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: fallback.data.draftId } });
+      expect(dispatches).toBe(1);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      return;
+    }
+    expect(dispatches).toBe(1);
+    // Actual saved archive with both image/audio bytes, then Project disk
+    // save and independent reopen. No old operation is replayed.
+    const saved = editorProjectStore.getSnapshot()!.project;
+    await projects.save(root, saved);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    session = { ...session, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const before = editorProjectStore.getSnapshot()!;
+    const scope = { sequenceId, occurrenceId };
+    const resume = { kind: 'resume', draftId: setId };
+    const availability = await send(resume);
+    expect(availability, String(availability.data?.reason)).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true } });
+    expect(await send({ ...resume, occurrencePreview: { ...scope, occurrenceId: randomUUID(), variant: 'original' } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false } });
+    playback.length = 0;
+    for (const variant of ['original', 'candidate']) expect(await send({ ...resume, occurrencePreview: { ...scope, variant } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: true, previewed: true } });
+    expect(playback).toHaveLength(2);
+    expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[1]!.takeId)).toEqual([undefined, candidateTakeId]);
+    expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[0]!.takeId)).toEqual([undefined, undefined]);
+    expect(playback.every(row => row.retained?.historicalAudioIds.has(soundId) && row.retained.unlistedImagesUnavailable)).toBe(true);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: layer.x + 1 } : layer) })) }), '导演另行修改');
+    expect(await send({ ...resume, occurrencePreview: { ...scope, variant: 'candidate' } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false, reason: expect.stringContaining('基线') } });
+    expect(editorProjectStore.undo()).toBe(true);
+    const restored = editorProjectStore.getSnapshot()!;
+    expect(restored.project).toEqual(before.project);
+    const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+    const store = createRehearsalDraftStore(dir);
+    const archived = await store.resume(project.id, root, setId);
+    expect(archived.occurrenceKeyComparison).toBeDefined();
+    const oldId = randomUUID();
+    await store.retain(project.id, root, { ...archived, id: oldId, occurrenceKeyComparison: undefined });
+    expect(await send({ kind: 'resume', draftId: oldId })).toMatchObject({ ok: true, data: { previewAvailable: false } });
+    const [ownerDirectory] = await readdir(path.join(dir, 'rehearsal-drafts'));
+    await rm(path.join(dir, 'rehearsal-drafts', ownerDirectory!, 'images', soundHash));
+    expect(await send({ ...resume, occurrencePreview: { ...scope, variant: 'candidate' } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false, reason: expect.stringContaining('素材') } });
+    expect(playback).toHaveLength(2); expect(dispatches).toBe(1);
+    expect(editorProjectStore.getSnapshot()).toBe(restored);
+  } finally {
+    socket.destroy(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['disconnect while pending', 'disconnect with unread reply'])('keeps the original occurrence sound collector (%s) until the exact acknowledgement', async (mode) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-sound-accept-'));
+  const projectId = randomUUID(), sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const otherOccurrenceId = randomUUID(), otherSetId = randomUUID();
+  const setId = randomUUID(), candidateTakeId = randomUUID(), sourceAssetId = randomUUID();
+  let finishAccept: (() => void) | undefined;
+  let accepted = false, dispatches = 0, holdLookup = true;
+  let finishLookup: (() => void) | undefined;
+  const wire = await openWire(dir, request => {
+    if (request.command.name !== 'rehearsal') throw Error('Unexpected command');
+    const action = request.command.action;
+    if (action.kind === 'occurrence-sound-accept') {
+      dispatches++;
+      return new Promise(resolve => { finishAccept = () => {
+        accepted = true; resolve({ ok: true, data: { status: 'occurrence-sound-accepted', takeId: candidateTakeId, revision: 2 } });
+      }; });
+    }
+    if (action.kind === 'occurrence-sound-find') {
+      const result = { ok: true as const, data: {
+        status: 'occurrence-sound-found', setId: action.occurrenceId === otherOccurrenceId ? otherSetId : setId, ...(accepted && { accepted: { takeId: candidateTakeId, revision: 2 } }),
+      } };
+      if (holdLookup && action.occurrenceId === occurrenceId) {
+        holdLookup = false;
+        return new Promise(resolve => { finishLookup = () => resolve(result); });
+      }
+      return result;
+    }
+    if (action.kind === 'release') return { ok: true, data: { status: 'released' } };
+    throw Error('Unexpected rehearsal action');
+  });
+  const { port, credential } = JSON.parse(await readFile(wire.file, 'utf8'));
+  const session = { projectId, sessionId: wire.sessionId, instanceId: 1 };
+  const accept = { kind: 'occurrence-sound-accept', setId, candidateTakeId, sourceAssetId, expectedRevision: 1, confirm: true };
+  const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const socket = createConnection({ host: '127.0.0.1', port });
+  try {
+    const earlierLookup = send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 1 });
+    await vi.waitFor(() => expect(finishLookup).toBeDefined());
+    socket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential,
+      command: { name: 'rehearsal', session, action: accept } }) + '\n');
+    await vi.waitFor(() => expect(finishAccept).toBeDefined());
+    if (mode === 'disconnect with unread reply') {
+      const buffered = new Promise<void>((resolve, reject) => {
+        socket.once('readable', resolve); socket.once('error', reject);
+      });
+      finishAccept!();
+      await buffered;
+    }
+    const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    socket.destroy();
+    await closed;
+    finishLookup!();
+    expect(await earlierLookup).toMatchObject({ ok: false });
+    if (mode === 'disconnect while pending')
+      expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 1 })).toMatchObject({ ok: false });
+    expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId: otherOccurrenceId, expectedRevision: 1 })).toMatchObject({ ok: true, data: { setId: otherSetId } });
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    expect(await send(accept)).toMatchObject({ ok: false });
+    expect(await send({ kind: 'release', setId: randomUUID() })).toMatchObject({ ok: true });
+    if (mode === 'disconnect while pending') finishAccept!();
+    // Let Main's original collector settle without consuming an exact lookup.
+    await vi.waitFor(async () => expect(await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId: otherOccurrenceId, expectedRevision: 2 }))
+      .toMatchObject({ ok: true, data: { setId: otherSetId, accepted: { takeId: candidateTakeId, revision: 2 } } }));
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    expect(await send(accept)).toMatchObject({ ok: false });
+    // Main successfully writes the exact lookup reply, but the receiving
+    // process never parses it (bytes remain in its unconsumed read buffer).
+    const unread = createConnection({ host: '127.0.0.1', port });
+    try {
+      const buffered = new Promise<void>((resolve, reject) => {
+        unread.once('readable', resolve); unread.once('error', reject);
+      });
+      unread.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential,
+        command: { name: 'rehearsal', session, action: { kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 2 } } }) + '\n');
+      await buffered;
+      unread.destroy();
+      expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    } finally { unread.destroy(); }
+    const found = await send({ kind: 'occurrence-sound-find', sequenceId, occurrenceId, expectedRevision: 2 });
+    expect(found).toMatchObject({ ok: true, data: { acceptanceReceipt: expect.any(String), accepted: { takeId: candidateTakeId, revision: 2 } } });
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    const ack = { kind: 'occurrence-sound-ack', setId, acceptanceReceipt: found.data.acceptanceReceipt };
+    expect(await send({ ...ack, setId: otherSetId })).toMatchObject({ ok: false });
+    expect(await send({ ...ack, acceptanceReceipt: randomUUID() })).toMatchObject({ ok: false });
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: false });
+    expect(await send(ack)).toMatchObject({ ok: true });
+    expect(await send({ kind: 'release', setId })).toMatchObject({ ok: true });
+    expect(dispatches).toBe(1);
+  } finally { socket.destroy(); wire.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('rechecks the hand, prop and registered ROI media bytes at proof-bound start, review and acceptance', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-visible-grip-pin-'));
+  const root = path.join(dir, 'episode.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '可见手点' });
+  const base = buildProject(), handAsset = randomUUID(), propAsset = randomUUID(), sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const peak = frameTimeMs(5, 24), property = 'transform.offsetX' as const;
+  const red = [220, 10, 10, 255], blue = [10, 10, 220, 255];
+  const handPng = encodeRgbaPng({ width: 100, height: 100, data: Uint8Array.from(Array.from({ length: 10000 }, () => red).flat()) });
+  const propPng = encodeRgbaPng({ width: 120, height: 120, data: Uint8Array.from(Array.from({ length: 14400 }, (_, i) =>
+    i === 50 * 120 + 27 ? [0, 0, 0, 0] : blue).flat()) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const handPath = path.join(root, 'assets/hand.png'), propPath = path.join(root, 'assets/prop.png');
+  await writeFile(handPath, handPng); await writeFile(propPath, propPng);
+  const source = base.assets.find(asset => asset.id === IDS.assetBg)!;
+  const handLayer = IDS.layerBg, propLayer = IDS.layerAsset;
+  const ordinary = ProjectSchema.parse({ ...base, id: created.project.id, characters: [], voiceProfiles: [],
+    assets: [{ ...source, id: handAsset, usage: 'character', relativePath: 'assets/hand.png', width: 100, height: 100, sha256: hash(handPng) },
+      { ...source, id: propAsset, usage: 'prop', relativePath: 'assets/prop.png', width: 120, height: 120, sha256: hash(propPng) }],
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: [{ ...base.shots[0]!.layers[0]!, x: 300, y: 300, source: { kind: 'asset', assetId: handAsset } },
+        { ...base.shots[0]!.layers[1]!, x: 325, y: 310, source: { kind: 'asset', assetId: propAsset },
+          shotMotion: { tracks: [{ target: { kind: 'layer', layerId: propLayer }, property,
+            keys: [0, 4, 5, 6, 10, 20].map(frame => ({ timeMs: frameTimeMs(frame, 24), value: 0, interpolationToNext: 'linear' })) }] } }] }],
+  });
+  const fork = editShotTake(ordinary, IDS.shot, { kind: 'fork', name: '滑开版' });
+  const baselineTakeId = listShotTakes(fork, IDS.shot)!.find(row => !row.active)!.id;
+  const candidateTakeId = listShotTakes(fork, IDS.shot)!.find(row => row.active)!.id;
+  const slipped = preserveShotTakes(fork, ProjectSchema.parse({ ...fork, shots: fork.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id !== propLayer ? layer : { ...layer,
+      shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({ ...track,
+        keys: track.keys.map(key => key.timeMs === peak ? { ...key, value: 8 } : key) })) } }),
+  })) }));
+  const scoped = ProjectSchema.parse({ ...slipped, activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '双出镜', occurrences: [
+    { id: first, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, takeId: baselineTakeId },
+    { id: second, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, takeId: candidateTakeId },
+  ] }] });
+  const rgba = new Uint8Array(scoped.width * scoped.height * 4);
+  for (let y = 250; y < 350; y++) for (let x = 250; x < 350; x++) rgba.set(red, (y * scoped.width + x) * 4);
+  for (let y = 250; y < 370; y++) for (let x = 273; x < 393; x++) if (x !== 300 || y !== 300)
+    rgba.set(blue, (y * scoped.width + x) * 4);
+  const png = encodeRgbaPng({ width: scoped.width, height: scoped.height, data: rgba });
+  const media = {
+    getByteLength: async (_root: string, asset: typeof scoped.assets[number]) => asset.id === handAsset ? handPng.length : propPng.length,
+    read: async (_root: string, _project: typeof scoped, asset: typeof scoped.assets[number]) =>
+      ({ bytes: asset.id === handAsset ? handPng : propPng, mimeType: 'image/png' }),
+  };
+  const contour = await readRigidOcclusionContour(root, media, scoped, scoped.shots[0]!, peak, 29, {
+    subjectLayerId: handLayer, occluderLayerId: propLayer, regionKind: 'hand', eyeRegion: { x: 300, y: 300, width: 1, height: 1 },
+  }, png, 'static');
+  expect(contour?.exposedPixels).toBe(1);
+  // The retained two-layer frame is unchanged by this transparent foreground,
+  // but the current registration also binds the overlapping third image.
+  const foregroundAsset = randomUUID(), distantAsset = randomUUID();
+  const foregroundPath = path.join(root, 'assets/foreground.png'), distantPath = path.join(root, 'assets/distant.png');
+  const transparent = encodeRgbaPng({ width: 100, height: 100, data: new Uint8Array(40000) });
+  await writeFile(foregroundPath, transparent); await writeFile(distantPath, transparent);
+  const withForeground = ProjectSchema.parse({ ...scoped,
+    assets: [...scoped.assets,
+      { ...source, id: foregroundAsset, relativePath: 'assets/foreground.png', usage: 'prop', width: 100, height: 100, sha256: hash(transparent) },
+      { ...source, id: distantAsset, relativePath: 'assets/distant.png', usage: 'prop', width: 100, height: 100, sha256: hash(transparent) }],
+    shots: scoped.shots.map(shot => ({ ...shot, layers: [...shot.layers,
+      { ...shot.layers[0]!, id: randomUUID(), zIndex: 2, x: 300, y: 300, source: { kind: 'asset', assetId: foregroundAsset } },
+      { ...shot.layers[0]!, id: randomUUID(), zIndex: 3, x: 600, y: 400, source: { kind: 'asset', assetId: distantAsset } }] })),
+  });
+  const project = recordRetainedOcclusionPicture(withForeground, { ...contour!, timeMs: 1208, sourceTimeMs: peak, jobId: randomUUID(),
+    projectId: scoped.id, shotId: IDS.shot, sequenceId, occurrenceId: second, takeId: candidateTakeId, candidateId: randomUUID(),
+    candidateVersion: 1, revision: 1, subjectLayerId: handLayer, occluderLayerId: propLayer, regionKind: 'hand' }, 'visible-hand');
+  const markId = project.shots[0]!.reviewMarks![0]!.id;
+  await projects.save(root, project); editorProjectStore.open(root, project);
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, candidateRoot => {
+    const snapshot = editorProjectStore.getSnapshot();
+    return candidateRoot === root && snapshot ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId()! } : null;
+  });
+  try {
+    const session = { projectId: project.id, sessionId: wire.sessionId, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action: {
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, ...action,
+    } });
+    const grip = { baselineTakeId, candidateTakeId, handPoint: { layerId: handLayer, partId: handLayer + ':whole-image', x: 0.5, y: 0.5 },
+      propPoint: { layerId: propLayer, partId: propLayer + ':whole-image', x: 0.5, y: 0.5 }, gripStartFrame: 0, releaseFrame: 10 };
+    const check = inspectGripSlip(project, { ...grip, shotId: IDS.shot });
+    expect(check.worstSlipFrame).toMatchObject({ frame: 5, addedSlipPx: 8 });
+    const input = { projectId: project.id, sequenceId, occurrenceId: second, shotId: IDS.shot, layerId: propLayer,
+      property, keyTimeMs: peak, startMs: frameTimeMs(4, 24), endMs: frameTimeMs(6, 24) + 1, value: 0,
+      gripProof: { ...grip, manualVisibleMark: true, visibleHandMarkId: markId, checkDigest: check.checkDigest } };
+    await writeFile(handPath, propPng);
+    expect(await send({ kind: 'occurrence-key-start', input })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(handPath, handPng);
+    await writeFile(foregroundPath, handPng);
+    expect(await send({ kind: 'occurrence-key-start', input })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(foregroundPath, transparent);
+    await writeFile(distantPath, handPng);
+    const proposed = await send({ kind: 'occurrence-key-start', input });
+    expect(proposed).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
+    const setId = proposed.data.setId;
+    await writeFile(propPath, handPng);
+    expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(propPath, propPng);
+    await writeFile(foregroundPath, handPng);
+    expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(foregroundPath, transparent);
+    const reviewed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true } });
+    await writeFile(handPath, propPng);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await writeFile(handPath, handPng);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const refreshed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(refreshed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed' } });
+    await writeFile(foregroundPath, handPng);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: refreshed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(foregroundPath, transparent);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: refreshed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const reviewedAgain = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewedAgain).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed' } });
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewedAgain.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted' } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });

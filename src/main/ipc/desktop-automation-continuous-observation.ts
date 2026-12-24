@@ -45,7 +45,7 @@ export async function writeContinuousComparison(directory: string, fps: number,
   register: (file: string, identity: BigIntStats) => void,
   retryId?: string,
   reference?: ReferenceLane,
-  prefix?: { endFrame: number; muted?: true },
+  prefix?: { endFrame: number; muted?: true; targetLocal?: true },
   initialFrame?: number,
 ): Promise<string> {
   const file = path.join(directory, retryId ? 'continuous-comparison-' + retryId + '.html' : 'continuous-comparison.html');
@@ -64,7 +64,7 @@ export function relativePlaybackSource(directory: string, file: string): string 
 }
 
 export function comparisonHtml(directory: string, fps: number, candidates: ComparisonCandidates,
-  reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true }, initialFrame?: number,
+  reference?: ReferenceLane, prefix?: { endFrame: number; muted?: true; targetLocal?: true }, initialFrame?: number,
 ): string {
   const relative = (file: string | null | undefined) =>
     file ? relativePlaybackSource(directory, file) : null;
@@ -88,7 +88,7 @@ body{color:#eee;background:#171920;font:16px system-ui;margin:16px}header{displa
 button,select,input{font:inherit}h1,h2{font-size:1em}
 </style><h1>连续排练对照</h1>
 ${prefix ? '<p role="status" id="opening-range">可先看 F' + candidates[0]!.frames[0]!.frameIndex + '–F' +
-      candidates[0]!.frames.at(-1)!.frameIndex + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
+      candidates[0]!.frames.at(-1)!.frameIndex + (prefix.targetLocal ? '（目标附近，独立局部回看）' : '') + '；完整范围至 F' + prefix.endFrame + '，生成后从排练面板打开。</p>' : ''}
 ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音预览。</p>' : ''}
 <header><button id="play" type="button">播放</button><button id="play-opening" type="button" hidden>先播开头</button><button id="prev" type="button" aria-label="上一帧">−1</button>
 <button id="next" type="button" aria-label="下一帧">+1</button>
@@ -110,6 +110,8 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <main id="lanes"></main>
 <script>
 const candidates=${data}, fps=${fps}, reference=${referenceData}, authoredLabels=${JSON.stringify(AuthoredReviewIssueLabels)};
+const targetLocal=${Boolean(prefix?.targetLocal)};
+let targetInvalid=targetLocal&&typeof globalThis.rehearsalPlayback?.onTail!=='function';
 const byId=id=>document.getElementById(id);
 const lanes=byId('lanes'), play=byId('play'), seek=byId('seek'), full=byId('full');
 const audio=byId('audio'), listen=byId('listen'), audioStatus=byId('audio-status'), viewClock=byId('view-clock');
@@ -156,6 +158,7 @@ function rowAtPosition(column,position){
 }
 function onSharedImageReady(src){
   if(!byId('frame'))return;
+  if(targetLocal&&playing&&imagePool.get(src)?.failed){failTargetPlayback();return;}
   if(!playing||alignedView()||overlay.value||columns.some(col=>rowAtPosition(col,index)?.src===src))render();
 }
 function bindSharedImageHandlers(entry){
@@ -343,13 +346,14 @@ function retainRepeatingSrcs(colPositions,backwards){
 }
 function predecodeOpeningPromise(epoch){
   const targets=[], seen=new Set();
-  const upper=loop.checked?Math.min(length-1,loopEnd):length-1;
+  const upper=targetLocal?length-1:loop.checked?Math.min(length-1,loopEnd):length-1;
   for(let off=0;off<OPENING_PREDECODE;off++){
-    const pos=index+off;
+    const pos=(targetLocal?0:index)+off;
     if(pos>upper)break;
     for(const col of columns){
       const entry=rowAtPosition(col,pos)?.entry;
-      if(entry&&!entry.decoded&&!entry.failed&&typeof entry.image.decode==='function'&&!seen.has(entry.src)){
+      if(targetLocal&&!entry)return Promise.resolve(false);
+      if(entry&&(targetLocal||!entry.decoded&&!entry.failed&&typeof entry.image.decode==='function')&&!seen.has(entry.src)){
         seen.add(entry.src);
         targets.push(entry);
       }
@@ -358,17 +362,19 @@ function predecodeOpeningPromise(epoch){
   if(!targets.length)return null;
   return new Promise(resolve=>{
     let settled=false;
-    const finish=()=>{
+    const finish=ready=>{
       if(settled)return;
       settled=true;
       clearTimeout(timer);
       if(openingWaiter===check)openingWaiter=null;
-      resolve();
+      resolve(ready);
     };
     const check=()=>{
-      if(epoch!==audioEpoch||!playing||targets.every(e=>e.decoded||e.failed))finish();
+      if(epoch!==audioEpoch||!playing||targetInvalid){finish(false);return;}
+      if(targetLocal&&targets.some(e=>e.failed)){finish(false);return;}
+      if(targets.every(e=>e.decoded||e.failed))finish(true);
     };
-    const timer=setTimeout(finish,OPENING_PREDECODE_TIMEOUT_MS);
+    const timer=setTimeout(()=>finish(!targetLocal),OPENING_PREDECODE_TIMEOUT_MS);
     openingWaiter=check;
     check();
   });
@@ -426,13 +432,14 @@ const columns=candidates.map(candidate=>{
 });
 let length=columns[0]?.frames.length??0;
 const opening=byId('opening-range'), openingLength=length;
-let awaitingTail=!!opening&&typeof globalThis.rehearsalPlayback?.onTail==='function';
+let awaitingTail=!!opening&&!targetLocal&&typeof globalThis.rehearsalPlayback?.onTail==='function';
 const playOpening=byId('play-opening');
 let queuedFullPlay=false;
 function updatePlayControls(){
   const canQueue=awaitingTail&&!loop.checked&&direction.value==='forward';
   playOpening.hidden=!canQueue||playing;
   play.textContent=playing?'暂停':queuedFullPlay?'取消等待':canQueue?'整段连播':'播放';
+  play.disabled=targetInvalid;
 }
 function cancelQueuedPlay(){
   if(!queuedFullPlay)return;
@@ -689,8 +696,11 @@ function updateWindow(){
     const {frames}=column, wantedPosition=colPositions[c];
     const lo=wantedPosition<0?-1:playing?Math.max(0,wantedPosition-(backwards?WARM_AHEAD:KEEP_BEHIND)):Math.max(0,wantedPosition-PAUSED_RADIUS);
     const hi=wantedPosition<0?-1:playing?Math.min(frames.length-1,wantedPosition+(backwards?KEEP_BEHIND:WARM_AHEAD)):Math.min(frames.length-1,wantedPosition+PAUSED_RADIUS);
-    if(opening&&awaitingTail){
-      for(let p=0;p<Math.min(openingLength,frames.length);p++)if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
+    if(opening&&(awaitingTail||targetLocal&&playing)){
+      for(let p=0;p<Math.min(openingLength,frames.length);p++){
+        if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
+        if(targetLocal)scheduleWarm(frames[p]?.entry);
+      }
     }
     for(let p=lo;p<=hi;p++)if(frames[p]?.entry)activeSrcs.add(frames[p].entry.src);
     if(wrap){
@@ -783,6 +793,14 @@ function render(){
   if(playing&&drawnAll&&sharedFrameId!==undefined)run.allDisplayed.add(sharedFrameId);
   renderOverlay();renderMetrics();
 }
+function failTargetPlayback(){
+  if(!targetLocal||targetInvalid)return;
+  targetInvalid=true;
+  run.failed=true;
+  stop();
+  audio.removeAttribute('src');audio.load();
+  audioStatus.textContent='目标附近共同画声已失效，请重新观察';
+}
 function invalidateClock(){
   if(!heldAtFrontier)finishStall();
   if(scheduled!==null)cancelAnimationFrame(scheduled);
@@ -830,16 +848,18 @@ function applyAudioPosition(targetTime,rate){
   try{audio.currentTime=targetTime;}catch{/* Clamped once metadata arrives. */}
 }
 function beginAudioPlayback(epoch,openingReady){
-  if(epoch!==audioEpoch||!playing)return;
+  if(epoch!==audioEpoch||!playing||targetInvalid)return;
   const failed=()=>audioFailed(epoch);
   audio.onerror=failed;
-  const start=()=>{
-    if(epoch!==audioEpoch||!playing)return;
+  const start=ready=>{
+    if(epoch!==audioEpoch||!playing||targetInvalid)return;
+    if(targetLocal&&ready===false){failTargetPlayback();return;}
     if(opening&&(awaitingTail||tailAudio)&&index<audioFrontier)audio.onended=()=>{
       if(epoch!==audioEpoch||!playing||scheduled!==null)return;
       startClock(epoch,audio.currentTime*fps);
     };
     audio.play().then(()=>{
+      if(targetInvalid){audio.pause();return;}
       if(epoch!==audioEpoch||!playing)return;
       const now=performance.now();
       if(metrics.firstAudibleStartMs===null)metrics.firstAudibleStartMs=now;
@@ -869,16 +889,26 @@ function beginAudioPlayback(epoch,openingReady){
 }
 function syncAudio(waitForOpening){
   cancelQueuedPlay();
+  if(targetInvalid){audioStatus.textContent='目标附近共同画声已失效，请重新观察';return;}
   const muted=listen.value==='mute', selected=selectedSound(index);
   const src=selected?.audioSrc;
   const epoch=invalidateClock();
-  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';startClock(epoch);return;}
-  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startClock(epoch);return;}
+  const startPictureClock=()=>{
+    const ready=targetLocal&&playing?predecodeOpeningPromise(epoch):null;
+    if(!ready){startClock(epoch);return;}
+    ready.then(complete=>{
+      if(epoch!==audioEpoch||!playing||targetInvalid)return;
+      if(!complete){failTargetPlayback();return;}
+      startClock(epoch);
+    });
+  };
+  if(direction.value!=='forward'){audioStatus.textContent='倒放与往返只看画面；正放可试听同期声';startPictureClock();return;}
+  if(alignedView()){audioStatus.textContent='对齐不拉伸同期声；返回真实时间试听';startPictureClock();return;}
   if(heldAtFrontier){audioStatus.textContent='正在补齐后续画格…';return;}
   if(!src){
     if(audio.hasAttribute('src')){audio.removeAttribute('src');audio.load();}
     audioStatus.textContent=muted?'已静音':selected?.audioError??'这版没有同期声';
-    startClock(epoch);
+    startPictureClock();
     return;
   }
   audioStatus.textContent='';
@@ -898,7 +928,7 @@ function syncAudio(waitForOpening){
     };
   }
   if(playing){
-    const openingReady=waitForOpening?predecodeOpeningPromise(epoch):null;
+    const openingReady=(waitForOpening||targetLocal)?predecodeOpeningPromise(epoch):null;
     audioStatus.textContent=openingReady?pictureLoading:audioLoading;
     beginAudioPlayback(epoch,openingReady);
   }
@@ -1064,7 +1094,7 @@ function tick(now,epoch){
 }
 function startPlayback(previewOnly){
   if(playing){stop();return;}
-  if(!length)return;
+  if(!length||targetInvalid)return;
   if(pendingSeek!==null)move(pendingSeek);
   // Start a continuous pass on one soundtrack. The separate opening preview
   // remains immediately available even when rendering is slower than playback.
@@ -1242,6 +1272,7 @@ function receiveTail(update){
     row.image.src=row.src;
   }
 }
-if(awaitingTail)globalThis.rehearsalPlayback.onTail(receiveTail);
+if(targetLocal&&!targetInvalid)globalThis.rehearsalPlayback.onTail(()=>failTargetPlayback());
+else if(awaitingTail)globalThis.rehearsalPlayback.onTail(receiveTail);
 </script></html>`;
 }

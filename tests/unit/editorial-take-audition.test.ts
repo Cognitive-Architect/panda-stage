@@ -134,6 +134,68 @@ it('real overlay keeps one clock and switches the audio transport to the selecte
   } finally { await act(async () => root.unmount()); mount.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });
 
+it('local sound audition uses the same player and clock, bounded one-speed loop and lane switch', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readCanvasImage: vi.fn(async ({ assetId }: { assetId: string }) =>
+    assetId === IDS.assetBg ? ({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_READ_FAILED', message: 'missing candidate image', assetId } }) :
+    ({ ok: true, status: 'ready', assetId, mimeType: 'image/png', width: 1, height: 1, byteLength: 1, bytes: new Uint8Array([1]) })), readAudio: vi.fn() } });
+  vi.spyOn(HTMLImageElement.prototype, 'src', 'set').mockImplementation(function (this: HTMLImageElement) { queueMicrotask(() => this.dispatchEvent(new Event('load'))); });
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => new Proxy({
+    measureText: () => ({ width: 0 }), getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+  }, { get: (target, prop) => Reflect.get(target, prop) ?? (() => undefined) })) as unknown as typeof HTMLCanvasElement.prototype.getContext);
+  let now = 1000, frameId = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.spyOn(window.performance, 'now').mockImplementation(() => now);
+  vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => { frames.set(++frameId, callback); return frameId; });
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+  const advance = async (ms = 16) => await act(async () => { now += ms; const pending = [...frames]; frames.clear(); for (const [, callback] of pending) callback(now); });
+  vi.spyOn(ProductPreviewAudioTransport.prototype, 'prepareForPlayback').mockResolvedValue({ ready: true, reason: 'ready', waitedMs: 0 });
+  const sync = vi.spyOn(ProductPreviewAudioTransport.prototype, 'sync');
+  const f = fixture(), mount = document.createElement('div'); document.body.append(mount); const root = createRoot(mount);
+  editorProjectStore.open('/preview/test.pandastage', f.project);
+  const before = editorProjectStore.getSnapshot(), onClose = vi.fn();
+  const overlay = () => mount.querySelector('[data-preview-playing]')!;
+  const button = (label: string) => [...mount.querySelectorAll('button')].find(item => item.textContent?.trim() === label)!;
+  const time = () => Number(overlay().getAttribute('data-preview-time'));
+  const variants = planEditorialTakeAudition(f.project, f.request).variants.slice(1);
+  const soundAudition = {initialTakeId:variants[0]!.id,window:{startMs:300,endMs:650},reason:'局部响点',variants};
+  try {
+    await act(async () => root.render(createElement(ProductPreviewOverlay, { projectRoot: '/preview', project: f.project, draftProject: variants[0]!.project,
+      shotId: IDS.shot, initialRange: 'project', initialTimeMs: 300, surfaceActive: true, soundAudition,
+      autoCameraEnabled: false, onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose })));
+    for (let i = 0; i < 30 && overlay().getAttribute('data-preview-surface') !== 'active'; i++) await advance();
+    expect(overlay().getAttribute('data-preview-surface')).toBe('active');
+    const scrubber=mount.querySelector<HTMLInputElement>('[data-testid="product-preview-scrubber"]')!;
+    expect([scrubber.min,scrubber.max]).toEqual(['300','649']);
+    expect(mount.querySelector<HTMLSelectElement>('[aria-label="播放倍速"]')!.disabled).toBe(true);
+    expect(mount.querySelector('[aria-label="循环"]')!.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+    await advance(100);
+    const input = sync.mock.calls.at(-1)![0];
+    expect(input.playbackWindow).toEqual(soundAudition.window);
+    // Sample the master independently without delivering the visual RAF.
+    expect(input.readMasterSnapshot(now + 500)).toMatchObject({ projectTimeMs: 650, playing: false });
+    const at=time();
+    expect(at).toBeGreaterThan(300);
+    await act(async () => button('候选2').click());
+    expect(overlay().getAttribute('data-preview-playing')).toBe('false');
+    expect(time()).toBe(at);
+    expect(sync.mock.calls.at(-1)?.[0].project).toBe(variants[1]!.project);
+    for (let i = 0; i < 30 && overlay().getAttribute('data-preview-readiness') !== 'ready'; i++) await advance();
+    await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="播放"]')!.click());
+    await advance(500);
+    expect(time()).toBe(300);
+    await act(async () => mount.querySelector<HTMLButtonElement>('[aria-label="末帧"]')!.click());
+    expect(time()).toBe(649);
+    await act(async () => mount.querySelector<HTMLButtonElement>('[aria-label="首帧"]')!.click());
+    expect(time()).toBe(300);
+    await act(async () => mount.querySelector<HTMLButtonElement>('[data-testid="product-preview-close"]')!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { await act(async () => root.unmount()); mount.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+});
+
 it('workbench opens only explicitly selected three saved takes and does not create history', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const f = fixture(); editorProjectStore.open('/preview/selection.pandastage', f.project);

@@ -73,7 +73,7 @@ import { setParticleEmitter } from '../../domain/services/ParticleEmitterService
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
-import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
+import { createPickedReviewMark, editReviewMarks, intentionalOcclusionStatus } from '../../domain/services/ReviewMarkService';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
@@ -126,13 +126,14 @@ import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/
 import {
   ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe, saveActionRecipe,
   applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
-  applyScriptPerformancePlan, planScriptPerformance,
+  applyScriptPerformancePlan, planScriptPerformance, stagePickEditingScope, stagePickSelectionLocation,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
 import type { ProductionEdit, DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
 import { planCharacterSteps } from '../../domain/services/CharacterGaitService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
+import { clampTime, snapToFrame } from '../features/timeline/timeGeometry';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { repeatCommandStore } from '../stores/repeatCommandStore';
@@ -168,6 +169,8 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
   const shotId = shotStore.getCurrentShotId();
   const shot = project.shots.find(({ id }) => id === shotId);
   const selectedLayer = shot?.layers.find(({ id }) => id === selectionStore.getSelectedLayerId());
+  const selectionScope = selectedLayer && shot ? stagePickSelectionLocation(project, shot.id, timelineUiStore.getSnapshot().currentTimeMs) : null;
+  const selectedOccurrence = selectionStore.isLayerSelectionScopeBound() ? selectionScope?.represented : undefined;
   return { ok: true, data: {
     appVersion: request.appVersion,
     session: { sessionId: request.sessionId, projectId: project.id, instanceId },
@@ -186,7 +189,11 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
         ...(source.kind === 'character' ? { characterId: source.characterId } : {}),
       })),
     } : null,
-    selection: selectedLayer ? { layerId: selectedLayer.id, nodeId: selectionStore.getSelectedCharacterNodeId() } : null,
+    selection: selectedLayer ? { layerId: selectedLayer.id, nodeId: selectionStore.getSelectedCharacterNodeId(),
+      layerIds: selectionStore.getSelectedLayerIds(),
+      takeId: selectionScope?.takeId ?? null, occurrenceStatus: selectedOccurrence ? 'unique' : selectionScope?.occurrenceStatus === 'ambiguous' ? 'ambiguous' : 'source-only',
+      ...(selectedOccurrence && { sequenceId: selectedOccurrence.sequenceId, occurrenceId: selectedOccurrence.occurrenceId }),
+      focusTracks: timelineUiStore.getSnapshot().trackFilter } : null,
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
@@ -469,7 +476,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan, bindingBase?: P
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static'): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -603,6 +610,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current,
+      occurrenceKeyMediaProbe: request.occurrenceKeyMediaProbe, verifiedVisibleHandMarkId: request.verifiedVisibleHandMarkId,
+      readPreviewGeneration,
+      verifiedSoundAssetId: typeof verifiedIntentMedia === 'string' ? verifiedIntentMedia : undefined,
       readLive: () => {
         const snapshot = editorProjectStore.getSnapshot();
         const instanceId = editorProjectStore.getProjectInstanceId();
@@ -705,12 +715,13 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
             return editProject(project, operation).project;
         }
       },
-      preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource) => {
+      preview: (project, shotId, retained, range, startPausedAtMs, verifyLiveSource, soundAudition) => {
         if (verifyLiveSource && (!canonical || editorProjectStore.getSnapshot() !== canonical)) return false;
         const geometry: EditorialPreviewGeometry | undefined = startPausedAtMs !== undefined || verifyLiveSource ? {
           width: project.width, height: project.height, fit: 'contain',
           ...(startPausedAtMs !== undefined && { startTimeMs: startPausedAtMs, startPaused: true }),
           ...(verifyLiveSource && canonical && { readOnlySource: canonical.project }),
+          ...(soundAudition && { soundAudition }),
         } : undefined;
         return previewDraft(project, shotId, range ?? (geometry ? 'shot' : undefined), geometry, retained);
       },
@@ -1653,6 +1664,44 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (!shot || (command.layerId && !shot.layers.some(({ id }) => id === command.layerId))) {
         return fail('NOT_FOUND', 'The requested Shot or Layer is not in the current Project.');
       }
+      // Group navigation is the same transient selection/filter used by the
+      // GUI. Validate the whole request before moving even the playhead.
+      if (command.layerIds) {
+        const { takeId, sequenceId, occurrences: matches } = stagePickEditingScope(current.project, shot.id);
+        if (command.takeId !== takeId) return fail('INVALID_REQUEST', 'The requested Take is not the active editing Take.');
+        if (matches.length > 1 && command.occurrenceId !== undefined) return fail('INVALID_REQUEST', 'Repeated occurrences share this Shot and Take; isolate the occurrence before group navigation. Omit occurrence IDs for source-only navigation.');
+        const occurrence = matches.length === 1 ? matches[0] : undefined;
+        if (command.occurrenceId !== undefined &&
+            (sequenceId !== command.sequenceId || occurrence?.occurrenceId !== command.occurrenceId)) {
+          return fail('INVALID_REQUEST', 'The requested occurrence is not represented by the active Shot and Take.');
+        }
+        const requestedTime = command.timeMs ?? (shotStore.getCurrentShotId() === shot.id ? timelineUiStore.getSnapshot().currentTimeMs : 0);
+        const clamped = clampTime(requestedTime, shot.durationMs);
+        const timeMs = clamped === shot.durationMs ? clamped : clampTime(snapToFrame(clamped), shot.durationMs);
+        const selectionLocation = stagePickSelectionLocation(current.project, shot.id, timeMs);
+        if (command.occurrenceId !== undefined && !selectionLocation.represented) {
+          return fail('INVALID_REQUEST', 'The target frame is outside the occurrence source range.');
+        }
+        const evaluated = evaluateShotAtTime(shot, timeMs, current.project).layers;
+        if (command.layerIds.some(id => id === shot.backgroundLayerId || !evaluated.some(row =>
+          row.id === id && row.visible && row.opacity > 0))) {
+          return fail('INVALID_REQUEST', 'A requested group layer is missing, hidden or transparent at the target frame.');
+        }
+        shotStore.select(shot.id);
+        selectionStore.setSelectedLayerIds(command.layerIds, command.layerIds.at(-1), { bindToEditingScope: true });
+        timelineUiStore.setFocusedTrackLayerId(null);
+        if (command.timeMs !== undefined) timelineUiStore.seek(timeMs, shot.durationMs);
+        if (command.focusTracks) {
+          timelineUiStore.setTrackFilter(command.focusTracks);
+          if (command.focusTracks === 'selected') timelineUiStore.setTrackSearchQuery('');
+        }
+        return outcome(current.revision, { command: command.name, shotId: shot.id, takeId,
+          occurrenceStatus: selectionLocation.occurrenceStatus,
+          ...(selectionLocation.represented && { sequenceId: selectionLocation.represented.sequenceId,
+            occurrenceId: selectionLocation.represented.occurrenceId }),
+          layerId: selectionStore.getSelectedLayerId(), layerIds: selectionStore.getSelectedLayerIds(),
+          timeMs: timelineUiStore.getSnapshot().currentTimeMs, focusTracks: timelineUiStore.getSnapshot().trackFilter });
+      }
       shotStore.select(shot.id);
       if (command.layerId === null) selectionStore.clear();
       else if (command.layerId === shot.backgroundLayerId && command.layerId) selectionStore.selectBackground();
@@ -2011,6 +2060,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { value: mark } = editorProjectStore.editProjectWithResult(
         project => createPickedReviewMark(project, shotId, session.instanceId, expectedPick, text), '添加导演批注');
       return outcome(current.revision, { command: command.name, shotId, markId: mark.id, mark });
+    }
+    if (command.name === 'review.mark.occlusion-note' || command.name === 'review.mark.occlusion-note.verified') {
+      if (command.name === 'review.mark.occlusion-note' && (command.observation || command.purpose)) return fail('INVALID_REQUEST', '真实留档须经 Main 核验。');
+      const { shotId, markId } = command;
+      const next = editorProjectStore.editProject(project => editReviewMarks(project, shotId, command.name === 'review.mark.occlusion-note.verified' && command.purpose === 'visible-hand'
+          ? { action: 'record-visible-hand', id: markId, retainedPicture: command.retainedPicture }
+          : { action: 'recognize-occlusion', id: markId,
+            ...(command.name === 'review.mark.occlusion-note.verified' && { retainedPicture: command.retainedPicture }) }),
+        command.purpose === 'visible-hand' ? '记录可见手框与真实留档' : '记录有意遮挡');
+      const shot = next.shots.find(row => row.id === shotId);
+      const mark = shot?.reviewMarks?.find(row => row.id === markId);
+      if (!shot || !mark || (command.purpose === 'visible-hand' ? !mark.visibleHand : !mark.intentionalOcclusion?.length)) return fail('NOT_FOUND', '找不到批注。');
+      return outcome(current.revision, { command: command.name, shotId, markId, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark) });
     }
     if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {
       const plan = planReviewDelayRework(current.project, {

@@ -774,7 +774,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       comparisonScope={session && currentSnapshot?.project.id === projectId && currentSnapshot.revision === revision
         ? { projectRoot: currentSnapshot.projectRoot, projectId, revision, openInstanceId: session.instanceId } : undefined} revision={revision}
       blocked={!session || pending} dispatch={task => handle(task)} />
-    <ComicBeatControls key={shot.id} shot={shot} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
+    <ComicBeatControls key={shot.id} shot={shot} project={currentProject} characters={characters} revision={revision} blocked={!session || pending || !visible} dispatch={task => handle(task)} release={async setId => {
       if (!session) return;
       const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: { kind: 'release', setId } });
       if (!result.ok && result.code !== 'NOT_FOUND') throw Error(result.message);
@@ -1038,7 +1038,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
         session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount}
-        output={{ width: 960, height: 540 }} editorialObservation={editorialObservation} projectWindow={projectWindow}
+        output={{ width: 960, height: 540 }} stageSize={currentProject?.id === projectId ? { width: currentProject.width, height: currentProject.height } : undefined} editorialObservation={editorialObservation} projectWindow={projectWindow}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
         soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {

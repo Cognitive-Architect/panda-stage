@@ -1,3 +1,7 @@
+import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
+import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
+import { visibleHandRegistrationAssetIds } from '../../domain/services/ReviewMarkService';
+import { OcclusionPictureReferenceSchema } from '../../domain/models/reviewMark';
 import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
 import type { Project } from '../../domain';
@@ -5,7 +9,7 @@ import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognit
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
-import { missingScreeningObservation, screeningCoverage } from '../../shared/screening-observation-coverage';
+import { missingScreeningObservation, screeningCoverage, screeningObservationScope } from '../../shared/screening-observation-coverage';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
@@ -373,8 +377,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -412,6 +416,31 @@ export async function startDesktopAutomation(options: {
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData, options.retainedVideoDecoder);
+  // Main owns retained facts. A failed explicit retain must not hide earlier
+  // successful archives, and a proposed archive is never an accepted receipt.
+  async function findOccurrenceAcceptedDraft(projectId: string, root: string, candidateId: string,
+    takeId: unknown, revision: unknown): Promise<string | undefined> {
+    const matches = (draft: Pick<RehearsalDraft, 'source' | 'occurrenceKeyArchive'>) =>
+      draft.source.candidateId === candidateId && draft.source.candidateVersion === 1 &&
+      draft.occurrenceKeyArchive?.decision === 'accepted' && draft.occurrenceKeyArchive.takeId === takeId &&
+      draft.occurrenceKeyArchive.acceptedRevision === revision;
+    const verify = async (id: string) => {
+      const stored = await rehearsalDrafts.get(projectId, root, id).catch(() => undefined);
+      return stored && matches(stored) ? id : undefined;
+    };
+    if (await verify(candidateId)) return candidateId;
+    const limit = 64;
+    for (let offset = 0; ; offset += limit) {
+      const page = await rehearsalDrafts.list(projectId, root, offset, limit);
+      for (const summary of page.summaries) {
+        if (!matches(summary)) continue;
+        const id = await verify(summary.id);
+        if (id) return id;
+      }
+      if (offset + limit >= page.total) return undefined;
+    }
+  }
+
   const repairBudget = createRepairBudgetStore(options.userData);
   function repairBudgetCounts({ consumed, known, stopped }: Awaited<ReturnType<typeof repairBudget.read>>) {
     return { consumed, known, ...(stopped && { stopped }) };
@@ -479,8 +508,8 @@ export async function startDesktopAutomation(options: {
       invalidatedCandidateIds: journal.invalidatedCandidateIds ?? [],
       stopReason: journal.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job)) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
         elapsedMs >= journal.timeLimitMs ? 'time-budget' : 'ready',
-      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, pictures, evidence, rejectedBeforeAdmission, cancelledBeforeStart }) => ({
-        jobId, shotId, candidateVersions, frameIndexes, continuous, pictures: screeningObservationUnstarted({ rejectedBeforeAdmission, cancelledBeforeStart }) ? 0 : pictures, status: cancelledBeforeStart ? 'cancelled-before-start' : rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
+      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, observationScope, pictures, evidence, rejectedBeforeAdmission, cancelledBeforeStart }) => ({
+        jobId, shotId, candidateVersions, frameIndexes, continuous, observationScope, pictures: screeningObservationUnstarted({ rejectedBeforeAdmission, cancelledBeforeStart }) ? 0 : pictures, status: cancelledBeforeStart ? 'cancelled-before-start' : rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
       })), retainedArtifacts: 'not-revalidated', listening: 'not-claimed' };
   }
   async function settleNativeScreening(setId: string, session: GridProof['session'], root: string, proof: GridProof,
@@ -491,7 +520,7 @@ export async function startDesktopAutomation(options: {
         proof.root !== root || proof.revision !== job.revision || !sameProductionSession(proof.session, session) ||
         !gridMediaReady(proof.media)) return;
     const raw = await read({ root, session, setId, shotId: job.shotId, revision: job.revision,
-      receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
+      receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous, observationScope: job.observationScope,
       candidateVersions: job.candidateVersions, pin: proof.media.rows });
     if (raw && 'cancelledBeforeStart' in raw && raw.cancelledBeforeStart === true) {
       return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,
@@ -521,9 +550,18 @@ export async function startDesktopAutomation(options: {
       const action = command.data.action;
       const shot = project.shots.find(row => row.id === action.shotId);
       if (!shot) continue;
-      const remaining = missingScreeningObservation(action, journal, project.fps, shot.durationMs);
-      if (!remaining.checkedIds.length) continue;
-      if (key === 'nextKeyframe') next.stages.observation.pixelCheckedIds = remaining.checkedIds;
+      const budget = screeningBudgetView(journal);
+      const remaining = missingScreeningObservation(action, journal, project.fps, shot.durationMs,
+        budget.stopReason === 'ready' ? budget.imageLimit - budget.reservedPictures : 0);
+      if (key === 'nextKeyframe') {
+        next.stages.observation.pixelCheckedIds = remaining.checkedIds;
+        next.stages.observation.pixelPartialIds = remaining.partialIds;
+        next.stages.observation.pixelMissingIds = remaining.missingIds;
+        // Preserve the scope of the proposed whole shortlist for the GUI to
+        // recalculate remaining lanes after each settled subset.
+        next.stages.observation.keyframeRequest = item.action;
+      }
+      if (key === 'continuousSound' && !remaining.overlappingIds.length) continue;
       const { action: _action, ...metadata } = item;
       void _action;
       if (remaining.action) {
@@ -626,8 +664,15 @@ export async function startDesktopAutomation(options: {
   let productionGeneration: string | undefined;
   const productionKey = (operationId: string, generation?: string) => `${generation ?? 'legacy'}:${operationId}`;
   const stagedProduction = new Map<string, StagedProduction>();
+  type SoundAcceptanceScope = { setId: string; session: { sessionId: string; projectId: string; instanceId: number } };
+  type SoundAcceptance = SoundAcceptanceScope & { candidateTakeId: string; receipt: string; resolved: boolean; rejected?: boolean };
+  // A dispatched write remains owned until the receiving caller acknowledges
+  // the exact acceptance or its fresh lookup; socket writes are not consumption.
+  const soundAcceptanceKey = (original: SoundAcceptanceScope) =>
+    JSON.stringify([original.session.sessionId, original.session.projectId, original.session.instanceId, original.setId]);
+  const unsettledSoundAcceptances = new Map<string, SoundAcceptance>();
   const pending = new Map<string, { socket?: Socket; onComplete?: (result: DesktopAutomationResult, fromRenderer: boolean) => void; timer: NodeJS.Timeout; senderId: number; deadlineMs: number;
-    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; collectRepairScope?: true; collectGridRequest?: 'probe' | 'mutation' }>();
+    fileCommand?: ScopedFileCommand; detachedImportRoot?: string; recoverDirector?: true; collectRehearsalReceipt?: true; occurrenceSoundAcceptance?: SoundAcceptance; collectRepairScope?: true; collectGridRequest?: 'probe' | 'mutation' }>();
   const flaAvailable = (name: string) => name.startsWith('fla.inspect.video') || name.startsWith('fla.video.import')
     ? options.flaInspection?.hasVideo === true : name.startsWith('fla.inspect.sequence') || name === 'fla.sequence.import'
     ? options.flaInspection?.hasFrameSequence === true : name.startsWith('fla.inspect.parts') || name === 'fla.graphic.import' || name.startsWith('fla.parts.import')
@@ -757,7 +802,7 @@ export async function startDesktopAutomation(options: {
       isolateFrame: z.boolean().optional(), preview: z.boolean().optional(), requestedKeyCount: z.number().int().nonnegative().optional(),
       frame: z.number().int().nonnegative().optional(), fromTimeMs: z.number().nonnegative().optional(),
       timeDomain: z.literal('shot-local').optional().catch(undefined),
-      action: z.enum(['upsert', 'delete', 'copy', 'move', 'hold', 'easing', 'place-points', 'retime-position-range',
+      action: z.enum(['upsert', 'delete', 'copy', 'move', 'hold', 'easing', 'place-points', 'retime-position-range', 'retime-position-group',
         'compose-position', 'author-pop-shake', 'revise-second-shake', 'replace-authored', 'upsert-many']).optional().catch(undefined),
       kind: z.enum(['image', 'audio', 'animation']).optional().catch(undefined),
       usage: z.enum(['uncategorized', 'background', 'character', 'prop', 'effect', 'dialogue', 'bgm', 'sfx']).optional().catch(undefined),
@@ -1713,7 +1758,10 @@ export async function startDesktopAutomation(options: {
       const reply = (result: DesktopAutomationResult) => {
         activeRequestId = undefined;
         if (socket.destroyed) return;
-        if (!stream) { socket.end(`${JSON.stringify(result)}\n`); return; }
+        if (!stream) {
+          socket.end(`${JSON.stringify(result)}\n`);
+          return;
+        }
         if (command.name === 'fla.graphic.import') socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         const now = performance.now();
         const timing = authenticated === undefined ? undefined : {
@@ -1729,6 +1777,30 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      if (command.name === 'rehearsal') {
+        const action = command.action;
+        if (action.kind === 'occurrence-sound-ack') {
+          const key = soundAcceptanceKey({ session: command.session, setId: action.setId });
+          const original = unsettledSoundAcceptances.get(key);
+          if (!original?.resolved || original.receipt !== action.acceptanceReceipt ||
+              [...pending.values()].some(request => request.occurrenceSoundAcceptance === original)) {
+            reply(failure('UNAVAILABLE', '请先核对原响点采纳回执。')); return;
+          }
+          unsettledSoundAcceptances.delete(key);
+          reply({ ok: true, data: { status: 'occurrence-sound-acknowledged' } }); return;
+        }
+        const unsettled = (action.kind === 'release' || action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') &&
+          unsettledSoundAcceptances.has(soundAcceptanceKey({ session: command.session, setId: action.setId }));
+        const blocked = unsettled || [...pending.values()].some(request => {
+          const original = request.occurrenceSoundAcceptance;
+          return original && original.session.sessionId === command.session.sessionId &&
+            original.session.projectId === command.session.projectId &&
+            original.session.instanceId === command.session.instanceId &&
+            (action.kind === 'release' || action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') &&
+            action.setId === original.setId;
+        });
+        if (blocked) { reply(failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。')); return; }
+      }
       if (command.name === 'query' && command.snapshot && command.snapshot.sessionId !== sessionId) {
         reply(failure('STALE_SESSION', 'The selected desktop session is no longer active.'));
         return;
@@ -2568,6 +2640,28 @@ export async function startDesktopAutomation(options: {
       // blanket cancellation of frozen idle work (geometry needs no renderer).
       if (command.name === 'export.prepare' || command.name === 'observe.clip') {
         options.idleRenderer?.activity();
+      }
+      if (command.name === 'review.mark.occlusion-note' && command.observation) {
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        const { observation, ...note } = command;
+        readObservationScope(readyWindow, note.session, note.expectedRevision, scoped => {
+          if (!scoped.ok) { reply(scoped); return; }
+          void (async () => {
+            const read = options.frameObservation?.readOcclusionPicture;
+            if (!read) { reply(failure('UNAVAILABLE', '真实遮挡留档不可用。')); return; }
+            const result = await read(observation.jobId, scoped.root, note.session, note.expectedRevision,
+              observation.candidateId, observation.candidateVersion, observation.frameIndex);
+            if (!result.ok) { reply(result); return; }
+            const retainedPicture = OcclusionPictureReferenceSchema.parse(result.data);
+            readObservationScope(readyWindow, note.session, note.expectedRevision, current => {
+              if (!current.ok) { reply(current); return; }
+              if (socket.destroyed) return;
+              if (!sameDeliveryDestination(current.root, scoped.root)) { reply(failure('STALE_SESSION', '工程已切换。')); return; }
+              dispatch(readyWindow, { ...note, name: 'review.mark.occlusion-note.verified', retainedPicture });
+            });
+          })().catch(error => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', error instanceof Error ? error.message : '遮挡核验失败。')); });
+        });
+        return;
       }
       if (command.name === 'rehearsal.frame.summary') {
         const summarize = options.frameObservation?.summarizeRehearsalFrames;
@@ -3419,7 +3513,7 @@ export async function startDesktopAutomation(options: {
                   await native.reconcileScreeningEvidence(job.jobId, { root: scope.root,
                     session: { sessionId: job.sessionId, projectId, instanceId: job.instanceId },
                     setId: receipt.setId, shotId: job.shotId, revision: job.revision, receiptId: job.receiptId,
-                    frameIndexes: job.frameIndexes, continuous: job.continuous, candidateVersions: job.candidateVersions });
+                    frameIndexes: job.frameIndexes, continuous: job.continuous, observationScope: job.observationScope, candidateVersions: job.candidateVersions });
                 } else {
                   const proof = gridProofs.get(receipt.setId);
                   if (proof && journal.baseline === proof.baseline && journal.mediaDigest === gridMediaDigest(proof.media) &&
@@ -4497,7 +4591,7 @@ export async function startDesktopAutomation(options: {
                     value.jobs.reduce((n, job) => n + (screeningObservationUnstarted(job) ? 0 : job.pictures), 0) + pictures > value.imageLimit ||
                     value.jobs.reduce((n, job) => n + (job.evidence?.elapsedMs ?? 0), 0) >= value.timeLimitMs) return;
                 return { ...value, jobs: [...value.jobs, { jobId: action.jobId, receiptId: plan.receiptId, shotId: action.shotId,
-                  pictures, frameIndexes, continuous: !!action.continuous, candidateVersions: versions,
+                  pictures, frameIndexes, continuous: !!action.continuous, observationScope: screeningObservationScope(action), candidateVersions: versions,
                   sessionId: command.session.sessionId, instanceId: command.session.instanceId,
                   revision: action.expectedRevision }] };
               });
@@ -4640,6 +4734,107 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal' && (command.action.kind === 'occurrence-key-review' ||
+          command.action.kind === 'occurrence-key-accept' ||
+          command.action.kind === 'occurrence-key-start' && command.action.input.gripProof?.visibleHandMarkId)) {
+        const action = command.action;
+        if (!readyWindow || command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          const archive = action.kind === 'occurrence-key-accept' ? async (result: DesktopAutomationResult): Promise<DesktopAutomationResult> => {
+            if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
+            const { retainedDraft, ...data } = result.data;
+            const draft = RehearsalDraftSchema.safeParse(retainedDraft);
+            if (!draft.success || draft.data.id !== action.setId || draft.data.projectId !== command.session.projectId ||
+                draft.data.source.candidateId !== action.setId || draft.data.source.candidateVersion !== 1 ||
+                draft.data.occurrenceKeyArchive?.decision !== 'accepted' ||
+                draft.data.occurrenceKeyArchive.takeId !== action.candidateTakeId || data.takeId !== action.candidateTakeId ||
+                draft.data.occurrenceKeyArchive.acceptedRevision !== data.revision)
+              return { ok: true, data: { ...data, archiveStatus: 'unavailable' } };
+            try {
+              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+              return { ok: true, data: { ...data, archiveStatus: saved === 'collision' ? 'unavailable' : 'retained',
+                ...(saved !== 'collision' && { draftId: draft.data.id }) } };
+            } catch { return { ok: true, data: { ...data, archiveStatus: 'unavailable' } }; }
+          } : action.kind === 'occurrence-key-review' ? async (result: DesktopAutomationResult): Promise<DesktopAutomationResult> => {
+            if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
+            const data = result.data;
+            const draftId = await findOccurrenceAcceptedDraft(command.session.projectId, scope.root, action.setId, data.takeId, data.revision)
+              .catch(() => undefined);
+            return { ok: true, data: { ...data, archiveStatus: draftId ? 'retained' : 'unavailable',
+              ...(draftId && { draftId }) } };
+          } : undefined;
+          const send = (verifiedVisibleHandMarkId?: string) => {
+            if (socket.destroyed) return;
+            dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, archive,
+              undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+              verifiedVisibleHandMarkId ? { verifiedVisibleHandMarkId } : undefined);
+          };
+          const verify = async (input?: OccurrenceKeyReworkInput) => {
+            const grip = input?.gripProof;
+            if (!input || !grip?.visibleHandMarkId) { send(); return; }
+            const live = () => {
+              const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+              return snapshot?.project.id === command.session.projectId && snapshot.openInstanceId === command.session.instanceId &&
+                snapshot.revision === action.expectedRevision ? snapshot.project : undefined;
+            };
+            const project = live(), source = project?.shots.find(row => row.id === input.shotId);
+            if (!project || !source) { reply(failure('STALE_SESSION', '当前工程已变化。')); return; }
+            const versions = resolveGripSlipVersions(project, source, grip);
+            const expected = new Map<string, string>();
+            for (const shot of [versions.baseline.shot, versions.candidate.shot]) for (const layerId of [grip.handPoint.layerId, grip.propPoint.layerId]) {
+              const layer = shot.layers.find(row => row.id === layerId);
+              const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+              const asset = project.assets.find(row => row.id === assetId);
+              if (asset?.kind !== 'image' || !asset.sha256) { reply(failure('REVISION_CONFLICT', '手或道具实际素材不可核验。')); return; }
+              expected.set(asset.id, asset.sha256);
+            }
+            const registered = visibleHandRegistrationAssetIds(project, input.shotId, grip.visibleHandMarkId, {
+              sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, candidateTakeId: grip.candidateTakeId,
+              handLayerId: grip.handPoint.layerId, propLayerId: grip.propPoint.layerId, timeMs: input.keyTimeMs,
+            });
+            if (registered) for (const id of registered) {
+              const asset = project.assets.find(row => row.id === id);
+              if (asset?.kind === 'image' && asset.sha256) expected.set(id, asset.sha256);
+            }
+            const pin = registered && await pinProjectMediaForCommit(scope.root, project, new Set([...expected.keys(), ...registered]));
+            if (socket.destroyed) return;
+            if (!pin || !gridMediaReady(pin.pin) || pin.pin.rows.length !== expected.size ||
+                pin.pin.rows.some(row => row.sha256 !== expected.get(row.assetId)) ||
+                !isDeepStrictEqual(live(), project) || !pin.stillCurrent()) {
+              // Ask the existing owner to invalidate any viewed candidate;
+              // there is no new proposal state or retry ledger in Main.
+              if (action.kind !== 'occurrence-key-start') send();
+              else reply(failure('REVISION_CONFLICT', '可见手框相关实际素材已变化、无法核验。'));
+              return;
+            }
+            // No further await or renderer round trip between pin and dispatch.
+            send(grip.visibleHandMarkId);
+          };
+          const handleError = (error: unknown) => {
+            if (!socket.destroyed) reply(failure('COMMAND_FAILED', error instanceof Error ? error.message : '手框素材核验失败。'));
+          };
+          if (action.kind === 'occurrence-key-start') void verify(action.input).catch(handleError);
+          else {
+            const requestId = randomUUID(), deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
+            const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', '无法读取原返工范围。')), DESKTOP_AUTOMATION_TIMEOUT_MS);
+            pending.set(requestId, { timer, deadlineMs, senderId: readyWindow.webContents.id, onComplete(result) {
+              if (!result.ok) { reply(result); return; }
+              if (result.data.status !== 'occurrence-key-media-scope') { reply(failure('COMMAND_FAILED', '无法核实原返工范围。')); return; }
+              if (result.data.input === undefined) { void verify().catch(handleError); return; }
+              const input = OccurrenceKeyReworkInputSchema.safeParse(result.data.input);
+              if (!input.success) { reply(failure('COMMAND_FAILED', '原返工范围不可核实。')); return; }
+              void verify(input.data).catch(handleError);
+            } });
+            try { readyWindow.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, { requestId, sessionId, deadlineMs,
+              appVersion: options.appVersion, command: { ...command, action: { kind: 'occurrence-key-review', setId: action.setId,
+                expectedRevision: action.expectedRevision } }, occurrenceKeyMediaProbe: true });
+            } catch { complete(requestId, failure('UNAVAILABLE', '编辑器已关闭。')); }
+          }
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && (command.action.kind === 'retain' || command.action.kind === 'resume' || command.action.kind === 'discard-draft' || command.action.kind === 'list-drafts')) {
         const action = command.action;
         if (command.session.sessionId !== sessionId) {
@@ -4659,10 +4854,36 @@ export async function startDesktopAutomation(options: {
                 return failure('COMMAND_FAILED', 'The Editor did not provide a verified rehearsal draft.');
               }
               try {
-                const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+                let value = draft.data;
+                let saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                // The usual implicit ID is stable, but may already belong to
+                // an immutable proposed archive. Never replace that history.
+                const archive = value.occurrenceKeyArchive;
+                if (saved === 'collision' && !action.draftId && archive?.decision === 'accepted') {
+                  const existing = await findOccurrenceAcceptedDraft(command.session.projectId, scope.root,
+                    value.source.candidateId, archive.takeId, archive.acceptedRevision);
+                  if (existing) {
+                    value = { ...value, id: existing };
+                    saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                  }
+                  if (saved === 'collision') {
+                    value = { ...value, id: archive.takeId! };
+                    saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                  }
+                  // Concurrent implicit retains must try the same fallback
+                  // IDs so the store's immutable write returns existing for
+                  // the second caller, rather than admitting duplicate facts.
+                  for (let attempt = 0; saved === 'collision' && attempt < 16; attempt++) {
+                    const hash = createHash('sha256').update(JSON.stringify(['occurrence-key-accepted', value.projectId,
+                      value.source.candidateId, archive.takeId, archive.acceptedRevision, attempt])).digest('hex');
+                    const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+                    value = { ...value, id };
+                    saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, value);
+                  }
+                }
                 if (saved === 'collision') return failure('REVISION_CONFLICT', 'This draft ID already belongs to different candidate data in this Project.');
-                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, draft.data.id);
-                return { ok: true, data: { status: 'retained', draftId: draft.data.id, revision: result.data.revision,
+                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, value.id);
+                return { ok: true, data: { status: 'retained', draftId: value.id, revision: result.data.revision,
                   reused: saved === 'existing', ...retainedRehearsalCoverage(stored) } };
               } catch {
                 return failure('COMMAND_FAILED', 'Could not retain the rehearsal draft. No formal Project edit was made.');
@@ -5038,11 +5259,36 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[], retainedScreening?: RetainedBatchScreening, activateScreening?: string): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[], retainedScreening?: RetainedBatchScreening, activateScreening?: string, occurrenceMedia?: { verifiedVisibleHandMarkId: string }): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
-        const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
+        const collectRehearsalReceipt = command.name === 'rehearsal' && (command.action.kind === 'occurrence-key-accept' ||
+          command.action.kind === 'occurrence-sound-accept' ||
+          command.action.kind === 'confirm' && !prepareRehearsalConfirmation);
+        // The Renderer owns the occurrence-to-set mapping. Capture the pending
+        // set IDs at lookup dispatch and validate its exact returned identity,
+        // so unrelated occurrence queries remain legal and late results cannot
+        // accidentally reconcile a write which was pending at lookup time.
+        const soundLookupPendingSets = () => command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find'
+          ? new Set([...pending.values()].flatMap(request => {
+              const original = request.occurrenceSoundAcceptance;
+              return original && original.session.sessionId === command.session.sessionId &&
+                original.session.projectId === command.session.projectId &&
+                original.session.instanceId === command.session.instanceId ? [original.setId] : [];
+            })) : undefined;
+        const soundLookupPending = soundLookupPendingSets();
+        const soundLookupUnsettled = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-find'
+          ? new Map(unsettledSoundAcceptances) : undefined;
+        const soundAcceptance: SoundAcceptance | undefined = command.name === 'rehearsal' && command.action.kind === 'occurrence-sound-accept'
+          ? { setId: command.action.setId, session: command.session, candidateTakeId: command.action.candidateTakeId,
+            receipt: randomUUID(), resolved: false } : undefined;
+        if (soundAcceptance) unsettledSoundAcceptances.set(soundAcceptanceKey(soundAcceptance), soundAcceptance);
+        const clearSoundAcceptance = (original: SoundAcceptance) => {
+          const key = soundAcceptanceKey(original);
+          if (unsettledSoundAcceptances.get(key) === original) unsettledSoundAcceptances.delete(key);
+        };
+
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
           retainedScreening ? 'mutation' as const :
           (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
@@ -5077,9 +5323,40 @@ export async function startDesktopAutomation(options: {
         pending.set(requestId, { socket, timer, deadlineMs, senderId: target.webContents.id,
           ...(bindLateDirector && { recoverDirector: true }),
           ...(collectRehearsalReceipt && { collectRehearsalReceipt: true }),
+          ...(soundAcceptance && { occurrenceSoundAcceptance: soundAcceptance }),
           ...(releaseRepairScope && { collectRepairScope: true }),
           ...(collectGridRequest && { collectGridRequest }),
           onComplete: (result, fromRenderer) => {
+            if (soundAcceptance && !result.ok && !result.outcomeUnknown) soundAcceptance.rejected = true;
+            if (soundAcceptance && result.ok && result.data.status === 'occurrence-sound-accepted' &&
+                result.data.takeId === soundAcceptance.candidateTakeId) {
+              soundAcceptance.resolved = true;
+              result = { ok: true, data: { ...result.data, acceptanceReceipt: soundAcceptance.receipt } };
+            }
+            if (soundLookupPending && command.name === 'rehearsal' && result.ok &&
+                result.data.status === 'occurrence-sound-found' && typeof result.data.setId === 'string') {
+              const key = soundAcceptanceKey({ session: command.session, setId: result.data.setId });
+              const unsettled = unsettledSoundAcceptances.get(key);
+              if (soundLookupPending.has(result.data.setId) || soundLookupPendingSets()?.has(result.data.setId) ||
+                  unsettled && soundLookupUnsettled?.get(key) !== unsettled) {
+                result = failure('UNAVAILABLE', '原响点采纳仍在结算；请先核对原试听结果。');
+              } else if (unsettled) {
+                const accepted = result.data.accepted as { takeId?: unknown } | undefined;
+                if (!unsettled.rejected && accepted && accepted.takeId !== unsettled.candidateTakeId) {
+                  result = failure('UNAVAILABLE', '原响点采纳身份不匹配；请核对原试听结果。');
+                } else {
+                  unsettled.resolved = true;
+                  result = { ok: true, data: { ...result.data, acceptanceReceipt: unsettled.receipt } };
+                }
+              }
+            }
+            if (fromRenderer && command.name === 'query' && command.target.kind === 'project' && result.ok) {
+              const current = result.data.session as SoundAcceptance['session'] | undefined;
+              if (current?.sessionId === sessionId) for (const original of unsettledSoundAcceptances.values()) {
+                if (original.session.sessionId === sessionId && original.session.instanceId < current.instanceId)
+                  clearSoundAcceptance(original);
+              }
+            }
             if (fromRenderer && authenticated !== undefined) {
               rendererReceipt = performance.now();
               if (command.name === 'rehearsal') {
@@ -5114,6 +5391,7 @@ export async function startDesktopAutomation(options: {
             ...(retainedScreening ? { retainedScreening } : {}),
             ...(activateScreening ? { activateScreening } : {}),
             ...(unavailableSequenceImages ? { unavailableSequenceImages } : {}),
+            ...occurrenceMedia,
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));
@@ -5221,7 +5499,11 @@ export async function startDesktopAutomation(options: {
       });
       let sent = false;
       const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
-      const transportFailure = (message: string): DesktopAutomationResult => unknownMuseWrite()
+      const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' &&
+        (command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
+      const transportFailure = (message: string): DesktopAutomationResult => unknownOccurrenceWrite()
+        ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '返工采纳回执未能确认，请核对原候选，不要重复提交。' }
+        : unknownMuseWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '原著操作回执未能确认，请核对原操作记录，不要重复提交。' }
         : failure('UNAVAILABLE', message);
       client.once('error', () => resolve(transportFailure('The formal rehearsal entry disconnected.')));
@@ -5246,7 +5528,7 @@ export async function startDesktopAutomation(options: {
             !request.action.preview && request.action.operationId) {
             resolve({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
               message: 'Review reply could not be decoded. Recheck the original operation ID.' });
-          } else if (unknownMuseWrite()) resolve(transportFailure('The formal rehearsal response was invalid.'));
+          } else if (unknownOccurrenceWrite() || unknownMuseWrite()) resolve(transportFailure('The formal rehearsal response was invalid.'));
           else resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.'));
         }
       });
@@ -5297,13 +5579,18 @@ export async function startDesktopAutomation(options: {
         : options.frameObservation.inspect({ name: 'job.cancel', jobId });
       return trustedSender(event) && result ? result : failure('UNAVAILABLE', '轮廓观察回执当前不可用。');
     }
+    if (request.data.operation === 'read-occlusion-picture') {
+      const result = await options.frameObservation?.readOcclusionPicture?.(jobId, scoped.root, requested, expectedRevision,
+        request.data.candidateId, request.data.candidateVersion, request.data.frameIndex);
+      return trustedSender(event) && result ? result : failure('UNAVAILABLE', '实际遮挡留档不可用。');
+    }
     if (request.data.operation === 'read-priority') {
       const outcome = await options.frameObservation?.readPriorityFrame?.(jobId, scoped.root, requested, expectedRevision, request.data.frameIndex);
       return trustedSender(event) && outcome ? outcome : failure('UNAVAILABLE', '优先画格预览当前不可用。');
     }
     const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, request.data.operation);
     if (!outcome) return failure('UNAVAILABLE', '排练观察当前不可用。');
-    if (operation !== 'open' || !outcome.ok) return outcome;
+    if (operation !== 'open' && operation !== 'open-target-preview' || !outcome.ok) return outcome;
     const file = outcome.data.playbackPath;
     if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
     const tail = options.frameObservation?.playbackTail?.(jobId, scoped.root, requested, expectedRevision, file);
@@ -5324,6 +5611,7 @@ export async function startDesktopAutomation(options: {
     options.ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, onReply);
     for (const { timer } of pending.values()) clearTimeout(timer);
     pending.clear();
+    unsettledSoundAcceptances.clear();
     videoImports.clear();
     production.clear();
     stagedProduction.clear();

@@ -1,5 +1,4 @@
-import { spawn } from 'node:child_process';
-import type { Readable, Writable } from 'node:stream';
+import { withChromiumPage } from '../fixtures/real-chromium';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,51 +7,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 
 async function canvasReport(url: string, directory: string) {
-  const processHandle = spawn(process.env.CHROMIUM_PATH ?? 'chromium',
-    ['--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server', '--remote-debugging-pipe'],
-    { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
-      env: { ...process.env, HOME: directory, XDG_CACHE_HOME: directory } });
-  const requests = processHandle.stdio[3] as Writable;
-  const responses = processHandle.stdio[4] as Readable;
-  let sequence = 0, pending = '';
-  const waiting = new Map<number, (data: Record<string, unknown>) => void>();
-  responses.on('data', (chunk: Buffer) => {
-    pending += chunk.toString('utf8');
-    const packets = pending.split('\0');
-    pending = packets.pop() ?? '';
-    for (const packet of packets) {
-      if (!packet) continue;
-      const message = JSON.parse(packet) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
-      if (message.id === undefined) continue;
-      waiting.get(message.id)?.(message.result ?? { failure: message.error?.message });
-      waiting.delete(message.id);
-    }
-  });
-  const failed = new Promise<never>((_, reject) => {
-    processHandle.once('error', reject);
-    processHandle.once('exit', code => reject(new Error(`Alpha test Chromium exited (${code}).`)));
-  });
-  async function call<T>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
-    const id = ++sequence;
-    const response = new Promise<Record<string, unknown>>(resolve => waiting.set(id, resolve));
-    requests.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
-    const result = await Promise.race([response, failed]);
-    if (result.failure) throw new Error(String(result.failure));
-    return result as T;
-  }
-  try {
-    const { targetId } = await call<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
-    const { sessionId } = await call<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
-    await call('Page.navigate', { url }, sessionId);
+  return withChromiumPage(url, directory, async page => {
     for (let i = 0; i < 80; i++) {
-      const result = await call<{ result: { value?: string } }>('Runtime.evaluate',
-        { expression: "document.querySelector('pre')?.textContent", returnByValue: true }, sessionId);
+      const result = await page.call<{ result: { value?: string } }>('Runtime.evaluate',
+        { expression: "document.querySelector('pre')?.textContent", returnByValue: true });
       const value = result.result.value;
       if (value && value !== 'pending') return value;
       await delay(100);
     }
     throw new Error('The Chromium canvas did not produce its reported pixels.');
-  } finally { processHandle.kill(); }
+  });
 }
 
 it.skipIf(process.env.PANDA_STAGE_REAL_ALPHA !== '1')('flattens a real rendered layer group before applying its half opacity', async () => {

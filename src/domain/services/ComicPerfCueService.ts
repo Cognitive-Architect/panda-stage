@@ -13,9 +13,14 @@ import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { TimelineEvent } from '../models/timeline-event';
 import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
-import { deleteCharacterActionEvent } from './CharacterActionEventService';
+import { deleteCharacterActionEvent, upsertCharacterActionEvent } from './CharacterActionEventService';
 import { DialogueService } from './DialogueService';
+import { planAlignAudioClipSyncPointToCue } from './EffectCueService';
+import { effectDriverTime } from '../models/effectCue';
+import { stagePickEditingScope } from './StagePickService';
 import { isNarratorDialogue } from '../models/dialogue';
+import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
+import { planGazeFollow } from './GazeFollowService';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 
 /** The exact native muting contract is also used to decide which choices the
@@ -111,7 +116,7 @@ const targetIdentity = (project: Project, shot: Shot, layer: Shot['layers'][numb
   return digest([source, signatures]);
 };
 
-function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Project {
+function ownedComicCuePair(project: Project, shot: Shot, input: ComicPerfCue) {
   const begin = shot.timelineEvents.find(event => event.id === input.reeditCueId);
   if (!begin || (begin.type !== 'visibility' && begin.type !== 'expression') || !begin.comicCue)
     throw Error('旧触发没有可核对的生成身份；请选择新的独立排演，不猜测历史。');
@@ -132,9 +137,14 @@ function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Proj
       shot.layers.some(row => row.animationTimeLink?.eventId && ids.has(row.animationTimeLink.eventId) ||
         row.parkedRigActionLink?.eventId && ids.has(row.parkedRigActionLink.eventId)))
     throw Error('原触发区间存在独立手修或联动；不移动生成键。');
-  if (digest(cue) === digest(owned.cue)) return project;
   const clean = ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id === shot.id
     ? { ...row, timelineEvents: row.timelineEvents.filter(event => !ids.has(event.id)) } : row) });
+  return { begin, restore, owned, clean, cue, target };
+}
+
+function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Project {
+  const { begin, restore, owned, clean, cue, target } = ownedComicCuePair(project, shot, input);
+  if (digest(cue) === digest(owned.cue)) return project;
   const queue = [begin.id, restore.id];
   const rebuilt = rehearseComicPerfCue(clean, shot.id, { cue, target }, () => {
     const id = queue.shift();
@@ -147,11 +157,195 @@ function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Proj
   return rebuilt;
 }
 
-export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId }: ComicPerfCue,
+/** Audition only a known, unlocked SFX owned by exactly one action cue.
+ * Reuse the authored source sync point; never guess first onset or shift picture. */
+export function auditionComicSound(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['soundTrial']>): Project {
+  const scope = stagePickEditingScope(project, shot.id);
+  const occurrence = scope.occurrences[0];
+  if (scope.takeId !== input.takeId || scope.sequenceId && (scope.occurrences.length !== 1 || !occurrence ||
+      input.sequenceId !== scope.sequenceId || input.occurrenceId !== occurrence.occurrenceId ||
+      occurrence.rate !== 1 || occurrence.reverse || occurrence.sourceInMs !== 0 || occurrence.sourceOutMs !== shot.durationMs) || !scope.sequenceId && (input.sequenceId || input.occurrenceId))
+    throw Error('出场演法或源时钟不明确，不能试演指定响点。');
+  return alignComicSound(project, shot, input, occurrence && { startMs: occurrence.sourceInMs, endMs: occurrence.sourceOutMs });
+}
+
+/** Shared exact source sync-point validation after the caller proves exclusive scope. */
+export function validateComicSound(project: Project, shot: Shot,
+  input: Pick<NonNullable<ComicPerfCue['soundTrial']>, 'cueId' | 'clipId'>,
+  window?: { startMs: number; endMs: number }) {
+  const cue = shot.effectCues?.find(row => row.id === input.cueId);
+  const clip = shot.audioClips.find(row => row.id === input.clipId);
+  if (!cue || !clip || clip.role !== 'sfx' || clip.muted || clip.volume <= 0 ||
+      !['event', 'marker'].includes(cue.driver.kind) || !cue.audioClipIds.includes(clip.id) ||
+      effectDriverTime(shot, cue.driver) !== cue.lastDriverMs ||
+      cue.driver.kind === 'event' && !shot.timelineEvents.some(event => event.id === cue.driver.id &&
+        (event.type === 'character-action' || event.type === 'move')) ||
+      cue.lockedAudioClipIds?.includes(clip.id) ||
+      shot.effectCues?.some(row => row.id !== cue.id && row.audioClipIds.includes(clip.id) || row.driver.kind === 'audio' && row.driver.id === clip.id) ||
+      shot.dialogues.some(line => line.audioClipId === clip.id || line.voiceSplice?.clips.some(part => part.id === clip.id)))
+    throw Error('仅试听明确动作标记绑定的单一未锁音效，不改对白或其他声音。');
+  const source = project.assets.find(row => row.id === clip.assetId);
+  if (source?.kind !== 'audio' || !source.sha256 || source.durationMs === undefined || clip.endMs <= clip.startMs ||
+      clip.offsetMs + clip.endMs - clip.startMs > source.durationMs)
+    throw Error('源录音或裁切范围未核实。');
+  const inside = (row: typeof clip) => !window || row.startMs >= window.startMs && row.endMs <= window.endMs;
+  if (!inside(clip)) throw Error('原音效超出当前出场的源区间。');
+  if (clip.syncPointSourceMs === undefined || clip.syncPointSourceMs < clip.offsetMs ||
+      clip.syncPointSourceMs >= clip.offsetMs + clip.endMs - clip.startMs) throw Error('原音效缺少有效片内响点。');
+  return { cue, clip, inside };
+}
+
+export function alignComicSound(project: Project, shot: Shot,
+  input: Pick<NonNullable<ComicPerfCue['soundTrial']>, 'cueId' | 'clipId' | 'mode'>,
+  window?: { startMs: number; endMs: number }): Project {
+  const { cue, clip, inside } = validateComicSound(project, shot, input, window);
+  if (input.mode === 'mute') return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+    ...row, audioClips: row.audioClips.map(item => item.id === clip.id ? { ...item, muted: true } : item),
+  }) });
+  const aligned = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, clip.id, {
+    cueOffsetMs: input.mode === 'early-three' ? -frameTimeMs(3, project.fps) : 0,
+  });
+  if (!aligned.ok) throw Error(aligned.reason || '不能对齐片内响点。');
+  const shifted = aligned.project.shots.find(row => row.id === shot.id)?.audioClips.find(row => row.id === clip.id);
+  if (!shifted || !inside(shifted)) throw Error('对位后的音效超出当前出场。');
+  return aligned.project;
+}
+
+/** Author-calibrated gaze on an explicitly addressed part, not inferred plot.
+ * A delayed trial leaves the same pose unchanged for the two-frame pause.
+ * The ordinary gaze planner owns all authored-key and geometry guards. */
+function auditionListenerGaze(project: Project, shot: Shot, input: NonNullable<ComicPerfCue['listenerGaze']>) {
+  const line = shot.dialogues.find(row => row.id === input.dialogueId);
+  const layer = shot.layers.find(row => row.id === input.listenerLayerId);
+  const clip = shot.audioClips.find(row => row.id === line?.audioClipId && row.role === 'dialogue' && !row.muted && row.volume > 0);
+  const actor = layer && resolveLayerCharacter(project, layer);
+  if (!line?.speakerLayerId || line.speakerLayerId === layer?.id || line.voiceSplice || !clip ||
+      !project.assets.some(asset => asset.id === clip.assetId && asset.kind === 'audio') ||
+      !shot.camera || !layer || layer.locked || actor?.mode !== 'adaptive-parts')
+    throw Error('请选择保留原声、已保存机位及独立分件听者的对白。');
+  const heads = characterTemplateHeadParts(actor, layer).map(row => row.id);
+  if (!heads.includes(input.originPartId) || input.eyePartId === input.originPartId)
+    throw Error('请选择正式头部参考及独立眼睛；没有独立眼睛时使用头部降级。');
+  const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(line.startMs, project.fps), project.fps);
+  const endFrame = first + 2 + input.holdFrames;
+  const range = { startMs: frameTimeMs(first - 1, project.fps), endMs: frameTimeMs(endFrame, project.fps) };
+  const overlaps = (startMs: number, endMs: number) => range.startMs <= endMs && startMs <= range.endMs;
+  if (first < 2 || range.endMs > line.endMs || range.endMs >= shot.durationMs ||
+      shot.timelineEvents.some(row => row.layerId === layer.id && overlaps(row.startMs, row.endMs)) ||
+      shot.dialogues.some(row => row.id !== line.id && overlaps(row.startMs, row.endMs) &&
+        (row.speakerLayerId === layer.id || !row.speakerLayerId && row.characterId === actor.id)) ||
+      layer.endEffectorLocks?.some(lock => !lock.activeRange || overlaps(lock.activeRange.startMs, lock.activeRange.endMs)) ||
+      layer.contactMarks?.length || layer.doorGrip || layer.proceduralMotion || layer.maskTargets ||
+      shot.layers.some(owner => owner.maskTargets?.includes(layer.id) || owner.contactPasses?.some(pass =>
+        (owner.id === layer.id || pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id)) && overlaps(pass.startMs, pass.endMs))) ||
+      shot.effectCues?.some(cue => cue.layerIds.includes(layer.id) || cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id))
+    throw Error('本次局部眼神或停顿跨越对白、其它表演或保护范围；原表演保留。');
+  const eyePartIds = input.eyePartId ? [input.eyePartId] : [];
+  const headPartIds = heads.filter(id => id !== input.eyePartId);
+  function plan(frame: number) {
+    const result = planGazeFollow(project, shot.id, { layerId: layer!.id, targetLayerId: input.targetLayerId,
+      originPartId: input.originPartId, headPartIds, eyePartIds, headStartFrame: frame, endFrame: frame + input.holdFrames,
+      leadFrames: 0, eyeTravel: input.eyePartId ? input.travel : 0, headTravel: input.eyePartId ? 0 : input.travel,
+      unavailable: 'release' });
+    if (result.unavailableFrames.length) throw Error('目标画面无法定位；原表演保留。');
+    return result.project;
+  }
+  // Both alternatives must share a free original start; never move existing
+  // authored keys to manufacture a pause.
+  const immediate = plan(first);
+  return input.mode === 'immediate' ? immediate : plan(first + 2);
+}
+
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction, listenerGaze, soundTrial }: ComicPerfCue,
   createId: () => string = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
+  if (soundTrial) {
+    if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction || listenerGaze) throw Error('只选择一个响点试演。');
+    return auditionComicSound(project, shot, soundTrial);
+  }
+  if (listenerGaze) {
+    if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId || listenerReaction) throw Error('只选择一个听者通道。');
+    return auditionListenerGaze(project, shot, listenerGaze);
+  }
+  if (listenerReaction) {
+    if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId) throw Error('只选择一个听者反应。');
+    const { dialogueId, listenerLayerId, eventId, mode } = listenerReaction;
+    const line = shot.dialogues.find(row => row.id === dialogueId);
+    const layer = shot.layers.find(row => row.id === listenerLayerId);
+    const reaction = shot.timelineEvents.find(row => row.id === eventId);
+    const clip = shot.audioClips.find(row => row.id === line?.audioClipId && row.role === 'dialogue' && !row.muted && row.volume > 0);
+    if (!line?.speakerLayerId || line.speakerLayerId === listenerLayerId || !clip || line.voiceSplice ||
+        !project.assets.some(asset => asset.id === clip.assetId && asset.kind === 'audio') ||
+        !layer || layer.source.kind !== 'character' || layer.locked || (reaction?.type !== 'character-action' && reaction?.type !== 'expression') || reaction.layerId !== layer.id)
+      throw Error('请选择有原声的对白及不同的明确听者独立反应。');
+    const characterId = layer.source.characterId;
+    const definition = project.characters.find(row => row.id === characterId);
+    const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, reaction.startMs));
+    const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(line.startMs, project.fps), project.fps);
+    const delayed = frameTimeMs(first + 2, project.fps);
+    const delta = delayed - reaction.startMs;
+    let expressionPair: ReturnType<typeof ownedComicCuePair> | undefined;
+    let end: number;
+    if (reaction.type === 'expression') {
+      const owned = reaction.comicCue;
+      if (!owned || owned.target.kind !== 'expression' || owned.target.mouth === 'freeze-rest' ||
+          owned.cue.dialogueId !== dialogueId || owned.cue.offsetFrames !== 0 ||
+          (actor?.mode !== 'composite' && !(actor?.mode === 'adaptive-parts' && actor.faceBinding)))
+        throw Error('只接受已生成并独立绑定的听者表情；不猜测手修键或整图替换。');
+      expressionPair = ownedComicCuePair(project, shot, { reeditCueId: reaction.id, cue: owned.cue, target: owned.target });
+      end = resolveComicCueTimes(shot, project.fps, { ...owned.cue, offsetFrames: 2 }).endMs;
+      // The restored face is evidence, not an assumption: omission must
+      // restore the same pre-existing expression without the pair.
+      const cleanShot = expressionPair.clean.shots.find(row => row.id === shotId)!;
+      const restored = evaluateShotAtTime(cleanShot, expressionPair.restore.startMs, expressionPair.clean).layers.find(row => row.id === layer.id);
+      if (expressionPair.restore.type !== 'expression' || restored?.currentExpressionId !== expressionPair.restore.expressionId)
+        throw Error('移除已拥有的表情键不能保持恢复表情；保留原版。');
+    } else {
+      const action = definition?.actions?.find(row => row.id === reaction.actionId);
+      const headParts = new Set(actor ? characterTemplateHeadParts(actor, layer).map(row => row.id) : []);
+      // Only native, formally bound head parts qualify: an action name is not
+      // a channel identity. Whole-image/bone/other-body tracks remain unsupported.
+      if (!action || !('kind' in action) || !action.tracks.length || action.boneTracks?.length ||
+          !action.headAnchorPartId || !headParts.has(action.headAnchorPartId) ||
+          action.tracks.some(track => !headParts.has(track.partId) ||
+            !['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(track.property)))
+        throw Error('只接受已绑定、独立可编辑的头部通道；整图或身体混合动作保留原版。');
+      end = reaction.endMs + delta;
+    }
+    // Existing authored knowledge/reaction evidence is occurrence-specific.
+    // Never silently move/delete an event that supplies such evidence.
+    const ownedEventIds = new Set([reaction.id, ...(expressionPair ? [expressionPair.restore.id] : [])]);
+    if (project.editorialSequences?.some(sequence => sequence.reveals?.some(reveal =>
+      [reveal.happens, ...reveal.knowledge.map(row => row.at), ...reveal.evidence.map(row => row.at), ...reveal.reactions.map(row => row.at)]
+        .some(at => at.kind === 'driver' && at.shotId === shot.id && at.driver.kind === 'event' && ownedEventIds.has(at.driver.id)))))
+      throw Error('所选反应同时作为正式知情、事实或反应证据；请先明确重编该证据。');
+    const overlaps = (startMs: number, endMs: number) => startMs < end && reaction.startMs <= endMs;
+    const protectedOverlap = (range: { startMs: number; endMs: number } | undefined) => !range || !Number.isFinite(range.startMs) || !Number.isFinite(range.endMs) || range.endMs <= range.startMs ||
+      range.startMs < end && reaction.startMs < range.endMs;
+    if (reaction.startMs !== frameTimeMs(first, project.fps) || delta <= 0 || end > line.endMs || end > shot.durationMs ||
+        shot.timelineEvents.some(row => row.layerId === layer.id && row.id !== eventId && row.id !== expressionPair?.restore.id && overlaps(row.startMs, row.endMs)) ||
+        shot.dialogues.some(row => row.id !== line.id && overlaps(row.startMs, row.endMs) &&
+          (row.speakerLayerId === layer.id || !row.speakerLayerId && row.characterId === (layer.source.kind === 'character' ? layer.source.characterId : null))) ||
+        layer.endEffectorLocks?.some(lock => protectedOverlap(lock.activeRange)) || layer.contactMarks?.length || layer.doorGrip ||
+        shot.layers.some(owner => owner.contactPasses?.some(pass => (owner.id === layer.id || pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id)) && protectedOverlap(pass))) ||
+        layer.shotMotion?.tracks.length || layer.proceduralMotion || layer.maskTargets ||
+        shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id)))
+      throw Error('原版须已编排为对白首帧的独立反应，两帧延迟仍在对白且不跨保护或其它表演。');
+    if (expressionPair) {
+      if (mode === 'omit') return expressionPair.clean;
+      if (mode !== 'delay-two') throw Error('未知试演方式。');
+      return reeditComicCue(project, shot, { reeditCueId: reaction.id, cue: { ...expressionPair.cue, offsetFrames: 2 }, target: expressionPair.target });
+    }
+    if (reaction.type !== 'character-action') throw Error('反应通道不可用。');
+    // The existing comic omission verifies native source ownership, event
+    // anchors, related effects and dependent layers before either variant.
+    const omitted = rehearseComicPerfCue(project, shotId, { omitReactionEventId: eventId });
+    if (mode === 'omit') return omitted;
+    if (mode !== 'delay-two') throw Error('未知试演方式。');
+    return upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+  }
   if (reeditCueId) {
     if (!cue || !target || muteEffects || omitReactionEventId || linePresentation) throw Error('只重编选中的视觉触发。');
     return reeditComicCue(project, shot, { cue, target, reeditCueId });

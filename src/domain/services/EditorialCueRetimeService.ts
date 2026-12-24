@@ -18,6 +18,8 @@ import { selectExportAudioGroups } from '../selectors/editorialMix';
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { planEffectCueRetime } from './EffectCueRetimeService';
+import { alignComicSound, validateComicSound } from './ComicPerfCueService';
+import { setEffectCueAudioTiming } from './EffectCueService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { isBatchShiftablePointEvent, TimelineEventBatchService, type BatchShiftablePointEvent } from './TimelineEventBatchService';
@@ -280,6 +282,81 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
     occurrences: sequence.occurrences.map(row => row.id === picked.id ? { ...row, takeId, cueRetimeSelection: retainSelection ? selection : undefined } : row) });
   return { project: result, takeId, receipt: { ...native.receipt, sequenceId: sequence.id, occurrenceId: picked.id, shotId: original.id,
     fromFrame, toFrame, frameClock: 'project-editing' as const, fps: project.fps, rate: span.rate, previousTakeId: picked.takeId ?? null, ...(compressed && { secondaryCompression: compressed }) } };
+}
+
+export type OccurrenceSoundInput = { sequenceId: string; occurrenceId: string; cueId: string; clipId: string;
+  takeId: string | null; sourceSha256: string; mode: 'early-three' | 'on-beat' | 'mute' | 'detach' };
+
+/** Pin only this exact occurrence; do not activate the take or modify its source Shot. */
+export function planOccurrenceSound(project: Project, input: OccurrenceSoundInput, createId = () => crypto.randomUUID()) {
+  const { sequence, span, picked, original, existing, sourceMin, sourceMax } =
+    resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+  // The retime receipt owns a specific Take and dependency digest. Rebinding
+  // it to this new sound Take would invalidate its withdrawal contract.
+  if (picked.cueRetimeSelection)
+    throw Error('此出场已有改时记录；请先核对并明确撤回该改时，再调整响点。');
+  const cue = span.shot.effectCues?.find(row => row.id === input.cueId);
+  const clip = span.shot.audioClips.find(row => row.id === input.clipId);
+  const asset = project.assets.find(row => row.id === clip?.assetId);
+  const take = picked.takeId ?? existing?.activeId ?? null;
+  if (take !== input.takeId || span.rate !== 1 || !cue || !clip || asset?.kind !== 'audio' ||
+      !asset.sha256 || asset.sha256 !== input.sourceSha256 || clip.startMs < sourceMin || clip.endMs > sourceMax ||
+      cue.lastDriverMs < sourceMin || cue.lastDriverMs >= sourceMax ||
+      picked.intentionalMisses?.length || picked.intentionalAirborne?.length)
+    throw Error('出场、原媒体、受保护范围或演法已变化；不写入。');
+  if (input.mode !== 'detach' && (cue.dialogueIds?.length ||
+      cue.audioClipIds.some(id => id !== clip.id && !cue.lockedAudioClipIds?.includes(id))))
+    throw Error('此接点还有其他随动声音或对白，须先独立核对固定关系；不写入。');
+  const working = { ...project, shots: project.shots.map(row => row.id === original.id ? span.shot : row) };
+  // Always validate current source and scope with the shared 07A planner.
+  const window = { startMs: sourceMin, endMs: sourceMax };
+  validateComicSound(working, span.shot, input, window);
+  const staged = input.mode === 'detach'
+    ? setEffectCueAudioTiming(working, original.id, cue.id, clip.id, 'detach') :
+      alignComicSound(working, span.shot, { ...input, mode: input.mode }, window);
+  const alternate = staged.shots.find(row => row.id === original.id)!;
+  if (input.mode === 'detach' && stableReceiptJson(alternate.audioClips) !== stableReceiptJson(span.shot.audioClips))
+    throw Error('解绑改变了声音位置；不写入。');
+  const set = existing ?? { shotId: original.id, activeId: createId(), takes: [] };
+  const takes = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+  const takeId = createId();
+  const label = '出场响点 · 第 ' + (span.index + 1) + ' 段';
+  let name = label;
+  for (let i = 2; takes.some(row => row.name === name); i++) name = label + ' ' + i;
+  const withTake = { ...project, shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== original.id),
+    { ...set, takes: [...takes, { id: takeId, name, overrides: shotTakeOverrides(original, alternate) }] }] };
+  const candidate = saveEditorialSequence(withTake, { ...sequence, occurrences: sequence.occurrences.map(row =>
+    row.id === picked.id ? { ...row, takeId } : row) });
+  return { project: candidate, takeId, shotId: original.id, sourceAssetId: asset.id, sourceSha256: asset.sha256,
+    startMs: span.startMs, clip: alternate.audioClips.find(row => row.id === clip.id)! };
+}
+
+export type OccurrenceSoundAuditionPlan = {
+  initialTakeId: string;
+  window: { startMs: number; endMs: number };
+  reason: string;
+  variants: { id: string; label: string; project: Project }[];
+};
+
+/** All choices are already verified by the native occurrence planner. Keep
+ * one output-clock window within the exclusive appearance, with the same
+ * picture and untouched other sounds, and no write to the formal Project. */
+export function planOccurrenceSoundAudition(base: Project, sequenceId: string, occurrenceId: string,
+  cueId: string, choices: readonly { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }[],
+  initialTakeId: string): OccurrenceSoundAuditionPlan {
+  const { span, soleStart, soleEnd } = resolveOccurrenceExclusiveBounds(base, sequenceId, occurrenceId);
+  const cue = span.shot.effectCues?.find(row => row.id === cueId);
+  if (!cue || span.rate !== 1 || !choices.some(row => row.plan.takeId === initialTakeId))
+    throw Error('原响点试听范围已变化。');
+  const at = editorialTimeForSource(span, cue.lastDriverMs);
+  // A short shared interval around the marked beat, including the early
+  // cue's lead-in, never entering the adjacent cut or transition.
+  const startMs = Math.max(soleStart, at - 750);
+  const endMs = Math.min(soleEnd, at + 750);
+  if (endMs <= startMs) throw Error('此响点没有独占试听区间。');
+  const labels = { 'early-three': '提前三帧', 'on-beat': '正拍', mute: '指定音效静音', detach: '解除跟随' };
+  return { initialTakeId, window: { startMs, endMs }, reason: '同一出场响点',
+    variants: choices.map(row => ({ id: row.plan.takeId, label: labels[row.mode], project: editorialView(row.plan.project, sequenceId) })) };
 }
 
 type BatchPlanRow = ReturnType<typeof planEditorialCueRetime>['receipt'] & { fixedOmitted: number; followingOmitted: number };

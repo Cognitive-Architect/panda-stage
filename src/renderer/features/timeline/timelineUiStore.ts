@@ -5,6 +5,7 @@ import {
   lastValidFrameTime,
   resolveTimelineFrameTime,
 } from '../../../domain';
+import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import type { FlaGraphicExposureSelection } from '../canvas/flaGraphicEditScope';
 import {
@@ -211,6 +212,7 @@ export class TimelineUiStore {
   private state: TimelineUiState = { ...INITIAL_STATE };
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeShot: () => void;
+  private readonly unsubscribeEditingScope: () => void;
   private observedShotId: string | null = shotStore.getCurrentShotId();
 
   constructor() {
@@ -221,6 +223,12 @@ export class TimelineUiStore {
       if (shotId === this.observedShotId) return;
       this.observedShotId = shotId;
       this.resetForShot();
+    });
+    this.unsubscribeEditingScope = selectionStore.subscribeEditingScopeInvalidated(() => {
+      // A same-ID object in another Take/occurrence is not the old focus.
+      if (this.state.focusedTrackLayerId !== null || this.state.trackFilter === 'selected') {
+        this.patch({ focusedTrackLayerId: null, ...(this.state.trackFilter === 'selected' ? { trackFilter: 'all' } : {}) });
+      }
     });
   }
 
@@ -649,6 +657,7 @@ export class TimelineUiStore {
 
   dispose(): void {
     this.unsubscribeShot();
+    this.unsubscribeEditingScope();
     this.listeners.clear();
   }
 }

@@ -109,6 +109,46 @@ it('borrows tail time for a longer replacement line while keeping shot duration,
   expect(after.timelineEvents.find(e => e.id === exprEventId)).toEqual(project.shots[0]!.timelineEvents.find(e => e.id === exprEventId));
   expect(after.camera).toEqual(project.shots[0]!.camera);
   expect(after.layers).toEqual(project.shots[0]!.layers);
+
+  const cueId = crypto.randomUUID();
+  const withCue = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id !== shot.id ? s : {
+    ...s, effectCues: [{ id: cueId, name: '跟句拳声', driver: { kind: 'dialogue', id: d2!.id, edge: 'start' },
+      lastDriverMs: 2438, layerIds: [], eventIds: [], audioClipIds: [sfxClipId] }],
+  }) });
+  const voiceInput = { sourceId: project.genesisScriptSources![0]!.id, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong };
+  const approved = (mode: 'follow' | 'lock') => planScriptLineVoiceRevision(withCue, {
+    ...voiceInput, soundCuePolicies: [{ cueId, clipId: sfxClipId, mode }],
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(planScriptLineVoiceRevision(withCue, voiceInput).choices.find(c => c.mode === 'borrow-tail')!.project).toBeNull();
+  const following = approved('follow');
+  expect(following.project!.shots[0]!.audioClips.find(c => c.id === sfxClipId)).toMatchObject({ startMs: 1542, endMs: 2092, volume: 1, offsetMs: 0 });
+  expect(following.project!.shots[0]!.effectCues![0]!.lastDriverMs).toBe(2563);
+  expect(following.soundChanges).toMatchObject([{ cueId, clipId: sfxClipId, mode: 'follow', before: { startMs: 1417, endMs: 1967 }, after: { startMs: 1542, endMs: 2092 } }]);
+  const fixed = approved('lock');
+  expect(fixed.project!.shots[0]!.audioClips.find(c => c.id === sfxClipId)).toEqual(project.shots[0]!.audioClips.find(c => c.id === sfxClipId));
+  expect(fixed.project!.shots[0]!.effectCues![0]!.lockedAudioClipIds).toEqual([sfxClipId]);
+  const guarded = planScriptLineVoiceRevision(withCue, { ...voiceInput, protectedRanges: [{ startMs: 1500, endMs: 1600 }],
+    soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(guarded.project).toBeNull();
+  const lateCue = ProjectSchema.parse({ ...withCue, shots: withCue.shots.map(s => s.id !== shot.id ? s : {
+    ...s, audioClips: s.audioClips.map(clip => clip.id === sfxClipId ? { ...clip, startMs: 7350, endMs: 7450 } : clip),
+  }) });
+  // Borrowing ends the last dialogue at 7437; the reserve starts at
+  // 7552. The explicit SFX would newly cross the protected silence.
+  const reserve = planScriptLineVoiceRevision(lateCue, { ...voiceInput, reservedTailSilenceMs: 240,
+    soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(reserve.borrowTail?.shortfallMs).toBe(0);
+  expect(reserve.project).toBeNull();
+  expect(reserve.blockers.join('；')).toContain('保护区间');
+  const still = planScriptLineVoiceRevision(withCue, { ...voiceInput, sourceEndMs: 2400,
+    soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'lock' }] }).choices.find(c => c.mode === 'keep')!;
+  expect(still.project!.shots[0]!.effectCues![0]!.lockedAudioClipIds).toEqual([sfxClipId]);
+  expect(still.soundChanges).toMatchObject([{ cueId, clipId: sfxClipId, mode: 'lock', before: { startMs: 1417, endMs: 1967 }, after: { startMs: 1417, endMs: 1967 } }]);
+  const unlocked = planScriptLineVoiceRevision(still.project!, { ...voiceInput, assetId: a1,
+    soundCuePolicies: [{ cueId, clipId: sfxClipId, mode: 'follow' }] }).choices.find(c => c.mode === 'keep')!;
+  expect(unlocked.project!.shots[0]!.effectCues![0]!.lockedAudioClipIds).toBeUndefined();
+  expect(unlocked.soundChanges).toMatchObject([{ mode: 'follow', before: { startMs: 1417, endMs: 1967 }, after: { startMs: 1417, endMs: 1967 } }]);
+  expect(plan.unassociatedSounds).toMatchObject([{ clipId: sfxClipId, disposition: 'unknown-kept-fixed' }]);
 });
 
 it('reports the exact shortfall when borrowing 250ms exceeds 236ms remaining tail and blocks locked subsequent speakers', () => {
@@ -210,6 +250,22 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   });
   const sourceId = project.genesisScriptSources![0]!.id;
 
+  const generatedProject = applyMouthPoseDraft(project, { shotId: shot.id, dialogueId: d2!.id, layerId: d2!.speakerLayerId!, startMs: 2438, endMs: 5450 },
+    [{ category: 'open', startMs: 2438, endMs: 5450 }], () => crypto.randomUUID());
+  const generated = generatedProject.shots[0]!.timelineEvents.find(event => event.type === 'mouth-pose' && event.origin === 'generated' && event.dialogueId === d2!.id)!;
+  const generatedInput = { sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1 };
+  expect(planScriptLineVoiceRevision(generatedProject, generatedInput).choices.find(c => c.mode === 'borrow-tail')!.project).toBeNull();
+  const generatedFollow = planScriptLineVoiceRevision(generatedProject, { ...generatedInput, followGeneratedDialogueIds: [d2!.id] }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(generatedFollow.blockers).toEqual([]);
+  expect(generatedFollow.project!.shots[0]!.timelineEvents.find(event => event.id === generated.id)).toMatchObject({ startMs: generated.startMs + 125, endMs: generated.endMs + 125 });
+  expect(generatedFollow.project!.shots[0]!.timelineEvents.find(event => event.id === manualId)).toMatchObject({ startMs: 2450, endMs: 2550 });
+  const ownedGenerated = ProjectSchema.parse({ ...generatedProject, shots: generatedProject.shots.map(s => s.id !== shot.id ? s : {
+    ...s, effectCues: [{ id: crypto.randomUUID(), name: '不应绕过联动', driver: { kind: 'dialogue', id: d1!.id, edge: 'start' },
+      lastDriverMs: 0, layerIds: [], eventIds: [generated.id], audioClipIds: [] }],
+  }) });
+  expect(planScriptLineVoiceRevision(ownedGenerated, { ...generatedInput, followGeneratedDialogueIds: [d2!.id] }).choices.find(c => c.mode === 'borrow-tail')!.project).toBeNull();
+
+
   // 1. Locked next dialogue
   const lockedPlan = planScriptLineVoiceRevision(project, {
     sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, lockedDialogueIds: [d2!.id],
@@ -236,6 +292,56 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
     expect.objectContaining({ kind: 'reserved-tail-silence', severity: 'blocker' }),
   ]));
 
+  // Only an explicitly continuous 111ms tail is authorized; later space
+  // across a protected/unknown gap cannot pay the remaining 14ms.
+  const selectedRanges = { protectedRanges: [{ startMs: 7423, endMs: 7480 }],
+    borrowableRanges: [{ startMs: 7312, endMs: 7423 }, { startMs: 7480, endMs: 7792 }] };
+  const bounded = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, reservedTailSilenceMs: 50, ...selectedRanges,
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(bounded.project).toBeNull();
+  expect(bounded.borrowTail).toMatchObject({ availableTailMs: 111, shortfallMs: 14 });
+  expect(bounded.borrowTail?.conflicts.some(c => c.kind === 'reserved-tail-silence')).toBe(false);
+  expect(bounded.borrowTail?.conflicts).toContainEqual(expect.objectContaining({ kind: 'borrowable-range', severity: 'blocker' }));
+
+  const cutExpressionId = crypto.randomUUID();
+  const cutProject = ProjectSchema.parse({ ...project,
+    editorialSequences: [{ id: crypto.randomUUID(), name: '截短作品', occurrences: [{
+      id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 7500,
+    }] }],
+    shots: project.shots.map(s => s.id !== shot.id ? s : { ...s, timelineEvents: [...s.timelineEvents,
+      { id: cutExpressionId, type: 'expression' as const, layerId: d3!.speakerLayerId!,
+        startMs: 7000, endMs: 7450, expressionId: base.characters[0]!.expressions![0]!.id }] }),
+  });
+  // Dialogues alone fit the cut (7312+125=7437), but the selected
+  // expression would end at 7575, beyond this occurrence's 7500 endpoint.
+  const cutBlocked = planScriptLineVoiceRevision(cutProject, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    manualPerformancePolicy: 'follow-dialogue', followPerformanceEventIds: [cutExpressionId],
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(cutBlocked.project).toBeNull();
+  expect(cutBlocked.blockers.join('；')).toContain('出场切点');
+  expect(cutProject.shots[0]!.timelineEvents.find(e => e.id === cutExpressionId)?.endMs).toBe(7450);
+  const cutKept = planScriptLineVoiceRevision(cutProject, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    manualPerformancePolicy: 'keep-in-place',
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(cutKept.project!.shots[0]!.timelineEvents.find(e => e.id === cutExpressionId)?.endMs).toBe(7450);
+  const authorized = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    borrowableRanges: [{ startMs: 7312, endMs: 7500 }],
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(authorized.project).not.toBeNull();
+  expect(authorized.borrowTail).toMatchObject({ availableTailMs: 188, shortfallMs: 0 });
+  const protectedReaction = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    protectedRanges: [{ startMs: 2700, endMs: 2710 }],
+    borrowableRanges: [{ startMs: 7312, endMs: 7792 }],
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(protectedReaction.project).toBeNull();
+  expect(protectedReaction.borrowTail?.conflicts).toContainEqual(expect.objectContaining({ kind: 'protected-range', startMs: 2700, endMs: 2710 }));
+  expect(project.shots[0]!.dialogues[1]!.startMs).toBe(2438);
+
   const inside = crypto.randomUUID();
   project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, inside, { dialogueId: d2!.id, poseId: open, startMs: 3450, endMs: 3550 });
   // 3. Manual mouth-pose + expression on subsequent dialogue: compare keep-in-place vs follow-dialogue
@@ -255,14 +361,34 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
   expect(keepBorrow.borrowTail?.conflicts.find(c => c.eventId === manualId)?.label).toContain('解除对白关联');
   const secondBorrow = planScriptLineVoiceRevision(keepBorrow.project!, {
     sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong2, sourceEndMs: 2688,
-    manualPerformancePolicy: 'follow-dialogue',
+    manualPerformancePolicy: 'follow-dialogue', followPerformanceEventIds: [inside],
   }).choices.find(c => c.mode === 'borrow-tail')!;
   expect(secondBorrow.borrowTail?.followedEventIds).toContain(inside);
   expect(secondBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({
     startMs: 3575, endMs: 3675, dialogueId: d2!.id,
   });
+  const baseFollowInput = {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    manualPerformancePolicy: 'follow-dialogue' as const,
+  };
+  for (const ids of [undefined, []]) {
+    const omittedOrEmpty = planScriptLineVoiceRevision(project, { ...baseFollowInput, followPerformanceEventIds: ids })
+      .choices.find(c => c.mode === 'borrow-tail')!;
+    expect(omittedOrEmpty.borrowTail?.followedEventIds).toEqual([]);
+    expect(omittedOrEmpty.project!.shots[0]!.timelineEvents).toEqual(keepBorrow.project!.shots[0]!.timelineEvents);
+    expect(omittedOrEmpty.project!.shots[0]!.dialogues).toEqual(keepBorrow.project!.shots[0]!.dialogues);
+  }
+  const singleAuthorized = planScriptLineVoiceRevision(project, { ...baseFollowInput, followPerformanceEventIds: [inside] })
+    .choices.find(c => c.mode === 'borrow-tail')!;
+  expect(singleAuthorized.borrowTail?.followedEventIds).toEqual([inside]);
+  expect(singleAuthorized.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({ startMs: 3575, endMs: 3675, dialogueId: d2!.id });
+  for (const keptId of [manualId, exprId]) {
+    expect(singleAuthorized.project!.shots[0]!.timelineEvents.find(e => e.id === keptId))
+      .toEqual(keepBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === keptId));
+  }
   const followPlan = planScriptLineVoiceRevision(project, {
     sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, manualPerformancePolicy: 'follow-dialogue',
+    followPerformanceEventIds: [exprId, manualId, inside],
   });
   const followBorrow = followPlan.choices.find(c => c.mode === 'borrow-tail')!;
   expect(followBorrow.project!.shots[0]!.timelineEvents.find(e => e.id === inside)).toMatchObject({ startMs: 3575, endMs: 3675, dialogueId: d2!.id });

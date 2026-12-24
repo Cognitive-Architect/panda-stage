@@ -386,6 +386,27 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     expect((await ff.probeAudioFile(startAudio)).durationSeconds).toBeCloseTo(0.5, 2);
     expect(editorProjectStore.getSnapshot()).toBe(before);
 
+    // The eye audit only binds the selected occurrence; the source layer is
+    // unavailable in this tiny one-layer fixture, but actual composed ROI pairs
+    // still establish pixel differences without claiming occlusion.
+    const eyeAudit = { ...request, jobId: randomUUID(), continuous: {
+      editorialSequenceId: sequenceId, editorialOccurrenceId: appearances[1], startFrame: 2, endFrame: 5,
+      audit: { eyeOcclusion: { occluderLayerId: layer.id, subjectLayerId: IDS.layerChar,
+        eyeRegion: { x: 0, y: 0, width: 10, height: 10 } },
+        pictureComparison: { referenceId: full.setId, candidateId: full.candidates[0].id,
+          region: { x: 0, y: 0, width: 1, height: 1 } } },
+    } };
+    expect((await run('rehearsal', { session, action: eyeAudit })).ok).toBe(true);
+    await observation.whenSettled(eyeAudit.jobId);
+    const audited = (await run('job.status', { jobId: eyeAudit.jobId })).data;
+    expect(audited.candidates[1].audit.performanceReview.eye).toMatchObject({
+      outputScope: { sequenceId, occurrenceId: appearances[1], candidateId: full.candidates[0].id, exclusiveFrames: [3, 4, 5] },
+      status: 'unverified', evidence: 'geometric-suspicion',
+    });
+    expect(audited.candidates[1].audit.pictureEvidence).toMatchObject({
+      compared: [{ startFrame: 3, endFrame: 5 }], unexamined: [{ startFrame: 2, endFrame: 2 }],
+      changes: [3, 4, 5].map(frame => expect.objectContaining({ frame, changedPixels: 1 })),
+    });
     // A new job must not audition a same-name replacement. Frozen results
     // already materialized by the previous job remain valid and separate.
     const replaced = Buffer.from(wave);
@@ -464,7 +485,8 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       { id: appearances[1], shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
       { id: appearances[2], shotId: first.id, sourceInMs: 500, sourceOutMs: 2500 },
     ], audioMix: { clips: [{ id: randomUUID(), assetId, name: '跨切声', bus: 'effects',
-      startMs: 1800, endMs: 2800, offsetMs: 0, gain: 1 }] } }],
+      startMs: 1800, endMs: 2800, offsetMs: 0, gain: 1 },
+      { id: randomUUID(), assetId, name: '目标拍声音', bus: 'effects', startMs: 3200, endMs: 4200, offsetMs: 0, gain: 1 }] } }],
   });
   await mkdir(path.join(root, 'assets'), { recursive: true });
   await writeFile(path.join(root, image.relativePath), png);
@@ -483,14 +505,23 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
   } };
   let frozen: ExportLoadFormalRequest;
   const renderedOrder: number[] = [];
+  let holdRemainder = false;
+  let releaseRemainder!: () => void;
+  let remainderReached!: () => void;
+  const reachedRemainder = new Promise<void>(resolve => { remainderReached = resolve; });
+  const remainderGate = new Promise<void>(resolve => { releaseRemainder = resolve; });
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Expected formal capture'); },
     loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
       renderedOrder.push(request.timeMs);
+      if (holdRemainder && request.timeMs === 0) {
+        remainderReached();
+        await remainderGate;
+      }
       const mapped = mapProjectTime(frozen.project, request.timeMs);
       const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
-      const data = new Uint8Array([evaluated.layers[0]!.x, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const data = new Uint8Array([evaluated.layers[0]!.x, Math.floor(mapped.shotLocalTimeMs / 5) % 256, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
       return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(encodeRgbaPng({ width: 2, height: 2, data })) };
     },
     cancelJob: () => true,
@@ -557,12 +588,47 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
 
     // 5s (120 frames) covering both appearances + cut transitions + rate=2 middle occurrence.
     const fiveSec = { ...base, jobId: randomUUID(),
-      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [72], previewInitialPlayback: true } };
+      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
+    holdRemainder = true;
     expect((await run('rehearsal', { session, action: fiveSec })).ok).toBe(true);
+    try {
+      await Promise.race([reachedRemainder, observation.whenSettled(fiveSec.jobId)]);
+      const nearby = (await run('job.status', { jobId: fiveSec.jobId })).data;
+      expect(nearby).toMatchObject({ status: 'running', playbackAvailable: false,
+        prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 83 + i),
+        progress: { firstAudiblePlayableMs: expect.any(Number) } });
+      const page = await readFile(nearby.prefixPlaybackPath, 'utf8');
+      const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
+        path.resolve(path.dirname(nearby.prefixPlaybackPath), decodeURIComponent(match[1]!)));
+      expect(tracks).toHaveLength(2);
+      for (const track of tracks) {
+        expect((await ff.probeAudioFile(track)).durationSeconds).toBeCloseTo(12 / 24, 2);
+        const pcm = await readFile(track);
+        const wave = readWaveMetadata(pcm)!;
+        expect(wave.sampleRate).toBe(48000);
+        expect(wave.dataBytes / wave.blockAlign).toBe(12 * 2000);
+        expect(pcm.subarray(-1000).some(byte => byte !== 0)).toBe(true);
+      }
+      // A local range is not the first 12 frames of the five-second output.
+      const watch = observation.playbackTail(fiveSec.jobId, root, session, revision, nearby.prefixPlaybackPath)!;
+      expect(watch.isCurrent?.()).toBe(true);
+      const publish = vi.fn(), terminal = watch(publish);
+      await unlink(tracks[1]!);
+      expect(watch.isCurrent?.()).toBe(false);
+      expect(await terminal).toBeNull();
+      expect(publish).not.toHaveBeenCalled();
+      expect((await run('job.status', { jobId: fiveSec.jobId })).data).not.toHaveProperty('prefixPlaybackPath');
+      expect(observation.controls(fiveSec.jobId, root, session, revision, 'open-target-preview').ok).toBe(false);
+    } finally {
+      holdRemainder = false;
+      releaseRemainder();
+    }
     await observation.whenSettled(fiveSec.jobId);
     const fiveResult = (await run('job.status', { jobId: fiveSec.jobId })).data;
     expect(fiveResult, fiveResult.candidates[0]?.error).toMatchObject({ status: 'completed', playbackAvailable: true,
       priorityFramesReady: true, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    expect(observation.controls(fiveSec.jobId, root, session, revision, 'invalidate-target-preview').ok).toBe(true);
+    expect(observation.controls(fiveSec.jobId, root, session, revision, 'open').ok).toBe(true);
     const [original, edited] = fiveResult.candidates;
     // First appearance (frames 0..47) pinned to altTakeId stays x=15; middle (48..71) stays x=20; 2nd appearance (72..119) changes to x=50.
     expect(await xAt(original.frames[0])).toBe(15);
@@ -578,7 +644,7 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
     // Overlapping frames 60..83 in 5s match the 24-frame baseline identically.
     expect(await Promise.all(edited.frames.slice(60, 84).map(xAt)))
       .toEqual(await Promise.all(base24Result.candidates[1].frames.map(xAt)));
-    // Sound spans 1800..2800ms inside the 5s window.
+    // Both real synthetic tone intervals are mixed into the full five-second context.
     expect((await ff.probeAudioFile(edited.audioPath)).durationSeconds).toBeCloseTo(5, 2);
     // Tail (< 5s): end at frame 119 starting from frame 60 (60 frames = 2.5s, overlaps audio 2500..2800ms).
     const shortTail = { ...base, jobId: randomUUID(),
@@ -590,6 +656,28 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       progress: { firstAudiblePlayableMs: expect.any(Number) },
       candidates: [{ completedFrames: 60 }, { completedFrames: 60 }] });
     expect((await ff.probeAudioFile(shortResult.candidates[1].audioPath)).durationSeconds).toBeCloseTo(60 / 24, 2);
+    // Target and adjacent output frames use the selected second appearance,
+    // not the source chronology. Each lane is independently readable.
+    for (const [frame, clock] of [[89, 241], [88, 233], [90, 250]] as const) {
+      const result = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, frame);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw Error(result.message);
+      const rows = result.data.rows as { id: string; pngBase64: string }[];
+      expect(result.data.frameIndex).toBe(frame);
+      expect(rows.map(row => row.id)).toEqual(base.candidateIds);
+      // At second appearance F72 maps to source 500ms; F88/89/90
+      // therefore sample 1166/1208/1250ms, each a distinct clock sentinel.
+      expect(rows.map(row => [...decodeRgbaPng(Buffer.from(row.pngBase64, 'base64')).data.subarray(0, 2)]))
+        .toEqual([[10, clock], [50, clock]]);
+    }
+    // Simulate one retained lane being lost after capture. Keep the other
+    // correctly identified frame, never use a prior frame as the missing lane.
+    await unlink(edited.frames[89].path);
+    const partial = await observation.readPriorityFrame(fiveSec.jobId, root, session, revision, 89);
+    expect(partial).toMatchObject({ ok: true, data: { frameIndex: 89,
+      rows: [{ id: original.id, version: original.version }],
+      missingRows: [{ id: edited.id, version: edited.version }] } });
+
   } finally {
     observation.cancelActiveCapture();
     close();
@@ -1727,3 +1815,136 @@ it('prevents stale frames when moving a visual effectCue and falls back conserva
     await ctx.cleanup();
   }
 }, 60_000);
+
+it('retains a verified native contour through the original occurrence ReviewMark command, never a caller-supplied approval', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-occ-mark-proof-'));
+  const root = path.join(directory, 'story.pandastage');
+  const base = buildProject(), frontId = randomUUID(), sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const red = [220, 10, 10, 255], blue = [10, 10, 220, 255];
+  const back = encodeRgbaPng({ width: 4, height: 4, data: Uint8Array.from(Array.from({ length: 16 }, () => red).flat()) });
+  const front = encodeRgbaPng({ width: 4, height: 4, data: Uint8Array.from(Array.from({ length: 16 }, (_, i) => i ? blue : [0, 0, 0, 0]).flat()) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const source = base.assets.find(asset => asset.id === IDS.assetBg)!;
+  const markId = randomUUID(), handMarkId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
+    assets: [{ ...source, relativePath: 'assets/back.png', width: 4, height: 4, sha256: hash(back) },
+      { ...source, id: frontId, relativePath: 'assets/front.png', width: 4, height: 4, sha256: hash(front) }],
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: [{ ...base.shots[0]!.layers[0]!, x: 102, y: 102 },
+        { ...base.shots[0]!.layers[1]!, x: 102, y: 102, source: { kind: 'asset', assetId: frontId } }],
+      reviewMarks: [{ id: markId, tool: 'box', timeMs: 125, points: [{ x: 100, y: 100 }, { x: 104, y: 104 }], camera: true,
+        target: { layerId: IDS.layerBg, name: '背景', position: { x: 102, y: 102 } }, occurrence: { sequenceId, occurrenceId: second } },
+      { id: handMarkId, tool: 'box', timeMs: 125, points: [{ x: 100, y: 100 }, { x: 101, y: 101 }], camera: true,
+        target: { layerId: IDS.layerBg, name: '手部', position: { x: 102, y: 102 } }, occurrence: { sequenceId, occurrenceId: second } }] }],
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [first, second].map(id =>
+      ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }],
+  });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  await writeFile(path.join(root, 'assets/back.png'), back); await writeFile(path.join(root, 'assets/front.png'), front);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const senderFrame = { routingId: 4 };
+  const sender = { id: 12, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
+    const request = DesktopAutomationRendererRequestSchema.parse(raw);
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+  } };
+  const rgba = new Uint8Array(project.width * project.height * 4);
+  for (let y = 100; y < 104; y++) for (let x = 100; x < 104; x++)
+    rgba.set(x === 100 && y === 100 ? red : blue, (y * project.width + x) * 4);
+  const png = Uint8Array.from(encodeRgbaPng({ width: project.width, height: project.height, data: rgba }));
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('Expected formal capture'); },
+    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+    renderFrame: async request => ({ ...request, width: project.width, height: project.height, pngBytes: png }),
+    cancelJob: () => true,
+  };
+  const service = new ExportService(renderer, new FileSystemService(directory), new FFmpegAdapter({
+    ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg'),
+    ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+  }));
+  editorProjectStore.open(root, project);
+  const observation = createDesktopFrameObservationJobs(service, candidateRoot => {
+    const current = editorProjectStore.getSnapshot();
+    return current && candidateRoot === root ? { ...current, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  }, directory);
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: 'panda-live.cjs',
+    userData: directory, appVersion: 'test', frameObservation: observation,
+    getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+  try {
+    const sessionFile = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(directory, sessionFile));
+    const { session, revision } = (await run('query', { target: { kind: 'project' } })).data;
+    const started = (await run('rehearsal', { session, action: { kind: 'start', goal: '核对留档', expectedRevision: revision,
+      shotIds: [IDS.shot], variants: [{ label: '另版', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+    // Output F25 maps to 41ms in the source (its nearest native mark is at 42ms).
+    // Contour evidence remains useful, but cannot be attached to a different instant.
+    for (const regionKind of ['eye', 'hand'] as const) {
+      const offGridJob = randomUUID();
+      await run('rehearsal', { session, action: { kind: 'observe', setId: started.setId, shotId: IDS.shot, jobId: offGridJob,
+        expectedRevision: revision, candidateIds: [started.setId], output: { width: project.width, height: project.height },
+        continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 25, endFrame: 25, priorityFrames: [25],
+          audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, regionKind,
+            eyeRegion: { x: 100, y: 100, width: regionKind === 'eye' ? 4 : 1, height: regionKind === 'eye' ? 4 : 1 } } } } } });
+      await observation.whenSettled(offGridJob);
+      const offGrid = (await run('job.status', { jobId: offGridJob })).data;
+      expect(offGrid.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([{
+        frame: 25, timeMs: 1041, pngSha256: hash(png), nativeMarkClock: 'off-grid',
+        coveredPixels: regionKind === 'eye' ? 15 : 0, exposedPixels: 1, unknownPixels: 0,
+      }]);
+      await expect(run('review.mark.occlusion-note', { session, expectedRevision: revision, shotId: IDS.shot,
+        markId: regionKind === 'eye' ? markId : handMarkId, confirm: true,
+        ...(regionKind === 'hand' && { purpose: 'visible-hand' }),
+        observation: { jobId: offGridJob, candidateId: started.setId, candidateVersion: offGrid.candidates[0].version, frameIndex: 25 },
+      })).rejects.toThrow('未与原生批注帧对齐');
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    }
+    const jobId = randomUUID();
+    await run('rehearsal', { session, action: { kind: 'observe', setId: started.setId, shotId: IDS.shot, jobId, expectedRevision: revision,
+      candidateIds: [started.setId], output: { width: project.width, height: project.height },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 27, endFrame: 27, priorityFrames: [27],
+        audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg,
+          eyeRegion: { x: 100, y: 100, width: 4, height: 4 } } } } } });
+    await observation.whenSettled(jobId);
+    const receipt = (await run('job.status', { jobId })).data;
+    expect(receipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([
+      { frame: 27, coveredPixels: 15, exposedPixels: 1, unknownPixels: 0, pngSha256: hash(png), nativeMarkClock: 'exact' },
+    ]);
+    const request = { session, expectedRevision: revision, shotId: IDS.shot, markId, confirm: true,
+      observation: { jobId, candidateId: started.setId, candidateVersion: receipt.candidates[0].version, frameIndex: 27 } };
+    await expect(run('review.mark.occlusion-note', { ...request, observation: { ...request.observation, frameIndex: 26 } })).rejects.toThrow();
+    await expect(run('review.mark.occlusion-note', { ...request, observation: { ...request.observation, candidateId: started.candidates[0].id } })).rejects.toThrow();
+    const saved = await run('review.mark.occlusion-note', request);
+    expect(saved.data.mark.intentionalOcclusion[0].retainedPicture).toMatchObject({ jobId, candidateId: started.setId, candidateVersion: receipt.candidates[0].version, frame: 27,
+      pngSha256: hash(png), occurrenceId: second, timeMs: 1125, sourceTimeMs: 125 });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.reviewMarks![0]!.intentionalOcclusion).toBeUndefined();
+    const fresh = (await run('query', { target: { kind: 'project' } })).data;
+    const hands = (await run('rehearsal', { session: fresh.session, action: { kind: 'start', goal: '可见手框', expectedRevision: fresh.revision,
+      shotIds: [IDS.shot], variants: [{ label: '另版', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+    const handJob = randomUUID();
+    await run('rehearsal', { session: fresh.session, action: { kind: 'observe', setId: hands.setId, shotId: IDS.shot, jobId: handJob,
+      expectedRevision: fresh.revision, candidateIds: [hands.setId], output: { width: project.width, height: project.height },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 27, endFrame: 27, priorityFrames: [27],
+        audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, regionKind: 'hand',
+          eyeRegion: { x: 100, y: 100, width: 1, height: 1 } } } } } });
+    await observation.whenSettled(handJob);
+    const handReceipt = (await run('job.status', { jobId: handJob })).data;
+    expect(handReceipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([{ exposedPixels: 1, coveredPixels: 0, unknownPixels: 0, nativeMarkClock: 'exact' }]);
+    const handRequest = { session: fresh.session, expectedRevision: fresh.revision, shotId: IDS.shot, markId: handMarkId,
+      confirm: true, purpose: 'visible-hand' };
+    await expect(run('review.mark.occlusion-note', handRequest)).rejects.toThrow();
+    const handSaved = await run('review.mark.occlusion-note', { ...handRequest, observation: { jobId: handJob, candidateId: hands.setId,
+      candidateVersion: handReceipt.candidates[0].version, frameIndex: 27 } });
+    expect(handSaved.data.mark.visibleHand.retainedPicture).toMatchObject({ regionKind: 'hand', exposedPixels: 1, pngSha256: hash(png) });
+    expect(handSaved.data.mark.intentionalOcclusion).toBeUndefined();
+
+  } finally { observation.cancelActiveCapture(); close(); editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
+}, 20_000);
