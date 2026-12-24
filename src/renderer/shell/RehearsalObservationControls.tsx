@@ -830,17 +830,17 @@ export function RehearsalObservationControls({
     });
   }
 
-  function watchCut() {
+  function watchCut(targetLocal = false) {
     if (!projectWindow) return;
     const { first, after, total, fps } = projectWindow;
     const { startFrame, endFrame, pose } = computeCutWindow(total, fps, first, after, first + currentFrame, 5);
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
-        projectTimeline: true, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: true,
+        projectTimeline: true, startFrame, endFrame, priorityFrames: [pose], previewInitialPlayback: targetLocal ? 'target' : true,
       } });
   }
 
-  function watchEditorialCut(targetSeconds: 3 | 5) {
+  function watchEditorialCut(targetSeconds: 3 | 5, targetLocal = false) {
     if (!editorial?.fps || !selectedSeqOccurrence || editorial.frameCount <= 0 || !targetValid) return;
     const { first, last } = selectedSeqOccurrence;
     const { startFrame, endFrame, pose } = computeCutWindow(
@@ -849,7 +849,7 @@ export function RehearsalObservationControls({
     return perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
       candidateIds: selectedCandidates, output, continuous: {
         editorialSequenceId: editorial.id, editorialOccurrenceId: selectedSeqOccurrence.id,
-        startFrame, endFrame, priorityFrames: [pose, pose - 1, pose + 1].filter(frame => frame >= startFrame && frame <= endFrame), previewInitialPlayback: true,
+        startFrame, endFrame, priorityFrames: [pose, pose - 1, pose + 1].filter(frame => frame >= startFrame && frame <= endFrame), previewInitialPlayback: targetLocal ? 'target' : true,
       } });
   }
 
@@ -899,6 +899,25 @@ export function RehearsalObservationControls({
   const priorityBinding = JSON.stringify([priorityContextBinding, priorityFrame,
     receipt?.candidates.map(row => priorityFrame !== undefined && laneReadable(priorityFrame, row))]);
   useLayoutEffect(() => setPriorityError(undefined), [priorityContextBinding]);
+  // Revoke only an opened target-local viewer as its original selection
+  // loses authority. Full saved context and the running capture are retained.
+  const revokedTargetViewers = useRef(new Set<string>());
+  const targetViewer = useRef<{ binding: string; jobId: string; session: typeof session; revision: number } | undefined>(undefined);
+  const targetViewerBinding = priorityApplicable ? JSON.stringify([scope, jobId, actionPriority, targetFrame, expectedPose,
+    editorialPriority, acceptedAction?.continuous?.editorialOccurrenceId, output, expectedLanes, candidates.map(row => [row.id, row.version])]) : undefined;
+  const revokeTargetViewer = useCallback(() => {
+    const viewer = targetViewer.current;
+    if (!viewer) return;
+    targetViewer.current = undefined;
+    revokedTargetViewers.current.add(viewer.jobId);
+    void window.pandaStage.desktopAutomation.rehearsalObservationControl({
+      operation: 'invalidate-target-preview', jobId: viewer.jobId, session: viewer.session, expectedRevision: viewer.revision,
+    }).catch(() => { /* Main also expires viewers against their retained scope. */ });
+  }, []);
+  useLayoutEffect(() => {
+    if (targetViewer.current && targetViewer.current.binding !== targetViewerBinding) revokeTargetViewer();
+  }, [targetViewerBinding, revokeTargetViewer]);
+  useLayoutEffect(() => () => revokeTargetViewer(), [revokeTargetViewer]);
   const priorityGeneration = useRef(0);
   const latestPriority = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -946,12 +965,19 @@ export function RehearsalObservationControls({
   }
 
   async function control(operation: 'open' | 'cancel') {
-    if (!jobId || expired) return;
+    if (!jobId || expired || (operation === 'open' && !receipt?.playbackAvailable &&
+        acceptedAction?.continuous?.previewInitialPlayback === 'target' && (!priorityApplicable || revokedTargetViewers.current.has(jobId)))) return;
+    const targetOpen = operation === 'open' && !receipt?.playbackAvailable &&
+      acceptedAction?.continuous?.previewInitialPlayback === 'target';
+    if (targetOpen && targetViewerBinding) {
+      targetViewer.current = { binding: targetViewerBinding, jobId, session, revision };
+    }
     const order = ++requestOrder.current;
     try {
       const result = await window.pandaStage.desktopAutomation.rehearsalObservationControl({
-        operation, jobId, session, expectedRevision: revision,
+        operation: targetOpen ? 'open-target-preview' : operation, jobId, session, expectedRevision: revision,
       });
+      if (targetOpen && targetViewer.current?.binding !== targetViewerBinding) return;
       if (!result.ok) {
         if (result.code === 'NOT_FOUND' && operation === 'cancel') markExpired(jobId);
         else {
@@ -1027,10 +1053,11 @@ export function RehearsalObservationControls({
         {contactLayers.map(layer => <option key={layer.id} value={layer.id}>{layer.label}</option>)}
       </select></label>}
       <Button onClick={() => void start()} disabled={busy || !chosen.length || invalid || followInvalid}>连续对照</Button>
-      {projectWindow && projectWindow.after > projectWindow.first &&
+      {projectWindow && projectWindow.after > projectWindow.first && <>
+        <Button variant="secondary" onClick={() => void watchCut(true)} disabled={busy || !chosen.length}>先看当前拍附近</Button>
         <Button variant="secondary" onClick={() => void watchCut()} disabled={busy || !chosen.length}>
           {projectWindow.total >= 5 * projectWindow.fps && 5 * projectWindow.fps <= MAX_PROJECT_REHEARSAL_FRAMES ? '连看 5 秒' : '连看前后'}
-        </Button>}
+        </Button></>}
       {canReuseGroup && <Button disabled={busy} onClick={() => void start(undefined, false, acceptedAction?.jobId)}>
         复用原组画格
       </Button>}
@@ -1056,9 +1083,10 @@ export function RehearsalObservationControls({
       {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
       </Button>}
-      {(receipt?.playbackAvailable || receipt?.prefixPlaybackFrames?.length) ?
+      {(receipt?.playbackAvailable || (receipt?.prefixPlaybackFrames?.length &&
+        (acceptedAction?.continuous?.previewInitialPlayback !== 'target' || priorityApplicable && !revokedTargetViewers.current.has(jobId!)))) ?
         <Button onClick={() => void control('open')}>{receipt.playbackAvailable ? '播放对照'
-          : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
+          : acceptedAction?.continuous?.previewInitialPlayback === 'target' ? '播放目标附近' : receipt.prefixAudioUnavailable ? '静音看开头' : '先看开头'}</Button> : null}
       {receipt?.prefixAudioUnavailable && !receipt.playbackAvailable &&
         <span role="status">开头同期声已失效。</span>}
       {receipt && !running && !priorRange?.editorialSequenceId &&
@@ -1078,6 +1106,8 @@ export function RehearsalObservationControls({
           </select></label>}
           {editorial.frameCount >= 3 * editorial.fps && <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(3)}>连看 3 秒</Button>}
+          <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
+            onClick={() => void watchEditorialCut(5, true)}>先看目标附近</Button>
           <Button variant="secondary" disabled={busy || !chosen.length || !targetValid}
             onClick={() => void watchEditorialCut(5)}>
             {editorial.frameCount >= 5 * editorial.fps

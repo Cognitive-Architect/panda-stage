@@ -544,7 +544,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     reuseUnchangedShot: z.literal(true).optional(),
     flatMotionReuse: z.strictObject({ candidateId: z.uuid(), sourceCandidateId: z.uuid().optional() }).optional(),
     priorityFrames: z.array(z.int().nonnegative()).min(1).max(4).optional(),
-    previewInitialPlayback: z.boolean().optional(),
+    previewInitialPlayback: z.union([z.boolean(), z.literal('target')]).optional(),
     replaceQueuedJobId: z.uuid().optional(),
     alignFootContactLayerId: z.uuid().optional(),
     audit: RehearsalObservationAuditSchema.optional(),
@@ -561,8 +561,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
       occludedFrames: z.array(z.int().nonnegative()).max(24).optional(),
       tracks: FollowTracksSchema.optional(),
     }).optional(),
-  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
+  }).refine(({ projectTimeline, editorialSequenceId, startFrame, endFrame, audit, alignFootContactLayerId, priorityFrames, previewInitialPlayback, retryOf, reuseOf, replaceQueuedJobId, follow, reuseUnchangedShot, flatMotionReuse }) =>
     !(projectTimeline && editorialSequenceId) &&
+    (previewInitialPlayback !== 'target' || (!!priorityFrames?.length && !audit && !alignFootContactLayerId && !follow)) &&
     !(retryOf && reuseOf) && (!replaceQueuedJobId || !(retryOf || reuseOf || audit || alignFootContactLayerId)) &&
     (!reuseUnchangedShot || (!!reuseOf && !(follow || audit || alignFootContactLayerId))) &&
     (!flatMotionReuse || !(follow || audit || alignFootContactLayerId || reuseUnchangedShot || replaceQueuedJobId) &&
@@ -633,7 +634,7 @@ export type ObserveRehearsalAction = z.infer<typeof ObserveRehearsalActionSchema
 
 const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z.int().nonnegative() };
 export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
-  z.strictObject({ operation: z.enum(['status', 'cancel', 'open']), ...observationControlScope }),
+  z.strictObject({ operation: z.enum(['status', 'cancel', 'open', 'open-target-preview', 'invalidate-target-preview']), ...observationControlScope }),
   z.strictObject({ operation: z.literal('read-priority'), ...observationControlScope, frameIndex: z.int().nonnegative() }),
   z.strictObject({ operation: z.literal('start-silhouette'), ...observationControlScope, shotId: z.uuid(),
     samples: ObservationSilhouetteWindowSchema, silhouetteProbe: ObservationSilhouetteProbeSchema }),

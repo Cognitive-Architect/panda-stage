@@ -5341,7 +5341,7 @@ export async function startDesktopAutomation(options: {
     }
     const outcome = options.frameObservation?.controls?.(jobId, scoped.root, requested, expectedRevision, request.data.operation);
     if (!outcome) return failure('UNAVAILABLE', '排练观察当前不可用。');
-    if (operation !== 'open' || !outcome.ok) return outcome;
+    if (operation !== 'open' && operation !== 'open-target-preview' || !outcome.ok) return outcome;
     const file = outcome.data.playbackPath;
     if (typeof file !== 'string' || !options.openRehearsalObservation) return failure('UNAVAILABLE', '无法打开对照播放。');
     const tail = options.frameObservation?.playbackTail?.(jobId, scoped.root, requested, expectedRevision, file);

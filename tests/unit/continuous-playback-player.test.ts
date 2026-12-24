@@ -212,6 +212,44 @@ function mountPlayer(html: string, options?: { withTail?: boolean }) {
   };
 }
 
+it('does not start target-local sound when a required lane fails or its scoped viewer is revoked during decode', async () => {
+  const lanes = ['a', 'b'].map(label => ({ label, audioPath: '/tmp/out/' + label + '.wav',
+    frames: Array.from({ length: 3 }, (_, i) => ({ frameIndex: 83 + i, path: '/tmp/out/' + label + i + '.png', region: null })) }));
+  const html = comparisonHtml('/tmp/out', 24, lanes, undefined, { endFrame: 119, targetLocal: true });
+  for (const revoked of [false, true]) {
+    const player = mountPlayer(html);
+    try {
+      const pending: Array<() => void> = [];
+      Object.getPrototypeOf(player.images[0]!).decode = () => new Promise<void>(resolve => pending.push(resolve));
+      player.loadAllAssignedImages();
+      document.getElementById('play')!.click();
+      player.loadAllAssignedImages();
+      expect(player.audio.play).not.toHaveBeenCalled();
+      if (revoked) player.deliverTail(null);
+      else player.images.find(image => image._src === 'b0.png')!.onerror?.();
+      for (const finish of pending) finish();
+      await flushMicrotasks();
+      expect(player.audio.play).not.toHaveBeenCalled();
+      expect((document.getElementById('play') as HTMLButtonElement).disabled).toBe(true);
+      expect(document.getElementById('audio-status')?.textContent).toContain('目标附近共同画声已失效');
+      expect(player.audio.hasAttribute('src')).toBe(false);
+    } finally { player.cleanup(); }
+  }
+  const player = mountPlayer(html);
+  try {
+    player.loadAllAssignedImages();
+    document.getElementById('play')!.click();
+    player.loadAllAssignedImages();
+    await waitMicrotasks(() => vi.mocked(player.audio.play).mock.calls.length > 0);
+    expect(player.audio.play).toHaveBeenCalledTimes(1);
+    player.deliverTail(null);
+    player.audio.resolvePlay(); // A late play promise must not restart old audio.
+    await flushMicrotasks();
+    expect(player.audio.paused).toBe(true);
+    expect(player.audio.hasAttribute('src')).toBe(false);
+  } finally { player.cleanup(); }
+});
+
 describe('comparisonHtml playback continuity and isolation', () => {
   it('rechecks the opening preview seek on loadedmetadata, reuses full WAV on replay, keeps opening frames loaded, and exposes metrics in DOM without globals', async () => {
     const frames = Array.from({ length: 12 }, (_, i) => ({

@@ -485,7 +485,8 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
       { id: appearances[1], shotId: secondId, sourceInMs: 0, sourceOutMs: 2000, rate: 2 },
       { id: appearances[2], shotId: first.id, sourceInMs: 500, sourceOutMs: 2500 },
     ], audioMix: { clips: [{ id: randomUUID(), assetId, name: '跨切声', bus: 'effects',
-      startMs: 1800, endMs: 2800, offsetMs: 0, gain: 1 }] } }],
+      startMs: 1800, endMs: 2800, offsetMs: 0, gain: 1 },
+      { id: randomUUID(), assetId, name: '目标拍声音', bus: 'effects', startMs: 3200, endMs: 4200, offsetMs: 0, gain: 1 }] } }],
   });
   await mkdir(path.join(root, 'assets'), { recursive: true });
   await writeFile(path.join(root, image.relativePath), png);
@@ -504,11 +505,20 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
   } };
   let frozen: ExportLoadFormalRequest;
   const renderedOrder: number[] = [];
+  let holdRemainder = false;
+  let releaseRemainder!: () => void;
+  let remainderReached!: () => void;
+  const reachedRemainder = new Promise<void>(resolve => { remainderReached = resolve; });
+  const remainderGate = new Promise<void>(resolve => { releaseRemainder = resolve; });
   const renderer: FrameRenderer = {
     loadProbe: async () => { throw new Error('Expected formal capture'); },
     loadFormal: async request => { frozen = request; return { jobId: request.jobId, acknowledged: true }; },
     renderFrame: async request => {
       renderedOrder.push(request.timeMs);
+      if (holdRemainder && request.timeMs === 0) {
+        remainderReached();
+        await remainderGate;
+      }
       const mapped = mapProjectTime(frozen.project, request.timeMs);
       const evaluated = evaluateExportShotAtTime(frozen.project, mapped.shot!, mapped.shotLocalTimeMs);
       const data = new Uint8Array([evaluated.layers[0]!.x, Math.floor(mapped.shotLocalTimeMs / 5) % 256, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -578,12 +588,47 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
 
     // 5s (120 frames) covering both appearances + cut transitions + rate=2 middle occurrence.
     const fiveSec = { ...base, jobId: randomUUID(),
-      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [89, 88, 90], previewInitialPlayback: true } };
+      continuous: { editorialSequenceId: sequenceId, startFrame: 0, endFrame: 119, priorityFrames: [89, 88, 90], previewInitialPlayback: 'target' } };
+    holdRemainder = true;
     expect((await run('rehearsal', { session, action: fiveSec })).ok).toBe(true);
+    try {
+      await Promise.race([reachedRemainder, observation.whenSettled(fiveSec.jobId)]);
+      const nearby = (await run('job.status', { jobId: fiveSec.jobId })).data;
+      expect(nearby).toMatchObject({ status: 'running', playbackAvailable: false,
+        prefixPlaybackFrames: Array.from({ length: 12 }, (_, i) => 83 + i),
+        progress: { firstAudiblePlayableMs: expect.any(Number) } });
+      const page = await readFile(nearby.prefixPlaybackPath, 'utf8');
+      const tracks = [...page.matchAll(/"audioSrc":"([^"]+\.wav)"/gu)].map(match =>
+        path.resolve(path.dirname(nearby.prefixPlaybackPath), decodeURIComponent(match[1]!)));
+      expect(tracks).toHaveLength(2);
+      for (const track of tracks) {
+        expect((await ff.probeAudioFile(track)).durationSeconds).toBeCloseTo(12 / 24, 2);
+        const pcm = await readFile(track);
+        const wave = readWaveMetadata(pcm)!;
+        expect(wave.sampleRate).toBe(48000);
+        expect(wave.dataBytes / wave.blockAlign).toBe(12 * 2000);
+        expect(pcm.subarray(-1000).some(byte => byte !== 0)).toBe(true);
+      }
+      // A local range is not the first 12 frames of the five-second output.
+      const watch = observation.playbackTail(fiveSec.jobId, root, session, revision, nearby.prefixPlaybackPath)!;
+      expect(watch.isCurrent?.()).toBe(true);
+      const publish = vi.fn(), terminal = watch(publish);
+      await unlink(tracks[1]!);
+      expect(watch.isCurrent?.()).toBe(false);
+      expect(await terminal).toBeNull();
+      expect(publish).not.toHaveBeenCalled();
+      expect((await run('job.status', { jobId: fiveSec.jobId })).data).not.toHaveProperty('prefixPlaybackPath');
+      expect(observation.controls(fiveSec.jobId, root, session, revision, 'open-target-preview').ok).toBe(false);
+    } finally {
+      holdRemainder = false;
+      releaseRemainder();
+    }
     await observation.whenSettled(fiveSec.jobId);
     const fiveResult = (await run('job.status', { jobId: fiveSec.jobId })).data;
     expect(fiveResult, fiveResult.candidates[0]?.error).toMatchObject({ status: 'completed', playbackAvailable: true,
       priorityFramesReady: true, candidates: [{ completedFrames: 120 }, { completedFrames: 120 }] });
+    expect(observation.controls(fiveSec.jobId, root, session, revision, 'invalidate-target-preview').ok).toBe(true);
+    expect(observation.controls(fiveSec.jobId, root, session, revision, 'open').ok).toBe(true);
     const [original, edited] = fiveResult.candidates;
     // First appearance (frames 0..47) pinned to altTakeId stays x=15; middle (48..71) stays x=20; 2nd appearance (72..119) changes to x=50.
     expect(await xAt(original.frames[0])).toBe(15);
@@ -599,7 +644,7 @@ it('rehearses a 24 fps editorial sequence for 3s and 5s (up to 120 frames) acros
     // Overlapping frames 60..83 in 5s match the 24-frame baseline identically.
     expect(await Promise.all(edited.frames.slice(60, 84).map(xAt)))
       .toEqual(await Promise.all(base24Result.candidates[1].frames.map(xAt)));
-    // Sound spans 1800..2800ms inside the 5s window.
+    // Both real synthetic tone intervals are mixed into the full five-second context.
     expect((await ff.probeAudioFile(edited.audioPath)).durationSeconds).toBeCloseTo(5, 2);
     // Tail (< 5s): end at frame 119 starting from frame 60 (60 frames = 2.5s, overlaps audio 2500..2800ms).
     const shortTail = { ...base, jobId: randomUUID(),

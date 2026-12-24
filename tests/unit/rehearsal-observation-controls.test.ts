@@ -50,6 +50,12 @@ it('watches the current beat with neighboring shots at project time, leaving the
       candidateIds: [setId, candidateId], continuous: { projectTimeline: true, startFrame: 2428,
         endFrame: 2547, priorityFrames: [2461], previewInitialPlayback: true },
     }));
+    const target = [...host.querySelectorAll('button')].find(row => row.textContent === '先看当前拍附近')!;
+    await act(async () => target.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { projectTimeline: true, startFrame: 2428, endFrame: 2547,
+        priorityFrames: [2461], previewInitialPlayback: 'target' },
+    }));
     const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type=number]');
     expect([start?.value, end?.value]).toEqual(['11', '29']);
   } finally {
@@ -369,6 +375,46 @@ it('records one candidate and only borrows after refreshing proof for the same r
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+it('revokes a target-local opening when the selected beat changes without cancelling the full context', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const setId = crypto.randomUUID(), shotId = crypto.randomUUID(), candidateId = crypto.randomUUID();
+  const session = { sessionId: crypto.randomUUID(), projectId: crypto.randomUUID(), instanceId: 1 };
+  const submit = vi.fn(async () => ({ ok: true as const, data: { revision: 4, status: 'running', playbackAvailable: false, priorityFrames: [89],
+    priorityFramesReady: true, prefixPlaybackFrames: [83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94],
+    candidates: [{ id: setId, version: 1, label: '原版', completedFrames: 12, totalFrames: 120, missing: [] },
+      { id: candidateId, version: 1, label: '候选 A', completedFrames: 12, totalFrames: 120, missing: [] }] } }));
+  const render = async (currentFrame: number) => act(async () => root.render(createElement(RehearsalObservationControls, {
+    setId, shotId, revision: 4, session, candidates: [{ id: candidateId, version: 1, label: '候选 A' }],
+    currentFrame, frameCount: 120, projectWindow: { first: 0, after: 120, total: 120, fps: 24 },
+    output: { width: 640, height: 360 }, submit,
+  })));
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  try {
+    await render(89);
+    await act(async () => button('先看当前拍附近')!.click());
+    let late!: (value: unknown) => void;
+    preload.invoke.mockImplementationOnce(() => new Promise(resolve => { late = resolve; }));
+    preload.invoke.mockResolvedValue({ ok: true, data: {} });
+    await act(async () => button('播放目标附近')!.click());
+    const open = vi.mocked(preload.invoke).mock.calls.at(-1)![1];
+    expect(open).toMatchObject({ operation: 'open-target-preview' });
+    await render(95);
+    expect(button('播放目标附近')).toBeUndefined();
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL,
+      { operation: 'invalidate-target-preview', jobId: open.jobId, session, expectedRevision: 4 });
+    await act(async () => late({ ok: true, data: { opened: true } }));
+    expect(button('播放目标附近')).toBeUndefined();
+    await render(89);
+    expect(button('播放目标附近')).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());host.remove();vi.unstubAllGlobals();
   }
 });
 
@@ -1073,6 +1119,11 @@ it('lets the creator rehearse 3s and 5s around a chosen repeated occurrence, cla
     }));
     // Retrying the recommended usable segment keeps the transition location & reason hint visible.
     expect(host.textContent).toContain('原选段暂不支持：F120–F125 过渡叠加了视频源');
+    const local = [...details.querySelectorAll('button')].find(b => b.textContent === '先看目标附近')!;
+    await act(async () => local.click());
+    expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: secondOcc, startFrame: 48, endFrame: 167, priorityFrames: [96, 95, 97], previewInitialPlayback: 'target' },
+    }));
     const btn5 = [...details.querySelectorAll('button')].find(b => b.textContent === '连看 5 秒')!;
     await act(async () => btn5.click());
     expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({
