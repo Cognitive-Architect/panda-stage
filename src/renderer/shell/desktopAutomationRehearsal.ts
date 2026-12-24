@@ -1,5 +1,6 @@
 import { planOccurrenceSound, planOccurrenceSoundAudition, type OccurrenceSoundAuditionPlan, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
 import { planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
+import { selectExportAudioGroups } from '../../domain/selectors/editorialMix';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { projectReceiptView } from '../../shared/receipt-mode';
@@ -901,20 +902,95 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, inherited, artworkVersions, compactId, batchArtwork);
   }
 
-  function occurrenceArchive(set: Set, draftId: string) {
-      const proposal = set.occurrenceKey!;
-      const original = planOccurrenceKeyRework(set.base, set.base, proposal.input);
-      const span = editorialClock(editorialView(set.base, proposal.input.sequenceId)).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
-      if (original.status !== 'ready' || !span) throw Error('原授权资料不可留存。');
-      return RehearsalDraftSchema.parse({ version: 1, id: draftId,
-        projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion, source: { candidateId: set.id, candidateVersion: 1 },
-        goal: set.goal, label: '限定出场 · 返工事实', shotIds: set.shotIds,
-        changes: nativeReceiptChanges(original.changes), baselineShots: [span.shot], historicalConflict: true,
-        occurrenceKeyArchive: { input: proposal.input, baselineRevision: set.revision,
-          decision: proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
-          ...(proposal.conflict && { conflict: proposal.conflict.slice(0, 500) }),
-          ...(proposal.accepted && { takeId: proposal.accepted.takeId, acceptedRevision: proposal.accepted.revision }) },
-      });
+  // Existing precise project identity, excluding only save timestamp and
+  // order of the uniquely keyed take sets, for exact historical reconstruction.
+  function occurrenceComparisonBasis(project: Project, sequenceId: string) {
+    const view = editorialView(project, sequenceId);
+    return batchBaselineDigest({ ...view, updatedAt: '', shotTakes: [...view.shotTakes ?? []].sort((a, b) => a.shotId.localeCompare(b.shotId)) });
+  }
+  function occurrenceComparisonMedia(projects: readonly Project[]) {
+    return [...new Map(projects.flatMap(view =>
+      collectExportPreparationMedia({ ...view, shots: editorialClock(view).spans.map(span => span.shot) },
+        undefined, undefined, selectExportAudioGroups(view)).map(({ asset }) => [asset.id, asset] as const))).values()];
+  }
+  function occurrenceArchive(set: Set, draftId: string, reviewed = set.occurrenceKey?.review) {
+    const proposal = set.occurrenceKey!;
+    if (proposal.acceptedArchive) return { ...proposal.acceptedArchive, id: draftId };
+    const original = planOccurrenceKeyRework(set.base, set.base, proposal.input);
+    const baseline = reviewed?.viewed && !proposal.conflict ? reviewed.source : set.base;
+    const span = editorialClock(editorialView(baseline, proposal.input.sequenceId)).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
+    if (original.status !== 'ready' || !span) throw Error('原授权资料不可留存。');
+    const facts = RehearsalDraftSchema.parse({ version: 1, id: draftId,
+      projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion, source: { candidateId: set.id, candidateVersion: 1 },
+      goal: set.goal, label: '限定出场 · 返工事实', shotIds: set.shotIds,
+      changes: nativeReceiptChanges(reviewed?.viewed && !proposal.conflict ? reviewed.plan.changes : original.changes), baselineShots: [span.shot], historicalConflict: true,
+      occurrenceKeyArchive: { input: proposal.input, baselineRevision: reviewed?.viewed && !proposal.conflict ? reviewed.revision : set.revision,
+        decision: proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
+        ...(proposal.conflict && { conflict: proposal.conflict.slice(0, 500) }),
+        ...(proposal.accepted && { takeId: proposal.accepted.takeId, acceptedRevision: proposal.accepted.revision }) },
+    });
+    // Only retain the actually reviewed candidate, never manufacture a
+    // playback option from a past input when an old fact is reopened.
+    if (!reviewed?.viewed || proposal.conflict) return facts;
+    try {
+      const candidate = reviewed.plan.candidateProject;
+      const { shotId, sequenceId } = proposal.input;
+      const candidateTakeSet = candidate.shotTakes?.find(row => row.shotId === shotId);
+      if (!candidateTakeSet) return facts;
+      const media = occurrenceComparisonMedia([editorialView(baseline, sequenceId), editorialView(candidate, sequenceId)]);
+      const allImages = media.filter(asset => asset.kind === 'image');
+      const images = allImages.slice(0, 128);
+      const audio = media.flatMap(asset => asset.kind === 'audio' && (asset.mimeType === 'audio/mpeg' || asset.mimeType === 'audio/wav') ? [asset] : []).slice(0, 128);
+      const videos = media.filter(asset => asset.kind === 'video').slice(0, 128);
+      const pinned = new Set([...images, ...audio, ...videos].map(asset => asset.id));
+      const unfrozen = media.flatMap(asset => asset.kind !== 'image' && !pinned.has(asset.id) ?
+        [{ id: asset.id, kind: asset.kind, name: asset.name.slice(0, 240) }] : []);
+      const draft = RehearsalDraftSchema.parse({ ...facts, images, audio, videos,
+        ...(allImages.length > images.length && { imageManifestTruncated: true, omittedImageCount: allImages.length - images.length }),
+        ...(unfrozen.length && { unfrozenMedia: unfrozen.slice(0, 128), unfrozenMediaCount: unfrozen.length }),
+        occurrenceKeyComparison: {
+          baselineDigest: occurrenceComparisonBasis(baseline, sequenceId),
+          candidateDigest: occurrenceComparisonBasis(candidate, sequenceId),
+          baselineTakeId: span.occurrence?.takeId, baselineTakeSet: baseline.shotTakes?.find(row => row.shotId === shotId),
+          candidateTakeId: reviewed.plan.takeId, candidateTakeSet,
+        } });
+      // Preserve the ordinary bounded archive even if its optional comparison
+      // cannot be retained within the same formal storage limit.
+      return new TextEncoder().encode(serializeRehearsalRecord(draft, MAX_REHEARSAL_DRAFT_BYTES)).length <= MAX_REHEARSAL_DRAFT_BYTES
+        ? draft : facts;
+    } catch { return facts; }
+  }
+
+  function restoreOccurrenceComparison(draft: RehearsalDraft) {
+    const recorded = draft.occurrenceKeyArchive!, comparison = draft.occurrenceKeyComparison;
+    if (!comparison) throw Error('旧留档只有事实，未保存实际候选。');
+    const current = editor.current.project;
+    const { shotId, sequenceId, occurrenceId } = recorded.input;
+    const sequence = current.editorialSequences?.find(row => row.id === sequenceId);
+    if (!sequence?.occurrences.some(row => row.id === occurrenceId && row.shotId === shotId))
+      throw Error('原出场不可核对。');
+    const materialize = (takeSet: typeof comparison.baselineTakeSet, takeId: string | undefined, digest: string) => {
+      const view = editorialView(ProjectSchema.parse({ ...current,
+        shotTakes: [...current.shotTakes ?? []].filter(row => row.shotId !== shotId).concat(takeSet ? [takeSet] : []),
+        editorialSequences: current.editorialSequences!.map(row => row.id !== sequenceId ? row : { ...row,
+          occurrences: row.occurrences.map(occurrence => occurrence.id !== occurrenceId ? occurrence : { ...occurrence, takeId }) }),
+      }), sequenceId);
+      if (occurrenceComparisonBasis(view, sequenceId) !== digest) throw Error('保存的比较基线或工程时钟已变化。');
+      return view;
+    };
+    const original = materialize(comparison.baselineTakeSet, comparison.baselineTakeId, comparison.baselineDigest);
+    const candidate = materialize(comparison.candidateTakeSet, comparison.candidateTakeId, comparison.candidateDigest);
+    const pinned = new Map([...draft.images ?? [], ...draft.audio ?? [], ...draft.videos ?? []].map(asset => [asset.id, asset]));
+    const missing = new Set([...draft.missingImageIds ?? [], ...draft.missingAudioIds ?? [], ...draft.missingVideoIds ?? []]);
+    const media = occurrenceComparisonMedia([original, candidate]);
+    if (draft.imageManifestTruncated || draft.unfrozenMediaCount || draft.unfrozenMedia?.length ||
+        media.some(asset => !asset.sha256 || missing.has(asset.id) || stableReceiptJson(pinned.get(asset.id)) !== stableReceiptJson(asset)))
+      throw Error('原比较所需素材留档不完整或已失效，不用当前素材替代。');
+    const retained: RetainedRehearsalPreview = { draftId: draft.id, revision: editor.current.revision, session,
+      imageIds: new Set(draft.images?.map(asset => asset.id)), videoIds: new Set(draft.videos?.map(asset => asset.id)),
+      historicalAudioIds: new Set(draft.audio?.map(asset => asset.id)), liveAudioIds: new Set(),
+      unlistedImagesUnavailable: true, historicalAudioUnavailable: false, historicalVideoUnavailable: false };
+    return { original, candidate, retained };
   }
 
   try {
@@ -1059,7 +1135,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       proposal.accepted = { revision, takeId: review.plan.takeId };
       proposal.review = undefined;
       // Archival failure cannot roll back or masquerade as a failed formal edit.
-      try { proposal.acceptedArchive = occurrenceArchive(set, set.id); } catch { /* caller receives archive unavailable */ }
+      try { proposal.acceptedArchive = occurrenceArchive(set, set.id, review); } catch { /* caller receives archive unavailable */ }
       return result({ status: 'occurrence-key-accepted', setId: set.id, ...proposal.accepted,
         currentRevision: revision, currentPinMatches: true,
         ...(proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : { archiveStatus: 'unavailable' }) });
@@ -2206,9 +2282,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.expectedRevision !== editor.current.revision || draft.projectSchemaVersion !== editor.current.project.schemaVersion) {
         return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current revision; drafts from another Project schema cannot be resumed.' };
       }
-      if (draft.occurrenceKeyArchive) return result({ status: 'occurrence-key-archive', draftId: draft.id,
-        archive: draft.occurrenceKeyArchive, changes: draft.changes, revision: editor.current.revision,
-        message: '仅恢复原返工事实与前后值；须从当前出场重新建立授权，不重播旧指令。' });
+      if (draft.occurrenceKeyArchive) {
+        const facts = { status: 'occurrence-key-archive', draftId: draft.id,
+          archive: draft.occurrenceKeyArchive, changes: draft.changes, revision: editor.current.revision,
+          message: '原返工事实仅供查看；须从当前出场重新授权，不重播旧指令。' };
+        try {
+          const comparison = restoreOccurrenceComparison(draft);
+          if (!action.occurrencePreview) return result({ ...facts, previewAvailable: true });
+          const { input } = draft.occurrenceKeyArchive;
+          if (action.occurrencePreview.sequenceId !== input.sequenceId || action.occurrencePreview.occurrenceId !== input.occurrenceId)
+            throw Error('留档出场不一致。');
+          const view = comparison[action.occurrencePreview.variant];
+          const span = editorialClock(view).spans.find(row => row.occurrence?.id === input.occurrenceId);
+          if (!span) throw Error('原出场不可核对。');
+          const previewed = editor.preview(view, input.shotId, comparison.retained, 'project',
+            editorialTimeForSource(span, input.keyTimeMs), true);
+          return result({ ...facts, previewAvailable: true, previewed });
+        } catch (error) {
+          return result({ ...facts, previewAvailable: false, reason: error instanceof Error ? error.message : '原比较不可用。' });
+        }
+      }
+      if (action.occurrencePreview) return { ok: false, code: 'INVALID_REQUEST', message: '仅出场返工留档支持该回看入口。' };
       if (draft.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'REVISION_CONFLICT', message: 'A Shot in the retained draft no longer exists.' };
       }

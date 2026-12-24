@@ -21,7 +21,7 @@ import { AnimationInterpolationSchema, TransformAnimationPropertySchema } from '
 import { ManualCameraPoseSchema } from '../domain/models/shotCamera';
 import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema, ObservationSilhouetteProbeSchema, ObservationSilhouetteWindowSchema } from './desktop-frame-observation';
 
-import { RehearsalSelectorSchema } from '../domain/models/shotTake';
+import { RehearsalSelectorSchema, ShotTakeSetSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
 export const ArtworkVersionSchema = z.strictObject({ id: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/u) });
 export const ShotArtworkVersionsSchema = z.strictObject({
@@ -313,6 +313,11 @@ export const RehearsalDraftSchema = z.strictObject({
     baselineRevision: TimeMsSchema, decision: z.enum(['proposed', 'conflict', 'accepted']),
     conflict: z.string().max(500).optional(), takeId: z.uuid().optional(), acceptedRevision: TimeMsSchema.optional(),
   }).optional(),
+  occurrenceKeyComparison: z.strictObject({
+    baselineDigest: z.string().regex(/^[a-f0-9]{64}$/u), candidateDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+    baselineTakeId: z.uuid().optional(), baselineTakeSet: ShotTakeSetSchema.optional(),
+    candidateTakeId: z.uuid(), candidateTakeSet: ShotTakeSetSchema,
+  }).optional(),
   adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
@@ -404,6 +409,14 @@ export const RehearsalDraftSchema = z.strictObject({
   (draft.occurrenceKeyArchive.decision === 'accepted' ? Boolean(draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision !== undefined)
     : !draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision === undefined),
   'Occurrence archives describe facts, never authorize source changes.'
+).refine(draft => !draft.occurrenceKeyComparison || Boolean(draft.occurrenceKeyArchive &&
+  draft.occurrenceKeyArchive.decision !== 'conflict' &&
+  draft.occurrenceKeyComparison.candidateTakeSet.shotId === draft.shotIds[0] &&
+  (!draft.occurrenceKeyComparison.baselineTakeSet || draft.occurrenceKeyComparison.baselineTakeSet.shotId === draft.shotIds[0]) &&
+  draft.occurrenceKeyComparison.candidateTakeSet.takes.some(take => take.id === draft.occurrenceKeyComparison!.candidateTakeId) &&
+  (!draft.occurrenceKeyComparison.baselineTakeId || draft.occurrenceKeyComparison.baselineTakeSet?.takes.some(take => take.id === draft.occurrenceKeyComparison!.baselineTakeId)) &&
+  (draft.occurrenceKeyArchive.decision !== 'accepted' || draft.occurrenceKeyArchive.takeId === draft.occurrenceKeyComparison.candidateTakeId)),
+  'Playback comparison belongs to the exact historical occurrence and take.'
 ).refine(draft => !draft.historicalConflict || Boolean(draft.baselineShots), 'A read-only conflict draft must retain its original Shots.'
 ).refine(draft => !draft.imageLayerSources?.some(source =>
   !draft.shotIds.includes(source.shotId) || ![...draft.images ?? [], ...draft.videos ?? []].some(image => image.id === source.assetId)),
@@ -807,7 +820,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       expectedRevision: z.number().int().nonnegative(), shotId: z.uuid(), layerId: z.uuid(),
       title: z.string().trim().min(1).max(120), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() }),
     z.strictObject({ kind: z.literal('retain'), setId: z.uuid(), candidateId: z.uuid(), draftId: RehearsalDraftIdSchema.optional(), expectedRevision: z.number().int().nonnegative() }),
-    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative() }),
+    z.strictObject({ kind: z.literal('resume'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(), occurrencePreview: z.strictObject({ variant: z.enum(['original', 'candidate']), sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional() }),
     z.strictObject({ kind: z.literal('list-drafts'), expectedRevision: z.int().nonnegative(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(50).optional() }),
     z.strictObject({ kind: z.literal('discard-draft'), draftId: RehearsalDraftIdSchema, expectedRevision: z.number().int().nonnegative(),

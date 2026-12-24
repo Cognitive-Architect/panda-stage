@@ -4106,12 +4106,17 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
   const projects = new ProjectService();
   const created = await projects.create(root, { name: '出场返工' });
   const fixture = buildProject();
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const sound = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+  const imageHash = createHash('sha256').update(plate).digest('hex'), soundHash = createHash('sha256').update(sound).digest('hex');
+  const soundId = randomUUID();
   const sequenceId = randomUUID(), occurrenceId = randomUUID();
   const property = 'transform.offsetX' as const;
   const project = ProjectSchema.parse({
     ...fixture, id: created.project.id,
-    assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath })),
-    shots: fixture.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : {
+    assets: [...fixture.assets.map(asset => ({ ...asset, ...(asset.kind === 'image' && { width: 16, height: 12 }), sha256: imageHash, relativePath: 'assets/' + asset.relativePath })),
+      { id: soundId, name: '声音', kind: 'audio', relativePath: 'assets/retained.wav', mimeType: 'audio/wav', durationMs: 250, sha256: soundHash }],
+    shots: fixture.shots.map(shot => ({ ...shot, audioClips: [{ id: randomUUID(), name: '响点', assetId: soundId, startMs: 500, endMs: 700, role: 'sfx', offsetMs: 0, volume: 1 }], layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : {
       ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property,
         keys: [0, 500, 1000, 1500].map(timeMs => ({ timeMs, value: 30, interpolationToNext: 'linear' })) }] },
     }) })),
@@ -4120,18 +4125,22 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
       { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
     ] }],
   });
-  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
-  for (const asset of project.assets) await writeFile(path.join(root, asset.relativePath), plate);
+  for (const asset of project.assets) await writeFile(path.join(root, asset.relativePath), asset.kind === 'audio' ? sound : plate);
   await projects.save(root, project);
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   let finishAccept: (() => void) | undefined;
   let dispatches = 0;
+  const playback: { project: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[0];
+    retained: Parameters<Parameters<typeof executeDesktopAutomation>[1]>[4] }[] = [];
+  const preview: Parameters<typeof executeDesktopAutomation>[1] = (view, _shot, _range, _geometry, retained) => {
+    playback.push({ project: view, retained }); return true;
+  };
   const wire = await openWire(dir, request => {
     if (request.command.name === 'rehearsal' && request.command.action.kind === 'occurrence-key-accept') {
       dispatches++;
-      return new Promise(resolve => { finishAccept = () => resolve(executeDesktopAutomation(request, () => true)); });
+      return new Promise(resolve => { finishAccept = () => resolve(executeDesktopAutomation(request, preview)); });
     }
-    const result = executeDesktopAutomation(request, () => true);
+    const result = executeDesktopAutomation(request, preview);
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
       hasProject: true, dirty: false, paused: false, busy: false,
       navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
@@ -4139,7 +4148,7 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     return result;
   });
   const { port, credential } = JSON.parse(await readFile(wire.file, 'utf8'));
-  const session = { projectId: project.id, sessionId: wire.sessionId, instanceId: editorProjectStore.getProjectInstanceId()! };
+  let session = { projectId: project.id, sessionId: wire.sessionId, instanceId: editorProjectStore.getProjectInstanceId()! };
   const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action: {
     expectedRevision: editorProjectStore.getSnapshot()!.revision, ...action,
   } });
@@ -4184,6 +4193,49 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: setId } });
     expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: setId, currentPinMatches: false } });
     expect(dispatches).toBe(1);
+    // Actual saved archive with both image/audio bytes, then Project disk
+    // save and independent reopen. No old operation is replayed.
+    const saved = editorProjectStore.getSnapshot()!.project;
+    await projects.save(root, saved);
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    session = { ...session, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const before = editorProjectStore.getSnapshot()!;
+    const scope = { sequenceId, occurrenceId };
+    const resume = { kind: 'resume', draftId: setId };
+    const availability = await send(resume);
+    expect(availability, String(availability.data?.reason)).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', previewAvailable: true } });
+    expect(await send({ ...resume, occurrencePreview: { ...scope, occurrenceId: randomUUID(), variant: 'original' } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false } });
+    playback.length = 0;
+    for (const variant of ['original', 'candidate']) expect(await send({ ...resume, occurrencePreview: { ...scope, variant } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: true, previewed: true } });
+    expect(playback).toHaveLength(2);
+    expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[1]!.takeId)).toEqual([undefined, candidateTakeId]);
+    expect(playback.map(row => row.project.editorialSequences![0]!.occurrences[0]!.takeId)).toEqual([undefined, undefined]);
+    expect(playback.every(row => row.retained?.historicalAudioIds.has(soundId) && row.retained.unlistedImagesUnavailable)).toBe(true);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    editorProjectStore.editProject(current => ({ ...current, shots: current.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: layer.x + 1 } : layer) })) }), '导演另行修改');
+    expect(await send({ ...resume, occurrencePreview: { ...scope, variant: 'candidate' } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false, reason: expect.stringContaining('基线') } });
+    expect(editorProjectStore.undo()).toBe(true);
+    const restored = editorProjectStore.getSnapshot()!;
+    expect(restored.project).toEqual(before.project);
+    const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+    const store = createRehearsalDraftStore(dir);
+    const archived = await store.resume(project.id, root, setId);
+    expect(archived.occurrenceKeyComparison).toBeDefined();
+    const oldId = randomUUID();
+    await store.retain(project.id, root, { ...archived, id: oldId, occurrenceKeyComparison: undefined });
+    expect(await send({ kind: 'resume', draftId: oldId })).toMatchObject({ ok: true, data: { previewAvailable: false } });
+    const [ownerDirectory] = await readdir(path.join(dir, 'rehearsal-drafts'));
+    await rm(path.join(dir, 'rehearsal-drafts', ownerDirectory!, 'images', soundHash));
+    expect(await send({ ...resume, occurrencePreview: { ...scope, variant: 'candidate' } }))
+      .toMatchObject({ ok: true, data: { previewAvailable: false, reason: expect.stringContaining('素材') } });
+    expect(playback).toHaveLength(2); expect(dispatches).toBe(1);
+    expect(editorProjectStore.getSnapshot()).toBe(restored);
   } finally {
     socket.destroy(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
   }

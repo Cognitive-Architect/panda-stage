@@ -59,6 +59,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
   const [archives, setArchives] = useState<Array<{ id: string; archive: Archive }>>([]);
   const [archivePage, setArchivePage] = useState<{ offset: number; total: number }>();
   const [archiveDetails, setArchiveDetails] = useState<string>();
+  const [archivePlayback, setArchivePlayback] = useState<{ draftId: string; revision: number }>();
   const owner = useRef<Scope | undefined>(undefined);
   const alive = useRef(true);
   useEffect(() => {
@@ -115,23 +116,29 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
       row.occurrenceKeyArchive.input.occurrenceId === occurrenceId ? [{ id: row.id, archive: row.occurrenceKeyArchive }] : []));
     setArchivePage({ offset, total: typeof result.data.total === 'number' ? result.data.total : offset });
   };
-  const inspectArchive = async (draftId: string) => {
+  const inspectArchive = async (draftId: string, occurrencePreview?: 'original' | 'candidate') => {
+    if (!occurrencePreview) setArchivePlayback(undefined);
     const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
     if (!queried.ok) throw Error(queried.message);
     const session = queried.data.session as Command['session'] | undefined;
     if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
         editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
     const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
-      kind: 'resume', draftId, expectedRevision: snapshot.revision,
+      kind: 'resume', draftId, expectedRevision: snapshot.revision, ...(occurrencePreview && { occurrencePreview: { variant: occurrencePreview, sequenceId, occurrenceId } }),
     } });
     if (!result.ok) throw Error(result.message);
     if (result.data.status !== 'occurrence-key-archive') throw Error('留档无法核对。');
     const archive = result.data.archive as Archive;
     if (archive.input.occurrenceId !== occurrenceId || archive.input.sequenceId !== sequenceId) throw Error('留档出场不一致。');
     const changes = result.data.changes as Array<{ before: unknown; after: unknown }>;
-    if (alive.current) setArchiveDetails('原作值：' + changes.map(change => String(change.before) + ' → ' + String(change.after)).join('、') +
+    if (alive.current && editorProjectStore.getSnapshot() === snapshot) {
+      setArchivePlayback(result.data.previewAvailable === true ? { draftId, revision: snapshot.revision } : undefined);
+      if (occurrencePreview && result.data.previewed !== true) setMessage(String(result.data.reason ?? '请先关闭其他预览。'));
+      setArchiveDetails('原作值：' + changes.map(change => String(change.before) + ' → ' + String(change.after)).join('、') +
       ' · 授权 ' + archive.input.startMs + '–' + archive.input.endMs + 'ms' +
-      (archive.conflict ? ' · ' + archive.conflict : '') + ' · 旧记录仅供查看，不重放。');
+      (archive.conflict ? ' · ' + archive.conflict : '') + ' · 旧记录仅供查看，不重放。' +
+      (result.data.previewAvailable === false ? ' ' + String(result.data.reason ?? '比较不可用。') : ''));
+    }
   };
   if (!span) return null;
   return <details>
@@ -257,6 +264,10 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
         <button type="button" disabled={pending || archivePage.offset + 24 >= archivePage.total}
           onClick={() => void run(() => inspectArchives(archivePage.offset + 24))}>下一页</button></>}
       {archiveDetails && <p>{archiveDetails}</p>}
+      {archivePlayback?.revision === snapshot.revision && (['original', 'candidate'] as const).map(preview =>
+        <button key={preview} type="button" disabled={pending} onClick={() => void run(() => inspectArchive(archivePlayback.draftId, preview))}>
+          {preview === 'original' ? '回看留档原版' : '回看留档候选'}
+        </button>)}
     </details>
     {acceptedFact && <p role="status">原决定已采纳；{span.occurrence?.takeId === acceptedFact.takeId
       ? '当前出场仍使用该演法。' : '当前出场已不再固定该演法。'}{acceptedFact.retained

@@ -4150,8 +4150,8 @@ export function EditorShell(): React.JSX.Element {
     previewDraft: (project, shotId, range, geometry, retained) => {
       if (range && geometry?.readOnlySource) {
         const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range, geometry.takeAudition, geometry.soundAudition);
-        if (opened && range === 'shot') {
-          draftPreviewPaused.current = geometry.startPaused === true;
+        if (opened) {
+          if (range === 'shot') draftPreviewPaused.current = geometry.startPaused === true;
           setRetainedRehearsalPreview(retained);
         }
         return opened;
