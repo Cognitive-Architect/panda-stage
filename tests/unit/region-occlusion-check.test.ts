@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
+import { readRehearsalPerformanceReview } from '../../src/main/ipc/desktop-automation-performance-review';
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { inspectRegionOcclusion } from '../../src/domain/services/RegionOcclusionCheckService';
@@ -239,4 +242,30 @@ describe('region occlusion inspection (#2139)', () => {
       editorProjectStore.clear();
     }
   });
+});
+
+
+it('keeps a transparent interior and semi-transparent source as geometric suspicion, never actual eye-cover proof', async () => {
+  const f = buildBagFlightFixture();
+  const data = new Uint8Array(200 * 200 * 4);
+  // Authored opaque bounds include the clear interior; no rectangle can decide
+  // whether this ring actually covers the eyes after compositing.
+  for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) {
+    const edge = x < 20 || x >= 180 || y < 20 || y >= 180;
+    data[(y * 200 + x) * 4 + 3] = edge ? 128 : 0;
+  }
+  const png = encodeRgbaPng({ width: 200, height: 200, data });
+  const project = ProjectSchema.parse({ ...f.project, assets: f.project.assets.map(asset => asset.id === f.bagAssetId
+    ? { ...asset, sha256: createHash('sha256').update(png).digest('hex') } : asset) });
+  const lane = { id: f.shotId, version: 1, project, shot: project.shots[0]! };
+  const rules = { eyeOcclusion: { occluderLayerId: f.bagLayerId, subjectLayerId: IDS.layerChar,
+    eyeRegion: { x: 470, y: 270, width: 60, height: 60 } } };
+  const known = await readRehearsalPerformanceReview('test', { getByteLength: async () => png.length,
+    read: async () => ({ bytes: png, mimeType: 'image/png' }) }, rules, lane, 8, 12, undefined, 'static');
+  expect(known.eye).toMatchObject({ evidence: 'geometric-suspicion', status: 'occluded',
+    peak: { frame: 10 }, peakPictureFrames: [10, 9, 11].map(frame => ({ frame, timeMs: frameTimeMs(frame, 24) })) });
+  const missing = await readRehearsalPerformanceReview('test', { getByteLength: async () => png.length,
+    read: async () => { throw Error('fixture missing'); } }, rules, lane, 8, 12, undefined, 'static');
+  expect(missing.eye).toMatchObject({ evidence: 'geometric-suspicion', status: 'unverified' });
+  expect(missing.eye?.peakPictureFrames).toBeUndefined();
 });

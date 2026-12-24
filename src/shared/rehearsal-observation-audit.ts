@@ -116,6 +116,8 @@ export const RehearsalPerformanceReviewSchema = z.strictObject({
     evidence: z.literal('geometric-suspicion'),
     checkDigest: ReviewDigest.optional(),
     peak: NativePeak.extend({ overlapRatio: z.number().min(0).max(1), adjacentFrames: z.tuple([Frame, Frame]) }).optional(),
+    /** Exact source-clock locators for retained picture inspection, not pixel conclusions. */
+    peakPictureFrames: z.array(NativePeak).min(1).max(3).optional(),
     suspiciousRanges: z.array(NativeInterval.extend({ peakFrame: Frame, peakTimeMs: Frame, peakOverlapRatio: z.number().min(0).max(1) })).max(24),
     ignoredFrames: z.array(Frame).max(24), checkedRanges: z.array(NativeInterval).max(24), unverifiedRanges: z.array(UnknownNativeInterval).max(24),
   }).optional(),

@@ -81,7 +81,12 @@ const PriorityPreview = z.object({
     reason: z.enum(['missing', 'unavailable']) })).max(5).optional(),
 });
 
-function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[] }) {
+function PriorityPresentation({ value, laneOrder, eyeMarker }: {
+  value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[];
+  eyeMarker?: { width: number; height: number; mark: (region: string) => void };
+}) {
+  const [marker, setMarker] = useState<{ id: string; first?: { x: number; y: number } }>();
+
   const surface = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<ReadonlySet<string>>(new Set());
   const [decoded, setDecoded] = useState<ReadonlySet<string>>(new Set());
@@ -150,6 +155,21 @@ function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof Prio
         return <figure key={row.id} data-observation-lane={row.id} data-observation-version={row.version}
           data-observation-availability="readable" data-observation-decode={decoded.has(row.id) ? "decoded" : "unknown"}>
           <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + value.frameIndex}
+          onClick={event => {
+            if (marker?.id !== row.id || !eyeMarker || !loaded.has(row.id)) return;
+            const image = event.currentTarget, bounds = image.getBoundingClientRect();
+            if (!bounds.width || !bounds.height || image.naturalWidth !== row.width || image.naturalHeight !== row.height ||
+                row.width * eyeMarker.height !== row.height * eyeMarker.width) return;
+            const x = (event.clientX - bounds.left) / bounds.width * eyeMarker.width;
+            const y = (event.clientY - bounds.top) / bounds.height * eyeMarker.height;
+            if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > eyeMarker.width || y < 0 || y > eyeMarker.height) return;
+            if (!marker.first) { setMarker({ id: row.id, first: { x, y } }); return; }
+            const left = Math.round(Math.min(x, marker.first.x)), top = Math.round(Math.min(y, marker.first.y));
+            const right = Math.round(Math.max(x, marker.first.x)), bottom = Math.round(Math.max(y, marker.first.y));
+            if (right <= left || bottom <= top) return;
+            eyeMarker.mark([left, top, right - left, bottom - top].join(','));
+            setMarker(undefined);
+          }}
           onLoad={event => {
             const image = event.currentTarget;
             if (image.naturalWidth !== row.width || image.naturalHeight !== row.height) return;
@@ -172,6 +192,10 @@ function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof Prio
             setDecoded(prior => new Set([...prior].filter(id => id !== row.id)));
           }} />
           <figcaption>{row.label}</figcaption>
+          {eyeMarker && loaded.has(row.id) && row.width * eyeMarker.height === row.height * eyeMarker.width &&
+            <Button variant="secondary" onClick={() => setMarker(marker?.id === row.id ? undefined : { id: row.id })}>
+              {marker?.id === row.id ? '取消标注眼框' : '在 ' + row.label + ' 图上标注眼框'}</Button>}
+          {marker?.id === row.id && <span role="status">{marker.first ? '点选另一角' : '点选眼框一角'}</span>}
         </figure>;
       })}
     </div>
@@ -185,7 +209,8 @@ const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
   'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移',
 };
-function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump }: { report: RehearsalAuditReport;
+function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, eyeReferenceJump, selectEyePicture, eyePictureAvailable }: { report: RehearsalAuditReport;
+  selectEyePicture?: (frame: number) => void; eyePictureAvailable?: (frame: number) => boolean;
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void; performanceReferenceJump?: (finding: RehearsalAuditLocator) => void; eyeReferenceJump?: (finding: RehearsalAuditLocator) => void }) {
   const format = (ranges: RehearsalAuditReport['missingFrames']) => ranges.map(({ startFrame, endFrame }) =>
     startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
@@ -216,6 +241,17 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
         {eye.unverifiedRanges.map(range => <p key={range.firstFrame}>未查 F{range.firstFrame}–F{range.lastFrame}：{range.reason}</p>)}
         {peak && <p>峰帧 F{peak.frame} · {(peak.overlapRatio * 100).toFixed(1)}% 几何眼框相叠
           {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位遮挡峰帧</Button>}{eyeReferenceJump && <Button variant="secondary" onClick={() => eyeReferenceJump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>回原版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
+        {eye.peakPictureFrames?.length ? <div>
+          <p>峰帧与邻帧留档（像素是否挡眼仍未知，请对照实际画格）</p>
+          {eye.peakPictureFrames.map(frame => {
+            const available = report.retainedFrames.some(range => frame.frame >= range.startFrame && frame.frame <= range.endFrame);
+            return <p key={frame.frame}>F{frame.frame} · {available ? '已留档' : '缺帧'}
+              {selectEyePicture && eyePictureAvailable?.(frame.frame) ? <Button variant="secondary" onClick={() => selectEyePicture(frame.frame)}>选择 F{frame.frame} 留档对照</Button>
+                : !eyePictureAvailable?.(frame.frame) ? ' · 无可读取的对照画格' : null}
+              {available && jump && frame.frame !== peak?.frame &&
+                <Button variant="secondary" onClick={() => jump({ timeMs: frame.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位 F{frame.frame} 邻帧</Button>}</p>;
+          })}
+        </div> : null}
       </section>;
     })()}
     {report.performanceReview?.grip && (() => {
@@ -316,6 +352,7 @@ export interface RehearsalObservationControlsProps {
   currentFrame: number;
   frameCount: number;
   output: { width: number; height: number };
+  stageSize?: { width: number; height: number };
   followTargets?: NonNullable<NonNullable<ObserveRehearsalAction['continuous']>['follow']>['targets'];
   adjacentShots?: { previous?: AdjacentShot; next?: AdjacentShot };
   projectWindow?: { first: number; after: number; total: number; fps: number };
@@ -348,7 +385,7 @@ function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: 
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, stageSize, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -816,10 +853,13 @@ export function RehearsalObservationControls({
       continuous: { ...acceptedAction.continuous, reuseOf: undefined, retryOf: acceptedAction.jobId } });
   }
 
-  const [prioritySelection, setPrioritySelection] = useState<{ jobId: string; frame: number }>();
+  const [prioritySelection, setPrioritySelection] = useState<{ jobId: string; frame: number; audit?: true }>();
   const priorityOptions = receipt?.priorityFrames ?? [];
-  const selectedPriorityFrame = prioritySelection && prioritySelection.jobId === jobId && priorityOptions.includes(prioritySelection.frame)
-    ? prioritySelection.frame : priorityOptions[0];
+  const auditFrames = [...new Set(receipt?.candidates.flatMap(row =>
+    row.audit?.performanceReview?.eye?.peakPictureFrames?.map(frame => frame.frame) ?? []) ?? [])];
+  const auditSelected = !!prioritySelection?.audit && prioritySelection.jobId === jobId && auditFrames.includes(prioritySelection.frame);
+  const selectedPriorityFrame = prioritySelection && prioritySelection.jobId === jobId &&
+    (auditSelected || priorityOptions.includes(prioritySelection.frame)) ? prioritySelection.frame : priorityOptions[0];
   const laneReadable = (frame: number, row: Receipt['candidates'][number]) =>
     row.completedFrames > 0 && !row.missing.some(range => frame >= range.startFrame && frame <= range.endFrame);
   const actionPriority = acceptedAction?.continuous?.priorityFrames?.[0];
@@ -828,7 +868,7 @@ export function RehearsalObservationControls({
     : acceptedAction?.continuous?.projectTimeline && projectWindow ? projectWindow.first + currentFrame : currentFrame;
   const expectedLanes = acceptedAction?.continuous?.flatMotionReuse
     ? [motionTarget?.id] : acceptedAction?.shotId !== shotId ? [setId] : selectedCandidates;
-  const priorityApplicable = acceptedAction && receipt && actionPriority === expectedPose &&
+  const scopeApplicable = acceptedAction && receipt &&
     (!editorialPriority || (editorialPriority === editorial?.id && targetValid)) &&
     acceptedAction.candidateIds.length === expectedLanes.length &&
     acceptedAction.candidateIds.every((id, index) => id === expectedLanes[index]) &&
@@ -837,12 +877,16 @@ export function RehearsalObservationControls({
     (acceptedAction.output ?? DEFAULT_OBSERVATION_OUTPUT_SIZE).height === output.height &&
     receipt.candidates.every(row => row.id === setId || candidates.some(candidate =>
       candidate.id === row.id && (candidate.version === undefined || candidate.version === row.version)));
-  const priorityFrame = priorityApplicable && selectedPriorityFrame !== undefined &&
-    (receipt?.priorityFramesReady || receipt?.candidates.some(row => laneReadable(selectedPriorityFrame, row)))
+  const priorityApplicable = scopeApplicable && actionPriority === expectedPose;
+  const auditApplicable = scopeApplicable && auditSelected && !running && !!acceptedAction?.continuous?.audit?.eyeOcclusion;
+  const priorityFrame = (priorityApplicable && !auditSelected || auditApplicable) && selectedPriorityFrame !== undefined &&
+    (auditApplicable ? receipt?.candidates.some(row => row.audit?.retainedFrames.some(range =>
+      selectedPriorityFrame >= range.startFrame && selectedPriorityFrame <= range.endFrame))
+      : receipt?.priorityFramesReady || receipt?.candidates.some(row => laneReadable(selectedPriorityFrame, row)))
     ? selectedPriorityFrame : undefined;
   // Scope includes selection history and precision as well as the observed frame.
   // A→B→A must not resurrect an asynchronous read from the first A.
-  const priorityContextBinding = JSON.stringify([scope, jobId, selectedPriorityFrame, currentFrame, output, acceptedAction?.output,
+  const priorityContextBinding = JSON.stringify([scope, jobId, selectedPriorityFrame, auditSelected, currentFrame, output, acceptedAction?.output,
     acceptedAction?.continuous?.follow, targetScope, targetFrame, selectedCandidates,
     candidates.map(row => [row.id, row.version]), receipt?.candidates.map(row => [row.id, row.version])]);
   const priorityBinding = JSON.stringify([priorityContextBinding, priorityFrame,
@@ -995,10 +1039,12 @@ export function RehearsalObservationControls({
       {receipt?.queued && running && <span role="status">已受理，等待取帧</span>}
       {receipt && running && !receipt.queued && !receipt.candidates.length && <span role="status">已受理</span>}
       {running && <Button onClick={() => void control('cancel')}>停止取帧</Button>}
-      {priorityApplicable && priorityOptions.length > 1 && <label>优先画格 <select aria-label="优先画格" value={selectedPriorityFrame}
+      {auditSelected && <Button variant="secondary" onClick={() => setPrioritySelection(undefined)}>
+        {priorityOptions.length ? '返回优先画格' : '退出疑点留档选择'}</Button>}
+      {priorityApplicable && !auditSelected && priorityOptions.length > 1 && <label>优先画格 <select aria-label="优先画格" value={selectedPriorityFrame}
         onChange={event => jobId && setPrioritySelection({ jobId, frame: Number(event.target.value) })}>
         {priorityOptions.map(frame => <option key={frame} value={frame}>F{frame}</option>)}</select></label>}
-      {priorityFrame !== undefined && !shownPreview && <span role="status">{receipt?.priorityFramesReady
+      {priorityFrame !== undefined && !shownPreview && <span role="status">{auditApplicable ? '遮挡疑点留档可读取；实际遮眼须看片。' : receipt?.priorityFramesReady
         ? 'Main 优先画格已可读；客户端尚未确认呈现。' : '部分优先画格可读；其余画格尚未齐全。'}</span>}
       {(shownPreview || priorityFrame !== undefined) && <Button disabled={readingPriority} onClick={() => void showPriority()}>
         {shownPreview ? '收起优先画格' : '查看 F' + priorityFrame + ' 对照'}
@@ -1190,7 +1236,10 @@ export function RehearsalObservationControls({
 
     </details>
     {!expired && priorityError?.binding === priorityContextBinding && <span role="alert">{priorityError.message}</span>}
-    {shownPreview && acceptedAction && <PriorityPresentation key={priorityBinding} value={shownPreview} laneOrder={acceptedAction.candidateIds} />}
+    {shownPreview && acceptedAction && <PriorityPresentation key={priorityBinding} value={shownPreview} laneOrder={acceptedAction.candidateIds}
+      eyeMarker={stageSize && acceptedAction.shotId === shotId && scopeApplicable && !!auditLayers?.length && !busy && !acceptedAction.region &&
+        !acceptedAction.continuous?.follow && !acceptedAction.continuous?.projectTimeline && !acceptedAction.continuous?.editorialSequenceId &&
+        acceptedAction.output?.fit !== 'crop' ? { ...stageSize, mark: region => setPerf('region', region) } : undefined} />}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段审查骨点
         <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>
@@ -1367,7 +1416,10 @@ export function RehearsalObservationControls({
           {' · '}{row.editorialEvidence.picture === 'retained' ? '邻帧已取得，未判断构图' : '画格不全'}
           {' · '}{({ 'retained-not-listened': '同期声可试听，未判断听感', unavailable: '缺可核验同期声', 'not-captured': '未取得同期声' })[row.editorialEvidence.sound]}
         </p>}
-        {!running && row.audit && <AuditReadout report={row.audit} jump={jumpToAudit ? finding =>
+        {!running && row.audit && <AuditReadout report={row.audit}
+          selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
+          eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
+          jump={jumpToAudit ? finding =>
           jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
           referenceJump={row.audit.pictureEvidence && jumpToAudit ? finding =>
             jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,

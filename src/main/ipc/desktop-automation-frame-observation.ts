@@ -3290,15 +3290,23 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       batch.priorityFrames?.forEach(frame => nominate(frame, 'priority'));
       picture?.changes.forEach(row => nominate(row.frame, 'recorded-pixel-change'));
       const auditOwners = new Map<number, Set<string>>();
-      const nominateAudit = (candidateId: string, frame: number) => {
-        if (!retained.get(candidateId)?.has(frame)) return;
+      const nominateAudit = (candidateId: string, frame: number, includeMissing = false) => {
+        if (!retained.has(candidateId) || !frames.includes(frame) || (!includeMissing && !retained.get(candidateId)?.has(frame))) return;
         const owners = auditOwners.get(frame) ?? new Set<string>();
         owners.add(candidateId);
         auditOwners.set(frame, owners);
         nominate(frame, 'audit-evidence');
       };
       for (const lane of auditedLanes) {
-        if (lane.performanceReview?.eye?.peak) nominateAudit(lane.candidateId, lane.performanceReview.eye.peak.frame);
+        if (lane.performanceReview?.eye?.peak) {
+          const eye = lane.performanceReview.eye;
+          // Geometry nominates the exact retained comparison frames; missing
+          // references remain omissions, not a positive occlusion verdict.
+          for (const { frame } of eye.peakPictureFrames ?? [eye.peak!]) {
+            nominateAudit(lane.candidateId, frame, true);
+            nominateAudit(batch.scope.setId, frame, true);
+          }
+        }
         if (lane.performanceReview?.grip?.peak) {
           nominateAudit(lane.candidateId, lane.performanceReview.grip.peak.frame);
           nominateAudit(lane.performanceReview.grip.input.referenceId, lane.performanceReview.grip.peak.frame);
@@ -3513,7 +3521,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     async readPriorityFrame(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number,
       frameIndex: number): Promise<DesktopAutomationResult> {
       const batch = accessibleBatch(jobId);
-      if (!batch?.priorityFrames?.includes(frameIndex) || !matchesObservationScope(batch, root, session, expectedRevision)) {
+      const auditedEyeFrame = batch?.continuousFrames?.includes(frameIndex) &&
+        [...batch.continuousRows?.values() ?? []].some(row =>
+          row.performanceReview?.eye?.peakPictureFrames?.some(frame => frame.frame === frameIndex));
+      if (!batch || !(batch.priorityFrames?.includes(frameIndex) || auditedEyeFrame) || !matchesObservationScope(batch, root, session, expectedRevision)) {
         return fail('NOT_FOUND', '此观察不包含所选优先画格，或已不属于当前工程。');
       }
       const baseline = getSnapshot(root);

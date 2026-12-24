@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
 import { inspectRegionOcclusion, type NormalizedOpaqueBounds } from '../../domain/services/RegionOcclusionCheckService';
+import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import { inspectGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
 import type { RehearsalObservationAudit, RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
@@ -60,7 +61,8 @@ export async function readRehearsalPerformanceReview(
       result.eye = { input, firstFrame, lastFrame, status: report.status, evidence: report.evidence,
         checkDigest: report.checkDigest, suspiciousRanges: report.suspiciousRanges,
         ignoredFrames: report.ignoredFrames, checkedRanges, unverifiedRanges: report.unverifiedRanges,
-        ...(peak && { peak: { frame: peak.frame, timeMs: peak.timeMs, overlapRatio: peak.overlapRatio, adjacentFrames: peak.adjacentFrames } }) };
+        ...(peak && { peak: { frame: peak.frame, timeMs: peak.timeMs, overlapRatio: peak.overlapRatio, adjacentFrames: peak.adjacentFrames },
+          peakPictureFrames: [...new Set([peak.frame, ...peak.adjacentFrames])].map(frame => ({ frame, timeMs: frameTimeMs(frame, lane.project.fps) })) }) };
     } catch {
       result.eye = { input, firstFrame, lastFrame, status: 'unverified', evidence: 'geometric-suspicion',
         suspiciousRanges: [], ignoredFrames: [], checkedRanges: [], unverifiedRanges: [{ firstFrame, lastFrame, reason: '无法可靠求值所选遮挡区域。' }] };

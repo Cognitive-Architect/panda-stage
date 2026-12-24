@@ -1038,7 +1038,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
         session={session} candidates={group.candidates} currentFrame={currentFrame} frameCount={frameCount}
-        output={{ width: 960, height: 540 }} editorialObservation={editorialObservation} projectWindow={projectWindow}
+        output={{ width: 960, height: 540 }} stageSize={currentProject?.id === projectId ? { width: currentProject.width, height: currentProject.height } : undefined} editorialObservation={editorialObservation} projectWindow={projectWindow}
         contactLayers={shot.layers.filter(layer => layer.source.kind === 'character' &&
           shot.timelineMarkers?.some(marker => marker.footContact?.layerId === layer.id)).map(layer => ({ id: layer.id, label: layer.name }))}
         soundChecks={(shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {

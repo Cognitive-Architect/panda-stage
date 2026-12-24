@@ -1388,6 +1388,7 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     const reviewed = (await run('job.status', { jobId: review.jobId })).data;
     expect(reviewed.candidates[0].audit.performanceReview.eye).toMatchObject({
       evidence: 'geometric-suspicion', firstFrame: 10, lastFrame: 11, checkedRanges: [{ firstFrame: 10, lastFrame: 11 }], unverifiedRanges: [],
+      peakPictureFrames: [{ frame: 11, timeMs: frameTimeMs(11, project.fps) }, { frame: 10, timeMs: frameTimeMs(10, project.fps) }],
     });
     expect(reviewed.candidates[1].audit.performanceReview.grip).toMatchObject({
       evidence: 'stage-world-grip-offset', status: 'slip-detected', peak: { frame: 10, addedSlipPx: 20 },
@@ -1396,6 +1397,27 @@ it('shares one busy rehearsal capture between the workbench and socket while eac
     const summarized = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId: IDS.shot,
       jobId: review.jobId, budget: { level: 'custom', maxImages: 1 } })).data;
     expect(summarized.auditEvidence.candidates[1].performanceReview).toEqual(reviewed.candidates[1].audit.performanceReview);
+    const visualSummary = (await run('rehearsal.frame.summary', { session, expectedRevision: revision, shotId: IDS.shot,
+      jobId: review.jobId, budget: { level: 'custom', maxImages: 4 } })).data;
+    expect(visualSummary.groups).toEqual(expect.arrayContaining([10, 11].map(frameIndex => expect.objectContaining({
+      frameIndex, completeGroup: true, references: expect.arrayContaining(reviewed.candidates.map((candidate: { id: string; version: number }) =>
+        expect.objectContaining({ candidateId: candidate.id, candidateVersion: candidate.version,
+          read: expect.objectContaining({ jobId: review.jobId, shotId: IDS.shot, frameIndex, candidateId: candidate.id }) }))) }))));
+    // Existing GUI verified dual-image read is allowed only at the nominated
+    // audited peak and neighbors, even if no explicit priority was requested.
+    expect(await observation.readPriorityFrame(review.jobId, root, session, revision, 10)).toMatchObject({
+      ok: true, data: { jobId: review.jobId, frameIndex: 10, rows: expect.arrayContaining(reviewed.candidates.map((candidate: { id: string; version: number }) =>
+        expect.objectContaining({ id: candidate.id, version: candidate.version, pngBase64: Buffer.from(png).toString('base64') }))) },
+    });
+    expect(await observation.readPriorityFrame(review.jobId, root, session, revision, 9)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    for (const group of visualSummary.groups) for (const reference of group.references) {
+      const args = { jobId: reference.read.jobId, shotId: reference.read.shotId, candidateId: reference.read.candidateId, frameIndex: reference.read.frameIndex };
+      const read = (await run('rehearsal.frame.read', { ...args, session, expectedRevision: revision })).data;
+      expect(read).toMatchObject({ jobId: review.jobId, candidateId: reference.candidateId, frameIndex: group.frameIndex,
+        shotTimeMs: frameTimeMs(group.frameIndex, project.fps), mimeType: 'image/png' });
+      expect(Buffer.from(read.chunkBase64, 'base64')).toEqual(Buffer.from(png));
+    }
+
     await expect(run('rehearsal', { session, action: { ...review, jobId: randomUUID(),
       continuous: { ...review.continuous, endFrame: 9 } } })).rejects.toThrow();
     expect(editorProjectStore.getSnapshot()).toBe(before);
