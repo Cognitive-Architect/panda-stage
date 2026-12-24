@@ -1,4 +1,5 @@
 import { matchesGenesisDialogueBaseline } from '../../domain/scene/genesisScriptUpdate';
+import { latestRecordingReview } from '../../domain/models/genesisScriptSource';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import type { Project } from '../../domain';
 import { recordingTailTrimNotice, resolveRecordingSourceRange } from '../../domain/audio-contract';
@@ -95,10 +96,9 @@ export function inspectDialogueAlignment(project: Project, command: Pick<Alignme
       const live = span.shot.dialogues.find(item => item.id === line.dialogueId);
       const authoredKeep = source?.adaptationBindings?.filter(item => item.shotId === span.shot.id && item.dialogueId === line.dialogueId)
         .some(item => source?.adaptation?.links[item.index]?.action === 'keep');
-      const prior = source?.recordingReviews?.some(item =>
-        item.shotId === span.shot.id && item.dialogueId === line.dialogueId &&
-        item.takeId === (project.shotTakes?.find(set => set.shotId === span.shot.id)?.activeId ?? null));
-      const linked = status === 'exact-text-needs-listening' && original && live && !prior && !authoredKeep &&
+      const prior = line.dialogueId ? latestRecordingReview(source?.recordingReviews, span.shot.id, line.dialogueId,
+        project.shotTakes?.find(set => set.shotId === span.shot.id)?.activeId ?? null) : undefined;
+      const linked = status === 'exact-text-needs-listening' && original && live && prior?.decision !== 'accepted' && !authoredKeep &&
         line.text === original.text && candidates[0]?.text === original.text &&
         sourceShot?.dialogues.filter(item => key(item.text) === normalized).length === 1 &&
         !original.confirmationReceipt && !original.creationReceipt && matchesGenesisDialogueBaseline(span.shot, live, original) &&

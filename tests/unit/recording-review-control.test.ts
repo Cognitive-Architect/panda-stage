@@ -108,5 +108,31 @@ it('manual review and native adoption use exact selected row; another line can b
     expect(editor.getSnapshot()!.project.shots[0]!.dialogues[2]).toMatchObject({ text: '继续', startMs: 2600, endMs: 2900 });
     await act(async () => button('撤回本句采纳').click());
     expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+    textarea('1\n00:00:02,700 --> 00:00:03,000\n继续\n');
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2700');
+    expect(label('实录说话人').querySelector('select')!.value).toBe('');
+    select('实录说话人', IDS.character); select('导演语义判断', 'unchanged'); input('判断依据', '重新试听');
+    act(() => button('核对本句').click());
+    await act(async () => button('退回，保留原稿和录音证据').click());
+    const declined = editor.getSnapshot()!.project;
+    expect(declined.shots).toEqual(before.project.shots);
+    const oldReviews = declined.genesisScriptSources![0]!.recordingReviews!;
+    expect(oldReviews.filter(row => row.dialogueId === third!.id).map(row => row.decision)).toEqual(['withdrawn', 'declined']);
+    // The same precise SRT can be reviewed after decline, but cannot inherit
+    // speaker/meaning or the previous audition confirmation.
+    await act(async () => button('提取本句时间候选（需试听确认）').click());
+    expect(label('录音源起点').querySelector('input')!.value).toBe('2700');
+    expect(label('实录说话人').querySelector('select')!.value).toBe('');
+    select('实录说话人', IDS.character); select('导演语义判断', 'unchanged'); input('判断依据', '重新试听');
+    act(() => button('核对本句').click());
+    expect(button('采纳实录').disabled).toBe(true);
+    act(() => button('试听原录音该句').click());
+    act(() => label('已试听核对').querySelector('input')!.click());
+    await act(async () => button('采纳实录').click());
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[2]).toMatchObject({ text: '继续', startMs: 2700, endMs: 3000 });
+    expect(editor.getSnapshot()!.project.genesisScriptSources![0]!.recordingReviews!.slice(0, -1)).toEqual(oldReviews);
+    act(() => { expect(editor.undo()).toBe(true); });
+    expect(editor.getSnapshot()!.project).toEqual(declined);
   } finally { await act(() => root.unmount()); host.remove(); editor.clear(); vi.unstubAllGlobals(); }
 });

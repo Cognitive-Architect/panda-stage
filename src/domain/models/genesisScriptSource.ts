@@ -83,6 +83,18 @@ export const RecordingReviewReceiptSchema = z.strictObject({
 });
 export type RecordingReviewReceipt = z.infer<typeof RecordingReviewReceiptSchema>;
 
+/** Decisions are ordered per exact authored dialogue and active Take. A
+ * withdrawn/declined receipt remains historical evidence, not a live binding. */
+export function latestRecordingReview(reviews: readonly RecordingReviewReceipt[] | undefined,
+  shotId: string, dialogueId: string, takeId: string | null) {
+  if (!reviews) return undefined;
+  for (let i = reviews.length - 1; i >= 0; i--) {
+    const row = reviews[i]!;
+    if (row.shotId === shotId && row.dialogueId === dialogueId && row.takeId === takeId) return row;
+  }
+  return undefined;
+}
+
 export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),

@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { overlapsNew } from '../../domain/scene/scriptLineVoiceRevision';
-import { RecordingReviewReceiptSchema, type RecordingReviewReceipt } from '../../domain/models/genesisScriptSource';
+import { latestRecordingReview, RecordingReviewReceiptSchema, type RecordingReviewReceipt } from '../../domain/models/genesisScriptSource';
 import { assertShotEditable } from '../../domain/models/shotFinal';
 import { applyRehearsalChanges, invertRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -62,8 +62,9 @@ export function reviewDialogueRecording(project: Project, command: ReviewInput) 
       const previous = dialogueId ? recordingDecision(project, scriptSourceId, span.shot.id, dialogueId) : undefined;
       // Exact text can bind a previously unconfirmed recording without
       // granting creative rewriting permission. Never replace an existing
-      // recording, a manually altered baseline, or a prior decision.
-      const mayConfirmTiming = status === 'same-text' && !keep && !previous && !!live &&
+      // recording, a manually altered baseline, or a live accepted decision.
+      // A withdrawn or declined attempt leaves evidence but owns no live edit.
+      const mayConfirmTiming = status === 'same-text' && !keep && previous?.decision !== 'accepted' && !!live &&
         !live.audioClipId && !live.preparedAudio && !live.voiceSplice &&
         !span.shot.sharedSceneLink && !project.shotSplitReceipts?.some(item => item.leftId === span.shot.id || item.rightId === span.shot.id) &&
         !!asset.sha256 && heard?.judgment?.meaning === 'unchanged';
@@ -83,13 +84,24 @@ type DecisionInput = Pick<Decision, 'scriptSourceId' | 'shotId' | 'recordingAsse
 type NativeAudio = Pick<PandaStageBridge['assets'], 'readAudio' | 'analyzeMouthPoses' | 'cancelMouthPoseAnalysis' | 'analyzeDialogueSilence'>;
 export function recordingDecision(project: Project, sourceId: string, shotId: string, dialogueId: string) {
   const takeId = project.shotTakes?.find(row => row.shotId === shotId)?.activeId ?? null;
-  return project.genesisScriptSources?.find(row => row.id === sourceId)?.recordingReviews?.find(row =>
-    row.shotId === shotId && row.dialogueId === dialogueId && row.takeId === takeId);
+  return latestRecordingReview(project.genesisScriptSources?.find(row => row.id === sourceId)?.recordingReviews,
+    shotId, dialogueId, takeId);
 }
 function saveDecision(project: Project, sourceId: string, receipt: RecordingReviewReceipt) {
-  return ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources?.map(source => source.id !== sourceId ? source : {
-    ...source, recordingReviews: [...(source.recordingReviews ?? []).filter(row =>
-      row.shotId !== receipt.shotId || row.dialogueId !== receipt.dialogueId || row.takeId !== receipt.takeId), receipt],
+  const source = project.genesisScriptSources?.find(row => row.id === sourceId);
+  if (!source) throw new Error('剧本来源已失效。');
+  const reviews = source.recordingReviews ?? [];
+  const previous = latestRecordingReview(reviews, receipt.shotId, receipt.dialogueId, receipt.takeId);
+  // Keep old terminal evidence when the human explicitly starts a new attempt.
+  // Withdrawing the current accepted edit closes just that receipt; older
+  // attempts remain untouched. Repeating an identical refusal is a net zero.
+  if (receipt.decision === 'declined' && previous && stableReceiptJson(previous) === stableReceiptJson(receipt)) return project;
+  if (receipt.decision === 'withdrawn' && previous?.decision !== 'accepted') throw new Error('本句当前采纳记录已失效。');
+  const recordingReviews = receipt.decision === 'withdrawn'
+    ? reviews.map(row => row === previous ? receipt : row)
+    : [...reviews, receipt];
+  return ProjectSchema.parse({ ...project, genesisScriptSources: project.genesisScriptSources?.map(row => row.id !== sourceId ? row : {
+    ...row, recordingReviews,
   }) });
 }
 function acceptedScope(project: Project, shot: Project['shots'][number], dialogueId: string) {

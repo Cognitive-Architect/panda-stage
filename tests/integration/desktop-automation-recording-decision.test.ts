@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { DialogueService, ProjectSchema, planScriptPerformance } from '../../src/domain';
+import { DialogueService, LayerService, ProjectSchema, planScriptPerformance } from '../../src/domain';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { readShotTake } from '../../src/domain/services/RehearsalChanges';
@@ -14,7 +14,7 @@ import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { inspectDialogueAlignment } from '../../src/renderer/shell/desktopAutomationDialogueAlignment';
-import { executeRecordingDecision, reviewDialogueRecording } from '../../src/renderer/shell/desktopAutomationRecordingReview';
+import { executeRecordingDecision, recordingDecision, reviewDialogueRecording } from '../../src/renderer/shell/desktopAutomationRecordingReview';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from '../unit/domain/testProject';
 
@@ -148,5 +148,74 @@ it.skipIf(!['ffmpeg', 'ffprobe'].every(name => spawnSync(name, ['-version']).sta
       timing: { kind: 'time-table', cues: [{ text: '继续', startMs: 4600, endMs: 4900 }] } }).rows[0]!.recordingReviewCandidate).toBeUndefined();
     expect(await call(confirmed, 'withdraw')).toMatchObject({ ok: true });
     expect(editor.getSnapshot()!.project.shots).toEqual(restored.shots);
+
+    // A withdrawn SRT timing is evidence, not a permanent prohibition. Reopen
+    // the real project and choose a corrected range with a fresh audition key.
+    await service.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await service.openReadOnly(root)).project);
+    const beforeCorrection = editor.getSnapshot()!.project;
+    const oldReviews = beforeCorrection.genesisScriptSources![0]!.recordingReviews!;
+    const correctedSrt = { ...args, lines: [{ ordinal: 4, dialogueId: fourth!.id, text: '继续' }],
+      timing: { kind: 'srt' as const, text: '1\n00:00:04,750 --> 00:00:05,050\n继续\n' } };
+    const corrected = { ...confirmed, heard: heard('继续', 4750) };
+    expect(inspectDialogueAlignment(beforeCorrection, correctedSrt).rows[0]!.recordingReviewCandidate).toMatchObject({
+      row: { dialogueId: fourth!.id, heard: { sourceStartMs: 4750, sourceEndMs: 5050, speaker: { kind: 'unknown' } } },
+    });
+    const correctedReview = reviewDialogueRecording(beforeCorrection, { ...args, rows: [corrected] }).rows[0]!;
+    expect(correctedReview).toMatchObject({ mayConfirmTiming: true, decision: { decision: 'withdrawn', row: confirmed } });
+    expect(correctedReview.auditionKey).not.toBe(timingReview.auditionKey);
+    const currentProject = () => editor.getSnapshot()!.project;
+    editor.editProject(project => new LayerService().setLocked(project, shot.id,
+      project.shots[0]!.dialogues[3]!.speakerLayerId!, true), '新锁定说话人');
+    expect(inspectDialogueAlignment(currentProject(), correctedSrt).rows[0]!.recordingReviewCandidate).toBeUndefined();
+    expect(await call(corrected, 'accept', correctedReview.auditionKey)).toMatchObject({ ok: false });
+    expect(editor.undo()).toBe(true);
+    editor.editProject(project => dialogues.setTiming(project, { shotId: shot.id, dialogueId: fourth!.id,
+      startMs: 4700, endMs: 5300 }), '后来手修');
+    expect(inspectDialogueAlignment(currentProject(), correctedSrt).rows[0]!.recordingReviewCandidate).toBeUndefined();
+    expect(await call(corrected, 'accept', correctedReview.auditionKey)).toMatchObject({ ok: false });
+    expect(editor.undo()).toBe(true);
+    const preAccept = editor.getSnapshot()!;
+    expect(await call(corrected, 'accept', timingReview.auditionKey)).toMatchObject({ ok: false, message: expect.stringContaining('试听') });
+    expect(editor.getSnapshot()).toBe(preAccept);
+    await writeFile(path.join(root, asset.relativePath), Buffer.from('changed bytes'));
+    expect(await call(corrected, 'accept', correctedReview.auditionKey)).toMatchObject({ ok: false });
+    expect(editor.getSnapshot()).toBe(preAccept);
+    await writeFile(path.join(root, asset.relativePath), bytes);
+    expect(await call(corrected, 'accept', correctedReview.auditionKey)).toMatchObject({ ok: true });
+    const correctedProject = editor.getSnapshot()!.project;
+    expect(correctedProject.shots[0]!.dialogues[3]).toMatchObject({ text: '继续', startMs: 4750, endMs: 5050 });
+    expect(correctedProject.shots[0]!.dialogues.slice(0, 3)).toEqual(beforeCorrection.shots[0]!.dialogues.slice(0, 3));
+    expect(otherTake(correctedProject)).toEqual(bShot);
+    expect(correctedProject.genesisScriptSources![0]!.recordingReviews!.slice(0, -1)).toEqual(oldReviews);
+    expect(recordingDecision(correctedProject, source.id, shot.id, fourth!.id)).toMatchObject({
+      decision: 'accepted', row: corrected,
+    });
+    expect(inspectDialogueAlignment(correctedProject, correctedSrt).rows[0]!.recordingReviewCandidate).toBeUndefined();
+    expect(await call(corrected, 'accept', correctedReview.auditionKey)).toMatchObject({ ok: false });
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(preAccept.project);
+    expect(editor.redo()).toBe(true);
+    await service.save(root, editor.getSnapshot()!.project);
+    editor.open(root, (await service.openReadOnly(root)).project);
+    // Old withdrawal cannot target the new accepted attempt.
+    expect(await call(confirmed, 'withdraw')).toMatchObject({ ok: false });
+    expect(await call(corrected, 'withdraw')).toMatchObject({ ok: true });
+    const afterSecondWithdrawal = editor.getSnapshot()!.project;
+    expect(afterSecondWithdrawal.shots).toEqual(beforeCorrection.shots);
+    expect(afterSecondWithdrawal.genesisScriptSources![0]!.recordingReviews!.slice(0, -1)).toEqual(oldReviews);
+    expect(recordingDecision(afterSecondWithdrawal, source.id, shot.id, fourth!.id)).toMatchObject({ decision: 'withdrawn', row: corrected });
+
+    // The earlier expressly declined same-text row can also be accepted once
+    // its speaker is actually confirmed; duplicate SRT text is still ambiguous.
+    const retryDeclined = { ...rows[1]!, heard: heard('好', 1700) };
+    const retry = reviewDialogueRecording(afterSecondWithdrawal, { ...args, rows: [retryDeclined] }).rows[0]!;
+    expect(retry).toMatchObject({ mayConfirmTiming: true, decision: { decision: 'declined' } });
+    expect(await call(retryDeclined, 'accept', retry.auditionKey)).toMatchObject({ ok: true });
+    const afterDeclineRetry = editor.getSnapshot()!.project;
+    expect(recordingDecision(afterDeclineRetry, source.id, shot.id, second!.id)).toMatchObject({ decision: 'accepted', row: retryDeclined });
+    expect(afterDeclineRetry.genesisScriptSources![0]!.recordingReviews!.slice(0, -1))
+      .toEqual(afterSecondWithdrawal.genesisScriptSources![0]!.recordingReviews);
+    expect(await readFile(path.join(root, asset.relativePath))).toEqual(bytes);
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 40_000);
