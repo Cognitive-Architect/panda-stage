@@ -633,8 +633,12 @@ describe('formal desktop frame observation', () => {
         jobId: secondJobId, candidateIds: [setId], output: request.output,
         continuous: { startFrame: 20, endFrame: 20 },
       };
-      const predecessor = { ...request, jobId: randomUUID(), samples: { kind: 'times' as const, timesMs: [250] } };
-      const successor = { ...request, jobId: randomUUID(), samples: { kind: 'times' as const, timesMs: [500] } };
+      // Same-class continuous neighbours preserve the replacement's FIFO age.
+      // A later single-frame Agent request has higher priority and may pass
+      // these three at the safe dispatch boundary.
+      const predecessor = { ...action, jobId: randomUUID(), continuous: { startFrame: 6, endFrame: 6 } };
+      const successor = { ...action, jobId: randomUUID(), continuous: { startFrame: 12, endFrame: 12 } };
+      const still = { ...request, jobId: randomUUID(), samples: { kind: 'times' as const, timesMs: [375] } };
       let unblock!: () => void;
       let markActive!: () => void;
       const active = new Promise<void>(resolve => { markActive = resolve; });
@@ -648,10 +652,11 @@ describe('formal desktop frame observation', () => {
       try {
         expect(observation.request(request, root).ok).toBe(true);
         await active;
-        expect(data(observation.request(predecessor, root))).toMatchObject({ phase: 'queued' });
+        expect(data(observation.requestRehearsal(predecessor, request.session, root, variants(setId)))).toMatchObject({ status: 'running', queued: true });
         expect(data(observation.requestRehearsal(action, request.session, root, variants(setId))))
           .toMatchObject({ status: 'running', queued: true });
-        expect(data(observation.request(successor, root))).toMatchObject({ phase: 'queued' });
+        expect(data(observation.requestRehearsal(successor, request.session, root, variants(setId)))).toMatchObject({ status: 'running', queued: true });
+        expect(data(observation.request(still, root))).toMatchObject({ phase: 'queued' });
         const replacement = { ...action, jobId: newId,
           continuous: { startFrame: 21, endFrame: 21, replaceQueuedJobId: secondJobId } };
         const envelope = { name: 'rehearsal', session: request.session, action: replacement };
@@ -676,11 +681,12 @@ describe('formal desktop frame observation', () => {
         expect(await result(newId)).toMatchObject({ status: 'completed', completedCandidates: 1 });
         expect(await result(predecessor.jobId)).toMatchObject({ status: 'completed' });
         expect(await result(successor.jobId)).toMatchObject({ status: 'completed' });
-        expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251, 250, frameTimeMs(21, readProject().fps), 500]);
+        expect(await result(still.jobId)).toMatchObject({ status: 'completed' });
+        expect(renders.map(frame => frame.shotLocalTimeMs)).toEqual([42, 1251, 375, ...[6, 21, 12].map(frame => frameTimeMs(frame, readProject().fps))]);
       } finally {
         unblock();
         await Promise.all([observation.whenSettled(newId), observation.whenSettled(predecessor.jobId),
-          observation.whenSettled(successor.jobId)]);
+          observation.whenSettled(successor.jobId), observation.whenSettled(still.jobId)]);
       }
     });
   });

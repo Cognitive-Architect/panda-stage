@@ -1583,10 +1583,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       (note.layerId && !shot.layers.some(layer => layer.id === note.layerId)))) {
       return fail('INVALID_REQUEST', '审片记录需要所选镜头内的对象和成像范围内的区域。');
     }
-    const performance = action.continuous?.audit;
+    const performanceAudit = action.continuous?.audit;
     const reviewLayers = [
-      ...(performance?.eyeOcclusion ? [performance.eyeOcclusion.occluderLayerId, performance.eyeOcclusion.subjectLayerId] : []),
-      ...(performance?.gripSlip ? [performance.gripSlip.handPoint.layerId, performance.gripSlip.propPoint.layerId] : []),
+      ...(performanceAudit?.eyeOcclusion ? [performanceAudit.eyeOcclusion.occluderLayerId, performanceAudit.eyeOcclusion.subjectLayerId] : []),
+      ...(performanceAudit?.gripSlip ? [performanceAudit.gripSlip.handPoint.layerId, performanceAudit.gripSlip.propPoint.layerId] : []),
     ];
     if (action.layerIds && reviewLayers.some(id => !action.layerIds!.includes(id))) {
       return fail('INVALID_REQUEST', '眼部和握持审查对象必须属于所选渲染图层；请取消局部图层过滤或补齐对象。');
