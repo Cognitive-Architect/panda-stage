@@ -996,7 +996,7 @@ const MixedSequenceStepSchema = z.strictObject({
 });
 export const RetainedRehearsalSequenceSchema = z.strictObject({
   version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
-  plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(),
+  plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(), paused: z.literal(true).optional(),
   stepStates: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['pending', 'ready', 'failed', 'blocked']) })).max(192).optional(),
   failure: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64), message: z.string().max(240) }),
   checkpoint: z.strictObject({
@@ -1014,9 +1014,11 @@ export const RetainedRehearsalSequenceSchema = z.strictObject({
   (value.plan.steps ? !!value.stepStates && value.stepStates.length === value.plan.steps.length &&
     value.stepStates.every((row, index) => row.id === value.plan.steps?.[index]?.id) &&
     value.stepStates.filter(row => row.status === 'ready').length === value.completed &&
-    (['checkpoint', 'finalize'].includes(value.failure.operation) ||
+    (value.paused ? value.failure.operation === 'paused' && value.failure.step === value.completed + 1 && !!value.mixedCheckpoint && !value.mixedConflict && !value.mixedRetryRequiresNewPlan &&
+      value.stepStates.every((row,index) => row.status === (index < value.completed ? 'ready' : 'pending')) :
+      (['checkpoint', 'finalize'].includes(value.failure.operation) ||
       value.stepStates[value.failure.step - 1]?.status === 'failed' &&
-      value.plan.variant.operations[value.failure.step - 1]?.name === value.failure.operation) : value.stepStates === undefined) &&
+      value.plan.variant.operations[value.failure.step - 1]?.name === value.failure.operation)) : value.stepStates === undefined && !value.paused) &&
   (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1) &&
   (!value.mixedCheckpoint || !value.checkpoint && value.completed === value.mixedCheckpoint.steps.length &&
     (value.plan.steps ? !!value.mixedCheckpoint.admittedKeys && value.mixedCheckpoint.steps.every((entry, i, rows) =>

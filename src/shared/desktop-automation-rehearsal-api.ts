@@ -564,7 +564,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     rehearseSequenceStart(operation),
     z.strictObject({ kind: z.literal('sequence-status'), setId: z.uuid(), receiptMode: ReceiptModeSchema.optional() }),
-    z.strictObject({ kind: z.literal('sequence-retain'), setId: z.uuid(), expectedRevision: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('sequence-retain'), setId: z.uuid(), expectedRevision: TimeMsSchema, pause: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('sequence-recall'), setId: z.uuid(), expectedRevision: TimeMsSchema }),
     z.strictObject({ kind: z.literal('sequence-continue'), setId: z.uuid(), expectedReceiptId: z.uuid(), planId: z.uuid(),
       expectedRevision: TimeMsSchema, replacement: operation.optional() }),

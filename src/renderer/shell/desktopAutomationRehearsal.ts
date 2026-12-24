@@ -91,7 +91,8 @@ type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['
 
 type SequencePlan = {
   signature: string; total: number; completed: number; cost: number;
-  status: 'running' | 'ready' | 'failed' | 'stopped-revision' | 'stopped-session';
+  status: 'running' | 'ready' | 'failed' | 'paused' | 'stopped-revision' | 'stopped-session';
+  pause?: () => boolean;
   runner?: { session: Command['session']; readLive: NonNullable<Editor['readLive']>; advance: () => void };
   failure?: { step: number; operation: string; message: string };
   retained?: RetainedRehearsalSequence;
@@ -201,6 +202,7 @@ function scheduleRehearsalBatchTurn() {
         if (sequence.status !== 'running') {
           sequence.cost = sequence.retained ? sequence.inputCost + JSON.stringify(sequence.retained.checkpoint ?? null).length * 2 : 256;
           delete sequence.runner;
+          delete sequence.pause;
         }
         scheduleRehearsalBatchTurn();
       }
@@ -740,6 +742,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         failure: sequence.failure, ...(sequence.failureRetention && { failureRetention: sequence.failureRetention }),
       }),
       ...(sequence.stepStates && { steps: sequence.stepStates }),
+      ...(sequence.status === 'paused' && { paused: true }),
       ...(sequence.reusedPrefix && { reusedPrefix: sequence.reusedPrefix, readOnly: true }),
       ...(sequence.mixed && { reusedSteps: sequence.reusedSteps, recalculatedSteps: sequence.recalculatedSteps,
         ...(sequence.mixedConflict && { conflict: sequence.mixedConflict }) }),
@@ -1509,6 +1512,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'INVALID_REQUEST', message: '请核对原留存回执并为重排指定未登记的新计划 ID。' };
       if (editor.current.revision !== action.expectedRevision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改动，请重新准备。' };
+      if (prior.paused) return { ok: false, code: 'INVALID_REQUEST', message: '暂停计划没有失败步骤；请直接续排。' };
       if (prior.mixedCheckpoint && mixedCheckpointDigest(prior.plan, prior.mixedCheckpoint.steps, prior.mixedRetryRequiresNewPlan, prior.mixedConflict, prior.mixedCheckpoint.admittedKeys) !== prior.mixedCheckpoint.contentDigest)
         return { ok: false, code: 'REVISION_CONFLICT', message: '原混合排练步骤内容已变；请手动准备新排练。' };
       if (prior.checkpoint && sequenceCheckpointContentDigest(prior.plan, prior.completed, prior.checkpoint.changes.map(change =>
@@ -1537,6 +1541,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'INVALID_REQUEST', message: '请核对原留存回执并为续排指定新计划 ID。' };
       if (before.mixedRetryRequiresNewPlan || before.mixedConflict)
         return { ok: false, code: 'REVISION_CONFLICT', message: '原续排存在同键手修冲突。先保留手修或明确准备新计划，不能直接继续旧步骤。' };
+      if (before.paused && action.replacement) return { ok: false, code: 'INVALID_REQUEST', message: '暂停计划没有失败步骤；请直接续排。' };
       if (before.mixedCheckpoint) {
         if (mixedCheckpointDigest(before.plan, before.mixedCheckpoint.steps, before.mixedRetryRequiresNewPlan, before.mixedConflict, before.mixedCheckpoint.admittedKeys) !== before.mixedCheckpoint.contentDigest)
           return { ok: false, code: 'REVISION_CONFLICT', message: '留存混合步骤或计划内容已变。' };
@@ -1793,6 +1798,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           }
         }
       } };
+      // A caller can explicitly stop at the last completed synchronous turn.
+      // Persist the exact existing graph journal; never invent a failed step
+      // or expose an unfinished candidate for formal adoption.
+      if (graph) sequence.pause = () => {
+        if (sequence.status !== 'running' || !journal || firstGraphFailure ||
+            cursor === sequence.total || journal.length !== sequence.completed || cursor !== sequence.completed ||
+            sequence.stepStates?.some((row, index) => row.status !== (index < cursor ? 'ready' : 'pending'))) return false;
+        const mixedCheckpoint = { steps: journal, admittedKeys,
+          contentDigest: mixedCheckpointDigest(action, journal, undefined, undefined, admittedKeys) };
+        const retained: RetainedRehearsalSequence = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline,
+          plan: action, completed: sequence.completed, paused: true, stepStates: sequence.stepStates!,
+          failure: { step: cursor + 1, operation: 'paused', message: '创作者明确暂停；未执行余下步骤。' }, mixedCheckpoint };
+        const cost = JSON.stringify(retained).length * 2;
+        if (totalUse() - sequence.cost + cost > CHANGE_BUDGET) return false;
+        sequence.retained = retained;
+        sequence.status = 'paused';
+        sequence.cost = cost;
+        delete sequence.runner;
+        delete sequence.pause;
+        return true;
+      };
       sets.set(set.id, set);
       scheduleRehearsalBatchTurn();
       return result(sequenceProgress(set));
@@ -2014,8 +2040,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }));
     }
     if (action.kind === 'sequence-retain') {
-      if (action.expectedRevision !== editor.current.revision)
+      if (action.expectedRevision !== editor.current.revision || (action.pause && action.expectedRevision !== set.revision))
         return { ok: false, code: 'REVISION_CONFLICT', message: '重新核对当前工程。' };
+      if (action.pause && set.sequence?.status !== 'paused' && !set.sequence?.pause?.())
+        return { ok: false, code: 'UNAVAILABLE', message: '仅可在原生依赖计划的已核步骤边界暂停；未停止或写入。' };
       if (!set.sequence?.retained)
         return { ok: false, code: 'UNAVAILABLE', message: '这一组没有可留存的失败计划。' };
       return result({ status: 'sequence-retention-ready', sequence: set.sequence.retained, revision: editor.current.revision });

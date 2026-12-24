@@ -145,3 +145,56 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     vi.useRealTimers();
   }
 });
+
+it('explicitly pauses an active native dependency graph and resumes only the remaining private steps from a retained receipt', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const { RetainedRehearsalSequenceSchema } = await import('../../src/shared/desktop-automation-api');
+  const dir = await mkdtemp(path.join(tmpdir(), 'graph-pause-'));
+  const base = buildProject();
+  const project = { ...base, assets: base.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })) };
+  const shot = project.shots[0]!, layer = shot.layers.find(row => row.source.kind === 'asset' && row.id !== shot.backgroundLayerId)!;
+  const planId = randomUUID();
+  vi.useFakeTimers();
+  try {
+    editorProjectStore.open(dir, project);
+    const session = () => ({ sessionId: sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! });
+    const sessionId = randomUUID();
+    const run = (action: object, retainedSequence?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session: session(), action }, ...(retainedSequence && { retainedSequence }),
+    }), () => false);
+    const revision = () => editorProjectStore.getSnapshot()!.revision;
+    const operations = Array.from({ length: 13 }, (_, index) => ({ name: 'layer.keyframe', shotId: shot.id, layerId: layer.id,
+      edit: { kind: 'upsert', timeMs: frameTimeMs(index + 2), values: { 'transform.offsetX': index + 1 } } }));
+    const steps = operations.map(() => ({ id: randomUUID(), dependsOn: [] }));
+    expect(run({ kind: 'start-sequence', planId, shotIds: [shot.id], goal: '暂停续排', expectedRevision: revision(), steps,
+      variant: { label: '原生动作', operations } })).toMatchObject({ ok: true });
+    await vi.advanceTimersByTimeAsync(24);
+    const pause = run({ kind: 'sequence-retain', setId: planId, expectedRevision: revision(), pause: true });
+    expect(pause).toMatchObject({ ok: true, data: { sequence: { paused: true, completed: 12 } } });
+    if (!pause.ok) throw Error(pause.message);
+    const retained = RetainedRehearsalSequenceSchema.parse(pause.data.sequence);
+    await vi.advanceTimersByTimeAsync(240);
+    expect(run({ kind: 'sequence-status', setId: planId })).toMatchObject({ ok: true, data: { status: 'paused', completed: 12, remaining: 1 } });
+    expect(run({ kind: 'confirm', setId: planId, candidateId: randomUUID(), expectedRevision: revision() })).toMatchObject({ ok: false });
+    const store = createRehearsalDraftStore(dir);
+    expect(await store.retainSequence(project.id, dir, retained)).toBe('stored');
+    expect(await store.retainSequence(project.id, dir, retained)).toBe('existing');
+    editorProjectStore.clear(); editorProjectStore.open(dir, project);
+    const recalled = await createRehearsalDraftStore(dir).readSequence(project.id, dir, planId);
+    const resume = randomUUID();
+    const continuation = { kind: 'sequence-continue', setId: planId, expectedReceiptId: recalled.receiptId, planId: resume, expectedRevision: revision() };
+    expect(run({ ...continuation, replacement: operations[12] }, recalled)).toMatchObject({ ok: false });
+    expect(run(continuation, recalled)).toMatchObject({ ok: true });
+    await vi.advanceTimersByTimeAsync(96);
+    const ready = run({ kind: 'sequence-status', setId: resume });
+    expect(ready).toMatchObject({ ok: true, data: { status: 'ready', completed: 13, reusedSteps: 12, recalculatedSteps: 1 } });
+    if (!ready.ok) throw Error(ready.message);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(run({ kind: 'confirm', setId: resume, candidateId: (ready.data.candidate as { id: string }).id, expectedRevision: revision() })).toMatchObject({ ok: true });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { editorProjectStore.clear(); vi.useRealTimers(); await rm(dir, { recursive: true, force: true }); }
+});
