@@ -469,15 +469,19 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       if (replacement) operations[sequence.failure.step - 1] = replacement;
       const targets = new Set<string>();
       for (const operation of operations) {
-        if (!('shotId' in operation) || !('layerId' in operation)) continue;
-        const key = operation.shotId + ':' + operation.layerId;
-        if (targets.has(key)) continue;
-        targets.add(key);
+        if (!('shotId' in operation)) continue;
+        const ids = operation.name === 'layer.controller.create-and-bind' ? operation.actors.map(row=>row.layerId) :
+          'layerId' in operation ? [operation.layerId] : [];
         const shot = project.shots.find(row => row.id === operation.shotId);
-        if (!shot?.layers.some(layer => layer.id === operation.layerId)) continue;
-        const media = collectExportPreparationMedia({ ...project, shots: [shot] }, operation.layerId, undefined, []);
-        // The native graph's existing proof cannot admit a larger scope.
-        if (media.length <= 16) for (const { asset } of media) wanted.add(asset.id);
+        for (const layerId of ids) {
+          const key = operation.shotId + ':' + layerId;
+          if (targets.has(key)) continue;
+          targets.add(key);
+          if (!shot?.layers.some(layer => layer.id === layerId)) continue;
+          const media = collectExportPreparationMedia({ ...project, shots: [shot] }, layerId, undefined, []);
+          // The graph's native proof cannot admit a larger scope.
+          if (media.length <= 16) for (const { asset } of media) wanted.add(asset.id);
+        }
       }
       const unavailable: string[] = [];
       let remaining = mediaBudget;

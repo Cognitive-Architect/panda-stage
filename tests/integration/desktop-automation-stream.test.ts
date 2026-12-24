@@ -1654,6 +1654,52 @@ it.each([
     expect(transformedStatus.candidate).toBeUndefined();
     expect((transformedStatus.steps as { consumed?: unknown }[])[1]!.consumed).toBeUndefined();
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    // Native fresh controller output supplies its actual actor-group ID to
+    // the later relocation; a failed independent branch retains both.
+    await reopen(); await bind();
+    const controllerId=randomUUID(), controllerProducer=randomUUID(), controllerConsumer=randomUUID(), missingStep=randomUUID();
+    const controllerPlan=randomUUID();
+    const group={name:'layer.controller.create-and-bind',shotId:IDS.shot,timeMs:0,controllerLayerId:controllerId,
+      actors:[{layerId:IDS.layerChar,characterId:IDS.character}]};
+    const relocate={name:'layer.edit',shotId:IDS.shot,layerId:controllerId,
+      edit:{kind:'transform',mode:'absolute',scope:'base',transform:{x:321,y:222}}};
+    const controllerSteps=[{id:controllerProducer,dependsOn:[],outputProperty:'controllerLayerId'},
+      {id:controllerConsumer,dependsOn:[controllerProducer],input:{producerStepId:controllerProducer,property:'controllerLayerId'}},
+      {id:missingStep,dependsOn:[]}];
+    expect(await send({kind:'start-sequence',planId:controllerPlan,goal:'原生角色组续排',shotIds:[IDS.shot],steps:controllerSteps,
+      variant:{label:'实际控制层',operations:[group,relocate,{...rootKey,layerId:randomUUID()}]}})).toMatchObject({ok:true});
+    const groupFailed=await readStatus(controllerPlan,'failed');
+    expect(groupFailed).toMatchObject({completed:2,failureRetention:'retained',steps:[
+      {id:controllerProducer,status:'ready',output:{value:controllerId,version:expect.any(String)}},
+      {id:controllerConsumer,status:'ready',consumed:{producerStepId:controllerProducer,version:expect.any(String)}},
+      {id:missingStep,status:'failed'}]});
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some(row=>row.id===controllerId)).toBe(false);
+    await reopen(); await bind();
+    const retainedGroup=await send({kind:'sequence-recall',setId:controllerPlan});
+    if (!retainedGroup.ok) throw Error(retainedGroup.message);
+    const groupBase = editorProjectStore.getSnapshot()!.project;
+    const manualGroup = ProjectSchema.parse({...groupBase,shots:groupBase.shots.map(row=>({...row,layers:row.layers.map(layer=>
+      layer.id===IDS.layerChar ? {...layer,x:layer.x+9} : layer)}))});
+    await projects.save(root,manualGroup); await reopen(); await bind();
+    expect(await send({kind:'sequence-continue',setId:controllerPlan,planId:randomUUID(),
+      expectedReceiptId:retainedGroup.data.sequence.receiptId,replacement:rootKey})).toMatchObject({ok:true,data:{status:'sequence-suffix-conflict',step:1}});
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(manualGroup.shots);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await projects.save(root,groupBase); await reopen(); await bind();
+    const groupResume=randomUUID();
+    expect(await send({kind:'sequence-continue',setId:controllerPlan,planId:groupResume,
+      expectedReceiptId:retainedGroup.data.sequence.receiptId,replacement:rootKey})).toMatchObject({ok:true});
+    const groupReady=await readStatus(groupResume,'ready');
+    expect(groupReady).toMatchObject({completed:3,reusedSteps:2,recalculatedSteps:1});
+    expect(await send({kind:'confirm',setId:groupResume,candidateId:(groupReady.candidate as {id:string}).id}))
+      .toMatchObject({ok:true,data:{changed:true}});
+    const nativeGroup=editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(nativeGroup.layers.find(row=>row.id===controllerId)).toMatchObject({source:{kind:'control'},x:321,y:222});
+    expect(nativeGroup.layers.find(row=>row.id===IDS.layerChar)?.parentLayerId).toBe(controllerId);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some(row=>row.id===controllerId)).toBe(false);
+
 
 
   } finally {

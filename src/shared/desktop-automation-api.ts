@@ -989,7 +989,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
 ]);
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const SequenceMediaIdentitySchema = z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') });
-const SequenceKeyOutputSchema = z.strictObject({ property: z.string().max(80), version: z.hash('sha256'), value: z.number() });
+const SequenceKeyOutputSchema = z.strictObject({ property: z.string().max(80), version: z.hash('sha256'), value: z.union([z.number(), z.uuid()]) });
 const SequenceKeyInputReceiptSchema = z.strictObject({ producerStepId: z.uuid(), property: z.string().max(80), version: z.hash('sha256') });
 const MixedSequenceStepSchema = z.strictObject({
   output: SequenceKeyOutputSchema.optional(), consumed: SequenceKeyInputReceiptSchema.optional(),

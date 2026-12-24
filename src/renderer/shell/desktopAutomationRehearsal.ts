@@ -19,7 +19,7 @@ import { applyDesktopCharacterEdit } from './desktopAutomationCharacter';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import type { z as Z } from 'zod';
 import type { AssemblyHandRepairOperationGuardSchema } from '../../shared/series-assembly-api';
-import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, mixedTargetKeys, sequenceKeyOutput } from './rehearsal-sequence-checkpoint';
+import { sequenceCheckpointContentDigest, sequencePrefixProof, mixedStepScope, mixedStepProof, mixedCheckpointDigest, isMixedDirectKey, isMixedSequenceStep, mixedTargetKeys, sequenceKeyOutput } from './rehearsal-sequence-checkpoint';
 import { serializeRehearsalRecord } from '../../shared/rehearsal-record';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { assertEditorialReviewRange, captureDirectorReviewLocations, rehearsalEditorialObservation } from '../../shared/rehearsal-editorial-observation';
@@ -1577,7 +1577,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             return { ok: false, code: 'INVALID_REQUEST', message: '替换项须仍在失败步骤的原镜头。' };
           operations[failedIndex] = action.replacement;
         }
-        if (!operations.every(isMixedDirectKey))
+        if (!operations.every(graph ? isMixedSequenceStep : isMixedDirectKey))
           return { ok: false, code: 'UNAVAILABLE', message: '本次混合续排仅支持独立原生关键帧写入；需显式重新排练其他编辑。' };
         // A never-executed operation has no before/after success proof.
         // Compare at the official base, BEFORE any temporary prefix is
@@ -1628,7 +1628,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const invalid = sequenceDeclarationError(editor.current.project, action);
       if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
       const graph = action.steps;
-      if (graph && !variant.operations.every(isMixedDirectKey))
+      if (graph && !variant.operations.every(isMixedSequenceStep))
         return { ok: false, code: 'UNAVAILABLE', message: '依赖续排目前仅支持可独立证明的原生关键帧。' };
       const base = editor.current.project;
       const baseline = bytesToHex(sha256(JSON.stringify(base)));
@@ -1642,7 +1642,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const mixed = editor.stagedMixed;
       // Keep legacy pure-image continuation unchanged. New mixed proofs are
       // captured only for a declared all-direct-key plan with a character step.
-      const journalEnabled = !prefix && variant.operations.every(isMixedDirectKey) &&
+      const journalEnabled = !prefix && variant.operations.every(graph ? isMixedSequenceStep : isMixedDirectKey) &&
         (Boolean(graph) || variant.operations.some(operation => operation.name !== 'layer.keyframe'));
       let journal: NonNullable<RetainedRehearsalSequence['mixedCheckpoint']>['steps'] | undefined = journalEnabled ? [] : undefined;
       const admittedKeys = journalEnabled ? variant.operations.map(operation => mixedTargetKeys(base, operation) ?? null) : undefined;
@@ -1716,13 +1716,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             try {
               let updated: Project | undefined;
               let consumed: NonNullable<SequencePlan['stepStates']>[number]['consumed'];
-              let consumedValue: number | undefined;
+              let consumedValue: number | string | undefined;
+              if (node && operation.name==='layer.edit' && node.input?.property!=='controllerLayerId')
+                throw new Error('控制层消费必须引用明确上游原生控制层输出。');
+              if (node && operation.name==='layer.controller.create-and-bind' && node.outputProperty!=='controllerLayerId')
+                throw new Error('必须声明实际创建控制层的输出槽。');
               if (node?.input) {
                 const input = node.input;
                 const producerIndex = graph!.findIndex(row => row.id === input.producerStepId);
                 const produced = sequence.stepStates![producerIndex]?.output;
-                const actual = sequenceKeyOutput(draft, variant.operations[producerIndex]!, input.property);
-                if (!produced || !actual || actual.version !== produced.version ||
+                const producerOperation=variant.operations[producerIndex]!;
+                const actual = sequenceKeyOutput(draft, producerOperation, input.property);
+                if (typeof actual?.value === 'string' && input.property === 'controllerLayerId' &&
+                    produced?.version === actual.version && operation.name === 'layer.edit' &&
+                    operation.edit.kind === 'transform' && operation.layerId === actual.value &&
+                    'shotId' in producerOperation && producerOperation.shotId === operation.shotId) {
+                  // The exact native ID is verified against the graph producer,
+                  // not inferred from a matching name or position.
+                  consumed = {producerStepId:input.producerStepId,property:input.property,version:actual.version};
+                  consumedValue = actual.value;
+                } else {
+                if (!produced || !actual || actual.version !== produced.version || typeof actual.value !== 'number' ||
                     !isMixedDirectKey(operation) || !('values' in operation.edit) ||
                     !Object.hasOwn(operation.edit.values, input.property))
                   throw new Error('上游原生关键帧输出缺失或已改变，请核对明确输入。');
@@ -1730,6 +1744,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                   edit: { ...operation.edit, values: { ...operation.edit.values, [input.property]: actual.value } } });
                 consumed = { producerStepId: input.producerStepId, property: input.property, version: actual.version };
                 consumedValue = actual.value;
+                }
               }
               if (node && unavailableImages.size && mixedStepScope(draft, operation)?.assets.some(asset => unavailableImages.has(asset.id)))
                 throw new Error('该步骤依赖的正式图片未通过内容核验；请补齐素材。');
@@ -1763,7 +1778,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
               }
               updated ??= editor.edit(draft, operation);
-              if (consumed && sequenceKeyOutput(updated, operation, consumed.property)?.value !== consumedValue)
+              const verifiedController = typeof consumedValue === 'string' && operation.name === 'layer.edit' &&
+                operation.edit.kind === 'transform' ? updated.shots.find(row => row.id === operation.shotId)?.layers.find(row =>
+                  row.id === consumedValue && row.source.kind === 'control') : undefined;
+              if (consumed && (typeof consumedValue === 'string'
+                  ? !verifiedController || operation.name !== 'layer.edit' || operation.edit.kind !== 'transform' ||
+                    Object.entries(operation.edit.transform).some(([key,value]) =>
+                      (key !== 'x' && key !== 'y') || verifiedController[key] !== value)
+                  : sequenceKeyOutput(updated, operation, consumed.property)?.value !== consumedValue))
                 throw new Error('消费者实际原生键值与上游不同（转换、约束或无键），请核对键入范围。');
               const output = node?.outputProperty ? sequenceKeyOutput(updated, operation, node.outputProperty) : undefined;
               if (node?.outputProperty && !output) throw new Error('步骤未产生指定的原生数值关键帧。');

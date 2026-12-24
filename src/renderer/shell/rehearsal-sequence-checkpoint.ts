@@ -67,10 +67,56 @@ export function isMixedDirectKey(step: Operation): step is Extract<Operation, { 
     step.name === 'character.bone.keyframe' || step.name === 'character.face.keyframe') && step.edit.kind === 'upsert';
 }
 
+function isControllerProducer(step: Operation): step is Extract<Operation,{name:'layer.controller.create-and-bind'}> {
+  return step.name === 'layer.controller.create-and-bind' && step.reuseExisting !== true;
+}
+function isControllerConsumer(step: Operation): step is Extract<Operation,{name:'layer.edit'}> & {edit:{kind:'transform'}} {
+  return step.name === 'layer.edit' && step.edit.kind === 'transform' && step.edit.mode === 'absolute' &&
+    Object.keys(step.edit.transform).every(key => ['x','y'].includes(key));
+}
+export function isMixedSequenceStep(step: Operation) {
+  return isMixedDirectKey(step) || isControllerProducer(step) || isControllerConsumer(step);
+}
+function objectKeys(project: Project, step: Operation): MixedStep['beforeKeys'] | undefined {
+  if (!isControllerProducer(step) && !isControllerConsumer(step)) return;
+  const shot = project.shots.find(row=>row.id===step.shotId);
+  if (!shot) return;
+  const ids = isControllerProducer(step) ? [step.controllerLayerId,...step.actors.map(row=>row.layerId)] : [step.layerId];
+  const layers = shot.layers.filter(row=>ids.includes(row.id));
+  return JSON.parse(JSON.stringify(layers)) as MixedStep['beforeKeys'];
+}
+function controllerScope(project:Project,step:Operation) {
+  if (!isControllerProducer(step) && !isControllerConsumer(step)) return;
+  const shot=project.shots.find(row=>row.id===step.shotId);
+  if (!shot || shot.sharedSceneLink || project.shotFinals?.some(row=>row.shotId===shot.id) ||
+      project.shotTakes?.some(row=>row.shotId===shot.id)) return;
+  const controllerId=isControllerProducer(step)?step.controllerLayerId:step.layerId;
+  const controller=shot.layers.find(row=>row.id===controllerId);
+  const childIds=isControllerProducer(step)?step.actors.map(row=>row.layerId):
+    shot.layers.filter(row=>row.parentLayerId===controllerId).map(row=>row.id);
+  if (isControllerConsumer(step) && (!controller || controller.source.kind!=='control' || controller.locked || !childIds.length)) return;
+  if (controller && (controller.source.kind!=='control' || controller.locked || controller.parentLayerId || controller.parentKeys?.length)) return;
+  const children=shot.layers.filter(row=>childIds.includes(row.id));
+  if (children.length!==childIds.length || children.some(row=>row.locked || row.parentKeys?.length || row.parentAttachment ||
+      row.contactPasses?.length || row.endEffectorLocks?.length || row.maskTargets ||
+      (row.parentLayerId && row.parentLayerId!==controllerId))) return;
+  if (isControllerProducer(step) && (step.actors.length>16 || step.actors.some(actor=>!children.some(row=>row.id===actor.layerId &&
+      row.source.kind==='character' && row.source.characterId===actor.characterId)))) return;
+  if (children.some(row=>row.source.kind!=='character') || shot.layers.some(row=>row.parentLayerId===controllerId && !childIds.includes(row.id))) return;
+  const media=[...new Map(children.flatMap(row=>collectExportPreparationMedia({...project,shots:[shot]},row.id,undefined,[])
+    .map(item=>[item.asset.id,item.asset] as const))).values()];
+  if (!media.length || media.length>16 || media.some(asset=>asset.kind!=='image'||!asset.sha256)) return;
+  const keys=objectKeys(project,step);
+  if (!keys) return;
+  return {keys,assets:media.map(row=>({id:row.id,relativePath:row.relativePath,sha256:row.sha256!})),
+    seal:bytesToHex(sha256(stableReceiptJson({fps:project.fps,width:project.width,height:project.height,shot,
+      characters:project.characters.filter(row=>children.some(layer=>layer.source.kind==='character'&&layer.source.characterId===row.id)),media})))};
+}
 /** Exact authored state at admission. null/undefined means an unknown
  * or incompatible target, not an empty key on a verified existing target. */
 export function mixedTargetKeys(project: Project, step: Operation): MixedStep['beforeKeys'] | undefined {
-  if (!isMixedDirectKey(step) || !isValidFrameTime(step.edit.timeMs, project.fps)) return;
+  if (!isMixedDirectKey(step)) return objectKeys(project,step);
+  if (!isValidFrameTime(step.edit.timeMs, project.fps)) return;
   const shot = project.shots.find(row => row.id === step.shotId);
   const layer = shot?.layers.find(row => row.id === step.layerId);
   if (!shot || !layer || step.edit.timeMs > shot.durationMs) return;
@@ -102,7 +148,7 @@ export function mixedTargetKeys(project: Project, step: Operation): MixedStep['b
  * solver, or implicit sibling transport. A changed dependency is replayed
  * through the existing key editor, not by forcing old deltas onto the new base. */
 export function mixedStepScope(project: Project, step: Operation) {
-  if (!isMixedDirectKey(step)) return;
+  if (!isMixedDirectKey(step)) return controllerScope(project,step);
   const shot = project.shots.find(row => row.id === step.shotId);
   const layer = shot?.layers.find(row => row.id === step.layerId);
   if (!shot || !layer || shot.sharedSceneLink || project.shotFinals?.some(row => row.shotId === shot.id) ||
@@ -146,7 +192,27 @@ export function mixedStepScope(project: Project, step: Operation) {
 
 export function mixedStepProof(before: Project, after: Project, operation: Operation): MixedStep | undefined {
   const prior = mixedStepScope(before, operation), next = mixedStepScope(after, operation);
-  if (!prior || !next || !isMixedDirectKey(operation)) return;
+  if (!prior || !next) return;
+  if (isControllerProducer(operation) || isControllerConsumer(operation)) {
+    const beforeShot=before.shots.find(row=>row.id===operation.shotId)!;
+    const afterShot=after.shots.find(row=>row.id===operation.shotId)!;
+    const id=isControllerProducer(operation)?operation.controllerLayerId:operation.layerId;
+    const layer=afterShot.layers.find(row=>row.id===id);
+    if (!layer || layer.source.kind!=='control') return;
+    if (isControllerProducer(operation) && (beforeShot.layers.some(row=>row.id===id) ||
+        operation.actors.some(actor=>afterShot.layers.find(row=>row.id===actor.layerId)?.parentLayerId!==id))) return;
+    const changes=rehearsalChanges(before,after,[operation.shotId]);
+    const allowed=new Set(isControllerProducer(operation)?[id,...operation.actors.map(row=>row.layerId)]:[id]);
+    if (stableReceiptJson(beforeShot.layers.filter(row=>!allowed.has(row.id))) !==
+        stableReceiptJson(afterShot.layers.filter(row=>!allowed.has(row.id)))) return;
+    if (!changes.length || changes.length>192 || changes.some(({path:[root,shot,collection,member]})=>
+      !root||!('field' in root)||root.field!=='shots'||!shot||!('id' in shot)||shot.id!==operation.shotId||
+      !collection||!('field' in collection)||collection.field!=='layers'||
+      (member ? !('id' in member)||!allowed.has(member.id) : !isControllerProducer(operation)))) return;
+    return {seal:prior.seal,assets:prior.assets,beforeKeys:prior.keys,afterKeys:next.keys,
+      changes:JSON.parse(JSON.stringify(changes)) as MixedStep['changes']};
+  }
+  if (!isMixedDirectKey(operation)) return;
   const changes = rehearsalChanges(before, after, [operation.shotId]);
   if (changes.length > 192 || changes.some(({ path: [root, shot, collection, layer, motion] }) =>
     !root || !('field' in root) || root.field !== 'shots' || !shot || !('id' in shot) || shot.id !== operation.shotId ||
@@ -166,6 +232,13 @@ export function mixedCheckpointDigest(plan: Plan, steps: MixedProof['steps'],
  * the version binds the exact native key, including its authored locator.
  * Never read a display name or a positional array entry. */
 export function sequenceKeyOutput(project: Project, operation: Operation, property: string) {
+  if (property==='controllerLayerId' && isControllerProducer(operation)) {
+    const shot=project.shots.find(row=>row.id===operation.shotId);
+    const layer=shot?.layers.find(row=>row.id===operation.controllerLayerId && row.source.kind==='control');
+    if (!layer || operation.actors.some(actor=>shot?.layers.find(row=>row.id===actor.layerId)?.parentLayerId!==layer.id)) return;
+    return {property,value:layer.id,version:bytesToHex(sha256(stableReceiptJson([operation.shotId,layer,operation.actors,
+      shot?.layers.filter(row=>operation.actors.some(actor=>actor.layerId===row.id))])))};
+  }
   if (!isMixedDirectKey(operation) || !('values' in operation.edit) ||
       !Object.hasOwn(operation.edit.values, property)) return;
   const rows = mixedTargetKeys(project, operation);
