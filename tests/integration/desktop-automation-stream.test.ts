@@ -2347,12 +2347,21 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
       .toMatchObject({ ok: true, data: { resumeStatus: 'requires-live-plan-and-evidence-revalidation' } });
     if (!recalled.ok) throw Error(recalled.message);
     const requestDigest = (recalled.data.receipt as { requestDigest: string }).requestDigest;
+    // A different measured checkpoint stays eligible for explicit compaction;
+    // archiving it preserves its original non-authorizing historical receipt.
+    expect(await gui({ kind: 'batch-screening-list', shotId: IDS.shot, expectedRevision: initial.revision }))
+      .toMatchObject({ ok: true, data: { rows: [{ setId, compactable: [{ receiptId, requestDigest }] }] } });
+    expect(await gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: initial.revision, requestDigest, archiveOnly: true }))
+      .toMatchObject({ ok: true, data: { status: 'screening-archived', receiptId } });
+    expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision, verifyResume: true }))
+      .toMatchObject({ ok: true, data: { candidateAvailability: 'not-verified', receipt: { receiptId, requestDigest } } });
     expect(await gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: initial.revision, requestDigest: '0'.repeat(64) }))
       .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(await gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: initial.revision, requestDigest }))
       .toMatchObject({ ok: true, data: { status: 'screening-discarded' } });
     expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision }))
       .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(await gui(selection)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     // A late result after the formal deadline cannot authorize another dispatch.
     lateReceipt = randomUUID();
     const lateSelection = { ...selection, retainScreening: { ...selection.retainScreening, receiptId: lateReceipt } };
@@ -3456,6 +3465,139 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
     expect(editorProjectStore.getSnapshot()).toBe(initial);
   } finally {
     wire.stop(); observation.cancelActiveCapture(); editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('archives superseded equal screening checkpoints without resetting a paid observation or replaying old IDs', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-screening-history-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '初选历史' });
+  const fixture = buildProject();
+  const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(180) });
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), png);
+    return { ...asset, relativePath, width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') };
+  }));
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+  let rendered = 0;
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('expected formal capture'); },
+    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+    renderFrame: async request => { rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) }; },
+    cancelJob: () => true,
+  };
+  const reopen = async () => {
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const readLive = (currentRoot: string) => currentRoot === root ? {
+      ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+    } : null;
+    const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), readLive, dir);
+    const wire = await openWire(dir, request => {
+      const result = executeDesktopAutomation(request, () => false);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true,
+      };
+      return result;
+    }, undefined, () => true, readLive, undefined, undefined, observation);
+    const stop = wire.stop;
+    wire.stop = () => { stop(); observation.cancelActiveCapture(); };
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: wire.sessionId, projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    return { wire, observation, revision: snapshot.revision, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
+  };
+  let active = await reopen();
+  const setId = randomUUID(), receiptId = randomUUID();
+  const ranking = { allPrepared: true, maxNewMeasurements: 4,
+    geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } };
+  const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+  const persisted = createRehearsalDraftStore(dir);
+  try {
+    expect(await active.gui({ kind: 'start-batch', planId: setId, expectedRevision: active.revision, goal: '保留历史',
+      shotIds: [IDS.shot], grid: { version: 1, labelPrefix: '位移', axes: [{ kind: 'layer-root-key', label: '横向',
+        shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX', values: [101, 102, 103, 104] }] } })).toMatchObject({ ok: true });
+    const page = await active.gui({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const ids = (page.data.rows as { id: string }[]).map(row => row.id);
+    expect(await active.gui({ kind: 'batch-advance', setId, candidateIds: ids, expectedRevision: active.revision })).toMatchObject({ ok: true });
+    const shortlist = (id: string, weight: number, maxNewMeasurements: number) => active.gui({
+      kind: 'batch-shortlist', setId, ranking: { ...ranking, maxNewMeasurements, geometry: { ...ranking.geometry, weight } },
+      retainScreening: { receiptId: id, expectedRevision: active.revision },
+    });
+    expect(await shortlist(receiptId, 1, 4)).toMatchObject({ ok: true, data: { restartCheckpoint: 'retained' } });
+    const observe = (id: string, candidateId: string, jobId: string) => active.gui({
+      kind: 'observe', setId, shotId: IDS.shot, jobId, expectedRevision: active.revision,
+      candidateIds: [candidateId], candidateVersions: [{ id: candidateId, version: 1 }],
+      samples: { kind: 'frames', frameIndexes: [12] }, output: { width: 2, height: 2 },
+      screening: { receiptId: id, imageLimit: 3, timeLimitMs: 60_000 },
+    });
+    const firstJob = randomUUID();
+    expect(await observe(receiptId, ids[0]!, firstJob)).toMatchObject({ ok: true });
+    await active.observation.whenSettled(firstJob);
+    expect(await active.gui({ kind: 'batch-screening-observation', receiptId, jobId: firstJob, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { reservedPictures: 1, acquiredPictures: 1 } });
+    const original = await persisted.readScreening(created.project.id, root, receiptId);
+    const originalBudget = await persisted.readScreeningObservations(created.project.id, root, setId);
+    const before = rendered;
+    let latest = receiptId;
+    // 25 weight-only reranks must not create 25 full checkpoint files.
+    for (let i = 0; i < 25; i++) {
+      latest = randomUUID();
+      expect(await shortlist(latest, 2 + i, 0)).toMatchObject({ ok: true, data: {
+        screeningReceiptId: latest, restartCheckpoint: 'retained',
+        ranking: { measurement: { newMeasurements: 0, reusedMeasurements: 4 } },
+      } });
+    }
+    const directory = path.join(dir, 'rehearsal-drafts');
+    const folders = await readdir(directory);
+    expect(folders).toHaveLength(1);
+    const names = await readdir(path.join(directory, folders[0]!));
+    const liveReceipts = names.filter(name => /^screening-[a-f0-9-]{36}\.json$/u.test(name));
+    expect(liveReceipts).toContain('screening-' + latest + '.json');
+    expect(liveReceipts.length).toBeLessThan(8);
+    expect(liveReceipts).not.toContain('screening-' + receiptId + '.json');
+    expect(await persisted.readScreening(created.project.id, root, receiptId)).toEqual(original);
+    expect(await persisted.readScreeningObservations(created.project.id, root, setId)).toEqual(originalBudget);
+    expect(await shortlist(receiptId, 99, 0)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const oldRecall = { kind: 'batch-screening-recall', receiptId, expectedRevision: active.revision, verifyResume: true };
+    expect(await active.gui(oldRecall)).toMatchObject({ ok: true, data: { candidateAvailability: 'not-verified' } });
+    expect(rendered).toBe(before);
+    // A process interruption after archive publication can leave an exact
+    // duplicate full file. It neither invalidates history nor rolls back.
+    await writeFile(path.join(directory, folders[0]!, 'screening-' + receiptId + '.json'), JSON.stringify(original), { flag: 'wx' });
+    active.wire.stop(); editorProjectStore.clear();
+    active = await reopen();
+    expect(await active.gui({ ...oldRecall, expectedRevision: active.revision })).toMatchObject({ ok: true, data: {
+      candidateAvailability: 'not-verified', receipt: { receiptId },
+    } });
+    expect(await active.gui({ ...oldRecall, receiptId: latest, expectedRevision: active.revision })).toMatchObject({ ok: true, data: {
+      resumeStatus: 'verified-restored-continuation-candidate', newMeasurements: 0,
+      observationBudget: { reservedPictures: 1, acquiredPictures: 1, stopReason: 'ready' },
+    } });
+    const continuation = randomUUID();
+    expect(await shortlist(continuation, 26, 0)).toMatchObject({ ok: true, data: { restartCheckpoint: 'retained' } });
+    expect(await readdir(path.join(directory, folders[0]!))).not.toContain('screening-' + receiptId + '.json');
+    expect(await observe(continuation, ids[0]!, randomUUID())).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const nextJob = randomUUID();
+    expect(await observe(continuation, ids[1]!, nextJob)).toMatchObject({ ok: true });
+    await active.observation.whenSettled(nextJob);
+    expect(await active.gui({ kind: 'batch-screening-observation', receiptId: continuation, jobId: nextJob, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { reservedPictures: 2, acquiredPictures: 2, jobs: [{ jobId: firstJob }, { jobId: nextJob }] } });
+    expect(rendered).toBe(before + 1);
+    const last = await persisted.readScreening(created.project.id, root, continuation);
+    if ('status' in last) throw Error('Expected current retained plan');
+    const budgetAfter = await persisted.readScreeningObservations(created.project.id, root, setId);
+    expect(await active.gui({ kind: 'batch-screening-discard', receiptId: continuation, expectedRevision: active.revision,
+      requestDigest: last.requestDigest, archiveOnly: true })).toMatchObject({ ok: true, data: { status: 'screening-archived' } });
+    expect(await persisted.readScreening(created.project.id, root, continuation)).toEqual(last);
+    expect(await persisted.isLatestScreening(created.project.id, root, last)).toBe(true);
+    expect(await persisted.readScreeningObservations(created.project.id, root, setId)).toEqual(budgetAfter);
+    expect(await active.gui({ ...oldRecall, receiptId: continuation, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { candidateAvailability: 'verified-current-grid' } });
+  } finally {
+    active.wire.stop(); editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });
   }
 });

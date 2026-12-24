@@ -6,7 +6,7 @@ import { DesktopRehearsalSchema, type DesktopAutomationResult } from '../../shar
 import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, ScreeningObservationEvidenceSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
 import { missingScreeningObservation } from '../../shared/screening-observation-coverage';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
-import { Button } from '../ui';
+import { Button, useConfirmDialog } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Session = z.infer<typeof DesktopRehearsalSchema>['session'];
@@ -27,7 +27,10 @@ const BudgetView = z.object({ imageLimit: z.int().positive(), timeLimitMs: z.int
     evidence: ScreeningObservationEvidenceSchema.optional() })).max(120) });
 const SavedPlans = z.array(z.object({ receiptId: z.uuid(), setId: z.uuid(), goal: z.string(),
   generation: z.int().positive().optional(), ready: z.int().nonnegative(), pending: z.int().nonnegative(),
-  status: z.enum(['checkpoint', 'historical-only', 'newer-or-unknown']) }));
+  status: z.enum(['checkpoint', 'historical-only', 'newer-or-unknown']),
+  compactable: z.array(z.object({ receiptId: z.uuid(), requestDigest: z.hash('sha256') })).optional(),
+  archiveRequestDigest: z.hash('sha256').optional(),
+  discardable: z.array(z.object({ receiptId: z.uuid(), requestDigest: z.hash('sha256') })).optional() }));
 type Budget = z.infer<typeof BudgetView>;
 type SavedPlan = z.infer<typeof SavedPlans>[number];
 const reasonLabel: Record<string, string> = { 'image-budget': '累计画格已到上限', 'time-budget': '累计耗时已到上限',
@@ -45,6 +48,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   session?: Session;
   submitObservation?: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }) {
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const layers = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'asset' && layer.id !== shot.backgroundLayerId);
   const [layerId, setLayerId] = useState(layers[0]?.id ?? '');
   const [frame, setFrame] = useState('0');
@@ -195,12 +199,43 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       setPendingJob(parsed.data.jobs.find(job => job.status === 'outcome-unknown')?.jobId);
     } else if (data.observationBudget === undefined) setBudgetView(undefined);
   }
+  async function readSaved(run: Run) {
+    const data = await run({ kind: 'batch-screening-list', shotId: shot.id, expectedRevision: revision });
+    if (alive.current) setSavedPlans(SavedPlans.parse(data.rows));
+  }
   function listSaved() {
+    dispatch(readSaved);
+  }
+  function compactSaved(plan: SavedPlan, current = false) {
+    const selected = current && plan.archiveRequestDigest ?
+      [{ receiptId: plan.receiptId, requestDigest: plan.archiveRequestDigest }] : plan.compactable;
+    if (disabled || !selected?.length || plan.status === 'newer-or-unknown') return;
     dispatch(async run => {
-      const data = await run({ kind: 'batch-screening-list', shotId: shot.id, expectedRevision: revision });
-      if (alive.current) setSavedPlans(SavedPlans.parse(data.rows));
+      try {
+        for (const old of selected) {
+          if (!alive.current) return;
+          await run({ kind: 'batch-screening-discard', receiptId: old.receiptId, expectedRevision: revision,
+            requestDigest: old.requestDigest, archiveOnly: true });
+        }
+      } finally { if (alive.current) await readSaved(run); }
     });
   }
+  async function discardSaved(plan: SavedPlan) {
+    if (disabled || !plan.discardable?.length || plan.status === 'newer-or-unknown') return;
+    const selected = plan.discardable;
+    if (!await requestConfirm({ title: '清理旧初选历史', danger: true, confirmLabel: '清理旧历史',
+      description: `清理 ${selected.length} 条已被替代且未被观察引用的旧回执内容；当前计划、累计预算和原编号保护不变。` }) || !alive.current) return;
+    dispatch(async run => {
+      try {
+        for (const old of selected) {
+          if (!alive.current) return;
+          await run({ kind: 'batch-screening-discard', receiptId: old.receiptId, expectedRevision: revision,
+            requestDigest: old.requestDigest });
+        }
+      } finally { if (alive.current) await readSaved(run); }
+    });
+  }
+
   function restoreSaved(plan: SavedPlan) {
     if (disabled || page || registering.current || owned.current) return;
     dispatch(async run => {
@@ -295,7 +330,13 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           const parsed = BudgetView.safeParse(data.observationBudget);
           if (alive.current) { setHistoricalBudget(parsed.success ? parsed.data : undefined); setResumeNotice('历史回执不授权取图。'); }
         })}>查看历史</Button>
-        <Button disabled={disabled || plan.status !== 'checkpoint'} onClick={() => restoreSaved(plan)}>核对并恢复</Button></div>)}
+        <Button disabled={disabled || plan.status !== 'checkpoint'} onClick={() => restoreSaved(plan)}>核对并恢复</Button>
+        {!!plan.compactable?.length && <Button disabled={disabled || plan.status === 'newer-or-unknown'}
+          onClick={() => compactSaved(plan)}>收纳 {plan.compactable.length} 条旧回执</Button>}
+        {plan.archiveRequestDigest && <Button disabled={disabled || plan.status === 'newer-or-unknown'}
+          onClick={() => compactSaved(plan, true)}>收纳此计划回执</Button>}
+        {!!plan.discardable?.length && <Button disabled={disabled || plan.status === 'newer-or-unknown'}
+          onClick={() => { void discardSaved(plan); }}>清理 {plan.discardable.length} 条旧历史</Button>}</div>)}
       {historicalBudget && <p role="status">历史预约 {historicalBudget.reservedPictures}/{historicalBudget.imageLimit} 张，核验 {historicalBudget.acquiredPictures} 张，耗时 {Math.round(historicalBudget.elapsedMs)} 毫秒。{reasonLabel[historicalBudget.stopReason] ?? historicalBudget.stopReason}。未核验当前文件是否仍可播放。</p>}</>}
     {resumeNotice && <p role="status">{resumeNotice}</p>}
     <p>按当前镜头原生帧排列明确参数；仅生成私有候选，不改正式工程、对白或声音。</p>
@@ -387,5 +428,6 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
         if (alive.current) { setPage(undefined); setRank(undefined); setSavedReceipt(undefined); setBudgetView(undefined); setPendingJob(undefined); setBudgetEnabled(false); submittedJob.current = undefined; knownRejectedJob.current = undefined; }
       })}>结束整组（不再可重建）</Button>
     </section>}
+    {confirmDialog}
   </details>;
 }

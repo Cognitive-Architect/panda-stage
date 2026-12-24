@@ -5,6 +5,7 @@ import { link, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile }
 import path from 'node:path';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { MainProjectAssetReader } from '../services/ExportPreparationService';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import { ProjectService } from '../services/ProjectService';
@@ -26,6 +27,33 @@ const ScreeningRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningCl
 const MAX_SEQUENCE_BYTES = 256 * 1024;
 const MAX_RETAINED_SEQUENCES = 24;
 const MAX_PENDING_ADOPTION_BYTES = 64 * 1024;
+// The archive is bounded both on disk and before decoding. It retains exact
+// settled receipts, never a replacement authority or a second budget owner.
+const MAX_SCREENING_HISTORY_BYTES = MAX_SEQUENCE_BYTES * MAX_RETAINED_SEQUENCES;
+const ScreeningTombstoneSchema = RetainedBatchScreeningSchema.pick({
+  receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true,
+}).extend({ generation: z.int().positive(), recordDigest: z.hash('sha256'), status: z.literal('discarded') });
+type ScreeningTombstone = z.infer<typeof ScreeningTombstoneSchema>;
+const ScreeningArchiveRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningTombstoneSchema]);
+const ScreeningHistorySchema = z.array(z.strictObject({ record: ScreeningArchiveRecordSchema }))
+  .refine(rows => new Set(rows.map(row => row.record.receiptId)).size === rows.length);
+type ScreeningHistory = z.infer<typeof ScreeningHistorySchema>;
+type ScreeningRecord = z.infer<typeof ScreeningRecordSchema>;
+type IndexedScreeningRecord = ScreeningRecord | ScreeningTombstone;
+const unresolvedScreening = (row: IndexedScreeningRecord) => 'status' in row && row.status === 'outcome-unknown';
+
+function screeningTombstone(record: RetainedBatchScreening) {
+  return ScreeningTombstoneSchema.parse({ receiptId: record.receiptId, projectId: record.projectId, setId: record.setId,
+    sourceRevision: record.sourceRevision, baseline: record.baseline, requestDigest: record.requestDigest, generation: record.generation,
+    recordDigest: createHash('sha256').update(JSON.stringify(record)).digest('hex'), status: 'discarded' });
+}
+
+function matchesScreeningArchive(live: IndexedScreeningRecord, archived: IndexedScreeningRecord) {
+  if ('status' in archived && archived.status === 'discarded') {
+    return 'status' in live ? isDeepStrictEqual(live, archived) : isDeepStrictEqual(screeningTombstone(live), archived);
+  }
+  return isDeepStrictEqual(live, archived);
+}
 
 export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<FlaEmbeddedVideoService, 'readSampleFrame'>) {
   const projects = new ProjectService();
@@ -209,6 +237,137 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     });
   }
 
+  const screeningFile = (directory: string, id: string) => path.join(directory, 'screening-' + id + '.json');
+  const historyFile = (directory: string) => path.join(directory, 'screening-history.json.gz');
+
+  async function readScreeningBytes(file: string) {
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(error => {
+      if (error?.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!handle) return;
+    try {
+      const details = await handle.stat();
+      if (!details.isFile() || details.size <= 0 || details.size > MAX_SEQUENCE_BYTES) throw Error('Invalid screening size.');
+      const buffer = Buffer.alloc(details.size + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== details.size) throw Error('Screening changed during read.');
+      return buffer.subarray(0, offset);
+    } finally { await handle.close(); }
+  }
+
+  async function readScreeningFile(projectId: string, directory: string, id: string) {
+    const bytes = await readScreeningBytes(screeningFile(directory, id));
+    if (!bytes) return;
+    const value = ScreeningRecordSchema.parse(JSON.parse(bytes.toString('utf8')));
+    if (value.projectId !== projectId || value.receiptId !== id) throw Error('Screening identity changed.');
+    return value;
+  }
+
+  async function readScreeningHistory(projectId: string, directory: string): Promise<ScreeningHistory> {
+    const bytes = await readScreeningBytes(historyFile(directory));
+    if (!bytes) return [];
+    const history = ScreeningHistorySchema.parse(JSON.parse(gunzipSync(bytes, { maxOutputLength: MAX_SCREENING_HISTORY_BYTES }).toString('utf8')));
+    if (history.some(row => row.record.projectId !== projectId)) throw Error('Screening history identity changed.');
+    return history;
+  }
+
+  async function screeningRecords(projectId: string, directory: string) {
+    const names = (await readdir(directory).catch(error => {
+      if (error?.code === 'ENOENT') return [] as string[];
+      throw error;
+    })).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
+    if (names.length > MAX_RETAINED_SEQUENCES) throw Error('Screening storage exceeded.');
+    const ids = names.map(name => name.slice('screening-'.length, -'.json'.length));
+    const history = await readScreeningHistory(projectId, directory);
+    const byId = new Map<string, IndexedScreeningRecord>(history.map(({ record }) => [record.receiptId, record]));
+    const liveIds = new Set<string>();
+    for (const id of ids) {
+      const record = await readScreeningFile(projectId, directory, id);
+      if (!record) {
+        // A concurrent atomic compaction may have already archived it.
+        const latest = (await readScreeningHistory(projectId, directory)).find(row => row.record.receiptId === id);
+        if (!latest) throw Error('Screening disappeared during read.');
+        byId.set(id, latest.record);
+        if (!history.some(row => row.record.receiptId === id)) history.push(latest);
+        continue;
+      }
+      const archived = byId.get(id);
+      if (archived && !matchesScreeningArchive(record, archived)) throw Error('Conflicting screening archive entry.');
+      if (!archived || !('status' in archived) || archived.status !== 'discarded') byId.set(id, record);
+      liveIds.add(id);
+    }
+    return { records: [...byId.values()], liveIds, archivedIds: new Set(history.map(row => row.record.receiptId)),
+      discardedIds: new Set(history.filter(row => 'status' in row.record && row.record.status === 'discarded').map(row => row.record.receiptId)) };
+  }
+
+  function latestScreening(receipt: RetainedBatchScreening, records: IndexedScreeningRecord[]) {
+    return !!receipt.generation && records.some(row => isDeepStrictEqual(row, receipt)) &&
+      !records.some(row => row.setId === receipt.setId && row.receiptId !== receipt.receiptId &&
+        (row.generation ?? Infinity) >= receipt.generation!);
+  }
+
+  async function removeScreeningHistoryCopies(projectId: string, directory: string) {
+    const names = new Set(await readdir(directory));
+    for (const { record } of await readScreeningHistory(projectId, directory)) {
+      if (!names.has(path.basename(screeningFile(directory, record.receiptId)))) continue;
+      const live = await readScreeningFile(projectId, directory, record.receiptId);
+      if (live && !matchesScreeningArchive(live, record)) throw Error('Conflicting screening archive entry.');
+      if (live) await unlink(screeningFile(directory, record.receiptId)).catch(error => {
+        if (error?.code !== 'ENOENT') throw error;
+      });
+    }
+  }
+
+  async function archiveScreenings(projectId: string, directory: string, entries: ScreeningHistory) {
+    const history = await readScreeningHistory(projectId, directory);
+    const byId = new Map(history.map(row => [row.record.receiptId, row]));
+    for (const entry of entries) {
+      const id = entry.record.receiptId;
+      const prior = byId.get(id);
+      if (prior && !matchesScreeningArchive(prior.record, entry.record) && !matchesScreeningArchive(entry.record, prior.record))
+        throw Error('Conflicting screening archive entry.');
+      const record = prior && 'status' in prior.record && prior.record.status === 'discarded' ? prior.record : entry.record;
+      byId.set(id, { record });
+    }
+    const payload = JSON.stringify(ScreeningHistorySchema.parse([...byId.values()]));
+    if (Buffer.byteLength(payload) > MAX_SCREENING_HISTORY_BYTES) return false;
+    const bytes = gzipSync(payload);
+    if (bytes.byteLength > MAX_SEQUENCE_BYTES) return false;
+    const file = historyFile(directory), temporary = file + '.' + randomUUID() + '.tmp';
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      try { await handle.writeFile(bytes); await handle.sync(); }
+      finally { await handle.close(); }
+      // Publish exact history first. A crash here leaves safe, replay-blocking
+      // duplicates; the bounded owner can retry removal without losing proof.
+      await rename(temporary, file);
+      await removeScreeningHistoryCopies(projectId, directory);
+      return true;
+    } finally { await unlink(temporary).catch(() => undefined); }
+  }
+
+  async function compactEquivalentScreenings(projectId: string, root: string, directory: string, value: RetainedBatchScreening) {
+    if (!value.checkpoint || !value.generation || value.measurement.newMeasurements !== 0) return false;
+    const { records, liveIds, discardedIds } = await screeningRecords(projectId, directory);
+    if (!latestScreening(value, records) || discardedIds.has(value.receiptId) ||
+        records.some(row => row.setId === value.setId && unresolvedScreening(row))) return false;
+    const journal = await store.readScreeningObservations(projectId, root, value.setId);
+    if (journal?.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return false;
+    const equivalent = records.flatMap(row => !('status' in row) && row.setId === value.setId &&
+      row.generation && row.generation < value.generation! && liveIds.has(row.receiptId) &&
+      !discardedIds.has(row.receiptId) && row.baseline === value.baseline && row.mediaDigest === value.mediaDigest &&
+      row.sourceRevision === value.sourceRevision && isDeepStrictEqual(row.grid, value.grid) &&
+      isDeepStrictEqual(row.shotIds, value.shotIds) && isDeepStrictEqual(row.checkpoint, value.checkpoint)
+      ? [{ record: row }] : []);
+    return !!equivalent.length && archiveScreenings(projectId, directory, equivalent);
+  }
+
   const store = {
     async readScreeningObservations(projectId: string, root: string, setId: string) {
       const named = await filename(projectId, root, setId);
@@ -276,107 +435,111 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     },
     async listScreenings(projectId: string, root: string, shotId: string) {
       const named = await filename(projectId, root, projectId);
-      const names = await readdir(path.dirname(named)).catch(error => {
-        if (error?.code === 'ENOENT') return [];
-        throw error;
-      });
-      const entries = names.filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
-      if (entries.length > MAX_RETAINED_SEQUENCES) throw Error('Screening storage exceeded.');
-      const records = await Promise.all(entries.map(name =>
-        store.readScreening(projectId, root, name.slice('screening-'.length, -'.json'.length))));
+      const directory = path.dirname(named);
+      const { records, liveIds, discardedIds } = await screeningRecords(projectId, directory);
       const rows = new Map<string, RetainedBatchScreening>();
       for (const receipt of records) {
-        if ('status' in receipt || !receipt.shotIds.includes(shotId)) continue;
+        if ('status' in receipt || discardedIds.has(receipt.receiptId) || !receipt.shotIds.includes(shotId)) continue;
         const prior = rows.get(receipt.setId);
         if (!prior || (receipt.generation ?? 0) > (prior.generation ?? 0)) rows.set(receipt.setId, receipt);
       }
-      return Promise.all([...rows.values()].map(async receipt => ({
-        receiptId: receipt.receiptId, setId: receipt.setId, goal: receipt.checkpoint?.goal ?? receipt.grid.labelPrefix,
-        generation: receipt.generation, ready: receipt.preparation.readyIds.length, pending: receipt.preparation.pendingIds.length,
-        status: !await store.isLatestScreening(projectId, root, receipt) ? 'newer-or-unknown' :
-          receipt.checkpoint ? 'checkpoint' : 'historical-only',
-      })));
+      return Promise.all([...rows.values()].map(async receipt => {
+        const latest = latestScreening(receipt, records);
+        const journal = await store.readScreeningObservations(projectId, root, receipt.setId);
+        const settled = !records.some(row => row.setId === receipt.setId && unresolvedScreening(row)) &&
+          !journal?.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission);
+        return {
+          receiptId: receipt.receiptId, setId: receipt.setId, goal: receipt.checkpoint?.goal ?? receipt.grid.labelPrefix,
+          generation: receipt.generation, ready: receipt.preparation.readyIds.length, pending: receipt.preparation.pendingIds.length,
+          status: !latest ? 'newer-or-unknown' : receipt.checkpoint ? 'checkpoint' : 'historical-only',
+          ...(latest && settled && liveIds.has(receipt.receiptId) && { archiveRequestDigest: receipt.requestDigest }),
+          compactable: !latest || !settled ? [] : records.flatMap(row => !('status' in row) && liveIds.has(row.receiptId) &&
+            !discardedIds.has(row.receiptId) && row.setId === receipt.setId && row.generation && receipt.generation &&
+            row.generation < receipt.generation ? [{ receiptId: row.receiptId, requestDigest: row.requestDigest }] : []),
+          discardable: !latest || !settled ? [] : records.flatMap(row => !('status' in row) &&
+            row.setId === receipt.setId && row.generation && receipt.generation && row.generation < receipt.generation &&
+            !journal?.jobs.some(job => job.receiptId === row.receiptId) ? [{ receiptId: row.receiptId, requestDigest: row.requestDigest }] : []),
+        };
+      }));
     },
     async readScreening(projectId: string, root: string, id: string) {
       const named = await filename(projectId, root, id);
-      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
-      const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-      try {
-        const details = await handle.stat();
-        if (!details.isFile() || details.size <= 0 || details.size > MAX_SEQUENCE_BYTES) throw Error('Invalid screening size.');
-        const buffer = Buffer.alloc(details.size + 1);
-        let offset = 0;
-        while (offset < buffer.length) {
-          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-          if (!bytesRead) break;
-          offset += bytesRead;
-        }
-        if (offset !== details.size) throw Error('Screening changed during read.');
-        const value = ScreeningRecordSchema.parse(JSON.parse(buffer.subarray(0, offset).toString('utf8')));
-        if (value.projectId !== projectId || value.receiptId !== id) throw Error('Screening identity changed.');
-        return value;
-      } finally { await handle.close(); }
+      const directory = path.dirname(named);
+      const live = await readScreeningFile(projectId, directory, id);
+      const history = await readScreeningHistory(projectId, directory);
+      const archived = history.find(row => row.record.receiptId === id);
+      if (live && archived && !matchesScreeningArchive(live, archived.record)) throw Error('Screening history identity changed.');
+      if (archived && 'status' in archived.record || !live && !archived) {
+        throw Object.assign(Error('No screening receipt.'), { code: 'ENOENT' });
+      }
+      if (live) return live;
+      if (!archived || 'status' in archived.record) throw Error('Screening history unavailable.');
+      return archived.record;
+    },
+    async isDiscardedScreening(projectId: string, root: string, id: string) {
+      const named = await filename(projectId, root, id);
+      return (await readScreeningHistory(projectId, path.dirname(named))).some(row => row.record.receiptId === id && 'status' in row.record && row.record.status === 'discarded');
     },
     async isLatestScreening(projectId: string, root: string, receipt: RetainedBatchScreening) {
       const named = await filename(projectId, root, receipt.receiptId);
-      if (!receipt.generation) return false;
-      const directory = path.dirname(named);
-      const names = (await readdir(directory)).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
-      if (names.length > MAX_RETAINED_SEQUENCES) return false;
-      let found = false;
-      for (const name of names) {
-        const record = await store.readScreening(projectId, root, name.slice('screening-'.length, -'.json'.length));
-        if (record.receiptId === receipt.receiptId) {
-          if (!isDeepStrictEqual(record, receipt)) return false;
-          found = true;
-        }
-        // A newer unknown claim may already have consumed work. Never restore
-        // an older cursor as if it were the most recent settled checkpoint.
-        if (record.setId === receipt.setId && record.receiptId !== receipt.receiptId &&
-          (record.generation ?? Infinity) >= receipt.generation) return false;
-      }
-      return found;
+      const { records, discardedIds } = await screeningRecords(projectId, path.dirname(named));
+      return !discardedIds.has(receipt.receiptId) && latestScreening(receipt, records);
     },
-    async discardScreening(projectId: string, root: string, id: string, requestDigest: string) {
+    async discardScreening(projectId: string, root: string, id: string, requestDigest: string, archiveOnly = false) {
       const named = await filename(projectId, root, id);
-      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
-      return writes.runExclusive(path.dirname(file), async () => {
-        const prior = await store.readScreening(projectId, root, id);
-        if ('status' in prior || prior.requestDigest !== requestDigest) return false;
-        // Do not erase the high-water record while older receipts remain:
-        // otherwise an older cursor would acquire authorization after restart.
-        const names = (await readdir(path.dirname(file))).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
-        for (const name of names) {
-          const otherId = name.slice('screening-'.length, -'.json'.length);
-          if (otherId === id) continue;
-          const other = await store.readScreening(projectId, root, otherId);
-          if (other.setId === prior.setId && (prior.generation ?? 0) > (other.generation ?? 0)) return false;
-        }
-        await unlink(file);
-        return true;
+      const directory = path.dirname(named);
+      return writes.runExclusive(directory, async () => {
+        const { records, liveIds, discardedIds } = await screeningRecords(projectId, directory);
+        const prior = records.find(row => row.receiptId === id);
+        if (!prior || 'status' in prior || prior.requestDigest !== requestDigest || discardedIds.has(id)) return false;
+        if (!prior.generation || records.some(row => row.setId === prior.setId && unresolvedScreening(row))) return false;
+        const journal = await store.readScreeningObservations(projectId, root, prior.setId);
+        if (journal?.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return false;
+        const superseded = records.some(row => row.setId === prior.setId && !('status' in row) && row.generation &&
+          row.generation > prior.generation! && !discardedIds.has(row.receiptId));
+        // Only explicit exact archival can release a latest plan slot. Its
+        // full record remains visible and still owns the current high-water;
+        // plain discard may hide only a superseded, unreferenced history.
+        if (archiveOnly) {
+          if (!superseded && !latestScreening(prior, records)) return false;
+          if (!liveIds.has(id)) return true;
+        } else if (!superseded || journal?.jobs.some(job => job.receiptId === id)) return false;
+        return archiveScreenings(projectId, directory, [{ record: archiveOnly ? prior : screeningTombstone(prior) }]);
       });
     },
     async claimScreening(projectId: string, root: string, input: ScreeningClaim) {
       const value = ScreeningClaimSchema.parse(input);
       if (value.projectId !== projectId) throw Error('Wrong Project.');
       const named = await filename(projectId, root, value.receiptId);
-      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
-      return writes.runExclusive(path.dirname(file), async () => {
-        const prior = await store.readScreening(projectId, root, value.receiptId).catch(error => {
-          if (error?.code === 'ENOENT') return undefined;
-          throw error;
-        });
-        if (prior) return false;
-        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-        const names = await readdir(path.dirname(file));
-        const screenings = names.filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
-        if (screenings.length >= MAX_RETAINED_SEQUENCES) throw Error('Screening storage full.');
-        let generation = 0;
-        for (const name of screenings) {
-          const entry = await store.readScreening(projectId, root, name.slice('screening-'.length, -'.json'.length));
-          if (entry.setId === value.setId) generation = Math.max(generation, entry.generation ?? 0);
+      const directory = path.dirname(named), file = path.join(directory, 'screening-' + path.basename(named));
+      return writes.runExclusive(directory, async () => {
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const scanned = await screeningRecords(projectId, directory);
+        let { records, liveIds } = scanned;
+        // Compacted (even explicitly dismissed) IDs never become new claims,
+        // and a new ID cannot bypass an unresolved claim on the same plan.
+        if (records.some(row => row.receiptId === value.receiptId ||
+            row.setId === value.setId && unresolvedScreening(row))) return false;
+        if (liveIds.size >= MAX_RETAINED_SEQUENCES || [...liveIds].some(id => scanned.archivedIds.has(id))) {
+          // Recover an interrupted archive-before-unlink operation first.
+          await removeScreeningHistoryCopies(projectId, directory);
+          ({ records, liveIds } = await screeningRecords(projectId, directory));
         }
-        value.generation = generation + 1;
+        // A prior best-effort archive can have failed after the replacement
+        // receipt was durable. Retry that exact safe compaction before
+        // admission at the existing slot limit; never archive a live claim.
+        if (liveIds.size >= MAX_RETAINED_SEQUENCES) {
+          for (const candidate of records) {
+            if (!('status' in candidate) && latestScreening(candidate, records) &&
+                await compactEquivalentScreenings(projectId, root, directory, candidate)) {
+              ({ records, liveIds } = await screeningRecords(projectId, directory));
+              if (liveIds.size < MAX_RETAINED_SEQUENCES) break;
+            }
+          }
+          if (liveIds.size >= MAX_RETAINED_SEQUENCES) throw Error('Screening storage full.');
+        }
+        value.generation = records.reduce((generation, row) => row.setId === value.setId ?
+          Math.max(generation, row.generation ?? 0) : generation, 0) + 1;
         const temp = file + '.' + randomUUID() + '.tmp';
         const handle = await open(temp, 'wx', 0o600);
         try {
@@ -395,8 +558,8 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       const value = RetainedBatchScreeningSchema.parse(input);
       if (value.projectId !== projectId) throw Error('Wrong Project.');
       const named = await filename(projectId, root, value.receiptId);
-      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
-      return writes.runExclusive(path.dirname(file), async () => {
+      const directory = path.dirname(named), file = path.join(directory, 'screening-' + path.basename(named));
+      return writes.runExclusive(directory, async () => {
         const prior = await store.readScreening(projectId, root, value.receiptId);
         if (prior.generation !== undefined) value.generation = prior.generation;
         if (!('status' in prior)) return isDeepStrictEqual(value, prior);
@@ -412,6 +575,18 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
           try { await handle.writeFile(payload); await handle.sync(); }
           finally { await handle.close(); }
           await rename(temp, file);
+          // Publication is already durable. Compaction must never turn a
+          // successful claim into unknown, nor change the observation journal.
+          if (value.checkpoint && value.generation && value.measurement.newMeasurements === 0) {
+            try {
+              // Batch archival writes instead of fsyncing the compressed
+              // history once per zero-cost re-rank. The existing slot cap
+              // still governs every claim.
+              const liveCount = (await readdir(directory)).filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name)).length;
+              if (liveCount < Math.ceil(MAX_RETAINED_SEQUENCES / 3)) return true;
+              await compactEquivalentScreenings(projectId, root, directory, value);
+            } catch { /* Original settled receipts remain available on archival failure. */ }
+          }
           return true;
         } finally { await unlink(temp).catch(() => undefined); }
       });

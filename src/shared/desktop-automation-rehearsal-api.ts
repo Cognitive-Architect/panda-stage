@@ -701,7 +701,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('batch-screening-recall'), receiptId: z.uuid(), expectedRevision: TimeMsSchema,
       weights: z.strictObject({ geometry: BatchRankWeight, sound: BatchRankWeight.optional() }).optional(), verifyResume: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('batch-screening-observation'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, jobId: z.uuid() }),
-    z.strictObject({ kind: z.literal('batch-screening-discard'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, requestDigest: z.hash('sha256') }),
+    z.strictObject({ kind: z.literal('batch-screening-discard'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, requestDigest: z.hash('sha256'), archiveOnly: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('batch-refresh-media'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       expectedBaseline: z.hash('sha256'), changedAssetIds: z.array(z.uuid()).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
     z.strictObject({ kind: z.literal('batch-replace-artwork'), setId: z.uuid(), expectedRevision: TimeMsSchema,

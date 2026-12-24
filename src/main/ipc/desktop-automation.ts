@@ -3438,9 +3438,9 @@ export async function startDesktopAutomation(options: {
                 if (screeningBusy.has(receiptKey)) { reply(failure('UNAVAILABLE', '原初选回执正在核对。')); return; }
                 screeningBusy.add(receiptKey);
                 try {
-                  const removed = await rehearsalDrafts.discardScreening(projectId, scope.root, receiptId, action.requestDigest);
-                  reply(removed ? { ok: true, data: { status: 'screening-discarded', receiptId } } :
-                    failure('REVISION_CONFLICT', '初选回执已变更或仍有更早回执；请先清理更早回执。'));
+                  const removed = await rehearsalDrafts.discardScreening(projectId, scope.root, receiptId, action.requestDigest, action.archiveOnly);
+                  reply(removed ? { ok: true, data: { status: action.archiveOnly ? 'screening-archived' : 'screening-discarded', receiptId } } :
+                    failure('REVISION_CONFLICT', '初选回执已变更、尚未明确结算、仍需作为续作凭证，或历史空间不足。'));
                 } finally { screeningBusy.delete(receiptKey); }
                 return;
               }
@@ -3586,6 +3586,9 @@ export async function startDesktopAutomation(options: {
                 return;
               }
               if (action.kind === 'batch-screening-recall') { reply(failure('NOT_FOUND', '没有该初选回执。')); return; }
+              if (await rehearsalDrafts.isDiscardedScreening(projectId, scope.root, receiptId)) {
+                reply(failure('REVISION_CONFLICT', '该历史初选编号已明确清理，不得重新执行。')); return;
+              }
               const proof = gridProofs.get(action.setId);
               if (!proof || !sameProductionSession(proof.session, command.session) || proof.root !== scope.root || proof.revision !== expectedRevision) {
                 reply(failure('REVISION_CONFLICT', '需要当前已登记网格的初选依据。')); return;
