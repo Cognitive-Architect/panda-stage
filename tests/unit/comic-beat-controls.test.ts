@@ -434,6 +434,15 @@ it('tries exactly the native authored impact offset without changing any picture
     effectCues: [{ ...shot.effectCues![0], lastDriverMs: 180 }] }] });
   expect(() => rehearseComicPerfCue(tooEarly, shot.id, ComicPerfCueSchema.parse({ soundTrial: { cueId, clipId, mode: 'early-three', takeId: null } }))).toThrow(/前奏/u);
 
+  const beatOutside = ProjectSchema.parse({ ...project, shots: [{ ...shot,
+    timelineMarkers: [{ id: marker, name: '撞击', timeMs: 50 }],
+    effectCues: [{ ...shot.effectCues![0], lastDriverMs: 50 }] }] });
+  const outside = (mode: 'on-beat' | 'mute') => rehearseComicPerfCue(beatOutside, shot.id,
+    ComicPerfCueSchema.parse({ soundTrial: { cueId, clipId, mode, takeId: null } })).shots[0]!;
+  expect(() => outside('on-beat')).toThrow();
+  expect(outside('mute')).toEqual({ ...beatOutside.shots[0],
+    audioClips: [{ ...beatOutside.shots[0]!.audioClips[0], muted: true }, beatOutside.shots[0]!.audioClips[1]] });
+
   editorProjectStore.open('sound-trial.pandastage', project);
   const before = editorProjectStore.getSnapshot()!, host = document.createElement('div'); document.body.append(host);
   const root = createRoot(host), sessionId = randomUUID();

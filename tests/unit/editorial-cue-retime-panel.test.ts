@@ -79,6 +79,27 @@ it('pins a second occurrence sound while preserving source and follows exact off
   const trimmed=ProjectSchema.parse({...bound.project,editorialSequences:bound.project.editorialSequences!.map(sequence=>({...sequence,
     occurrences:sequence.occurrences.map(row=>row.id===input.occurrenceId?{...row,sourceInMs:400}:row)}))});
   expect(()=>planOccurrenceSound(trimmed,input)).toThrow(/范围|区间|对位/u);
+  // The source clip is legal inside the crop; only the three-frame lead-in
+  // crosses its left edge. Independent on-beat and mute remain valid.
+  expect(planOccurrenceSound(trimmed,{...input,mode:'on-beat'}).clip).toMatchObject({startMs:450,endMs:600});
+  expect(planOccurrenceSound(trimmed,{...input,mode:'mute'}).clip).toMatchObject({startMs:450,endMs:600,muted:true});
+  editorProjectStore.open('/trimmed-episode-fixture',trimmed);
+  try {
+    const snapshot=editorProjectStore.getSnapshot()!, sessionId=crypto.randomUUID();
+    const session={sessionId,projectId:trimmed.id,instanceId:editorProjectStore.getProjectInstanceId()!};
+    const run=(action:Record<string,unknown>)=>executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId,requestId:crypto.randomUUID(),appVersion:'test',deadlineMs:Date.now()+5000,command:{name:'rehearsal',session,action}}),
+      ()=>true,soundId);
+    const result=run({kind:'occurrence-sound-start',expectedRevision:snapshot.revision,input:{
+      sequenceId,occurrenceId:input.occurrenceId,cueId:input.cueId,clipId,takeId:null,sourceSha256,sourceAssetId:soundId}});
+    expect(result).toMatchObject({ok:true,data:{status:'occurrence-sound-ready',
+      choices:[{mode:'on-beat'},{mode:'mute'}],unavailable:[{mode:'early-three',reason:expect.any(String)}]}});
+    if(!result.ok) throw Error(result.message);
+    expect(run({kind:'occurrence-sound-find',sequenceId,occurrenceId:input.occurrenceId,expectedRevision:snapshot.revision}))
+      .toMatchObject({ok:true,data:{unavailable:[{mode:'early-three',reason:expect.any(String)}]}});
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(run({kind:'release',setId:result.data.setId})).toMatchObject({ok:true});
+  } finally { editorProjectStore.clear(); }
   const reopened=ProjectSchema.parse(JSON.parse(JSON.stringify(adopted.project)));
   const moved=planEditorialCueRetime(reopened,{sequenceId,occurrenceId:input.occurrenceId,cueId:input.cueId,deltaFrames:2});
   const later=editorialClock(moved.project).spans[1]!.shot;

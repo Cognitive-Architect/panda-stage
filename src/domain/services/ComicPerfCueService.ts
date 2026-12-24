@@ -198,13 +198,13 @@ export function alignComicSound(project: Project, shot: Shot,
   input: Pick<NonNullable<ComicPerfCue['soundTrial']>, 'cueId' | 'clipId' | 'mode'>,
   window?: { startMs: number; endMs: number }): Project {
   const { cue, clip, inside } = validateComicSound(project, shot, input, window);
+  if (input.mode === 'mute') return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
+    ...row, audioClips: row.audioClips.map(item => item.id === clip.id ? { ...item, muted: true } : item),
+  }) });
   const aligned = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, clip.id, {
     cueOffsetMs: input.mode === 'early-three' ? -frameTimeMs(3, project.fps) : 0,
   });
   if (!aligned.ok) throw Error(aligned.reason || '不能对齐片内响点。');
-  if (input.mode === 'mute') return ProjectSchema.parse({ ...project, shots: project.shots.map(row => row.id !== shot.id ? row : {
-    ...row, audioClips: row.audioClips.map(item => item.id === clip.id ? { ...item, muted: true } : item),
-  }) });
   const shifted = aligned.project.shots.find(row => row.id === shot.id)?.audioClips.find(row => row.id === clip.id);
   if (!shifted || !inside(shifted)) throw Error('对位后的音效超出当前出场。');
   return aligned.project;

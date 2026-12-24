@@ -6,6 +6,7 @@ import { Button } from '../../ui';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
 type Choice = { takeId: string; mode: 'early-three' | 'on-beat' | 'mute' | 'detach'; startMs: number; endMs: number };
+type Unavailable = { mode: Choice['mode']; reason: string };
 const labels = { 'early-three': '提前三帧', 'on-beat': '正拍', mute: '指定音效静音', detach: '解除跟随，保持位置' };
 
 export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled }: {
@@ -15,7 +16,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
   const [pending, setPending] = useState(false);
   const [unsettled, setUnsettled] = useState(false);
   const [notice, setNotice] = useState('');
-  const [group, setGroup] = useState<{ session: Command['session']; setId: string; revision: number; assetId: string; choices: Choice[]; accepted?: { takeId: string; revision: number } }>();
+  const [group, setGroup] = useState<{ session: Command['session']; setId: string; revision: number; assetId: string; choices: Choice[]; unavailable: Unavailable[]; accepted?: { takeId: string; revision: number } }>();
   const [viewed, setViewed] = useState<string[]>([]);
   const options = (span.shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(id => {
     const clip = span.shot.audioClips.find(row => row.id === id && row.role === 'sfx');
@@ -53,7 +54,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
     }
     if (reply.status !== 'occurrence-sound-found') throw Error('无法核对已有试听。');
     setGroup({ session, setId: String(reply.setId), revision: Number(reply.revision), assetId: String(reply.assetId),
-      choices: reply.choices as Choice[], accepted: reply.accepted as { takeId: string; revision: number } | undefined });
+      choices: reply.choices as Choice[], unavailable: (reply.unavailable as Unavailable[] | undefined) ?? [], accepted: reply.accepted as { takeId: string; revision: number } | undefined });
     setViewed(unsettled ? [] : reply.viewed as string[]);
     setUnsettled(false);
     select(String(reply.cueId) + ':' + String(reply.clipId));
@@ -69,7 +70,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
         sourceSha256: option.asset.sha256!, sourceAssetId: option.asset.id, ...(detach && { detach: true }) } });
     if (reply.status !== 'occurrence-sound-ready') throw Error('无法建立出场试听。');
     setGroup({ session, setId: String(reply.setId), revision: snapshot.revision, assetId: option.asset.id,
-      choices: reply.choices as Choice[] }); setViewed([]);
+      choices: reply.choices as Choice[], unavailable: (reply.unavailable as Unavailable[] | undefined) ?? [] }); setViewed([]);
   });
   return <details>
     <summary>仅此出场 · 指定音效响点</summary>
@@ -88,6 +89,7 @@ export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled 
       {group.accepted && <p role="status">已采纳响点；{span.occurrence?.takeId === group.accepted.takeId
         ? '当前出场仍引用该演法。' : '当前出场引用已变化，原采纳记录只供核对。'}</p>}
       {unsettled && <p role="status">采纳结果尚未确认，请找回原试听核对。</p>}
+      {!group.accepted && group.unavailable.map(row => <p key={row.mode}>{labels[row.mode]}暂不可用：{row.reason}</p>)}
       {group.choices.map(choice => <div key={choice.takeId}>
         <span>{labels[choice.mode]} · {choice.startMs}–{choice.endMs} ms</span>
         <Button disabled={disabled || pending || unsettled || group.revision !== snapshot.revision}

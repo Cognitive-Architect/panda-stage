@@ -128,7 +128,7 @@ type Set = {
   liveComicCue?: true;
   soundTrial?: true;
   soundTrialPreview?: number;
-  occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
+  occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; unavailable: { mode: OccurrenceSoundInput['mode']; reason: string }[]; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
   comicChoiceHistory?: ComicChoiceHistory;
   comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
   comicChoiceHistoryUnavailable?: true;
@@ -928,7 +928,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const currentTakeId = editor.current.project.editorialSequences?.find(sequence => sequence.id === proposal.sequenceId)
         ?.occurrences.find(occurrence => occurrence.id === proposal.occurrenceId)?.takeId;
       return result({ status: 'occurrence-sound-found', setId: row.id, revision: row.revision, assetId: proposal.sourceAssetId,
-        cueId: proposal.cueId, clipId: proposal.clipId, viewed: [...proposal.viewed],
+        cueId: proposal.cueId, clipId: proposal.clipId, viewed: [...proposal.viewed], unavailable: proposal.unavailable,
         choices: [...proposal.choices].map(([takeId, choice]) => ({ takeId, mode: choice.mode, startMs: choice.plan.clip.startMs, endMs: choice.plan.clip.endMs })),
         ...(proposal.accepted && { accepted: proposal.accepted, currentPinMatches: currentTakeId === proposal.accepted.takeId }) });
     }
@@ -941,17 +941,23 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return { ok: false, code: 'INVALID_REQUEST', message: '此出场已有试听或采纳结果，请先找回核对或释放，不重复建立。' };
       const choices = new Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>();
       const modes: OccurrenceSoundInput['mode'][] = input.detach ? ['detach'] : ['early-three', 'on-beat', 'mute'];
+      const unavailable: NonNullable<Set['occurrenceSound']>['unavailable'] = [];
       for (const mode of modes) {
-        const plan = planOccurrenceSound(editor.current.project, { ...input, mode });
-        if (plan.sourceAssetId !== input.sourceAssetId) throw Error('音效原件编号已变化。');
-        choices.set(plan.takeId, { mode, plan });
+        try {
+          const plan = planOccurrenceSound(editor.current.project, { ...input, mode });
+          if (plan.sourceAssetId !== input.sourceAssetId) throw Error('音效原件编号已变化。');
+          choices.set(plan.takeId, { mode, plan });
+        } catch (error) {
+          unavailable.push({ mode, reason: (error instanceof Error ? error.message : '当前响点方案不可用。').slice(0, 300) });
+        }
       }
+      if (!choices.size) throw Error(unavailable.map(row => row.reason).filter((reason, index, rows) => rows.indexOf(reason) === index).join('；'));
       const set: Set = { id: crypto.randomUUID(), goal: '限定出场响点', shotIds: [choices.values().next().value!.plan.shotId],
         base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
-        soundTrial: true, occurrenceSound: { sourceAssetId: input.sourceAssetId, sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, cueId: input.cueId, clipId: input.clipId, choices, viewed: new globalThis.Set() } };
+        soundTrial: true, occurrenceSound: { sourceAssetId: input.sourceAssetId, sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, cueId: input.cueId, clipId: input.clipId, choices, unavailable, viewed: new globalThis.Set() } };
       if (totalUse() + use(set) > CHANGE_BUDGET) return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足。' };
       sets.set(set.id, set);
-      return result({ status: 'occurrence-sound-ready', setId: set.id, revision: set.revision,
+      return result({ status: 'occurrence-sound-ready', setId: set.id, revision: set.revision, unavailable,
         choices: [...choices].map(([takeId, row]) => ({ takeId, mode: row.mode, startMs: row.plan.clip.startMs, endMs: row.plan.clip.endMs })) });
     }
     if (action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') {
