@@ -193,6 +193,20 @@ it('reopens only the proved outcomes and resumes a pending independent unit with
         { id: 'unrelated-title', state: 'unknown', conflict: 'target-changed' },
       ],
     } });
+    const unknownStatus = await wire.run('production.status', prior);
+    const journalBeforeViews = await createProductionRecoveryStore(dir).read(operationId);
+    expect(await wire.run('production.status', { ...prior, receiptMode: 'standard' })).toEqual(unknownStatus);
+    expect(await wire.run('production.status', { ...prior, receiptMode: 'detailed' })).toMatchObject({ data: {
+      ...unknownStatus.data, receiptMode: 'detailed', evidenceSummary: { unknownUnitCount: 3, eligibleUnitCount: 2 },
+    } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      expect(await wire.run('production.status', { ...prior, receiptMode })).toMatchObject({ data: {
+        receiptMode, operationId, status: 'unknown', durable: true, eligible: ['independent', 'second-title'],
+        units: unknownStatus.data.units, nextAction: { name: 'production.status', ...prior, receiptMode: 'standard' },
+      } });
+    }
+    expect(await createProductionRecoveryStore(dir).read(operationId)).toEqual(journalBeforeViews);
+    expect(sent).toHaveLength(2);
     await expect(wire.run('production.submit', { ...payload, ...prior, durable: undefined }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     await expect(wire.run('production.resume', { ...prior, expectedRevision: 99 }))
@@ -1066,8 +1080,28 @@ it.each(['recovery', 'result-chunks'] as const)('reopens the exact native movie 
     wire.close(); editorProjectStore.clear();
     editorProjectStore.open(doc.projectRoot, (await projects.openReadOnly(doc.projectRoot)).project);
     wire = await openRecoveryWire(dir, original.id, { exportJobs: makeJobs() });
-    expect((await wire.run('production.reconcile', identity())).data).toMatchObject({ status: 'completed', eligible: [],
+    const restarted = await wire.run('production.reconcile', identity());
+    expect(restarted.data).toMatchObject({ status: 'completed', eligible: [],
       units: [{ id: 'movie', state: 'verified', exportEvidence: 'verified-file', output: { kind: 'export', jobId: durable.units[0]!.original!.jobId } }] });
+    const storedBeforeViews = await createProductionRecoveryStore(dir).read(operationId);
+    expect(await wire.run('production.status', identity())).toEqual(restarted);
+    expect(await wire.run('production.status', { ...identity(), receiptMode: 'standard' })).toEqual(restarted);
+    expect(await wire.run('production.status', { ...identity(), receiptMode: 'detailed' })).toMatchObject({ data: {
+      ...restarted.data, receiptMode: 'detailed', evidenceSummary: { verifiedUnitCount: 1, unknownUnitCount: 0 },
+    } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      const compact = await wire.run('production.status', { ...identity(), receiptMode });
+      expect(compact).toMatchObject({ data: { receiptMode, operationId, status: 'completed', durable: true,
+        eligible: [], conditional: [], units: [{ id: 'movie', state: 'verified', exportEvidence: 'verified-file',
+          original: { jobId: durable.units[0]!.original!.jobId }, output: { kind: 'export', jobId: durable.units[0]!.original!.jobId, pathWithheld: true } }],
+        nextAction: { name: 'production.status', ...identity(), receiptMode: 'standard' },
+      } });
+      expect(JSON.stringify(compact)).not.toContain(dir);
+      expect(compact.data.units[0].output).not.toHaveProperty('outputPath');
+    }
+    expect(await createProductionRecoveryStore(dir).read(operationId)).toEqual(storedBeforeViews);
+    expect(await readFile(outputPath)).toEqual(bytes);
+    expect(started).toHaveBeenCalledTimes(1);
     // Cancellation after the late proof is a terminal plan choice, not a
     // deletion or permission to repeat the native movie.
     expect((await wire.run('production.cancel', identity())).data).toMatchObject({ status: 'cancelled', eligible: [] });

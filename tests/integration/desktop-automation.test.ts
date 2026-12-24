@@ -405,6 +405,14 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...uncertain, expectedRevision: revision });
     const lost = await run('production.reconcile', uncertain);
     expect(lost).toMatchObject({ ok: true, data: { status: 'unknown', recoveryTarget: { kind: 'export', destination: out } } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      const compact = await run('production.status', { ...uncertain, receiptMode });
+      expect(compact).toMatchObject({ data: { receiptMode, operationId: uncertain.operationId, status: 'unknown',
+        recoveryTarget: { kind: 'export', jobId: lost.data.recoveryTarget.jobId, revision: lost.data.recoveryTarget.revision },
+        result: { ok: false, outcomeUnknown: true }, steps: [{ id: 'deliver', status: 'unknown' }] } });
+      expect(compact.data.recoveryTarget).not.toHaveProperty('destination');
+      expect(JSON.stringify(compact)).not.toContain(dir);
+    }
     const comparisonRequest = { ...uncertain, view: 'feedback', compare: {
       operationId: args.operationId,
       earlierNotes: { manualMs: 5000, waiting: [{ startMs: 100, endMs: 800 }, { startMs: 300, endMs: 1200 }] },
@@ -556,6 +564,20 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     expect(safeView).toMatchObject({ data: { status: 'failed', evidenceChecks: { operationResult: 'failed' },
       issues: [{ unitId: 'deliver', status: 'failed', observedWithheld: true }] } });
     expect(JSON.stringify(safeView)).not.toContain('private');
+    const failedStatus = await run('production.status', failure);
+    expect(await run('production.status', { ...failure, receiptMode: 'standard' })).toEqual(failedStatus);
+    expect(await run('production.status', { ...failure, receiptMode: 'detailed' })).toMatchObject({ data: {
+      ...failedStatus.data, receiptMode: 'detailed', evidenceSummary: { unitCount: 1, succeededUnitCount: 0 },
+    } });
+    for (const receiptMode of ['brief', 'diagnostic']) {
+      const compact = await run('production.status', { ...failure, receiptMode });
+      expect(compact).toMatchObject({ data: { receiptMode, operationId: failure.operationId, session,
+        status: 'failed', steps: [{ id: 'deliver', status: 'failed', messageWithheld: true }], nextAction: {
+          name: 'production.status', ...failure, receiptMode: 'standard',
+        } } });
+      expect(JSON.stringify(compact)).not.toContain('private');
+      expect(JSON.stringify(compact)).not.toContain(dir);
+    }
     expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(3);
   } finally {
     close();

@@ -2,7 +2,7 @@ import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognit
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
-import { projectReceiptView } from '../../shared/receipt-mode';
+import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
 import { createFeedbackPublication, type ControlledFeedbackBoard } from './desktop-production-feedback-publication';
 import { isDeepStrictEqual } from 'node:util';
@@ -620,6 +620,112 @@ export async function startDesktopAutomation(options: {
         ...('jobId' in job.write ? { jobId: job.write.jobId, destination: job.write.destination } : { requestId: job.write.requestId, ...('source' in job.write ? { source: job.write.source } : {}), projectRoot: job.write.projectRoot }),
         nextStep: 'Use production.reconcile on this operation. If the original proof is gone, inspect the saved Project or output before replanning; do not replay the write.',
       } } : {}) } };
+  }
+
+
+  // A raw status receipt can contain caller paths, authored text and native
+  // error messages. Compact/diagnostic views select recorded facts rather
+  // than attempting to scrub arbitrary strings out of an opaque result.
+  const resultFacts = z.object({
+    command: z.enum(['batch', 'script.apply']).optional(), revision: z.number().int().nonnegative().optional(),
+    changed: z.boolean().optional(), dirty: z.boolean().optional(), hasIssues: z.boolean().optional(),
+    firstShotId: z.uuid().optional(), createdShotIds: z.array(z.uuid()).optional(),
+    references: z.record(z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u), z.uuid()).optional(),
+    applicableBlockCount: z.number().int().nonnegative().optional(), scheduledDialogueCount: z.number().int().nonnegative().optional(),
+    unreadyDialogueCount: z.number().int().nonnegative().optional(), readyPerformanceCount: z.number().int().nonnegative().optional(),
+    issuePerformanceCount: z.number().int().nonnegative().optional(), skippedPerformanceCount: z.number().int().nonnegative().optional(),
+    update: z.object({ hasIssues: z.boolean() }).optional(),
+    steps: z.array(z.object({
+      command: z.string().regex(/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/u),
+      shotId: z.uuid().optional(), layerId: z.uuid().optional(), characterId: z.uuid().optional(), assetId: z.uuid().optional(),
+      dialogueId: z.uuid().optional(), presetId: z.uuid().optional(), recipeId: z.uuid().optional(), boneId: z.uuid().optional(),
+      animationId: z.uuid().optional(), partId: z.uuid().optional(), skinId: z.uuid().optional(), actionId: z.uuid().optional(),
+      expressionId: z.uuid().nullable().optional(), expressionIds: z.array(z.uuid()).optional(),
+      partIds: z.array(z.uuid()).optional(), eventIds: z.array(z.uuid()).optional(), eventId: z.uuid().optional(),
+      poseId: z.uuid().optional(), deleted: z.boolean().optional(),
+      occurrenceId: z.uuid().optional(), takeId: z.uuid().optional(), anchorLayerId: z.uuid().optional(),
+      removedBoneIds: z.array(z.uuid()).optional(), createdAudioClipIds: z.array(z.uuid()).optional(),
+      isolateFrame: z.boolean().optional(), preview: z.boolean().optional(), requestedKeyCount: z.number().int().nonnegative().optional(),
+      frame: z.number().int().nonnegative().optional(), fromTimeMs: z.number().nonnegative().optional(),
+      timeDomain: z.literal('shot-local').optional().catch(undefined),
+      action: z.enum(['upsert', 'delete', 'copy', 'move', 'hold', 'easing', 'place-points', 'retime-position-range',
+        'compose-position', 'author-pop-shake', 'revise-second-shake', 'replace-authored', 'upsert-many']).optional().catch(undefined),
+      kind: z.enum(['image', 'audio', 'animation']).optional().catch(undefined),
+      usage: z.enum(['uncategorized', 'background', 'character', 'prop', 'effect', 'dialogue', 'bgm', 'sfx']).optional().catch(undefined),
+      scope: z.enum(['definition', 'instance']).optional().catch(undefined),
+      edit: z.enum(['rename', 'delete', 'expression.add', 'expression.rename', 'expression.source', 'expression.default',
+        'expression.remove', 'mouth.source', 'mouth.poses', 'face.placement', 'body.source', 'body.placement', 'head.set',
+        'head.intensity', 'default.transform', 'action.save', 'action.remove', 'talking', 'subtitle.preference',
+        'part.add', 'part.source', 'part.remove', 'part.adjust', 'face.binding', 'head.binding', 'skin.create', 'skin.delete',
+        'part.edit', 'replace', 'restore', 'adjustment', 'appearance', 'attachment-key']).optional().catch(undefined),
+      startMs: z.number().nonnegative().optional(), endMs: z.number().nonnegative().optional(), timeMs: z.number().nonnegative().optional(),
+    })).optional(),
+  });
+
+  function viewProductionStatus(operationId: string, job: ProductionReceipt, mode: ReceiptMode | undefined): DesktopAutomationResult {
+    const standard = describeProduction(operationId, job);
+    if (!standard.ok || !mode || mode === 'standard') return standard;
+    const { data } = standard;
+    const steps = job.steps ?? [];
+    const readOriginal = { name: 'production.status', operationId, session: job.session, generation: job.generation, receiptMode: 'standard' };
+    const evidenceSummary = () => ({
+      unitCount: steps.length, succeededUnitCount: steps.filter(step => step.status === 'succeeded').length,
+      recordedUnitDetails: steps.reduce((count, step) => count + (job.unitDetails?.get(step.id)?.length ?? 0), 0),
+      verifiedMediaCount: [...job.unitDetails?.values() ?? []].flat().filter(row => row.kind === 'media-export' && row.verification === 'formal-media-probe').length,
+    });
+    const compact = () => {
+      const original = job.result;
+      const safeResult = original?.ok
+        ? { ok: true, data: Object.fromEntries(Object.entries(resultFacts.shape).flatMap(([key, schema]) => {
+          const parsed = schema.safeParse(original.data[key]);
+          return parsed.success && parsed.data !== undefined ? [[key, parsed.data]] : [];
+        })), detailsAtOriginalReceipt: true }
+        : original ? { ok: false, code: original.code, outcomeUnknown: original.outcomeUnknown,
+          messageWithheld: true, ...(original.partial && { partialKind: original.partial.kind }) } : undefined;
+      const recovery = data.status === 'unknown' ? job.write : undefined;
+      return {
+        operationId, session: job.session, baseRevision: job.revision, status: data.status,
+        ...(job.generation && { generation: job.generation }),
+        ...(job.steps && { steps: steps.map(({ message, ...step }) => ({ ...step, ...(message !== undefined && { messageWithheld: true }) })) }),
+        ...(safeResult && { result: safeResult }),
+        ...(job.recovery && { durable: true, recoveryUnits: data.recoveryUnits }),
+        ...(recovery && { recoveryTarget: {
+          kind: recovery.kind, revision: recovery.revision, unitId: recovery.unit?.id,
+          ...('jobId' in recovery ? { jobId: recovery.jobId } : { requestId: recovery.requestId }),
+          nextStep: 'Use production.reconcile on this operation. Do not replay an unknown write.',
+        } }),
+        nextAction: readOriginal,
+      };
+    };
+    return { ok: true, data: projectReceiptView(data, mode, {
+      brief: compact, diagnosticData: compact, evidenceSummary,
+      evidenceChecks: () => ({
+        operationResult: job.result ? data.status : 'not-settled',
+        unitDetails: job.unitDetails ? 'recorded' : 'not-recorded',
+        recoveryTarget: data.status === 'unknown' ? job.write ? 'recorded' : 'unavailable' : 'not-needed',
+        ownerQuality: 'not-recorded',
+      }),
+    }) };
+  }
+
+  function viewRestartStatus(data: Awaited<ReturnType<typeof inspectProductionRestart>>['data'],
+    session: ProductionReceipt['session'], mode: ReceiptMode | undefined) {
+    const evidenceSummary = () => ({
+      unitCount: data.units.length, verifiedUnitCount: data.units.filter(unit => unit.state === 'verified').length,
+      unknownUnitCount: data.units.filter(unit => unit.state === 'unknown').length,
+      eligibleUnitCount: data.eligible.length,
+    });
+    const compact = () => ({
+      ...data, units: data.units.map(({ output, ...unit }) => ({
+        ...unit, ...(output && { output: { kind: output.kind, jobId: output.jobId, pathWithheld: true } }),
+      })),
+      nextAction: { name: 'production.status', session, operationId: data.operationId, receiptMode: 'standard' },
+    });
+    return projectReceiptView(data, mode, {
+      brief: compact, diagnosticData: compact, evidenceSummary,
+      evidenceChecks: () => ({ checkpoint: 'read', units: data.units.map(({ id, state, exportEvidence }) =>
+        ({ id, state, ...(exportEvidence && { exportEvidence }) })), ownerQuality: 'not-recorded' }),
+    });
   }
 
   function runProduction(target: BrowserWindow, operationId: string, command: ScriptApplyCommand | DirectBatchCommand, job: ProductionReceipt, onComplete: (result: DesktopAutomationResult) => void,
@@ -1702,8 +1808,8 @@ export async function startDesktopAutomation(options: {
         return;
       }
       if (command.name === 'production.status' && command.receiptMode &&
-          (command.view !== 'feedback' || command.unit || command.compare)) {
-        reply(failure('INVALID_REQUEST', 'Receipt mode applies to the production feedback summary; request detail or comparison separately.'));
+          (command.unit || command.compare)) {
+        reply(failure('INVALID_REQUEST', 'Receipt mode applies to the production status or feedback summary; request unit detail or comparison separately.'));
         return;
       }
       if (command.name === 'production.resume' || command.name === 'production.submit' || command.name === 'edit.submit' ||
@@ -1777,7 +1883,8 @@ export async function startDesktopAutomation(options: {
                 if (command.name === 'production.status' || command.name === 'production.reconcile') {
                   if (command.name === 'production.status' && (command.unit || command.view)) {
                     reply(failure('INVALID_REQUEST', 'Read the durable operation summary after reopening.'));
-                  } else reply({ ok: true, data: evidence!.data });
+                  } else reply({ ok: true, data: command.name === 'production.status'
+                    ? viewRestartStatus(evidence!.data, command.session, command.receiptMode) : evidence!.data });
                   return;
                 }
                 if (command.name === 'production.cancel') {
@@ -2045,7 +2152,9 @@ export async function startDesktopAutomation(options: {
               items: rows.slice(offset, offset + limit) } });
             return;
           }
-          reply(prior ? describeProduction(command.operationId, prior)
+          reply(prior ? command.name === 'production.status'
+            ? viewProductionStatus(command.operationId, prior, command.receiptMode)
+            : describeProduction(command.operationId, prior)
             : failure('NOT_FOUND', 'Production receipt not found in this desktop session.'));
           return;
         }
