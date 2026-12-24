@@ -23,7 +23,7 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { equivalentDeliveryRanges, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { equivalentDeliveryAudioFrames, equivalentDeliveryRanges, hasSimpleDeliverySound, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
 import { buildProject } from '../unit/domain/testProject';
 import { DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
 import { QueueReceiptSchema } from '../../src/shared/export-queue';
@@ -449,8 +449,8 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
   const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
     ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
   const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
-  const oldId = randomUUID(), newId = randomUUID(), audioId = randomUUID();
-  const wav = path.join(folder, 'audio.wav'), audioMaster = path.join(folder, 'same-audio.m4a'), otherAudio = path.join(folder, 'other-audio.m4a');
+  const oldId = randomUUID(), newId = randomUUID(), audioId = randomUUID(), unknownId = randomUUID(), shortId = randomUUID();
+  const wav = path.join(folder, 'audio.wav'), audioMaster = path.join(folder, 'same-audio.m4a'), otherAudio = path.join(folder, 'other-audio.m4a'), shortAudio = path.join(folder, 'short-audio.m4a');
   const start: ExportService['startFormalExport'] = ({ candidate }, assertOutputTargetUnchanged) => {
     const jobId = randomUUID();
     return { jobId, completion: (async () => {
@@ -459,7 +459,7 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
       const outputPath = candidate.outputIntent.targetPath;
       await assertOutputTargetUnchanged();
       await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=2',
-        '-i', outputPath.endsWith('changed-audio.mp4') ? otherAudio : audioMaster, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
+        '-i', outputPath.endsWith('changed-audio.mp4') ? otherAudio : outputPath.endsWith('short-audio.mp4') ? shortAudio : audioMaster, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
         '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-t', '2', outputPath]);
       const probe = await adapter.probeVideo(outputPath);
       if (probe.frameCount === null) throw Error('Fixture did not produce a probeable frame count');
@@ -492,23 +492,32 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
     for (const [file, filters] of [[audioMaster, []], [otherAudio, ['-af', 'volume=0.5']]] as const) {
       await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, ...filters, '-c:a', 'aac', '-t', '2', file]);
     }
+    await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, '-c:a', 'aac', '-t', '1', shortAudio]);
     const service = new ProjectService();
     const created = await service.create(root, { name: '局部复查' });
     const seed = new ShotService().create(created.project, { name: '重复镜头', durationMs: 1000 });
     const shot = seed.shots.at(-1)!, sequenceId = randomUUID(), first = randomUUID(), repeat = randomUUID();
-    const project = ProjectSchema.parse({ ...seed, shots: [shot], activeEditorialSequenceId: sequenceId,
-      editorialSequences: [{ id: sequenceId, name: '两次出镜', occurrences: [
+    const assetId = randomUUID(), clipId = randomUUID(), relativePath = 'assets/review.wav';
+    await mkdir(path.dirname(path.join(root, relativePath)), { recursive: true });
+    await writeFile(path.join(root, relativePath), diagnostic);
+    const project = ProjectSchema.parse({ ...seed, shots: [shot], assets: [{ id: assetId, kind: 'audio', name: '验收录音', relativePath, mimeType: 'audio/wav', durationMs: 3000,
+      sha256: createHash('sha256').update(diagnostic).digest('hex') }], activeEditorialSequenceId: sequenceId,
+      editorialSequences: [{ id: sequenceId, name: '两次出镜', audioMix: { clips: [{ id: clipId, assetId, name: '验收录音', bus: 'effects', startMs: 0, endMs: 2000, offsetMs: 0, gain: 1 }] }, occurrences: [
         { id: first, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
         { id: repeat, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
       ] }] });
     const saved = await service.save(root, project, 1);
     await queue.open();
     let edited = saved;
-    for (const [jobId, name] of [[oldId, 'old.mp4'], [newId, 'new.mp4'], [audioId, 'changed-audio.mp4']] as const) {
+    for (const [jobId, name] of [[oldId, 'old.mp4'], [newId, 'new.mp4'], [audioId, 'changed-audio.mp4'], [shortId, 'short-audio.mp4'], [unknownId, 'unknown-audio.mp4']] as const) {
       if (jobId === newId) edited = await service.save(root, ProjectSchema.parse({ ...saved.project, shots: [{ ...saved.project.shots[0]!,
         camera: { mode: 'manual', keys: [{ timeMs: 417, centerX: 300, centerY: 300, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }] } }] }), 2);
+      if (jobId === audioId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips.map(clip => ({ ...clip, gain: 0.5 })) } })) }), 3);
+      if (jobId === shortId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips.map(clip => ({ ...clip, gain: 1, endMs: 1000 })) } })) }), 4);
+      if (jobId === unknownId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: undefined })) }), 5);
       const version = jobId === oldId ? saved : edited;
-      await queue.submit(root, { project: version.project, revision: jobId === oldId ? 1 : 2, dirty: false, openInstanceId: 1 }, {
+      const revision = jobId === oldId ? 1 : jobId === newId ? 2 : jobId === audioId ? 3 : jobId === shortId ? 4 : 5;
+      await queue.submit(root, { project: version.project, revision, dirty: false, openInstanceId: 1 }, {
         jobId, outputPath: path.join(folder, name), target: { format: 'mp4', scope: { kind: 'sequence', sequenceId } },
       });
       await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
@@ -531,11 +540,16 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
       inheritReviewFromJobId: oldId, expectedReviewRangeVersion: 0 }));
     expect(result).toMatchObject({ reviewInheritance: { status: 'partial-inherited', affected: [{ occurrenceId: first, index: 0 }] },
       reviewRangeCoverage: { wholeFilm: 'not-certified', recordVersion: 1,
-        occurrences: [{ occurrenceId: first, unchecked: { picture: [{ startFrame: 9, endFrame: 12 }], subtitles: [{ startFrame: 9, endFrame: 12 }] } },
-          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], cuts: [] } }] } });
-    expect(await queue.provenance({ kind: 'provenance', jobId: audioId, timeMs: 0, inheritReviewFromJobId: oldId,
-      expectedReviewRangeVersion: 0 })).toMatchObject({ reviewInheritance: { status: 'not-equivalent' },
-      reviewRangeCoverage: { recordVersion: 0, rangeTotal: 0 } });
+        occurrences: [{ occurrenceId: first, unchecked: { picture: [{ startFrame: 9, endFrame: 12 }], subtitles: [{ startFrame: 9, endFrame: 12 }], cuts: [{ startFrame: 9, endFrame: 12 }], sound: [] } },
+          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], cuts: [], sound: [] } }] } });
+    for (const jobId of [audioId, shortId, unknownId]) {
+      expect(await queue.provenance({ kind: 'provenance', jobId, timeMs: 0, inheritReviewFromJobId: oldId,
+        expectedReviewRangeVersion: 0 }), jobId).toMatchObject({ reviewInheritance: { status: 'partial-inherited' },
+        reviewRangeCoverage: { wholeFilm: 'not-certified', recordVersion: 1, occurrences: [
+          { occurrenceId: first, unchecked: { picture: [], subtitles: [], sound: [{ startFrame: 0, endFrame: 24 }], cuts: [{ startFrame: 0, endFrame: 24 }] } },
+          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], sound: [{ startFrame: 24, endFrame: 48 }], cuts: [{ startFrame: 24, endFrame: 48 }] } },
+        ] } });
+    }
   } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
 }, 40_000);
 
@@ -550,4 +564,19 @@ it('bounds fragmented inheritance with existing declarations and duplicate histo
     { ...row, startFrame: 5, endFrame: 7 }, { ...row, startFrame: 10, endFrame: 12 },
   ]);
   expect(existing).toEqual({ ...row, startFrame: 0, endFrame: 2 });
+});
+
+it('retains only fully equal PCM packets covering a frame and its neighbors', () => {
+  const before = { sampleRate: 48000, packets: Array.from({ length: 8 }, (_, i) => ({ pts: i * 2000, count: 2000, hash: 'same' })) };
+  const after = { ...before, packets: before.packets.map((row, i) => i === 3 ? { ...row, hash: 'changed' } : row) };
+  expect(equivalentDeliveryAudioFrames(before, after, 24, 8)).toEqual([true, true, false, false, false, true, true, true]);
+  expect(equivalentDeliveryAudioFrames(before, { ...after, packets: after.packets.slice(0, 7) }, 24, 8).slice(-2)).toEqual([false, false]);
+});
+
+it('refuses incomplete or complex authored audio mappings rather than extrapolating decoded sound', () => {
+  const clip = { startMs: 0, endMs: 2000, rate: 1, reverse: false, offsetMs: 0, origin: { kind: 'sequence' } };
+  const archive = { audioEvidence: 'stream-present', startMs: 0, endMs: 2000, sound: [clip] } as unknown as import('../../src/shared/delivery-provenance').DeliveryProvenanceArchive;
+  expect(hasSimpleDeliverySound(archive)).toBe(true);
+  for (const sound of [[], [clip, clip], [{ ...clip, rate: 2 }], [{ ...clip, origin: { kind: 'unknown' } }], [{ ...clip, gainEnvelope: [{ timeMs: 0, gain: 1 }] }], [{ ...clip, endMs: 1000 }]])
+    expect(hasSimpleDeliverySound({ ...archive, sound: sound as typeof archive.sound })).toBe(false);
 });

@@ -272,19 +272,72 @@ export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: Deliver
   return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
 }
 
+/** Ordinary frozen occurrence grid only. Content and take identity may differ,
+ * but a declaration must still refer to the same output and source clock. */
+export function equivalentDecodedDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive): boolean {
+  if ([...a.picture, ...b.picture].some(row => row.transitionMs > 0 || row.transition)) return false;
+  const grid = (archive: DeliveryProvenanceArchive) => [archive.projectId, archive.projectRoot,
+    archive.sequenceId, archive.startMs, archive.endMs, archive.fps, archive.picture.map(row =>
+      [row.occurrenceId, row.shotId, row.index, row.startMs, row.endMs, row.sourceInMs, row.sourceOutMs, row.rate, row.reverse])];
+  return JSON.stringify(grid(a)) === JSON.stringify(grid(b));
+}
+
+/** A decoded stream is attributable only for an ordinary, unambiguous source
+ * map covering the entire frozen interval. Unknown origins, overlaps, omitted
+ * intervals and complex transforms cannot certify a listening declaration. */
+export function hasSimpleDeliverySound(archive: DeliveryProvenanceArchive): boolean {
+  if (archive.audioEvidence !== 'stream-present' || !archive.sound.length) return false;
+  let cursor = archive.startMs;
+  for (const row of [...archive.sound].sort((a, b) => a.startMs - b.startMs)) {
+    if (row.origin.kind === 'unknown' || row.rate !== 1 || row.reverse || row.gainEnvelope?.length ||
+        row.startMs !== cursor || row.endMs <= cursor || row.endMs > archive.endMs ||
+        (row.sourceEndMs !== undefined && row.offsetMs + row.endMs - row.startMs > row.sourceEndMs)) return false;
+    cursor = row.endMs;
+  }
+  return cursor === archive.endMs;
+}
+
+type PcmProof = { sampleRate: number; packets: readonly { pts: number; count: number; hash: string }[] };
+
+/** Compare only complete, aligned native PCM packets that cover the frame and
+ * its immediate neighbors. A different packet partition does not prove equality. */
+export function equivalentDeliveryAudioFrames(before: PcmProof | null, after: PcmProof | null, fps: number, frames: number): boolean[] {
+  const result = Array<boolean>(frames).fill(false);
+  if (!before || !after || before.sampleRate !== after.sampleRate) return result;
+  const rate = before.sampleRate;
+  if (!Number.isSafeInteger(rate) || rate <= 0 || !Number.isSafeInteger(fps) || fps <= 0) return result;
+  const newPackets = new Map(after.packets.map(row => [row.pts, row]));
+  let cursor = 0;
+  for (let frame = 0; frame < frames; frame++) {
+    const start = Math.floor(Math.max(0, frame - 1) * rate / fps);
+    const end = Math.ceil(Math.min(frames, frame + 2) * rate / fps);
+    while (cursor < before.packets.length && before.packets[cursor]!.pts + before.packets[cursor]!.count <= start) cursor++;
+    let covered = start;
+    for (let index = cursor; index < before.packets.length && covered < end; index++) {
+      const packet = before.packets[index]!, other = newPackets.get(packet.pts);
+      if (packet.pts > covered || other?.count !== packet.count || other.hash !== packet.hash) break;
+      covered = packet.pts + packet.count;
+    }
+    result[frame] = covered >= end;
+  }
+  return result;
+}
+
 /** Retain only complete subintervals with equal decoded pixels and proof of
  * their immediate neighbor frames. The entire audio clock and samples must
  * already have been proven equal. The frozen occurrence grid is unchanged. */
 export function equivalentDeliveryRanges(declarations: readonly Range[], before: readonly string[], after: readonly string[],
-  stored: readonly Range[] = [], capacity = DELIVERY_REVIEW_RANGE_CAPACITY): Range[] | undefined {
+  stored: readonly Range[] = [], capacity = DELIVERY_REVIEW_RANGE_CAPACITY, soundFrames?: readonly boolean[], requiresSoundForCuts = false): Range[] | undefined {
   if (before.length !== after.length || stored.length > capacity) return undefined;
   const equal = (frame: number) => frame < 0 || frame >= before.length || before[frame] === after[frame];
-  const proven: Frames[] = [];
+  const proven: (Frames & { picture: boolean; sound: boolean })[] = [];
   for (let frame = 0; frame < before.length; frame++) {
-    if (!equal(frame - 1) || !equal(frame) || !equal(frame + 1)) continue;
+    const picture = equal(frame - 1) && equal(frame) && equal(frame + 1);
+    const sound = soundFrames === undefined ? picture : soundFrames[frame] === true;
+    if (!picture && !sound) continue;
     const last = proven.at(-1);
-    if (last?.endFrame === frame) last.endFrame++;
-    else proven.push({ startFrame: frame, endFrame: frame + 1 });
+    if (last?.endFrame === frame && last.picture === picture && last.sound === sound) last.endFrame++;
+    else proven.push({ startFrame: frame, endFrame: frame + 1, picture, sound });
   }
   const known = new Set(stored.map(row => JSON.stringify(row)));
   const seen = new Set<string>();
@@ -309,7 +362,10 @@ export function equivalentDeliveryRanges(declarations: readonly Range[], before:
       if (interval.startFrame >= declaration.endFrame) break;
       if (--remainingIntersections < 0) return undefined;
       const row = { ...declaration, startFrame: Math.max(declaration.startFrame, interval.startFrame),
-        endFrame: Math.min(declaration.endFrame, interval.endFrame) };
+        endFrame: Math.min(declaration.endFrame, interval.endFrame),
+        pictureViewed: declaration.pictureViewed && interval.picture, subtitlesChecked: declaration.subtitlesChecked && interval.picture,
+        cutsChecked: declaration.cutsChecked && interval.picture && (!requiresSoundForCuts || interval.sound), soundListened: declaration.soundListened && interval.sound };
+      if (!row.pictureViewed && !row.subtitlesChecked && !row.cutsChecked && !row.soundListened) continue;
       const fragment = JSON.stringify(row);
       if (known.has(fragment)) continue;
       if (stored.length + result.length >= capacity) return undefined;
