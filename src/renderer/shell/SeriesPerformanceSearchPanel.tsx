@@ -108,13 +108,16 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
       }
       else if (command.frameWindow && Array.isArray(response.data.frames) && label) {
         const audio = response.data.audio;
-        const retained = typeof audio === 'object' && audio !== null && 'status' in audio &&
+        let retained: SavedWindow['audio'];
+        if (typeof audio === 'object' && audio !== null && 'status' in audio &&
           audio.status === 'retained-not-listened' && 'wav' in audio && typeof audio.wav === 'string' &&
           'startMs' in audio && typeof audio.startMs === 'number' && Number.isFinite(audio.startMs) &&
-          'endMs' in audio && typeof audio.endMs === 'number' && Number.isFinite(audio.endMs);
+          'endMs' in audio && typeof audio.endMs === 'number' && Number.isFinite(audio.endMs)) {
+          retained = { status: 'retained-not-listened', wav: audio.wav, startMs: audio.startMs, endMs: audio.endMs };
+        }
         setWindowFrames({
           label, frames: response.data.frames as SavedWindow['frames'],
-          ...(retained ? { audio: { status: 'retained-not-listened' as const, wav: audio.wav, startMs: audio.startMs, endMs: audio.endMs } } : {}),
+          ...(retained ? { audio: retained } : {}),
         });
       }
       else if (typeof response.data.png === 'string' && label) setStill({ png: response.data.png, label });
