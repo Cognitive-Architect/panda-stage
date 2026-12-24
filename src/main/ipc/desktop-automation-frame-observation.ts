@@ -575,6 +575,35 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   let disposed = false;
   let priorityOvertakes = 0;
 
+  // Only classify actual hidden-renderer consumers here. Stage interactions
+  // and geometry already use the visible editor/CPU, not this capture queue.
+  function renderPriority(request: RenderRequest): number {
+    if ('assessment' in request) {
+      if (request.priorityFrames?.length) return 0; // explicit key frames
+      return request.continuousFrames ? 2 : 3; // playback, batch analysis
+    }
+    return request.count === 1 ? 1 : 3; // synchronous-looking Agent still vs analysis
+  }
+
+  // A candidate batch retains its own frozen work and receipts while lending
+  // one sealed native capture boundary to a short standalone request. Keep
+  // rendering=true for the enclosing batch; do not acquire a second lease.
+  async function serveWaitingStill(batch: Batch) {
+    if (disposed || batch.cancelling || activeBatch !== batch || active) return;
+    const selected = [...waiting.entries()].find(([owner]) => !('assessment' in owner) && owner.count === 1);
+    if (!selected) return;
+    const [owner, entry] = selected;
+    waiting.delete(owner);
+    activeBatch = undefined;
+    try { await entry.start(); }
+    catch (error) { console.error('Unexpected observation queue failure:', error); }
+    finally {
+      entry.resolve();
+      activeBatch = batch;
+      if (disposed) batch.cancelling = true;
+    }
+  }
+
   function drainRenderQueue() {
     if (rendering || disposed) return;
     const oldest = waiting.entries().next();
@@ -584,11 +613,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     // promotions so repeated urgent requests cannot starve the oldest work.
     if (priorityOvertakes < maxPriorityOvertakes) {
       for (const entry of waiting) {
-        const [request] = entry;
-        if ('assessment' in request && request.priorityFrames?.length) {
-          selected = entry;
-          break;
-        }
+        if (renderPriority(entry[0]) < renderPriority(selected[0])) selected = entry;
       }
     }
     priorityOvertakes = selected[0] === oldest.value[0] ? 0 : priorityOvertakes + 1;
@@ -2147,8 +2172,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         batch.cancelPreparation = id => { workspace.cancel(id); };
         if (!geometryOnly) releaseRendererReuse = beginBoundedRendererReuse?.();
         if (batch.borrowedJobs?.size) batch.assessment.forEach(row => markFirstReadable(row.id));
+        let ranStage = false;
         for (const entry of schedule) {
           if (batch.cancelling || invalidateStaleContinuous(batch)) break;
+          // Preserve the real first priority group. Thereafter grant at most
+          // one still before returning to another batch stage, so a stream of
+          // short requests cannot indefinitely prevent the long batch's work.
+          if (ranStage && entry.stage !== 'priority' && !geometryOnly) {
+            await serveWaitingStill(batch);
+            if (batch.cancelling || invalidateStaleContinuous(batch)) break;
+          }
+          ranStage = true;
           if (entry.stage === 'publish') {
             // Publish an immutable playable prefix while capture continues.
             if (sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
