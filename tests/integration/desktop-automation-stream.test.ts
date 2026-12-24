@@ -19,6 +19,7 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import type { DesktopSeriesCommand, SeriesPerformanceSearchRow } from '../../src/shared/desktop-automation-series-api';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
@@ -146,7 +147,8 @@ it('keeps a correlated CLI connection, refreshes bound revisions and refuses to 
 async function openWire(dir: string, dispatch: (request: DesktopAutomationRendererRequest) => DesktopAutomationResult | Promise<DesktopAutomationResult> | undefined,
   exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true,
   readLiveProjectSnapshot?: Parameters<typeof startDesktopAutomation>[0]['readLiveProjectSnapshot'],
-  seriesContinuity?: Parameters<typeof startDesktopAutomation>[0]['seriesContinuity']) {
+  seriesContinuity?: Parameters<typeof startDesktopAutomation>[0]['seriesContinuity'],
+  directorReviews?: Parameters<typeof startDesktopAutomation>[0]['directorReviews']) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -157,7 +159,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
       { sender, senderFrame }, { requestId: request.requestId, result }));
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity,
+    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity, directorReviews,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   const rehearsal = (command: unknown) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame }, command);
@@ -1799,7 +1801,11 @@ it('checks a selected approved saved scene before audible style comparison and r
   wave.writeUInt16LE(16, 34); wave.write('data', 36); wave.writeUInt32LE(16000, 40); wave.writeInt16LE(1234, 44);
   const voiceFile = path.join(root, 'assets/voice.wav'), reactionFile = path.join(root, 'assets/reaction.wav');
   await writeFile(voiceFile, wave); await writeFile(reactionFile, wave);
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
   const project = ProjectSchema.parse({ ...base, id: created.project.id,
+    editorialSequences: [{ id: sequenceId, name: '局部风格', occurrences: [
+      { id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1600 },
+    ] }],
     directorStyles: [{ id: 'author', name: '克制', pace: 1, spacing: 1, cameraZoom: 1, reactionMs: 150, intensity: 0.6, tailMs: 200, composition: 'wide' }],
     assets: [...assets, { id: voiceAssetId, kind: 'audio', name: '固定原声', relativePath: 'assets/voice.wav',
       mimeType: 'audio/wav', durationMs: 1000, sha256: createHash('sha256').update(wave).digest('hex') },
@@ -1837,6 +1843,15 @@ it('checks a selected approved saved scene before audible style comparison and r
   const comparison = { selection: { seriesId: 'series', resourceRecordId: 'approved-scene', ...selection }, token: occurrence!.token,
     relationship: 'avoid-repeat', note: '保持机位，不重复原动作' };
   let preview: typeof project | undefined;
+  const reviewStore = createDirectorReviewStore(dir);
+  let failRevisionSave = true;
+  const directorReviews = { ...reviewStore, async save(...args: Parameters<typeof reviewStore.save>) {
+    if (args[2].styleRevisionScope && failRevisionSave) {
+      failRevisionSave = false;
+      throw Error('Test pending style receipt settlement');
+    }
+    return reviewStore.save(...args);
+  } };
   const wire = await openWire(dir, request => {
     const result = executeDesktopAutomation(request, candidate => { preview = candidate; return true; });
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
@@ -1845,7 +1860,7 @@ it('checks a selected approved saved scene before audible style comparison and r
     return result;
   }, undefined, () => true, target => target === root ? {
     ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
-  } : null, series);
+  } : null, series, directorReviews);
   const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session: { sessionId: wire.sessionId, projectId: project.id, instanceId }, action });
   const start = { kind: 'style-sound-start', expectedRevision: before.revision, shotId: shot.id, clipId, dialogueId: lineId,
     segment: { startMs: 800, endMs: 1600 }, inheritedStyleId: 'author', inheritedReactionMs: 150, exceptionDelayMs: 500, comparison };
@@ -1978,7 +1993,9 @@ it('checks a selected approved saved scene before audible style comparison and r
       const current = editorProjectStore.getSnapshot()!;
       const group = await reviewedScene({ ...sceneStart, gaze: unreferencedGaze, expectedRevision: current.revision }, current.revision);
       expect(editorProjectStore.getSnapshot()).toBe(current);
-      const confirmation = await gui({ kind: 'confirm', setId: group.sceneSet, candidateId: group[pick].id, expectedRevision: current.revision, directorNote: pick });
+      const confirmation = await gui({ kind: 'confirm', setId: group.sceneSet, candidateId: group[pick].id, expectedRevision: current.revision, directorNote: pick, ...(pick === 'full' && {
+        reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId },
+      }) });
       expect(confirmation).toMatchObject({ ok: true, data: { changed: pick !== 'none' } });
       if (!confirmation.ok) throw Error(confirmation.message);
       const result = editorProjectStore.getSnapshot()!.project;
@@ -2005,8 +2022,15 @@ it('checks a selected approved saved scene before audible style comparison and r
             { ...s, audioClips: s.audioClips.map(clip => clip.id === clipId ? { ...clip, startMs: 975, endMs: 1075 } : clip) } : s) }), '手修声音');
           const preview = await review({ kind: 'reverse', reviewId, preserveConflicts: true, preview: true });
           expect(preview).toMatchObject({ ok: true, data: { conflicts: [], keptConflicts: expect.any(Array), wouldChange: true } });
-          const applied = await review({ kind: 'reverse', reviewId, preserveConflicts: true, operationId: randomUUID() });
-          expect(applied).toMatchObject({ ok: true, data: { status: 'reversed' } });
+          const reverse = { kind: 'reverse', reviewId, preserveConflicts: true, operationId: randomUUID() };
+          const pending = await review(reverse);
+          expect(pending).toMatchObject({ ok: true, data: { status: 'reversed', directorReviewStatus: 'pending' } });
+          const afterReverse = editorProjectStore.getSnapshot();
+          const applied = await review({ ...reverse, receiptOnly: true });
+          expect(applied).toMatchObject({ ok: true, data: { status: 'reversed', directorReviewStatus: 'recorded', recovered: true, changed: false } });
+          expect(editorProjectStore.getSnapshot()).toBe(afterReverse);
+          expect(await review(reverse)).toMatchObject({ ok: true, data: { status: 'reversed', recovered: true, changed: false } });
+          expect(editorProjectStore.getSnapshot()).toBe(afterReverse);
           expect(clipTime(editorProjectStore.getSnapshot()!.project)).toBe(975);
           expect(gazeMotion(editorProjectStore.getSnapshot()!.project)).toEqual(gazeMotion(before.project));
           if (!applied.ok) throw Error(applied.message);

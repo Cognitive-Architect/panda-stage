@@ -28,7 +28,7 @@ import { gridCatalogDigest, gridMediaConflict, gridMediaReady, pinGridMedia, pin
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
 import type { DirectorStyleComparison, DirectorStyleGazeReceipt, DirectorStyleReactionReceipt } from '../../shared/director-intent-rehearsal-api';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
-import { DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
+import { directorStyleOccurrenceScope, DirectorReceiptSchema, type DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { countDirectorChanges, createDirectorReviewStore, directorReviewLocators, summarizeDirectorReview } from './desktop-automation-director';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync, unlinkSync } from 'node:fs';
@@ -398,6 +398,7 @@ export async function startDesktopAutomation(options: {
     exportUsesJobId: id => options.exportJobs?.has(id) === true, readLiveOpeningSnapshot: options.readLiveProjectSnapshot });
   const directorReviews = options.directorReviews ?? createDirectorReviewStore(options.userData);
   type DirectorRevisionEntry = { signature: string; result: Promise<DesktopAutomationResult>;
+    settle: (result: DesktopAutomationResult) => Promise<DesktopAutomationResult> | DesktopAutomationResult;
     late?: { requestId: string; senderId: number; accept: (result: DesktopAutomationResult) => void } };
   const directorRevisions = new Map<string, DirectorRevisionEntry>();
   const rehearsalDrafts = createRehearsalDraftStore(options.userData, options.retainedVideoDecoder);
@@ -2722,7 +2723,7 @@ export async function startDesktopAutomation(options: {
             const prior = directorRevisions.get(key);
             if (prior) {
               if (prior.signature !== signature) reply(failure('INVALID_REQUEST', 'This operation ID belongs to another selection.'));
-              else void prior.result.then(settle).then(result => reply(
+              else void prior.result.then(prior.settle).then(result => reply(
                 edit.receiptOnly && result.ok && result.data.directorReviewStatus === 'recorded'
                   ? { ok: true, data: { ...result.data, recovered: true, changed: false } } : result));
               return;
@@ -2736,11 +2737,13 @@ export async function startDesktopAutomation(options: {
                 ...(revisionOf.kind === 'reverse' && { restoreAction: { kind: 'restore', reviewId: operationId } }),
               } };
             }
+            let expectedStyleScope: ReturnType<typeof directorStyleOccurrenceScope>;
             function settle(result: DesktopAutomationResult): Promise<DesktopAutomationResult> | DesktopAutomationResult {
               if (!result.ok || !result.data.changed) return result;
               const { directorRevisionReceipt, ...data } = result.data;
               const verified = DirectorReceiptSchema.safeParse(directorRevisionReceipt);
-              if (!verified.success || verified.data.id !== operationId || JSON.stringify(verified.data.revisionOf) !== signature) {
+              if (!verified.success || verified.data.id !== operationId || JSON.stringify(verified.data.revisionOf) !== signature ||
+                  JSON.stringify(verified.data.styleRevisionScope) !== JSON.stringify(expectedStyleScope)) {
                 return { ok: true, data: { ...data, directorReviewStatus: 'unavailable', warning: 'The change was applied without a restorable receipt. Do not repeat the edit.' } };
               }
               return directorReviews.save(projectId, root, verified.data)
@@ -2778,6 +2781,7 @@ export async function startDesktopAutomation(options: {
               if (edit.receiptOnly) return failure('NOT_FOUND', 'No result was recorded for this operation. Preview again before confirming.');
               const saved = await directorReviews.get(projectId, root, edit.reviewId).catch(() => undefined);
               if (!saved) return failure('NOT_FOUND', 'No readable review receipt belongs to this Project and root.');
+              expectedStyleScope = directorStyleOccurrenceScope(saved);
               if (!await verifyArtworkReverse(saved)) return failure('COMMAND_FAILED', '将恢复的画稿缺失或内容已变；正式工程未改动。');
               // The renderer verifies the original command revision and editor
               // instance again when dispatch reaches the live editing queue.
@@ -2792,7 +2796,7 @@ export async function startDesktopAutomation(options: {
                 } };
               }));
             })();
-            const entry: DirectorRevisionEntry = { signature, result };
+            const entry: DirectorRevisionEntry = { signature, result, settle };
             // A read-only lookup for an unknown ID must not reserve the ID
             // or race with a real, explicitly confirmed command.
             if (edit.receiptOnly) { void result.then(reply); return; }
@@ -3825,10 +3829,14 @@ export async function startDesktopAutomation(options: {
               if (!directorReceipt || !data.changed) return { ok: true, data };
               const verified = DirectorReceiptSchema.safeParse(directorReceipt);
               if (verified.success && data.candidateId === candidateId &&
-                  (reviewOccurrence ? verified.data.reviewLocations?.length &&
-                    verified.data.reviewLocations.every(location => location.shotId === reviewOccurrence?.shotId &&
-                      location.sequenceId === reviewOccurrence?.sequenceId &&
-                      location.occurrenceId === reviewOccurrence?.occurrenceId) : !verified.data.reviewLocations) &&
+                  (reviewOccurrence ? (verified.data.styleChoice
+                    ? verified.data.styleChoice.shotId === reviewOccurrence.shotId &&
+                      verified.data.styleChoice.occurrence?.sequenceId === reviewOccurrence.sequenceId &&
+                      verified.data.styleChoice.occurrence.occurrenceId === reviewOccurrence.occurrenceId
+                    : verified.data.reviewLocations?.length && verified.data.reviewLocations.every(location =>
+                      location.shotId === reviewOccurrence.shotId && location.sequenceId === reviewOccurrence.sequenceId &&
+                      location.occurrenceId === reviewOccurrence.occurrenceId))
+                    : !verified.data.reviewLocations && !verified.data.styleChoice?.occurrence) &&
                   JSON.stringify(verified.data.artworkVersions) === JSON.stringify(stored.artworkVersions) &&
                   JSON.stringify(verified.data.deferredRehearsalBeats) === JSON.stringify(stored.adoptionGate?.deferred)) {
                 try {

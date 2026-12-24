@@ -1,4 +1,5 @@
 import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision } from '../../domain/scene/musePropRevision';
+import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import { saveIntentionalAirborne } from '../../shared/rehearsal-editorial-observation';
@@ -584,6 +585,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           directorRevisionReceipt = prepareDirectorReview(before, after, saved.shotIds, title,
             { allowSharedDefinitions: saved.sharedScope, allowSharedScenes: saved.sharedScope },
             { id: operationId, revisionOf: { kind: action.kind, reviewId: saved.id, selection, preserveConflicts, groups } });
+          const styleRevisionScope = directorStyleOccurrenceScope(saved);
+          if (styleRevisionScope) directorRevisionReceipt = { ...directorRevisionReceipt, styleRevisionScope };
           const artworkVersions = saved.artworkVersions?.filter(({ shotId }) =>
             directorRevisionReceipt?.changes.some(({ path: [, owner] }) => owner && 'id' in owner && owner.id === shotId))
             .map(({ shotId, before, after }) => ({ shotId, before: after, after: before }));

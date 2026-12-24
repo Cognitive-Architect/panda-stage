@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { expect, it } from 'vitest';
 import { ProjectSchema, type Project } from '../../src/domain';
+import { DirectorReceiptSchema } from '../../src/shared/desktop-automation-director-api';
+import { reverseDirectorReview } from '../../src/renderer/shell/desktopAutomationDirector';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -18,7 +20,11 @@ it.each([false, true])('blind compares a single native camera setting using auth
   const key = (timeMs: number) => ({ timeMs, centerX: 960, centerY: 540, zoom: 1,
     rotationDeg: 0, interpolationToNext: 'linear' as const });
   const savedRule = { id: 'local-restraint', name: '作者保存的克制镜头', pace: 1, spacing: 1, cameraZoom: 1.2, reactionMs: 150, intensity: 0.6, tailMs: 200, composition: 'wide' };
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
   const project = ProjectSchema.parse({ ...fixture, directorStyles: [savedRule],
+    editorialSequences: [{ id: sequenceId, name: '风格实验', occurrences: [
+      { id: occurrenceId, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+    ] }],
     assets: [...fixture.assets, { id: assetId, kind: 'audio', name: '固定声音', relativePath: 'assets/fixed.wav',
       mimeType: 'audio/wav', durationMs: 1000 }],
     shots: [{ ...shot, camera: { mode: 'manual', keys: [key(0), key(500), key(1000)] },
@@ -80,9 +86,40 @@ it.each([false, true])('blind compares a single native camera setting using auth
     const resumedCandidate = reopened.data.candidate as { id: string };
     expect(run({ kind: 'confirm', setId: reopened.data.setId, candidateId: resumedCandidate.id, expectedRevision: revision }))
       .toMatchObject({ ok: false });
-    expect(run({ kind: 'confirm', setId, candidateId: choice.id, expectedRevision: revision, directorNote: '先看见道具，再听说法' }))
-      .toMatchObject({ ok: true, data: { changed: true } });
+    const confirm = { kind: 'confirm', setId, candidateId: choice.id, expectedRevision: revision, directorNote: '先看见道具，再听说法' };
+    expect(run({ ...confirm, reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId: randomUUID() } }))
+      .toMatchObject({ ok: true, data: { status: 'adoption-blocked' } });
+    expect(editor.getSnapshot()).toBe(original);
+    const confirmation = run({ ...confirm, reviewOccurrence: { shotId: shot.id, sequenceId, occurrenceId } });
+    expect(confirmation).toMatchObject({ ok: true, data: { changed: true, directorReceipt: { styleChoice: {
+        shotId: shot.id, startMs: 500, endMs: 500, occurrence: {
+          sequenceId, occurrenceId, takeId: null, nativeTakeId: null, sourceInMs: 0, sourceOutMs: 1000,
+        },
+      } } } });
     const adopted = editor.getSnapshot()!.project;
+    if (!confirmation.ok) throw Error(confirmation.message);
+    const receipt = DirectorReceiptSchema.parse(confirmation.data.directorReceipt);
+    expect(reverseDirectorReview(adopted, receipt)).toMatchObject({ conflicts: [], project: { shots: [{ camera: original.project.shots[0]!.camera }, ...adopted.shots.slice(1)] } });
+    const repeated = ProjectSchema.parse({ ...adopted, editorialSequences: adopted.editorialSequences!.map(sequence => ({
+      ...sequence, occurrences: [...sequence.occurrences, { ...sequence.occurrences[0]!, id: randomUUID() }],
+    })) });
+    expect(reverseDirectorReview(repeated, receipt, undefined, undefined, true)).toMatchObject({
+      project: repeated, conflicts: expect.any(Array), keptConflicts: [],
+    });
+    expect(reverseDirectorReview(repeated, receipt).conflicts).not.toHaveLength(0);
+    const revisionAction = { kind: 'reverse', reviewId: receipt.id, operationId: randomUUID() };
+    const reversal = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000, sessionId: session.sessionId,
+      command: DesktopAutomationSocketCommandSchema.parse({ name: 'director.review', session,
+        expectedRevision: editor.getSnapshot()!.revision, action: revisionAction }), directorReceipt: receipt,
+    }), () => false);
+    expect(reversal).toMatchObject({ ok: true, data: { status: 'reversed', directorRevisionReceipt: {
+      styleRevisionScope: { occurrence: receipt.styleChoice!.occurrence },
+    } } });
+    if (!reversal.ok) throw Error(reversal.message);
+    const reverseReceipt = DirectorReceiptSchema.parse(reversal.data.directorRevisionReceipt);
+    expect(reverseDirectorReview(editor.getSnapshot()!.project, reverseReceipt).conflicts).toHaveLength(0);
+    expect(editor.undo()).toBe(true);
     expect(adopted.shots[0]!.camera?.keys).toEqual([key(0), { ...key(500), zoom: 1.2 }, key(1000)]);
     expect({ ...adopted.shots[0], camera: original.project.shots[0]!.camera }).toEqual(original.project.shots[0]);
     expect(adopted.directorStyles).toEqual(original.project.directorStyles);

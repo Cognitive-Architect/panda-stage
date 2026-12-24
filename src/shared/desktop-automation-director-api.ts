@@ -2,6 +2,7 @@ import { MuseHistorySelectionSchema } from './muse-search-api';
 import { ReceiptModeSchema } from './receipt-mode';
 import { z } from 'zod';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../domain/models/animationCore';
+import type { Project } from '../domain/models/project';
 import type { RehearsalSelector } from '../domain/models/shotTake';
 import { RehearsalChangeSchema, RehearsalDeferredBeatsSchema, ShotArtworkVersionsSchema } from './desktop-automation-rehearsal-api';
 
@@ -47,6 +48,36 @@ const DirectorReverseGroupSchema = z.strictObject({ shotId: z.uuid(), kind: z.en
 export type DirectorReverseGroup = z.infer<typeof DirectorReverseGroupSchema>;
 const DirectorReverseGroupsSchema = z.array(DirectorReverseGroupSchema).min(1).max(64)
   .refine(groups => new Set(groups.map(({ shotId, kind }) => `${shotId}:${kind}`)).size === groups.length, 'Reverse groups must be unique.');
+const StyleOccurrenceSchema = z.strictObject({
+  sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid().nullable(),
+  nativeTakeId: z.uuid().nullable(), sourceInMs: z.int().nonnegative(), sourceOutMs: z.int().positive(),
+});
+export type StyleOccurrence = z.infer<typeof StyleOccurrenceSchema>;
+const StyleRevisionScopeSchema = z.strictObject({
+  shotId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().nonnegative(), occurrence: StyleOccurrenceSchema,
+}).refine(row => row.startMs <= row.endMs && row.occurrence.sourceInMs <= row.startMs &&
+  row.startMs < row.occurrence.sourceOutMs && row.endMs <= row.occurrence.sourceOutMs);
+
+/** A native Shot edit is not an occurrence-local edit. Only attribute it to
+ * one editorial appearance when that appearance alone uses the Shot, has
+ * the active native take, and contains the complete chosen source segment. */
+export function captureStyleOccurrence(project: Project, scope: { shotId: string; startMs: number; endMs: number },
+  requested: { shotId: string; sequenceId: string; occurrenceId: string }): StyleOccurrence | undefined {
+  if (scope.shotId !== requested.shotId) return;
+  const rows = (project.editorialSequences ?? []).flatMap(sequence =>
+    sequence.occurrences.filter(row => row.shotId === scope.shotId).map(row => ({ row, sequenceId: sequence.id })));
+  if (rows.length !== 1) return;
+  const { row, sequenceId } = rows[0]!;
+  const takeSet = project.shotTakes?.find(set => set.shotId === scope.shotId);
+  const nativeTakeId = takeSet?.activeId ?? null;
+  if (sequenceId !== requested.sequenceId || row.id !== requested.occurrenceId ||
+      row.rehearsalDraft || row.exchange?.gap || (row.takeId && row.takeId !== nativeTakeId) ||
+      (takeSet && !takeSet.takes.some(take => take.id === nativeTakeId)) ||
+      scope.startMs < row.sourceInMs || scope.endMs > row.sourceOutMs || scope.startMs >= row.sourceOutMs) return;
+  return { sequenceId, occurrenceId: row.id, takeId: row.takeId ?? null, nativeTakeId,
+    sourceInMs: row.sourceInMs, sourceOutMs: row.sourceOutMs };
+}
+
 const DirectorRevisionSchema = z.strictObject({
   kind: z.enum(['reverse', 'restore']), reviewId: z.uuid(), selection: DirectorSelectionSchema.optional(),
   preserveConflicts: z.literal(true).optional(),
@@ -60,6 +91,7 @@ export const DirectorReceiptSchema = z.strictObject({
   sharedShotIds: z.array(z.uuid()).optional(),
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
+  styleRevisionScope: StyleRevisionScopeSchema.optional(),
   confirmedRehearsal: ConfirmedRehearsalSchema.optional(),
   styleChoice: z.strictObject({
     mode: z.enum(['style-camera', 'style-sound', 'style-gaze', 'style-scene']),
@@ -70,8 +102,11 @@ export const DirectorReceiptSchema = z.strictObject({
     })).max(2).refine(rows => new Set(rows.map(row => row.channel)).size === rows.length).optional(),
     source: z.string().min(1).max(500), ruleId: z.string().min(1).max(120).optional(), label: z.string().min(1).max(160),
     candidateId: z.uuid(), candidateVersion: z.int().positive(),
+    occurrence: StyleOccurrenceSchema.optional(),
     shotId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().nonnegative(),
-  }).refine(row => row.startMs <= row.endMs).optional(),
+  }).refine(row => row.startMs <= row.endMs && (!row.occurrence ||
+    row.occurrence.sourceInMs <= row.startMs && row.startMs < row.occurrence.sourceOutMs &&
+    row.endMs <= row.occurrence.sourceOutMs)).optional(),
   savedPerformance: z.strictObject({ savedAt: z.int().nonnegative(), layerId: z.uuid(),
     kind: z.enum(['motion', 'expression']), timeMs: z.int().nonnegative().optional() }).optional(),
   deferredRehearsalBeats: RehearsalDeferredBeatsSchema.optional(),
@@ -86,7 +121,9 @@ export const DirectorReceiptSchema = z.strictObject({
     beforeRevision: z.number().int().nonnegative(),
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
-}).refine(receipt => !receipt.styleChoice || (!receipt.revisionOf && receipt.shotIds.length === 1 &&
+}).refine(receipt => !receipt.styleRevisionScope || receipt.revisionOf && receipt.shotIds.length === 1 &&
+    receipt.shotIds[0] === receipt.styleRevisionScope.shotId && !receipt.sharedScope,
+    'An occurrence-bound style revision must stay in its original native Shot.').refine(receipt => !receipt.styleChoice || (!receipt.revisionOf && receipt.shotIds.length === 1 &&
     receipt.shotIds[0] === receipt.styleChoice.shotId && !receipt.sharedScope &&
     (receipt.styleChoice.references?.every(reference => receipt.changes.some(({ path }) => {
       const channel = path[2];
@@ -123,6 +160,11 @@ export const DirectorReceiptSchema = z.strictObject({
     layer && 'id' in layer && layer.id === exactFrame.layerId;
 }), 'The exact observation frame must identify a changed layer.');
 export type DirectorReceipt = z.infer<typeof DirectorReceiptSchema>;
+export function directorStyleOccurrenceScope(receipt: DirectorReceipt): z.infer<typeof StyleRevisionScopeSchema> | undefined {
+  if (receipt.styleRevisionScope) return receipt.styleRevisionScope;
+  const choice = receipt.styleChoice;
+  return choice?.occurrence && { shotId: choice.shotId, startMs: choice.startMs, endMs: choice.endMs, occurrence: choice.occurrence };
+}
 const session = z.strictObject({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() });
 export const DesktopDirectorCommandSchema = z.strictObject({
   name: z.literal('director.review'), session, expectedRevision: z.number().int().nonnegative(),

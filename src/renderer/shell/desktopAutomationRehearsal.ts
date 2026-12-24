@@ -43,7 +43,7 @@ import { ProjectSchema } from '../../domain';
 import { ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
-import { directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
+import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
 import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -3278,11 +3278,22 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // A location is optional. Explicit selection is checked against the
         // actual rebased picture, not inferred from a source name or playhead.
         const requestedLocation = action.reviewOccurrence;
+        const styleSegment = set.intent?.styleReaction?.segment ?? set.intent?.styleGaze?.segment;
+        const styleScope = set.intent?.mode ? {
+          shotId: set.shotIds[0]!,
+          startMs: styleSegment?.startMs ?? set.intent.styleCameraTimeMs!,
+          endMs: styleSegment?.endMs ?? set.intent.styleCameraTimeMs!,
+        } : undefined;
+        const styleOccurrence = styleScope && requestedLocation
+          ? captureStyleOccurrence(rebased.project, styleScope, requestedLocation) : undefined;
+        if (styleScope && requestedLocation && !styleOccurrence)
+          return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
+            message: '此原生镜头不能仅归属于选中的出镜或戏段；未采纳。' });
         const candidateKeys = candidate.changes.flatMap(change => {
           const key = directorMotionKeyLocator(change.path);
           return key ? [key] : [];
         });
-        if (requestedLocation && (set.liveComicCue || !set.shotIds.includes(requestedLocation.shotId) ||
+        if (requestedLocation && !styleScope && (set.liveComicCue || !set.shotIds.includes(requestedLocation.shotId) ||
           !captureDirectorReviewLocations(rebased.project, candidateKeys, requestedLocation).length))
           return result({ status: 'adoption-blocked', candidateId: candidate.id, revision: editor.current.revision,
             message: '选中的出镜不包含此候选的有效原生关键帧；未采纳。' });
@@ -3350,7 +3361,6 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const exactRootMoves = completeRootMoveOrigins(preparedReceipt.changes, candidate.changes);
           const pickedRootMoves = candidate.combined ? completeRootMoveOrigins(candidate.changes, candidate.changes) : undefined;
           const style = set.intent?.mode;
-          const segment = set.intent?.styleReaction?.segment ?? set.intent?.styleGaze?.segment;
           // Persist only the verified comparison identities belonging to
           // channels actually adopted. Tokens remain transient permission proof.
           const references = ([
@@ -3361,10 +3371,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             ? [{ channel, selection: reference.selection, relationship: reference.relationship }] : []);
           const styleChoice = style && {
             ...(references.length && { references }),
+            ...(styleOccurrence && { occurrence: styleOccurrence }),
             mode: style, source: set.goal, ruleId: set.intent?.styleRuleId ?? set.intent?.styleReaction?.inheritedStyleId ?? set.intent?.styleGaze?.inheritedStyleId, label: candidate.label, candidateId: candidate.id,
-            candidateVersion: candidate.version, shotId: set.shotIds[0]!,
-            startMs: segment?.startMs ?? set.intent!.styleCameraTimeMs!,
-            endMs: segment?.endMs ?? set.intent!.styleCameraTimeMs!,
+            candidateVersion: candidate.version, ...styleScope!,
           };
           let receipt = recordDirectorSourceSelections({ ...preparedReceipt,
             ...(styleChoice && { styleChoice }),
@@ -3391,7 +3400,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
               return { ...change, sources: [{ candidateId: candidate.id, candidateVersion: candidate.version,
                 label: candidate.label, path: change.path }] };
             }) }, current, rebased.project, candidate.followingPaths);
-          if (requestedLocation) {
+          if (requestedLocation && !styleScope) {
             const keys = receipt.changes.flatMap((change, index) => {
               const key = directorMotionKeyLocator(change.path);
               return key && receipt.sourceSelectionIds?.[index] && change.sources?.length ? [key] : [];
