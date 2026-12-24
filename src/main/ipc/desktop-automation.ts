@@ -1,4 +1,5 @@
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
+import { frameTimeMs } from '../../domain/timeline/frame-grid';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
@@ -23,7 +24,7 @@ import { normalizeSingleSeriesEpisodeOptions } from '../../domain/models/seriesT
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, ScreeningObservationEvidenceSchema, type ScreeningObservationJournal, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
@@ -51,7 +52,7 @@ import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionSavedSlot, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
-import type { createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
+import { screeningObservationPreflight, type createDesktopFrameObservationJobs } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { previewDesktopLibrary, searchDesktopLibrary } from './desktop-automation-library';
@@ -368,8 +369,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -465,6 +466,17 @@ export async function startDesktopAutomation(options: {
       ...(proof.isolatedInvalidation && !rechecked && { invalidatedAssetIds: proof.isolatedInvalidation.assetIds }),
       mediaIssues: proof.media.rows.filter(row => row.health !== 'ready').map(({ assetId, health }) => ({ assetId, health })),
       unresolvedMediaDependencies: proof.media.unresolved, ...(proof.media.truncated && { mediaProofTruncated: true }) } };
+  }
+  function screeningBudgetView(journal: ScreeningObservationJournal) {
+    const reservedPictures = journal.jobs.reduce((sum, job) => sum + (job.rejectedBeforeAdmission ? 0 : job.pictures), 0);
+    const acquiredPictures = journal.jobs.reduce((sum, job) => sum + (job.evidence?.candidates.reduce((n, lane) => n + lane.frames.length, 0) ?? 0), 0);
+    const elapsedMs = journal.jobs.reduce((sum, job) => sum + (job.evidence?.elapsedMs ?? 0), 0);
+    return { imageLimit: journal.imageLimit, timeLimitMs: journal.timeLimitMs, reservedPictures, acquiredPictures, elapsedMs,
+      stopReason: journal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
+        elapsedMs >= journal.timeLimitMs ? 'time-budget' : 'ready',
+      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, pictures, evidence, rejectedBeforeAdmission }) => ({
+        jobId, shotId, candidateVersions, pictures: rejectedBeforeAdmission ? 0 : pictures, status: rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
+      })), retainedArtifacts: 'not-revalidated', listening: 'not-claimed' };
   }
   type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
     receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
@@ -3236,6 +3248,42 @@ export async function startDesktopAutomation(options: {
           }
           reply(failure('REVISION_CONFLICT', '留存网格尚未通过实际素材及回执核对；请重新核对原初选回执。')); return;
         }
+        if (action.kind === 'batch-screening-observation') {
+          readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            void (async () => {
+              const projectId = command.session.projectId;
+              const receipt = await rehearsalDrafts.readScreening(projectId, scope.root, action.receiptId);
+              if ('status' in receipt) { reply(failure('REVISION_CONFLICT', '原初选结果未知。')); return; }
+              const journal = await rehearsalDrafts.readScreeningObservations(projectId, scope.root, receipt.setId);
+              const job = journal?.jobs.find(row => row.jobId === action.jobId);
+              if (!journal || !job) { reply(failure('NOT_FOUND', '没有该初选观察预约。')); return; }
+              if (!job.evidence && !job.rejectedBeforeAdmission) {
+                const proof = gridProofs.get(receipt.setId);
+                if (proof && journal.mediaDigest === gridMediaDigest(proof.media) &&
+                    job.sessionId === command.session.sessionId && job.instanceId === command.session.instanceId &&
+                    job.revision === action.expectedRevision && await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision)) {
+                  const raw = await options.frameObservation?.screeningEvidence?.(job.jobId, {
+                    root: scope.root, session: command.session, setId: receipt.setId, shotId: job.shotId,
+                    revision: job.revision, receiptId: job.receiptId, frameIndexes: job.frameIndexes, continuous: job.continuous,
+                    candidateVersions: job.candidateVersions, pin: proof.media.rows,
+                  });
+                  const evidence = ScreeningObservationEvidenceSchema.safeParse(raw);
+                  if (evidence.success && evidence.data.candidates.reduce((n, lane) => n + lane.frames.length, 0) <= job.pictures &&
+                      gridProofs.get(receipt.setId) === proof && await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision)) {
+                    const updated = await rehearsalDrafts.updateScreeningObservations(projectId, scope.root, receipt, prior => {
+                      if (!prior || !isDeepStrictEqual(prior, journal)) return;
+                      return { ...prior, jobs: prior.jobs.map(row => row.jobId === job.jobId ? { ...row, evidence: evidence.data } : row) };
+                    });
+                    if (updated) { reply({ ok: true, data: screeningBudgetView(updated) }); return; }
+                  }
+                }
+              }
+              reply({ ok: true, data: screeningBudgetView(journal) });
+            })().catch(() => reply(failure('COMMAND_FAILED', '无法核对初选观察原任务。')));
+          });
+          return;
+        }
         if (action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'batch-shortlist' && action.retainScreening) {
           const expectedRevision = action.kind !== 'batch-shortlist' ? action.expectedRevision : action.retainScreening!.expectedRevision;
           const receiptId = action.kind !== 'batch-shortlist' ? action.receiptId : action.retainScreening!.receiptId;
@@ -3269,7 +3317,7 @@ export async function startDesktopAutomation(options: {
                   reply({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
                     message: '初选已登记但结果未知；不得重复执行原编号。' }); return;
                 }
-                readObservationScope(readyWindow, command.session, expectedRevision, live => {
+                readObservationScope(readyWindow, command.session, expectedRevision, async live => {
                   if (!live.ok) { reply(live); return; }
                   if (live.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
                   const weights = action.kind === 'batch-screening-recall' ? action.weights : undefined;
@@ -3288,7 +3336,10 @@ export async function startDesktopAutomation(options: {
                   })();
                   const { checkpoint, checkpointSession: _checkpointSession, ...publicReceipt } = prior;
                   void _checkpointSession;
+                  const observed = await rehearsalDrafts.readScreeningObservations(projectId, scope.root, prior.setId).catch(() => null);
+                  if (observed === null) { reply(failure('COMMAND_FAILED', '无法核对初选观察预算。')); return; }
                   const historic = { status: 'screening-recalled', receipt: publicReceipt,
+                    ...(observed && { observationBudget: screeningBudgetView(observed) }),
                     restartCheckpoint: checkpoint ? 'retained' : 'not-retained',
                     ...(historicalRescore && { historicalRescore, newMeasurements: 0 }),
                     evidenceScope: 'historical-registration-only', candidateAvailability: 'not-verified',
@@ -4014,7 +4065,7 @@ export async function startDesktopAutomation(options: {
             reply(failure('INVALID_REQUEST', 'This jobId belongs to another command.'));
             return;
           }
-          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, result => {
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
             if (!result.ok) return result;
             const parsed = RehearsalObservationSourceSchema.safeParse(result.data);
             if (!parsed.success || parsed.data.setId !== action.setId || parsed.data.shotId !== action.shotId ||
@@ -4027,7 +4078,84 @@ export async function startDesktopAutomation(options: {
             if (socket.destroyed && action.continuous?.replaceQueuedJobId) {
               return failure('UNAVAILABLE', 'The replacement requester disconnected before admission.');
             }
-            return requestRehearsal(action, command.session, scope.root, parsed.data.variants);
+            let settleRejected: (() => Promise<unknown>) | undefined;
+            const journal = await rehearsalDrafts.readScreeningObservations(command.session.projectId, scope.root, action.setId);
+            if (journal && !action.screening) return failure('INVALID_REQUEST', '本组已启用累计观察预算；请使用原初选回执。');
+            if (action.screening) {
+              if (!options.frameObservation?.screeningEvidence) return failure('UNAVAILABLE', '当前环境无法留存实际观察证据。');
+              if (options.frameObservation.has(action.jobId)) return failure('REVISION_CONFLICT', '观察编号已存在；请核对原任务，不重新预约。');
+              const plan = action.screening;
+              const receipt = await rehearsalDrafts.readScreening(command.session.projectId, scope.root, plan.receiptId);
+              const proof = gridProofs.get(action.setId);
+              const versions = parsed.data.variants.map(({ id, version }) => ({ id, version }));
+              const frames = action.samples?.kind === 'frames' ? action.samples.frameIndexes.length :
+                action.continuous && !action.continuous.projectTimeline && !action.continuous.editorialSequenceId &&
+                !action.continuous.retryOf && !action.continuous.reuseOf && !action.continuous.replaceQueuedJobId && !action.continuous.follow ?
+                  action.continuous.endFrame - action.continuous.startFrame + 1 : 0;
+              if ('status' in receipt || !receipt.checkpoint || receipt.setId !== action.setId || !proof ||
+                  receipt.mediaDigest !== gridMediaDigest(proof.media) || !receipt.shotIds.includes(action.shotId) ||
+                  !frames || action.delivery === 'geometry' || action.region || action.layerIds || action.perCandidateSamples ||
+                  !isDeepStrictEqual(action.candidateVersions, versions) || versions.some(({ id, version }) =>
+                    !receipt.rows.some(row => row.id === id && row.version === version && row.status === 'scored')) ||
+                  !await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision))
+                return failure('REVISION_CONFLICT', '初选观察授权、候选版本或实际素材未核对。');
+              const frameIndexes = action.samples?.kind === 'frames' ? action.samples.frameIndexes :
+                Array.from({ length: frames }, (_, index) => action.continuous!.startFrame + index);
+              const project = options.readLiveProjectSnapshot?.(scope.root)?.project;
+              if (!project) return failure('REVISION_CONFLICT', '无法核对初选实际帧时钟。');
+              const invalid = screeningObservationPreflight(action, project, versions.length);
+              if (invalid) return failure('INVALID_REQUEST', invalid);
+              const requestedTimes = frameIndexes.map(index => frameTimeMs(index, project.fps));
+              const pictures = frames * versions.length;
+              const reserved = await rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
+                const value: ScreeningObservationJournal = prior ?? { setId: action.setId, projectId: command.session.projectId,
+                  baseline: receipt.baseline, mediaDigest: receipt.mediaDigest!, imageLimit: plan.imageLimit, timeLimitMs: plan.timeLimitMs, jobs: [] };
+                // Discrete samples already acquired at the exact native time
+                // do not consume fresh image budget. A continuous window can
+                // legitimately require adjacent picture and audio together.
+                const duplicate = value.jobs.some(job => job.shotId === action.shotId && !!job.evidence &&
+                  (!action.continuous || job.continuous) && versions.some(version =>
+                    job.evidence!.candidates.some(lane => lane.id === version.id && lane.version === version.version &&
+                      (action.continuous ? requestedTimes.every(time => lane.frames.some(frame => frame.timeMs === time)) :
+                        requestedTimes.some(time => lane.frames.some(frame => frame.timeMs === time))))));
+                if (duplicate || value.baseline !== receipt.baseline || value.mediaDigest !== receipt.mediaDigest ||
+                    value.imageLimit !== plan.imageLimit || value.timeLimitMs !== plan.timeLimitMs ||
+                    value.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission || job.jobId === action.jobId) ||
+                    value.jobs.reduce((n, job) => n + (job.rejectedBeforeAdmission ? 0 : job.pictures), 0) + pictures > value.imageLimit ||
+                    value.jobs.reduce((n, job) => n + (job.evidence?.elapsedMs ?? 0), 0) >= value.timeLimitMs) return;
+                return { ...value, jobs: [...value.jobs, { jobId: action.jobId, receiptId: plan.receiptId, shotId: action.shotId,
+                  pictures, frameIndexes, continuous: !!action.continuous, candidateVersions: versions,
+                  sessionId: command.session.sessionId, instanceId: command.session.instanceId,
+                  revision: action.expectedRevision }] };
+              });
+              if (!reserved) return failure('UNAVAILABLE', '初选观察预算已停止或原任务结果未知；不得重复取图。');
+              const claimed = reserved.jobs.at(-1)!;
+              settleRejected = () => rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
+                if (!prior || !isDeepStrictEqual(prior.jobs.find(job => job.jobId === action.jobId), claimed)) return;
+                return { ...prior, jobs: prior.jobs.map(job => job.jobId === action.jobId ? { ...job, rejectedBeforeAdmission: true } : job) };
+              });
+              if (socket.destroyed || gridProofs.get(action.setId) !== proof ||
+                  !await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision) ||
+                  !await rehearsalDrafts.isLatestScreening(command.session.projectId, scope.root, receipt) ||
+                  gridProofs.get(action.setId) !== proof)
+                return failure('REVISION_CONFLICT', '观察预约后授权变化；请查询原任务，不重放。');
+            }
+            // No await between these final ownership checks and admission.
+            // Settlement/pinning can yield to a different public job owner;
+            // the durable reservation remains unknown rather than replayable.
+            if (options.exportJobs?.has(action.jobId))
+              return failure('INVALID_REQUEST', 'This jobId belongs to another command.');
+            if (socket.destroyed && (action.screening || action.continuous?.replaceQueuedJobId))
+              return failure('UNAVAILABLE', 'The observation requester disconnected before admission.');
+            if (action.screening && options.frameObservation?.has(action.jobId))
+              return failure('REVISION_CONFLICT', '观察编号已存在；请核对原任务，不重新预约。');
+            const admitted = requestRehearsal(action, command.session, scope.root, parsed.data.variants);
+            // Only a synchronous known rejection with no native job admits
+            // a zero-cost receipt. Throws/late replies keep the claim unknown.
+            if (!admitted.ok && settleRejected && !options.frameObservation?.has(action.jobId)) {
+              await settleRejected();
+            }
+            return admitted;
           });
         });
         return;

@@ -40,7 +40,7 @@ import { assessCastingAudition, auditionReferenceContext } from '../../domain/se
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
 import { ProjectSchema } from '../../domain';
-import { type RetainedBatchScreening, type BatchScreeningCheckpoint, ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { type RetainedBatchScreening, BatchScreeningCheckpointSchema, ComicChoiceHistorySchema, type ComicChoiceHistory, MAX_GRID_CANDIDATES, MAX_REHEARSAL_DRAFT_BYTES, RehearsalAdoptionProofSchema, RehearsalDraftSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalAdoptionTarget, type RehearsalDraft, type RetainedRehearsalPreview, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 import { applyDesktopReusableResource } from './desktopAutomationReusableResource';
 import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelections } from './desktopAutomationDirector';
 import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
@@ -2016,7 +2016,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...retainedRehearsalCoverage(candidate.retained!), repairReadOnly: draft.repairReadOnly, rebaseConflicts: rebased.conflicts });
     }
 
-    if (action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
+    if (action.kind === 'batch-screening-observation' || action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
       return { ok: false, code: 'UNAVAILABLE', message: '留存计划须经桌面草稿存储处理。' };
     if (action.kind === 'combine-batches') {
       if (action.expectedRevision !== editor.current.revision)
@@ -2089,7 +2089,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       for (const [i, row] of rows.entries()) {
         const entry = checkpoint.rows[i]!.candidate;
         if (!entry) continue;
-        const { version, changes, followingPaths, artwork } = entry;
+        const { version, followingPaths, artwork } = entry;
+        // JSON omits absent values; the domain still requires explicit
+        // before/after keys to represent an absent native property.
+        const changes: RehearsalChange[] = entry.changes.map(change => ({
+          ...change, before: change.before, after: change.after,
+        }));
         const native = compactCandidate(restored.base, {}, {
           id: row.id, label: row.label, version, changes, followingPaths, parentIds: [],
           cost: JSON.stringify(changes).length * 2 + JSON.stringify(followingPaths).length * 2 + 256,
@@ -2493,7 +2498,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }),
         ...(soundProposal && { continuousSound: soundProposal }),
       };
-      const checkpoint: BatchScreeningCheckpoint | undefined = action.retainScreening && retained && set.batch.grid &&
+      const nativeCheckpoint = action.retainScreening && retained && set.batch.grid &&
         !set.batch.runner && ![...set.candidates.keys()].some(id => !set.batch!.rows.some(row => row.id === id)) &&
         set.batch.rows.every(row => row.status !== 'ready' || set.candidates.has(row.id)) ? {
           version: 1, goal: set.goal, lockedPaths: set.batch.lockedPaths,
@@ -2504,6 +2509,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 followingPaths: candidate.followingPaths, artwork: candidate.batchArtworkBindings ?? [] } }) };
           }),
         } : undefined;
+      // Preserve the existing historical shortlist even if a native delta
+      // cannot be represented by the durable JSON checkpoint contract.
+      const persistedCheckpoint = nativeCheckpoint && BatchScreeningCheckpointSchema.safeParse(JSON.parse(stableReceiptJson(nativeCheckpoint)));
+      const checkpoint = persistedCheckpoint && persistedCheckpoint.success ? persistedCheckpoint.data : undefined;
       return result({ status: 'batch-shortlist', ...batchProgress(set), ...(checkpoint && { checkpoint }),
         basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :
           contactSound ? 'declared-direction-exact-native-delta-and-authored-clock' : 'declared-direction-and-exact-native-delta',

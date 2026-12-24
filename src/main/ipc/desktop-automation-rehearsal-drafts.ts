@@ -13,7 +13,7 @@ import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
-import { RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { ScreeningObservationJournalSchema, type ScreeningObservationJournal, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -185,6 +185,55 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
   }
 
   const store = {
+    async readScreeningObservations(projectId: string, root: string, setId: string) {
+      const named = await filename(projectId, root, setId);
+      const file = path.join(path.dirname(named), 'screening-observation-' + path.basename(named));
+      const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(error => {
+        if (error?.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!handle) return;
+      try {
+        const details = await handle.stat();
+        if (!details.isFile() || details.size <= 0 || details.size > MAX_SEQUENCE_BYTES) throw Error('Invalid screening observation size.');
+        const bytes = Buffer.alloc(details.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (offset !== details.size) throw Error('Screening observation changed during read.');
+        const value = ScreeningObservationJournalSchema.parse(JSON.parse(bytes.subarray(0, offset).toString('utf8')));
+        if (value.projectId !== projectId || value.setId !== setId) throw Error('Wrong screening observation identity.');
+        return value;
+      } finally { await handle.close(); }
+    },
+    async updateScreeningObservations(projectId: string, root: string, receipt: RetainedBatchScreening,
+      update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined) {
+      const named = await filename(projectId, root, receipt.setId);
+      const file = path.join(path.dirname(named), 'screening-observation-' + path.basename(named));
+      return writes.runExclusive(path.dirname(file), async () => {
+        if (!await store.isLatestScreening(projectId, root, receipt)) return;
+        const prior = await store.readScreeningObservations(projectId, root, receipt.setId);
+        const value = update(prior);
+        if (!value) return;
+        if (!prior) {
+          const names = await readdir(path.dirname(file));
+          if (names.filter(name => name.startsWith('screening-observation-') && name.endsWith('.json')).length >= MAX_RETAINED_SEQUENCES)
+            throw Error('Screening observation storage full.');
+        }
+        const payload = JSON.stringify(ScreeningObservationJournalSchema.parse(value));
+        if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening observation size exceeded.');
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(payload); await handle.sync(); } finally { await handle.close(); }
+          await rename(temp, file);
+          return value;
+        } finally { await unlink(temp).catch(() => undefined); }
+      });
+    },
     async readScreening(projectId: string, root: string, id: string) {
       const named = await filename(projectId, root, id);
       const file = path.join(path.dirname(named), 'screening-' + path.basename(named));

@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -20,6 +21,10 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 import type { BrowserWindow, IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { createDirectorReviewStore } from '../../src/main/ipc/desktop-automation-director';
 import { createDesktopAutomationSeries } from '../../src/main/ipc/desktop-automation-series';
 import type { DesktopSeriesCommand, SeriesPerformanceSearchRow } from '../../src/shared/desktop-automation-series-api';
@@ -149,7 +154,8 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   exportJobs?: NonNullable<Parameters<typeof startDesktopAutomation>[0]['exportJobs']>, ready = () => true,
   readLiveProjectSnapshot?: Parameters<typeof startDesktopAutomation>[0]['readLiveProjectSnapshot'],
   seriesContinuity?: Parameters<typeof startDesktopAutomation>[0]['seriesContinuity'],
-  directorReviews?: Parameters<typeof startDesktopAutomation>[0]['directorReviews']) {
+  directorReviews?: Parameters<typeof startDesktopAutomation>[0]['directorReviews'],
+  frameObservation?: Parameters<typeof startDesktopAutomation>[0]['frameObservation']) {
   const prior = await readdir(dir);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 3 };
@@ -160,7 +166,7 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
       { sender, senderFrame }, { requestId: request.requestId, result }));
   } };
   const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
-    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity, directorReviews,
+    userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity, directorReviews, frameObservation,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   const rehearsal = (command: unknown, trusted = true) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1](
@@ -2632,17 +2638,56 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
   const created = await projects.create(root, { name: '百版初选' });
   const fixture = buildProject();
-  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(180) });
   const assets = await Promise.all(fixture.assets.map(async asset => {
     const relativePath = 'assets/' + asset.relativePath;
     await writeFile(path.join(root, relativePath), png);
-    return { ...asset, relativePath, sha256: createHash('sha256').update(png).digest('hex') };
+    return { ...asset, relativePath, width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') };
   }));
-  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+  const testAudio = process.env.PANDA_STAGE_REAL_MIX === '1';
+  const audioId = randomUUID();
+  const wav = testAudio ? await readFile('tests/fixtures/assets/熊猫 声音.wav') : undefined;
+  if (wav) await writeFile(path.join(root, 'assets/voice.wav'), wav);
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id,
+    assets: [...assets, ...(wav ? [{ id: audioId, kind: 'audio', relativePath: 'assets/voice.wav', name: '同期声',
+      mimeType: 'audio/wav', durationMs: 250, sha256: createHash('sha256').update(wav).digest('hex') }] : [])],
+    shots: fixture.shots.map(shot => shot.id === IDS.shot && wav ? { ...shot, audioClips: [
+      { id: randomUUID(), name: '同期声', assetId: audioId, role: 'sfx', startMs: 0, endMs: 250, offsetMs: 0, volume: 1 },
+    ] } : shot),
+  }));
   let holdRestoreProbe: ((result: DesktopAutomationResult) => Promise<DesktopAutomationResult>) | undefined;
-  let liveCalls = 0;
+  let liveCalls = 0, rendered = 0;
+  let concurrentExport: { setId: string; jobId: string } | undefined;
+  let claimedExportId: string | undefined;
+  const raster = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('expected formal capture'); },
+    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+    renderFrame: async request => { rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(raster) }; },
+    cancelJob: () => true,
+  };
   const reopen = async () => {
     editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const readLive = (currentRoot: string) => {
+      if (currentRoot !== root) return null;
+      // The final media pin reads the project after the real durable
+      // reservation is written. At that boundary another job owner claims ID.
+      if (concurrentExport && !claimedExportId) {
+        const key = createHash('sha256').update(JSON.stringify([created.project.id, realpathSync(root)])).digest('hex');
+        const file = path.join(dir, 'rehearsal-drafts', key, 'screening-observation-' + concurrentExport.setId + '.json');
+        try {
+          const journal = JSON.parse(readFileSync(file, 'utf8')) as { jobs: { jobId: string }[] };
+          if (journal.jobs.some(row => row.jobId === concurrentExport!.jobId)) claimedExportId = concurrentExport.jobId;
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+        }
+      }
+      return { ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false };
+    };
+    const exporter = new ExportService(renderer, new FileSystemService(dir), testAudio ? new FFmpegAdapter({
+      ffmpegPath: process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg', ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe',
+    }) : undefined);
+    const observation = createDesktopFrameObservationJobs(exporter, readLive, dir);
     const wire = await openWire(dir, request => {
       if (request.command.name === 'rehearsal') liveCalls++;
       const result = executeDesktopAutomation(request, () => false);
@@ -2655,12 +2700,18 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
         navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
       };
       return result;
-    }, undefined, () => true, currentRoot => currentRoot === root ? {
-      ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
-    } : null);
+    }, {
+      request: () => { throw Error('Unexpected export request'); },
+      inspect: () => { throw Error('Unexpected export inspection'); },
+      cache: async () => { throw Error('Unexpected export cache'); },
+      has: id => id === claimedExportId, whenCopySettled: () => undefined,
+      whenPrepared: () => undefined, whenExportSettled: async () => {},
+    }, () => true, readLive, undefined, undefined, observation);
+    const stop = wire.stop;
+    wire.stop = () => { stop(); observation.cancelActiveCapture(); };
     const snapshot = editorProjectStore.getSnapshot()!;
     const session = { sessionId: wire.sessionId, projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
-    return { wire, revision: snapshot.revision, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
+    return { wire, observation, revision: snapshot.revision, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
   };
   let active = await reopen();
   const setId = randomUUID(), receiptId = randomUUID();
@@ -2685,6 +2736,50 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     expect(retained, JSON.stringify(retained)).toMatchObject({ ok: true, data: { ready: 100, ranking: { measurement: {
       newMeasurements: 12, reusedMeasurements: 0, remainingIds: ids.slice(12),
     } } } });
+    const jobId = randomUUID();
+    const observe = { kind: 'observe', setId, shotId: IDS.shot, jobId, expectedRevision: active.revision,
+      candidateIds: ids.slice(0, 2), candidateVersions: ids.slice(0, 2).map(id => ({ id, version: 1 })),
+      ...(testAudio ? { continuous: { startFrame: 0, endFrame: 1 } } : { samples: { kind: 'frames', frameIndexes: [12] } }),
+      output: { width: 2, height: 2 },
+      screening: { receiptId, imageLimit: testAudio ? 4 : 2, timeLimitMs: 60_000 } };
+    // Invalid frames, duplicate samples and aggregate pixel overflow are
+    // preflight errors, not durable unknown jobs or paid budget consumption.
+    for (const invalid of [
+      { ...observe, continuous: undefined, jobId: randomUUID(), samples: { kind: 'frames', frameIndexes: [999999] } },
+      { ...observe, continuous: undefined, jobId: randomUUID(), samples: { kind: 'frames', frameIndexes: [12, 12] } },
+      { ...observe, continuous: undefined, jobId: randomUUID(), output: { width: 4096, height: 8192 },
+        samples: { kind: 'frames', frameIndexes: Array.from({ length: 12 }, (_, i) => i) } },
+    ]) {
+      expect(await active.gui(invalid)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+      expect(active.observation.has(invalid.jobId)).toBe(false);
+      expect(rendered).toBe(0);
+    }
+    // A native deterministic rejection after reservation proves no work
+    // was admitted, so the same budget still permits the next valid job.
+    const rejectedId = randomUUID();
+    const nativeRejected = { ...observe, jobId: rejectedId, samples: undefined,
+      continuous: { startFrame: 0, endFrame: 0, alignFootContactLayerId: IDS.layerAsset } };
+    expect(await active.gui(nativeRejected)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(active.observation.has(rejectedId)).toBe(false);
+    expect(await active.gui({ kind: 'batch-screening-observation', receiptId, jobId: rejectedId, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { reservedPictures: 0, acquiredPictures: 0, stopReason: 'ready', jobs: [
+        { jobId: rejectedId, status: 'not-admitted', pictures: 0 },
+      ] } });
+    expect(await active.gui(observe)).toMatchObject({ ok: true });
+    await active.observation.whenSettled(jobId);
+    const evidence = await active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: active.revision });
+    expect(evidence, JSON.stringify([evidence, active.observation.inspect({ name: 'job.status', jobId })])).toMatchObject({
+      ok: true, data: { reservedPictures: testAudio ? 4 : 2, acquiredPictures: testAudio ? 4 : 2, stopReason: 'image-budget', jobs: [
+        { jobId: rejectedId, status: 'not-admitted', pictures: 0 },
+        { evidence: { candidates: ids.slice(0, 2).map(id => ({ id, version: 1,
+          frames: Array.from({ length: testAudio ? 2 : 1 }, () => ({ sha256: createHash('sha256').update(raster).digest('hex') })),
+          ...(testAudio && { sound: { status: 'retained-not-listened', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) } }),
+        })) } },
+      ] },
+    });
+    const renderedBeforeRestart = rendered;
+    expect(renderedBeforeRestart).toBeGreaterThan(0);
+    expect(await active.gui({ ...observe, jobId: randomUUID() })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     active.wire.stop();
     editorProjectStore.clear();
     active = await reopen();
@@ -2725,7 +2820,9 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     const resumed = await active.gui(recall);
     expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, data: {
       resumeStatus: 'verified-restored-continuation-candidate', newMeasurements: 0, remainingIds: ids.slice(12), dispatchAuthorized: false,
+      observationBudget: { reservedPictures: testAudio ? 4 : 2, acquiredPictures: testAudio ? 4 : 2, retainedArtifacts: 'not-revalidated', stopReason: 'image-budget' },
     } });
+    expect(rendered).toBe(renderedBeforeRestart);
     if (!resumed.ok) throw Error(resumed.message);
     expect(resumed.data.receipt).not.toHaveProperty('checkpoint');
     expect(resumed.data.receipt).not.toHaveProperty('checkpointSession');
@@ -2771,6 +2868,37 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     expect(await active.gui({ ...recall, receiptId: nextReceipt, expectedRevision: active.revision })).toMatchObject({ ok: true, data: {
       candidateAvailability: 'not-verified',
     } });
+    // A separate genuine screening plan acquires the public job ID, then
+    // a simulated concurrent export wins during the awaited final media pin.
+    const collisionSet = randomUUID(), collisionReceipt = randomUUID(), collisionJob = randomUUID();
+    expect(await active.gui({ kind: 'start-batch', planId: collisionSet, expectedRevision: active.revision,
+      goal: '并发预约', shotIds: [IDS.shot], grid: { version: 1, labelPrefix: '位移', axes: [{ kind: 'layer-root-key',
+        label: '横向', shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX', values: [301, 302] }] } }))
+      .toMatchObject({ ok: true });
+    const collisionPage = await active.gui({ kind: 'batch-status', setId: collisionSet });
+    if (!collisionPage.ok) throw Error(collisionPage.message);
+    const collisionIds = (collisionPage.data.rows as { id: string }[]).map(row => row.id);
+    expect(await active.gui({ kind: 'batch-advance', setId: collisionSet, candidateIds: collisionIds, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true });
+    expect(await active.gui({ kind: 'batch-shortlist', setId: collisionSet, ranking, retainScreening: {
+      receiptId: collisionReceipt, expectedRevision: active.revision,
+    } })).toMatchObject({ ok: true });
+    concurrentExport = { setId: collisionSet, jobId: collisionJob };
+    const collision = { ...observe, setId: collisionSet, jobId: collisionJob, expectedRevision: active.revision,
+      candidateIds: collisionIds, candidateVersions: collisionIds.map(id => ({ id, version: 1 })),
+      screening: { ...observe.screening, receiptId: collisionReceipt } };
+    const beforeCollision = rendered;
+    expect(await active.gui(collision)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(claimedExportId).toBe(collisionJob);
+    expect(active.observation.has(collisionJob)).toBe(false);
+    expect(rendered).toBe(beforeCollision);
+    concurrentExport = undefined;
+    claimedExportId = undefined;
+    expect(await active.gui(collision)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await active.gui({ ...collision, jobId: randomUUID() })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await active.gui({ kind: 'batch-screening-observation', receiptId: collisionReceipt, jobId: collisionJob,
+      expectedRevision: active.revision })).toMatchObject({ ok: true, data: { stopReason: 'outcome-unknown', acquiredPictures: 0 } });
+    expect(rendered).toBe(beforeCollision);
   } finally {
     active.wire.stop(); editorProjectStore.clear();
     await rm(dir, { recursive: true, force: true });

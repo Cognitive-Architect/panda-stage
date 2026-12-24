@@ -466,8 +466,34 @@ const FollowTracksSchema = z.array(z.strictObject({
 })).max(5);
 export { RehearsalFollowMethodSchema, type RehearsalFollowMethod } from '../domain/models/rehearsalFollowMethod';
 
+export const ScreeningObservationBudgetSchema = z.strictObject({
+  receiptId: z.uuid(), imageLimit: z.int().min(1).max(120), timeLimitMs: z.int().min(1).max(600_000),
+});
+export const ScreeningObservationEvidenceSchema = z.strictObject({
+  elapsedMs: z.number().nonnegative(), status: z.enum(['completed', 'partial', 'failed', 'cancelled']), candidates: z.array(z.strictObject({
+    id: z.uuid(), version: z.int().positive(),
+    frames: z.array(z.strictObject({ timeMs: z.number().nonnegative(), sha256: z.hash('sha256') })).max(24),
+    sound: z.strictObject({ status: z.literal('retained-not-listened'), sha256: z.hash('sha256'), durationMs: z.number().positive() }).optional(),
+  })).max(5),
+});
+export type ScreeningObservationEvidence = z.infer<typeof ScreeningObservationEvidenceSchema>;
+export const ScreeningObservationJournalSchema = z.strictObject({
+  setId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'), mediaDigest: z.hash('sha256'),
+  imageLimit: z.int().min(1).max(120), timeLimitMs: z.int().positive(),
+  jobs: z.array(z.strictObject({
+    jobId: z.uuid(), receiptId: z.uuid(), shotId: z.uuid(), pictures: z.int().positive(),
+    frameIndexes: z.array(z.int().nonnegative()).min(1).max(24), continuous: z.boolean(),
+    candidateVersions: z.array(z.strictObject({ id: z.uuid(), version: z.int().positive() })).min(1).max(5),
+    sessionId: z.uuid(), instanceId: z.int().nonnegative(), revision: z.int().nonnegative(),
+    evidence: ScreeningObservationEvidenceSchema.optional(),
+    rejectedBeforeAdmission: z.literal(true).optional(),
+  })).max(120),
+});
+export type ScreeningObservationJournal = z.infer<typeof ScreeningObservationJournalSchema>;
+
 const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),
+  screening: ScreeningObservationBudgetSchema.optional(),
   candidateIds: z.array(z.uuid()).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
   candidateVersions: z.array(z.strictObject({ id: z.uuid(), version: z.int().positive() })).min(1).max(5).optional(),
   samples: ObservationSamplesSchema.optional(),
@@ -665,6 +691,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     }).refine(action => !(action.ranking && action.contactSound) && (!action.retainScreening || !!action.ranking?.allPrepared) && (!action.verifyCachedBasis || !action.retainScreening && !!action.ranking?.allPrepared && action.ranking.maxNewMeasurements === 0), 'Choose weighted ranking or the standalone contact clock; retention requires all-prepared screening.'),
     z.strictObject({ kind: z.literal('batch-screening-recall'), receiptId: z.uuid(), expectedRevision: TimeMsSchema,
       weights: z.strictObject({ geometry: BatchRankWeight, sound: BatchRankWeight.optional() }).optional(), verifyResume: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal('batch-screening-observation'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, jobId: z.uuid() }),
     z.strictObject({ kind: z.literal('batch-screening-discard'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, requestDigest: z.hash('sha256') }),
     z.strictObject({ kind: z.literal('batch-refresh-media'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       expectedBaseline: z.hash('sha256'), changedAssetIds: z.array(z.uuid()).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),

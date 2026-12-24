@@ -36,7 +36,7 @@ import {
   resolveExportFrameAuthoringTime, resolveLayerCameraTransform, type Asset, type Project, type Shot,
 } from '../../domain';
 import { applyRehearsalChanges, rehearsalChanges } from '../../domain/services/RehearsalChanges';
-import type { ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
+import type { ScreeningObservationEvidence, ObserveRehearsalAction, RehearsalFollowMethod, RehearsalObservationVariant } from '../../shared/desktop-automation-rehearsal-api';
 import { evaluateExportShotAtTime } from '../../export-renderer/evaluateExportShotAtTime';
 import type { DesktopAutomationResult, DesktopFrameObservationCommand, DesktopRehearsalFrameReadCommand, DesktopRehearsalFrameSummaryCommand } from '../../shared/desktop-automation-api';
 import { DEFAULT_OBSERVATION_OUTPUT_SIZE, ExportObservationRegionSchema, MAX_OBSERVATION_FRAME_CHUNK_BYTES, MAX_OBSERVATION_SAMPLES, observationRegionFits, type ExportObservationRegion, type ObservationReachProbe, type ReachFrameWindow } from '../../shared/desktop-frame-observation';
@@ -518,6 +518,15 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     return true;
   }
 
+  matchesScreeningPin(root: string, project: Project, pin: readonly { assetId: string; sha256?: string }[]) {
+    if (!this.fingerprints || pin.length && !this.fingerprints.size) return false;
+    const expected = new Map(project.assets.flatMap(asset => {
+      const digest = pin.find(row => row.assetId === asset.id)?.sha256;
+      return digest ? [[this.key(root, asset), digest] as const] : [];
+    }));
+    return [...this.fingerprints].every(([key, digest]) => expected.get(key) === digest);
+  }
+
   capturedImages(root: string, project: Project) {
     const assets = project.assets.filter(asset => this.fingerprints?.has(this.key(root, asset)));
     return assets.length === this.fingerprints?.size && assets.every(asset => asset.kind === 'image') ? assets : [];
@@ -564,6 +573,33 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
 function renderSettingsFor(output: ObservationCommand['output']): ExportOutputConfiguration {
   return { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: output?.width ?? DEFAULT_OBSERVATION_OUTPUT_SIZE.width, height: output?.height ?? DEFAULT_OBSERVATION_OUTPUT_SIZE.height,
     fit: output?.fit ?? 'fit', transparent: output?.transparent ?? false, audio: false };
+}
+
+const BATCH_OBSERVATION_PIXELS = 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES;
+
+/** Read-only native admission checks for the bounded screening subset, before
+ * Main reserves a durable picture budget. No candidate projection/render. */
+export function screeningObservationPreflight(action: ObserveRehearsalAction, project: Project, candidateCount: number) {
+  const shot = project.shots.find(row => row.id === action.shotId);
+  if (!shot) return 'The requested Shot is not in this Project revision.';
+  let times: number[];
+  if (action.samples?.kind === 'frames') {
+    if (new Set(action.samples.frameIndexes).size !== action.samples.frameIndexes.length)
+      return 'Observation frame indexes must be unique.';
+    try { times = observationTimes(action.samples, shot.durationMs, project.fps); }
+    catch (error) { return (error as Error).message; }
+  } else if (action.continuous) {
+    const { startFrame, endFrame } = action.continuous;
+    const count = endFrame - startFrame + 1;
+    if (count < 1 || count > 2 * MAX_OBSERVATION_SAMPLES) return 'Continuous frames must lie inside the baseline Shot.';
+    times = Array.from({ length: count }, (_, i) => frameTimeMs(startFrame + i, project.fps));
+    if (times.some(time => !Number.isSafeInteger(time) || time < 0 || time >= shot.durationMs))
+      return 'Continuous frames must lie inside the baseline Shot.';
+  } else return 'Select explicit Shot observation frames.';
+  const output = renderSettingsFor(action.output);
+  if (output.width * output.height * times.length * candidateCount > BATCH_OBSERVATION_PIXELS)
+    return 'The batch exceeds the observation pixel budget; reduce output size or samples.';
+  return undefined;
 }
 
 const imageDigestUrls = (assets: readonly Asset[]) =>
@@ -1743,7 +1779,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }))) return fail('INVALID_REQUEST', 'Continuous frames must lie inside the baseline Shot.');
     if (frameIndexes) common = frameIndexes.map(frame => sampleTime(frame, baseline.project.fps));
     const delivery = action.region ?? renderSettings;
-    let remainingPixels = 32 * 1024 * 1024 * MAX_OBSERVATION_SAMPLES;
+    let remainingPixels = BATCH_OBSERVATION_PIXELS;
     if (!geometryOnly && common && delivery.width * delivery.height * common.length * variants.length > remainingPixels) {
       return fail('INVALID_REQUEST', 'The batch exceeds the observation pixel budget; reduce output size or samples.');
     }
@@ -1766,7 +1802,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     }
     const batch: Batch = { editorialSequenceId, editorialReview, ...(initialEditorialSupport && { editorialSupport: initialEditorialSupport }), mode: frameIndexes ? 'continuous' : common ? 'same-time' : 'independent-beats', id: action.jobId, signature, revision: baseline.revision, snapshotDirty: baseline.dirty, scope: { root: projectRoot, session, setId: action.setId, shotId: action.shotId }, status: 'running', cancelling: false,
       projectTimeline, assessment: variants.map(({ id, version, label }) => ({ id, version, label })),
-      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette)),
+      silhouette, sharedKey, ...(methodTrial && { methodTrial: true }), frozenMedia: new FrozenObservationMedia(mediaReader, budget, Boolean(frameIndexes || silhouette || action.screening)),
     };
     if (action.continuous?.alignFootContactLayerId) {
       const layerId = action.continuous.alignFootContactLayerId;
@@ -1992,7 +2028,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       replaced.replacedByJobId = batch.id;
       batch.replacesJobId = replaceQueuedId;
     }
-    if (frameIndexes) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0 };
+    if (frameIndexes || action.screening) batch.progress = { admittedAt: performance.now(), projectionBuilds: 0, projectionReuses: 0 };
     batches.set(batch.id, batch);
     if (sharedKey) {
       batch.consumers = new Set([batch.id]);
@@ -3052,6 +3088,46 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   }
 
   return {
+    async screeningEvidence(jobId: string, scope: { root: string; session: ObservationCommand['session']; setId: string;
+      shotId: string; revision: number; receiptId: string; frameIndexes: readonly number[]; continuous: boolean;
+      candidateVersions: readonly { id: string; version: number }[];
+      pin: readonly { assetId: string; sha256?: string }[] }): Promise<ScreeningObservationEvidence | undefined> {
+      const batch = accessibleBatch(jobId);
+      const current = getSnapshot(scope.root);
+      if (!batch || !current || current.project.id !== scope.session.projectId ||
+          current.openInstanceId !== scope.session.instanceId || current.revision !== scope.revision ||
+          batch.scope.root !== scope.root || !isDeepStrictEqual(batch.scope.session, scope.session) ||
+          batch.scope.setId !== scope.setId || batch.scope.shotId !== scope.shotId || batch.revision !== scope.revision ||
+          batch.status === 'running' || batch.invalidated || batch.progress?.settledMs === undefined ||
+          !isDeepStrictEqual(batch.assessment.map(({ id, version }) => ({ id, version })), scope.candidateVersions) ||
+          !batch.frozenMedia.matchesScreeningPin(scope.root, current.project, scope.pin)) return;
+      const request = JSON.parse(consumers.get(jobId)?.signature ?? batch.signature)[0] as ObserveRehearsalAction;
+      const requestedFrames = request.samples?.kind === 'frames' ? request.samples.frameIndexes :
+        request.continuous ? Array.from({ length: request.continuous.endFrame - request.continuous.startFrame + 1 },
+          (_, index) => request.continuous!.startFrame + index) : [];
+      if (request.jobId !== jobId || request.screening?.receiptId !== scope.receiptId ||
+          !!request.continuous !== scope.continuous || !isDeepStrictEqual(requestedFrames, scope.frameIndexes)) return;
+      const candidates: ScreeningObservationEvidence['candidates'] = [];
+      for (const lane of batch.assessment) {
+        const frames: ScreeningObservationEvidence['candidates'][number]['frames'] = [];
+        const available = batch.continuousRows?.has(lane.id)
+          ? [...retainedContinuousFrames(batch, lane.id).values()]
+          : lane.job?.frames?.map(frame => ({ frame, job: lane.job! })) ?? [];
+        for (const { frame, job } of available) {
+          const bytes = await readCapturedFrame(job, frame.path, batch);
+          if (bytes && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
+            frames.push({ timeMs: frame.shotTimeMs, sha256: createHash('sha256').update(bytes).digest('hex') });
+        }
+        const sound = batch.continuousRows?.get(lane.id)?.soundtrack;
+        const wave = sound && await readCapturedFrame(sound.owner, sound.path, batch);
+        const metadata = wave && readWaveMetadata(wave);
+        candidates.push({ id: lane.id, version: lane.version, frames,
+          ...(wave && metadata && metadata.durationSeconds > 0 && { sound: { status: 'retained-not-listened',
+            durationMs: metadata.durationSeconds * 1000, sha256: createHash('sha256').update(wave).digest('hex') } }) });
+      }
+      if (!sameSnapshot(getSnapshot(scope.root), current) || accessibleBatch(jobId) !== batch || batch.invalidated) return;
+      return { elapsedMs: batch.progress.settledMs, status: batch.status, candidates };
+    },
     summarizeRehearsalFrames(command: DesktopRehearsalFrameSummaryCommand, root: string): DesktopAutomationResult {
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
       const budget = command.budget ?? { level: 'balanced' as const };
