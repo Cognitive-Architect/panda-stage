@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { type DesktopMusePropRevisionCommand, DesktopMusePropRevisionCommandSchema,
-  DesktopMuseCausalWorkbenchQuerySchema, type DesktopRehearsalWorkbenchCommand } from '../../../shared/desktop-automation-api';
-import { type MuseCausalReview, type MusePropRevisionRequest, MusePropRevisionReceiptSchema } from '../../../domain/models/museAdaptation';
+  DesktopMuseCausalWorkbenchQuerySchema, DesktopMuseCausalBindingCommandSchema, type DesktopMuseCausalBindingCommand, type DesktopRehearsalWorkbenchCommand } from '../../../shared/desktop-automation-api';
+import { type MuseCausalReview, type MusePropRevisionRequest, MusePropRevisionReceiptSchema, MuseCausalBindingReceiptSchema, type MuseCausalBindingRequest } from '../../../domain/models/museAdaptation';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
 import { previewMuseCausalReview } from '../../../domain/scene/museAdaptation';
 import { stableReceiptJson } from '../../../domain/scene/stable-receipt-json';
@@ -19,7 +19,7 @@ const causalEvidenceSchema = z.object({
 });
 
 export class UncertainMuseWrite extends Error {
-  constructor() { super('道具操作的结果尚未确认。请核对工程中的原操作记录，不要重复提交。'); }
+  constructor() { super('原著操作的结果尚未确认。请核对工程中的原操作记录，不要重复提交。'); }
 }
 
 function actual(snapshot: EditorProjectSnapshot, isCurrent: () => boolean) {
@@ -72,7 +72,7 @@ export async function queryCausalEvidence(snapshot: EditorProjectSnapshot, sourc
   const parsed = causalEvidenceSchema.safeParse(data.causalReview);
   if (!parsed.success || data.revision !== snapshot.revision || parsed.data.sourceId !== source.id ||
       parsed.data.sourceVersion !== request.sourceVersion || parsed.data.operation !== request.operation ||
-      parsed.data.rows.length !== request.bindings.length) throw Error('无法核实原著因果查询回执。');
+      parsed.data.rows.length !== previewMuseCausalReview(snapshot.project, source, request).rows.length) throw Error('无法核实原著因果查询回执。');
   const hashes = new Map(parsed.data.rows.flatMap(row => row.status === 'located' && row.pictureAsset
     ? [[row.pictureAsset.assetId, row.pictureAsset.sha256] as const] : []));
   return previewMuseCausalReview(snapshot.project, source, request, false, hashes);
@@ -95,6 +95,26 @@ export async function invokeProp(snapshot: EditorProjectSnapshot, action: Deskto
     const parsed = MusePropRevisionReceiptSchema.safeParse(data.receipt);
     if (data.status !== 'applied' || data.mediaFilesChecked !== true || !parsed.success ||
         parsed.data.projectId !== snapshot.project.id || parsed.data.beforeDigest !== action.expectedDigest ||
+        stableReceiptJson(parsed.data.request) !== stableReceiptJson(action.request)) throw new UncertainMuseWrite();
+  } else if (action.kind === 'withdraw' && data.status !== 'withdrawn') throw new UncertainMuseWrite();
+  return data;
+}
+
+export async function planBindingFromWorkbench(snapshot: EditorProjectSnapshot, request: MuseCausalBindingRequest, isCurrent: () => boolean) {
+  const data = await invokeBinding(snapshot, { kind: 'plan', request }, isCurrent);
+  const parsed = MuseCausalBindingReceiptSchema.safeParse(data.receipt);
+  if (!parsed.success || data.status !== 'preview-only' || data.changed !== false || data.revision !== snapshot.revision ||
+      stableReceiptJson(parsed.data.request) !== stableReceiptJson(request)) throw Error('原著绑定预览回执不一致。');
+  return parsed.data;
+}
+
+export async function invokeBinding(snapshot: EditorProjectSnapshot, action: DesktopMuseCausalBindingCommand['action'], isCurrent: () => boolean) {
+  const data = await invoke(snapshot, session => DesktopMuseCausalBindingCommandSchema.parse({
+    name: 'script.causal-binding', session, expectedRevision: snapshot.revision, action,
+  }), isCurrent, action.kind !== 'plan');
+  if (action.kind === 'confirm') {
+    const parsed = MuseCausalBindingReceiptSchema.safeParse(data.receipt);
+    if (data.status !== 'confirmed' || !parsed.success || parsed.data.proof !== action.expectedProof ||
         stableReceiptJson(parsed.data.request) !== stableReceiptJson(action.request)) throw new UncertainMuseWrite();
   } else if (action.kind === 'withdraw' && data.status !== 'withdrawn') throw new UncertainMuseWrite();
   return data;

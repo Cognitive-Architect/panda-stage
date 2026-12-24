@@ -2582,6 +2582,28 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     await writeFile(path.join(root, assets[0]!.relativePath), replacement);
     expect(await wire.rehearsal(read)).toMatchObject({ ok: true, data: { causalReview: { rows: [{ status: 'unknown' }] } } });
     await writeFile(path.join(root, assets[0]!.relativePath), original);
+    const bindNative = (action: unknown) => ({ name: 'script.causal-binding', session: nativeScope(),
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, action });
+    const bindRequest = {...bindingRequest, operationId: randomUUID()};
+    const bindPreview = await wire.rehearsal(bindNative({kind:'plan', request:bindRequest}));
+    expect(bindPreview).toMatchObject({ok:true,data:{status:'preview-only'}});
+    const bindConfirm = bindNative({kind:'confirm', request:bindRequest, expectedProof:bindPreview.data.receipt.proof, confirm:true});
+    expect(await wire.rehearsal({...bindConfirm,name:'script.causal-binding.verified'})).toMatchObject({ok:false,code:'INVALID_REQUEST'});
+    expect(await wire.rehearsal(bindConfirm,false)).toMatchObject({ok:false,code:'INVALID_REQUEST'});
+    await writeFile(path.join(root, assets[0]!.relativePath), replacement);
+    expect(await wire.rehearsal(bindConfirm)).toMatchObject({ok:false,code:'REVISION_CONFLICT'});
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await writeFile(path.join(root, assets[0]!.relativePath), original);
+    expect(await wire.rehearsal(bindConfirm)).toMatchObject({ok:true,data:{status:'confirmed'}});
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const savedBindingProject = editorProjectStore.getSnapshot()!.project;
+    editorProjectStore.open(root, ProjectSchema.parse(JSON.parse(JSON.stringify(savedBindingProject))));
+    const omittedNative = {...causalQuery,snapshot:{...nativeScope(),revision:editorProjectStore.getSnapshot()!.revision},
+      target:{...causalQuery.target,causalReview:{...causalQuery.target.causalReview,bindings:[]}}};
+    expect(await wire.rehearsal(omittedNative)).toMatchObject({ok:true,data:{causalReview:{rows:[{confirmationId:bindRequest.operationId,status:'located'}]}}});
+    expect(await wire.rehearsal(bindNative({kind:'withdraw',sourceId:sourceRecordId,operationId:bindRequest.operationId,confirm:true}))).toMatchObject({ok:true,data:{status:'withdrawn'}});
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    editorProjectStore.open(root, clean);
     const nativeInitial = editorProjectStore.getSnapshot()!;
     const preview = await wire.rehearsal(nativeCommand({ kind: 'plan', request: nativeRequest }));
     expect(preview).toMatchObject({ ok: true, data: { status: 'preview-only' } });

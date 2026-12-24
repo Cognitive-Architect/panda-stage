@@ -4662,8 +4662,9 @@ export async function startDesktopAutomation(options: {
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
           : collectRehearsalReceipt
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'The candidate confirmation is not yet proven. Look up its original selection; do not repeat it.' }
-          : command.name === 'script.prop-revision.verified'
-          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '道具操作结果暂未确认，请核对原操作记录，不要重复提交。' }
+          : command.name === 'script.prop-revision.verified' || command.name === 'script.causal-binding.verified' ||
+            command.name === 'script.causal-binding' && command.action.kind === 'withdraw'
+          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '原著操作结果暂未确认，请核对原操作记录，不要重复提交。' }
           : command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
           : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
@@ -4785,7 +4786,7 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
-    const museCommand = command.data.name === 'script.prop-revision' || command.data.name === 'query' && 'snapshot' in command.data
+    const museCommand = command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name === 'query' && 'snapshot' in command.data
       ? command.data : undefined;
     if (museCommand) {
       const window = options.getWindow();
@@ -4824,9 +4825,9 @@ export async function startDesktopAutomation(options: {
         chunks.push(chunk);
       });
       let sent = false;
-      const unknownMuseWrite = () => sent && command.data.name === 'script.prop-revision' && command.data.action.kind !== 'plan';
+      const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding') && command.data.action.kind !== 'plan';
       const transportFailure = (message: string): DesktopAutomationResult => unknownMuseWrite()
-        ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '道具操作回执未能确认，请核对原操作记录，不要重复提交。' }
+        ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '原著操作回执未能确认，请核对原操作记录，不要重复提交。' }
         : failure('UNAVAILABLE', message);
       client.once('error', () => resolve(transportFailure('The formal rehearsal entry disconnected.')));
       client.once('close', () => resolve(transportFailure('The formal rehearsal response was incomplete.')));

@@ -488,12 +488,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
     if (guiFailure === 'wrong-scope' && command.name === 'query' && command.target.kind === 'project')
       return { ok: true, data: { session: { sessionId: guiSessionId, projectId: current.project.id, instanceId: editorProjectStore.getProjectInstanceId()! },
         revision: current.revision, project: { root: 'unrelated.pandastage' } } };
-    const mutation = command.name === 'script.prop-revision' && command.action.kind !== 'plan';
+    const mutation = (command.name === 'script.prop-revision' || command.name === 'script.causal-binding') && command.action.kind !== 'plan';
     if (mutation && guiFailure === 'refused') return { ok: false, code: 'REVISION_CONFLICT', message: '实际素材已变化' };
     if (mutation && guiFailure === 'unknown') return { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '结果未确认' };
     const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       sessionId: guiSessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
-      command: mutation ? { ...command, name: 'script.prop-revision.verified' } : command,
+      command: command.name === 'script.prop-revision' && command.action.kind !== 'plan' ? { ...command, name: 'script.prop-revision.verified' } :
+        command.name === 'script.causal-binding' && command.action.kind === 'confirm' ? { ...command, name: 'script.causal-binding.verified' } : command,
     }), () => false);
     if (result.ok && command.name === 'query' && command.target.kind === 'script-source') {
       const target = command.target;
@@ -623,6 +624,35 @@ it('previews exact source revision, lists original-shot prop review only, and se
       select('作品', sourceId);
       return current;
     };
+    const bindingGui = await renderProject(project, 'gui-causal-bind.pandastage');
+    await causalForm(causal);
+    await act(async () => button('预览确认此条原著绑定').click());
+    expect(editorProjectStore.getSnapshot()).toBe(bindingGui);
+    act(() => button('取消原著绑定预览').click());
+    expect(button('核验并确认原著绑定')).toBeUndefined();
+    await act(async () => button('预览确认此条原著绑定').click());
+    guiFailure = 'refused';
+    await act(async () => button('核验并确认原著绑定').click());
+    expect(editorProjectStore.getSnapshot()).toBe(bindingGui);
+    guiFailure = undefined;
+    await act(async () => button('预览确认此条原著绑定').click());
+    await act(async () => button('核验并确认原著绑定').click());
+    const confirmedGui = editorProjectStore.getSnapshot()!.project;
+    expect(confirmedGui.genesisScriptSources![0]!.causalBindings![0]!.request.binding).toEqual(causal.bindings[0]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const reopenedBinding = await renderProject(ProjectSchema.parse(JSON.parse(JSON.stringify(confirmedGui))), 'gui-causal-bound.pandastage');
+    await causalForm({...causal, bindings:[]});
+    expect(host.textContent).toContain('已确认原著绑定');
+    expect(host.textContent).toContain(causal.bindings[0]!.reason);
+    expect(editorProjectStore.getSnapshot()).toBe(reopenedBinding);
+    act(() => button('撤回原著绑定 · 记录 1').click());
+    act(() => button('取消撤回原著绑定').click());
+    expect(editorProjectStore.getSnapshot()).toBe(reopenedBinding);
+    act(() => button('撤回原著绑定 · 记录 1').click());
+    await act(async () => button('确认撤回原著绑定').click());
+    expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.causalBindings?.length ?? 0).toBe(0);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
     const laterGui = await renderProject(adoptedProp, 'gui-prop-later.pandastage');
     await causalForm(propRequest.causalReview);
     select('原道具出镜','1'); select('替换道具素材',thirdAsset);

@@ -1,6 +1,6 @@
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../../domain/scene/museCausalCut';
 import { useEffect, useRef, useState } from 'react';
-import { MuseCausalReviewSchema, MusePropRevisionReviewSchema, type MuseCausalReview, type MusePropRevisionReview, type MusePropRevisionRequest } from '../../../domain/models/museAdaptation';
+import { MuseCausalReviewSchema, MusePropRevisionReviewSchema, type MuseCausalReview, type MusePropRevisionReview, type MusePropRevisionRequest, type MuseCausalBindingReceipt } from '../../../domain/models/museAdaptation';
 import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
 import { previewMuseCausalReview, previewMusePropRevision } from '../../../domain/scene/museAdaptation';
@@ -12,7 +12,7 @@ import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
-import { invokeProp, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite } from './museReviewWorkbench';
+import { invokeProp, invokeBinding, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
 const ROLE = { motivation: '动机', prop: '道具', knowledge: '角色获知', payoff: '伏笔回收' };
@@ -52,6 +52,8 @@ function Review({ snapshot, source, disabled }: {
   const isCurrent = () => mounted.current && editorProjectStore.getSnapshot() === snapshot;
   const [unknown, setUnknown] = useState(false);
   const [notice, setNotice] = useState('');
+  const [bindingPlan, setBindingPlan] = useState<MuseCausalBindingReceipt>();
+  const [bindingWithdrawal, setBindingWithdrawal] = useState<string>();
   const [propPlan, setPropPlan] = useState<Awaited<ReturnType<typeof planPropRevisionFromWorkbench>>>();
   const [withdrawal, setWithdrawal] = useState<string>();
   const run = async (operation: () => Promise<void>) => {
@@ -103,7 +105,7 @@ function Review({ snapshot, source, disabled }: {
     return span.shot.audioClips.map((row, index) => ({ id: row.id, label: label(`${row.name} · ${row.startMs}–${row.endMs}ms`, index) }));
   };
   const invalidate = () => {
-    setPreview(undefined); setCut(undefined); setPropPreview(undefined); setPropPlan(undefined); setWithdrawal(undefined); setPropKey(''); setReplacement(''); setRevision(undefined); setError('');
+    setPreview(undefined); setCut(undefined); setPropPreview(undefined); setPropPlan(undefined); setBindingPlan(undefined); setBindingWithdrawal(undefined); setWithdrawal(undefined); setPropKey(''); setReplacement(''); setRevision(undefined); setError('');
   };
   const updateDraft = (index: number, patch: Partial<Draft>) => {
     invalidate();
@@ -208,6 +210,32 @@ function Review({ snapshot, source, disabled }: {
           } catch (failure) { fail(failure, '无法撤回。'); }
         }}>撤回{receipt.request.removeOccurrence ? '删场' : '缩短'} · {sequence?.name ?? '原序列'} · {shot?.name ?? '原镜头'} · 记录 {index + 1}（原源尾 {receipt.priorOutMs}ms）</Button>;
       })}
+      {!!source.causalBindings?.length && <fieldset><legend>已确认的原著因果绑定</legend>
+        {source.causalBindings.map((receipt, index) => {
+          const binding = receipt.request.binding;
+          const recordedSequence = project.editorialSequences?.find(item => item.id === receipt.request.sequenceId);
+          const span = recordedSequence && editorialClock(editorialView(project, recordedSequence.id)).spans.find(item => item.occurrence?.id === binding.occurrenceId);
+          const target = span && (span.shot.layers.find(item => item.id === binding.targetId)?.name ??
+            span.shot.dialogues.find(item => item.id === binding.targetId)?.text ??
+            span.shot.audioClips.find(item => item.id === binding.targetId)?.name ??
+            recordedSequence?.subtitleCues?.find(item => item.id === binding.targetId)?.text);
+          return <div key={receipt.request.operationId}>
+            <p>记录 {index + 1} · {recordedSequence?.name ?? '原作品'} · {span ? spanName(span) : '原出镜待核验'} ·
+              {adaptation.clues.find(item => item.key === binding.clueKey)?.text ?? '原著提示待核验'} ·
+              {CHANNEL[receipt.channel]} · {target ?? '原对象待核验'} · {ROLE[binding.role]} · {binding.mustKeep ? '必须保留' : '待导演判断'} · {binding.reason}</p>
+            {bindingWithdrawal === receipt.request.operationId ? <>
+              <p>只撤回此条作者绑定记录，不改动原生对象或原著内容。</p>
+              <Button disabled={unknown} onClick={() => void run(async () => {
+                setBindingWithdrawal(undefined);
+                await invokeBinding(snapshot, { kind: 'withdraw', sourceId: source.id, operationId: receipt.request.operationId, confirm: true }, isCurrent);
+                if (mounted.current) { invalidate(); setNotice('原著因果绑定已撤回。'); }
+              })}>确认撤回原著绑定</Button>
+              <Button variant="secondary" onClick={() => setBindingWithdrawal(undefined)}>取消撤回原著绑定</Button>
+            </> : <Button variant="secondary" disabled={unknown} onClick={() => { setBindingPlan(undefined); setBindingWithdrawal(receipt.request.operationId); }}>
+              撤回原著绑定 · 记录 {index + 1}</Button>}
+          </div>;
+        })}
+      </fieldset>}
       {!!source.propRevisions?.length && <fieldset><legend>已采纳的道具修订</legend>
         {source.propRevisions.map((receipt, index) => {
           const review = receipt.request.review;
@@ -245,6 +273,13 @@ function Review({ snapshot, source, disabled }: {
           {targets(spanFor(row.occurrenceId), row.channel).find(item => item.id === row.targetId)?.label ?? '原对象缺失'}
           {'reasonUnknown' in row ? ' · ' + row.reasonUnknown : ' · ' + row.locator!.projectTimeMs + 'ms'}
           {'pictureAsset' in row && row.pictureAsset?.mediaEvidence === 'actual-file-digest' && ' · 实际素材内容已核验'}
+          {row.confirmationId ? ' · 已确认原著绑定' : row.status === 'located' && <Button variant="secondary" disabled={unknown} onClick={() => void run(async () => {
+            setBindingPlan(undefined); setBindingWithdrawal(undefined); setCut(undefined);
+            const binding: Binding = { clueKey: row.clueKey, cueIndex: row.cueIndex, occurrenceId: row.occurrenceId,
+              shotId: row.shotId, takeId: row.takeId, targetId: row.targetId, role: row.role, reason: row.reason, mustKeep: row.mustKeep };
+            setBindingPlan(await planBindingFromWorkbench(snapshot, { sourceId: source.id, sourceVersion: adaptation.version,
+              sequenceId: preview.request.sequenceId, operationId: crypto.randomUUID(), binding }, isCurrent));
+          })}>预览确认此条原著绑定</Button>}
           {'locator' in row && row.locator?.canOpenShot && <Button variant="secondary" onClick={() => {
             if (editorProjectStore.getSnapshot() !== snapshot) return;
             const location = row.locator!;
@@ -252,6 +287,17 @@ function Review({ snapshot, source, disabled }: {
             if (shot) { scenePreviewStore.clear(); shotStore.select(shot.id); timelineUiStore.seek(location.shotTimeMs, shot.durationMs); }
           }}>回到镜头原时刻</Button>}
         </li>)}</ul>
+        {bindingPlan && <><p>待确认：{adaptation.clues.find(item => item.key === bindingPlan.request.binding.clueKey)?.text} ·
+          {occurrenceName(bindingPlan.request.binding.occurrenceId)} · {CHANNEL[bindingPlan.channel]} ·
+          {targets(spanFor(bindingPlan.request.binding.occurrenceId), bindingPlan.channel).find(item => item.id === bindingPlan.request.binding.targetId)?.label ?? '原对象待核验'} · {ROLE[bindingPlan.request.binding.role]} ·
+          {bindingPlan.request.binding.mustKeep ? '必须保留' : '待导演判断'} · {bindingPlan.request.binding.reason}。尚未写入工程。</p>
+          <Button disabled={unknown} onClick={() => void run(async () => {
+            const receipt = bindingPlan; setBindingPlan(undefined);
+            await invokeBinding(snapshot, { kind: 'confirm', request: receipt.request, expectedProof: receipt.proof, confirm: true }, isCurrent);
+            if (mounted.current) { invalidate(); setNotice('原著因果绑定已正式确认。'); }
+          })}>核验并确认原著绑定</Button>
+          <Button variant="secondary" onClick={() => setBindingPlan(undefined)}>取消原著绑定预览</Button>
+        </>}
         {operation === 'delete-scene' && <>
           <label>普通末次出镜缩短至源时刻（毫秒）<input type="number" min={0} value={out} onChange={event => {
             setOut(event.target.value); setCut(undefined); setError('');
@@ -291,7 +337,7 @@ function Review({ snapshot, source, disabled }: {
               {occurrenceName(item.row.occurrenceId)} · {item.layer.name}{item.row.status !== 'located' && ' · 原依据待核验'}</option>)}</select></label>
             {selectedProp && <><p>当前道具素材：{propAsset?.name ?? '素材缺失'} · 依据版本 {priorVersion ?? adaptation.version}</p>
               <label>替换道具素材<select value={replacement} onChange={event => { setReplacement(event.target.value); setPropPreview(undefined); setPropPlan(undefined); setError(''); }}>
-                <option value="">选择替换素材</option>{project.assets.filter(row => row.kind === 'image' && row.usage === 'prop' && row.id !== selectedProp.assetId)
+                <option value="">选择替换素材</option>{project.assets.filter((row): row is Extract<typeof row, { kind: 'image' }> => row.kind === 'image' && row.usage === 'prop' && row.id !== selectedProp.assetId)
                   .map((row, i) => <option key={row.id} value={row.id}>{i + 1} · {row.name} · {row.width}×{row.height}</option>)}
               </select></label>
               <MuseSourceRevisionControl multiple key={propKey} snapshot={snapshot} source={source} disabled={disabled} value={revision}
@@ -329,7 +375,7 @@ function Review({ snapshot, source, disabled }: {
       </>}
       {busy && <p role="status">正在核对正式工程…</p>}
       {notice && <p role="status">{notice}</p>}
-      {unknown && <p role="alert">道具操作结果未确认，请在工程中核对已有记录，不要重复提交。</p>}
+      {unknown && <p role="alert">道具操作结果未确认或原著绑定结果未确认，请在工程中核对已有记录，不要重复提交。</p>}
       {error && <p role="alert">{error}</p>}
     </fieldset>
   </details>;

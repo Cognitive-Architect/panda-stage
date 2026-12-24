@@ -1096,6 +1096,13 @@ export const DesktopMuseCausalWorkbenchQuerySchema = z.strictObject({
   snapshot: SessionSchema.extend({ revision: TimeMsSchema }),
 });
 
+export const DesktopMuseCausalBindingCommandSchema = z.strictObject({ name: z.literal('script.causal-binding'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('plan'), request: MuseCausalBindingRequestSchema }),
+    z.strictObject({ kind: z.literal('confirm'), request: MuseCausalBindingRequestSchema, expectedProof: z.hash('sha256'), confirm: z.literal(true) }),
+    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
+  ]) });
+export type DesktopMuseCausalBindingCommand = z.infer<typeof DesktopMuseCausalBindingCommandSchema>;
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopEditorialRevealSchema,
   DesktopCameraBorrowSchema,
@@ -1873,11 +1880,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     scope: z.enum(['personal', 'series', 'episode']), values: DirectorPreferencePatchSchema.nullable() }),
   z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),
   DesktopMusePropRevisionCommandSchema,
-  z.strictObject({ name: z.literal('script.causal-binding'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('plan'), request: MuseCausalBindingRequestSchema }),
-    z.strictObject({ kind: z.literal('confirm'), request: MuseCausalBindingRequestSchema, expectedProof: z.hash('sha256'), confirm: z.literal(true) }),
-    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
-  ]) }),
+  DesktopMuseCausalBindingCommandSchema,
   z.strictObject({ name: z.literal('script.causal-cut'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('plan'), request: MuseCausalShortenSchema }),
     z.strictObject({ kind: z.literal('apply'), request: MuseCausalShortenSchema, expectedDigest: z.hash('sha256') }),
@@ -2168,7 +2171,7 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopReferenceFootContactSchema,
   DesktopProductionComparisonWorkbenchSchema,
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
-  DesktopMusePropRevisionCommandSchema, DesktopMuseCausalWorkbenchQuerySchema,
+  DesktopMusePropRevisionCommandSchema, DesktopMuseCausalBindingCommandSchema, DesktopMuseCausalWorkbenchQuerySchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
     action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore' ||
       (action.kind === 'detail' && action.receiptMode === 'brief')),
