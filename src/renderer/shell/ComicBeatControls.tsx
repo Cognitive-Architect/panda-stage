@@ -17,6 +17,8 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
 }) {
   const [reeditId, setReeditId] = useState('');
   const [reactionId, setReaction] = useState('');
+  const [listenLineId, setListenLine] = useState('');
+  const [listenReactionId, setListenReaction] = useState('');
   const [effects, setEffects] = useState<string[]>([]);
   const [dialogueId, setDialogue] = useState('');
   const [visualDialogueId, setVisualDialogue] = useState('');
@@ -32,7 +34,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
   const [face, setFace] = useState('');
   const [mouth, setMouth] = useState<'keep' | 'freeze-rest'>('keep');
   const [overlayScope, setOverlayScope] = useState<'eyes' | 'style' | 'spirit'>('spirit');
-  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[] }>();
+  const [group, setGroup] = useState<{ id: string; revision: number; candidates: Candidate[]; listenerTrial?: boolean }>();
   const [seen, setSeen] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
   const [partial, setPartial] = useState<string>();
@@ -52,6 +54,10 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
   const voiceClip = line && comicInnerVoiceClip(shot, line.id);
   const canMuteVoice = !!voiceClip && !voiceClip.muted && voiceClip.volume > 0;
   const availableEffects = shot.audioClips.filter(clip => !clip.muted && clip.volume > 0 && canMuteComicEffect(shot, clip.id));
+  const listenLine = shot.dialogues.find(row => row.id === listenLineId);
+  const listenerChoices = shot.timelineEvents.filter(row => row.type === 'character-action' && listenLine?.speakerLayerId &&
+    listenLine.speakerLayerId !== row.layerId && shot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
+  const listenerReaction = listenerChoices.find(row => row.id === listenReactionId);
   const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
   const soundIds = effects.filter(id => availableEffects.some(clip => clip.id === id));
   const visualReady = !visual || !!visualLine && !!token.trim() && Number.isInteger(offsetFrames) && offsetFrames >= 0 &&
@@ -163,6 +169,34 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
         setGroup({ id, revision, candidates: data.candidates as Candidate[] });
         setSeen([]); setNotice(''); setPartial(undefined);
       })}>{reeditId ? '比较新触发与原版' : performanceMode ? '同场试播三种演法' : (hasQuietVariant ? '试播三版' : '试播两版') + (visual && visualLine ? '及仅反应' : '')}</Button>
+      <details><summary>听者反应三版</summary>
+        <label>触发对白原声<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setListenReaction(''); }}>
+          <option value="">选择对白</option>{shot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
+            <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
+        <label>独立听者动作<select value={listenReactionId} onChange={event => setListenReaction(event.target.value)}>
+          <option value="">选择对白首帧已编排的独立反应</option>{listenerChoices.map(row => <option key={row.id} value={row.id}>
+            {shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.name || '动作'} · {row.startMs}–{row.endMs} ms</option>)}</select></label>
+        <p>原版先编排独立反应；晚两帧或略去所选动作。既有眼神、声画及其它动作保留。仅接受已绑定的独立头部部件动作；不按动作名称猜测。没有独立瞳孔时可选择已有独立偏头动作。</p>
+        <Button disabled={blocked || !listenLine || !listenerReaction} onClick={() => dispatch(async run => {
+          if (!listenLine || !listenerReaction) return;
+          const selection = { dialogueId: listenLine.id, listenerLayerId: listenerReaction.layerId, eventId: listenerReaction.id };
+          const data = await run({ kind: 'start', goal: '比较明确听者反应节奏', shotIds: [shot.id], expectedRevision: revision,
+            variants: (['delay-two', 'omit'] as const).map((mode, index) => ({ label: String(index + 1), operations: [
+              { name: 'shot.comic-cue' as const, shotId: shot.id, input: { listenerReaction: { ...selection, mode } } },
+            ] })) });
+          const id = String(data.setId);
+          if (!life.current) { await release(id); return; }
+          const candidates = [...data.candidates as Candidate[]];
+          // Blind comparison presentation only; native IDs retain ownership.
+          for (let index = candidates.length - 1; index > 0; index--) {
+            const other = Math.floor(Math.random() * (index + 1));
+            [candidates[index], candidates[other]] = [candidates[other]!, candidates[index]!];
+          }
+          owned.current = { id, release };
+          setGroup({ id, revision, candidates: candidates.map((candidate, index) => ({ ...candidate, label: `方案 ${index + 1}` })), listenerTrial: true });
+          setSeen([]); setNotice(''); setPartial(undefined);
+        })}>匿名比较三版</Button>
+      </details>
     </> : <>
       <p>同一镜头起止与原时钟。试播不写工程；不自动选择版本。</p>
       {group.candidates.map(candidate => <div key={candidate.id}>
@@ -173,8 +207,14 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
           setPartial(undefined);
           if (result.status === 'previewed') setSeen(previous => [...previous, candidate.id]);
         })}>原速带声回看</Button>
-        {candidate.changed > 0 && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
+        {(candidate.changed > 0 || group.listenerTrial) && <Button disabled={blocked || revision !== group.revision || !seen.includes(candidate.id)}
           onClick={() => dispatch(async run => {
+            if (group.listenerTrial && candidate.changed === 0) {
+              await run({ kind: 'release', setId: group.id });
+              if (owned.current?.id === group.id) owned.current = undefined;
+              if (life.current) { setNotice('保留原版。'); setGroup(undefined); }
+              return;
+            }
             const result = await run({ kind: 'confirm', setId: group.id, candidateId: candidate.id, expectedRevision: group.revision,
               ...(partial === candidate.id ? { acceptPartialMedia: true } : {}) });
             if (result.status === 'confirmed') {

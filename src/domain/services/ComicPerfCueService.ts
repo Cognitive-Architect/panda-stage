@@ -13,9 +13,10 @@ import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { TimelineEvent } from '../models/timeline-event';
 import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs } from '../timeline/frame-grid';
-import { deleteCharacterActionEvent } from './CharacterActionEventService';
+import { deleteCharacterActionEvent, upsertCharacterActionEvent } from './CharacterActionEventService';
 import { DialogueService } from './DialogueService';
 import { isNarratorDialogue } from '../models/dialogue';
+import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 
 /** The exact native muting contract is also used to decide which choices the
@@ -147,11 +148,56 @@ function reeditComicCue(project: Project, shot: Shot, input: ComicPerfCue): Proj
   return rebuilt;
 }
 
-export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId }: ComicPerfCue,
+export function rehearseComicPerfCue(project: Project, shotId: string, { cue, target, muteEffects, omitReactionEventId, linePresentation, reeditCueId, listenerReaction }: ComicPerfCue,
   createId: () => string = () => crypto.randomUUID()): Project {
   const shot = project.shots.find(row => row.id === shotId);
   if (!shot || shot.sharedSceneLink) throw new Error('请选择有独立内容的镜头。');
   assertShotEditable(project, shotId);
+  if (listenerReaction) {
+    if (cue || target || muteEffects || omitReactionEventId || linePresentation || reeditCueId) throw Error('只选择一个听者反应。');
+    const { dialogueId, listenerLayerId, eventId, mode } = listenerReaction;
+    const line = shot.dialogues.find(row => row.id === dialogueId);
+    const layer = shot.layers.find(row => row.id === listenerLayerId);
+    const reaction = shot.timelineEvents.find(row => row.id === eventId);
+    const clip = shot.audioClips.find(row => row.id === line?.audioClipId && row.role === 'dialogue' && !row.muted && row.volume > 0);
+    if (!line?.speakerLayerId || line.speakerLayerId === listenerLayerId || !clip || line.voiceSplice ||
+        !project.assets.some(asset => asset.id === clip.assetId && asset.kind === 'audio') ||
+        !layer || layer.source.kind !== 'character' || layer.locked || reaction?.type !== 'character-action' || reaction.layerId !== layer.id)
+      throw Error('请选择有原声的对白及不同的明确听者独立反应。');
+    const characterId = layer.source.characterId;
+    const definition = project.characters.find(row => row.id === characterId);
+    const action = definition?.actions?.find(row => row.id === reaction.actionId);
+    const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, reaction.startMs));
+    const headParts = new Set(actor ? characterTemplateHeadParts(actor, layer).map(row => row.id) : []);
+    // Only native, formally bound head parts qualify: an action name is not a
+    // channel identity. Whole-image/bone/other-body tracks remain unsupported.
+    if (!action || !('kind' in action) || !action.tracks.length || action.boneTracks?.length ||
+        !action.headAnchorPartId || !headParts.has(action.headAnchorPartId) ||
+        action.tracks.some(track => !headParts.has(track.partId) ||
+          !['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(track.property)))
+      throw Error('只接受已绑定、独立可编辑的头部通道；整图或身体混合动作保留原版。');
+    const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(line.startMs, project.fps), project.fps);
+    const delayed = frameTimeMs(first + 2, project.fps);
+    const delta = delayed - reaction.startMs, end = reaction.endMs + delta;
+    const overlaps = (startMs: number, endMs: number) => startMs < end && reaction.startMs <= endMs;
+    const protectedOverlap = (range: { startMs: number; endMs: number } | undefined) => !range || !Number.isFinite(range.startMs) || !Number.isFinite(range.endMs) || range.endMs <= range.startMs ||
+      range.startMs < end && reaction.startMs < range.endMs;
+    if (reaction.startMs !== frameTimeMs(first, project.fps) || delta <= 0 || end > line.endMs || end > shot.durationMs ||
+        shot.timelineEvents.some(row => row.layerId === layer.id && row.id !== eventId && overlaps(row.startMs, row.endMs)) ||
+        shot.dialogues.some(row => row.id !== line.id && overlaps(row.startMs, row.endMs) &&
+          (row.speakerLayerId === layer.id || !row.speakerLayerId && row.characterId === (layer.source.kind === 'character' ? layer.source.characterId : null))) ||
+        layer.endEffectorLocks?.some(lock => protectedOverlap(lock.activeRange)) || layer.contactMarks?.length || layer.doorGrip ||
+        shot.layers.some(owner => owner.contactPasses?.some(pass => (owner.id === layer.id || pass.layerId === layer.id || pass.locks.some(lock => lock.layerId === layer.id)) && protectedOverlap(pass))) ||
+        layer.shotMotion?.tracks.length || layer.proceduralMotion || layer.maskTargets ||
+        shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id)))
+      throw Error('原版须已编排为对白首帧的独立反应，两帧延迟仍在对白且不跨保护或其它表演。');
+    // The existing comic omission verifies native source ownership, event
+    // anchors, related effects and dependent layers before either variant.
+    const omitted = rehearseComicPerfCue(project, shotId, { omitReactionEventId: eventId });
+    if (mode === 'omit') return omitted;
+    if (mode !== 'delay-two') throw Error('未知试演方式。');
+    return upsertCharacterActionEvent(project, shotId, layer.id, { eventId, actionId: reaction.actionId, startMs: delayed, endMs: end });
+  }
   if (reeditCueId) {
     if (!cue || !target || muteEffects || omitReactionEventId || linePresentation) throw Error('只重编选中的视觉触发。');
     return reeditComicCue(project, shot, { cue, target, reeditCueId });
