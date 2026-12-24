@@ -9,14 +9,16 @@ const Slot = z.strictObject({ attemptId: z.uuid(), requestFingerprint: z.string(
 type RequestIdentity = { attemptId: string; requestFingerprint: string };
 const Known = Slot.extend({ outcome: z.enum(['candidate', 'no-candidate', 'stopped']),
   candidateId: z.uuid().optional(),
+  admission: z.literal('not-dispatched').optional(),
   curveFingerprint: RepairCurveFingerprintSchema.optional(),
   terminalStop: z.strictObject({ reason: z.literal('oscillation'), source: z.literal('native-repeated-motion') }).optional(),
 }).refine(row => (!row.candidateId || row.outcome === 'candidate') && (!row.terminalStop || row.outcome === 'stopped') &&
-  (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)));
+  (!row.curveFingerprint || (row.outcome === 'candidate' && !!row.candidateId)) &&
+  (!row.admission || row.outcome === 'no-candidate'));
 const Reviewed = Slot.extend({ candidateId: z.uuid(), reason: RepairDirectorStopSchema,
   source: z.literal('director-judgment') });
 export type LocalRepairReservation = { index: number; claim: z.infer<typeof Slot> };
-type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string };
+type BudgetKey = { root: string; projectId: string; shotId: string; markerId: string; faceOccurrence?: string };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export function createRepairBudgetStore(userData: string) {
@@ -34,7 +36,7 @@ export function createRepairBudgetStore(userData: string) {
     const actual = await realpath(key.root);
     const root = process.platform === 'win32' ? actual.toLowerCase() : actual;
     return path.join(userData, 'rehearsal-drafts', hash([key.projectId.toLowerCase(), root]), 'local-repair',
-      hash([key.shotId.toLowerCase(), key.markerId.toLowerCase()]));
+      hash([key.shotId.toLowerCase(), key.markerId.toLowerCase(), ...(key.faceOccurrence ? ['face', key.faceOccurrence.toLowerCase()] : [])]));
   };
   const slot = (directory: string, index: number) => path.join(directory, String(index) + '.claim');
   const done = (directory: string, index: number) => path.join(directory, String(index) + '.result');
@@ -49,7 +51,7 @@ export function createRepairBudgetStore(userData: string) {
       if (item.requestFingerprint !== claim.requestFingerprint) throw new Error('Repair request reservation mismatch.');
       const result = await readBoundedJsonFile(done(directory, index), 512, Known, 'Local repair result');
       if (result && (result.attemptId !== item.attemptId || result.requestFingerprint !== item.requestFingerprint)) throw new Error('Repair result reservation mismatch.');
-      return { outcome: result?.outcome ?? 'unknown', candidateId: result?.candidateId };
+      return { outcome: result?.outcome ?? 'unknown', candidateId: result?.candidateId, admission: result?.admission };
     }
     return { outcome: 'unknown' as const };
   }

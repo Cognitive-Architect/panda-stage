@@ -38,3 +38,19 @@ export const RepairAttemptSchema = z.strictObject({
   heelLiftDeg: z.number().gt(0).max(45), delayFrames: z.int().min(0).max(92),
 });
 export type RepairAttempt = z.infer<typeof RepairAttemptSchema>;
+
+/** Face repair is limited to an exact native expression key and approved original
+ * source. This does not authorize visual inference or source-wide edits. */
+export const FaceRepairScopeSchema = z.strictObject({
+  shotId: z.uuid(), layerId: z.uuid(), facePartId: z.uuid(), expressionEventId: z.uuid(),
+  occurrence: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid() }).optional(),
+  range: RepairFrameRangeSchema, protectedRanges: z.array(RepairFrameRangeSchema).max(24).optional(),
+  originalAssetId: z.uuid(), originalSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  tier: z.literal('continuous'), maxAttempts: z.int().min(1).max(3),
+  maxElapsedMs: z.int().min(1).max(3_600_000), maxCostMinor: z.literal(0),
+  durableLocalBudget: z.literal(true),
+});
+export type FaceRepairScope = z.infer<typeof FaceRepairScopeSchema>;
+export const RehearsalRepairScopeSchema = z.union([RepairScopeSchema, FaceRepairScopeSchema]);
+export type RehearsalRepairScope = z.infer<typeof RehearsalRepairScopeSchema>;
+export const RehearsalRepairAttemptSchema = z.union([RepairAttemptSchema, z.strictObject({ cause: z.literal('restore-original-face') })]);

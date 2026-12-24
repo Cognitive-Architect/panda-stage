@@ -6,7 +6,7 @@ import { AssemblyHandRepairOperationGuardSchema } from './series-assembly-api';
 import { ArtworkCalibrationSchema } from '../domain/models/artworkRegistration';
 import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { EditorialReviewClueSchema, RehearsalAuditLocatorSchema, RehearsalContactSoundSchema } from './rehearsal-observation-audit';
-import { RepairAttemptSchema, RepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
+import { RepairAttemptSchema, RehearsalRepairAttemptSchema, RehearsalRepairScopeSchema, RepairVerdictSchema } from './rehearsal-repair-api';
 import { VoiceAuditionInputSchema, VoiceSampleSearchSchema } from '../domain/models/voiceAudition';
 import { CastingAuditionInputSchema } from '../domain/models/castingAudition';
 import { DirectorStyleCameraStart, DirectorStyleSoundStart, DirectorStyleGazeStart, DirectorStyleSceneStart, DirectorStyleGazeReceiptSchema, DirectorStyleReactionReceiptSchema, IntentRehearsalStart, IntentRehearsalNote, IntentRehearsalReveal } from './director-intent-rehearsal-api';
@@ -712,8 +712,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('casting-audition'), expectedRevision: TimeMsSchema, input: CastingAuditionInputSchema }),
     z.strictObject({ kind: z.literal('combine-reference-phases'), expectedRevision: TimeMsSchema, label: z.string().trim().min(1).max(120),
       picks: z.array(ReferencePhasePickSchema).min(1).max(6) }),
-    z.strictObject({ kind: z.literal('repair-start'), expectedRevision: TimeMsSchema, scope: RepairScopeSchema }),
-    z.strictObject({ kind: z.literal('repair-derive'), setId: z.uuid(), expectedRevision: TimeMsSchema, attempt: RepairAttemptSchema, attemptId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('repair-start'), expectedRevision: TimeMsSchema, scope: RehearsalRepairScopeSchema }),
+    z.strictObject({ kind: z.literal('repair-derive'), setId: z.uuid(), expectedRevision: TimeMsSchema, attempt: RehearsalRepairAttemptSchema, attemptId: z.uuid().optional() }),
     z.strictObject({ kind: z.literal('repair-batch'), expectedRevision: TimeMsSchema,
       items: z.array(z.strictObject({ setId: z.uuid(), attempt: RepairAttemptSchema })).min(1).max(8) }),
     z.strictObject({ kind: z.literal('repair-review'), setId: z.uuid(), candidateId: z.uuid(), expectedRevision: TimeMsSchema,

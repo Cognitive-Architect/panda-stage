@@ -35,7 +35,8 @@ import { assertShotEditable } from '../../domain/models/shotFinal';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { artworkReturnShotBlock, planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { repairNativeDelta, repairPermits, repairSource } from '../../domain/services/RehearsalRepairPolicy';
-import type { MainRepairBudget, RepairScope } from '../../shared/rehearsal-repair-api';
+import { planRehearsalFaceRepair } from '../../domain/services/RehearsalFaceRepairPolicy';
+import type { MainRepairBudget, RehearsalRepairScope } from '../../shared/rehearsal-repair-api';
 import { assessCastingAudition, auditionReferenceContext } from '../../domain/services/CastingAuditionEvidence';
 import { spliceReferencePhase } from '../../domain/services/ReferencePhaseSpliceService';
 import { FootContactRehearsalLimit } from '../../domain/services/FootContactRehearsalService';
@@ -129,7 +130,7 @@ type Set = {
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
   repairReadOnly?: true;
-  repair?: { scope: RepairScope; started: number; attempts: number; curveBases?: readonly string[]; observedCurves: Map<string, true>;
+  repair?: { scope: RehearsalRepairScope; started: number; attempts: number; curveBases?: readonly string[]; observedCurves: Map<string, true>;
     stopped?: 'no-gain' | 'worse' | 'uncertain' | 'oscillation' | 'time-cap' | 'attempt-cap';
     previewed: Map<string, { version: number; revision: number }>; reviewedId?: string; accepted?: string };
   candidates: Map<string, Candidate>;
@@ -880,6 +881,24 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const budget = action.scope.durableLocalBudget && editor.mainRepairBudget?.kind === 'start' ? editor.mainRepairBudget : undefined;
       if (action.scope.durableLocalBudget && !budget)
         return { ok: false, code: 'UNAVAILABLE', message: '持续试修须通过本地正式次数记录。' };
+      if ('facePartId' in action.scope) {
+        if (!budget) return { ok: false, code: 'UNAVAILABLE', message: '可信掉脸试修须经主进程核验实际素材及本地次数。' };
+        const planned = planRehearsalFaceRepair(editor.current.project, action.scope);
+        const set: Set = { id: crypto.randomUUID(), goal: '原生掉脸候选 · 保留导演判断', shotIds: [action.scope.shotId],
+          base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
+          repair: { scope: { ...action.scope, maxAttempts: budget.limit }, started: Date.now(), attempts: budget.consumed,
+            stopped: budget.stopped, observedCurves: new Map(), previewed: new Map() } };
+        const original = makeCandidate(set, '原版 · 不改动', set.base, []);
+        sets.set(set.id, set);
+        return result({ status: 'repair-ready', setId: set.id, revision: set.revision, source: {
+          shotId: action.scope.shotId, layerId: action.scope.layerId, markerId: planned.key.id,
+          ...(action.scope.occurrence && { occurrence: action.scope.occurrence }), frames: planned.frames,
+          originalAssetId: planned.original.id, originalSha256: planned.original.sha256, neighborFrames: planned.neighborFrames },
+          tier: action.scope.tier, attempts: budget.consumed,
+          durableBudget: { consumed: budget.consumed, known: budget.known, limit: budget.limit,
+            ...(budget.stopped && { stopped: budget.stopped }) },
+          hypotheses: ['恢复唯一已获准的原脸'], candidates: [summary(original, set.base)] });
+      }
       const context = repairSource(editor.current.project, action.scope);
       const set: Set = { id: crypto.randomUUID(), goal: '只复查获准的单次脚部支撑', shotIds: [action.scope.shotId],
         base: editor.current.project, revision: editor.current.revision, scopeOptions: { allowSharedDefinitions: true }, candidates: new Map(),
@@ -2973,6 +2992,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (!repair.stopped && Date.now() - repair.started >= repair.scope.maxElapsedMs) repair.stopped = 'time-cap';
         if (!tracked && !repair.stopped && repair.attempts >= repair.scope.maxAttempts) repair.stopped = 'attempt-cap';
         if (repair.stopped) return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, ...repairReceipt() });
+        if ('facePartId' in repair.scope) {
+          if (action.attempt.cause !== 'restore-original-face' || permit?.kind !== 'reserved')
+            return { ok: false, code: 'INVALID_REQUEST', message: '此试修仅支持恢复已确认的原脸。' };
+          const planned = planRehearsalFaceRepair(set.base, repair.scope);
+          const curveFingerprint = 'v1:' + bytesToHex(sha256(stableReceiptJson([
+            planned.key.id, planned.missing.id, planned.missing.sha256, planned.original.id, planned.original.sha256,
+          ])));
+          if (permit.curveFingerprints.includes(curveFingerprint)) {
+            repair.stopped = 'oscillation';
+            return result({ status: 'repair-stopped', setId: set.id, reason: repair.stopped, curveFingerprint, ...repairReceipt() });
+          }
+          const candidate = makeCandidate(set, '恢复原脸 · 待正式复看', planned.candidate, []);
+          return result({ status: 'repair-candidate', setId: set.id, candidate: summary(candidate, set.base),
+            curveFingerprint, verdict: 'needs-human-review', evidence: { frames: planned.frames, neighborFrames: planned.neighborFrames,
+              source: 'verified-native-expression-and-managed-file', pixelImprovementVerified: false, audioListeningVerified: false },
+            ...repairReceipt() });
+        }
+        if (action.attempt.cause === 'restore-original-face')
+          return { ok: false, code: 'INVALID_REQUEST', message: '脚部试修不接受脸部换件。' };
         const alternate = action.attempt.cause === 'alternate-support';
         const support = alternate ? repair.scope.alternate : repair.scope.ground;
         if (alternate && (!support || action.attempt.groundLocalYOffset !== undefined))
@@ -3538,6 +3576,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'conflict', revision: editor.current.revision,
             message: '移拍所依据的镜头或声音关系已变，请从当前镜头重新试演。' });
         }
+        if (repair && 'facePartId' in repair.scope)
+          return result({ status: 'repair-authorization-required', ...repairReceipt(),
+            message: '掉脸候选仅供导演正式复看与留存；尚无真实邻帧像素改善及原声核验证据，不自动采纳。' });
         if (repair && (!repairPermits(repair.scope.tier, 'local') || !action.repairApproval ||
             repair.reviewedId !== candidate.id || repair.previewed.get(candidate.id)?.version !== candidate.version ||
             repair.previewed.get(candidate.id)?.revision !== editor.current.revision || repair.accepted || repair.stopped ||
@@ -3566,7 +3607,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           if (conflicts.length) return result({ status: 'conflict', conflicts, revision: editor.current.revision,
             message: '采纳会改动导演锁定的内容。' });
         }
-        if (repair) repairNativeDelta(current, rebased.project, repair.scope);
+        if (repair && !('facePartId' in repair.scope)) repairNativeDelta(current, rebased.project, repair.scope);
         const dependencyConflicts = rehearsalSharedSceneDependencyConflicts(set.base, current, rebased.project);
         if (dependencyConflicts.length) return result({
           status: 'conflict', conflicts: dependencyConflicts, revision: editor.current.revision,

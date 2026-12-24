@@ -28,7 +28,8 @@ import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-
 import { RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, ScreeningObservationEvidenceSchema, type ScreeningObservationJournal, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
-import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
+import { verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
+import { RepairCurveFingerprintSchema, type FaceRepairScope, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { createRehearsalDraftStore } from './desktop-automation-rehearsal-drafts';
 import { gridCatalogDigest, gridMediaConflict, gridMediaReady, isolatedGridMediaChanges, pinGridMedia, pinProjectMedia, type GridMediaPin } from './desktop-automation-grid-media';
 import type { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
@@ -521,7 +522,16 @@ export async function startDesktopAutomation(options: {
     const token = await seriesContinuity.searchFrameProof(comparison.selection, project, root).catch(() => undefined);
     return token === comparison.token && live() === project;
   }
-  const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string;
+  async function verifyFaceRepair(root: string, session: ProductionReceipt['session'], revision: number, focus: FaceRepairScope) {
+    const snapshot = options.readLiveProjectSnapshot?.(root);
+    if (!snapshot || snapshot.openInstanceId !== session.instanceId || snapshot.project.id !== session.projectId || snapshot.revision !== revision)
+      throw new Error('当前工程快照已变。');
+    await verifyFaceRepairMedia(root, snapshot.project, focus);
+    const latest = options.readLiveProjectSnapshot?.(root);
+    if (!latest || latest.project !== snapshot.project || latest.openInstanceId !== session.instanceId || latest.revision !== revision)
+      throw new Error('工程在素材核验期间变化。');
+  }
+  const trackedRepairs = new Map<string, { shotId: string; markerId: string; directory: string; faceOccurrence?: string; faceScope?: FaceRepairScope;
     limit: number; revision: number; instanceId: number; scopeFingerprint: string; candidates: Map<string, LocalRepairReservation> }>();
   // One transient evidence/commit permission per exact marker in this Main.
   // A competing set can still preview, but cannot dispatch a new trial,
@@ -3997,8 +4007,15 @@ export async function startDesktopAutomation(options: {
             void (async () => {
               if (socket.destroyed) return;
               if (starting) {
-                const { shotId, markerId, maxAttempts } = starting.scope;
-                const directory = await repairBudget.locate({ ...bound, shotId, markerId });
+                const { shotId, maxAttempts } = starting.scope;
+                const faceScope = 'facePartId' in starting.scope ? starting.scope : undefined;
+                const markerId = 'facePartId' in starting.scope ? starting.scope.expressionEventId : starting.scope.markerId;
+                const faceOccurrence = faceScope ? faceScope.occurrence?.occurrenceId ?? 'source' : undefined;
+                if (faceScope) {
+                  try { await verifyFaceRepair(scope.root, command.session, starting.expectedRevision, faceScope); }
+                  catch { reply(failure('REVISION_CONFLICT', '没有核验到同一处实际缺件、唯一获准原脸及保护范围。')); return; }
+                }
+                const directory = await repairBudget.locate({ ...bound, shotId, markerId, faceOccurrence });
                 if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
                 const status = await repairBudget.read(directory);
                 if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
@@ -4012,8 +4029,8 @@ export async function startDesktopAutomation(options: {
                     const original = z.object({ shotId: z.uuid(), markerId: z.uuid() }).safeParse(result.data.source);
                     if (!original.success || original.data.shotId !== shotId || original.data.markerId !== markerId ||
                         result.data.revision !== starting.expectedRevision)
-                      return failure('REVISION_CONFLICT', '未核对到原脚部试修范围。');
-                    trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit,
+                      return failure('REVISION_CONFLICT', '未核对到原试修范围。');
+                    trackedRepairs.set(result.data.setId, { shotId, markerId, directory, limit, faceOccurrence, faceScope,
                       revision: starting.expectedRevision, instanceId: command.session.instanceId, scopeFingerprint: createHash('sha256').update(stableReceiptJson({ ...starting.scope, durableLocalBudget: true })).digest('hex'), candidates: new Map() });
                     if (trackedRepairs.size > 128) trackedRepairs.delete(trackedRepairs.keys().next().value!);
                   }
@@ -4022,7 +4039,7 @@ export async function startDesktopAutomation(options: {
                 return;
               }
               if (!follow || !tracked) return;
-              const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId });
+              const directory = await repairBudget.locate({ ...bound, shotId: tracked.shotId, markerId: tracked.markerId, faceOccurrence: tracked.faceOccurrence });
               if (directory !== tracked.directory) {
                 reply(failure('REVISION_CONFLICT', '同一疑点的工程位置已变，请重新授权。'));
                 return;
@@ -4081,16 +4098,44 @@ export async function startDesktopAutomation(options: {
                   reply({ ok: true, data: { status: 'repair-attempt-recorded', attemptId: request.attemptId,
                     // Main accounting proves the historical result, not Renderer candidate liveness.
                     outcome: original.outcome, candidateAvailability: 'unavailable',
+                    ...('admission' in original && original.admission && { admission: original.admission }),
                     ...(original.candidateId && { historicalCandidateId: original.candidateId }),
                     durableBudget: { ...repairBudgetCounts(status), limit: tracked.limit } } });
                   return true;
                 };
                 if (await prior()) return;
+                if (tracked.faceScope) {
+                  if (follow.attempt.cause !== 'restore-original-face') {
+                    reply(failure('INVALID_REQUEST', '脸部试修只接受获准原脸恢复。')); return;
+                  }
+                  try { await verifyFaceRepair(scope.root, command.session, follow.expectedRevision, tracked.faceScope); }
+                  catch { reply(failure('REVISION_CONFLICT', '原脸、换件缺件或授权已变化，保留原版。')); return; }
+                } else if (follow.attempt.cause === 'restore-original-face') {
+                  reply(failure('INVALID_REQUEST', '脚步试修不接受脸部换件。')); return;
+                }
                 const reservation = await repairBudget.reserve(directory, tracked.limit, request);
                 if (!reservation && await prior()) return;
                 if (!reservation || reservation.budget.stopped) {
                   reply(stop(reservation?.budget ?? await repairBudget.read(directory)));
                   return;
+                }
+                // Durable reservation is an await boundary. Re-check source
+                // bytes/authority after it; a proven pre-dispatch rejection
+                // consumes the conservative slot but records no admission.
+                if (tracked.faceScope) {
+                  try { await verifyFaceRepair(scope.root, command.session, follow.expectedRevision, tracked.faceScope); }
+                  catch {
+                    const accounted = await repairBudget.settle(directory, reservation, {
+                      outcome: 'no-candidate', admission: 'not-dispatched',
+                    }).catch(() => undefined);
+                    reply({ ok: true, data: { status: 'repair-no-candidate', setId: follow.setId,
+                      admission: 'not-dispatched', reason: 'source-changed-before-dispatch',
+                      ...(request && { attemptId: request.attemptId }),
+                      durableBudget: { ...repairBudgetCounts(accounted ?? reservation.budget), limit: tracked.limit },
+                      ...(!accounted && { accounting: 'unconfirmed' }),
+                    } });
+                    return;
+                  }
                 }
                 // A lost dispatch or result never frees a slot and never proves a terminal stop.
                 if (socket.destroyed) return;
@@ -4574,7 +4619,7 @@ export async function startDesktopAutomation(options: {
             let release: (() => void) | undefined;
             if (tracked) {
               const directory = await repairBudget.locate({ root: scope.root, projectId: command.session.projectId,
-                shotId: tracked.shotId, markerId: tracked.markerId }).catch(() => undefined);
+                shotId: tracked.shotId, markerId: tracked.markerId, faceOccurrence: tracked.faceOccurrence }).catch(() => undefined);
               if (directory !== tracked.directory || tracked.instanceId !== command.session.instanceId || tracked.revision !== beforeRevision)
                 return failure('REVISION_CONFLICT', '试修所依据的镜头已经变化，请重新明确授权。');
               release = acquireRepairScope(directory);
