@@ -173,6 +173,21 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
       status: 'completed', measuredSamples: 2, contourScope: 'isolated-native-character-parts-in-stage-grid', visibilityBasis: 'unknown',
       frameSamples: [{ protrusionPx: 1, visibleAlphaFraction: null }, { protrusionPx: 2, visibleAlphaFraction: null }],
     } });
+    const breakdownId = randomUUID();
+    snapshot = { ...snapshot, project: noFront, revision: 8 };
+    observations.request({ ...cmd, jobId: breakdownId, expectedRevision: 8, silhouetteProbe: { ...cmd.silhouetteProbe!,
+      includeVisibilityBreakdown: true }, samples: { kind: 'times', timesMs: [0] } }, root);
+    await observations.whenSettled(breakdownId);
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'verified-current', frameSamples: [{ status: 'measured', visibilityBreakdown: {
+        scope: 'in-stage-alpha-only', stageClipping: 'unknown', fullContourVisibleFraction: null,
+        foregroundLossFraction: 0, visibleFraction: 1 } }] } });
+    await writeFile(asset, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(0, 0, 0, 128) }));
+    expect(await observations.inspectAuthorized({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+      data: { mediaFreshness: 'unverified-current', measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
+    snapshot = { ...snapshot, revision: 9 };
+    expect(observations.inspect({ name: 'job.status', jobId: breakdownId })).toMatchObject({ ok: true,
+      data: { measuredSamples: 0, frameSamples: [{ status: 'unknown' }] } });
     observations.cancelActiveCapture();
   } finally {
     await rm(temp, { recursive: true, force: true });

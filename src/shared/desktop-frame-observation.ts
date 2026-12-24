@@ -44,6 +44,7 @@ export const ObservationReachProbeSchema = z.strictObject({
 export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
 
 export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid(), includeProtrusion: z.literal(true).optional(),
+  includeVisibilityBreakdown: z.literal(true).optional(),
   tipPartId: z.string().min(1).max(160).optional(), torsoPartIds: z.array(z.string().min(1).max(160)).min(1).max(32).optional() })
   .refine(probe => probe.tipPartId || probe.torsoPartIds
     ? probe.tipLayerId === probe.torsoLayerId && !!probe.tipPartId && !!probe.torsoPartIds &&

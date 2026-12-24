@@ -110,5 +110,9 @@ function planPartSilhouette(project: Project, shot: Shot, layerId: string, tipId
     } catch { return false; }
   }));
   if (!verifiedPartTimes.size) return;
+  // The native owner is composited into one raster before the owner transform.
+  // Isolated Part contours prove location, not source-over transmittance of
+  // separately transformed rasters. Keep visibility unknown until that common
+  // pre-transform composition grid has been verified by the native renderer.
   return { hasFront: false, hasTipMask: false, lanes, verifiedPartTimes };
 }

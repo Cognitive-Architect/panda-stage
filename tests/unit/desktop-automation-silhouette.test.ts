@@ -23,6 +23,18 @@ it('measures the farthest tip pixel to the nearest real torso pixel, including a
   expect(hidden.visibleAlphaFraction).toBeLessThan(visible.visibleAlphaFraction!);
 });
 
+it('separates mask loss from foreground attenuation on the actual in-stage alpha grid', () => {
+  const tip = png([[2, 2], [3, 2]]);
+  const torso = png([[1, 1]]);
+  const clipped = png([[2, 2, 128], [3, 2]]);
+  const front = png([[3, 2, 128]]);
+  const result = measureSilhouetteAlpha(width, height, tip, torso, front, true, clipped);
+  expect(result.visibilityBreakdown).toEqual({ scope: 'in-stage-alpha-only', stageClipping: 'unknown',
+    fullContourVisibleFraction: null, maskLossFraction: 127 / 510, foregroundLossFraction: 128 / 510,
+    visibleFraction: 0.5 });
+  expect(result.protrusionPx).toBe(Math.sqrt(5));
+});
+
 it('reports no protrusion when the tip is inside, and unknown if either contour is absent', () => {
   const point = png([[1, 1]]);
   const empty = png([]);
@@ -62,6 +74,15 @@ it('isolates explicit adaptive Parts without changing source pivot or pose and r
   expect(visual.parts.filter(part => part.visible !== false)).toEqual(originalVisual.parts.filter(part =>
     part.source.kind === 'adaptive-part' && part.source.characterPartId === ids[1]));
   expect(JSON.stringify(project)).toBe(original);
+  const visibility = planFlatSilhouette(project, shot, { ...probe, tipPartId: ids[0]!, torsoPartIds: [ids[1]!],
+    includeVisibilityBreakdown: true }, [0, 42]);
+  // Native owner flattening + resampling need not commute with isolated
+  // source-over. A valid contour is not permission to infer visibility.
+  expect(visibility).toMatchObject({ hasFront: false, verifiedPartTimes: new Set([0, 42]) });
+  expect(visibility?.lanes.map(lane => lane.role)).toEqual(['tip', 'torso']);
+  const transformed = ProjectSchema.parse({ ...project, shots: [{ ...shot, layers: [{ ...shot.layers[0]!, scaleX: 0.5, scaleY: 0.5, rotationDeg: 25 }] }] });
+  expect(planFlatSilhouette(transformed, transformed.shots[0]!, { ...probe, includeVisibilityBreakdown: true }, [0]))
+    .toMatchObject({ hasFront: false, lanes: [{ role: 'tip' }, { role: 'torso' }], verifiedPartTimes: new Set([0]) });
   expect(planFlatSilhouette(project, shot, { ...probe, tipPartId: 'missing' }, [0])).toBeUndefined();
   const hidden = ProjectSchema.parse({ ...project, shots: [{ ...shot, layers: [{ ...shot.layers[0]!,
     characterPartOverrides: { [ids[1]!]: { visible: false } } }] }] });

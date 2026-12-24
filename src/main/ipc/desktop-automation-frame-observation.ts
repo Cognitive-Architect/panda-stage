@@ -452,6 +452,11 @@ class FrozenObservationMedia implements ExportPreparationMediaReader {
     return true;
   }
 
+  capturedImages(root: string, project: Project) {
+    const assets = project.assets.filter(asset => this.fingerprints?.has(this.key(root, asset)));
+    return assets.length === this.fingerprints?.size && assets.every(asset => asset.kind === 'image') ? assets : [];
+  }
+
   private key(root: string, asset: Asset) {
     return JSON.stringify([root, asset.id, asset.relativePath, asset.sha256, asset.mimeType]);
   }
@@ -876,10 +881,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       },
     })) };
   };
-  const describeSilhouette = (batch: Batch, silhouette: FlatSilhouette) => {
+  const describeSilhouette = (batch: Batch, silhouette: FlatSilhouette, mediaFreshness: 'frozen-only' | 'verified-current' | 'unverified-current' = 'frozen-only') => {
     const { probe, times, samples } = silhouette;
+    const current = getSnapshot(batch.scope.root);
+    const currentVersion = current?.project.id === batch.scope.session.projectId && current.openInstanceId === batch.scope.session.instanceId &&
+      current.revision === batch.revision && current.dirty === batch.snapshotDirty;
+    const stale = !currentVersion || mediaFreshness === 'unverified-current';
     const frameSamples = times.map(shotTimeMs => {
-      const read = samples?.get(shotTimeMs);
+      const read = !stale ? samples?.get(shotTimeMs) : undefined;
       const valid = read && batch.assessment.every(({ job }) => {
         const frame = job?.frames?.find(row => row.shotTimeMs === shotTimeMs);
         return job && frame && verifiedFrameReader(job)(frame.path);
@@ -890,7 +899,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     });
     const measuredSamples = frameSamples.filter(frame => frame.status === 'measured').length;
     const status = batch.status === 'completed' || batch.status === 'partial'
-      ? measuredSamples === frameSamples.length ? 'completed' : measuredSamples ? 'partial'
+      ? stale ? 'unknown' : measuredSamples === frameSamples.length ? 'completed' : measuredSamples ? 'partial'
         : frameSamples.some(sample => 'tipPixels' in sample) ? 'unknown' : 'failed'
       : batch.status;
     const peak = probe.includeProtrusion ? frameSamples.reduce<{ shotTimeMs: number; protrusionPx: number; farthestTipPixel: { x: number; y: number } | null } | null>(
@@ -899,7 +908,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         ? { shotTimeMs: sample.shotTimeMs, protrusionPx: sample.protrusionPx, farthestTipPixel: sample.farthestTipPixel ?? null } : current, null) : undefined;
     return { jobId: batch.id, kind: 'silhouette-observation', status, revision: batch.revision,
       ...(waitingForTurn(batch) && { queued: true, waitingForRenderer: true }), temporary: true, retentionMs, ...probe,
-      basis: 'native-transparent-source-over', measuredSamples, frameSamples,
+      basis: 'native-transparent-source-over', measuredSamples, frameSamples, mediaFreshness,
+      contourGrid: 'in-stage-only', fullContourOutsideStage: 'unknown',
+      ...(stale && { invalidation: currentVersion ? 'current-media-not-verified' : 'project-version-changed' }),
       coverage: summarizeSilhouetteCoverage(frameSamples, silhouette.fps),
       ...(silhouette.plan.hasTipMask && { tipVisibilityBasis: 'formal-coverage-mask' }),
       ...(!silhouette.plan.hasFront && !silhouette.plan.verifiedPartTimes && { foregroundBasis: 'no-drawable-layer' }),
@@ -2448,7 +2459,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   !batch.cancelling && sameSnapshot(getSnapshot(projectRoot), frozenBaseline)) {
                 const measured = measureSilhouetteAlpha(renderSettings.width, renderSettings.height,
                   tip, torso, front, silhouette.probe.includeProtrusion, clippedTip);
-                samples.set(time, silhouette.plan.verifiedPartTimes ? { ...measured, visibleAlphaFraction: null } : measured);
+                const visibilityKnown = !silhouette.plan.verifiedPartTimes;
+                samples.set(time, visibilityKnown ? measured : { ...measured, visibleAlphaFraction: null, visibilityBreakdown: undefined });
               }
             } catch { /* No pixel receipt for a missing or invalid frame. */ }
           }
@@ -3173,6 +3185,26 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return ok(describeConsumer(batch, jobId, true));
     },
     async inspectAuthorized(cmd: JobCommand): Promise<DesktopAutomationResult> {
+      const batch = batches.get(cmd.jobId);
+      if (cmd.name === 'job.status' && batch?.silhouette?.probe.includeVisibilityBreakdown &&
+          (batch.status === 'completed' || batch.status === 'partial')) {
+        // Check the exact frozen managed image identities with the existing
+        // bounded reader, then recheck the candidate identity after awaiting.
+        const snapshot = getSnapshot(batch.scope.root);
+        let current = false;
+        if (snapshot?.project.id === batch.scope.session.projectId && snapshot.openInstanceId === batch.scope.session.instanceId &&
+            snapshot.revision === batch.revision && snapshot.dirty === batch.snapshotDirty) {
+          const verifier = new FrozenObservationMedia(mediaReader, OBSERVATION_IMAGE_BUDGET / 2, true);
+          try {
+            current = await verifier.verifyFrozenImages(batch.scope.root, snapshot.project,
+              batch.frozenMedia.capturedImages(batch.scope.root, snapshot.project), batch.frozenMedia);
+          } catch { /* Missing or replaced managed source invalidates current evidence. */ }
+          finally { verifier.clear(); }
+          current = current && sameSnapshot(getSnapshot(batch.scope.root), snapshot) && batches.get(cmd.jobId) === batch;
+        }
+        if (batches.get(cmd.jobId) !== batch) return fail('NOT_FOUND', 'The silhouette observation is no longer retained.');
+        return ok(describeSilhouette(batch, batch.silhouette, current ? 'verified-current' : 'unverified-current'));
+      }
       const job = jobs.get(cmd.jobId);
       if (cmd.name !== 'job.status' || !job?.authorization || job.status !== 'completed') return inspect(cmd);
       if (!await canDeliver(job)) return fail('REVISION_CONFLICT', '表演认可或保存来源已变化，请重新查找。');
