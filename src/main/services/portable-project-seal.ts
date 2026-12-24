@@ -143,8 +143,8 @@ async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
 }
 
 export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
-  const { bytes: _bytes, ...sealed } = await readVerifiedSeal(packagePath, expectedSha256);
-  return sealed;
+  const { project, entries, originProjectId, sealedProjectId, revision, sha256 } = await readVerifiedSeal(packagePath, expectedSha256);
+  return { project, entries, originProjectId, sealedProjectId, revision, sha256 };
 }
 
 /** Persist the exact original envelope in the explicitly chosen, newly created

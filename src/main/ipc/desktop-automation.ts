@@ -3086,7 +3086,7 @@ export async function startDesktopAutomation(options: {
                         name: 'rehearsal', session: command.session, action: { kind: 'batch-shortlist', setId: prior.setId,
                           ranking: { ...prior.ranking, maxNewMeasurements: 0 }, ...prior.selection,
                           verifyCachedBasis: true },
-                      }, undefined, result => { resolve(result); return undefined; }));
+                      }, undefined, async result => { resolve(result); return undefined; }));
                       if (!probe.ok || probe.data.setId !== prior.setId || probe.data.revision !== expectedRevision ||
                           probe.data.baselineDigest !== prior.baseline || probe.data.status !== 'batch-shortlist' || probe.data.autoStatus === 'running') {
                         reply({ ok: true, data: historic }); return;

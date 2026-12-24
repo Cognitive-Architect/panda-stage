@@ -304,7 +304,7 @@ it('decodes the alternate source only in the chosen temporary occurrence and kee
       await rename(file, file + '.retained');
       return openReadOnly(...args);
     });
-    await expect(inspect(sampleJob.jobId)).rejects.toThrow('影片或交付任务已变化');
+    await expect(inspect(sampleJob.jobId)).rejects.toThrow('范围核验期间成片已变化，请重新核对这一份。');
     fileRace.mockRestore();
     expect((await inspect(sampleJob.jobId)).handback).toMatchObject({ file: 'missing', savedProject: { status: 'frozen-version' } });
     expect((await inspect(sampleJob.jobId)).handback?.temporaryDecision).toBeUndefined();
