@@ -40,6 +40,10 @@ export function EditorialPickupPanel({ snapshot, sequence, disabled }: {
     return actor?.mode === 'adaptive-parts' ? contactHandBones(resolveEffectiveRig(actor, layer)).map(hand =>
       ({ id: `${layer.id}:${hand.id}`, name: `${layer.name} · ${hand.name ?? hand.semanticSlot}` })) : [];
   }) ?? [];
+  const leftGrip = (fields.leftHand ?? '').split(':')[0];
+  const leftActor = left?.layers.find(row => row.id === leftGrip);
+  const leftCharacter = project.characters.find(row => leftActor?.source.kind === 'character' && row.id === leftActor.source.characterId);
+  const rig = leftCharacter?.mode === 'adaptive-parts' && leftActor ? resolveEffectiveRig(leftCharacter, leftActor) : undefined;
   const grip = (side: 'left' | 'right') => {
     const [actorLayerId, handBoneId] = (fields[side + 'Hand'] ?? '').split(':');
     return { actorLayerId, handBoneId, gripMarkId: fields[side + 'Grip'] };
@@ -57,9 +61,9 @@ export function EditorialPickupPanel({ snapshot, sequence, disabled }: {
       <label>前镜头出场<select value={occurrenceId} onChange={event => { setOccurrenceId(event.currentTarget.value); setDraft(undefined); setFields({}); }}>
         <option value="">请选择</option>{sequence.occurrences.slice(0, -1).map((row, i) => <option key={row.id} value={row.id}>第 {i + 1} 次 · {project.shots.find(shot => shot.id === row.shotId)?.name}</option>)}</select></label>
       {left && right && occurrence && incoming && <>
-        <p>接到：{right.name}。保持原文漏接、落地和已认可切点；仅用已有真手姿势。</p>
+        <p>接到：{right.name}。保持原文漏接、落地和已认可切点；仅用已有真手姿势与明确装配。</p>
         {selected ? <>
-          <p>已采纳 · F{selected.input.pickupFrame} 开始持有。</p>
+          <p>已采纳 · F{selected.input.pickupFrame} 开始持有。{selected.input.followThrough && ` 转身 F${selected.input.followThrough.switchFrame}–${selected.input.followThrough.endFrame}。`}</p>
           <label>较晚的真实拾取帧<input type="number" min={selected.input.pickupFrame + 1} value={fields.pickup ?? ''} onChange={event => change('pickup', event.currentTarget.value)} /></label>
           <Button variant="secondary" onClick={() => update(() => {
             const plan = planShorterPropPickup(project, sequence.id, occurrence.id, selected.takeId, Number(fields.pickup));
@@ -76,10 +80,28 @@ export function EditorialPickupPanel({ snapshot, sequence, disabled }: {
           {select('后镜手骨', 'rightHand', hands(right))}{select('后镜握点', 'rightGrip', marks(right.layers.find(row => row.id === fields.rightProp), 'grip'))}
           <label>落地帧<input type="number" min={2} value={fields.landing ?? ''} onChange={event => change('landing', event.currentTarget.value)} /></label>
           <label>拾取帧<input type="number" min={3} value={fields.pickup ?? ''} onChange={event => change('pickup', event.currentTarget.value)} /></label>
+          {rig && leftCharacter?.mode === 'adaptive-parts' && <details><summary>可选：拾取后转身与目光</summary>
+            {select('侧面装配', 'turnSkin', (leftCharacter.skins ?? []).filter(row => row.partImages && Object.keys(row.partImages).length))}
+            {fields.turnSkin && <>
+              {select('支撑脚', 'turnFoot', (rig.bones ?? []).filter(row => row.semanticSlot === 'foot.L' || row.semanticSlot === 'foot.R').map(row => ({ id: row.id, name: row.name ?? row.semanticSlot! })))}
+              {select('头部骨骼', 'turnHead', (rig.bones ?? []).filter(row => row.semanticSlot === 'head').map(row => ({ id: row.id, name: row.name ?? '头部' })))}
+              {select('目光目标', 'turnLook', left.layers.filter(row => row.id !== leftActor?.id && row.id !== left.backgroundLayerId))}
+              {select('指定表情（可选）', 'turnEmotion', leftCharacter.expressions ?? [])}
+              <label>转身帧<input type="number" value={fields.turnStart ?? ''} onChange={event => change('turnStart', event.currentTarget.value)} /></label>
+              <label>恢复帧<input type="number" value={fields.turnEnd ?? ''} onChange={event => change('turnEnd', event.currentTarget.value)} /></label>
+              <label>原头向角度<input type="number" value={fields.frontAxis ?? ''} onChange={event => change('frontAxis', event.currentTarget.value)} /></label>
+              <label>侧面头向角度<input type="number" value={fields.turnAxis ?? ''} onChange={event => change('turnAxis', event.currentTarget.value)} /></label>
+            </>}
+          </details>}
           <Button variant="secondary" onClick={() => update(() => {
             const input = PropPickupComparisonSchema.parse({ sequenceId: sequence.id, outgoingOccurrenceId: occurrence.id, incomingOccurrenceId: incoming.id,
               sourceId: source?.sourceId, outcomeLabel: source?.label, outgoingPropId: fields.leftProp, incomingPropId: fields.rightProp,
-              landingFrame: Number(fields.landing), pickupFrame: Number(fields.pickup), ground: { layerId: fields.ground, markId: fields.groundMark }, incomingHand: grip('right'), outgoingHand: grip('left') });
+              landingFrame: Number(fields.landing), pickupFrame: Number(fields.pickup), ground: { layerId: fields.ground, markId: fields.groundMark }, incomingHand: grip('right'), outgoingHand: grip('left'),
+              ...(rig && fields.turnSkin ? { followThrough: { skinId: fields.turnSkin, switchFrame: Number(fields.turnStart), endFrame: Number(fields.turnEnd),
+                supports: [{ boneId: fields.turnFoot, layerId: fields.ground, markId: fields.groundMark }],
+                look: { headBoneId: fields.turnHead, targetLayerId: fields.turnLook, frontAxisDeg: fields.frontAxis?.trim() ? Number(fields.frontAxis) : NaN,
+                  turnedAxisDeg: fields.turnAxis?.trim() ? Number(fields.turnAxis) : NaN },
+                ...(fields.turnEmotion ? { expressionId: fields.turnEmotion } : {}) } } : {}) });
             const plan = planPropPickupComparison(project, input); setDraft({ snapshot, input, plan });
             setNotice(plan.receipt.status === 'pickup-comparison' ? '已准备原生拾取比较。' : 'reason' in plan.receipt ? plan.receipt.reason : '已有拾取，不重复补拍。');
           })}>检查拾取候选</Button>

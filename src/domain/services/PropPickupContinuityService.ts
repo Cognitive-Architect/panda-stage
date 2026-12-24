@@ -24,6 +24,11 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 import { hasVisibleMappedPalm } from './prop-contact-visuals';
+import { prepareShotCamera } from '../shot-camera';
+import { resolveLayerVisualParts } from '../selectors/visualParts';
+import { resolveExpressionVisualSource } from '../models/character';
+import { planAppearanceTurn } from './AppearanceTurnService';
+import { upsertExpressionEventAtTime } from './ExpressionEventService';
 
 type Hand = PropPickupContinuity['incomingHand'];
 const distance = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -242,13 +247,99 @@ export function planPropPickupComparison(project: Project, raw: PropPickupCompar
   } catch (error) {
     return blocked(error instanceof Error ? '已有原生拾取姿势尚不可用：' + error.message : '已有原生拾取姿势尚不可用。');
   }
-  const compared = inspectPropPickupContinuity(hold.project, input);
+  let authoredProject = hold.project;
+  const follow = input.followThrough;
+  if (follow) {
+    // Work on an occurrence-private authoring snapshot; the shared source is
+    // not edited. Only the resulting Shot delta is retained as the native take.
+    if (follow.switchFrame <= input.pickupFrame || frameTimeMs(follow.endFrame, project.fps) > proof.outgoingLastSourceMs)
+      return blocked('转身与视线必须在拾取后、原切点前完整恢复；请重新选择范围。');
+    try {
+      const { expressionId, ...turn } = follow;
+      const privateProject = ProjectSchema.parse({ ...authoredProject, shotTakes: undefined,
+        editorialSequences: undefined, activeEditorialSequenceId: undefined });
+      const privateShot = privateProject.shots.find(row => row.id === outgoing.id)!;
+      let next = privateProject;
+      const begin = frameTimeMs(turn.switchFrame, project.fps), end = frameTimeMs(turn.endFrame, project.fps);
+      if (expressionId) {
+        if (privateShot.timelineEvents.some(event => event.type === 'expression' && event.layerId === actor.id &&
+          event.startMs >= begin && event.startMs <= end)) return blocked('转身区段已有表情关键帧，保留手修。');
+        const restore = sample(privateProject, privateShot, begin - 1).find(row => row.id === actor.id)?.currentExpressionId;
+        if (!restore) return blocked('原表情无法独立恢复。');
+        next = upsertExpressionEventAtTime(next, outgoing.id, actor.id, expressionId, begin, () => pickupEventId(input, 'expression'), 'frame');
+        next = upsertExpressionEventAtTime(next, outgoing.id, actor.id, restore, end, () => pickupEventId(input, 'restore-expression'), 'frame');
+      }
+      const turnPlan = planAppearanceTurn(next, outgoing.id, {
+        ...turn, layerId: actor.id,
+        grip: { propLayerId: input.outgoingPropId, handBoneId: input.outgoingHand.handBoneId, markId: input.outgoingHand.gripMarkId },
+      });
+      if (turnPlan.status !== 'planned' || turnPlan.gazeStatus !== 'verified')
+        return blocked('所选转身角度或明确视线缺少原生图像/方向证据。');
+      next = turnPlan.project;
+      const turned = next.shots.find(row => row.id === outgoing.id)!;
+      if (expressionId && (sample(next, turned, begin).find(row => row.id === actor.id)?.currentExpressionId !== expressionId ||
+          sample(next, turned, end).find(row => row.id === actor.id)?.currentExpressionId !==
+            sample(privateProject, privateShot, end).find(row => row.id === actor.id)?.currentExpressionId))
+        return blocked('未能核对指定表情及原表情恢复。');
+      const originalCamera = prepareShotCamera(privateProject, privateShot, 'static');
+      const candidateCamera = prepareShotCamera(next, turned, 'static');
+      const stableShot = { ...turned, timelineEvents: turned.timelineEvents.map(event =>
+        event.id === turnPlan.switchEventId ? { ...event, id: pickupEventId(input, 'turn') } :
+        event.id === turnPlan.restoreEventId ? { ...event, id: pickupEventId(input, 'restore-turn') } : event) };
+      // Recheck all sampled grip frames and every active foot/hand lock after
+      // combining explicit expression and turn; never infer a new movement.
+      for (let frame = turn.switchFrame - 1; frame <= turn.endFrame; frame++) {
+        const at = frameTimeMs(frame, project.fps);
+        const before = sample(privateProject, privateShot, at).find(row => row.id === actor.id);
+        const after = sample(next, turned, at).find(row => row.id === actor.id);
+        if (expressionId && frame >= turn.switchFrame && frame < turn.endFrame) {
+          const character = next.characters.find(row => row.id === proof.incomingHeld.characterId);
+          const expression = character?.expressions?.find(row => row.id === expressionId);
+          const source = expression && resolveExpressionVisualSource(expression);
+          const targetPartId = character?.mode === 'adaptive-parts' ? character.faceBinding?.targetPartId : undefined;
+          const visual = after && resolveLayerVisualParts(next, turned, after, at, undefined, { omitTemporalEffects: true });
+          const face = visual?.activeFace;
+          // A model-level expression ID can remain set while lip-sync takes
+          // over the same face, or while the actual target part is hidden.
+          // Only claim the selected visible image projection when its exact
+          // native face asset and part agree; unknown Graphic/mouth composition
+          // is not evidence of the requested expression.
+          if (!after || !after.visible || after.opacity <= 0.01 || after.currentExpressionId !== expressionId ||
+              source?.kind !== 'image' || !targetPartId || face?.source !== 'expression' ||
+              face.currentExpressionId !== expressionId || face.assetId !== source.assetId ||
+              face.currentExpressionAssetId !== source.assetId ||
+              // The native replacement can expose its target even while a
+              // prior authored appearance track says hidden: do not override
+              // that explicit animator decision just to prove an emotion.
+              after.animationValues?.some(value => value.target.kind === 'character-part' &&
+                value.target.partId === targetPartId && (value.property === 'appearance.visible' || value.property === 'appearance.opacity') &&
+                value.value <= 0.01) ||
+              !visual?.parts.some(part =>
+                part.source.kind === 'adaptive-part' && part.source.characterPartId === targetPartId &&
+                part.assetId === source.assetId && part.visible !== false && (part.opacity ?? 1) * after.opacity > 0.01 &&
+                part.localRect.width > 0 && part.localRect.height > 0 && !part.vectorSkin?.fallback && !part.bitmapSkinStatus?.fallback))
+            return blocked('续接段指定表情的正式可见图像未获证实（口型、素材或部件可能覆盖）；保留原演法。');
+        }
+        if (pickupTakeDigest(originalCamera(at)) !== pickupTakeDigest(candidateCamera(at))) return blocked('续接表演改变正式机位。');
+        if (!before || !after || pickupTakeDigest(before.characterBonePose) !== pickupTakeDigest(after.characterBonePose))
+          return blocked('转身或表情改变已有骨骼姿势/锁定，保留原版。');
+        const held = stableShot.layers.find(row => row.id === input.outgoingPropId)!;
+        if (!heldHand(next, stableShot, held, input.outgoingHand, at))
+          return blocked('续接表演未能保住真实握点。');
+      }
+      authoredProject = ProjectSchema.parse({ ...authoredProject, shots: authoredProject.shots.map(row => row.id === outgoing.id ? stableShot : row) });
+    } catch (error) {
+      return blocked(error instanceof Error ? error.message : '无法校验转身与视线。');
+    }
+  }
+
+  const compared = inspectPropPickupContinuity(authoredProject, input);
   if (compared.status !== 'already-authored' || compared.outcome.outcome !== proof.outcome.outcome ||
       compared.landingMs !== proof.landingMs || compared.cutMs !== proof.cutMs) {
     return blocked('未能同时保住漏接落地、已有拾起抬升和原切点；不生成试演。');
   }
 
-  const authored = hold.project.shots.find(row => row.id === outgoing.id)!;
+  const authored = authoredProject.shots.find(row => row.id === outgoing.id)!;
   const priorTakes = project.shotTakes ?? [];
   const prior = priorTakes.find(row => row.shotId === outgoing.id);
   const originalId = prior?.activeId ?? crypto.randomUUID(), takeId = crypto.randomUUID();
@@ -280,9 +371,14 @@ export function planPropPickupComparison(project: Project, raw: PropPickupCompar
   return { original, candidate, planDigest, startTimeMs: span.startMs + proof.evidence.approach[0]!.timeMs,
     receipt: { ...proof, status: 'pickup-comparison' as const, pickupAtMs: compared.pickupAtMs,
       heldUntilFrame: hold.releaseFrame, maxSampledHoldGapPx: hold.maxHoldGapPx, transientTakeId: takeId,
-      nativeModelOnly: true, applied: false, sourceShotUnchanged: true, planDigest } };
+      nativeModelOnly: true, applied: false, sourceShotUnchanged: true, ...(follow && { followThrough: follow }), planDigest } };
 }
 
+
+function pickupEventId(input: PropPickupComparison, tag: string) {
+  const hex = pickupTakeDigest({ input, tag });
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
 function pickupTakeDigest(value: unknown) {
   return bytesToHex(sha256(new TextEncoder().encode(stableReceiptJson(value))));
