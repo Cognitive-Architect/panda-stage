@@ -8,7 +8,9 @@ import type { DirectorReceipt } from '../../shared/desktop-automation-director-a
 import { applyRehearsalChanges, invertRehearsalChanges, readRehearsalValue } from '../../domain/services/RehearsalChanges';
 import { animationTargetIdentity, ShotMotionSchema } from '../../domain/models/animationCore';
 import { observeDirectorRootTrackEvidence, observeDirectorUnitTarget } from '../../domain/services/observeDirectorUnitTarget';
-import type { PortableProductionProgress } from '../services/portable-project-seal';
+import { verifyPortableClaimTarget, type PortableProductionProgress } from '../services/portable-project-seal';
+import { PortableClaimOriginSchema, portableRootKeyScope, portableTargetOperationId, type PortableRootKeyContinuation } from '../services/portable-production-continuation';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { Project } from '../../domain/models/project';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
@@ -47,6 +49,7 @@ const journalSchema = z.strictObject({
   // This is an explicitly retained plan and checkpoint, not an executable disk queue.
   plan: ProductionScriptSchema.refine(plan => typeof plan !== 'string'),
   status: z.enum(['active', 'stopped', 'cancelled']),
+  portableClaim: PortableClaimOriginSchema.optional(),
   units: z.array(z.strictObject({ id: UnitId, state: UnitState,
     step: Step.optional(), proof: Proof.optional(), takeOwner: z.uuid().nullable().optional(), baselineDigest: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
     original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional(),
@@ -77,13 +80,13 @@ export function createProductionRecoveryStore(userData: string) {
       if (result && result.operationId !== operationId) throw Error('Production recovery identity mismatch.');
       return result;
     },
-    write: (journal: ProductionRecoveryJournal) => {
+    write: (journal: ProductionRecoveryJournal, createOnly = false) => {
       const targetPath = file(journal.operationId);
       const snapshot = journalSchema.parse(journal);
       const previous = writes.get(journal.operationId);
       const pending = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() =>
         writeDurableJsonFile(snapshot, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
-          maxBytes, label: 'Production recovery checkpoint' }));
+          maxBytes, label: 'Production recovery checkpoint', ...(createOnly && { replaceExisting: false }) }));
       writes.set(journal.operationId, pending);
       const release = () => { if (writes.get(journal.operationId) === pending) writes.delete(journal.operationId); };
       void pending.then(release, release);
@@ -426,6 +429,7 @@ export async function inspectProductionRestart(journal: ProductionRecoveryJourna
     });
     const eligible = journal.status === 'cancelled' ? [] : candidates;
     return { data: { operationId: journal.operationId, baseRevision: journal.baseRevision, durable: true,
+      ...(journal.portableClaim && { portableClaim: journal.portableClaim }),
       status: productionRestartState(journal.status, units, eligible.length),
       units: units.map(row => {
         const blockedBy = blocked.get(row.id);
@@ -456,7 +460,23 @@ export async function capturePortableProductionProgress(store: ReturnType<typeof
       .flatMap(slot => slot.binding.kind === 'image' ? [slot.binding.assetId] : []);
     const state = row.state === 'verified' ? step?.status === 'succeeded' ? 'verified' : 'partial'
       : row.state === 'pending' ? (journal.status === 'cancelled' ? 'cancelled' : 'unstarted') : row.state;
-    return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(original && { original }),
+    let continuation: PortableRootKeyContinuation | undefined;
+    const savedUnit = journal.units[index]!;
+    if (!journal.portableClaim && state === 'unstarted' && !original && !savedUnit.directorDispatch &&
+        !savedUnit.exportDispatch && !savedUnit.step && !savedUnit.proof && !unit.dependsOn?.length &&
+        journal.status === 'stopped' && evidence.data.eligible.includes(unit.id) &&
+        'revise' in unit && unit.revise.target.kind === 'root-key' && savedUnit.takeOwner === null &&
+        savedUnit.baselineDigest && productionRevisionBaseline(project, unit.revise) === savedUnit.baselineDigest) {
+      const scope = portableRootKeyScope(project, unit.revise);
+      const selected = unit.revise.candidates.find(candidate => candidate.id === unit.revise.select);
+      if (scope && typeof selected?.value === 'number') {
+        continuation = { kind: 'numeric-root-key', shotId: unit.revise.shotId,
+          layerId: unit.revise.target.layerId, timeMs: unit.revise.target.timeMs, property: unit.revise.target.property,
+          value: selected.value, baselineDigest: savedUnit.baselineDigest, ...scope };
+        assets.push(scope.assetId);
+      }
+    }
+    return { id: row.id, dependsOn: unit.dependsOn ?? [], state, ...(original && { original }), ...(continuation && { continuation }),
       assetIds: [...new Set([...assets, ...('script' in unit ? Object.values(unit.audioByOrdinal ?? {})
         .flatMap(audio => audio.audioAssetId && project.assets.some(asset => asset.id === audio.audioAssetId) ? [audio.audioAssetId] : []) : [])])],
       ...(row.blockedBy && { sourceBlocker: row.blockedBy }) };
@@ -465,4 +485,55 @@ export async function capturePortableProductionProgress(store: ReturnType<typeof
   if (!after || digest(after) !== checkpointDigest) throw Error('Production checkpoint changed while sealing.');
   return { operationId, originProjectId: project.id, sourceRevision: revision, sourceStatus: journal.status,
     checkpointDigest, planDigest: digest(journal.plan), units };
+}
+
+/** A new local authorization creates only the existing native stopped
+ * recovery journal; the native production.resume performs the actual edit.
+ * No claimed operation is executed by sealing, receiving, or claiming. */
+export async function claimPortableProductionUnit(store: ReturnType<typeof createProductionRecoveryStore>, service: ProjectService,
+  request: { projectRoot: string; projectId: string; sha256: string; sourceOperationId: string; sourceUnitId: string; authorize: 'claim-unstarted-unit' }) {
+  const operationId = portableTargetOperationId(request.projectId, request.sourceOperationId, request.sourceUnitId);
+  if (operationId === request.sourceOperationId || request.authorize !== 'claim-unstarted-unit') throw Error('Explicit target authorization is required.');
+  return service.withSavedSnapshot(request.projectRoot, async document => {
+    if (document.project.id !== request.projectId) throw Error('The receiving Project identity changed.');
+    const root = await productionRoot(document.projectRoot);
+    const prior = await store.read(operationId);
+    if (prior) {
+      if (prior.projectId !== request.projectId || prior.root !== root || prior.portableClaim?.sourceOperationId !== request.sourceOperationId ||
+          prior.portableClaim.sourceUnitId !== request.sourceUnitId || prior.portableClaim.packageSha256 !== request.sha256)
+        throw Error('The original target claim belongs to different evidence.');
+      return { operationId, portableClaim: prior.portableClaim, status: 'already-claimed', wroteProject: false, authorization: 'target-local-claim-only',
+        next: 'query-target-operation-only' };
+    }
+    const claim = await verifyPortableClaimTarget(document.projectRoot, document.project, request.sha256, request.sourceOperationId, request.sourceUnitId);
+    if (claim.operationId !== operationId || productionRevisionTakeOwner(document.project, claim.unit.revise) !== null ||
+        productionRevisionBaseline(document.project, claim.unit.revise) !== claim.baselineDigest) throw Error('The receiving revision baseline changed.');
+    const journal: ProductionRecoveryJournal = { version: 1, operationId, root, projectId: request.projectId,
+      signature: digest(['portable-claim', request.projectId, claim.origin, claim.unit]), baseRevision: 0, status: 'stopped',
+      portableClaim: claim.origin, plan: { units: [claim.unit] },
+      units: [{ id: claim.unit.id, state: 'pending', baselineDigest: claim.baselineDigest, takeOwner: null }] };
+    await store.write(journal, true);
+    return { operationId, portableClaim: claim.origin, status: 'claimed-unstarted', wroteProject: false, authorization: 'target-local-claim-only',
+      next: 'explicit-production-resume' };
+  });
+}
+
+/** Reconcile the retained receiver evidence immediately before resuming an
+ * unstarted claimed native unit, including the actual selected media bytes.
+ * A previously executed/unknown unit is never made pending by this check. */
+export async function verifyPortableClaimResume(service: ProjectService, root: string, journal: ProductionRecoveryJournal) {
+  if (!journal.portableClaim || journal.units.length !== 1 || journal.units[0]?.state !== 'pending' ||
+      journal.units[0].original || journal.units[0].directorDispatch || journal.units[0].proof) throw Error('No unstarted claimed unit.');
+  const origin = journal.portableClaim;
+  return service.withSavedSnapshot(root, async document => {
+    if (document.project.id !== journal.projectId || await productionRoot(document.projectRoot) !== journal.root)
+      throw Error('The receiving Project identity changed.');
+    const claim = await verifyPortableClaimTarget(document.projectRoot, document.project, origin.packageSha256, origin.sourceOperationId, origin.sourceUnitId);
+    if (claim.operationId !== journal.operationId || stableReceiptJson(claim.origin) !== stableReceiptJson(origin) ||
+        stableReceiptJson({ units: [claim.unit] }) !== stableReceiptJson(journal.plan) ||
+        claim.baselineDigest !== journal.units[0]?.baselineDigest ||
+        productionRevisionBaseline(document.project, claim.unit.revise) !== claim.baselineDigest ||
+        productionRevisionTakeOwner(document.project, claim.unit.revise) !== null)
+      throw Error('The original claimed revision or dependency evidence changed.');
+  });
 }

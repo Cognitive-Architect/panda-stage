@@ -484,6 +484,7 @@ it('seals only selected stopped native production evidence, independently rechec
     { id: 'unknown', importMedia: { path: join(sourceParent, 'private-local.wav') } },
     { id: 'independent', script: '镜头：独立' },
   ] });
+  if (typeof plan === 'string' || !('units' in plan)) throw Error('Expected native unit plan');
   const journal: ProductionRecoveryJournal = { version: 1, operationId, signature: 'never-transfer-this-signature',
     root: await productionRoot(origin.projectRoot), projectId: saved.id, baseRevision: 0, status: 'stopped', plan,
     units: [{ id: 'prior', state: 'settled', proof: { kind: 'shots', ids: [shotId] },
@@ -579,6 +580,7 @@ it('rechecks three selected asset IDs referencing one retained file within the u
   const plan = ProductionScriptSchema.parse({ units: assetIds.map((assetId, index) => ({
     id: 'use' + index, script: '镜头：续作', audioByOrdinal: { '1': { audioAssetId: assetId } },
   })) });
+  if (typeof plan === 'string' || !('units' in plan)) throw Error('Expected native unit plan');
   await store.write({ version: 1, operationId, signature: 'local-checkpoint', root: await productionRoot(source.projectRoot),
     projectId: source.project.id, baseRevision: 0, status: 'stopped', plan,
     units: assetIds.map((_id, index) => ({ id: 'use' + index, state: 'pending' })) });
@@ -623,6 +625,7 @@ it('receives the native split manifest without pretending missing dependencies a
     ...assets.map((asset, index) => ({ id: 'use' + index, script: '镜头：续作', audioByOrdinal: { '1': { audioAssetId: asset.id } } })),
     { id: 'independent', script: '镜头：独立' },
   ] });
+  if (typeof plan === 'string' || !('units' in plan)) throw Error('Expected native unit plan');
   const journal: ProductionRecoveryJournal = { version: 1, operationId, signature: 'local-only', root: await productionRoot(source.projectRoot),
     projectId: source.project.id, baseRevision: 0, status: 'stopped', plan,
     units: ['use0', 'use1', 'independent'].map(id => ({ id, state: 'pending' })) };

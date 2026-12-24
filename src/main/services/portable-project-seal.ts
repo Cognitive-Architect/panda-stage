@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { ProductionRecoveryBlockerSchema } from '../../shared/structured-script-input';
+import { PortableRootKeyContinuationSchema, portableRootKeyRevision, portableRootKeyScope, portableTargetOperationId, type PortableClaimOrigin } from './portable-production-continuation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 // The original bounded self-contained envelope stays the default. The
@@ -186,11 +187,14 @@ const PortableProductionProgressSchema = z.strictObject({
     original: z.strictObject({ requestId: z.uuid().optional(), jobId: z.uuid().optional() }).optional(),
     assetIds: z.array(z.uuid()).max(128),
     sourceBlocker: ProductionRecoveryBlockerSchema.optional(),
+    continuation: PortableRootKeyContinuationSchema.optional(),
   })).min(1).max(32),
 }).refine(progress => {
   const seen = new Set<string>();
   return progress.units.every(unit => {
-    if (seen.has(unit.id) || unit.dependsOn.some(id => !seen.has(id)) || new Set(unit.assetIds).size !== unit.assetIds.length) return false;
+    if (seen.has(unit.id) || unit.dependsOn.some(id => !seen.has(id)) || new Set(unit.assetIds).size !== unit.assetIds.length ||
+        (unit.continuation && (progress.sourceStatus !== 'stopped' || unit.state !== 'unstarted' || unit.original ||
+          unit.dependsOn.length || unit.sourceBlocker || !unit.assetIds.includes(unit.continuation.assetId)))) return false;
     seen.add(unit.id);
     return true;
   });
@@ -246,6 +250,11 @@ async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   if (project.id !== envelope.projectId || (envelope.progress &&
       (envelope.progress.originProjectId !== envelope.originProjectId || envelope.progress.sourceRevision !== envelope.revision ||
         envelope.progress.units.some(unit => unit.assetIds.some(id => !project.assets.some(asset => asset.id === id)))))) throw denied();
+  for (const unit of envelope.progress?.units ?? []) {
+    if (!unit.continuation) continue;
+    const scope = portableRootKeyScope(project, portableRootKeyRevision(unit.continuation));
+    if (!scope || scope.assetId !== unit.continuation.assetId || scope.scopeDigest !== unit.continuation.scopeDigest) throw denied();
+  }
   entries.delete('project.json');
   const managed = new Map<string, ManagedAsset>();
   if (envelope.version === 2) {
@@ -392,6 +401,34 @@ export async function createPortableManagedReadCache(root: string, base: Portabl
   };
 }
 type ManagedReadCache = Awaited<ReturnType<typeof createPortableManagedReadCache>>;
+
+export async function verifyPortableClaimTarget(root: string, project: Project, sha256: string, sourceOperationId: string, sourceUnitId: string) {
+  const { receipt, base } = await readPortableReceiveReceipt(root, project.id, sha256);
+  if (project.id === receipt.originProjectId || project.id === receipt.sealedProjectId)
+    throw Error('A target claim requires a distinct native receiving Project identity.');
+  const progress = base.progress;
+  const source = progress?.units.find(unit => unit.id === sourceUnitId);
+  if (!progress || progress.operationId !== sourceOperationId || progress.sourceStatus !== 'stopped' ||
+      !source || source.state !== 'unstarted' || !source.continuation || source.original || source.sourceBlocker ||
+      source.dependsOn.length) throw Error('The retained source receipt contains no independent, unstarted numeric root-key unit.');
+  const revision = portableRootKeyRevision(source.continuation);
+  const scope = portableRootKeyScope(project, revision);
+  if (!scope || scope.assetId !== source.continuation.assetId || scope.scopeDigest !== source.continuation.scopeDigest)
+    throw Error('The receiving Shot or its selected scope changed.');
+  const cache = await createPortableManagedReadCache(root, base);
+  for (const assetId of source.assetIds) {
+    const original = selectedManagedAsset(base, assetId);
+    const local = project.assets.find(row => row.id === assetId);
+    if (!local || local.relativePath !== original.asset.relativePath) throw Error('A selected dependency changed.');
+    const proof = await cache(original.item);
+    if (proof.state !== 'verified' || proof.sha256 !== original.item.sha256 || proof.byteCount !== original.item.byteCount ||
+        (local.sha256 && local.sha256 !== proof.sha256)) throw Error('A selected managed dependency is missing or changed.');
+  }
+  const origin: PortableClaimOrigin = { sourceOperationId, sourceUnitId, originProjectId: receipt.originProjectId,
+    packageSha256: sha256, planDigest: progress.planDigest, checkpointDigest: progress.checkpointDigest, sourceRevision: progress.sourceRevision };
+  return { operationId: portableTargetOperationId(project.id, sourceOperationId, sourceUnitId),
+    origin, unit: { id: sourceUnitId, revise: revision }, baselineDigest: source.continuation.baselineDigest };
+}
 
 /** The caller's selected page refers to catalog IDs, never arbitrary paths. */
 export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
@@ -593,7 +630,10 @@ export async function inspectPortableProgress(root: string, current: Project, ba
   return { ...progress, evidenceScope: 'source-recovery-receipt-and-selected-managed-asset-bindings',
     sourceEvidence: 'package-bound-source-recovery-only', authorization: 'not-established',
     units: progress.units.map(unit => ({
-      ...unit, managedAssets: unit.assetIds.map(assetId => ({ assetId, state: assetStates.get(assetId)! })),
+      ...unit, ...(unit.continuation && { targetClaim: {
+        operationId: portableTargetOperationId(current.id, progress.operationId, unit.id),
+        status: 'target-claim-state-not-checked', next: 'query-target-or-explicitly-claim-unit',
+      } }), managedAssets: unit.assetIds.map(assetId => ({ assetId, state: assetStates.get(assetId)! })),
       blockedByManagedAssets: unit.assetIds.filter(id => assetStates.get(id) !== 'verified'),
       next: unit.state === 'unknown' ? 'query-original-owner-only' : unit.state !== 'unstarted' ? 'review-source-receipt-only'
         : unit.assetIds.some(id => assetStates.get(id) !== 'verified') ? 'restore-selected-managed-dependency'

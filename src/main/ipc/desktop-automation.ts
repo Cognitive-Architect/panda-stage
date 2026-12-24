@@ -12,7 +12,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 import { canonicalFeedbackRoot, createProductionFeedbackDraftStore } from './desktop-production-feedback-drafts';
 import { feedbackDraftPreview, rankFeedbackDrafts } from '../../shared/production-feedback-draft';
-import { capturePortableProductionProgress, createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
+import { portableTargetOperationId } from '../services/portable-production-continuation';
+import { capturePortableProductionProgress, claimPortableProductionUnit, verifyPortableClaimResume, createProductionRecoveryStore, productionCopyProof, productionDirectorNoChangeProof, productionOutputIdentity, inspectProductionRestart, productionUnitInputs, productionRoot, savedProductionProject, productionRevisionBaseline, productionRevisionTakeOwner, verifyProductionRecoveryProof,
   type ProductionRecoveryJournal, type ProductionRecoveryProof } from './desktop-automation-production-recovery';
 import { cameraBorrowCatalog, cameraBorrowPlanDigest, cameraBorrowReference } from '../../domain/services/CameraBorrowService';
 import type { CameraBorrowReference } from '../../domain/models/cameraBorrow';
@@ -650,7 +651,7 @@ export async function startDesktopAutomation(options: {
     return { ok: true, data: { operationId, session: job.session, baseRevision: job.revision, status,
       ...(job.generation ? { generation: job.generation } : {}),
       ...(job.steps ? { steps: job.steps } : {}), ...(result ? { result } : {}),
-      ...(job.recovery ? { durable: true, recoveryUnits: job.recovery.units.map(({ id, state, original }) =>
+      ...(job.recovery ? { durable: true, ...(job.recovery.portableClaim && { portableClaim: job.recovery.portableClaim }), recoveryUnits: job.recovery.units.map(({ id, state, original }) =>
         ({ id, state, ...(original ? { original } : {}) })) } : {}),
       ...(status === 'unknown' && job.write ? { recoveryTarget: {
         kind: job.write.kind, revision: job.write.revision, unitId: job.write.unit?.id,
@@ -725,7 +726,7 @@ export async function startDesktopAutomation(options: {
         ...(job.generation && { generation: job.generation }),
         ...(job.steps && { steps: steps.map(({ message, ...step }) => ({ ...step, ...(message !== undefined && { messageWithheld: true }) })) }),
         ...(safeResult && { result: safeResult }),
-        ...(job.recovery && { durable: true, recoveryUnits: data.recoveryUnits }),
+        ...(job.recovery && { durable: true, recoveryUnits: data.recoveryUnits, ...(job.recovery.portableClaim && { portableClaim: job.recovery.portableClaim }) }),
         ...(recovery && { recoveryTarget: {
           kind: recovery.kind, revision: recovery.revision, unitId: recovery.unit?.id,
           ...('jobId' in recovery ? { jobId: recovery.jobId } : { requestId: recovery.requestId }),
@@ -1948,6 +1949,11 @@ export async function startDesktopAutomation(options: {
                     : 'Nothing is proven eligible to continue. Check the original operation; no write was repeated.'));
                   return;
                 }
+                if (command.name === 'production.resume' && journal?.portableClaim) {
+                  const projects = options.seriesTemplates?.projects;
+                  if (!projects) { reply(failure('UNAVAILABLE', 'Portable claim verification is unavailable.')); return; }
+                  await verifyPortableClaimResume(projects, scope.root, journal);
+                }
                 let recoveredSteps: Map<string, ProductionStepReceipt> | undefined = evidence?.steps;
                 if (!journal && command.name === 'production.submit') {
                   if (Object.keys(command).some(key => !['name', 'session', 'expectedRevision', 'operationId', 'durable', 'script'].includes(key))) {
@@ -2544,6 +2550,20 @@ export async function startDesktopAutomation(options: {
         if (!service) { reply(failure('UNAVAILABLE', 'Local project handoff is unavailable.')); return; }
         if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
         const { action } = command;
+        if (action.kind === 'claim-unit') {
+          const operationId = portableTargetOperationId(action.projectId, action.sourceOperationId, action.sourceUnitId);
+          if (recoveryReservations.has(operationId) || [...production.values()].some(job => !job.result) ||
+              production.get(productionKey(operationId)) && !production.get(productionKey(operationId))?.recovery?.portableClaim) {
+            reply(failure('UNAVAILABLE', 'The target operation is reserved or a production operation is still active.')); return;
+          }
+          recoveryReservations.add(operationId);
+          void claimPortableProductionUnit(recoveryStore, service, action).then(data => {
+            if (!socket.destroyed) reply({ ok: true, data });
+          }, () => {
+            if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'No unstarted target unit could be claimed from the exact retained receipt and current saved dependencies.'));
+          }).finally(() => recoveryReservations.delete(operationId));
+          return;
+        }
         const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256, action.assetOffset)
           : action.kind === 'read' ? service.readPortableCopyChunk(action) : action.kind === 'inspect-received'
             ? service.inspectReceivedPortableCopy(action) : action.kind === 'read-asset' ? service.readPortableAssetChunk(action)
