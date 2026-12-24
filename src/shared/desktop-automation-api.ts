@@ -1944,6 +1944,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
   z.strictObject({ name: z.literal('project.handoff'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256') }),
+    z.strictObject({ kind: z.literal('read'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
+      byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
     z.strictObject({ kind: z.literal('receive'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
       parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
   ]) }),

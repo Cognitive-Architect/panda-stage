@@ -363,7 +363,8 @@ it('allows portable copy handoff only from the authenticated socket command sche
   } };
   const receive = { ...inspect, action: { ...inspect.action, kind: 'receive',
     parentDirectory: '/local/projects', projectName: 'Received' } };
-  for (const command of [inspect, receive]) {
+  const read = { ...inspect, action: { ...inspect.action, kind: 'read', byteOffset: 3, byteLimit: 12 } };
+  for (const command of [inspect, receive, read]) {
     expect(DesktopAutomationSocketCommandSchema.safeParse(command).success).toBe(true);
     expect(DesktopRehearsalWorkbenchCommandSchema.safeParse(command).success).toBe(false);
   }

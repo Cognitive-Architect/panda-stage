@@ -4,7 +4,7 @@ import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } 
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
-import { readPortableProjectSeal } from './portable-project-seal';
+import { readPortableProjectSeal, readPortableProjectSealChunk } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import {
@@ -391,6 +391,10 @@ export class ProjectService {
     const { entries, project, ...identity } = await readPortableProjectSeal(packagePath, sha256);
     return { ...identity, assetFiles: entries.size, shotCount: project.shots.length,
       productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false };
+  }
+
+  async readPortableCopyChunk(request: { packagePath: string; sha256: string; byteOffset?: number; byteLimit?: number }) {
+    return readPortableProjectSealChunk(request.packagePath, request.sha256, request.byteOffset, request.byteLimit);
   }
 
   async receivePortableCopy(request: { packagePath: string; sha256: string; parentDirectory: string; projectName: string }) {

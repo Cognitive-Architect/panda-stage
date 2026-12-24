@@ -4,11 +4,13 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
+import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
 // A deliberately bounded, self-contained manifest + bytes, not a directory
 // reference. No cache, recovery, account credentials or arbitrary files enter.
 const MAX_PACKAGE_BYTES = 8 * 1024 * 1024;
+const PACKAGE_FILENAME = 'portable-project-seal.json';
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const key = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file;
 const identity = (stat: BigIntStats) => stat.isFile() && stat.nlink === 1n
@@ -101,7 +103,7 @@ const portableParts = (relativePath: string) => {
 
 /** Recipient verifies explicitly chosen immutable local bytes, never a source path
  * supplied by the package. The manifest contains no operation/authorization journal. */
-export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
+async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
   if (!path.isAbsolute(packagePath) || path.extname(packagePath).toLowerCase() !== '.json') throw denied();
   const absolute = path.resolve(packagePath);
   const parent = path.dirname(absolute);
@@ -137,5 +139,41 @@ export async function readPortableProjectSeal(packagePath: string, expectedSha25
   }
   if (expected.size !== entries.size || [...entries.keys()].some(name => !expected.has(name))) throw denied();
   return { project, entries, originProjectId: envelope.originProjectId, sealedProjectId: envelope.projectId,
-    revision: envelope.revision, sha256: expectedSha256 };
+    revision: envelope.revision, sha256: expectedSha256, bytes };
+}
+
+export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
+  const { bytes: _bytes, ...sealed } = await readVerifiedSeal(packagePath, expectedSha256);
+  return sealed;
+}
+
+/** Persist the exact original envelope in the explicitly chosen, newly created
+ * copy root. Called inside the native copy transaction; no second copy or
+ * caller-selected extra pathname, and no overwrite of an existing file. */
+export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes: Buffer; sha256: string }) {
+  const canonical = await realpath(copyRoot);
+  if (key(canonical) !== key(path.resolve(copyRoot)) || digest(seal.bytes) !== seal.sha256 ||
+      seal.bytes.length > MAX_PACKAGE_BYTES) throw denied();
+  const file = path.join(canonical, PACKAGE_FILENAME);
+  const handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    await handle.writeFile(seal.bytes);
+    await handle.sync();
+  } finally { await handle.close(); }
+  await readVerifiedSeal(file, seal.sha256);
+  return file;
+}
+
+/** A later authenticated CLI explicitly selects the file and original digest.
+ * Freshly verify the complete bounded envelope before returning any bytes. */
+export async function readPortableProjectSealChunk(packagePath: string, sha256: string, byteOffset = 0,
+  byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
+  const { bytes, originProjectId, sealedProjectId, revision } = await readVerifiedSeal(packagePath, sha256);
+  if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= bytes.length ||
+      !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) throw denied();
+  const chunk = bytes.subarray(byteOffset, byteOffset + byteLimit);
+  const next = byteOffset + chunk.length;
+  return { kind: 'project-package', sha256, originProjectId, sealedProjectId, revision, mimeType: 'application/json',
+    byteOffset, byteCount: chunk.length, totalBytes: bytes.length,
+    nextOffset: next < bytes.length ? next : null, chunkBase64: chunk.toString('base64') };
 }

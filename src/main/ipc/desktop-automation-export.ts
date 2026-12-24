@@ -4,7 +4,7 @@ import { lstat, open } from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { productionExportSourceDigest } from './desktop-automation-production-recovery';
-import { sealPortableProject } from '../services/portable-project-seal';
+import { publishPortableProjectSeal, readPortableProjectSealChunk, sealPortableProject } from '../services/portable-project-seal';
 import type { Project } from '../../domain';
 import type { ProductionCheck } from '../../shared/export-production-check';
 import type { ExportCacheAction } from '../../shared/export-cache';
@@ -43,7 +43,7 @@ type Job = {
   nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
   media?: Omit<FullProbeExportResult['probe'], 'raw'>;
   cleanupPending?: boolean;
-  package?: { bytes: Buffer; sha256: string };
+  package?: { totalBytes: number; sha256: string; file: string };
   diagnostic?: { bytes: Buffer; sha256: string; nativeJobId?: string };
 };
 const ok = (data: Receipt): DesktopAutomationResult => ({ ok: true, data });
@@ -135,8 +135,8 @@ export function createDesktopExportJobs(
       ...(job.issues && { issues: job.issues }), ...(job.error && { error: job.error }),
       ...(job.nativeJobId && { nativeJobId: job.nativeJobId }),
       ...(diagnosticRef && { diagnosticRef }),
-      ...(job.package && job.phase === 'completed' && { packageRef: { kind: 'project-package', jobId: job.id,
-        expectedRevision: job.revision, sha256: job.package.sha256, totalBytes: job.package.bytes.length, mimeType: 'application/json' } }),
+      ...(job.package && job.phase === 'completed' && { packagePath: job.package.file, packageRef: { kind: 'project-package', jobId: job.id,
+        expectedRevision: job.revision, sha256: job.package.sha256, totalBytes: job.package.totalBytes, mimeType: 'application/json' } }),
       ...(published && { resultRef: { jobId: job.id, nativeJobId: published.nativeJobId,
         expectedRevision: job.revision, totalBytes: published.size, mimeType: published.mimeType } }),
       ...(native?.drawing && { drawing: native.drawing }),
@@ -305,9 +305,23 @@ export function createDesktopExportJobs(
       if (kind !== 'video') {
         if (kind === 'project-package' && (!job.package || job.phase !== 'completed')) return { ok: false, code: 'UNAVAILABLE',
           message: 'No sealed project package reader is available. A project directory is not a package result.' };
-        const seal = kind === 'project-package'
-          ? job.phase === 'completed' && job.package ? { ...job.package, nativeJobId: undefined } : undefined
-          : job.diagnostic;
+        if (kind === 'project-package') {
+          const packageRef = job.package!;
+          if (nativeJobId !== undefined || packageRef.sha256 !== sha256) return { ok: false, code: 'NOT_FOUND',
+            message: 'No matching immutable sealed result. Read its original job.status reference.' };
+          if (!validRange(packageRef.totalBytes)) return { ok: false, code: 'INVALID_REQUEST',
+            message: 'Read a valid byte range from the original result reference.' };
+          try {
+            const chunk = await readPortableProjectSealChunk(packageRef.file, packageRef.sha256, byteOffset, byteLimit);
+            if (!matchesSnapshot() || jobs.get(jobId) !== job || job.package !== packageRef) return { ok: false,
+              code: 'STALE_SESSION', message: 'The original result is no longer bound to the current Project version.' };
+            return ok({ ...chunk, jobId, nativeJobId });
+          } catch {
+            return { ok: false, code: 'NOT_FOUND',
+              message: 'The original sealed package changed or is unavailable; no copy was repeated.' };
+          }
+        }
+        const seal = job.diagnostic;
         if (!seal || seal.nativeJobId !== nativeJobId || seal.sha256 !== sha256) return { ok: false, code: 'NOT_FOUND',
           message: 'No matching immutable sealed result. Read its original job.status reference.' };
         if (!validRange(seal.bytes.length))
@@ -444,7 +458,9 @@ export function createDesktopExportJobs(
         };
         job.copySettlement = projectService.saveAsCopy({ projectRoot, parentDirectory: command.parentDirectory, projectName: command.projectName,
           project: snapshot.project, revision: snapshot.revision, openInstanceId: job.instanceId }, assertOpenInstance, command.sealPackage ? async (root, project) => {
-            job.package = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision);
+            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision);
+            const file = await publishPortableProjectSeal(root, seal);
+            job.package = { sha256: seal.sha256, totalBytes: seal.bytes.length, file };
           } : undefined).then((copy) => {
           job.nativeCopy = { projectId: copy.project.id, projectRoot: copy.projectRoot, assetCount: copy.project.assets.length };
           job.phase = 'completed';
