@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import {
   ArrowUpRight,
   ChevronLeft,
@@ -18,7 +18,7 @@ import {
 import type { Point, Project, Shot, ViewportTransform } from '../../../domain';
 import type { EffectRetimeAudioPolicy } from '../../../domain/models/effectCue';
 import type { ReviewMark } from '../../../domain/models/reviewMark';
-import { editReviewMarks } from '../../../domain/services/ReviewMarkService';
+import { editReviewMarks, intentionalOcclusionStatus } from '../../../domain/services/ReviewMarkService';
 import { planReviewNeighborTween, reviewNeighborFrames, reviewNeighborParts, type ReviewTweenSide } from '../../../domain/services/ReviewNeighborTweenService';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { reviewNeighborImage } from './reviewNeighborImage';
@@ -143,9 +143,21 @@ export function ReviewInk({
   const marks = shot.reviewMarks ?? [];
   const shown = marks.filter(mark =>
     visibleAt(mark, timeMs, camera) &&
-    (!activeOccurrence || !mark.occurrence || mark.occurrence.occurrenceId === activeOccurrence.occurrenceId),
+    (!mark.occurrence || (mark.occurrence.sequenceId === activeOccurrence?.sequenceId &&
+      mark.occurrence.occurrenceId === activeOccurrence?.occurrenceId &&
+      mark.occurrence.takeId === snapshot.project.shotTakes?.find(set => set.shotId === shot.id)?.activeId &&
+      mark.occurrence.takeId === activeOccurrence?.takeId)),
   );
   const current = shown.find(mark => mark.id === focus) ?? shown.at(-1);
+  const occlusionStatus = useMemo(() => current && intentionalOcclusionStatus(snapshot.project, shot, current), [snapshot.project, shot, current]);
+  const occlusionFrame = occlusionStatus?.find(row => row.frame === frameIndexForTimeMs(timeMs, snapshot.project.fps));
+  const occlusionReviewCount = occlusionStatus?.filter(row => row.status !== 'registration-unchanged').length ?? 0;
+  const canRecognizeOcclusion = current && current.target && current.occurrence &&
+    current.occurrence.sequenceId === activeOccurrence?.sequenceId &&
+    current.occurrence.occurrenceId === activeOccurrence?.occurrenceId &&
+    current.occurrence.takeId === activeOccurrence?.takeId &&
+    current.occurrence.takeId === snapshot.project.shotTakes?.find(set => set.shotId === shot.id)?.activeId &&
+    ['box', 'ellipse'].includes(current.tool);
   const neighbor = onionAvailable && current && neighborReview?.markId === current.id && neighborReview.targetId === current.target?.layerId &&
       current.timeMs === timeMs ? neighborReview : undefined;
   const sourceMatchesCandidate = Boolean(neighbor?.candidate &&
@@ -250,13 +262,22 @@ export function ReviewInk({
       ...(useRange && range && { range: { startMs: range.startMs, endMs: range.endMs } }),
     }, '画导演批注');
   }
-  const ordered = [...marks].sort((a, b) => a.timeMs - b.timeMs);
+  const navigable = (mark: ReviewMark) => !mark.occurrence || (occurrences.some(row =>
+    row.sequenceId === mark.occurrence?.sequenceId && row.occurrenceId === mark.occurrence?.occurrenceId &&
+    row.takeId === mark.occurrence?.takeId) &&
+    mark.occurrence.takeId === snapshot.project.shotTakes?.find(set => set.shotId === shot.id)?.activeId);
+  const ordered = marks.filter(navigable).sort((a, b) => a.timeMs - b.timeMs);
   const index = current ? ordered.indexOf(current) : -1;
   const jump = (step: number) => {
     const dest = index >= 0 ? ordered[(index + step + ordered.length) % ordered.length]
       : step > 0 ? ordered.find(row => row.timeMs >= timeMs) ?? ordered[0]
       : [...ordered].reverse().find(row => row.timeMs <= timeMs) ?? ordered.at(-1);
     if (!dest) return;
+    if (!navigable(dest)) {
+      setProblem('历史批注所属出场或演法不在当前视图中，请先切换到原出场及演法。');
+      return;
+    }
+    setProblem('');
     setFocus(dest.id);
     if (dest.occurrence) setSelectedOccurrenceId(dest.occurrence.occurrenceId);
     if (Boolean(dest.camera) !== camera) onCamera(Boolean(dest.camera));
@@ -426,11 +447,12 @@ export function ReviewInk({
           ))}
         </select>
       )}
-      {marks.length > 0 && <>
+      {ordered.length > 0 && <>
         {button('上一条批注', ChevronLeft, () => jump(-1))}
-        <output aria-label="当前批注">{index < 0 ? '·' : index + 1} / {marks.length}</output>
+        <output aria-label="当前批注">{index < 0 ? '·' : index + 1} / {ordered.length}</output>
         {button('下一条批注', ChevronRight, () => jump(1))}
       </>}
+      {marks.length > ordered.length && <span role="status">另有 {marks.length - ordered.length} 条历史批注，请切换至原出场及演法查看。</span>}
       {current && <>
         <input key={current.id + ':' + (current.text ?? '')} aria-label="批注内容" placeholder="写批注" maxLength={500}
           title={`第 ${frameIndexForTimeMs(current.timeMs)} 帧 ${current.target?.name ?? ''}`}
@@ -448,6 +470,8 @@ export function ReviewInk({
             }
           }}
           onBlur={event => saveNote(event.currentTarget.value)} />
+        {canRecognizeOcclusion && <Button variant="secondary" onClick={() => commit({ action: 'recognize-occlusion', id: current.id }, '记录有意遮挡')}>记录有意遮挡（仅意图）</Button>}
+        {occlusionStatus && <span role="status">有意遮挡记录：{occlusionFrame && `F${occlusionFrame.frame} ${occlusionFrame.status === 'registration-unchanged' ? '登记依赖未变' : occlusionFrame.status === 'needs-review' ? '需复核' : '未知'} · `}{occlusionReviewCount}/{occlusionStatus.length} 帧待核；不代表实际像素已核验。</span>}
         {canCycleTarget && button(`切换批注目标层（${current.target?.name ?? '舞台'}）`, Layers, cycleTarget)}
         {canOnion && button('目标邻帧叠看', ScanLine, openNeighbors, Boolean(neighbor))}
         {current.target && neighborError && <span role="status">{neighborError}</span>}

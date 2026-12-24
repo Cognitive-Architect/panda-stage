@@ -73,7 +73,7 @@ import { setParticleEmitter } from '../../domain/services/ParticleEmitterService
 import { planEffectCueRetime } from '../../domain/services/EffectCueRetimeService';
 import { planSourceCueRetime } from '../../domain/services/EffectCueSourceImpact';
 import { planReviewDelayRework } from '../../domain/services/ReviewReworkService';
-import { createPickedReviewMark } from '../../domain/services/ReviewMarkService';
+import { createPickedReviewMark, editReviewMarks, intentionalOcclusionStatus } from '../../domain/services/ReviewMarkService';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { inspectRegionOcclusion } from '../../domain/services/RegionOcclusionCheckService';
 import { bindAuthoredEffectCue, effectDrivers, generateLinkedBurst, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, setFootContactMarker, unbindEffectCue } from '../../domain/services/EffectCueService';
@@ -2053,6 +2053,14 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { value: mark } = editorProjectStore.editProjectWithResult(
         project => createPickedReviewMark(project, shotId, session.instanceId, expectedPick, text), '添加导演批注');
       return outcome(current.revision, { command: command.name, shotId, markId: mark.id, mark });
+    }
+    if (command.name === 'review.mark.occlusion-note') {
+      const { shotId, markId } = command;
+      const next = editorProjectStore.editProject(project => editReviewMarks(project, shotId, { action: 'recognize-occlusion', id: markId }), '记录有意遮挡');
+      const shot = next.shots.find(row => row.id === shotId);
+      const mark = shot?.reviewMarks?.find(row => row.id === markId);
+      if (!shot || !mark || !mark.intentionalOcclusion?.length) return fail('NOT_FOUND', '找不到批注。');
+      return outcome(current.revision, { command: command.name, shotId, markId, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark) });
     }
     if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {
       const plan = planReviewDelayRework(current.project, {

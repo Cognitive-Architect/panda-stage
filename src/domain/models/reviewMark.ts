@@ -13,6 +13,22 @@ export const ReviewMarkSchema = z.strictObject({
   text: z.string().trim().max(500).optional(),
   camera: z.boolean().optional(),
   target: z.strictObject({ layerId: IdSchema, name: z.string(), position: point }).optional(),
+  // A human-authored intent note, not a pixel or geometric pass certificate.
+  intentionalOcclusion: z.array(z.strictObject({
+    evidence: z.literal('author-intent-registration'),
+    scope: z.hash('sha256'),
+    authoring: z.strictObject({
+      projectId: IdSchema, shotId: IdSchema, markId: IdSchema,
+      occurrence: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional(),
+        sourceInMs: MillisecondsSchema, sourceOutMs: MillisecondsSchema, rate: z.literal(1) }),
+      target: z.strictObject({ layerId: IdSchema, name: z.string(), position: point }),
+      points: z.array(point).min(2), tool: z.enum(['ellipse', 'box']),
+      timeMs: MillisecondsSchema, range: z.strictObject({ startMs: MillisecondsSchema, endMs: MillisecondsSchema }).optional(),
+      camera: z.boolean(), fps: z.number().positive(), width: z.number().positive(), height: z.number().positive(),
+    }),
+    pixelEvidence: z.literal('unknown'),
+    frames: z.array(z.strictObject({ frame: z.int().nonnegative(), digest: z.hash('sha256').nullable() })).min(1).max(24),
+  })).min(1).max(16).optional(),
   occurrence: z.strictObject({ sequenceId: IdSchema, occurrenceId: IdSchema, takeId: IdSchema.optional() }).optional(),
 }).refine(mark => !mark.range || mark.range.startMs <= mark.timeMs && mark.timeMs < mark.range.endMs);
 
