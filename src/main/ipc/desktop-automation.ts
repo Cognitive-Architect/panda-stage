@@ -475,6 +475,7 @@ export async function startDesktopAutomation(options: {
     const acquiredPictures = journal.jobs.reduce((sum, job) => sum + (job.evidence?.candidates.reduce((n, lane) => n + lane.frames.length, 0) ?? 0), 0);
     const elapsedMs = journal.jobs.reduce((sum, job) => sum + (job.evidence?.elapsedMs ?? 0), 0);
     return { imageLimit: journal.imageLimit, timeLimitMs: journal.timeLimitMs, reservedPictures, acquiredPictures, elapsedMs,
+      invalidatedCandidateIds: journal.invalidatedCandidateIds ?? [],
       stopReason: journal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
         elapsedMs >= journal.timeLimitMs ? 'time-budget' : 'ready',
       jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, pictures, evidence, rejectedBeforeAdmission }) => ({
@@ -3899,6 +3900,13 @@ export async function startDesktopAutomation(options: {
                       !isDeepStrictEqual(other(existing!.media, oldAssetId), other(media, newAssetId))) {
                     finish(failure('REVISION_CONFLICT', '原场或其余候选的实际素材无法保持不变。')); return;
                   }
+                  // A legal appended image may move the grid to a new proof,
+                  // but never let it escape an outstanding paid reservation.
+                  const priorJournal = await rehearsalDrafts.readScreeningObservations(command.session.projectId, scope.root, id);
+                  if (priorJournal && (priorJournal.baseline !== existing!.baseline || priorJournal.mediaDigest !== gridMediaDigest(existing!.media) ||
+                      priorJournal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission))) {
+                    finish(failure('UNAVAILABLE', '初选观察原任务结果未知或旧预算依据不匹配；不得变更观察依据。')); return;
+                  }
                   dispatch(readyWindow, command, undefined, async result => {
                     try {
                       if (!result.ok) return result;
@@ -3913,6 +3921,15 @@ export async function startDesktopAutomation(options: {
                         return failure('REVISION_CONFLICT', '更新期间工程或素材已改变；不授予新证明。');
                       const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision,
                         baseline, shotIds, grid, media, catalogUpdatedAt: project.updatedAt, replacedArtwork: true };
+                      const resultRows = z.object({ total: z.int().min(1).max(100), preservedIds: z.array(z.uuid()).max(100),
+                        invalidatedRows: z.array(z.object({ id: z.uuid(), status: z.literal('released') })).max(100) }).safeParse(result.data);
+                      if (!resultRows.success || new Set([...resultRows.data.preservedIds, ...resultRows.data.invalidatedRows.map(row => row.id)]).size !== resultRows.data.total ||
+                          resultRows.data.preservedIds.length + resultRows.data.invalidatedRows.length !== resultRows.data.total)
+                        return failure('REVISION_CONFLICT', '无法核对新画稿保留与失效的候选编号。');
+                      const rotated = await rehearsalDrafts.rotateScreeningObservations(command.session.projectId, scope.root, id, priorJournal,
+                        { baseline, mediaDigest: gridMediaDigest(media) }, resultRows.data.preservedIds);
+                      if (!rotated || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || gridProofs.get(id) !== existing)
+                        return failure('REVISION_CONFLICT', '初选预算的新依据未核对；保留原任务凭证，不重新预约。');
                       gridProofs.set(id, proof);
                       return gridReply(result, proof, true);
                     } catch { return failure('COMMAND_FAILED', '无法核对替换后的实际素材。'); }
@@ -4285,6 +4302,9 @@ export async function startDesktopAutomation(options: {
               const requestedTimes = frameIndexes.map(index => frameTimeMs(index, project.fps));
               const pictures = frames * versions.length;
               const reserved = await rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
+                // A replacement may already be checking absence of a first
+                // reservation. Do not admit against the old scope meanwhile.
+                if (gridBusy.has(action.setId) || gridProofs.get(action.setId) !== proof) return;
                 const value: ScreeningObservationJournal = prior ?? { setId: action.setId, projectId: command.session.projectId,
                   baseline: receipt.baseline, mediaDigest: receipt.mediaDigest!, imageLimit: plan.imageLimit, timeLimitMs: plan.timeLimitMs, jobs: [] };
                 // Discrete samples already acquired at the exact native time
@@ -4296,6 +4316,7 @@ export async function startDesktopAutomation(options: {
                       (action.continuous ? requestedTimes.every(time => lane.frames.some(frame => frame.timeMs === time)) :
                         requestedTimes.some(time => lane.frames.some(frame => frame.timeMs === time))))));
                 if (duplicate || value.baseline !== receipt.baseline || value.mediaDigest !== receipt.mediaDigest ||
+                    versions.some(version => value.invalidatedCandidateIds?.includes(version.id)) ||
                     value.imageLimit !== plan.imageLimit || value.timeLimitMs !== plan.timeLimitMs ||
                     value.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission || job.jobId === action.jobId) ||
                     value.jobs.reduce((n, job) => n + (job.rejectedBeforeAdmission ? 0 : job.pictures), 0) + pictures > value.imageLimit ||

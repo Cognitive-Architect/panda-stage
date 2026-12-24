@@ -482,6 +482,9 @@ export type ScreeningObservationEvidence = z.infer<typeof ScreeningObservationEv
 export const ScreeningObservationJournalSchema = z.strictObject({
   setId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'), mediaDigest: z.hash('sha256'),
   imageLimit: z.int().min(1).max(120), timeLimitMs: z.int().positive(),
+  // Old captured bytes remain a historical receipt and still consume the
+  // original budget, even after a verified new artwork replaces their row.
+  invalidatedCandidateIds: z.array(z.uuid()).max(600).refine(ids => new Set(ids).size === ids.length).optional(),
   jobs: z.array(z.strictObject({
     jobId: z.uuid(), receiptId: z.uuid(), shotId: z.uuid(), pictures: z.int().positive(),
     frameIndexes: z.array(z.int().nonnegative()).min(1).max(24), continuous: z.boolean(),

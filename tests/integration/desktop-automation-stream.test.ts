@@ -1955,6 +1955,153 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
+it('continues the same paid screening epoch after a verified artwork replacement without losing unaffected evidence', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-screening-artwork-epoch-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '原预算继续' });
+  const fixture = buildProject();
+  const originalAsset = fixture.assets.find(asset => asset.id === IDS.assetBg)!;
+  const alternatives = [randomUUID(), randomUUID()];
+  const raster = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+  const originalPng = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(180) });
+  const assets = await Promise.all([...fixture.assets,
+    ...alternatives.map((id, i) => ({ ...originalAsset, id, relativePath: 'epoch-' + i + '.png' })),
+  ].map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    const index = alternatives.indexOf(asset.id);
+    const bytes = index < 0 ? originalPng : encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(100 + index) });
+    await writeFile(path.join(root, relativePath), bytes);
+    return { ...asset, relativePath, width: 2, height: 2, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }));
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+  let rendered = 0, releaseCapture!: () => void;
+  const captureGate = new Promise<void>(resolve => { releaseCapture = resolve; });
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('expected formal capture'); },
+    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+    renderFrame: async request => { await captureGate; rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(raster) }; },
+    cancelJob: () => true,
+  };
+  const reopen = async () => {
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    const readLive = (currentRoot: string) => currentRoot === root ? {
+      ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+    } : null;
+    const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), readLive, dir);
+    const wire = await openWire(dir, request => {
+      const result = executeDesktopAutomation(request, () => true);
+      if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+        hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+        lifecycleAvailable: true, visualAvailable: true,
+      };
+      return result;
+    }, undefined, () => true, readLive, undefined, undefined, observation);
+    const stop = wire.stop;
+    wire.stop = () => { stop(); observation.cancelActiveCapture(); };
+    const session = { sessionId: wire.sessionId, projectId: created.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    return { wire, observation, session, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
+  };
+  let active = await reopen();
+  const setId = randomUUID(), firstReceiptId = randomUUID(), nextReceiptId = randomUUID();
+  const ranking = { allPrepared: true, maxNewMeasurements: 4,
+    geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } };
+  const revision = () => editorProjectStore.getSnapshot()!.revision;
+  const shortlist = (receiptId: string) => active.gui({ kind: 'batch-shortlist', setId, ranking,
+    retainScreening: { receiptId, expectedRevision: revision() } });
+  const observe = (jobId: string, receiptId: string, ids: string[], imageLimit = 3) => active.gui({
+    kind: 'observe', setId, shotId: IDS.shot, jobId, expectedRevision: revision(), candidateIds: ids,
+    candidateVersions: ids.map(id => ({ id, version: 1 })), samples: { kind: 'frames', frameIndexes: [12] },
+    output: { width: 2, height: 2 }, screening: { receiptId, imageLimit, timeLimitMs: 60_000 },
+  });
+  const inspect = (receiptId: string, jobId: string) => active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: revision() });
+  const digest = createHash('sha256').update(raster).digest('hex');
+  try {
+    expect(await active.gui({ kind: 'start-batch', planId: setId, expectedRevision: revision(), goal: '原预算继续',
+      shotIds: [IDS.shot], grid: { version: 1, labelPrefix: '画稿', axes: [
+        { kind: 'artwork-source', label: '素材', shotId: IDS.shot, layerId: IDS.layerAsset,
+          originalAssetId: IDS.assetBg, values: alternatives },
+        { kind: 'layer-root-key', label: '位移', shotId: IDS.shot, layerId: IDS.layerAsset,
+          timeMs: 500, property: 'transform.offsetX', values: [10, 20] },
+      ] } })).toMatchObject({ ok: true, data: { total: 4 } });
+    const page = await active.gui({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const rows = page.data.rows as { id: string; gridRow: { number: number; parameters: { value: string | number }[] } }[];
+    const affected = rows.filter(row => row.gridRow.parameters.some(parameter => parameter.value === alternatives[0]));
+    const preserved = rows.filter(row => !affected.includes(row));
+    expect(await active.gui({ kind: 'batch-advance', setId, expectedRevision: revision(), candidateIds: rows.map(row => row.id) }))
+      .toMatchObject({ ok: true, data: { ready: 4 } });
+    expect(await shortlist(firstReceiptId)).toMatchObject({ ok: true, data: { screeningReceiptId: firstReceiptId, restartCheckpoint: 'retained' } });
+    const oldJob = randomUUID(), oldIds = [affected[0]!.id, preserved[0]!.id];
+    expect(await observe(oldJob, firstReceiptId, oldIds)).toMatchObject({ ok: true });
+    const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+    const persisted = createRehearsalDraftStore(dir);
+    const pending = await persisted.readScreeningObservations(created.project.id, root, setId);
+    expect(pending?.jobs).toMatchObject([{ jobId: oldJob }]);
+    expect(pending?.jobs[0]?.evidence).toBeUndefined();
+    // Even a matching CAS cannot rotate an unresolved paid claim.
+    expect(await persisted.rotateScreeningObservations(created.project.id, root, setId, pending!,
+      { baseline: '0'.repeat(64), mediaDigest: '1'.repeat(64) }, preserved.map(row => row.id))).toBe(false);
+    expect(await persisted.rotateScreeningObservations(created.project.id, root, setId, undefined,
+      { baseline: '0'.repeat(64), mediaDigest: '1'.repeat(64) }, preserved.map(row => row.id))).toBe(false);
+    expect(await persisted.readScreeningObservations(created.project.id, root, setId)).toEqual(pending);
+    releaseCapture();
+    await active.observation.whenSettled(oldJob);
+    const before = await inspect(firstReceiptId, oldJob);
+    expect(before).toMatchObject({ ok: true, data: { reservedPictures: 2, acquiredPictures: 2, stopReason: 'ready',
+      jobs: [{ jobId: oldJob, evidence: { candidates: oldIds.map(id => ({ id, version: 1, frames: [{ sha256: digest }] })) } }] } });
+    if (!before.ok) throw Error(before.message);
+    const initialRendered = rendered;
+    expect(initialRendered).toBeGreaterThan(0);
+
+    const newAssetId = randomUUID(), relativePath = 'assets/epoch-new.png';
+    const newBytes = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(220) });
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const updated = ProjectSchema.parse({ ...snapshot.project, updatedAt: new Date().toISOString(),
+      assets: [...snapshot.project.assets, { ...assets.find(asset => asset.id === alternatives[0])!, id: newAssetId, relativePath,
+        sha256: createHash('sha256').update(newBytes).digest('hex') }] });
+    await writeFile(path.join(root, relativePath), newBytes);
+    editorProjectStore.updateProject(updated, '登记新版本');
+    const replacement = await active.gui({ kind: 'batch-replace-artwork', setId, expectedRevision: revision(),
+      expectedBaseline: page.data.baselineDigest, oldAssetId: alternatives[0], newAssetId });
+    expect(replacement, JSON.stringify(replacement)).toMatchObject({ ok: true, data: {
+      status: 'batch-artwork-replaced', preservedIds: preserved.map(row => row.id),
+      invalidatedRows: affected.map(row => expect.objectContaining({ id: row.id, status: 'released' })),
+    } });
+    if (!replacement.ok) throw Error(replacement.message);
+    const rebuilt = await active.gui({ kind: 'batch-rebuild', setId, expectedRevision: revision(),
+      expectedBaseline: replacement.data.baselineDigest, number: affected[0]!.gridRow.number });
+    expect(rebuilt, JSON.stringify(rebuilt)).toMatchObject({ ok: true, data: { ready: 3, rows: [{ status: 'ready',
+      gridRow: { number: affected[0]!.gridRow.number } }] } });
+    if (!rebuilt.ok) throw Error(rebuilt.message);
+    const newId = (rebuilt.data.rows as { id: string }[])[0]!.id;
+    expect(oldIds).not.toContain(newId);
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    expect(await shortlist(nextReceiptId)).toMatchObject({ ok: true, data: {
+      screeningReceiptId: nextReceiptId, restartCheckpoint: 'retained',
+      ranking: { measurement: { newMeasurements: 1, reusedMeasurements: 2 } },
+    } });
+    active.wire.stop(); editorProjectStore.clear(); active = await reopen();
+    const recalled = await active.gui({ kind: 'batch-screening-recall', receiptId: nextReceiptId, expectedRevision: revision(), verifyResume: true });
+    expect(recalled, JSON.stringify(recalled)).toMatchObject({ ok: true, data: {
+      resumeStatus: 'verified-restored-continuation-candidate',
+      observationBudget: { reservedPictures: 2, acquiredPictures: 2, imageLimit: 3, stopReason: 'ready',
+        invalidatedCandidateIds: [affected[0]!.id], jobs: before.data.jobs },
+    } });
+    expect(rendered).toBe(initialRendered);
+    expect(await observe(randomUUID(), nextReceiptId, [preserved[0]!.id])).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(await observe(randomUUID(), nextReceiptId, [newId], 4)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(rendered).toBe(initialRendered);
+    const newJob = randomUUID();
+    expect(await observe(newJob, nextReceiptId, [newId])).toMatchObject({ ok: true });
+    await active.observation.whenSettled(newJob);
+    expect(await inspect(nextReceiptId, newJob)).toMatchObject({ ok: true, data: {
+      reservedPictures: 3, acquiredPictures: 3, stopReason: 'image-budget', invalidatedCandidateIds: [affected[0]!.id],
+      jobs: [...before.data.jobs as object[], { jobId: newJob, evidence: { candidates: [{ id: newId, version: 1, frames: [{ sha256: digest }] }] } }],
+    } });
+    expect(rendered).toBe(initialRendered + 1);
+  } finally { releaseCapture(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it('pins grid registration to actual dependency bytes and refuses same-number rebuild after external replacement', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-grid-media-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();

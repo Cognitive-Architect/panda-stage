@@ -255,6 +255,25 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, evidence } : row) };
       });
     },
+    async rotateScreeningObservations(projectId: string, root: string, setId: string,
+      expected: ScreeningObservationJournal | undefined, next: Pick<ScreeningObservationJournal, 'baseline' | 'mediaDigest'>,
+      preservedIds: readonly string[]) {
+      // The same writer/lock as reservation and terminal settlement. Never
+      // rotate an unresolved claim or rewrite any historical job or cost.
+      // Checking absence under the lock also catches a late first reservation.
+      let absent = false;
+      const rotated = await writeScreeningObservations(projectId, root, setId, prior => {
+        if (!expected) { absent = !prior; return; }
+        if (!prior || !isDeepStrictEqual(prior, expected) ||
+            prior.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return;
+        const preserved = new Set(preservedIds);
+        const invalidated = new Set(prior.invalidatedCandidateIds ?? []);
+        for (const job of prior.jobs) for (const lane of job.evidence?.candidates ?? [])
+          if (!preserved.has(lane.id)) invalidated.add(lane.id);
+        return { ...prior, ...next, invalidatedCandidateIds: [...invalidated] };
+      });
+      return absent || !!rotated;
+    },
     async listScreenings(projectId: string, root: string, shotId: string) {
       const named = await filename(projectId, root, projectId);
       const names = await readdir(path.dirname(named)).catch(error => {
