@@ -1785,7 +1785,7 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
   await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets, shots: [...fixture.shots, adjacent] }));
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
-  const wire = await openWire(dir, request => {
+  const startWire = () => openWire(dir, request => {
     const result = executeDesktopAutomation(request, () => true);
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
       hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
@@ -1795,7 +1795,8 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
   }, undefined, () => true, currentRoot => currentRoot === root ? {
     ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
   } : null);
-  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  let wire = await startWire();
+  let session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
   const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
   const setId = randomUUID(), expectedRevision = initial.revision;
   try {
@@ -1837,6 +1838,70 @@ it('invalidates only isolated changed grid artwork rows and preserves original i
     expect(await gui(rebuild)).toMatchObject({ ok: true, data: { rows: [expect.objectContaining({
       id: expect.not.stringContaining(invalid[0]!.id), gridRow: invalid[0]!.gridRow, status: 'ready' })] } });
     expect(editorProjectStore.getSnapshot()?.revision).toBe(expectedRevision);
+
+    const compare = { kind: 'compare', setId, candidateIds: preserved.map(row => row.id), includeValues: true };
+    const beforeReplace = await gui(compare);
+    if (!beforeReplace.ok) throw Error(beforeReplace.message);
+
+    // An actually imported immutable version is a distinct catalog asset,
+    // not corrupted bytes re-certified under an existing UUID.
+    const newAssetId = randomUUID(), relativePath = 'assets/alt-new.png';
+    const newBytes = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(225, 3, 9, 255) });
+    await writeFile(path.join(root, relativePath), newBytes);
+    const newProject = { ...initial.project, updatedAt: new Date().toISOString(), assets: [...initial.project.assets,
+      { ...assets.find(asset => asset.id === alternatives[0])!, id: newAssetId, relativePath,
+        sha256: createHash('sha256').update(newBytes).digest('hex') }] };
+    editorProjectStore.updateProject(newProject, '注册新画稿版本');
+    const revision = editorProjectStore.getSnapshot()!.revision;
+    // The neighboring shot uses the old asset but is not part of the grid.
+    const replacement = { kind: 'batch-replace-artwork', setId, expectedRevision: revision,
+      expectedBaseline: page.data.baselineDigest, oldAssetId: alternatives[0], newAssetId };
+    await writeFile(path.join(root, relativePath), png);
+    expect(await gui(replacement)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(path.join(root, relativePath), newBytes);
+    const replaced = await gui(replacement);
+    expect(replaced, JSON.stringify(replaced)).toMatchObject({ ok: true, data: { status: 'batch-artwork-replaced',
+      setId, revision, preservedIds: preserved.map(row => row.id), mediaEvidence: 'actual-file-digests',
+      invalidatedRows: invalid.map(row => expect.objectContaining({ status: 'released', gridRow: {
+        ...row.gridRow, parameters: row.gridRow.parameters.map(parameter =>
+          parameter.value === alternatives[0] ? { ...parameter, value: newAssetId } : parameter),
+      } })) } });
+    if (!replaced.ok) throw Error(replaced.message);
+    expect(await gui(compare)).toMatchObject({ ok: true, data: { baseRevision: revision,
+      candidates: beforeReplace.data.candidates } });
+    expect(await gui({ ...rebuild, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ kind: 'preview', setId, candidateId: preserved[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: true });
+    const newRow = await gui({ ...rebuild, expectedRevision: revision, expectedBaseline: replaced.data.baselineDigest });
+    expect(newRow, JSON.stringify(newRow)).toMatchObject({ ok: true, data: { rows: [expect.objectContaining({
+      status: 'ready', id: expect.not.stringContaining(invalid[0]!.id), gridRow: {
+        ...invalid[0]!.gridRow, parameters: invalid[0]!.gridRow.parameters.map(parameter =>
+          parameter.value === alternatives[0] ? { ...parameter, value: newAssetId } : parameter),
+      } })] } });
+    expect(editorProjectStore.getSnapshot()?.revision).toBe(revision);
+    expect(editorProjectStore.getSnapshot()?.project.shots).toEqual(initial.project.shots);
+    // Save the updated catalog and retain the native grid in the clean saved
+    // project. Restart Main/Renderer and verify scope is still selected-shot.
+    await projects.save(root, editorProjectStore.getSnapshot()!.project);
+    const receiptId = randomUUID(), ranking = { allPrepared: true, maxNewMeasurements: 4,
+      geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } };
+    expect(await gui({ kind: 'batch-shortlist', setId, ranking, retainScreening: { receiptId, expectedRevision: revision } }))
+      .toMatchObject({ ok: true });
+    wire.stop();
+    editorProjectStore.clear();
+    editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+    wire = await startWire();
+    const reopenedRevision = editorProjectStore.getSnapshot()!.revision;
+    session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const recalled = await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: reopenedRevision, verifyResume: true });
+    expect(recalled, JSON.stringify(recalled)).toMatchObject({ ok: true, data: {
+      resumeStatus: 'verified-restored-continuation-candidate', receipt: { replacedArtwork: true },
+    } });
+    expect(await gui({ kind: 'preview', setId, candidateId: preserved[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: true });
+    expect(await gui({ kind: 'observe', setId, expectedRevision: reopenedRevision, jobId: randomUUID(),
+      shotId: IDS.shot, candidateIds: [preserved[0]!.id],
+      continuous: { projectTimeline: true, startFrame: 0, endFrame: 100 } }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+
   } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 

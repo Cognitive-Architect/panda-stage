@@ -273,6 +273,8 @@ export const RetainedBatchScreeningSchema = z.strictObject({
   receiptId: z.uuid(), projectId: z.uuid(), setId: z.uuid(), sourceRevision: TimeMsSchema, baseline: z.hash('sha256'),
   requestDigest: z.hash('sha256'), ranking: RehearsalBatchRankingSchema,
   mediaDigest: z.hash('sha256').optional(),
+  // A locally replaced grid has proof only for the declared shots.
+  replacedArtwork: z.literal(true).optional(),
   // Only clean saved projects may acquire a restart checkpoint.
   generation: z.int().positive().optional(),
   checkpoint: BatchScreeningCheckpointSchema.optional(),
@@ -695,6 +697,8 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('batch-screening-discard'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, requestDigest: z.hash('sha256') }),
     z.strictObject({ kind: z.literal('batch-refresh-media'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       expectedBaseline: z.hash('sha256'), changedAssetIds: z.array(z.uuid()).min(1).max(100).refine(ids => new Set(ids).size === ids.length) }),
+    z.strictObject({ kind: z.literal('batch-replace-artwork'), setId: z.uuid(), expectedRevision: TimeMsSchema,
+      expectedBaseline: z.hash('sha256'), oldAssetId: z.uuid(), newAssetId: z.uuid() }).refine(action => action.oldAssetId !== action.newAssetId),
     z.strictObject({ kind: z.literal('batch-rebuild'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       expectedBaseline: z.hash('sha256'), number: z.int().min(1).max(MAX_GRID_CANDIDATES) }),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,

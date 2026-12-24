@@ -416,8 +416,8 @@ export async function startDesktopAutomation(options: {
   // The Renderer owns the plan. Main owns only its original file proof,
   // which is never reconstructed from a later registration retry.
   type GridProof = { session: ProductionReceipt['session']; root: string; revision: number; baseline: string;
-    shotIds: string[]; grid: z.infer<typeof RehearsalBatchGridSchema>; media: GridMediaPin;
-    isolatedInvalidation?: { assetIds: string[]; preservedIds: string[] } };
+    shotIds: string[]; grid: z.infer<typeof RehearsalBatchGridSchema>; media: GridMediaPin; catalogUpdatedAt: string;
+    isolatedInvalidation?: { assetIds: string[]; preservedIds: string[] }; replacedArtwork?: true };
   type BatchMediaProof = Pick<GridProof, 'session' | 'root' | 'revision' | 'baseline' | 'shotIds' | 'media'>;
   const ordinaryBatchProofs = new Map<string, BatchMediaProof>();
   const crossBatchProofs = new Map<string, BatchMediaProof>();
@@ -3359,7 +3359,7 @@ export async function startDesktopAutomation(options: {
                     (!liveProof || !sameProductionSession(liveProof.session, command.session));
                   if ((!proof && !restart) || !prior.mediaDigest || !prior.selection || weights ||
                       (!restart && (prior.sourceRevision !== expectedRevision || proof?.baseline !== prior.baseline ||
-                        gridMediaDigest(proof.media) !== prior.mediaDigest ||
+                        gridMediaDigest(proof.media) !== prior.mediaDigest || proof.replacedArtwork !== prior.replacedArtwork ||
                         !isDeepStrictEqual(proof.grid, prior.grid) || !isDeepStrictEqual(proof.shotIds, prior.shotIds))) ||
                       gridBusy.has(prior.setId) || screeningBusy.has(receiptKey)) {
                     reply({ ok: true, data: historic }); return;
@@ -3383,7 +3383,8 @@ export async function startDesktopAutomation(options: {
                           reply({ ok: true, data: historic }); return;
                         }
                         proof = { session: command.session, root: scope.root, revision: expectedRevision, baseline: prior.baseline,
-                          grid: prior.grid, shotIds: prior.shotIds, media };
+                          grid: prior.grid, shotIds: prior.shotIds, media, catalogUpdatedAt: snapshot.project.updatedAt,
+                          ...(prior.replacedArtwork && { replacedArtwork: true }) };
                       }
                       if (!proof || !await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) || socket.destroyed) {
                         reply({ ok: true, data: historic }); return;
@@ -3487,6 +3488,7 @@ export async function startDesktopAutomation(options: {
                     sourceRevision: expectedRevision, baseline: proof.baseline, requestDigest, ranking: action.ranking, grid: proof.grid, shotIds: proof.shotIds,
                     ...(mediaVerified && await currentScreeningMedia(proof, scope.root, command.session, expectedRevision) &&
                       gridProofs.get(action.setId) === proof && { mediaDigest: gridMediaDigest(proof.media),
+                        ...(proof.replacedArtwork && { replacedArtwork: true }),
                         selection: { ...(action.limit !== undefined && { limit: action.limit }), ...(action.preferredDirections && { preferredDirections: action.preferredDirections }) } }),
                     rows: shape.data.ranking.rows, measurement: shape.data.ranking.measurement,
                     preparation: shape.data.ranking.observationProposal.stages.preparation,
@@ -3628,7 +3630,7 @@ export async function startDesktopAutomation(options: {
             const scoped = withinGridMedia && !!isolated?.length &&
               isolated.every(id => proof.isolatedInvalidation!.assetIds.includes(id)) &&
               chosenIds.every(id => proof.isolatedInvalidation!.preservedIds.includes(id));
-            if (!media || !scoped && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
+            if (proof.replacedArtwork && !withinGridMedia || !media || !scoped && (!gridMediaReady(media) || !isDeepStrictEqual(proof.media, media)) || !current ||
                 gridCatalogDigest(current) !== proof.baseline || gridProofs.get(action.setId) !== proof) {
               reply(failure('REVISION_CONFLICT', media && gridMediaConflict(proof.media, media) || '原网格实际素材已变化，请重新登记。')); return;
             }
@@ -3741,16 +3743,17 @@ export async function startDesktopAutomation(options: {
         const gridStart = action.kind === 'start-batch' && action.grid ? action : undefined;
         const gridRebuild = action.kind === 'batch-rebuild' ? action : undefined;
         const gridRefresh = action.kind === 'batch-refresh-media' ? action : undefined;
+        const gridReplace = action.kind === 'batch-replace-artwork' ? action : undefined;
         // A row may be prepared well after registration. A known file pin
         // must not certify later preparation against silently replaced bytes.
         const gridAdvance = action.kind === 'batch-advance' &&
           gridProofs.has(action.setId) ? action : undefined;
-        if (gridStart || gridRebuild || gridAdvance || gridRefresh) {
-          const expectedRevision = (gridStart ?? gridRebuild ?? gridAdvance ?? gridRefresh)!.expectedRevision;
+        if (gridStart || gridRebuild || gridAdvance || gridRefresh || gridReplace) {
+          const expectedRevision = (gridStart ?? gridRebuild ?? gridAdvance ?? gridRefresh ?? gridReplace)!.expectedRevision;
           if (command.session.sessionId !== sessionId) {
             reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.')); return;
           }
-          const id = gridStart?.planId ?? (gridRebuild ?? gridAdvance ?? gridRefresh)!.setId;
+          const id = gridStart?.planId ?? (gridRebuild ?? gridAdvance ?? gridRefresh ?? gridReplace)!.setId;
           if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
           gridBusy.add(id);
           const finish = (result: DesktopAutomationResult) => { gridBusy.delete(id); reply(result); };
@@ -3772,8 +3775,25 @@ export async function startDesktopAutomation(options: {
                     existing.baseline !== baseline || (gridRebuild ?? gridRefresh) && (gridRebuild ?? gridRefresh)!.expectedBaseline !== baseline)) {
                   finish(failure('REVISION_CONFLICT', '原网格实际素材版本无法核对；原编号只作历史，须重新登记。')); return;
                 }
+                if (gridReplace && (!existing || existing.revision >= expectedRevision ||
+                    gridReplace.expectedBaseline !== existing.baseline || !gridMediaReady(existing.media))) {
+                  finish(failure('REVISION_CONFLICT', '原网格新版本更新缺少可信旧基线。')); return;
+                }
                 const shotIds = gridStart?.shotIds ?? existing!.shotIds;
-                const grid = gridStart?.grid ?? existing!.grid;
+                let grid = gridStart?.grid ?? existing!.grid;
+                if (gridReplace) {
+                  const { oldAssetId, newAssetId } = gridReplace;
+                  const newAsset = project.assets.find(asset => asset.id === newAssetId);
+                  const oldAsset = project.assets.find(asset => asset.id === oldAssetId);
+                  if (oldAsset?.kind !== 'image' || newAsset?.kind !== 'image' || !newAsset.sha256 ||
+                      !grid.axes.some(axis => axis.kind === 'artwork-source' && axis.values.includes(oldAssetId)) ||
+                      gridCatalogDigest({ ...project, updatedAt: existing!.catalogUpdatedAt,
+                        assets: project.assets.filter(asset => asset.id !== newAssetId) }) !== existing!.baseline) {
+                    finish(failure('REVISION_CONFLICT', '只允许追加独立的新版本图片，其他正式工程变化须另行核对。')); return;
+                  }
+                  grid = { ...grid, axes: grid.axes.map(axis => axis.kind === 'artwork-source'
+                    ? { ...axis, values: axis.values.map(id => id === oldAssetId ? newAssetId : id) } : axis) };
+                }
                 const media = await pinGridMedia(scope.root, project, shotIds, grid);
                 const confirmed = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
                   readObservationScope(readyWindow, command.session, expectedRevision, resolve));
@@ -3781,6 +3801,36 @@ export async function startDesktopAutomation(options: {
                 const current = live();
                 if (confirmed.root !== scope.root || !current || gridCatalogDigest(current) !== baseline || socket.destroyed) {
                   finish(failure('REVISION_CONFLICT', '核对素材期间工程已变化，请重新登记。')); return;
+                }
+                if (gridReplace) {
+                  const { oldAssetId, newAssetId } = gridReplace;
+                  const other = (pin: GridMediaPin, excluded: string) => pin.rows.filter(row => row.assetId !== excluded);
+                  if (!gridMediaReady(media) || media.rows.some(row => row.assetId === oldAssetId) ||
+                      !media.rows.some(row => row.assetId === newAssetId) ||
+                      !existing!.media.rows.some(row => row.assetId === oldAssetId) ||
+                      !isDeepStrictEqual(other(existing!.media, oldAssetId), other(media, newAssetId))) {
+                    finish(failure('REVISION_CONFLICT', '原场或其余候选的实际素材无法保持不变。')); return;
+                  }
+                  dispatch(readyWindow, command, undefined, async result => {
+                    try {
+                      if (!result.ok) return result;
+                      if (result.data.status !== 'batch-artwork-replaced' || result.data.setId !== id ||
+                          result.data.revision !== expectedRevision || result.data.baselineDigest !== baseline ||
+                          gridProofs.get(id) !== existing)
+                        return failure('REVISION_CONFLICT', '无法核对新画稿网格回执。');
+                      const repinned = await pinGridMedia(scope.root, project, shotIds, grid);
+                      const final = live();
+                      if (!final || gridCatalogDigest(final) !== baseline || gridProofs.get(id) !== existing ||
+                          !isDeepStrictEqual(repinned, media))
+                        return failure('REVISION_CONFLICT', '更新期间工程或素材已改变；不授予新证明。');
+                      const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision,
+                        baseline, shotIds, grid, media, catalogUpdatedAt: project.updatedAt, replacedArtwork: true };
+                      gridProofs.set(id, proof);
+                      return gridReply(result, proof, true);
+                    } catch { return failure('COMMAND_FAILED', '无法核对替换后的实际素材。'); }
+                    finally { gridBusy.delete(id); }
+                  });
+                  return;
                 }
                 if (gridRefresh) {
                   const changes = isolatedGridMediaChanges(project, shotIds, grid, existing!.media, media);
@@ -3835,7 +3885,7 @@ export async function startDesktopAutomation(options: {
                         result.data.baselineDigest !== baseline || result.data.status !== 'batch-registered')
                       return failure('REVISION_CONFLICT', '无法核对网格登记回执。');
                     if (result.data.registration === 'new') {
-                      const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision, baseline, shotIds, grid, media };
+                      const proof: GridProof = { session: command.session, root: scope.root, revision: expectedRevision, baseline, shotIds, grid, media, catalogUpdatedAt: project.updatedAt };
                       gridProofs.set(id, proof);
                       if (gridProofs.size > 128) gridProofs.delete(gridProofs.keys().next().value!);
                       return gridReply(result, proof, !gridStart.autoAdvance);
@@ -4654,7 +4704,7 @@ export async function startDesktopAutomation(options: {
           (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
           command.action.kind === 'start-batch' && gridBusy.has(command.action.planId) ||
           command.action.kind === 'combine-batches' && command.action.picks.some(row => gridBusy.has(row.setId)) ||
-          (command.action.kind === 'batch-rebuild' || command.action.kind === 'batch-advance' || command.action.kind === 'batch-refresh-media' ||
+          (command.action.kind === 'batch-rebuild' || command.action.kind === 'batch-advance' || command.action.kind === 'batch-refresh-media' || command.action.kind === 'batch-replace-artwork' ||
             command.action.kind === 'batch-shortlist' || command.action.kind === 'derive' || command.action.kind === 'combine' ||
             command.action.kind === 'release') && gridBusy.has(command.action.setId)
             ? 'mutation' as const : undefined);

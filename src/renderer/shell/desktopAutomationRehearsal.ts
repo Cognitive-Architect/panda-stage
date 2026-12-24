@@ -2537,6 +2537,77 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });
     }
+    if (action.kind === 'batch-replace-artwork') {
+      const batch = set.batch;
+      const current = editor.current.project;
+      const { oldAssetId, newAssetId } = action;
+      const newAsset = current.assets.find(asset => asset.id === newAssetId);
+      if (!batch?.grid || batch.runner || batch.baselineDigest !== action.expectedBaseline ||
+          action.expectedRevision !== editor.current.revision || action.expectedRevision <= set.revision ||
+          newAsset?.kind !== 'image' || !newAsset.sha256 ||
+          set.base.assets.some(asset => asset.id === newAssetId) ||
+          set.base.assets.find(asset => asset.id === oldAssetId)?.kind !== 'image' ||
+          batchBaselineDigest({ ...current, updatedAt: set.base.updatedAt,
+            assets: current.assets.filter(asset => asset.id !== newAssetId) }) !== batch.baselineDigest)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '只允许在原网格基线上追加独立的新版本图片。' };
+      const oldGrid = batch.grid;
+      if (!oldGrid.axes.some(axis => axis.kind === 'artwork-source' && axis.values.includes(oldAssetId)) ||
+          oldGrid.axes.some(axis => axis.kind === 'artwork-source' && axis.originalAssetId === oldAssetId))
+        return { ok: false, code: 'INVALID_REQUEST', message: '须明确替换独立换源选项，不修改原场素材。' };
+      const grid: Grid = { ...oldGrid, axes: oldGrid.axes.map(axis => axis.kind === 'artwork-source'
+        ? { ...axis, values: axis.values.map(id => id === oldAssetId ? newAssetId : id) } : axis) };
+      const before = expandBatchGrid(oldGrid), after = expandBatchGrid(grid);
+      if (before.length !== batch.rows.length || batch.rows.some((row, i) =>
+        stableReceiptJson(row.gridRow) !== stableReceiptJson(before[i]?.gridRow)))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原网格行编号与取样参数不一致。' };
+      // Exact same native deltas on the new catalog-only base. New candidate
+      // objects deliberately drop any prepared confirmation on the old base.
+      const affected: BatchRow[] = [];
+      const nextCandidates = new Map<string, Candidate>();
+      const nextRows = batch.rows.map((row, i): BatchRow => {
+        const variant = after[i]!;
+        if (stableReceiptJson(row.gridRow) !== stableReceiptJson(variant.gridRow)) {
+          const replaced: BatchRow = { id: row.id, label: row.label, gridRow: variant.gridRow,
+            attempts: row.attempts, status: 'released', cost: retainedBatchRowCost(variant) };
+          affected.push(replaced);
+          return replaced;
+        }
+        const candidate = set.candidates.get(row.id);
+        if (candidate) {
+          const { id, label, version, parentIds, changes, followingPaths, cost, artworkVersions, batchArtworkBindings } = candidate;
+          if (parentIds.length || candidate.retained || candidate.adoptionGate || candidate.retimeBaseline)
+            throw new Error('未受影响行具有额外来源，不能自动更新。');
+          // The only project change is an unused catalog item. Rebind the
+          // exact original native delta without evaluating/rendering all rows.
+          nextCandidates.set(row.id, compactCandidate(current, set.scopeOptions, {
+            id, label, version, parentIds, changes, followingPaths, cost, artworkVersions, batchArtworkBindings,
+          }));
+        }
+        return row;
+      });
+      // Different objects cannot inherit confirmation. Transfer only exact
+      // native point/clock measurements for unchanged, verified rows.
+      const measurement = batch.measurement;
+      if (measurement) for (const [id, candidate] of nextCandidates) {
+        const prior = set.candidates.get(id)!;
+        const cached = measurement.candidates.get(prior);
+        if (cached && cached.version === candidate.version && cached.signature === screeningSignature(candidate))
+          measurement.candidates.set(candidate, cached);
+      }
+      const discardedDerivedIds = [...set.candidates.keys()].filter(id => !batch.rows.some(row => row.id === id));
+      set.base = current;
+      set.revision = action.expectedRevision;
+      set.candidates = nextCandidates;
+      batch.rows = nextRows;
+      batch.grid = grid;
+      batch.gridCost = JSON.stringify(grid).length * 2;
+      batch.baselineDigest = batchBaselineDigest(current);
+      // Old durable screening receipts and prior observation/approval are
+      // revision-bound. They cannot authorize a new candidate or base.
+      delete set.screeningActivated;
+      return result({ status: 'batch-artwork-replaced', ...batchProgress(set), invalidatedRows: affected.map(batchRow),
+        preservedIds: nextRows.filter(row => !affected.includes(row)).map(row => row.id), discardedDerivedIds });
+    }
     if (action.kind === 'batch-refresh-media') {
       const batch = set.batch;
       if (!batch?.grid || action.expectedBaseline !== batch.baselineDigest ||

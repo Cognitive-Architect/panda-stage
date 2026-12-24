@@ -91,6 +91,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 可将 `variants` 替换为 `grid:{version:1,labelPrefix,axes}`，不混用。每轴提供 `label,shotId,kind,values`，可选类型：`layer-root-key`（另给 `layerId,timeMs,property`）、`camera-zoom`（`timeMs`）、`audio-volume`（`clipId`）、`artwork-source`（`layerId,originalAssetId`，值是已导入素材 ID）。最多 4 轴，每轴至少 2 个不同值，组合总数最多 100。按声明顺序穷举，最后一轴变得最快；10×10 会在同组登记百版。用 `batch-status` 查询 `gridRow.number` 和明确参数；按返回的候选 ID 单独推进、重试或合版。现有锁定与修订保护仍生效，登记不写正式工程。v1 不抽样、不随机选材、不运行表达式，不支持自动选角或引用另一批的结果；重启后如需重建，用同一参数找回编号，不假定临时候选 ID 跨会话保留。
 
+**独立换源选项的新版本局部更新**：先通过正常项目素材导入注册具有新 UUID 与实际文件 SHA-256 的图片（保留旧资产），再显式发送 `rehearsal.batch-replace-artwork`（action 的 `kind:"batch-replace-artwork"`），参数为 `setId,expectedRevision,expectedBaseline,oldAssetId,newAssetId`。修订为导入后的当前修订，基线摘要为原网格的 `baselineDigest`。仅允许新目录项追加和明确的独立选项映射，原镜头与其他依赖必须保持不变并通过实际字节核对。同组保留未受影响的编号、候选 ID、原生差量及相同测量；替换选项行保留取样位置和显示编号、释放旧 ID，按返回的新基线通过原 `batch-rebuild` 逐行重建为新候选 ID。组内派生／合版候选须重新确认，不继承旧确认或旧观察授权。新基线的本次素材核对限已声明镜头；不同源镜头或额外工程修改用独立显式计划。此命令不改工程、不自动选材或采纳。
+
 按实际落点和接触声排程初选：用 `batch-shortlist / ranking:{candidateIds,geometry:{shotId,layerId,boneId?,frameIndex,target:{x,y},scalePx,weight},sound?:{shotId,cueId,clipId,expectedOffsetMs,scaleMs,weight}}`，与旧 `contactSound` 二选一。最多点名 12 版，先去除零差量与重复原生差量，再求所选帧的舞台世界锚点（指定骨点或图层原点）与指定声效排程。各分量按给定尺度折算误差，再按权重求平均；越小越贴近指定目标，先挑不同方向再补同向，最多返回五个。缺锚点、静音或缺失声效等记为证据不足，不当成零误差；保留待生成、重复与缺证据编号。没有截帧、检查遮挡或试听，不是艺术评分；拿返回的候选编号再观察、合版或返工，绝不自动采纳。
 
 如果要先按接触声的时间筛一轮，给同一个 `batch-shortlist` 附 `contactSound:{shotId,cueId,clipId,expectedOffsetMs,toleranceMs?,candidateIds}`。从 `batch-status` 选最多 32 个候选；先做原生差量去重，再用候选镜头的正式事件 cue 和绑定音频计算实际偏移。公差内优先，无法核对排其次，已知超公差放最后；同一档仍按方向分散。回执列出实际偏移、公差、未就绪编号，以及由于无变化或重复而未继续检查的候选。它只核对工程时间，不是试听、像素检查或审美分数。可把入选编号交给后续观察，也可换一批重排；候选和正式工程均不改动。
