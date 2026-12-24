@@ -336,6 +336,10 @@ it('delays or omits an explicit independent listener reaction on the same record
           name: 'shot.comic-cue', shotId: shot.id, input: { listenerReaction: { ...reaction, knowledge: 'heard', mode, ...(index ? changed : {}) } },
         }] })) })).rejects.toThrow('同组听者试演');
     }
+    await expect(run({ kind: 'start', goal: '双方省略知情标记', shotIds: [shot.id], expectedRevision: before.revision,
+      variants: (['delay-two', 'omit'] as const).map(mode => ({ label: mode, operations: [{
+        name: 'shot.comic-cue', shotId: shot.id, input: { listenerReaction: { ...reaction, mode } },
+      }] })) })).rejects.toThrow('同组听者试演');
     const legacy = await run({ kind: 'start', goal: '独立旧反应试演', shotIds: [shot.id], expectedRevision: before.revision,
       variants: [{ label: '略去', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
         input: { listenerReaction: { ...reaction, mode: 'omit' } } }] }],

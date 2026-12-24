@@ -1812,7 +1812,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // alternative. Only a multi-variant comparison needs a matching pair.
       const independentReaction = listenerAuthorization?.channel === 'reaction' &&
         action.variants.length === 1 && listenerOps.length === 1;
-      if (listenerAuthorization && !independentReaction && (action.variants.length !== 2 || listenerOps.length !== 2 ||
+      if (listenerAuthorization && !independentReaction && (!listenerAuthorization.selection.knowledge ||
+          action.variants.length !== 2 || listenerOps.length !== 2 ||
           listenerOps[0]!.mode === listenerOps[1]!.mode ||
           stableReceiptJson(listenerAuthorization) !== stableReceiptJson(listenerOps[1]!.authorization)))
         return { ok: false, code: 'INVALID_REQUEST', message: '同组听者试演须对应同一知情标记、对白、对象及独立通道的两个不同选择。' };
