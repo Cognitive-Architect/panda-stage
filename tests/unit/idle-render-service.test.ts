@@ -466,3 +466,72 @@ it('holds idle prediction on low or unknown resources, drains safely and resumes
   service.stop();
   settle();
 });
+
+it('reclaims actual low-disk pressure after the native attempt drains, once per episode, and never for unknown telemetry', async () => {
+  vi.useFakeTimers();
+  const mib = 1024 * 1024;
+  let diskBytes: number | null = 900 * mib;
+  let progress!: IdleProgress;
+  let settle!: () => void;
+  let reclaimFinished!: () => void;
+  const render = vi.fn(async (_work, _signal: AbortSignal, report: IdleProgress) => {
+    progress = report;
+    await new Promise<void>(resolve => { settle = resolve; });
+    return ready;
+  });
+  const reclaim = vi.fn(async () => {
+    await new Promise<void>(resolve => { reclaimFinished = resolve; });
+    return { expiredCandidates: 1 };
+  });
+  const service = new IdleRenderService(render, () => true, undefined, async () => ({ diskBytes, memoryBytes: 900 * mib }), reclaim);
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(1);
+  diskBytes = 400 * mib;
+  progress(7, 90);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reclaim).not.toHaveBeenCalled();
+  settle();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reclaim).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(800);
+  expect(render).toHaveBeenCalledTimes(1);
+  reclaimFinished();
+  await vi.advanceTimersByTimeAsync(400);
+  expect(status(service)).toMatchObject({ reclaimed: { expiredCandidates: 1, cacheBytes: 0, cacheStatus: 'unsupported-no-exclusive-owner' } });
+  expect(reclaim).toHaveBeenCalledTimes(1);
+  diskBytes = null;
+  await vi.advanceTimersByTimeAsync(400);
+  expect(reclaim).toHaveBeenCalledTimes(1);
+  diskBytes = 900 * mib;
+  await vi.advanceTimersByTimeAsync(400);
+  expect(render).toHaveBeenCalledTimes(2);
+  service.stop();
+  settle();
+});
+
+it.each(['cancel', 'foreground', 'switch'] as const)('stops low-disk cleanup admission when %s changes during a delayed phase', async transition => {
+  vi.useFakeTimers();
+  let release!: () => void;
+  const nextCleanup = vi.fn();
+  const reclaim = vi.fn(async (_target: unknown, canContinue: () => boolean) => {
+    expect(canContinue()).toBe(true);
+    await new Promise<void>(resolve => { release = resolve; });
+    if (canContinue()) nextCleanup();
+    return { expiredCandidates: 0 };
+  });
+  const render = vi.fn(async () => ready);
+  const mib = 1024 * 1024;
+  const service = new IdleRenderService(render, () => true, undefined,
+    async () => ({ memoryBytes: 900 * mib, diskBytes: 400 * mib }), reclaim);
+  service.command(target, schedule);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(reclaim).toHaveBeenCalledTimes(1);
+  if (transition === 'cancel') service.command(target, { kind: 'cancel' });
+  else if (transition === 'foreground') service.setForeground(target, true);
+  else service.command({ ...target, instanceId: target.instanceId + 1 }, schedule);
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(nextCleanup).not.toHaveBeenCalled();
+  service.stop();
+});

@@ -102,6 +102,9 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
       {idle.pressure.state === 'unknown' ? '资源状态未能确认，暂缓后台准备' :
         idle.pressure.state === 'recovering' ? '等待资源恢复' : idle.pressure.state === 'low-disk' ? '磁盘空间不足，暂缓后台准备' : '可用内存不足，暂缓后台准备'}
     </small>}
+    {active && idle.reclaimed && <small>
+      已释放过期临时快照 {idle.reclaimed.expiredCandidates} 个 · 缓存无独占归属证明，未自动删除
+    </small>}
     {active && idle.prediction && <small>
       相邻镜头预测 · 已复用 {idle.prediction.hitFrames} 帧 · 未获收益 {idle.prediction.unusedFrames} 帧
       {idle.prediction.pendingSlots > 0 && ` · 待验证 ${idle.prediction.pendingSlots} 段`}

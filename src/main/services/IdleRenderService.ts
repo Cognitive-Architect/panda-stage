@@ -32,6 +32,8 @@ type Task = Work & {
   pressureHeld?: boolean;
   lastPressureAt?: number;
   pressureChecking?: boolean;
+  pressureReclaimed?: boolean;
+  reclaimed?: { expiredCandidates: number; cacheBytes: 0; cacheStatus: 'unsupported-no-exclusive-owner' };
   pressureSequence?: number;
   prediction?: Prediction;
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
@@ -51,11 +53,14 @@ export class IdleRenderService {
   private timer?: ReturnType<typeof setTimeout>;
   private running?: AbortController;
   private foreground?: Identity;
+  private reclaiming = false;
+  private reclaimGeneration = 0;
 
   constructor(private readonly render: Render,
     private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean,
     private readonly getSnapshot?: ExportPreparationServiceOptions['getCurrentProjectSnapshot'],
-    private readonly samplePressure?: () => Promise<PressureSample>) {}
+    private readonly samplePressure?: () => Promise<PressureSample>,
+    private readonly reclaimPressure?: (target: Identity, canContinue: () => boolean) => Promise<{ expiredCandidates: number } | undefined>) {}
 
   private scopeEvidence(work: Work, revision: number): ScopeEvidence | undefined {
     const { scope, edition } = work.plan;
@@ -113,6 +118,7 @@ export class IdleRenderService {
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
       timing: { ...task.timing },
       ...(task.pressure && { pressure: task.pressure }),
+      ...(task.reclaimed && { reclaimed: task.reclaimed }),
       ...(task.prediction && { prediction: {
         limit: this.predictionLimit(task), pendingSlots: task.prediction.pending.size,
         hitSlots: task.prediction.hitSlots, hitFrames: task.prediction.hitFrames,
@@ -182,6 +188,7 @@ export class IdleRenderService {
   }
 
   activity() {
+    this.reclaimGeneration++;
     const task = this.task;
     if (!task || !['waiting', 'preparing', 'rendering'].includes(task.phase)) return;
     if (task.phase === 'preparing' || task.phase === 'rendering') this.preserveInterruptedPrefix(task);
@@ -281,12 +288,33 @@ export class IdleRenderService {
       : task.pressureHeld && (diskBytes < 768 * MiB || memoryBytes < 768 * MiB) ? 'recovering' : 'normal';
     task.pressure = { memoryBytes, diskBytes, state };
     task.pressureHeld = state !== 'normal';
+    if (state === 'normal') task.pressureReclaimed = false;
     return !task.pressureHeld;
+  }
+
+  private async reclaimAfterDrain(task: Task) {
+    if (!this.reclaimPressure || this.task !== task || this.running || this.reclaiming ||
+        task.phase !== 'waiting' || task.pressure?.state !== 'low-disk' || task.pressureReclaimed ||
+        (this.foreground && same(this.foreground, task)) || !this.canStart(task.plan.mode ?? 'balanced')) return;
+    this.reclaiming = true;
+    task.pressureReclaimed = true;
+    const generation = this.reclaimGeneration, sequence = task.pressureSequence;
+    const canContinue = () => this.task === task && this.reclaiming && !this.running && task.phase === 'waiting' &&
+      this.reclaimGeneration === generation && task.pressureSequence === sequence && task.pressure?.state === 'low-disk' &&
+      !(this.foreground && same(this.foreground, task)) && this.canStart(task.plan.mode ?? 'balanced');
+    try {
+      const result = await this.reclaimPressure(task, canContinue);
+      if (result) {
+        task.reclaimed = { expiredCandidates: (task.reclaimed?.expiredCandidates ?? 0) + result.expiredCandidates,
+          cacheBytes: 0, cacheStatus: 'unsupported-no-exclusive-owner' };
+      } else task.pressureReclaimed = false;
+    } catch { /* No verified cleanup result; do not endlessly retry disk work. */ }
+    finally { this.reclaiming = false; }
   }
 
   private arm() {
     const task = this.task;
-    if (!task || this.running || task.phase !== 'waiting' ||
+    if (!task || this.running || this.reclaiming || task.phase !== 'waiting' ||
         (this.foreground && same(this.foreground, task))) return;
     clearTimeout(this.timer);
     const mode = task.plan.mode ?? 'balanced';
@@ -296,10 +324,10 @@ export class IdleRenderService {
       if (!this.canStart(mode)) { this.arm(); return; }
       if (!this.samplePressure) { void this.run(task); return; }
       // A late probe cannot admit a replaced task or overlap another attempt.
-      void this.checkPressure(task).then(safe => {
+      void this.checkPressure(task).then(async safe => {
         if (this.task !== task || task.phase !== 'waiting' || this.running || this.timer ||
             (this.foreground && same(this.foreground, task))) return;
-        if (!safe || !this.canStart(mode)) { this.arm(); return; }
+        if (!safe || !this.canStart(mode)) { await this.reclaimAfterDrain(task); this.arm(); return; }
         void this.run(task);
       });
     }, idleMs[mode]);
@@ -382,6 +410,7 @@ export class IdleRenderService {
         }
       }
       this.running = undefined;
+      await this.reclaimAfterDrain(task);
       this.arm();
     }
   }

@@ -650,6 +650,10 @@ async function initialize(): Promise<void> {
       const diskBytes = volumes.every(volume => volume !== undefined)
         ? Math.min(...volumes.map(volume => volume!.bavail * volume!.bsize)) : null;
       return { diskBytes, memoryBytes: freemem() };
+    }, async ({ root, projectId }, canContinue) => {
+      // Reuse only the existing process-owned frozen candidate lifecycle.
+      // Encoded slots have no exclusive cross-process removal proof.
+      return { expiredCandidates: await exportPreparationService?.reclaimExpiredPressureCandidates(root, projectId, canContinue) ?? 0 };
     });
   }
   try {
