@@ -1811,6 +1811,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),
       }).refine(row => Boolean(row.partId) !== Boolean(row.boneId))).min(2).max(64),
         nodes: z.array(z.strictObject({ nodeId: z.string().regex(/^part:[0-9a-f-]+$/iu), shotTimesMs: z.array(TimeMsSchema).min(1).max(100) })).max(64),
+        occurrence: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid(), expectedTakeId: z.uuid().nullable() }).optional(),
         deltaFrames: z.int() }),
       z.strictObject({ kind: z.literal('keys.group-move'), targets: z.array(z.strictObject({
         partId: z.uuid().optional(), boneId: z.uuid().optional(), sourceTimesMs: z.array(TimeMsSchema).min(1).max(100),

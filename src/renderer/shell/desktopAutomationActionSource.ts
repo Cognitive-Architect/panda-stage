@@ -114,7 +114,7 @@ export function applyDesktopActionSource(project: Project, command: Write) {
         target: row.boneId ? { boneId: row.boneId } : row.partId!, sourceTimesMs: row.sourceTimesMs,
       }));
       updated = edit.kind === 'keys.group-move-shot'
-        ? retimeCharacterActionShotGroup(project, shotId, context, targets, edit.nodes, edit.deltaFrames)
+        ? retimeCharacterActionShotGroup(project, shotId, context, targets, edit.nodes, edit.deltaFrames, edit.occurrence)
         : retimeCharacterActionInstanceSourceGroup(project, context, targets, edit.deltaFrames);
       break;
     }
@@ -164,5 +164,6 @@ export function applyDesktopActionSource(project: Project, command: Write) {
       break;
     }
   }
-  return { project: updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address) } };
+  return { project: updated, value: { editKind: edit.kind, ...readDesktopActionSource(updated, address),
+    ...(edit.kind === 'keys.group-move-shot' && { clock: 'shot-local', ...(edit.occurrence && { occurrence: edit.occurrence }) }) } };
 }
