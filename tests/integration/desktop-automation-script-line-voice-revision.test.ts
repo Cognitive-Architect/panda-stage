@@ -213,16 +213,20 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
       analyzeMouthPoses: (r: unknown) => native.analyzeMouthPoses(r), cancelMouthPoseAnalysis: async (id: string) => { native.cancelMouthPoseAnalysis(id); } };
     const sessionId = randomUUID(), session = { sessionId, projectId: before.project.id, instanceId: editor.getProjectInstanceId()! };
     let seen: typeof project | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply') {
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', protectedRanges: {startMs: number; endMs: number}[] = [], borrowableRanges = [{startMs: 1100, endMs: 1300}]) {
       const request = DesktopAutomationRendererRequestSchema.parse({
         sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
         command: { session, sourceId: source.id, shotId: shot.id, dialogueId: line1!.id, text: '首句。', expectedCurrentText: '首句。',
-          assetId: longAsset!.id, mode: 'borrow-tail', subtitleOpening: 'keep', expectedRevision: before.revision, name },
+          assetId: longAsset!.id, mode: 'borrow-tail', subtitleOpening: 'keep', expectedRevision: before.revision, name, protectedRanges, borrowableRanges },
       });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
     }
+    expect(await call('dialogue.script-line.voice.apply', [], [{ startMs: 1100, endMs: 1211 }])).toMatchObject({ ok: false, message: expect.stringContaining('差 14ms') });
+    expect(await call('dialogue.script-line.voice.apply', [{ startMs: 700, endMs: 710 }])).toMatchObject({ ok: false, message: expect.stringContaining('作者保护区间') });
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
     const previewRes = await call('dialogue.script-line.voice.preview');
     expect(previewRes).toMatchObject({ ok: true, data: { changed: false, mode: 'borrow-tail', borrowTail: { borrowMs: 125, shortfallMs: 0 } } });
     expect(seen?.shots[0]!.dialogues[1]).toMatchObject({ startMs: 725, endMs: 1225, subtitleWindow: { startMs: 745, endMs: 1205 } });

@@ -69,6 +69,16 @@ it.each([false,true])('from the selected line compares timing, previews without 
     expect(rootNode.textContent).toContain('相邻对白：下一句。');
     expect(button('采纳保留版').disabled).toBe(true); expect(button('采纳调整版').disabled).toBe(true);
     expect(button('试听借尾版').disabled).toBe(false); expect(button('采纳借尾版').disabled).toBe(false);
+    // Explicit-only with no approved ranges must refuse the very same borrow.
+    const only = [...rootNode.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .find(row => row.parentElement?.textContent?.includes('仅借明确获准区间'))!;
+    await act(() => only.click());
+    await click('比较时段方案');
+    expect(button('采纳借尾版').disabled).toBe(true);
+    expect(rootNode.textContent).toContain('差额 0.3s');
+    expect(editor.getSnapshot()).toBe(before);
+    await act(() => only.click());
+    await click('比较时段方案');
     await click('试听借尾版');
     expect(preview).toHaveBeenCalledOnce();
     expect(preview.mock.calls[0]![0].shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: 1500 });

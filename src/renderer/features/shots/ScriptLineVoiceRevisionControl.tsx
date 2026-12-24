@@ -26,6 +26,11 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const [reservedTailSilence, setReservedTailSilence] = useState('0');
   const [manualPerformancePolicy, setManualPerformancePolicy] = useState<BorrowTailManualPolicy>('keep-in-place');
   const [lockedDialogueIds, setLockedDialogueIds] = useState<string[]>([]);
+  const [authorRanges, setAuthorRanges] = useState<{ kind: 'protect' | 'borrow'; startMs: number; endMs: number }[]>([]);
+  const [onlyAuthorized, setOnlyAuthorized] = useState(false);
+  const [rangeStart, setRangeStart] = useState('');
+  const [rangeEnd, setRangeEnd] = useState('');
+  const [rangeKind, setRangeKind] = useState<'protect' | 'borrow'>('protect');
   const [plan, setPlan] = useState<{ snapshot: EditorProjectSnapshot; result: ScriptLineVoiceRevisionPlan }>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string>();
@@ -33,6 +38,9 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const busy = pending !== undefined && request.current === pending;
   const instance = editorProjectStore.getProjectInstanceId();
   const ready = plan?.snapshot === snapshot ? plan.result : undefined;
+  useEffect(() => {
+    setAuthorRanges([]); setOnlyAuthorized(false); setRangeStart(''); setRangeEnd(''); setPlan(undefined);
+  }, [instance, shotId, dialogueId, sourceId]);
   const target = describeScriptLineVoiceTarget(snapshot.project, shotId);
   const cancelRequest = useCallback(() => {
     const id = request.current;
@@ -46,7 +54,18 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined,
     reservedTailSilenceMs: reservedTailSilence.trim() ? Math.max(0, Math.round(Number(reservedTailSilence) * 1000)) : undefined,
     lockedDialogueIds: lockedDialogueIds.length ? lockedDialogueIds : undefined,
-    manualPerformancePolicy };
+    manualPerformancePolicy,
+    protectedRanges: authorRanges.filter(row => row.kind === 'protect').map(({ startMs, endMs }) => ({ startMs, endMs })),
+    borrowableRanges: onlyAuthorized ? authorRanges.filter(row => row.kind === 'borrow').map(({ startMs, endMs }) => ({ startMs, endMs })) : undefined };
+  function addAuthorRange() {
+    const startMs = Math.round(Number(rangeStart) * 1000), endMs = Math.round(Number(rangeEnd) * 1000);
+    if (!rangeStart.trim() || !rangeEnd.trim() || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs < 0 ||
+      endMs <= startMs || endMs > (shot?.durationMs ?? 0) || authorRanges.length >= 100) { setError('请选择有效镜内时段。'); return; }
+    if (authorRanges.some(row => row.kind === rangeKind && row.startMs === startMs && row.endMs === endMs)) return;
+    setAuthorRanges(rows => [...rows, { kind: rangeKind, startMs, endMs }]);
+    if (rangeKind === 'borrow') setOnlyAuthorized(true);
+    setPlan(undefined); setError('');
+  }
   function compare() {
     if (disabled || busy || editorProjectStore.getSnapshot() !== snapshot) return;
     try { setPlan({ snapshot, result: planScriptLineVoiceRevision(snapshot.project, input) }); setError(''); }
@@ -108,6 +127,25 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
         onChange={event => { setManualPerformancePolicy(event.target.value === 'follow-dialogue' ? 'follow-dialogue' : 'keep-in-place'); setPlan(undefined); }}>
         <option value="keep-in-place">原位保留手调</option><option value="follow-dialogue">授权随句移动</option>
       </select></label>
+      <label><input type="checkbox" checked={onlyAuthorized} disabled={disabled || busy} onChange={event => {
+        setOnlyAuthorized(event.target.checked); setPlan(undefined);
+      }} />仅借明确获准区间</label>
+      <details><summary>作者时段</summary>
+        <label>时段用途<select aria-label="时段用途" value={rangeKind} disabled={disabled || busy}
+          onChange={event => setRangeKind(event.target.value === 'borrow' ? 'borrow' : 'protect')}>
+          <option value="protect">保护原内容及时间</option><option value="borrow">允许借用</option>
+        </select></label>
+        <label>起点（秒）<input aria-label="作者时段起点" type="number" min={0} step="0.001" value={rangeStart}
+          disabled={disabled || busy} onChange={event => setRangeStart(event.target.value)} /></label>
+        <label>终点（秒）<input aria-label="作者时段终点" type="number" min={0} step="0.001" value={rangeEnd}
+          disabled={disabled || busy} onChange={event => setRangeEnd(event.target.value)} /></label>
+        <button type="button" disabled={disabled || busy} onClick={addAuthorRange}>标记时段</button>
+        {authorRanges.map(row => <div key={row.kind + ':' + row.startMs + ':' + row.endMs}>
+          {row.kind === 'protect' ? '保护' : '可借'} {span(row)}
+          <button type="button" aria-label={`移除${row.kind === 'protect' ? '保护' : '可借'}时段 ${span(row)}`}
+            disabled={disabled || busy} onClick={() => { setAuthorRanges(rows => rows.filter(item => item !== row)); setPlan(undefined); }}>移除</button>
+        </div>)}
+      </details>
       {subsequentDialogues.map(row => <label key={row.id}>
         <input type="checkbox" checked={lockedDialogueIds.includes(row.id)} disabled={disabled || busy} onChange={event => {
           setLockedDialogueIds(prev => event.target.checked ? [...prev, row.id] : prev.filter(id => id !== row.id));

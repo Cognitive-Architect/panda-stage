@@ -236,6 +236,56 @@ it('reports locked dialogue, reserved tail silence, and manual mouth/expression 
     expect.objectContaining({ kind: 'reserved-tail-silence', severity: 'blocker' }),
   ]));
 
+  // Only an explicitly continuous 111ms tail is authorized; later space
+  // across a protected/unknown gap cannot pay the remaining 14ms.
+  const selectedRanges = { protectedRanges: [{ startMs: 7423, endMs: 7480 }],
+    borrowableRanges: [{ startMs: 7312, endMs: 7423 }, { startMs: 7480, endMs: 7792 }] };
+  const bounded = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1, reservedTailSilenceMs: 50, ...selectedRanges,
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(bounded.project).toBeNull();
+  expect(bounded.borrowTail).toMatchObject({ availableTailMs: 111, shortfallMs: 14 });
+  expect(bounded.borrowTail?.conflicts.some(c => c.kind === 'reserved-tail-silence')).toBe(false);
+  expect(bounded.borrowTail?.conflicts).toContainEqual(expect.objectContaining({ kind: 'borrowable-range', severity: 'blocker' }));
+
+  const cutExpressionId = crypto.randomUUID();
+  const cutProject = ProjectSchema.parse({ ...project,
+    editorialSequences: [{ id: crypto.randomUUID(), name: '截短作品', occurrences: [{
+      id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 7500,
+    }] }],
+    shots: project.shots.map(s => s.id !== shot.id ? s : { ...s, timelineEvents: [...s.timelineEvents,
+      { id: cutExpressionId, type: 'expression' as const, layerId: d3!.speakerLayerId!,
+        startMs: 7000, endMs: 7450, expressionId: base.characters[0]!.expressions![0]!.id }] }),
+  });
+  // Dialogues alone fit the cut (7312+125=7437), but the selected
+  // expression would end at 7575, beyond this occurrence's 7500 endpoint.
+  const cutBlocked = planScriptLineVoiceRevision(cutProject, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    manualPerformancePolicy: 'follow-dialogue',
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(cutBlocked.project).toBeNull();
+  expect(cutBlocked.blockers.join('；')).toContain('出场切点');
+  expect(cutProject.shots[0]!.timelineEvents.find(e => e.id === cutExpressionId)?.endMs).toBe(7450);
+  const cutKept = planScriptLineVoiceRevision(cutProject, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    manualPerformancePolicy: 'keep-in-place',
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(cutKept.project!.shots[0]!.timelineEvents.find(e => e.id === cutExpressionId)?.endMs).toBe(7450);
+  const authorized = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    borrowableRanges: [{ startMs: 7312, endMs: 7500 }],
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(authorized.project).not.toBeNull();
+  expect(authorized.borrowTail).toMatchObject({ availableTailMs: 188, shortfallMs: 0 });
+  const protectedReaction = planScriptLineVoiceRevision(project, {
+    sourceId, shotId: shot.id, dialogueId: d1!.id, text: d1!.text, assetId: aLong1,
+    protectedRanges: [{ startMs: 2700, endMs: 2710 }],
+    borrowableRanges: [{ startMs: 7312, endMs: 7792 }],
+  }).choices.find(c => c.mode === 'borrow-tail')!;
+  expect(protectedReaction.project).toBeNull();
+  expect(protectedReaction.borrowTail?.conflicts).toContainEqual(expect.objectContaining({ kind: 'protected-range', startMs: 2700, endMs: 2710 }));
+  expect(project.shots[0]!.dialogues[1]!.startMs).toBe(2438);
+
   const inside = crypto.randomUUID();
   project = setManualMouthPose(project, shot.id, d2!.speakerLayerId!, inside, { dialogueId: d2!.id, poseId: open, startMs: 3450, endMs: 3550 });
   // 3. Manual mouth-pose + expression on subsequent dialogue: compare keep-in-place vs follow-dialogue

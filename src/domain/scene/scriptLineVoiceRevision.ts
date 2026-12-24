@@ -8,7 +8,7 @@ import { stableReceiptJson } from './stable-receipt-json';
 
 export type BorrowTailManualPolicy = 'keep-in-place' | 'follow-dialogue';
 export interface BorrowTailConflict {
-  kind: 'locked-dialogue' | 'reserved-tail-silence' | 'manual-mouth-pose' | 'expression-event' | 'uncertain-association';
+  kind: 'locked-dialogue' | 'reserved-tail-silence' | 'manual-mouth-pose' | 'expression-event' | 'uncertain-association' | 'protected-range' | 'borrowable-range';
   severity: 'blocker' | 'warning';
   dialogueId?: string;
   dialogueText?: string;
@@ -25,6 +25,9 @@ export interface ScriptLineVoiceRevisionInput extends ScriptLineRevisionInput {
   reservedTailSilenceMs?: number;
   lockedDialogueIds?: readonly string[];
   manualPerformancePolicy?: BorrowTailManualPolicy;
+  /** Shot-local half-open author approvals. Omitted retains the legacy tail policy. */
+  protectedRanges?: readonly Timing[];
+  borrowableRanges?: readonly Timing[];
 }
 export type ScriptLineVoiceMode = 'keep' | 'adjust' | 'borrow-tail';
 export interface ScriptLineVoiceBorrowTailSummary {
@@ -41,6 +44,26 @@ export interface ScriptLineVoiceBorrowTailSummary {
   conflicts: BorrowTailConflict[];
 }
 type Timing = { startMs: number; endMs: number };
+function validateRanges(ranges: readonly Timing[] | undefined, shot: Shot): Timing[] {
+  if (!ranges) return [];
+  if (ranges.length > 100 || ranges.some(row => !Number.isSafeInteger(row.startMs) || !Number.isSafeInteger(row.endMs) ||
+    row.startMs < 0 || row.endMs <= row.startMs || row.endMs > shot.durationMs)) throw new Error('作者指定时段无效，请重新选择镜内范围。');
+  return ranges.map(timeSpan);
+}
+function intersectsRange(a: Timing, b: Timing) {
+  return a.startMs === a.endMs ? a.startMs >= b.startMs && a.startMs < b.endMs : a.startMs < b.endMs && a.endMs > b.startMs;
+}
+function continuousBorrow(startMs: number, endMs: number, authorized: readonly Timing[] | undefined, protectedRanges: readonly Timing[]) {
+  let limit = endMs;
+  for (const range of protectedRanges) if (range.endMs > startMs && range.startMs < limit) limit = Math.max(startMs, range.startMs);
+  if (authorized === undefined) return Math.max(0, limit - startMs);
+  let cursor = startMs;
+  for (const range of [...authorized].sort((a, b) => a.startMs - b.startMs)) {
+    if (range.startMs > cursor) break;
+    cursor = Math.max(cursor, range.endMs);
+  }
+  return Math.max(0, Math.min(limit, cursor) - startMs);
+}
 const timeSpan = (row: Timing): Timing => ({ startMs: row.startMs, endMs: row.endMs });
 export function overlapsNew(before: Timing, after: Timing, other: Timing) {
   const startMs = Math.max(after.startMs, other.startMs), endMs = Math.min(after.endMs, other.endMs);
@@ -79,6 +102,8 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   const { shotId, dialogueId } = input;
   const revision = planScriptLineRevision(project, input);
   const shot = getShot(project, shotId), line = getLine(shot, dialogueId);
+  const protectedRanges = validateRanges(input.protectedRanges, shot);
+  const borrowableRanges = input.borrowableRanges === undefined ? undefined : validateRanges(input.borrowableRanges, shot);
   const oldClip = getClip(shot, line);
   const asset = project.assets.find(row => row.id === input.assetId);
   if (asset?.kind !== 'audio' || !asset.sha256 || asset.durationMs === undefined || asset.metadata?.status === 'error')
@@ -102,6 +127,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   if (oldClip?.assetId === asset.id) common.push('请选择另一份录音。');
   if (!Number.isSafeInteger(recordingStartMs) || recordingStartMs < 0 || recordingTiming.endMs > shot.durationMs) common.push('新录音超出镜头，不会延长镜头或移动其他镜头。');
   const occurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences.filter(row => row.shotId === shotId));
+  const maxAllowedEndMs = occurrences.length > 0 ? Math.min(shot.durationMs, ...occurrences.map(row => row.sourceOutMs)) : shot.durationMs;
   const target = describeScriptLineVoiceTarget(project, shotId);
   if (target.occurrences.some(row => !row.matchesEditing)) {
     common.push(`当前编辑演法“${target.editingTakeName}”与实际作品出场不一致（${target.occurrences.filter(row => !row.matchesEditing)
@@ -134,18 +160,21 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
       const subsequentConflicts = conflicts.filter(row => row.startMs >= oldTiming.endMs);
       if (earlierConflicts.length) blockers.push('新录音会碰到前序对白，无法通过借镜尾解决。');
       if (!subsequentConflicts.length) {
-        const effectiveMaxEndMs = Math.max(0, shot.durationMs - reservedTailSilenceMs);
-        if (recordingTiming.endMs > effectiveMaxEndMs) {
+        const effectiveMaxEndMs = Math.max(0, maxAllowedEndMs - reservedTailSilenceMs);
+        if (recordingTiming.endMs > effectiveMaxEndMs || recordingTiming.endMs - oldTiming.endMs > continuousBorrow(oldTiming.endMs, effectiveMaxEndMs, borrowableRanges, protectedRanges)) {
           const borrowMs = recordingTiming.endMs - oldTiming.endMs;
-          const rawAvailableTailMs = Math.max(0, shot.durationMs - oldTiming.endMs);
-          const availableTailMs = Math.max(0, rawAvailableTailMs - reservedTailSilenceMs);
+          const availableTailMs = continuousBorrow(oldTiming.endMs, effectiveMaxEndMs, borrowableRanges, protectedRanges);
           const shortfallMs = Math.max(0, borrowMs - availableTailMs);
-          if (reservedTailSilenceMs > 0 && shortfallMs > 0) {
+          if (reservedTailSilenceMs > 0 && borrowMs > Math.max(0, effectiveMaxEndMs - oldTiming.endMs)) {
             borrowConflicts.push({
               kind: 'reserved-tail-silence', severity: 'blocker',
-              startMs: effectiveMaxEndMs, endMs: shot.durationMs,
-              label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（可用 ${availableTailMs}ms，差 ${shortfallMs}ms）`,
+              startMs: effectiveMaxEndMs, endMs: maxAllowedEndMs,
+              label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（预留后最多 ${Math.max(0, effectiveMaxEndMs - oldTiming.endMs)}ms，需借 ${borrowMs}ms）`,
             });
+          }
+          if (shortfallMs > 0 && availableTailMs < Math.max(0, effectiveMaxEndMs - oldTiming.endMs)) {
+            borrowConflicts.push({ kind: 'borrowable-range', severity: 'blocker', startMs: oldTiming.endMs,
+              endMs: Math.max(oldTiming.endMs, effectiveMaxEndMs), label: `作者连续可借范围仅余 ${availableTailMs}ms，保护或未经授权的区间不能借用。` });
           }
           borrowTail = { borrowMs, rippleStartMs: oldTiming.endMs, availableTailMs, shortfallMs, remainingTailMs: 0,
             reservedTailSilenceMs, manualPerformancePolicy, movedDialogueIds: [], movedAudioClipIds: [], followedEventIds: [], conflicts: borrowConflicts };
@@ -218,8 +247,10 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         borrowFollowedEventIds = new Set(followedEventIdList);
         for (const eventId of borrowFollowedEventIds) {
           const event = shot.timelineEvents.find(row => row.id === eventId);
-          if (event && event.endMs + borrowMs > shot.durationMs) {
-            blockers.push('授权跟随的手调口型或表情会超出镜头时长，保留原版。');
+          if (event && (event.endMs + borrowMs > maxAllowedEndMs ||
+            (occurrences.length > 0 && event.startMs === event.endMs && event.startMs + borrowMs >= maxAllowedEndMs))) {
+            blockers.push(maxAllowedEndMs < shot.durationMs ? '授权跟随的手调口型或表情会跨越作品出场切点，保留原版。' :
+              '授权跟随的手调口型或表情会超出镜头时长或出场切点，保留原版。');
             break;
           }
         }
@@ -241,18 +272,22 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
         if (hasMovedAnchor || hasMovedCue || hasMovedGeneratedMouth) {
           blockers.push('后续对白包含关联动作提示或自动口型，需单独确认，保留原版。');
         }
-        const maxAllowedEndMs = occurrences.length > 0 ? Math.min(shot.durationMs, ...occurrences.map(row => row.sourceOutMs)) : shot.durationMs;
         const lastDialogueEndMs = Math.max(...movedDialogues.map(row => Math.max(row.endMs, row.subtitleWindow?.endMs ?? row.endMs, getClip(shot, row)?.endMs ?? row.endMs)));
         const rawAvailableTailMs = Math.max(0, maxAllowedEndMs - lastDialogueEndMs);
-        const availableTailMs = Math.max(0, rawAvailableTailMs - reservedTailSilenceMs);
+        const availableTailMs = continuousBorrow(lastDialogueEndMs, maxAllowedEndMs - reservedTailSilenceMs, borrowableRanges, protectedRanges);
         const shortfallMs = Math.max(0, borrowMs - availableTailMs);
         const remainingTailMs = Math.max(0, rawAvailableTailMs - borrowMs);
-        if (reservedTailSilenceMs > 0 && shortfallMs > 0) {
+        if (reservedTailSilenceMs > 0 && borrowMs > Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)) {
           borrowConflicts.push({
             kind: 'reserved-tail-silence', severity: 'blocker',
             startMs: Math.max(0, maxAllowedEndMs - reservedTailSilenceMs), endMs: maxAllowedEndMs,
-            label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（可用 ${availableTailMs}ms，需借 ${borrowMs}ms，差 ${shortfallMs}ms）`,
+            label: `镜尾保护留白 ${reservedTailSilenceMs}ms 不可侵占（预留后最多 ${Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)}ms，需借 ${borrowMs}ms）`,
           });
+        }
+        if (shortfallMs > 0 && availableTailMs < Math.max(0, rawAvailableTailMs - reservedTailSilenceMs)) {
+          borrowConflicts.push({ kind: 'borrowable-range', severity: 'blocker', startMs: lastDialogueEndMs,
+            endMs: Math.max(lastDialogueEndMs, maxAllowedEndMs - reservedTailSilenceMs),
+            label: `作者连续可借范围仅余 ${availableTailMs}ms，保护或未经授权的区间不能借用。` });
         }
         borrowTail = { borrowMs, rippleStartMs, availableTailMs, shortfallMs, remainingTailMs,
           reservedTailSilenceMs, manualPerformancePolicy, movedDialogueIds, movedAudioClipIds,
@@ -264,13 +299,47 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
     } else {
       if (conflicts.length) blockers.push('新录音或字幕会碰到所列对白，保留其他人的时段。');
       if (conflictingAudio.length) blockers.push('新录音会碰到其他对白音轨，不移动其他录音。');
-      if (mode === 'adjust' && reservedTailSilenceMs > 0 && recordingTiming.endMs > shot.durationMs - reservedTailSilenceMs) {
+      if (mode === 'adjust' && reservedTailSilenceMs > 0 && recordingTiming.endMs > maxAllowedEndMs - reservedTailSilenceMs) {
         blockers.push(`新录音会侵占镜尾保护留白 ${reservedTailSilenceMs}ms，保留原版。`);
       }
     }
     const caption = { startMs: input.recordingStartMs !== undefined && !line.subtitleWindow && mode !== 'keep' ? recordingStartMs : (line.subtitleWindow ?? oldTiming).startMs,
       endMs: line.subtitleWindow?.endMs ?? dialogueTiming.endMs };
     if (caption.startMs >= caption.endMs || caption.endMs > shot.durationMs) blockers.push('保留的字幕时段不再有效，请先调整字幕。');
+    // A fixed author range protects its contents and timing. Evaluate the
+    // actual affected spans, not amplitude or frame-rounded silence.
+    const affected: Timing[] = [oldTiming, oldRecording, dialogueTiming, recordingTiming, caption];
+    if (borrowTail && borrowTail.borrowMs > 0) {
+      const swept = (row: Timing) => ({ startMs: row.startMs, endMs: row.endMs + borrowTail!.borrowMs });
+      for (const row of shot.dialogues) if (borrowMovedDialogueIds.has(row.id)) {
+        affected.push(swept(row));
+        if (row.subtitleWindow) affected.push(swept(row.subtitleWindow));
+      }
+      for (const row of shot.audioClips) if (borrowMovedClipIds.has(row.id)) affected.push(swept(row));
+      for (const row of shot.timelineEvents) if (borrowFollowedEventIds.has(row.id)) affected.push(swept(row));
+    }
+    for (const range of protectedRanges) {
+      if (!affected.some(row => intersectsRange(row, range))) continue;
+      const label = `作者保护区间 ${range.startMs}–${range.endMs}ms 不可改动，保留原版。`;
+      blockers.push(label);
+      borrowTail?.conflicts.push({ kind: 'protected-range', severity: 'blocker', ...range, label });
+    }
+    if (borrowableRanges !== undefined) {
+      const originalStart = Math.min(oldTiming.startMs, oldRecording.startMs);
+      const originalEnd = Math.max(oldTiming.endMs, oldRecording.endMs);
+      const newStart = Math.min(dialogueTiming.startMs, recordingTiming.startMs, caption.startMs);
+      const newEnd = Math.max(dialogueTiming.endMs, recordingTiming.endMs, caption.endMs);
+      // In a ripple, an existing internal pause before the next dialogue is
+      // still content. It cannot be consumed just because the tail is approved.
+      const limit = mode === 'borrow-tail' && borrowTail ? Math.min(newEnd, borrowTail.rippleStartMs) : newEnd;
+      const needed = Math.max(0, limit - originalEnd);
+      const available = continuousBorrow(originalEnd, maxAllowedEndMs - reservedTailSilenceMs, borrowableRanges, protectedRanges);
+      if (needed > available)
+        blockers.push(`获准连续可借 ${available}ms，仍差 ${needed - available}ms；请选短录、批准额外停顿或另开延镜方案。`);
+      if (newStart < originalStart && continuousBorrow(newStart, originalStart, borrowableRanges, protectedRanges) < originalStart - newStart)
+        blockers.push('向前占用的时段未经作者连续授权，保留原版。');
+    }
+    if (borrowTail?.shortfallMs) blockers.push('请选择短录、批准额外停顿或另开延镜方案，原版保持不变。');
     let candidate: Project | null = null;
     if (!blockers.length) {
       try {
@@ -400,7 +469,7 @@ export function planScriptLineVoiceRevision(project: Project, input: ScriptLineV
   });
   return { sourceId: input.sourceId, shotId, dialogueId, currentText: line.text, newText: revision.impact.nextText,
     baseProject: project, target, mouth, oldAssetId: oldClip?.assetId, assetId: asset.id,
-    sourceStartMs, sourceEndMs, oldRecording, oldTiming, choices };
+    sourceStartMs, sourceEndMs, oldRecording, oldTiming, protectedRanges, borrowableRanges, choices };
 }
 
 export type ScriptLineVoiceRevisionPlan = ReturnType<typeof planScriptLineVoiceRevision>;
@@ -409,5 +478,6 @@ export function describeScriptLineVoiceRevision(plan: ScriptLineVoiceRevisionPla
   return { sourceId: plan.sourceId, shotId: plan.shotId, dialogueId: plan.dialogueId,
     currentText: plan.currentText, newText: plan.newText, target: plan.target, mouth: plan.mouth, oldAssetId: plan.oldAssetId, assetId: plan.assetId,
     sourceStartMs: plan.sourceStartMs, sourceEndMs: plan.sourceEndMs, oldRecording: plan.oldRecording, oldTiming: plan.oldTiming,
+    protectedRanges: plan.protectedRanges, borrowableRanges: plan.borrowableRanges,
     choices: plan.choices.map(({ project, ...choice }) => ({ ...choice, canApply: project !== null })) };
 }
