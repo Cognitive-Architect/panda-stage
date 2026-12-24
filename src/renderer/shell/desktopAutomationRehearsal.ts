@@ -1778,8 +1778,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
                 sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
               }
               updated ??= editor.edit(draft, operation);
-              const verifiedController = typeof consumedValue === 'string' && operation.name === 'layer.edit' &&
-                operation.edit.kind === 'transform' ? updated.shots.find(row => row.id === operation.shotId)?.layers.find(row =>
+              const controllerShotId = operation.name === 'layer.edit' && operation.edit.kind === 'transform' ? operation.shotId : undefined;
+              const verifiedController = typeof consumedValue === 'string' && controllerShotId !== undefined
+                ? updated.shots.find(row => row.id === controllerShotId)?.layers.find(row =>
                   row.id === consumedValue && row.source.kind === 'control') : undefined;
               if (consumed && (typeof consumedValue === 'string'
                   ? !verifiedController || operation.name !== 'layer.edit' || operation.edit.kind !== 'transform' ||

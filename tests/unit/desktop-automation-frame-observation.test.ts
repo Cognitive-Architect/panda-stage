@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../../src/domain';
 import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -32,12 +32,16 @@ function data(result: DesktopAutomationResult) {
   return result.data;
 }
 
+type FixtureRequest = DesktopFrameObservationCommand & {
+  samples: Extract<DesktopFrameObservationCommand['samples'], { kind: 'times' }>;
+};
+
 async function fixture(run: (setup: {
-  request: DesktopFrameObservationCommand;
+  request: FixtureRequest;
   root: string;
   observation: ReturnType<typeof createDesktopFrameObservationJobs>;
   renders: ExportRenderFrameRequest[];
-  nativeStarts: ReturnType<typeof vi.spyOn<ExportService, 'startPngSequenceExport'>>;
+  nativeStarts: MockInstance<ExportService['startPngSequenceExport']>;
   renderer: FrameRenderer;
   loads: ExportLoadFormalRequest[];
   releaseJob: ReturnType<typeof vi.fn<(id: string) => void>>;
@@ -115,7 +119,7 @@ async function fixture(run: (setup: {
   const nativeStarts = vi.spyOn(exporter, 'startPngSequenceExport');
   const observation = createDesktopFrameObservationJobs(exporter, candidateRoot => candidateRoot !== root ? null
     : { project, revision, dirty: true, openInstanceId: instanceId }, root, canLeaseRenderer, waitForRenderer, undefined, undefined, readVisualEpoch);
-  const request: DesktopFrameObservationCommand = {
+  const request: FixtureRequest = {
     name: 'observe.frames', jobId, shotId: secondShotId, expectedRevision: 8,
     session: { sessionId: IDS.project, projectId: project.id, instanceId: 1 },
     samples: { kind: 'times', timesMs: [42, 1251] }, output: { width: 96, height: 54, transparent: true, fit: 'crop' },

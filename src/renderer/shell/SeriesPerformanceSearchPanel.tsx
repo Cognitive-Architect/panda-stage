@@ -209,7 +209,7 @@ export function SeriesPerformanceSearchPanel({ editor, seriesId, episodeId, perm
           {source.dialogueEvidence?.map((line,index)=><p key={index}>台词 {line.startMs}–{line.endMs}ms：{line.text}</p>)}
           {!!source.dialogueEvidenceOmitted && <p>另有 {source.dialogueEvidenceOmitted} 条完整获准台词已参与检索，本次仅列有界证据。</p>}
           <p>区间内本角色有 {source.expressionEventCount} 个表情事件。</p>
-          {context ? <>
+          {context && label !== undefined ? <>
             <p>保存的起点手动机位 {context.manualCameraAtStart.zoom.toFixed(2)}×；
               {context.authoredAudio.length ? '音轨 ' + context.authoredAudio.map(clip => clip.name + (clip.muted ? '（静音）' : '')).join('、') : '本区间无镜头音轨'}
               （未试听）。</p>
