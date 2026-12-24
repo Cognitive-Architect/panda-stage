@@ -1,3 +1,4 @@
+import { verifyCreativeIntentAudio } from '../features/timeline/verifyCreativeIntentAudio';
 import { executeRecordingDecision } from './desktopAutomationRecordingReview';
 import { executeKneeAuditionApply } from './KneeAuditionAutomation';
 import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './desktopAutomationDialogueSplice';
@@ -108,6 +109,27 @@ export function useDesktopAutomation(state: EditorState): void {
                 try { await syncAssetImport(snapshot); } catch { /* Main still verifies the revision before capture. */ }
               }
               return result;
+            })()
+          : !expired && request.command.name === 'rehearsal' && (request.command.action.kind === 'occurrence-sound-start' ||
+              request.command.action.kind === 'occurrence-sound-preview' || request.command.action.kind === 'occurrence-sound-accept')
+          ? (async () => {
+              const command = request.command as Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
+              const action = command.action;
+              const snapshot = editorProjectStore.getSnapshot();
+              if (!snapshot || command.session.projectId !== snapshot.project.id ||
+                  command.session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+                  !('expectedRevision' in action) || action.expectedRevision !== snapshot.revision)
+                return { ok: false as const, code: 'REVISION_CONFLICT' as const, message: '工程已变化。' };
+              const assetId = action.kind === 'occurrence-sound-start' ? action.input.sourceAssetId :
+                action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept' ? action.sourceAssetId : undefined;
+              try {
+                if (!assetId) throw Error('音效原件不明确。');
+                await verifyCreativeIntentAudio(snapshot, assetId);
+                if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程或编辑授权已变化。');
+                return executeDesktopAutomation(request, latest.current.previewDraft, assetId, undefined, undefined, undefined, 'static', latest.current.readPreviewGeneration);
+              } catch (error) {
+                return { ok: false as const, code: 'COMMAND_FAILED' as const, message: error instanceof Error ? error.message : '原件核对失败。' };
+              }
             })()
           : !expired && request.command.name === 'audio.onset'
           ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)

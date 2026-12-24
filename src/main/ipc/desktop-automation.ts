@@ -5066,6 +5066,7 @@ export async function startDesktopAutomation(options: {
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
         const collectRehearsalReceipt = command.name === 'rehearsal' && (command.action.kind === 'occurrence-key-accept' ||
+          command.action.kind === 'occurrence-sound-accept' ||
           command.action.kind === 'confirm' && !prepareRehearsalConfirmation);
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
           retainedScreening ? 'mutation' as const :
@@ -5245,7 +5246,8 @@ export async function startDesktopAutomation(options: {
       });
       let sent = false;
       const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
-      const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' && command.data.action.kind === 'occurrence-key-accept';
+      const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' &&
+        (command.data.action.kind === 'occurrence-key-accept' || command.data.action.kind === 'occurrence-sound-accept');
       const transportFailure = (message: string): DesktopAutomationResult => unknownOccurrenceWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '返工采纳回执未能确认，请核对原候选，不要重复提交。' }
         : unknownMuseWrite()

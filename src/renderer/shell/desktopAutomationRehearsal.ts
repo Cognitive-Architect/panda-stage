@@ -1,3 +1,4 @@
+import { planOccurrenceSound, type OccurrenceSoundInput } from '../../domain/services/EditorialCueRetimeService';
 import { planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
 import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
@@ -127,6 +128,7 @@ type Set = {
   liveComicCue?: true;
   soundTrial?: true;
   soundTrialPreview?: number;
+  occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
   comicChoiceHistory?: ComicChoiceHistory;
   comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
   comicChoiceHistoryUnavailable?: true;
@@ -166,6 +168,7 @@ type Editor = {
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true) => boolean;
   readPreviewGeneration?: () => number | undefined;
+  verifiedSoundAssetId?: string;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -691,7 +694,10 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
   // The 07A comparison owns read-only sound candidates. Do not allow
   // a generic combine/retain/confirm route to turn one into an edit.
-  if (stagedIds.some(id => sets.get(id)?.soundTrial) &&
+  if (stagedIds.some(id => sets.get(id)?.occurrenceSound) &&
+      !['occurrence-sound-preview', 'occurrence-sound-accept'].includes(action.kind) && !(action.kind === 'release' && !action.candidateId))
+    return { ok: false, code: 'INVALID_REQUEST', message: '出场响点仅允许核对与明确采纳。' };
+  if (stagedIds.some(id => sets.get(id)?.soundTrial && !sets.get(id)?.occurrenceSound) &&
       (!['compare', 'observe', 'preview', 'release'].includes(action.kind) ||
         action.kind === 'preview' && !action.currentCandidate))
     return { ok: false, code: 'INVALID_REQUEST', message: '响点试演只允许核对当前版本、试听与释放，正式采纳另行授权。' };
@@ -774,7 +780,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       (set.comicChoiceHistory ? JSON.stringify(set.comicChoiceHistory).length * 2 : 0) +
       (set.comicLiveArtwork ? JSON.stringify([...set.comicLiveArtwork]).length * 2 : 0) +
       (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2 + (set.batch.gridCost ?? 0) + (set.batch.measurement?.cost ?? 0)) ?? 0) +
-      (set.sequence?.cost ?? 0) + (set.occurrenceKey ? JSON.stringify(set.occurrenceKey.input).length * 2 + 512 : 0);
+      (set.sequence?.cost ?? 0) + (set.occurrenceSound ? [...set.occurrenceSound.choices.values()].reduce((cost, row) =>
+        cost + (JSON.stringify(row.plan.project.shotTakes?.find(take => take.shotId === row.plan.shotId)?.takes.find(take => take.id === row.plan.takeId)) ?? "").length * 2, 512) : 0) + (set.occurrenceKey ? JSON.stringify(set.occurrenceKey.input).length * 2 + 512 : 0);
   }
   function totalUse() {
     return [...sets.values()].reduce((total, set) => total + use(set), 0);
@@ -911,6 +918,68 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   try {
+    if (action.kind === 'occurrence-sound-find') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新读取。' };
+      const row = [...sets.values()].find(set => set.occurrenceSound?.sequenceId === action.sequenceId &&
+        set.occurrenceSound.occurrenceId === action.occurrenceId);
+      const proposal = row?.occurrenceSound;
+      if (!row || !proposal) return result({ status: 'occurrence-sound-not-found' });
+      const currentTakeId = editor.current.project.editorialSequences?.find(sequence => sequence.id === proposal.sequenceId)
+        ?.occurrences.find(occurrence => occurrence.id === proposal.occurrenceId)?.takeId;
+      return result({ status: 'occurrence-sound-found', setId: row.id, revision: row.revision, assetId: proposal.sourceAssetId,
+        cueId: proposal.cueId, clipId: proposal.clipId, viewed: [...proposal.viewed],
+        choices: [...proposal.choices].map(([takeId, choice]) => ({ takeId, mode: choice.mode, startMs: choice.plan.clip.startMs, endMs: choice.plan.clip.endMs })),
+        ...(proposal.accepted && { accepted: proposal.accepted, currentPinMatches: currentTakeId === proposal.accepted.takeId }) });
+    }
+    if (action.kind === 'occurrence-sound-start') {
+      const { input } = action;
+      if (action.expectedRevision !== editor.current.revision || input.sourceAssetId !== editor.verifiedSoundAssetId)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '须重新核对工程及实际音效原件。' };
+      if ([...sets.values()].some(set => set.occurrenceSound?.sequenceId === input.sequenceId &&
+          set.occurrenceSound.occurrenceId === input.occurrenceId))
+        return { ok: false, code: 'INVALID_REQUEST', message: '此出场已有试听或采纳结果，请先找回核对或释放，不重复建立。' };
+      const choices = new Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>();
+      const modes: OccurrenceSoundInput['mode'][] = input.detach ? ['detach'] : ['early-three', 'on-beat', 'mute'];
+      for (const mode of modes) {
+        const plan = planOccurrenceSound(editor.current.project, { ...input, mode });
+        if (plan.sourceAssetId !== input.sourceAssetId) throw Error('音效原件编号已变化。');
+        choices.set(plan.takeId, { mode, plan });
+      }
+      const set: Set = { id: crypto.randomUUID(), goal: '限定出场响点', shotIds: [choices.values().next().value!.plan.shotId],
+        base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
+        soundTrial: true, occurrenceSound: { sourceAssetId: input.sourceAssetId, sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, cueId: input.cueId, clipId: input.clipId, choices, viewed: new globalThis.Set() } };
+      if (totalUse() + use(set) > CHANGE_BUDGET) return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足。' };
+      sets.set(set.id, set);
+      return result({ status: 'occurrence-sound-ready', setId: set.id, revision: set.revision,
+        choices: [...choices].map(([takeId, row]) => ({ takeId, mode: row.mode, startMs: row.plan.clip.startMs, endMs: row.plan.clip.endMs })) });
+    }
+    if (action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept') {
+      const set = sets.get(action.setId), proposal = set?.occurrenceSound;
+      const choice = proposal?.choices.get(action.candidateTakeId);
+      if (!set || !proposal || !choice || set.base !== editor.current.project || set.revision !== editor.current.revision ||
+          action.expectedRevision !== set.revision || proposal.sourceAssetId !== action.sourceAssetId ||
+          editor.verifiedSoundAssetId !== action.sourceAssetId)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '候选、原件或工程已变化，请重新试听。' };
+      if (!editor.readPreviewGeneration || editor.readPreviewGeneration() !== undefined)
+        return { ok: false, code: 'INVALID_REQUEST', message: '请先关闭当前预览窗口。' };
+      if (action.kind === 'occurrence-sound-preview') {
+        // The pinned occurrence is in the editorial timeline; its original source stays untouched.
+        const view = editorialView(choice.plan.project, proposal.sequenceId);
+        if (!editor.preview(view, choice.plan.shotId, undefined, 'project', choice.plan.startMs, true))
+          return { ok: false, code: 'COMMAND_FAILED', message: '无法打开当前出场试听。' };
+        set.soundTrialPreview = editor.readPreviewGeneration();
+        proposal.viewed.add(action.candidateTakeId);
+        return result({ status: 'occurrence-sound-previewed', candidateTakeId: choice.plan.takeId, revision: set.revision });
+      }
+      if (!proposal.viewed.has(action.candidateTakeId))
+        return { ok: false, code: 'INVALID_REQUEST', message: '先试听这一确切候选，再明确采纳。' };
+      const revision = editor.commit(choice.plan.project, '仅采纳本次出场响点');
+      proposal.accepted = { takeId: choice.plan.takeId, revision };
+      proposal.choices.clear();
+      proposal.viewed.clear();
+      return result({ status: 'occurrence-sound-accepted', takeId: choice.plan.takeId, revision });
+    }
     if (action.kind === 'occurrence-key-find') {
       if (action.expectedRevision !== editor.current.revision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '工程已修改，请重新查询。' };

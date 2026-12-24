@@ -1,3 +1,4 @@
+import { EditorialOccurrenceSound } from './EditorialOccurrenceSound';
 import { useContext, useState } from 'react';
 import type { EditorialSequence } from '../../../domain/models/editorialSequence';
 import { planEditorialCueRetime, withdrawEditorialCueRetime } from '../../../domain/services/EditorialCueRetimeService';
@@ -56,6 +57,7 @@ export function EditorialCueRetimePanel({ snapshot, sequence, disabled }: {
       {selected && span.occurrence?.takeId === selected.takeId && <Button disabled={disabled} variant="secondary" onClick={() => run(() => {
         editorProjectStore.editProject(project => withdrawEditorialCueRetime(project,sequence.id,occurrenceId,selected.takeId),'仅撤回此出镜改时'); clear();
       })}>仅撤回本次出镜改时</Button>}
+      <EditorialOccurrenceSound key={occurrenceId} snapshot={snapshot} span={span} sequenceId={sequence.id} disabled={disabled} />
     </>}
     {notice && <p role="alert">{notice}</p>}
   </details>;

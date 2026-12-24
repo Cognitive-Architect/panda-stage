@@ -675,6 +675,14 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
+    z.strictObject({ kind: z.literal('occurrence-sound-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-sound-start'), expectedRevision: TimeMsSchema,
+      input: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid(), cueId: z.uuid(), clipId: z.uuid(),
+        takeId: z.uuid().nullable(), sourceSha256: z.hash('sha256'), sourceAssetId: z.uuid(), detach: z.literal(true).optional() }) }),
+    z.strictObject({ kind: z.literal('occurrence-sound-preview'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      candidateTakeId: z.uuid(), sourceAssetId: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-sound-accept'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      candidateTakeId: z.uuid(), sourceAssetId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('occurrence-key-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
     z.strictObject({ kind: z.literal('occurrence-key-start'), expectedRevision: TimeMsSchema, input: OccurrenceKeyReworkInputSchema }),
     z.strictObject({ kind: z.literal('occurrence-key-review'), expectedRevision: TimeMsSchema, setId: z.uuid(),

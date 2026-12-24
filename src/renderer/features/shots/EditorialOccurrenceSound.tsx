@@ -1,0 +1,108 @@
+import { useState } from 'react';
+import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
+import type { EditorialSpan } from '../../../domain/selectors/editorialClock';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { Button } from '../../ui';
+
+type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
+type Choice = { takeId: string; mode: 'early-three' | 'on-beat' | 'mute' | 'detach'; startMs: number; endMs: number };
+const labels = { 'early-three': '提前三帧', 'on-beat': '正拍', mute: '指定音效静音', detach: '解除跟随，保持位置' };
+
+export function EditorialOccurrenceSound({ snapshot, span, sequenceId, disabled }: {
+  snapshot: EditorProjectSnapshot; span: EditorialSpan; sequenceId: string; disabled: boolean;
+}) {
+  const [selected, select] = useState('');
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [group, setGroup] = useState<{ session: Command['session']; setId: string; revision: number; assetId: string; choices: Choice[]; accepted?: { takeId: string; revision: number } }>();
+  const [viewed, setViewed] = useState<string[]>([]);
+  const options = (span.shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(id => {
+    const clip = span.shot.audioClips.find(row => row.id === id && row.role === 'sfx');
+    const asset = snapshot.project.assets.find(row => row.id === clip?.assetId && row.kind === 'audio' && row.sha256);
+    return clip && asset?.sha256 && clip.syncPointSourceMs !== undefined ? [{ id: cue.id + ':' + clip.id, cue, clip, asset }] : [];
+  }));
+  const option = options.find(row => row.id === selected);
+  const run = async (work: () => Promise<void>) => {
+    if (pending) return;
+    setPending(true); setNotice('');
+    try { await work(); } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { setPending(false); }
+  };
+  async function command(session: Command['session'], action: Command['action']) {
+    const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
+    if (!reply.ok) throw Error(reply.message + (reply.outcomeUnknown ? ' 请找回本次核对结果，不要重复提交。' : ''));
+    return reply.data;
+  }
+  async function currentSession() {
+    const query = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
+    if (!query.ok) throw Error(query.message);
+    const session = query.data.session as Command['session'] | undefined;
+    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+        editorProjectStore.getSnapshot() !== snapshot) throw Error('当前工程已改变。');
+    return session;
+  }
+  async function findExisting(session: Command['session']) {
+    if (!span.occurrence) throw Error('先选定出场。');
+    const reply = await command(session, { kind: 'occurrence-sound-find', sequenceId, occurrenceId: span.occurrence.id,
+      expectedRevision: snapshot.revision });
+    if (reply.status === 'occurrence-sound-not-found') {
+      setGroup(undefined); setViewed([]); return false;
+    }
+    if (reply.status !== 'occurrence-sound-found') throw Error('无法核对已有试听。');
+    setGroup({ session, setId: String(reply.setId), revision: Number(reply.revision), assetId: String(reply.assetId),
+      choices: reply.choices as Choice[], accepted: reply.accepted as { takeId: string; revision: number } | undefined });
+    setViewed(reply.viewed as string[]);
+    select(String(reply.cueId) + ':' + String(reply.clipId));
+    return true;
+  }
+  const start = (detach: boolean) => run(async () => {
+    if (!option || !span.occurrence || editorProjectStore.getSnapshot() !== snapshot) throw Error('请重新选定出场和音效。');
+    const session = await currentSession();
+    if (await findExisting(session)) { setNotice('已找回原试听或采纳结果；未重复建立。'); return; }
+    const takeId = span.occurrence.takeId ?? snapshot.project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? null;
+    const reply = await command(session, { kind: 'occurrence-sound-start', expectedRevision: snapshot.revision,
+      input: { sequenceId, occurrenceId: span.occurrence.id, takeId, cueId: option.cue.id, clipId: option.clip.id,
+        sourceSha256: option.asset.sha256!, sourceAssetId: option.asset.id, ...(detach && { detach: true }) } });
+    if (reply.status !== 'occurrence-sound-ready') throw Error('无法建立出场试听。');
+    setGroup({ session, setId: String(reply.setId), revision: snapshot.revision, assetId: option.asset.id,
+      choices: reply.choices as Choice[] }); setViewed([]);
+  });
+  return <details>
+    <summary>仅此出场 · 指定音效响点</summary>
+    <Button disabled={disabled || pending} onClick={() => void run(async () => {
+      if (!await findExisting(await currentSession())) setNotice('未找到本次出场的未释放试听；若上次结果未知，请先核对当前演法，不要盲目重做。');
+    })}>找回本次试听／采纳结果</Button>
+    {!group ? <>
+      <label>已有音效<select value={selected} disabled={disabled || pending} onChange={e => select(e.target.value)}>
+        <option value="">选择授权原音效</option>
+        {options.map(row => <option key={row.id} value={row.id}>{row.cue.name} · {row.clip.name}</option>)}
+      </select></label>
+      <Button disabled={disabled || pending || !option} onClick={() => void start(false)}>试听三个出场方案</Button>
+      <Button disabled={disabled || pending || !option} onClick={() => void start(true)}>核对解绑固定</Button>
+    </> : <>
+      <p>保留源镜及其他出场，试听不写入。请先关闭当前试听窗口，再切换、采纳或释放。</p>
+      {group.accepted && <p role="status">已采纳演法 {group.accepted.takeId}；{span.occurrence?.takeId === group.accepted.takeId
+        ? '当前出场仍引用该演法。' : '当前出场引用已变化，原采纳记录只供核对。'}</p>}
+      {group.choices.map(choice => <div key={choice.takeId}>
+        <span>{labels[choice.mode]} · {choice.startMs}–{choice.endMs} ms</span>
+        <Button disabled={disabled || pending || group.revision !== snapshot.revision}
+          onClick={() => void run(async () => {
+            await command(group.session, { kind: 'occurrence-sound-preview', setId: group.setId, candidateTakeId: choice.takeId,
+              expectedRevision: group.revision, sourceAssetId: group.assetId }); setViewed(old => [...old, choice.takeId]);
+          })}>试听此出场</Button>
+        <Button disabled={disabled || pending || group.revision !== snapshot.revision || !viewed.includes(choice.takeId)}
+          onClick={() => void run(async () => {
+            const reply = await command(group.session, { kind: 'occurrence-sound-accept', setId: group.setId, candidateTakeId: choice.takeId,
+              expectedRevision: group.revision, sourceAssetId: group.assetId, confirm: true });
+            if (reply.status !== 'occurrence-sound-accepted') throw Error('未确认采纳。');
+            setGroup({ ...group, choices: [], accepted: { takeId: String(reply.takeId), revision: Number(reply.revision) } });
+            setViewed([]); setNotice('已仅采纳本次出场，可一次撤销。');
+          })}>仅采纳此响点</Button>
+      </div>)}
+      <Button disabled={disabled || pending} onClick={() => void run(async () => {
+        await command(group.session, { kind: 'release', setId: group.setId }); setGroup(undefined); setViewed([]);
+      })}>{group.accepted ? '释放已结算试听记录' : '保留原版／释放试听'}</Button>
+    </>}
+    {notice && <p role="status">{notice}</p>}
+  </details>;
+}

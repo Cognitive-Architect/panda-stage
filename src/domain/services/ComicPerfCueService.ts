@@ -165,6 +165,13 @@ export function auditionComicSound(project: Project, shot: Shot, input: NonNulla
       input.sequenceId !== scope.sequenceId || input.occurrenceId !== occurrence.occurrenceId ||
       occurrence.rate !== 1 || occurrence.reverse || occurrence.sourceInMs !== 0 || occurrence.sourceOutMs !== shot.durationMs) || !scope.sequenceId && (input.sequenceId || input.occurrenceId))
     throw Error('出场演法或源时钟不明确，不能试演指定响点。');
+  return alignComicSound(project, shot, input, occurrence && { startMs: occurrence.sourceInMs, endMs: occurrence.sourceOutMs });
+}
+
+/** Shared exact source sync-point validation after the caller proves exclusive scope. */
+export function validateComicSound(project: Project, shot: Shot,
+  input: Pick<NonNullable<ComicPerfCue['soundTrial']>, 'cueId' | 'clipId'>,
+  window?: { startMs: number; endMs: number }) {
   const cue = shot.effectCues?.find(row => row.id === input.cueId);
   const clip = shot.audioClips.find(row => row.id === input.clipId);
   if (!cue || !clip || clip.role !== 'sfx' || clip.muted || clip.volume <= 0 ||
@@ -180,8 +187,17 @@ export function auditionComicSound(project: Project, shot: Shot, input: NonNulla
   if (source?.kind !== 'audio' || !source.sha256 || source.durationMs === undefined || clip.endMs <= clip.startMs ||
       clip.offsetMs + clip.endMs - clip.startMs > source.durationMs)
     throw Error('源录音或裁切范围未核实。');
-  const inside = (row: typeof clip) => !occurrence || row.startMs >= occurrence.sourceInMs && row.endMs <= occurrence.sourceOutMs;
+  const inside = (row: typeof clip) => !window || row.startMs >= window.startMs && row.endMs <= window.endMs;
   if (!inside(clip)) throw Error('原音效超出当前出场的源区间。');
+  if (clip.syncPointSourceMs === undefined || clip.syncPointSourceMs < clip.offsetMs ||
+      clip.syncPointSourceMs >= clip.offsetMs + clip.endMs - clip.startMs) throw Error('原音效缺少有效片内响点。');
+  return { cue, clip, inside };
+}
+
+export function alignComicSound(project: Project, shot: Shot,
+  input: Pick<NonNullable<ComicPerfCue['soundTrial']>, 'cueId' | 'clipId' | 'mode'>,
+  window?: { startMs: number; endMs: number }): Project {
+  const { cue, clip, inside } = validateComicSound(project, shot, input, window);
   const aligned = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, clip.id, {
     cueOffsetMs: input.mode === 'early-three' ? -frameTimeMs(3, project.fps) : 0,
   });

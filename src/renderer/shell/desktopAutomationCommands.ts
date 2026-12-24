@@ -611,6 +611,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current,
       readPreviewGeneration,
+      verifiedSoundAssetId: typeof verifiedIntentMedia === 'string' ? verifiedIntentMedia : undefined,
       readLive: () => {
         const snapshot = editorProjectStore.getSnapshot();
         const instanceId = editorProjectStore.getProjectInstanceId();

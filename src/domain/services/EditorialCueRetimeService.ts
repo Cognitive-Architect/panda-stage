@@ -18,6 +18,8 @@ import { selectExportAudioGroups } from '../selectors/editorialMix';
 import { editorialSourceTime, editorialTimeForSource } from '../selectors/editorialTiming';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime } from '../timeline/frame-grid';
 import { planEffectCueRetime } from './EffectCueRetimeService';
+import { alignComicSound, validateComicSound } from './ComicPerfCueService';
+import { setEffectCueAudioTiming } from './EffectCueService';
 import { saveEditorialSequence } from './EditorialSequenceService';
 import { readShotTake, shotTakeOverrides } from './RehearsalChanges';
 import { isBatchShiftablePointEvent, TimelineEventBatchService, type BatchShiftablePointEvent } from './TimelineEventBatchService';
@@ -280,6 +282,49 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
     occurrences: sequence.occurrences.map(row => row.id === picked.id ? { ...row, takeId, cueRetimeSelection: retainSelection ? selection : undefined } : row) });
   return { project: result, takeId, receipt: { ...native.receipt, sequenceId: sequence.id, occurrenceId: picked.id, shotId: original.id,
     fromFrame, toFrame, frameClock: 'project-editing' as const, fps: project.fps, rate: span.rate, previousTakeId: picked.takeId ?? null, ...(compressed && { secondaryCompression: compressed }) } };
+}
+
+export type OccurrenceSoundInput = { sequenceId: string; occurrenceId: string; cueId: string; clipId: string;
+  takeId: string | null; sourceSha256: string; mode: 'early-three' | 'on-beat' | 'mute' | 'detach' };
+
+/** Pin only this exact occurrence; do not activate the take or modify its source Shot. */
+export function planOccurrenceSound(project: Project, input: OccurrenceSoundInput, createId = () => crypto.randomUUID()) {
+  const { sequence, span, picked, original, existing, sourceMin, sourceMax } =
+    resolveOccurrenceExclusiveBounds(project, input.sequenceId, input.occurrenceId);
+  const cue = span.shot.effectCues?.find(row => row.id === input.cueId);
+  const clip = span.shot.audioClips.find(row => row.id === input.clipId);
+  const asset = project.assets.find(row => row.id === clip?.assetId);
+  const take = picked.takeId ?? existing?.activeId ?? null;
+  if (take !== input.takeId || span.rate !== 1 || !cue || !clip || asset?.kind !== 'audio' ||
+      !asset.sha256 || asset.sha256 !== input.sourceSha256 || clip.startMs < sourceMin || clip.endMs > sourceMax ||
+      cue.lastDriverMs < sourceMin || cue.lastDriverMs >= sourceMax ||
+      picked.intentionalMisses?.length || picked.intentionalAirborne?.length)
+    throw Error('出场、原媒体、受保护范围或演法已变化；不写入。');
+  if (input.mode !== 'detach' && (cue.dialogueIds?.length ||
+      cue.audioClipIds.some(id => id !== clip.id && !cue.lockedAudioClipIds?.includes(id))))
+    throw Error('此接点还有其他随动声音或对白，须先独立核对固定关系；不写入。');
+  const working = { ...project, shots: project.shots.map(row => row.id === original.id ? span.shot : row) };
+  // Always validate current source and scope with the shared 07A planner.
+  const window = { startMs: sourceMin, endMs: sourceMax };
+  validateComicSound(working, span.shot, input, window);
+  const staged = input.mode === 'detach'
+    ? setEffectCueAudioTiming(working, original.id, cue.id, clip.id, 'detach') :
+      alignComicSound(working, span.shot, { ...input, mode: input.mode }, window);
+  const alternate = staged.shots.find(row => row.id === original.id)!;
+  if (input.mode === 'detach' && stableReceiptJson(alternate.audioClips) !== stableReceiptJson(span.shot.audioClips))
+    throw Error('解绑改变了声音位置；不写入。');
+  const set = existing ?? { shotId: original.id, activeId: createId(), takes: [] };
+  const takes = set.takes.length ? set.takes : [{ id: set.activeId, name: '原版', overrides: [] }];
+  const takeId = createId();
+  const label = '出场响点 · 第 ' + (span.index + 1) + ' 段';
+  let name = label;
+  for (let i = 2; takes.some(row => row.name === name); i++) name = label + ' ' + i;
+  const withTake = { ...project, shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== original.id),
+    { ...set, takes: [...takes, { id: takeId, name, overrides: shotTakeOverrides(original, alternate) }] }] };
+  const candidate = saveEditorialSequence(withTake, { ...sequence, occurrences: sequence.occurrences.map(row =>
+    row.id === picked.id ? { ...row, takeId, cueRetimeSelection: undefined } : row) });
+  return { project: candidate, takeId, shotId: original.id, sourceAssetId: asset.id, sourceSha256: asset.sha256,
+    startMs: span.startMs, clip: alternate.audioClips.find(row => row.id === clip.id)! };
 }
 
 type BatchPlanRow = ReturnType<typeof planEditorialCueRetime>['receipt'] & { fixedOmitted: number; followingOmitted: number };
