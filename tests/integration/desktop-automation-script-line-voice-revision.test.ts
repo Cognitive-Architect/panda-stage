@@ -245,3 +245,64 @@ it('borrows tail time via desktop automation, previews read-only, saves/reopens,
     expect(editor.getSnapshot()!.project.shots[0]!.audioClips).toEqual(before.project.shots[0]!.audioClips);
   } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
 }, 40_000);
+
+it('recalculates remaining tail across two sequential borrow-tail replacements and undoing the second keeps the first (#2134)', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'script-line-voice-seq-'));
+  const root = path.join(dir, 'seq.pandastage');
+  try {
+    const projects = new ProjectService();
+    const empty = (await projects.create(root, { name: '连续两句借尾' })).project;
+    const files = [
+      ['a1.wav', 600], ['a2.wav', 500], ['a3.wav', 500], ['a1_long.wav', 725], ['a2_long.wav', 650],
+    ] as const;
+    const assets = await Promise.all(files.map(async ([name, durationMs]) => {
+      const bytes = wave(durationMs, 0);
+      const relativePath = `assets/${name}`;
+      await writeFile(path.join(root, relativePath), bytes);
+      return { id: randomUUID(), kind: 'audio' as const, relativePath, name, durationMs, mimeType: 'audio/wav' as const,
+        sha256: createHash('sha256').update(bytes).digest('hex') };
+    }));
+    const [a1, a2, a3, a1Long, a2Long] = assets;
+    const base = buildProject();
+    const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, id: empty.id,
+      assets: [...base.assets, ...assets], shots: [] },
+    '镜头：09 职业病\n背景：背景\n出场：熊猫\n时长：2s\n对白：\n熊猫：首句。\n熊猫：次句。\n熊猫：三句。', { bindSpeakerInstances: true })));
+    const source = model.genesisScriptSources![0]!, shot = model.shots[0]!, [d1, d2, d3] = shot.dialogues;
+    const service = new DialogueService();
+    let project = service.setTiming(model, { shotId: shot.id, dialogueId: d1!.id, startMs: 0, endMs: 600 });
+    project = service.setTiming(project, { shotId: shot.id, dialogueId: d2!.id, startMs: 600, endMs: 1100 });
+    project = service.setTiming(project, { shotId: shot.id, dialogueId: d3!.id, startMs: 1100, endMs: 1600 });
+    project = ProjectSchema.parse({ ...project, shots: project.shots.map(s => s.id === shot.id ? { ...s, durationMs: 2000 } : s) });
+    project = service.bindAudio(project, { shotId: shot.id, dialogueId: d1!.id, assetId: a1!.id, sourceStartMs: 0, sourceEndMs: 600 });
+    project = service.bindAudio(project, { shotId: shot.id, dialogueId: d2!.id, assetId: a2!.id, sourceStartMs: 0, sourceEndMs: 500 });
+    project = service.bindAudio(project, { shotId: shot.id, dialogueId: d3!.id, assetId: a3!.id, sourceStartMs: 0, sourceEndMs: 500 });
+    await projects.save(root, project);
+    editor.open(root, (await projects.openReadOnly(root)).project);
+    const native = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => editor.getSnapshot(), audioTiming: new FFmpegAdapter() });
+    const api = { readAudio: (r: unknown) => native.read(r), analyzeDialogueSilence: (r: unknown) => native.analyzeDialogueSilence(r),
+      analyzeMouthPoses: (r: unknown) => native.analyzeMouthPoses(r), cancelMouthPoseAnalysis: async (id: string) => { native.cancelMouthPoseAnalysis(id); } };
+    const sessionId = randomUUID();
+    async function applyLine(dialogueId: string, text: string, assetId: string) {
+      const snap = editor.getSnapshot()!;
+      const session = { sessionId, projectId: snap.project.id, instanceId: editor.getProjectInstanceId()! };
+      const request = DesktopAutomationRendererRequestSchema.parse({
+        sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 30_000, appVersion: 'test',
+        command: { session, sourceId: source.id, shotId: shot.id, dialogueId, text, expectedCurrentText: text,
+          assetId, mode: 'borrow-tail', subtitleOpening: 'keep', expectedRevision: snap.revision, name: 'dialogue.script-line.voice.apply' },
+      });
+      if (request.command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid');
+      return executeDesktopScriptLineVoiceRevision(request, request.command, api, () => true, () => true);
+    }
+    // Raw tail = 400ms. Step 1 borrows 125ms -> remaining 275ms.
+    const r1 = await applyLine(d1!.id, '首句。', a1Long!.id);
+    expect(r1).toMatchObject({ ok: true, data: { changed: true, borrowTail: { borrowMs: 125, availableTailMs: 400, remainingTailMs: 275 } } });
+    const afterFirst = editor.getSnapshot()!.project;
+    // Step 2 borrows 150ms -> sees 275ms remaining, leaves 125ms.
+    const r2 = await applyLine(d2!.id, '次句。', a2Long!.id);
+    expect(r2).toMatchObject({ ok: true, data: { changed: true, borrowTail: { borrowMs: 150, availableTailMs: 275, remainingTailMs: 125 } } });
+    // Undo second keeps first intact.
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues).toEqual(afterFirst.shots[0]!.dialogues);
+    expect(editor.getSnapshot()!.project.shots[0]!.audioClips).toEqual(afterFirst.shots[0]!.audioClips);
+  } finally { editor.clear(); await rm(dir, { recursive: true, force: true }); }
+}, 40_000);
