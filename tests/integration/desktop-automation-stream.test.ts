@@ -2062,8 +2062,9 @@ it('settles a paid native queue cancellation before start and restores an exact 
   } finally { releaseCapture(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it.each(['success', 'interrupted-saved', 'interrupted-unsaved', 'interrupted-reverse'])('continues the same paid screening epoch after a verified artwork replacement without losing unaffected evidence, %s', async scenario => {
-  const interrupted = scenario !== 'success', reverse = scenario === 'interrupted-reverse', unsaved = scenario === 'interrupted-unsaved' || reverse;
+it.each(['success', 'interrupted-saved', 'interrupted-unsaved', 'interrupted-reverse', 'consecutive-unsaved'])('continues the same paid screening epoch after a verified artwork replacement without losing unaffected evidence, %s', async scenario => {
+  const consecutive = scenario === 'consecutive-unsaved';
+  const interrupted = scenario !== 'success' && !consecutive, reverse = scenario === 'interrupted-reverse', unsaved = scenario === 'interrupted-unsaved' || reverse || consecutive;
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-screening-artwork-epoch-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
   const created = await projects.create(root, { name: '原预算继续' });
@@ -2202,6 +2203,23 @@ it.each(['success', 'interrupted-saved', 'interrupted-unsaved', 'interrupted-rev
       status: 'batch-artwork-replaced', preservedIds: preserved.map(row => row.id),
       invalidatedRows: affected.map(row => expect.objectContaining({ id: row.id, status: 'released' })),
     } });
+    if (consecutive) {
+      if (!replacement.ok) throw Error(replacement.message);
+      const nextId = randomUUID(), nextPath = 'assets/epoch-third.png';
+      const nextBytes = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(230) });
+      await writeFile(path.join(root, nextPath), nextBytes);
+      const second = ProjectSchema.parse({ ...updated, updatedAt: new Date().toISOString(), assets: [
+        ...updated.assets, { ...assets.find(asset => asset.id === alternatives[0])!, id: nextId,
+          relativePath: nextPath, sha256: createHash('sha256').update(nextBytes).digest('hex') },
+      ] });
+      editorProjectStore.updateProject(second, '未保存时登记第三版');
+      // A bounded handoff may refuse a second rotation while the actually
+      // saved source is still the earlier endpoint. Never lose that endpoint.
+      const secondReplacement = await active.gui({ kind: 'batch-replace-artwork', setId,
+        expectedRevision: revision(), expectedBaseline: replacement.data.baselineDigest,
+        oldAssetId: newAssetId, newAssetId: nextId });
+      expect(secondReplacement).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    }
     // No new shortlist/checkpoint may be created before close/reopen.
     active.wire.stop(); editorProjectStore.clear();
     let reverseReached!: () => void, releaseReverse!: () => void;

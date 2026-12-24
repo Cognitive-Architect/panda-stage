@@ -4009,6 +4009,20 @@ export async function startDesktopAutomation(options: {
                       priorJournal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission))) {
                     finish(failure('UNAVAILABLE', '初选观察原任务结果未知或旧预算依据不匹配；不得变更观察依据。')); return;
                   }
+                  // The journal has two bounded recovery endpoints. A later
+                  // rotation may replace the alternate only after the actual
+                  // saved project is one of the two endpoints it will retain.
+                  // Otherwise discarding unsaved edits could strand the last
+                  // saved source despite all original paid evidence surviving.
+                  if (priorJournal?.epochPredecessor) {
+                    const projects = options.seriesTemplates?.projects ?? new (await import('../services/ProjectService')).ProjectService();
+                    const saved = await projects.openReadOnly(scope.root).catch(() => undefined);
+                    const savedBaseline = saved && gridCatalogDigest(saved.project);
+                    if (!saved || saved.project.id !== command.session.projectId ||
+                        (savedBaseline !== existing!.baseline && savedBaseline !== baseline)) {
+                      finish(failure('REVISION_CONFLICT', '请先保存当前画稿版本，或放弃未保存修改并恢复原初选，再继续更换画稿。')); return;
+                    }
+                  }
                   // Keep the existing durable authority until Main has an exact
                   // prepared successor. For a paid epoch the native command is
                   // first a read-only preparation with the original receipt.
