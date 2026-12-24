@@ -67,6 +67,7 @@ import {
   formatStagePickBlockedLabel,
   pickNextLayerInStack,
   resolveStagePickStack,
+  stagePickSelectionLocation,
   resolveLayerAttachmentTargets,
   resolveLayerCameraTransform,
   createCharacterPartAnimationClip,
@@ -2848,6 +2849,13 @@ export function CanvasStage({
       return prefix;
     }
   };
+  const selectionLocation = snapshot && shot && selectedLayerIds.length > 1 && !activeScenePreview
+    ? stagePickSelectionLocation(snapshot.project, shot.id, timelineUi.currentTimeMs) : null;
+  const selectionSequence = snapshot?.project.editorialSequences?.find(row => row.id === selectionLocation?.represented?.sequenceId);
+  const selectionOccurrenceIndex = selectionSequence?.occurrences.findIndex(row => row.id === selectionLocation?.represented?.occurrenceId) ?? -1;
+  const selectionLocationLabel = !selectionLocation ? undefined : selectionLocation.occurrenceStatus === 'ambiguous'
+    ? '重复出场 · 仅源图层' : selectionSequence && selectionOccurrenceIndex >= 0
+      ? `${selectionSequence.name} · 出场 ${selectionOccurrenceIndex + 1}` : '仅源图层';
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}
@@ -3072,6 +3080,7 @@ export function CanvasStage({
               onToggleFlaGraphicSharedEdit={toggleFlaGraphicSharedEditScope}
               point={viewport.lastStagePoint}
               showStatus={showToolbar}
+              selectionLocationLabel={selectionLocationLabel}
               transform={toolbarTransform}
               onControlBoundsChange={setFixedControls}
             />

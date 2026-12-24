@@ -126,7 +126,7 @@ import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/
 import {
   ACTION_PRESETS, DialogueService, ShotService, applyActionRecipe, saveActionRecipe,
   applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
-  applyScriptPerformancePlan, planScriptPerformance, stagePickEditingScope,
+  applyScriptPerformancePlan, planScriptPerformance, stagePickEditingScope, stagePickSelectionLocation,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
 import type { ProductionEdit, DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -169,8 +169,8 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
   const shotId = shotStore.getCurrentShotId();
   const shot = project.shots.find(({ id }) => id === shotId);
   const selectedLayer = shot?.layers.find(({ id }) => id === selectionStore.getSelectedLayerId());
-  const selectionScope = selectedLayer && shot ? stagePickEditingScope(project, shot.id) : null;
-  const selectedOccurrence = selectionScope?.occurrences.length === 1 ? selectionScope.occurrences[0] : undefined;
+  const selectionScope = selectedLayer && shot ? stagePickSelectionLocation(project, shot.id, timelineUiStore.getSnapshot().currentTimeMs) : null;
+  const selectedOccurrence = selectionStore.isLayerSelectionScopeBound() ? selectionScope?.represented : undefined;
   return { ok: true, data: {
     appVersion: request.appVersion,
     session: { sessionId: request.sessionId, projectId: project.id, instanceId },
@@ -191,7 +191,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     } : null,
     selection: selectedLayer ? { layerId: selectedLayer.id, nodeId: selectionStore.getSelectedCharacterNodeId(),
       layerIds: selectionStore.getSelectedLayerIds(),
-      takeId: selectionScope?.takeId ?? null,
+      takeId: selectionScope?.takeId ?? null, occurrenceStatus: selectedOccurrence ? 'unique' : selectionScope?.occurrenceStatus === 'ambiguous' ? 'ambiguous' : 'source-only',
       ...(selectedOccurrence && { sequenceId: selectedOccurrence.sequenceId, occurrenceId: selectedOccurrence.occurrenceId }),
       focusTracks: timelineUiStore.getSnapshot().trackFilter } : null,
     history: editorProjectStore.history.getSnapshot(),
@@ -1667,8 +1667,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       if (command.layerIds) {
         const { takeId, sequenceId, occurrences: matches } = stagePickEditingScope(current.project, shot.id);
         if (command.takeId !== takeId) return fail('INVALID_REQUEST', 'The requested Take is not the active editing Take.');
-        if (matches.length > 1) return fail('INVALID_REQUEST', 'Repeated occurrences share this Shot and Take; isolate the occurrence before group navigation.');
-        const occurrence = matches[0];
+        if (matches.length > 1 && command.occurrenceId !== undefined) return fail('INVALID_REQUEST', 'Repeated occurrences share this Shot and Take; isolate the occurrence before group navigation. Omit occurrence IDs for source-only navigation.');
+        const occurrence = matches.length === 1 ? matches[0] : undefined;
         if (command.occurrenceId !== undefined &&
             (sequenceId !== command.sequenceId || occurrence?.occurrenceId !== command.occurrenceId)) {
           return fail('INVALID_REQUEST', 'The requested occurrence is not represented by the active Shot and Take.');
@@ -1676,7 +1676,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const requestedTime = command.timeMs ?? (shotStore.getCurrentShotId() === shot.id ? timelineUiStore.getSnapshot().currentTimeMs : 0);
         const clamped = clampTime(requestedTime, shot.durationMs);
         const timeMs = clamped === shot.durationMs ? clamped : clampTime(snapToFrame(clamped), shot.durationMs);
-        if (occurrence && (timeMs < occurrence.sourceInMs || timeMs >= occurrence.sourceOutMs)) {
+        const selectionLocation = stagePickSelectionLocation(current.project, shot.id, timeMs);
+        if (command.occurrenceId !== undefined && !selectionLocation.represented) {
           return fail('INVALID_REQUEST', 'The target frame is outside the occurrence source range.');
         }
         const evaluated = evaluateShotAtTime(shot, timeMs, current.project).layers;
@@ -1693,7 +1694,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
           if (command.focusTracks === 'selected') timelineUiStore.setTrackSearchQuery('');
         }
         return outcome(current.revision, { command: command.name, shotId: shot.id, takeId,
-          ...(occurrence && { sequenceId: occurrence.sequenceId, occurrenceId: occurrence.occurrenceId }),
+          occurrenceStatus: selectionLocation.occurrenceStatus,
+          ...(selectionLocation.represented && { sequenceId: selectionLocation.represented.sequenceId,
+            occurrenceId: selectionLocation.represented.occurrenceId }),
           layerId: selectionStore.getSelectedLayerId(), layerIds: selectionStore.getSelectedLayerIds(),
           timeMs: timelineUiStore.getSnapshot().currentTimeMs, focusTracks: timelineUiStore.getSnapshot().trackFilter });
       }

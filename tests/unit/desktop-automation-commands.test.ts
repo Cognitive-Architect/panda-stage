@@ -403,6 +403,10 @@ it('navigates only the exact visible group in the active occurrence/take, withou
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(editorProjectStore.history.getSnapshot()).toBe(history);
     expect(timelineUiStore.getSnapshot().trackFilter).toBe('all');
+    const outside = command({ ...request, sequenceId: undefined, occurrenceId: undefined, timeMs: 1250 });
+    expect(outside).toMatchObject({ ok: true, data: { changed: false, occurrenceStatus: 'source-only' } });
+    if (!outside.ok) throw Error(outside.message);
+    expect(outside.data).not.toHaveProperty('occurrenceId');
 
     expect(command(request)).toMatchObject({ ok: true });
     timelineUiStore.setFocusedTrackLayerId(first.id);
@@ -442,6 +446,27 @@ it('navigates only the exact visible group in the active occurrence/take, withou
     if (!reopened.ok) throw Error(reopened.message);
     expect(command({ ...request, session: reopened.data.session })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+    const ambiguousSnapshot = editorProjectStore.getSnapshot();
+    const ambiguousHistory = editorProjectStore.history.getSnapshot();
+    // This is the same selection owner used by the canvas modifier click.
+    selectionStore.select(first.id);
+    selectionStore.toggleLayerSelection(second.id);
+    const canvasSelection = command({ name: 'state' });
+    expect(canvasSelection).toMatchObject({ ok: true, data: { selection: {
+      layerIds: [first.id, second.id], takeId, occurrenceStatus: 'ambiguous',
+    } } });
+    if (!canvasSelection.ok) throw Error(canvasSelection.message);
+    expect(canvasSelection.data.selection).not.toHaveProperty('occurrenceId');
+    selectionStore.clear();
+    const sourceNav = command({ ...request, sequenceId: undefined, occurrenceId: undefined, session: reopened.data.session });
+    expect(sourceNav).toMatchObject({ ok: true, data: { changed: false, layerIds: [first.id, second.id],
+      occurrenceStatus: 'ambiguous' } });
+    if (!sourceNav.ok) throw Error(sourceNav.message);
+    expect(sourceNav.data).not.toHaveProperty('occurrenceId');
+    expect(command({ name: 'state' })).toMatchObject({ ok: true, data: { selection: { layerIds: [first.id, second.id],
+      occurrenceStatus: 'ambiguous' } } });
+    expect(editorProjectStore.getSnapshot()).toBe(ambiguousSnapshot);
+    expect(editorProjectStore.history.getSnapshot()).toBe(ambiguousHistory);
   } finally { timelineUiStore.setTrackFilter('all'); }
 });
 

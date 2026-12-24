@@ -14,6 +14,7 @@ export interface CanvasToolbarProps {
   point: Point | null;
   transform: ViewportTransform;
   showStatus?: boolean;
+  selectionLocationLabel?: string;
   cameraControl?: ReactNode;
   review?: { open: boolean; count: number; toggle: () => void };
   parentControl?: ReactNode;
@@ -42,6 +43,7 @@ export function CanvasToolbar({
   point,
   transform,
   showStatus = true,
+  selectionLocationLabel,
   cameraControl,
   review,
   parentControl,
@@ -121,6 +123,8 @@ export function CanvasToolbar({
             aria-pressed={mode === 'actual' && !navigationCustomized} data-testid="canvas-mode-actual"
             icon={<DecorativeIcon icon={ScanLine} size={15} />} onClick={() => onViewModeChange('actual')} />
           <output data-testid="canvas-mode-feedback" aria-label="画布显示倍率">{(transform.scale * 100).toFixed(1)}%</output>
+          {selectionLocationLabel && <output className="canvas-selection-location" data-testid="canvas-selection-location"
+            title={selectionLocationLabel}>{selectionLocationLabel}</output>}
           {review && <IconButton variant="secondary" aria-label="导演批注" data-testid="review-toggle"
             title={review.count ? `导演批注（${review.count}）` : '导演批注'}
             aria-pressed={review.open} data-has-marks={review.count > 0}

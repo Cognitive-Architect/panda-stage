@@ -259,6 +259,16 @@ export function stagePickEditingScope(project: Project, shotId: string) {
   return { takeId, sequenceId, occurrences, key };
 }
 
+/** Source canvas selection never resolves one appearance of a repeated Take.
+ * A unique appearance additionally needs the current source frame in range. */
+export function stagePickSelectionLocation(project: Project, shotId: string, timeMs: number) {
+  const scope = stagePickEditingScope(project, shotId);
+  const occurrence = scope.occurrences.length === 1 ? scope.occurrences[0] : undefined;
+  const represented = occurrence && timeMs >= occurrence.sourceInMs && timeMs < occurrence.sourceOutMs ? occurrence : undefined;
+  return { ...scope, represented, occurrenceStatus: represented ? 'unique' as const :
+    scope.occurrences.length > 1 ? 'ambiguous' as const : 'source-only' as const };
+}
+
 /** Return the single unambiguous active occurrence of `shotId`, or undefined when none or multiple exist. */
 export function uniqueActiveOccurrence(project: Project, shotId: string): StagePickOccurrence | undefined {
   const matches = listShotOccurrences(project, shotId);
