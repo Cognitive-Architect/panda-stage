@@ -853,6 +853,37 @@ describe('ExportService', () => {
     release();
   });
 
+  it.each([
+    ['key-frame', 4], ['agent-awaited', 8], ['continuous', 12], ['batch-analysis', 32],
+  ] as const)('balances actual formal captures against a %s turn', async (priority, share) => {
+    const renderer = new MemoryRenderer();
+    const fs = new MemoryFileSystem();
+    const media = new MemoryMediaAdapter(fs);
+    const service = new ExportService(renderer, fs, media);
+    const input = { candidate: {
+      project: { shots: [{ id: '50000000-0000-4000-8000-000000000031', durationMs: 2000, audioClips: [] }] },
+      projectRoot: '/project', cameraMode: 'static', renderSettings: freezeMp4OutputProfile(),
+      outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
+    }, media: [] } as unknown as FrozenExportInput;
+    // Hold the time cap constant to verify the actual frame quota independently
+    // of worker speed. A stalled frame is still never preempted.
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1);
+    const job = service.startFormalExport(input, async () => undefined);
+    const outcome = job.completion.catch(() => undefined);
+    let release: (() => void) | undefined;
+    try {
+      release = await service.acquireForegroundRenderer(new AbortController().signal, priority);
+      expect(renderer.requests).toHaveLength(share);
+      expect(renderer.releasedJobs).toEqual([job.jobId]);
+      expect(service.reservesFrameRenderer()).toBe(false);
+    } finally {
+      service.cancelJob(job.jobId);
+      release?.();
+      await outcome;
+      clock.mockRestore();
+    }
+  });
+
   it.each([false, true])('hands a foreground batch the only renderer mid-export; cancel background=%s', async cancel => {
     let warmTurns = 0;
     const renderer = Object.assign(new MemoryRenderer(), {

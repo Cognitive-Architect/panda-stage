@@ -393,7 +393,7 @@ async function initialize(): Promise<void> {
     projectRoot => autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     app.getPath('temp'),
     () => !exportService?.reservesFrameRenderer(),
-    signal => exportService!.acquireForegroundRenderer(signal),
+    (signal, priority) => exportService!.acquireForegroundRenderer(signal, priority),
     () => hiddenWindowManager!.beginBoundedFormalReuse(),
     (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request) ?? Promise.reject(Error('参考不可用。')),
     visualReuse.readVisualEpoch,

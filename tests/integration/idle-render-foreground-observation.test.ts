@@ -79,9 +79,9 @@ it.each([1, 2])('observes a later edit without restarting idle work at pending c
   const observer = new ExportService(renderer, fs);
   let requestingTurn!: () => void;
   const turnRequested = new Promise<void>(resolve => { requestingTurn = resolve; });
-  const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), signal => {
+  const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(), (signal, priority) => {
     requestingTurn();
-    return background.acquireForegroundRenderer(signal);
+    return background.acquireForegroundRenderer(signal, priority);
   });
   const idle = new IdleRenderService(idleRenderer({ getCurrentProjectSnapshot: getSnapshot }, background), () => true, getSnapshot);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -213,8 +213,13 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
     const observer = new ExportService(renderer, fs);
     let requestedTurn!: () => void;
     const turnRequested = new Promise<void>(resolve => { requestedTurn = resolve; });
+    const requestedPriorities: string[] = [];
     const observation = createDesktopFrameObservationJobs(observer, getSnapshot, dir, () => !background.reservesFrameRenderer(),
-      signal => { requestedTurn(); return background.acquireForegroundRenderer(signal); });
+      (signal, priority) => {
+        requestedPriorities.push(priority);
+        requestedTurn();
+        return background.acquireForegroundRenderer(signal, priority);
+      });
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
     const senderFrame = { routingId: 4 };
     const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false, send: (_channel: string, raw: unknown) => {
@@ -310,6 +315,8 @@ it.each(['workbench-and-cli', 'immediate-second-lease'] as const)(
         // Four explicitly requested key frames first, then one urgent CLI
         // still before the remaining native lanes; old batch resumes intact.
         expect(observationTimes.indexOf(125)).toBe(4);
+        expect(requestedPriorities.slice(0, 5)).toEqual(['key-frame', 'key-frame', 'key-frame', 'key-frame', 'agent-awaited']);
+        expect(requestedPriorities.slice(5)).toEqual(['continuous', 'continuous', 'continuous', 'continuous', 'batch-analysis']);
         expect(loadedIds[0]).toBe(nativeJobId);
         expect(loadedIds[1]).not.toBe(nativeJobId);
         expect(loadedIds.slice(2)).toContain(nativeJobId);

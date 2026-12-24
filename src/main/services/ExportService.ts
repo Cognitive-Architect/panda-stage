@@ -338,11 +338,22 @@ async function deliveryIdentity(file: string) {
 type PublishedMp4 = { frames: number; edition?: string; picture?: string; shortKey?: string;
   verified?: { tool: string; probe: VideoProbeResult } };
 
+// Existing formal export and idle owners lend the same renderer only at
+// drained frame boundaries. Distinguish actual observation work so background
+// analyses do not contend on the same terms as a director awaiting a frame.
+export type ForegroundRenderPriority = 'key-frame' | 'agent-awaited' | 'continuous' | 'batch-analysis';
+const foregroundExportShares: Record<ForegroundRenderPriority, { frames: number; ms: number }> = {
+  'key-frame': { frames: 4, ms: 100 },
+  'agent-awaited': { frames: 8, ms: 200 },
+  continuous: { frames: 12, ms: 300 },
+  'batch-analysis': { frames: 32, ms: 800 },
+};
+
 export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
-  private foregroundRequest?: () => Promise<void>;
+  private foregroundRequest?: { priority: ForegroundRenderPriority; grant: () => Promise<void> };
   private foregroundOwnsRenderer = false;
   private activeJob: ActiveJob | null = null;
   private readonly cacheBudget?: ExportCacheBudget;
@@ -536,7 +547,7 @@ export class ExportService {
    * does not start rendering; its owner must release after its native job
    * settles, including cancellation or publication failure.
    */
-  async acquireForegroundRenderer(signal: AbortSignal): Promise<() => void> {
+  async acquireForegroundRenderer(signal: AbortSignal, priority: ForegroundRenderPriority = 'agent-awaited'): Promise<() => void> {
     signal.throwIfAborted();
     if (this.foregroundRequest || this.foregroundOwnsRenderer) {
       throw new Error('A foreground renderer turn is already requested.');
@@ -546,7 +557,7 @@ export class ExportService {
         this.foregroundRequest = undefined;
         reject(signal.reason);
       };
-      this.foregroundRequest = () => {
+      this.foregroundRequest = { priority, grant: () => {
         signal.removeEventListener('abort', abort);
         this.foregroundRequest = undefined;
         this.foregroundOwnsRenderer = true;
@@ -559,7 +570,7 @@ export class ExportService {
             finished();
           });
         });
-      };
+      } };
       signal.addEventListener('abort', abort, { once: true });
       this.notifyRendererAvailable();
     });
@@ -567,7 +578,7 @@ export class ExportService {
 
   private notifyRendererAvailable(): void {
     if (!this.cacheChange && !this.activeJob?.foregroundHandoff && !this.foregroundOwnsRenderer &&
-        !this.reservesFrameRenderer()) void this.foregroundRequest?.();
+        !this.reservesFrameRenderer()) void this.foregroundRequest?.grant();
   }
 
   private waitOutForeground(turn: Promise<void>, signal: AbortSignal): Promise<void> {
@@ -1994,8 +2005,9 @@ export class ExportService {
       let idleHasYielded = false;
       const yieldToObservation = () => {
         const firstIdleTurn = idle && !idleHasYielded;
-        if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0) ||
-            (!firstIdleTurn && framesInTurn < 8 && performance.now() - lastTurnStarted < 200)) return;
+        if (!this.foregroundRequest || !rendererPrepared || (!idle && framesInTurn === 0)) return;
+        const share = foregroundExportShares[this.foregroundRequest.priority];
+        if (!firstIdleTurn && framesInTurn < share.frames && performance.now() - lastTurnStarted < share.ms) return;
         this.throwIfCancelled(active);
         return (async () => {
           // Reuse the existing one-window lease across the actual transfer,
@@ -2007,7 +2019,7 @@ export class ExportService {
             this.renderer.releaseJob?.(active.jobId);
             rendererPrepared = false;
             active.frameRendererReleased = true;
-            const turn = this.foregroundRequest?.();
+            const turn = this.foregroundRequest?.grant();
             if (idle && turn) idleHasYielded = true;
             if (turn) await this.waitOutForeground(turn, active.controller.signal);
             this.throwIfCancelled(active);

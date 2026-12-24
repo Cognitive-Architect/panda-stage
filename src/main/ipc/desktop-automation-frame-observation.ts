@@ -46,7 +46,7 @@ import type { ExportPreparationIssue } from '../../shared/export-preparation-typ
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
 import { ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader } from '../services/ExportPreparationService';
 import { NodeExportPreparationFileStore } from '../services/ExportPreparationFileStore';
-import type { ExportService } from '../services/ExportService';
+import type { ExportService, ForegroundRenderPriority } from '../services/ExportService';
 
 type GetSnapshot = (root: string) => { project: Project; revision: number; dirty: boolean; openInstanceId?: number | null } | null;
 type Snapshot = NonNullable<ReturnType<GetSnapshot>>;
@@ -578,7 +578,7 @@ async function clearObservation(job: Job, partial?: ReadonlySet<string>): Promis
 
 /** A short CLI receipt around the existing trusted frozen export and formal hidden PNG pipeline. */
 export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSnapshot: GetSnapshot, tempDirectory = tmpdir(),
-  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal) => Promise<(() => void) | void>,
+  canLeaseRenderer = () => true, waitForRenderer?: (signal: AbortSignal, priority: ForegroundRenderPriority) => Promise<(() => void) | void>,
   beginBoundedRendererReuse?: () => () => void,
   readReferenceImage?: AssetCanvasImageService['readFromValidatedProject'],
   readVisualEpoch?: () => string | undefined) {
@@ -1178,7 +1178,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   };
 
   async function run(job: Job, projectRoot: string, snapshot: Snapshot, cmd: ObservationCommand, times: number[],
-    prior?: Job, workspace = preparation, editorial?: EditorialObservation) {
+    prior?: Job, workspace = preparation, editorial?: EditorialObservation,
+    priority: ForegroundRenderPriority = job.count === 1 ? 'agent-awaited' : 'batch-analysis') {
     let selectionId: string | undefined;
     let terminal: Job['status'] = 'failed';
     try {
@@ -1226,7 +1227,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           const waiting = new AbortController();
           job.waitingForRenderer = waiting;
           const timeout = AbortSignal.timeout(30_000);
-          try { releaseRenderer = await waitForRenderer(AbortSignal.any([waiting.signal, timeout])); }
+          try { releaseRenderer = await waitForRenderer(AbortSignal.any([waiting.signal, timeout]), priority); }
           catch (error) {
             if (timeout.aborted && !job.cancelling) throw new Error('The formal renderer did not become available within 30 seconds. Request a new observation to retry.', { cause: error });
             throw error;
@@ -2394,7 +2395,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   fixedSupport: batch.audit?.rules.fixedSupport, loopSeam: batch.audit?.rules.loopSeam, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;
-                job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial);
+                job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial, priorityOnly ? 'key-frame' : 'continuous');
                 await job.completion;
                 markFirstReadable(variant.id);
                 if (job.error) row.error = job.error;
@@ -2495,7 +2496,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
             row.job = job;
             active = job;
-            job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, times, undefined, workspace);
+            job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, times, undefined, workspace, undefined, 'batch-analysis');
             await job.completion;
           } catch (error) {
             row.error = error instanceof Error ? error.message : 'The rehearsal candidate could not be rendered.';
