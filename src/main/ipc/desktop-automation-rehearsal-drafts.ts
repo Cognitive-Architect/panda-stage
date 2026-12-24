@@ -3,6 +3,7 @@ import { parseRehearsalRecord, serializeRehearsalRecord } from '../../shared/reh
 import { constants } from 'node:fs';
 import { link, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import { MainProjectAssetReader } from '../services/ExportPreparationService';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
@@ -11,9 +12,15 @@ import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
-import { MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
+
+const ScreeningClaimSchema = RetainedBatchScreeningSchema.pick({
+  receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true,
+}).extend({ status: z.literal('outcome-unknown') });
+type ScreeningClaim = z.infer<typeof ScreeningClaimSchema>;
+const ScreeningRecordSchema = z.union([RetainedBatchScreeningSchema, ScreeningClaimSchema]);
 
 const MAX_SEQUENCE_BYTES = 256 * 1024;
 const MAX_RETAINED_SEQUENCES = 24;
@@ -177,6 +184,89 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
   }
 
   const store = {
+    async readScreening(projectId: string, root: string, id: string) {
+      const named = await filename(projectId, root, id);
+      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
+      const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const details = await handle.stat();
+        if (!details.isFile() || details.size <= 0 || details.size > MAX_SEQUENCE_BYTES) throw Error('Invalid screening size.');
+        const buffer = Buffer.alloc(details.size + 1);
+        let offset = 0;
+        while (offset < buffer.length) {
+          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (offset !== details.size) throw Error('Screening changed during read.');
+        const value = ScreeningRecordSchema.parse(JSON.parse(buffer.subarray(0, offset).toString('utf8')));
+        if (value.projectId !== projectId || value.receiptId !== id) throw Error('Screening identity changed.');
+        return value;
+      } finally { await handle.close(); }
+    },
+    async discardScreening(projectId: string, root: string, id: string, requestDigest: string) {
+      const named = await filename(projectId, root, id);
+      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
+      return writes.runExclusive(path.dirname(file), async () => {
+        const prior = await store.readScreening(projectId, root, id);
+        if ('status' in prior || prior.requestDigest !== requestDigest) return false;
+        await unlink(file);
+        return true;
+      });
+    },
+    async claimScreening(projectId: string, root: string, input: ScreeningClaim) {
+      const value = ScreeningClaimSchema.parse(input);
+      if (value.projectId !== projectId) throw Error('Wrong Project.');
+      const named = await filename(projectId, root, value.receiptId);
+      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
+      return writes.runExclusive(path.dirname(file), async () => {
+        const prior = await store.readScreening(projectId, root, value.receiptId).catch(error => {
+          if (error?.code === 'ENOENT') return undefined;
+          throw error;
+        });
+        if (prior) return false;
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        const names = await readdir(path.dirname(file));
+        if (names.filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name)).length >= MAX_RETAINED_SEQUENCES)
+          throw Error('Screening storage full.');
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
+          finally { await handle.close(); }
+          try { await link(temp, file); }
+          catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+            return false;
+          }
+          return true;
+        } finally { await unlink(temp).catch(() => undefined); }
+      });
+    },
+    async retainScreening(projectId: string, root: string, input: RetainedBatchScreening) {
+      const value = RetainedBatchScreeningSchema.parse(input);
+      if (value.projectId !== projectId) throw Error('Wrong Project.');
+      const named = await filename(projectId, root, value.receiptId);
+      const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
+      const payload = JSON.stringify(value);
+      if (Buffer.byteLength(payload) > MAX_SEQUENCE_BYTES) throw Error('Screening storage exceeded.');
+      return writes.runExclusive(path.dirname(file), async () => {
+        const prior = await store.readScreening(projectId, root, value.receiptId);
+        if (!('status' in prior)) return isDeepStrictEqual(value, prior);
+        if (!isDeepStrictEqual(prior, ScreeningClaimSchema.parse({
+          receiptId: value.receiptId, projectId, setId: value.setId, sourceRevision: value.sourceRevision,
+          baseline: value.baseline, requestDigest: value.requestDigest, status: 'outcome-unknown',
+        }))) return false;
+        const temp = file + '.' + randomUUID() + '.tmp';
+        const handle = await open(temp, 'wx', 0o600);
+        try {
+          try { await handle.writeFile(payload); await handle.sync(); }
+          finally { await handle.close(); }
+          await rename(temp, file);
+          return true;
+        } finally { await unlink(temp).catch(() => undefined); }
+      });
+    },
     async readSequence(projectId: string, root: string, id: string) {
       const handle = await open(await sequenceFile(projectId, root, id), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {

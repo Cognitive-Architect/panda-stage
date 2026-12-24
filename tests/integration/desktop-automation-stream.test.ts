@@ -1545,8 +1545,14 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
   await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  let lateReceipt: string | undefined, lateDispatches = 0, releaseLate: (() => void) | undefined;
   const wire = await openWire(dir, request => {
     const result = executeDesktopAutomation(request, () => false);
+    if (request.command.name === 'rehearsal' && request.command.action.kind === 'batch-shortlist' &&
+        request.command.action.retainScreening?.receiptId === lateReceipt && lateReceipt) {
+      lateDispatches++;
+      return new Promise<DesktopAutomationResult>(resolve => { releaseLate = () => resolve(result); });
+    }
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
       hasProject: true, dirty: false, paused: false, busy: false,
       navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
@@ -1597,6 +1603,51 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     expect(await gui(rebuild)).toMatchObject({ ok: true, data: { mediaEvidence: 'actual-file-digests', rows: [
       expect.objectContaining({ status: 'ready', id: expect.not.stringContaining(first.id), gridRow: expect.objectContaining({ number: 1 }) }),
     ] } });
+    const receiptId = randomUUID();
+    const selection = { kind: 'batch-shortlist', setId, ranking: { allPrepared: true, maxNewMeasurements: 1,
+      geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: 0, y: 0 }, scalePx: 100, weight: 1 } },
+      retainScreening: { receiptId, expectedRevision: initial.revision } };
+    const retained = await gui(selection);
+    expect(retained, JSON.stringify(retained)).toMatchObject({ ok: true, data: {
+      screeningReceiptId: receiptId, ranking: { measurement: { newMeasurements: 1, status: 'paused-budget' } },
+    } });
+    const recalled = await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision });
+    expect(recalled).toMatchObject({ ok: true, data: { status: 'screening-recalled',
+      candidateAvailability: 'not-verified', resumeStatus: 'requires-live-plan-and-evidence-revalidation',
+      receipt: { receiptId, setId, measurement: { newMeasurements: 1, status: 'paused-budget' },
+        rows: expect.arrayContaining([expect.objectContaining({ status: 'scored' })]) } } });
+    expect(await gui(selection)).toEqual(recalled);
+    expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision, weights: { geometry: 2 } }))
+      .toMatchObject({ ok: true, data: { newMeasurements: 0, historicalRescore: [expect.objectContaining({ geometry: expect.objectContaining({ status: 'checked' }) })] } });
+
+    expect(await gui({ ...selection, ranking: { ...selection.ranking, maxNewMeasurements: 2 } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const { createRehearsalDraftStore } = await import('../../src/main/ipc/desktop-automation-rehearsal-drafts');
+    const reopened = createRehearsalDraftStore(dir);
+    expect(await reopened.readScreening(initial.project.id, root, receiptId)).toEqual(recalled.ok && recalled.data.receipt);
+    if (!recalled.ok) throw Error(recalled.message);
+    const requestDigest = (recalled.data.receipt as { requestDigest: string }).requestDigest;
+    expect(await gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: initial.revision, requestDigest: '0'.repeat(64) }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ kind: 'batch-screening-discard', receiptId, expectedRevision: initial.revision, requestDigest }))
+      .toMatchObject({ ok: true, data: { status: 'screening-discarded' } });
+    expect(await gui({ kind: 'batch-screening-recall', receiptId, expectedRevision: initial.revision }))
+      .toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    // A late result after the formal deadline cannot authorize another dispatch.
+    lateReceipt = randomUUID();
+    const lateSelection = { ...selection, retainScreening: { ...selection.retainScreening, receiptId: lateReceipt } };
+    const timer = globalThis.setTimeout;
+    const shortened = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
+      timer(fn, ms === 20_000 ? 100 : ms, ...args)) as typeof setTimeout);
+    try {
+      expect(await gui(lateSelection)).toMatchObject({ ok: false, code: 'TIMEOUT', outcomeUnknown: true });
+    } finally { shortened.mockRestore(); }
+    expect(lateDispatches).toBe(1);
+    expect(await reopened.readScreening(initial.project.id, root, lateReceipt)).toMatchObject({ status: 'outcome-unknown' });
+    releaseLate!();
+    expect(await gui(lateSelection)).toMatchObject({ ok: false, outcomeUnknown: true });
+    expect(await gui({ kind: 'batch-screening-recall', receiptId: lateReceipt, expectedRevision: initial.revision }))
+      .toMatchObject({ ok: false, outcomeUnknown: true });
+    expect(lateDispatches).toBe(1);
     // An initially missing file is not retroactively pinned by its return.
     const unknownSet = randomUUID();
     await rm(file);

@@ -210,6 +210,33 @@ export const RehearsalBatchGridSchema = z.strictObject({
         case 'artwork-source': return JSON.stringify([axis.kind, axis.shotId, axis.layerId]);
       }
     })).size === axes.length, 'Choose a unique label and native target for each axis.');
+// Historical screening evidence only. It cannot confer candidate liveness,
+ // media authorization, or permission to dispatch an old observation.
+const ScreeningPoint = z.strictObject({ x: z.number(), y: z.number() });
+const ScreeningRow = z.strictObject({ id: z.uuid(), status: z.enum(['scored', 'insufficient-evidence', 'not-measured-budget', 'candidate-unavailable', 'unchanged', 'duplicate']),
+  version: z.int().positive().optional(), duplicateOf: z.uuid().optional(), error: z.number().nonnegative().optional(),
+  geometry: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('checked'), point: ScreeningPoint, distancePx: z.number().nonnegative() }),
+    z.strictObject({ status: z.literal('unavailable') }),
+  ]).optional(),
+  sound: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('checked'), frame: TimeMsSchema, cueTimeMs: TimeMsSchema, actualOffsetMs: z.number(), errorMs: z.number().nonnegative() }),
+    z.strictObject({ status: z.literal('unavailable') }),
+  ]).optional(),
+});
+export const RetainedBatchScreeningSchema = z.strictObject({
+  receiptId: z.uuid(), projectId: z.uuid(), setId: z.uuid(), sourceRevision: TimeMsSchema, baseline: z.hash('sha256'),
+  requestDigest: z.hash('sha256'), ranking: RehearsalBatchRankingSchema,
+  grid: RehearsalBatchGridSchema, shotIds: z.array(z.uuid()).min(1).max(32),
+  rows: z.array(ScreeningRow).max(MAX_GRID_CANDIDATES),
+  measurement: z.object({ maxNewMeasurements: z.int().nonnegative(), newMeasurements: z.int().nonnegative(),
+    reusedMeasurements: z.int().nonnegative(), remainingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
+    status: z.enum(['paused-budget', 'eligible-complete']), provisional: z.boolean() }),
+  preparation: z.object({ readyIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), failedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES),
+    pendingIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES), releasedIds: z.array(z.uuid()).max(MAX_GRID_CANDIDATES) }),
+  recommendedIds: z.array(z.uuid()).max(5),
+});
+export type RetainedBatchScreening = z.infer<typeof RetainedBatchScreeningSchema>;
 const ALLOWED_ROOT_FIELDS = new Set(['shots', 'characters', 'voiceProfiles', 'sharedScenes', 'subtitleStyles']);
 export const RehearsalChangeSchema = z.strictObject({
   path: z.array(RehearsalSelectorSchema).min(1).max(32),
@@ -583,13 +610,17 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('batch-status'), setId: z.uuid(),
       offset: z.int().nonnegative().optional(), limit: z.int().min(1).max(32).optional() }),
     z.strictObject({ kind: z.literal('batch-shortlist'), setId: z.uuid(),
+      retainScreening: z.strictObject({ receiptId: z.uuid(), expectedRevision: TimeMsSchema }).optional(),
       limit: z.int().min(1).max(5).optional(),
       preferredDirections: z.array(direction).min(1).max(5).refine(rows => new Set(rows).size === rows.length).optional(),
       contactSound: RehearsalContactSoundSchema.extend({
         shotId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length),
       }).optional(),
       ranking: RehearsalBatchRankingSchema.optional(),
-    }).refine(action => !(action.ranking && action.contactSound), 'Choose weighted ranking or the standalone contact clock.'),
+    }).refine(action => !(action.ranking && action.contactSound) && (!action.retainScreening || !!action.ranking?.allPrepared), 'Choose weighted ranking or the standalone contact clock; retention requires all-prepared screening.'),
+    z.strictObject({ kind: z.literal('batch-screening-recall'), receiptId: z.uuid(), expectedRevision: TimeMsSchema,
+      weights: z.strictObject({ geometry: BatchRankWeight, sound: BatchRankWeight.optional() }).optional() }),
+    z.strictObject({ kind: z.literal('batch-screening-discard'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, requestDigest: z.hash('sha256') }),
     z.strictObject({ kind: z.literal('batch-rebuild'), setId: z.uuid(), expectedRevision: TimeMsSchema,
       expectedBaseline: z.hash('sha256'), number: z.int().min(1).max(MAX_GRID_CANDIDATES) }),
     z.strictObject({ kind: z.literal('batch-advance'), setId: z.uuid(), expectedRevision: TimeMsSchema,

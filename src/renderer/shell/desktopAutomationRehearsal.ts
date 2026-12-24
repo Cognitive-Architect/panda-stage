@@ -1965,7 +1965,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...retainedRehearsalCoverage(candidate.retained!), repairReadOnly: draft.repairReadOnly, rebaseConflicts: rebased.conflicts });
     }
 
-    if (action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
+    if (action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
       return { ok: false, code: 'UNAVAILABLE', message: '留存计划须经桌面草稿存储处理。' };
     if (action.kind === 'combine-batches') {
       if (action.expectedRevision !== editor.current.revision)

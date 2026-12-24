@@ -1,3 +1,4 @@
+import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectReceiptView } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
@@ -18,7 +19,7 @@ import { normalizeSingleSeriesEpisodeOptions } from '../../domain/models/seriesT
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { RetainedBatchScreeningSchema, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { RepairCurveFingerprintSchema, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
@@ -411,6 +412,7 @@ export async function startDesktopAutomation(options: {
     shotIds: string[]; grid: z.infer<typeof RehearsalBatchGridSchema>; media: GridMediaPin };
   const gridProofs = new Map<string, GridProof>();
   const gridBusy = new Set<string>();
+  const screeningBusy = new Set<string>();
   function gridReply(result: DesktopAutomationResult, proof: GridProof | undefined, rechecked = false): DesktopAutomationResult {
     if (!result.ok || !proof) return result;
     return { ...result, data: { ...result.data, mediaEvidence: gridMediaReady(proof.media) ? 'actual-file-digests' : 'unverified-media',
@@ -2866,6 +2868,118 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal') {
         const action = command.action;
+        if (action.kind === 'batch-screening-discard' || action.kind === 'batch-screening-recall' || action.kind === 'batch-shortlist' && action.retainScreening) {
+          const expectedRevision = action.kind !== 'batch-shortlist' ? action.expectedRevision : action.retainScreening!.expectedRevision;
+          const receiptId = action.kind !== 'batch-shortlist' ? action.receiptId : action.retainScreening!.receiptId;
+          readObservationScope(readyWindow, command.session, expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            const projectId = command.session.projectId;
+            const requestDigest = createHash('sha256').update(JSON.stringify(action)).digest('hex');
+            void (async () => {
+              const prior = await rehearsalDrafts.readScreening(projectId, scope.root, receiptId).catch(error => {
+                if (error?.code === 'ENOENT') return undefined;
+                throw error;
+              });
+              if (socket.destroyed) return;
+              if (action.kind === 'batch-screening-discard') {
+                if (!prior) { reply(failure('NOT_FOUND', '没有该初选回执。')); return; }
+                const receiptKey = JSON.stringify([projectId, scope.root, receiptId]);
+                if (screeningBusy.has(receiptKey)) { reply(failure('UNAVAILABLE', '原初选回执正在核对。')); return; }
+                screeningBusy.add(receiptKey);
+                try {
+                  const removed = await rehearsalDrafts.discardScreening(projectId, scope.root, receiptId, action.requestDigest);
+                  reply(removed ? { ok: true, data: { status: 'screening-discarded', receiptId } } :
+                    failure('REVISION_CONFLICT', '初选回执已变更。'));
+                } finally { screeningBusy.delete(receiptKey); }
+                return;
+              }
+              if (prior) {
+                if (action.kind !== 'batch-screening-recall' && prior.requestDigest !== requestDigest) {
+                  reply(failure('REVISION_CONFLICT', '历史初选回执编号已被其他请求使用。')); return;
+                }
+                if ('status' in prior) {
+                  reply({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+                    message: '初选已登记但结果未知；不得重复执行原编号。' }); return;
+                }
+                readObservationScope(readyWindow, command.session, expectedRevision, live => {
+                  if (!live.ok) { reply(live); return; }
+                  if (live.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
+                  const weights = action.kind === 'batch-screening-recall' ? action.weights : undefined;
+                  if (weights && Boolean(prior.ranking.sound) !== (weights.sound !== undefined)) {
+                    reply(failure('INVALID_REQUEST', '权重必须与原已测通道一致。')); return;
+                  }
+                  const historicalRescore = weights && (() => {
+                    const ranking = { ...prior.ranking, geometry: { ...prior.ranking.geometry, weight: weights.geometry },
+                      ...(prior.ranking.sound && { sound: { ...prior.ranking.sound, weight: weights.sound! } }) };
+                    return prior.rows.filter(row => row.status === 'scored' || row.status === 'insufficient-evidence')
+                      .map(row => ({ id: row.id, version: row.version, ...weightRehearsalBatchMeasurement({
+                        point: row.geometry?.status === 'checked' ? row.geometry.point : undefined,
+                        sound: row.sound?.status === 'checked' ? { frame: row.sound.frame, cueTimeMs: row.sound.cueTimeMs,
+                          actualOffsetMs: row.sound.actualOffsetMs } : undefined,
+                      }, ranking) }));
+                  })();
+                  reply({ ok: true, data: { status: 'screening-recalled', receipt: prior,
+                    ...(historicalRescore && { historicalRescore, newMeasurements: 0 }),
+                    evidenceScope: 'historical-registration-only', candidateAvailability: 'not-verified',
+                    resumeStatus: 'requires-live-plan-and-evidence-revalidation', pixelCapture: false, soundReview: 'not-listened' } });
+                });
+                return;
+              }
+              if (action.kind === 'batch-screening-recall') { reply(failure('NOT_FOUND', '没有该初选回执。')); return; }
+              const proof = gridProofs.get(action.setId);
+              if (!proof || !sameProductionSession(proof.session, command.session) || proof.root !== scope.root || proof.revision !== expectedRevision) {
+                reply(failure('REVISION_CONFLICT', '需要当前已登记网格的初选依据。')); return;
+              }
+              const receiptKey = JSON.stringify([projectId, scope.root, receiptId]);
+              if (gridBusy.has(action.setId) || screeningBusy.has(receiptKey)) {
+                reply(failure('UNAVAILABLE', '原网格或初选回执正在核对。')); return;
+              }
+              gridBusy.add(action.setId);
+              screeningBusy.add(receiptKey);
+              const unknown: DesktopAutomationResult = { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
+                message: '初选已登记但结果未知；请查询原编号，不要重复执行。' };
+              try {
+                if (!await rehearsalDrafts.claimScreening(projectId, scope.root, { receiptId, projectId, setId: action.setId,
+                  sourceRevision: expectedRevision, baseline: proof.baseline, requestDigest, status: 'outcome-unknown' })) {
+                  gridBusy.delete(action.setId); screeningBusy.delete(receiptKey); reply(unknown); return;
+                }
+                if (socket.destroyed) { gridBusy.delete(action.setId); screeningBusy.delete(receiptKey); return; }
+              } catch {
+                gridBusy.delete(action.setId); screeningBusy.delete(receiptKey); reply(unknown); return;
+              }
+              dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+                try {
+                  if (!result.ok) return { ...result, outcomeUnknown: true };
+                  const data = result.data;
+                  const shape = z.object({ ranking: z.object({ rows: z.unknown(), measurement: z.unknown(),
+                    observationProposal: z.object({ stages: z.object({ preparation: z.unknown() }) }) }),
+                    recommendations: z.array(z.object({ id: z.uuid() })).max(5) }).safeParse(data);
+                  if (!shape.success || data.setId !== action.setId || data.revision !== expectedRevision ||
+                      data.baselineDigest !== proof.baseline || data.status !== 'batch-shortlist')
+                    return unknown;
+                  const receipt = RetainedBatchScreeningSchema.safeParse({ receiptId, projectId, setId: action.setId,
+                    sourceRevision: expectedRevision, baseline: proof.baseline, requestDigest, ranking: action.ranking, grid: proof.grid, shotIds: proof.shotIds,
+                    rows: shape.data.ranking.rows, measurement: shape.data.ranking.measurement,
+                    preparation: shape.data.ranking.observationProposal.stages.preparation,
+                    recommendedIds: shape.data.recommendations.map(row => row.id) });
+                  if (!receipt.success) return unknown;
+                  const live = await new Promise<Extract<DesktopAutomationResult, { ok: false }> | { ok: true; root: string; dirty: boolean }>(resolve =>
+                    readObservationScope(readyWindow, command.session, expectedRevision, resolve));
+                  if (!live.ok || live.root !== scope.root) return unknown;
+                  if (!await rehearsalDrafts.retainScreening(projectId, scope.root, receipt.data))
+                    return failure('REVISION_CONFLICT', '初选回执编号冲突。');
+                  const registered = gridReply(result, proof);
+                  if (!registered.ok) return registered;
+                  return { ok: true, data: { ...registered.data, screeningReceiptId: receiptId,
+                    persistedEvidenceScope: 'historical-registration-only' } };
+                } catch {
+                  return unknown;
+                } finally { gridBusy.delete(action.setId); screeningBusy.delete(receiptKey); }
+              });
+            })().catch(() => reply(failure('COMMAND_FAILED', '无法安全读取既有初选回执。')));
+          });
+          return;
+        }
         if (action.kind === 'style-gaze-start' || action.kind === 'style-sound-start' || action.kind === 'style-scene-start') {
           const expectedRevision = action.expectedRevision;
           const gaze = action.kind === 'style-scene-start' ? action.gaze : action.kind === 'style-gaze-start' ? (() => {
