@@ -18,7 +18,7 @@ import { ShotSchema } from '../domain/models/shot';
 import { AudioAssetSchema, ImageAssetSchema, VideoAssetSchema } from '../domain/models/asset';
 import { AnimationInterpolationSchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { ManualCameraPoseSchema } from '../domain/models/shotCamera';
-import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema } from './desktop-frame-observation';
+import { MAX_OBSERVATION_SAMPLES, MAX_PROJECT_REHEARSAL_FRAMES, ExportObservationRegionSchema, ObservationOutputSchema, ObservationReachProbeSchema, ObservationSamplesSchema, ObservationSilhouetteProbeSchema, ObservationSilhouetteWindowSchema } from './desktop-frame-observation';
 
 import { RehearsalSelectorSchema } from '../domain/models/shotTake';
 export { RehearsalSelectorSchema };
@@ -597,6 +597,9 @@ const observationControlScope = { jobId: z.uuid(), ...scope, expectedRevision: z
 export const RehearsalObservationControlSchema = z.discriminatedUnion('operation', [
   z.strictObject({ operation: z.enum(['status', 'cancel', 'open']), ...observationControlScope }),
   z.strictObject({ operation: z.literal('read-priority'), ...observationControlScope, frameIndex: z.int().nonnegative() }),
+  z.strictObject({ operation: z.literal('start-silhouette'), ...observationControlScope, shotId: z.uuid(),
+    samples: ObservationSilhouetteWindowSchema, silhouetteProbe: ObservationSilhouetteProbeSchema }),
+  z.strictObject({ operation: z.enum(['status-silhouette', 'cancel-silhouette']), ...observationControlScope }),
 ]);
 export type RehearsalObservationControl = z.infer<typeof RehearsalObservationControlSchema>;
 

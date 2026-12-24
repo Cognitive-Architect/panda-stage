@@ -376,7 +376,7 @@ type Job = {
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam'];
   geometry?: ReturnType<typeof readGeometry>;
-  unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true };
+  unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true; root: string; session: ObservationCommand['session'] };
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
   renderSettings: ExportOutputConfiguration; region?: ExportObservationRegion; error?: string; owned?: OwnedFrames; parent?: string; parentIdentity?: BigIntStats; expiry?: ReturnType<typeof setTimeout>;
 };
@@ -1635,7 +1635,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
     }
     if (geometryOnly || cmd.silhouetteProbe) {
-      if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion };
+      if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, includeProtrusion: cmd.silhouetteProbe.includeProtrusion, root: projectRoot, session: cmd.session };
       else {
         try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
         catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
@@ -3540,6 +3540,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       if (action === 'cancel') cancelConsumer(batch, jobId);
       return ok(describeConsumer(batch, jobId, true));
+    },
+    hasSilhouetteScope(jobId: string, root: string, session: ObservationCommand['session'], revision: number): boolean {
+      const batch = batches.get(jobId);
+      if (batch?.silhouette) return batch.scope.root === root && batch.revision === revision && isDeepStrictEqual(batch.scope.session, session);
+      const job = jobs.get(jobId);
+      return !!job?.unavailableSilhouette && job.revision === revision && job.unavailableSilhouette.root === root &&
+        isDeepStrictEqual(job.unavailableSilhouette.session, session);
     },
     async inspectAuthorized(cmd: JobCommand): Promise<DesktopAutomationResult> {
       const batch = batches.get(cmd.jobId);

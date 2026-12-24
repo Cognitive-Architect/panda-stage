@@ -8,7 +8,9 @@ import { ProjectSchema } from '../../src/domain/models/project';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { editorialReviewOccurrences, editorialReviewPosition, editorialReviewTargets, inspectEditorialRangeSupport, rehearsalEditorialObservation } from '../../src/shared/rehearsal-editorial-observation';
-import { buildProject } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
+import { SilhouetteObservationControls } from '../../src/renderer/shell/SilhouetteObservationControls';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { readFollowMethodLibrary } from '../../src/domain/services/FollowMethodLibrary';
 import { RehearsalObservationControls } from '../../src/renderer/shell/RehearsalObservationControls';
@@ -1377,5 +1379,72 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+
+it('asks Main for the native silhouette window by exact Parts and shows the missing F120 without inferring contribution', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', preload.api);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const base = buildProject(), ids = [crypto.randomUUID(), crypto.randomUUID()];
+  const actor = base.shots[0]!.layers[2]!;
+  const project = ProjectSchema.parse({ ...base, characters: [{
+    id: IDS.character, name: '角色', mode: 'adaptive-parts', defaultVoiceProfileId: IDS.voiceProfile,
+    defaultScale: 1, defaultFlipX: false,
+    parts: ids.map((partId, index) => ({ partId, displayName: index ? '指尖' : '躯干',
+      source: { kind: 'source-instance', sourceId: partId, sourcePoseFrame: 0, effectiveFrame: 0 },
+      assetId: IDS.assetChar, imageMapping: { sourceWidth: 640, sourceHeight: 640, crop: { x: 0, y: 0, width: 640, height: 640 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 300, ty: 0 },
+      staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
+  }], shots: [{ ...base.shots[0], durationMs: 6000, backgroundLayerId: null, timelineEvents: [],
+    layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }] }] });
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: 1 };
+  const frameSamples = Array.from({ length: 15 }, (_, i) => ({ shotTimeMs: frameTimeMs(114 + i),
+    ...(i === 6 ? { status: 'unknown' } : { status: 'measured', protrusionPx: 2, visibleAlphaFraction: null }) }));
+  preload.invoke.mockReset();
+  preload.invoke.mockImplementation(async (_channel, request) => ({ ok: true, data: {
+    jobId: request.jobId, revision: 4, kind: 'silhouette-observation', status: 'partial',
+    mediaFreshness: request.operation === 'status-silhouette' ? 'verified-current' : 'frozen-only',
+    measuredSamples: 14, frameSamples, peakAmongMeasuredSamples: { shotTimeMs: frameTimeMs(114), protrusionPx: 2 },
+  } }));
+  try {
+    await act(async () => root.render(createElement(SilhouetteObservationControls, {
+      project, shot: project.shots[0]!, revision: 4, session, currentTimeMs: frameTimeMs(114), blocked: false,
+    })));
+    const [instance, tip, torso] = host.querySelectorAll('select');
+    const choose = (select: HTMLSelectElement, value: string) => act(async () => {
+      select.value = value; select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('原生部件轮廓');
+    const measure = [...host.querySelectorAll('button')].find(button => button.textContent === '测量原生轮廓')!;
+    expect(measure.disabled).toBe(true);
+    await choose(instance!, actor.id);
+    await choose(tip!, ids[1]!);
+    expect([...torso!.options].map(option => option.value)).toEqual([ids[0]]);
+    await choose(torso!, ids[0]!);
+    const fields = host.querySelectorAll('input[type=number]');
+    expect([fields[0]?.value, fields[1]?.value]).toEqual(['114', '129']);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(fields[1], '128');
+      fields[1]!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => measure.click());
+    expect(preload.invoke).toHaveBeenCalledWith(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL,
+      expect.objectContaining({ operation: 'start-silhouette', session, expectedRevision: 4, shotId: project.shots[0]!.id,
+        samples: { kind: 'silhouette-window', startFrame: 114, endFrame: 128 },
+        silhouetteProbe: { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: ids[1], torsoPartIds: [ids[0]],
+          includeProtrusion: true, includeVisibilityBreakdown: true } }));
+    expect(host.textContent).not.toContain('已测帧峰值');
+    const verify = [...host.querySelectorAll('button')].find(button => button.textContent === '核对当前轮廓证据')!;
+    await act(async () => verify.click());
+    expect(host.textContent).toContain('14/15 帧');
+    expect(host.textContent).toContain('F120：未知／未查');
+    expect(host.textContent).toContain('F114 · 2.00 px');
+    expect(host.textContent).toContain('部件可见贡献未知');
+    expect(host.textContent).toContain('未知帧不桥接');
+  } finally {
+    await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals();
   }
 });

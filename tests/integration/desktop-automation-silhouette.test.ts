@@ -250,6 +250,10 @@ it('retains a native F114–128 Part window, exposes lost F120 and measures a fr
     expect(DesktopFrameObservationCommandSchema.safeParse({ ...window,
       samples: { kind: 'silhouette-window', startFrame: 114, endFrame: 130 } }).success).toBe(false);
     expect(observations.request(window, root)).toMatchObject({ ok: true, data: { status: 'running' } });
+    expect(observations.hasSilhouetteScope(window.jobId, root, window.session, 2)).toBe(true);
+    expect(observations.hasSilhouetteScope(window.jobId, root, { ...window.session, sessionId: randomUUID() }, 2)).toBe(false);
+    expect(observations.hasSilhouetteScope(window.jobId, root, window.session, 3)).toBe(false);
+    expect(observations.hasSilhouetteScope(window.jobId, temp, window.session, 2)).toBe(false);
     await observations.whenSettled(window.jobId);
     expect(await observations.inspectAuthorized({ name: 'job.status', jobId: window.jobId })).toMatchObject({ ok: true, data: {
       status: 'completed', revision: 2, measuredSamples: 15, mediaFreshness: 'verified-current',

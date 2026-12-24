@@ -371,8 +371,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'cancelActiveCapture' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'hasSilhouetteScope'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'hasSilhouetteScope'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo'>>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive'> & Partial<Pick<ExportQueue, 'provenance'>>;
@@ -5021,6 +5021,19 @@ export async function startDesktopAutomation(options: {
       readObservationScope(window, requested, expectedRevision, resolve));
     if (!scoped.ok) return scoped;
     if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+    if (request.data.operation === 'start-silhouette') {
+      const { shotId, samples, silhouetteProbe } = request.data;
+      return options.frameObservation?.request({ name: 'observe.frames', shotId, samples, silhouetteProbe, jobId,
+        session: requested, expectedRevision }, scoped.root) ?? failure('UNAVAILABLE', '原生轮廓观察当前不可用。');
+    }
+    if (request.data.operation === 'status-silhouette' || request.data.operation === 'cancel-silhouette') {
+      if (!options.frameObservation?.hasSilhouetteScope?.(jobId, scoped.root, requested, expectedRevision))
+        return failure('NOT_FOUND', '原生轮廓观察已失效或不属于当前版本。');
+      const result = request.data.operation === 'status-silhouette'
+        ? await options.frameObservation.inspectAuthorized?.({ name: 'job.status', jobId })
+        : options.frameObservation.inspect({ name: 'job.cancel', jobId });
+      return trustedSender(event) && result ? result : failure('UNAVAILABLE', '轮廓观察回执当前不可用。');
+    }
     if (request.data.operation === 'read-priority') {
       const outcome = await options.frameObservation?.readPriorityFrame?.(jobId, scoped.root, requested, expectedRevision, request.data.frameIndex);
       return trustedSender(event) && outcome ? outcome : failure('UNAVAILABLE', '优先画格预览当前不可用。');

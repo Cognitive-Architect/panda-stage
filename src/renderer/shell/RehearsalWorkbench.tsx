@@ -25,6 +25,7 @@ import { FootContactRehearsalControls } from './FootContactRehearsalControls';
 import { ActorStanceRehearsalControls } from './ActorStanceRehearsalControls';
 import { type ComponentProps, type Dispatch, type SetStateAction, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
+import { SilhouetteObservationControls } from './SilhouetteObservationControls';
 import { RehearsalObservationControls, type ContactJump, type ObservedContactTarget } from './RehearsalObservationControls';
 import { DirectorSelectionHistory } from './DirectorSelectionHistory';
 import type { DirectorReceiptChecks } from './directorReceiptChecks';
@@ -935,6 +936,9 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
         </div>
       </section>}
     </section>}
+    {session && currentProject?.id === projectId && <SilhouetteObservationControls
+      key={[session.sessionId, session.instanceId, shot.id, revision].join(':')} project={currentProject} shot={shot}
+      revision={revision} session={session} currentTimeMs={currentTimeMs} blocked={pending || !visible} />}
     {session && observationSetId && observationGroups.length > 0 && frameCount > 0 && <>
       {observationGroups.map(group => <div key={group.setId} hidden={group.setId !== observationSetId}>
       <GroupObservation boneGroups={followBoneGroups} setId={group.setId} shotId={shot.id} revision={revision}
