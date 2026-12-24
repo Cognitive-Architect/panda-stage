@@ -2,6 +2,7 @@ import { compositeEditorialCanvases } from '../../src/export-renderer/editorial-
 import { describe, expect, it, vi } from 'vitest';
 import {
   captureExportStageCanvas,
+  composeCapturedExportOutput,
   cropExportObservationCanvas,
   ExportOutputSurfaces,
   type ExportSceneStageCanvas,
@@ -154,5 +155,27 @@ it('composes aligned regions directly into their delivery surface, but keeps fra
     expect(surface.composeAlignedRegion(source, 240, 402, { x: 95, y: 225, width: 115, height: 104 }, 'crop', true))
       .toBeUndefined();
     expect(createElement).toHaveBeenCalledTimes(1);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('records region composition independently from Stage drawing at fixed output scale', () => {
+  const source = makeCanvas();
+  const context = { drawImage: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn() };
+  vi.stubGlobal('document', { createElement: () => ({ getContext: () => context }) });
+  try {
+    const surfaces = new ExportOutputSurfaces();
+    const settings = { width: 1280, height: 720, fit: 'fit' as const, transparent: true, fps: 24 } as import('../../src/shared/export-output-profile').ExportRenderSettings;
+    const onComposition = vi.fn();
+    const region = { x: 100, y: 50, width: 440, height: 520 };
+    const base = { authorWidth: 1920, authorHeight: 1080, settings, observationRegion: region, onComposition };
+    const clipped = composeCapturedExportOutput(source, surfaces, { ...base, localizedObservationComposite: true });
+    expect(clipped).toMatchObject({ width: 440, height: 520 });
+    expect(onComposition).toHaveBeenLastCalledWith('aligned-region');
+    expect(context.drawImage).toHaveBeenLastCalledWith(source, -100, -50, 1280, 720);
+    const full = composeCapturedExportOutput(source, surfaces, base);
+    expect(full).toMatchObject({ width: 440, height: 520 });
+    expect(onComposition).toHaveBeenLastCalledWith('observation-crop');
+    expect(context.drawImage.mock.calls.at(-2)).toEqual([source, 0, 0, 1280, 720]);
+    expect(context.drawImage.mock.calls.at(-1)?.slice(1)).toEqual([100, 50, 440, 520, 0, 0, 440, 520]);
   } finally { vi.unstubAllGlobals(); }
 });

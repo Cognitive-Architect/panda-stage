@@ -38,9 +38,44 @@ export const ExportCaptureStageSchema = z.enum(['evaluationMs', 'primaryDrawMs',
   'outputCompositionMs', 'pixelReadbackMs', 'rgbPackMs', 'rgbReadbackAndPackMs', 'pngCaptureEncodeMs']);
 export const ExportCaptureTimingSchema = z.partialRecord(ExportCaptureStageSchema, z.number().finite().nonnegative().max(3_600_000));
 export type ExportCaptureTiming = z.infer<typeof ExportCaptureTimingSchema>;
-export const ExportCaptureWorkSchema = z.strictObject({ acceptedCaptures: Count, stages: z.partialRecord(ExportCaptureStageSchema,
+// Each accepted IPC frame reports three different operations. Clipping paint
+// is not a claim that Konva skipped scene traversal; output composition and
+// raw pixel transport do not prove any draw savings.
+export const ExportRasterPaintSchema = z.enum(['full', 'clipped', 'unchanged', 'unknown']);
+export const ExportRasterCompositionSchema = z.enum(['full-output', 'observation-crop', 'aligned-region', 'actor-crop']);
+export const ExportRasterReadbackSchema = z.enum(['png', 'full-raw', 'patch-raw', 'unchanged-raw']);
+export const ExportRasterCaptureSchema = z.strictObject({
+  paint: ExportRasterPaintSchema, composition: ExportRasterCompositionSchema, readback: ExportRasterReadbackSchema,
+});
+export type ExportRasterCapture = z.infer<typeof ExportRasterCaptureSchema>;
+export const ExportRasterWorkSchema = z.strictObject({
+  measured: Count, paint: z.partialRecord(ExportRasterPaintSchema, Count),
+  composition: z.partialRecord(ExportRasterCompositionSchema, Count), readback: z.partialRecord(ExportRasterReadbackSchema, Count),
+});
+export type ExportRasterWork = z.infer<typeof ExportRasterWorkSchema>;
+export const ExportCaptureWorkSchema = z.strictObject({ acceptedCaptures: Count, raster: ExportRasterWorkSchema.optional(), stages: z.partialRecord(ExportCaptureStageSchema,
   z.strictObject({ measured: Count, elapsedMs: z.number().finite().nonnegative() })) });
 export type ExportCaptureWork = z.infer<typeof ExportCaptureWorkSchema>;
+// Only count native jobs belonging to the current observation lane; missing
+// older receipts stay unmeasured. Callers deduplicate job IDs first.
+export function mergeRasterWork(rows: readonly ExportCaptureWork[]) {
+  if (!rows.some(row => row.raster)) return undefined;
+  const result: ExportRasterWork & { acceptedCaptures: number } = {
+    acceptedCaptures: 0, measured: 0, paint: {}, composition: {}, readback: {},
+  };
+  for (const row of rows) {
+    result.acceptedCaptures += row.acceptedCaptures;
+    if (!row.raster) continue;
+    result.measured += row.raster.measured;
+    for (const key of ExportRasterPaintSchema.options) if (row.raster.paint[key] !== undefined)
+      result.paint[key] = (result.paint[key] ?? 0) + row.raster.paint[key]!;
+    for (const key of ExportRasterCompositionSchema.options) if (row.raster.composition[key] !== undefined)
+      result.composition[key] = (result.composition[key] ?? 0) + row.raster.composition[key]!;
+    for (const key of ExportRasterReadbackSchema.options) if (row.raster.readback[key] !== undefined)
+      result.readback[key] = (result.readback[key] ?? 0) + row.raster.readback[key]!;
+  }
+  return result;
+}
 export const ExportFrameWorkSchema = z.strictObject({
   loadMs: z.number().nonnegative(), mediaSupplyMs: z.number().nonnegative(),
   renderRoundTripMs: z.number().nonnegative(), sinkBackpressureMs: z.number().nonnegative(),
@@ -70,8 +105,15 @@ export function summarizeExportDeliveryTiming(preparation: ExportPreparationTimi
     submittedToPublishedMs: exportWallSpan(submittedAt, publishedAt),
     submittedToCompletedMs: exportWallSpan(submittedAt, completedAt) };
 }
-export function countExportCapture(work: ExportCaptureWork, timing?: ExportCaptureTiming): void {
+export function countExportCapture(work: ExportCaptureWork, timing?: ExportCaptureTiming, raster?: ExportRasterCapture): void {
   work.acceptedCaptures++;
+  if (raster) {
+    const counts = work.raster ?? (work.raster = { measured: 0, paint: {}, composition: {}, readback: {} });
+    counts.measured++;
+    counts.paint[raster.paint] = (counts.paint[raster.paint] ?? 0) + 1;
+    counts.composition[raster.composition] = (counts.composition[raster.composition] ?? 0) + 1;
+    counts.readback[raster.readback] = (counts.readback[raster.readback] ?? 0) + 1;
+  }
   for (const [stage, elapsedMs] of Object.entries(timing ?? {}) as [keyof ExportCaptureTiming, number | undefined][]) {
     if (elapsedMs === undefined) continue;
     const total = work.stages[stage] ?? (work.stages[stage] = { measured: 0, elapsedMs: 0 });

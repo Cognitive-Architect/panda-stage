@@ -1,3 +1,4 @@
+import type { ExportRasterCapture } from '../shared/export-production-check';
 import { sequenceSubtitleCaptions } from '../domain/services/EditorialPresentationService';
 import { compositeEditorialCanvases } from './editorial-transition-canvas';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
@@ -590,6 +591,7 @@ export function ExportRendererApp(): React.JSX.Element {
       return;
     }
     let outputCanvas: HTMLCanvasElement;
+    let composition: ExportRasterCapture['composition'] = 'full-output';
     const outputCompositionStartedAt = performance.now();
     try {
       const surfaces = surfacesRef.current ?? (surfacesRef.current = new ExportOutputSurfaces());
@@ -603,6 +605,7 @@ export function ExportRendererApp(): React.JSX.Element {
         observationRegion: formalRequest?.observationRegion,
         actorCrop: formalRequest?.actorCrop,
         localizedObservationComposite: exportDirtyRects && !transition,
+        onComposition: mode => { composition = mode; },
         directOutput,
       });
     } catch (error) {
@@ -688,9 +691,16 @@ export function ExportRendererApp(): React.JSX.Element {
           // establish a separate GPU pixel readback duration.
           ...(!rgbaAttemptId && { pngCaptureEncodeMs: readyAt - pngEncodingStartedAt }),
         } : undefined;
+        const paint = exportStageDrawMode !== 'explicit-sync' || stage.dataset.stageDrawnRenderToken !== token ? 'unknown' :
+          transition || stageCapture.strategy !== 'drawn-output-layer' ? 'full' :
+          stage.dataset.stageDirtyPaintMode === 'partial' ? 'clipped' :
+          stage.dataset.stageDirtyPaintMode === 'reused' ? 'unchanged' :
+          stage.dataset.stageDirtyPaintMode === 'full' ? 'full' : 'unknown';
+        const rasterCapture: ExportRasterCapture = { paint, composition,
+          readback: 'rgbaPatch' in payload ? payload.rgbaPatch ? 'patch-raw' : 'unchanged-raw' : rgbaAttemptId ? 'full-raw' : 'png' };
         const frameIdentity = {
           jobId: activeFrame.jobId, frameIndex: activeFrame.frameIndex, timeMs: activeFrame.timeMs,
-          width: outputCanvas.width, height: outputCanvas.height, ...(captureTiming && { captureTiming }),
+          width: outputCanvas.width, height: outputCanvas.height, ...(captureTiming && { captureTiming, rasterCapture }),
         };
         let canvasReadMs: number | undefined;
         if ('rgbaPatch' in payload) {

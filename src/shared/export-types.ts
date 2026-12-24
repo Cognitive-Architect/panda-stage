@@ -10,7 +10,7 @@ import { ExportPreparationCameraModeSchema, type ExportScope, type PngSequenceOp
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportAudioClipInputSchema } from './audio-mix-types';
 import { IdleModeSchema } from './export-idle';
-import { ExportSegmentEvidenceSchema, ExportCaptureTimingSchema, ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema } from './export-production-check';
+import { ExportSegmentEvidenceSchema, ExportCaptureTimingSchema, ExportRasterCaptureSchema, ExportCaptureWorkSchema, ExportDeliveryTimingSchema, ExportFrameWorkSchema, RasterDecisionsSchema, SegmentRecoveryRangesSchema } from './export-production-check';
 import { ExportOutputFpsSchema, ExportRenderSettingsSchema } from './export-output-profile';
 import { EXPORT_VIDEO_FRAME_CACHE_LIMIT } from './export-video-frame-cache';
 import { ExportObservationRegionSchema, observationRegionFits } from './desktop-frame-observation';
@@ -211,6 +211,7 @@ export const ExportRenderFrameRequestSchema = z
 
 const frameReadyShape = {
     captureTiming: ExportCaptureTimingSchema.optional(),
+    rasterCapture: ExportRasterCaptureSchema.optional(),
     jobId: JobIdSchema,
     frameIndex: FrameIndexSchema,
     timeMs: FrameTimeSchema,

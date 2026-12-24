@@ -1,3 +1,4 @@
+import { ExportRasterWorkSchema } from '../../shared/export-production-check';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { editFollowMethodLibrary, followMethodProcedure, readFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
 import type { FollowMethodAction } from '../../domain/models/rehearsalFollowMethod';
@@ -51,6 +52,7 @@ const ObservationReceipt = z.object({
   editorialSupport: EditorialRangeSupportSchema.optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
+    rasterWork: ExportRasterWorkSchema.extend({ acceptedCaptures: z.int().nonnegative() }).optional(),
     verifiedMotionFrames: z.int().positive().optional(), reusedFrames: z.int().nonnegative().optional(),
     error: z.string().optional(), audioError: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
       unmatchedCandidate: z.array(ObservedContact), unmatchedReference: z.array(ObservedContact) }).optional(),
@@ -1114,6 +1116,10 @@ export function RehearsalObservationControls({
           ? ' · 可核验画格依据 ' + row.verifiedMotionFrames + ' 帧' : ''}
         {!running && motionEvidence?.candidateId === row.id && receipt.flatMotionReuse?.status === 'verified' &&
           row.reusedFrames !== undefined && ' · 已沿用 ' + row.reusedFrames + ' 帧'}
+        {!running && row.rasterWork && <details><summary>本版有回执子任务的取图路径（{row.rasterWork.measured}/{row.rasterWork.acceptedCaptures} 次接受画格已记录）</summary>
+          <p>绘制：整面 {row.rasterWork.paint.full ?? 0} · 裁剪绘制 {row.rasterWork.paint.clipped ?? 0} · 未重绘 {row.rasterWork.paint.unchanged ?? 0} · 未知 {row.rasterWork.paint.unknown ?? 0}。裁剪绘制不代表跳过场景遍历。</p>
+          <p>合成：整景后裁 {row.rasterWork.composition['observation-crop'] ?? 0} · 对齐区域合成 {row.rasterWork.composition['aligned-region'] ?? 0}；读回：全 RAW {row.rasterWork.readback['full-raw'] ?? 0} · 差量 RAW {row.rasterWork.readback['patch-raw'] ?? 0} · 无变化 RAW {row.rasterWork.readback['unchanged-raw'] ?? 0} · PNG 取图编码 {row.rasterWork.readback.png ?? 0}。</p>
+        </details>}
         {row.error ? ' · ' + row.error : ''}{row.audioError ? ' · ' + row.audioError : ''}
         {!!row.followFallbackFrames?.length && ' · 未定位或跳过：' +
           row.followFallbackFrames.map(frame => 'F' + frame).join('、') + '（保留原景，可手标）'}

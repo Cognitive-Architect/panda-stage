@@ -3115,7 +3115,7 @@ export class ExportService {
             }
             frameBytes = rendered.pngBytes;
           }
-          countExportCapture(captureWork, rendered.captureTiming);
+          countExportCapture(captureWork, rendered.captureTiming, rendered.rasterCapture);
           if (timing) timing.renderedPayloadBytes += frameBytes.byteLength;
           if (heldKey && heldKey === schedule?.visualReuse?.keyFor(request.shotId!, request.shotLocalTimeMs!)) {
             previousStill = { key: heldKey, bytes: frameBytes };

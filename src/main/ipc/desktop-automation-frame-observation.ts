@@ -1,3 +1,4 @@
+import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView } from '../../shared/receipt-mode';
 import { assertEditorialReviewRange, editorialReviewPosition, editorialTechniqueSamples, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
@@ -742,6 +743,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       shotId: job.shotId, snapshotId: job.snapshotId,
       nativeJobId: job.nativeJobId, totalFrames: job.count, completedFrames: native?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
       ...(!job.geometry && { renderSettings: job.renderSettings }), issues: job.issues, error: job.error, ...mediaWarnings(job),
+      ...(native?.exportStats?.captureWork?.raster && { rasterWork: mergeRasterWork([native.exportStats.captureWork]) }),
       ...(job.region ? { captureRegion: { space: 'output-pixels', ...job.region } } : {}),
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
@@ -961,6 +963,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     ...(batch.reference && { reference: batch.reference }),
     candidates: batch.assessment.map(({ id, version, label, job, error, diffFromFirst }) => {
       const continuous = batch.continuousRows?.get(id);
+      const nativeIds = new Set((continuous ? continuous.jobs : job ? [job] : [])
+        .filter(row => !batch.borrowedJobs?.has(row) && row.nativeJobId).map(row => row.nativeJobId!));
+      const rasterWork = mergeRasterWork([...nativeIds].flatMap(nativeId => {
+        const captureWork = exporter.getJob(nativeId)?.exportStats?.captureWork;
+        return captureWork ? [captureWork] : [];
+      }));
       if (continuous) {
         const available = retained.get(id)!;
         const missing: { startFrame: number; endFrame: number }[] = [];
@@ -1008,7 +1016,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         const verifiedMotionFrames = id === batch.motionCandidateId && motionEpoch
           ? [...available.values()].filter(({ frame, job }) =>
             job.flatRendererEpoch === motionEpoch && job.motionFrameKeys?.has(frame.shotTimeMs)).length : 0;
-        return { id, version, label, ...(reusedFrameCount !== undefined && {
+        return { id, version, label, ...(rasterWork && { rasterWork }), ...(reusedFrameCount !== undefined && {
           pictureFrames: { reused: reusedFrameCount, freshlyCaptured: available.size - reusedFrameCount },
         }), ...(verifiedMotionFrames > 0 && { verifiedMotionFrames }), ...(alignment && { alignment }), ...(audit && { audit: { ...audit, ...(pictureRows && id === pictureRows.candidateId && { pictureEvidence: pictureRows }) } }),
           ...(editorialEvidence && { editorialEvidence }),
@@ -1023,7 +1031,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Candidate captures are private subjobs. Do not duplicate the full
       // evaluation state over the CLI; comparisons need exact pixel paths.
       const read = verifiedFrameReader(job);
-      return { id, version, label, status: job.status, totalFrames: job.count,
+      return { id, version, label, ...(rasterWork && { rasterWork }), status: job.status, totalFrames: job.count,
         completedFrames: exporter.getJob(job.nativeJobId ?? '')?.completedFrames ?? (job.status === 'completed' ? job.count : 0),
         ...(job.status === 'completed' && {
           ...(job.geometry && { geometry: job.geometry }),
