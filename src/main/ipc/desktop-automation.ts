@@ -4649,6 +4649,32 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal' && command.action.kind === 'occurrence-key-review') {
+        const action = command.action;
+        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+            if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
+            let draftId: string | undefined;
+            const { explicitArchiveId, ...data } = result.data;
+            const explicit = z.uuid().safeParse(explicitArchiveId);
+            for (const id of new Set([action.setId, ...(explicit.success ? [explicit.data] : [])])) {
+              try {
+                const stored = await rehearsalDrafts.inspect(command.session.projectId, scope.root, id);
+                if (stored.id === id && stored.source.candidateId === action.setId &&
+                    stored.occurrenceKeyArchive?.decision === 'accepted' && stored.occurrenceKeyArchive.takeId === data.takeId) {
+                  draftId = id; break;
+                }
+              } catch { /* never synthesize or re-submit a missing archive */ }
+            }
+            return { ok: true, data: { ...data, archiveStatus: draftId ? 'retained' : 'unavailable',
+              ...(draftId && { draftId }) } };
+          });
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && command.action.kind === 'occurrence-key-accept') {
         const action = command.action;
         if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }

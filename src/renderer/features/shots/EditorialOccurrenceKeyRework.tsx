@@ -50,6 +50,11 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
   const [review, setReview] = useState<{ candidateTakeId: string; revision: number; viewed: boolean }>();
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
+  const [acceptedFact, setAcceptedFact] = useState<{ takeId: string; retained: boolean }>();
+  const showAccepted = (data: Record<string, unknown>) => {
+    if (typeof data.takeId !== 'string') throw Error('原采纳编号未核对。');
+    setAcceptedFact({ takeId: data.takeId, retained: data.archiveStatus === 'retained' });
+  };
   type Archive = NonNullable<z.infer<typeof RehearsalDraftSchema>['occurrenceKeyArchive']>;
   const [archives, setArchives] = useState<Array<{ id: string; archive: Archive }>>([]);
   const [archivePage, setArchivePage] = useState<{ offset: number; total: number }>();
@@ -80,7 +85,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
   };
   const run = async (task: () => Promise<void>) => {
     if (pending) return;
-    setPending(true); setMessage('');
+    setPending(true); setMessage(''); setAcceptedFact(undefined);
     try { await task(); }
     catch (error) { if (alive.current) setMessage(error instanceof Error ? error.message : String(error)); }
     finally { if (alive.current) setPending(false); }
@@ -207,7 +212,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
           action: { kind: 'occurrence-key-review', setId: scope.setId, expectedRevision: snapshot.revision } });
         if (!reply.ok) throw Error(reply.message);
-        if (reply.data.status === 'occurrence-key-accepted') setMessage('已采纳；留档未确认，可显式留档，不要重复采纳。');
+        if (reply.data.status === 'occurrence-key-accepted') showAccepted(reply.data);
         else if (reply.data.status === 'occurrence-key-reviewed' || reply.data.status === 'conflict') setMessage('原请求未采纳；重新试看后方可选择。');
         else throw Error('仍无法核对原请求，请勿重复提交。');
         setReview(undefined); setUnsettled(false);
@@ -216,7 +221,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
           action: { kind: 'occurrence-key-review', setId: scope.setId, expectedRevision: snapshot.revision, preview } });
         if (!reply.ok) throw Error(reply.message);
-        if (reply.data.status === 'occurrence-key-accepted') { setMessage('此候选已采纳；留档未确认，可显式留档，不要重复采纳。'); setReview(undefined); return; }
+        if (reply.data.status === 'occurrence-key-accepted') { showAccepted(reply.data); setReview(undefined); return; }
         if (reply.data.status !== 'occurrence-key-reviewed' || typeof reply.data.candidateTakeId !== 'string' ||
           typeof reply.data.revision !== 'number') { setReview(undefined); throw Error(String(reply.data.reason ?? '需重新建立候选。')); }
         if (alive.current) setReview({ candidateTakeId: reply.data.candidateTakeId, revision: reply.data.revision, viewed: reply.data.candidatePreviewRequested === true });
@@ -231,7 +236,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
             expectedRevision: review.revision, confirm: true } });
         if (!reply.ok) throw Error(reply.message + '；请核对原候选状态。');
         if (reply.data.status !== 'occurrence-key-accepted') throw Error('采纳未确认，请核对原候选，勿重复提交。');
-        if (alive.current) { setUnsettled(false); setMessage(reply.data.archiveStatus === 'retained' ? '已采纳并留档。' : '已采纳；留档未确认，可显式留档，不要重复采纳。'); }
+        if (alive.current) { setUnsettled(false); showAccepted(reply.data); }
       })}>采纳此出场</button>
       <button type="button" disabled={pending} onClick={() => void run(async () => {
         const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
@@ -253,6 +258,9 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
           onClick={() => void run(() => inspectArchives(archivePage.offset + 24))}>下一页</button></>}
       {archiveDetails && <p>{archiveDetails}</p>}
     </details>
+    {acceptedFact && <p role="status">原决定已采纳；{span.occurrence?.takeId === acceptedFact.takeId
+      ? '当前出场仍使用该演法。' : '当前出场已不再固定该演法。'}{acceptedFact.retained
+      ? '已确认留档。' : '留档未确认，可显式留档。'}不要重复采纳。</p>}
     {message && <p role="status">{message}</p>}
   </details>;
 }

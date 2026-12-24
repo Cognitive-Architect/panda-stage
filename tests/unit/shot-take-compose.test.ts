@@ -514,6 +514,10 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
     expect(await createRehearsalDraftStore(folder).retain(scoped.id, folder, draft)).toBe('stored');
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
+    const historicalDecision = run({ kind: 'occurrence-key-review', setId, expectedRevision: currentRevision(), preview: 'candidate' });
+    expect(historicalDecision).toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted',
+      takeId: reviewed.data.candidateTakeId, currentPinMatches: false, currentRevision: currentRevision() } });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
     expect(run({ kind: 'release', setId })).toMatchObject({ ok: true });
     editorProjectStore.clear(); editorProjectStore.open(folder, reopened);
     session = { ...session, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };

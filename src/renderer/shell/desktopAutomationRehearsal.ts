@@ -1009,7 +1009,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (proposal.accepted) {
         if (action.kind === 'occurrence-key-accept' && action.candidateTakeId !== proposal.accepted.takeId)
           return { ok: false, code: 'REVISION_CONFLICT', message: '已结算的候选编号不一致。' };
+        const currentPin = editor.current.project.editorialSequences?.find(sequence => sequence.id === proposal.input.sequenceId)
+          ?.occurrences.find(occurrence => occurrence.id === proposal.input.occurrenceId)?.takeId;
         return result({ status: 'occurrence-key-accepted', setId: set.id, ...proposal.accepted,
+          currentRevision: editor.current.revision, currentPinMatches: currentPin === proposal.accepted.takeId,
+          ...(proposal.explicitAcceptedArchiveId && { explicitArchiveId: proposal.explicitAcceptedArchiveId }),
           ...(action.kind === 'occurrence-key-accept' && proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : {}) });
       }
       if (action.expectedRevision !== editor.current.revision)
@@ -1049,13 +1053,15 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // Archival failure cannot roll back or masquerade as a failed formal edit.
       try { proposal.acceptedArchive = occurrenceArchive(set, set.id); } catch { /* caller receives archive unavailable */ }
       return result({ status: 'occurrence-key-accepted', setId: set.id, ...proposal.accepted,
+        currentRevision: revision, currentPinMatches: true,
         ...(proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : { archiveStatus: 'unavailable' }) });
     }
     if (action.kind === 'retain' && sets.get(action.setId)?.occurrenceKey) {
       const set = sets.get(action.setId)!;
       if (action.expectedRevision !== editor.current.revision || action.candidateId !== set.id)
         return { ok: false, code: 'REVISION_CONFLICT', message: '请确认当前留档范围。' };
-      const archive = occurrenceArchive(set, action.draftId ?? crypto.randomUUID());
+      const archive = occurrenceArchive(set, action.draftId ?? (set.occurrenceKey!.accepted ? set.id : crypto.randomUUID()));
+      if (set.occurrenceKey!.accepted) set.occurrenceKey!.explicitAcceptedArchiveId = archive.id;
       return result({ status: 'draft-ready', retainedDraft: archive, revision: editor.current.revision });
     }
     if (action.kind === 'release' && !action.candidateId && sets.get(action.setId)?.occurrenceKey) {

@@ -4172,7 +4172,17 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     expect(dispatches).toBe(1);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(await send({ kind: 'occurrence-key-review', setId }))
-      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId } });
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: true, archiveStatus: 'retained' } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' }))
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: false, archiveStatus: 'retained' } });
+    expect(await send({ kind: 'discard-draft', draftId: setId })).toMatchObject({ ok: true });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'unavailable' } });
+    const explicitDraftId = randomUUID();
+    expect(await send({ kind: 'retain', setId, candidateId: setId, draftId: explicitDraftId })).toMatchObject({ ok: true, data: { draftId: explicitDraftId } });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: explicitDraftId, currentPinMatches: false } });
+    expect(await send({ kind: 'retain', setId, candidateId: setId })).toMatchObject({ ok: true, data: { draftId: setId } });
+    expect(await send({ kind: 'occurrence-key-review', setId })).toMatchObject({ ok: true, data: { archiveStatus: 'retained', draftId: setId, currentPinMatches: false } });
     expect(dispatches).toBe(1);
   } finally {
     socket.destroy(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
