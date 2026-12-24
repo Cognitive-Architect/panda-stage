@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { LayerService, type Layer, type Shot } from '../../../domain';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import type { LayerProceduralController } from '../../../domain/models/layerProceduralMotion';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { useTimelineUi } from '../timeline/timelineUiStore';
@@ -50,6 +51,12 @@ function ControllerFields({ saved, shot, disabled, onSave, onToggle, onRemove }:
           <label>速度<select value={row.speed} onChange={event => setRow({ ...row, speed: event.target.value as typeof row.speed })}>
             <option value="constant">匀速</option><option value="ease-in-out">缓入缓出</option>
           </select></label>
+          {row.repeat && <>
+            <Numeric label="重复周期（帧）" value={row.repeat.periodFrames} min={2} max={240}
+              onChange={periodFrames => setRow({ ...row, repeat: { ...row.repeat!, periodFrames } })} />
+            <Numeric label="错峰（帧）" value={row.repeat.phaseFrames} min={0} max={row.repeat.periodFrames - 1}
+              onChange={phaseFrames => setRow({ ...row, repeat: { ...row.repeat!, phaseFrames } })} />
+          </>}
           {(['p0', 'p1', 'p2', 'p3'] as const).map(key => <XY key={key} label={`偏移 ${key.toUpperCase()}`} point={row.curve[key]}
             set={point => setRow({ ...row, curve: { ...row.curve, [key]: point } })} />)}
         </>}
@@ -89,6 +96,8 @@ export function LayerProceduralMotionControl({ layer, shot }: { layer: Layer; sh
   };
   const startMs = Math.min(Math.max(0, Math.round(timeMs)), shot.durationMs - 1);
   const remaining = Math.max(1, shot.durationMs - startMs);
+  const repeatStart = frameIndexForTimeMs(startMs);
+  const repeatEnd = Math.min(repeatStart + 40, frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1)));
   return <details className="animation-key-selection inspector-layer-tool">
     <summary>动作路径与接触回弹</summary>
     <small>目标是当前图层。位置在骨骼约束前处理，挤压只改最终画面，不改原关键帧。</small>
@@ -96,6 +105,10 @@ export function LayerProceduralMotionControl({ layer, shot }: { layer: Layer; sh
       {(['path', 'contact', 'squash', 'spring'] as const).map(kind =>
         <Button key={kind} type="button" variant="secondary" disabled={layer.locked || rows.length >= 12}
           onClick={() => commit([...rows, buildController(kind, startMs, startMs + Math.min(800, remaining), sourcePoint)])}>添加{labels[kind]}</Button>)}
+      <Button type="button" variant="secondary" disabled={layer.locked || layer.source.kind !== 'asset' || rows.length > 0 || repeatEnd <= repeatStart}
+        onClick={() => commit([{ ...base(frameTimeMs(repeatStart), frameTimeMs(repeatEnd)), kind: 'path', speed: 'constant',
+          curve: { p0: zero, p1: { x: 20, y: -20 }, p2: { x: -20, y: -20 }, p3: zero },
+          repeat: { periodFrames: 10, phaseFrames: 0 } }])}>添加闭合重复路径</Button>
       <Button type="button" variant="secondary" disabled={layer.locked || rows.length > 8 || remaining < 160}
         onClick={() => {
           const unit = Math.max(1, Math.min(1, remaining / 1_600) * 100);
