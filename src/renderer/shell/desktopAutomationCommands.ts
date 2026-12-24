@@ -90,7 +90,7 @@ import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
-import { applyMotionBorrow, planMotionBorrow } from '../../domain/services/MotionBorrowService';
+import { applyMotionBorrow, applyMotionBorrowReapply, planMotionBorrow, planMotionBorrowReapply } from '../../domain/services/MotionBorrowService';
 import { planCharacterAppearanceSwitch, planCharacterMotionTemplate } from '../../domain/services/CharacterMotionTemplateService';
 import { prepareDesktopLayerCopy, prepareDesktopLayerLayout } from './desktopAutomationLayerLayout';
 import { applyDesktopGraphicShape } from './desktopAutomationGraphicShape';
@@ -1468,6 +1468,27 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         const res = applyMotionBorrow(project, command);
         return { project: res.project, value: { appliedTargets: res.plan.appliedTargets, skippedTargets: res.plan.skippedTargets } };
       }, '借用位置关键帧动作');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied.value });
+    }
+    if (command.name === 'motion.borrow.reapply.plan') {
+      const plan = planMotionBorrowReapply(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: 0,
+        })
+        : undefined;
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, sourceLayerId: plan.sourceLayerId,
+        sourceKeyframeCount: plan.sourceKeyframeCount, canApply: plan.canApply,
+        appliedTargets: plan.appliedTargets, skippedTargets: plan.skippedTargets,
+        ...(previewed !== undefined ? { previewed } : {}),
+      });
+    }
+    if (command.name === 'motion.borrow.reapply.apply') {
+      const applied = editorProjectStore.editProjectWithResult(project => {
+        const res = applyMotionBorrowReapply(project, command);
+        return { project: res.project, value: { appliedTargets: res.plan.appliedTargets, skippedTargets: res.plan.skippedTargets } };
+      }, '重套已选目标弹跳动作');
       return outcome(current.revision, { command: command.name, shotId: command.shotId, ...applied.value });
     }
     if (command.name === 'motion-preset.plan') return { ok: true, data: { revision: current.revision,

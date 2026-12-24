@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { LayerMotionService, ProjectSchema } from '../../src/domain';
-import { applyMotionBorrow, planMotionBorrow } from '../../src/domain/services/MotionBorrowService';
+import {
+  applyMotionBorrow,
+  applyMotionBorrowReapply,
+  inspectBorrowedMotionManualEdits,
+  planMotionBorrow,
+  planMotionBorrowReapply,
+} from '../../src/domain/services/MotionBorrowService';
 import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
@@ -186,6 +192,140 @@ describe('one-time motion borrow for props (#2141)', () => {
       editorProjectStore.clear();
     }
   });
+
+  it('reapplies updated source bounce only to selected targets without delay stacking, preserves manual edits unless explicitly overwritten, persists provenance, and supports single undo (#2142)', () => {
+    const f = buildThreeSporesFixture();
+    const spore4Id = '20000000-0000-4000-8000-000000009005';
+    const baseWith4 = ProjectSchema.parse({
+      ...f.project,
+      shots: f.project.shots.map(s => s.id !== f.shotId ? s : {
+        ...s,
+        layers: [
+          ...s.layers,
+          {
+            id: spore4Id, name: '孢子', zIndex: 54, visible: true, locked: false,
+            x: 1100, y: 510, scaleX: 1, scaleY: 1, anchor: 'center' as const, flipX: false, opacity: 1,
+            source: { kind: 'asset' as const, assetId: f.sporeAssetB },
+          },
+        ],
+      }),
+    });
+
+    editorProjectStore.open('C:/synthetic-motion-reapply.pandastage', baseWith4);
+    try {
+      // 1. First borrow to 3 targets: spore2 (+2f), spore3 (+4f), spore4 (+2f)
+      editorProjectStore.editProject(project => applyMotionBorrow(project, {
+        shotId: f.shotId,
+        sourceLayerId: f.spore1Id,
+        targets: [
+          { layerId: f.spore2Id, directionX: -1, heightScale: 0.5, delayFrames: 2 },
+          { layerId: f.spore3Id, directionX: 1, heightScale: 1, delayFrames: 4 },
+          { layerId: spore4Id, directionX: 1, heightScale: 1, delayFrames: 2 },
+        ],
+      }).project, '首次借用弹跳');
+
+      // 2. Director manually tweaks spore2 at frame 6 (250ms)
+      const manualTimeMs = frameTimeMs(6, 24);
+      editorProjectStore.editProject(project => new LayerMotionService().applyTransform(
+        project,
+        { shotId: f.shotId, layerId: f.spore2Id, timeMs: manualTimeMs, autoKey: true },
+        { x: 520, y: 400 },
+      ), '手调第二颗孢子峰值点');
+
+      // Verify provenance persists across save/reopen and distinguishes borrowed vs manual point
+      const reopenedAfterManual = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
+      const diff2 = inspectBorrowedMotionManualEdits(reopenedAfterManual.shots[0]!.layers.find(l => l.id === f.spore2Id)!);
+      expect(diff2.hasReceipt).toBe(true);
+      expect(diff2.sourceLayerId).toBe(f.spore1Id);
+      expect(diff2.manuallyModifiedTimesMs).toEqual([manualTimeMs]);
+
+      // 3. Update source bounce height (frame 4: -100 -> -200, frame 12: -50 -> -80)
+      editorProjectStore.editProject(project => ProjectSchema.parse({
+        ...project,
+        shots: project.shots.map(s => s.id !== f.shotId ? s : {
+          ...s,
+          layers: s.layers.map(l => l.id !== f.spore1Id ? l : {
+            ...l,
+            shotMotion: {
+              tracks: l.shotMotion!.tracks.map(t => t.property !== 'transform.offsetY' ? t : {
+                ...t,
+                keys: t.keys.map(k => k.timeMs === frameTimeMs(4, 24) ? { ...k, value: -200 } : k.timeMs === frameTimeMs(12, 24) ? { ...k, value: -80 } : k),
+              }),
+            },
+          }),
+        }),
+      }), '调整源孢子弹高');
+
+      const beforeReapply = editorProjectStore.getSnapshot()!.project;
+
+      // 4. Reapply ONLY to spore3 and spore4 (spore2 untouched, bgSpore untouched, no delay stacking or duplicate keys)
+      editorProjectStore.editProject(project => applyMotionBorrowReapply(project, {
+        shotId: f.shotId,
+        sourceLayerId: f.spore1Id,
+        targets: [{ layerId: f.spore3Id }, { layerId: spore4Id }],
+      }).project, '仅重套后两颗孢子');
+
+      const afterReapply = editorProjectStore.getSnapshot()!.project;
+      const shotAfter = afterReapply.shots[0]!;
+      expect(shotAfter.layers.find(l => l.id === f.spore2Id)).toEqual(beforeReapply.shots[0]!.layers.find(l => l.id === f.spore2Id));
+      expect(shotAfter.layers.find(l => l.id === f.bgSporeId)).toEqual(beforeReapply.shots[0]!.layers.find(l => l.id === f.bgSporeId));
+      // Spore 3 still has +4f delay (NOT +8f) and updated Y peaks (-200, -80)
+      const s3Y = shotAfter.layers.find(l => l.id === f.spore3Id)!.shotMotion!.tracks.find(t => t.property === 'transform.offsetY')!.keys.filter(k => k.timeMs >= frameTimeMs(4, 24));
+      expect(s3Y.map(k => k.timeMs)).toEqual([4, 8, 12, 16, 20].map(fr => frameTimeMs(fr, 24)));
+      expect(s3Y.map(k => k.value)).toEqual([0, -200, 0, -80, 0]);
+
+      // 5. Reapply to spore2 (which has manual edit at frame 6) preserves frame 6 while updating frame 14 (-25 -> -40)
+      const preservePlan = planMotionBorrowReapply(afterReapply, {
+        shotId: f.shotId,
+        sourceLayerId: f.spore1Id,
+        targets: [{ layerId: f.spore2Id }],
+      });
+      expect(preservePlan.appliedTargets[0]!.preservedManualTimesMs).toEqual([manualTimeMs]);
+      expect(preservePlan.appliedTargets[0]!.overwrittenManualTimesMs).toEqual([]);
+      const s2PreservedY = preservePlan.candidateProject!.shots[0]!.layers.find(l => l.id === f.spore2Id)!.shotMotion!.tracks.find(t => t.property === 'transform.offsetY')!.keys;
+      expect(s2PreservedY.find(k => k.timeMs === manualTimeMs)!.value).toBe(-120); // manual y=400 vs base y=520 => offsetY=-120 preserved
+      expect(s2PreservedY.find(k => k.timeMs === frameTimeMs(14, 24))!.value).toBe(-40); // updated from -80 * 0.5
+
+      // Explicitly approving overwriteManualTimesMs replaces the manual edit too
+      const overwritePlan = planMotionBorrowReapply(afterReapply, {
+        shotId: f.shotId,
+        sourceLayerId: f.spore1Id,
+        targets: [{ layerId: f.spore2Id, overwriteManualTimesMs: [manualTimeMs] }],
+      });
+      expect(overwritePlan.appliedTargets[0]!.overwrittenManualTimesMs).toEqual([manualTimeMs]);
+      expect(overwritePlan.candidateProject!.shots[0]!.layers.find(l => l.id === f.spore2Id)!.shotMotion!.tracks.find(t => t.property === 'transform.offsetY')!.keys.find(k => k.timeMs === manualTimeMs)!.value).toBe(-100);
+
+      // Unreliable provenance (bgSpore has no receipt) is skipped cleanly
+      const unreliablePlan = planMotionBorrowReapply(afterReapply, {
+        shotId: f.shotId,
+        sourceLayerId: f.spore1Id,
+        targets: [{ layerId: f.bgSporeId }],
+      });
+      expect(unreliablePlan.canApply).toBe(false);
+      expect(unreliablePlan.skippedTargets).toEqual([expect.objectContaining({ layerId: f.bgSporeId, code: 'unreliable-provenance' })]);
+
+      // 6. Single undo restores spore3 & spore4 to pre-reapply state while keeping manual edit on spore2 and first borrow intact
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(beforeReapply.shots);
+
+      // 7. Even if source layer is deleted, existing position keys on spore2 remain editable
+      const withoutSource = ProjectSchema.parse({
+        ...afterReapply,
+        shots: afterReapply.shots.map(s => s.id !== f.shotId ? s : {
+          ...s,
+          layers: s.layers.filter(l => l.id !== f.spore1Id),
+        }),
+      });
+      const editedWithoutSource = new LayerMotionService().applyTransform(
+        withoutSource,
+        { shotId: f.shotId, layerId: f.spore2Id, timeMs: frameTimeMs(10, 24), autoKey: true },
+        { x: 500, y: 450 },
+      );
+      expect(editedWithoutSource.shots[0]!.layers.find(l => l.id === f.spore2Id)!.shotMotion!.tracks.find(t => t.property === 'transform.offsetX')!.keys.find(k => k.timeMs === frameTimeMs(10, 24))!.value).toBe(-100);
+    } finally {
+      editorProjectStore.clear();
+    }
+  });
 });
 
 it('retains the exact step endpoint and samples asynchronous eased axes (#2153 R6)', () => {
@@ -201,4 +341,40 @@ it('retains the exact step endpoint and samples asynchronous eased axes (#2153 R
   const middle = tracks.find(a => a.property === 'transform.offsetY')!.keys[1]!;
   expect(middle.value).toBeGreaterThan(-50);
   expect(middle.curveToNext?.window).toBeDefined();
+});
+
+it('protects step, curve and delayed collisions through repeated reapply (#2153 R7)', () => {
+  const f = buildThreeSporesFixture();
+  const input = { shotId: f.shotId, sourceLayerId: f.spore1Id, targets: [{ layerId: f.spore3Id }] };
+  let project = planMotionBorrow(f.project, input).candidateProject!;
+  const keys = () => project.shots[0]!.layers.find(l => l.id === f.spore3Id)!.shotMotion!.tracks.find(a => a.property === 'transform.offsetX')!.keys;
+  keys()[1]!.interpolationToNext = 'step';
+  keys()[2]!.curveToNext = { bezier: { x1: 0.1, y1: 0.2, x2: 0.5, y2: 0.8 } };
+  keys().push({ timeMs: frameTimeMs(20, 24), value: 312, interpolationToNext: 'linear' });
+  const manual = structuredClone([keys()[1]!, keys()[2]!, keys().at(-1)!]);
+  for (const delayFrames of [4, 4]) {
+    const plan = planMotionBorrowReapply(ProjectSchema.parse(project), { ...input, targets: [{ layerId: f.spore3Id, delayFrames }] });
+    expect(plan.appliedTargets[0]!.preservedManualTimesMs).toEqual(manual.map(k => k.timeMs));
+    project = plan.candidateProject!;
+    expect(keys()).toEqual(expect.arrayContaining(manual));
+  }
+});
+
+it('protects manual easing on the zero key when removing a borrow delay', () => {
+  const f = buildThreeSporesFixture();
+  const layerId = f.spore3Id;
+  const input = { shotId: f.shotId, sourceLayerId: f.spore1Id, targets: [{ layerId, delayFrames: 2 }] };
+  let project = applyMotionBorrow(f.project, input).project;
+  const first = () => project.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion!.tracks
+    .find(t => t.property === 'transform.offsetX')!.keys[0]!;
+  expect(first()).toMatchObject({ timeMs: 0, value: 0, interpolationToNext: 'step' });
+  first().interpolationToNext = 'ease-in';
+  for (const overwrite of [false, false, true]) {
+    const result = applyMotionBorrowReapply(ProjectSchema.parse(project), {
+      ...input, targets: [{ layerId, delayFrames: 0, overwriteManualTimesMs: overwrite ? [0] : [] }],
+    });
+    project = result.project;
+    expect(first().interpolationToNext).toBe(overwrite ? 'linear' : 'ease-in');
+    expect(result.plan.appliedTargets[0]!.preservedManualTimesMs).toEqual(overwrite ? [] : [0]);
+  }
 });
