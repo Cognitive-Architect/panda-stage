@@ -92,6 +92,7 @@ const MarkedGripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().m
 export const RehearsalOcclusionRuleSchema = z.strictObject({
   occluderLayerId: z.uuid(), subjectLayerId: z.uuid(), eyeRegion: EyeRegion,
   eyeRegionSpace: z.enum(['display', 'subject-head']).optional(),
+  regionKind: z.enum(['eye', 'hand']).optional(),
   ignoredFrames: z.array(Frame).max(24).optional(),
 }).refine(row => row.occluderLayerId !== row.subjectLayerId);
 export const RehearsalGripRuleSchema = z.strictObject({
@@ -114,6 +115,11 @@ export const RehearsalPerformanceReviewSchema = z.strictObject({
     firstFrame: Frame, lastFrame: Frame,
     status: z.enum(['clear', 'occluded', 'unverified']),
     evidence: z.literal('geometric-suspicion'),
+    outputScope: z.strictObject({ sequenceId: z.uuid(), occurrenceId: z.uuid(),
+      candidateId: z.uuid(), candidateVersion: Frame.positive(), takeId: z.uuid().optional(),
+      exclusiveFrames: z.array(Frame).max(24) }).optional(),
+    contourSamples: z.array(z.strictObject({ ...NativePeak.shape, region: ReviewPixelRegionSchema,
+      pngSha256: ReviewDigest, coveredPixels: Frame, exposedPixels: Frame, unknownPixels: Frame })).max(3).optional(),
     checkDigest: ReviewDigest.optional(),
     peak: NativePeak.extend({ overlapRatio: z.number().min(0).max(1), adjacentFrames: z.tuple([Frame, Frame]) }).optional(),
     /** Exact source-clock locators for retained picture inspection, not pixel conclusions. */

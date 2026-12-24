@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
 import { inspectRegionOcclusion, type NormalizedOpaqueBounds } from '../../domain/services/RegionOcclusionCheckService';
-import { frameTimeMs } from '../../domain/timeline/frame-grid';
+import { mapProjectTime } from '../../domain/selectors/projectTime';
+import { exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { inspectGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { findVisibleImageBounds } from '../../shared/visible-image-bounds';
 import type { RehearsalObservationAudit, RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
@@ -92,4 +93,56 @@ export async function readRehearsalPerformanceReview(
     }
   }
   return result;
+}
+
+/** Output-frame mapping is verified separately per frozen lane. Blended, adjacent,
+ * gap or off-grid source samples are never judged from a rounded authoring frame. */
+export async function readEditorialEyeReview(root: string, media: ExportPreparationMediaReader,
+  rules: RehearsalObservationAudit, lane: FrozenLane, frames: readonly number[],
+  sequenceId: string, occurrenceId: string, cameraMode: 'static' | 'speaker-focus',
+  sourceTake?: { id?: string }): Promise<RehearsalPerformanceReview> {
+  const input = rules.eyeOcclusion!;
+  const occurrence = lane.project.editorialSequences?.find(row => row.id === sequenceId)?.occurrences.find(row => row.id === occurrenceId);
+  const takeId = sourceTake ? sourceTake.id : occurrence?.takeId ?? lane.project.shotTakes?.find(set => set.shotId === lane.shot.id)?.activeId;
+  const result: NonNullable<RehearsalPerformanceReview['eye']> = {
+    input, firstFrame: frames[0]!, lastFrame: frames.at(-1)!, status: 'unverified', evidence: 'geometric-suspicion',
+    outputScope: { sequenceId, occurrenceId, candidateId: lane.id, candidateVersion: lane.version, exclusiveFrames: [],
+      ...(takeId && { takeId }) },
+    suspiciousRanges: [], ignoredFrames: [], checkedRanges: [], unverifiedRanges: [],
+  };
+  for (const frame of frames) {
+    const timeMs = exportFrameTimeMs(frame, lane.project.fps);
+    const mapped = mapProjectTime(lane.project, timeMs);
+    const sourceFrame = frameIndexForTimeMs(mapped.shotLocalTimeMs, lane.project.fps);
+    if (!occurrence || occurrence.exchange?.gap || mapped.occurrenceId !== occurrenceId || mapped.transition ||
+      !mapped.shot || mapped.shot.id !== lane.shot.id) {
+      result.unverifiedRanges.push({ firstFrame: frame, lastFrame: frame, reason: '此作品帧不是指定出镜的独立、原生帧。' });
+      continue;
+    }
+    result.outputScope!.exclusiveFrames.push(frame);
+    if (frameTimeMs(sourceFrame, lane.project.fps) !== mapped.shotLocalTimeMs) {
+      result.unverifiedRanges.push({ firstFrame: frame, lastFrame: frame, reason: '此作品帧不在源镜原生帧钟；只保留实际画格。' });
+      continue;
+    }
+    const read = await readRehearsalPerformanceReview(root, media, { eyeOcclusion: { ...input,
+      ignoredFrames: input.ignoredFrames?.includes(frame) ? [sourceFrame] : [] } },
+      { ...lane, shot: mapped.shot, project: { ...lane.project, shots: lane.project.shots.map(shot => shot.id === mapped.shot!.id ? mapped.shot! : shot) } },
+      sourceFrame, sourceFrame, undefined, cameraMode);
+    const eye = read.eye!;
+    if (eye.unverifiedRanges.length) result.unverifiedRanges.push({ firstFrame: frame, lastFrame: frame, reason: eye.unverifiedRanges[0]!.reason });
+    else result.checkedRanges.push({ firstFrame: frame, lastFrame: frame });
+    if (eye.ignoredFrames.length) result.ignoredFrames.push(frame);
+    if (eye.peak) {
+      result.suspiciousRanges.push({ firstFrame: frame, lastFrame: frame, peakFrame: frame, peakTimeMs: timeMs, peakOverlapRatio: eye.peak.overlapRatio });
+      if (!result.peak || eye.peak.overlapRatio > result.peak.overlapRatio) {
+        result.peak = { frame, timeMs, overlapRatio: eye.peak.overlapRatio,
+          adjacentFrames: [Math.max(frames[0]!, frame - 1), Math.min(frames.at(-1)!, frame + 1)] };
+      }
+    }
+  }
+  if (result.peak) {
+    result.peakPictureFrames = [...new Set([result.peak.frame, ...result.peak.adjacentFrames])].map(frame => ({ frame, timeMs: exportFrameTimeMs(frame, lane.project.fps) }));
+  }
+  result.status = result.suspiciousRanges.length ? 'occluded' : result.unverifiedRanges.length ? 'unverified' : 'clear';
+  return { eye: result };
 }

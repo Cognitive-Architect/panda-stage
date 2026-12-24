@@ -573,7 +573,7 @@ const ObserveRehearsalActionSchema = z.strictObject({
     [audit?.fixedSupport, audit?.loopSeam, audit?.intentionalSlide, audit?.stagedOverlap].every(rule => !rule || rule.endFrame >= rule.startFrame &&
       rule.startFrame >= startFrame && rule.endFrame <= endFrame) &&
     (audit?.notes?.every(note => note.frame >= startFrame && note.frame <= endFrame) ?? true) &&
-    (!audit?.eyeOcclusion || !projectTimeline && !editorialSequenceId &&
+    (!audit?.eyeOcclusion || !projectTimeline && (!editorialSequenceId || endFrame - startFrame < 24) &&
       (audit.eyeOcclusion.ignoredFrames?.every(frame => frame >= startFrame && frame <= endFrame) ?? true)) &&
     (!audit?.gripSlip || !projectTimeline && !editorialSequenceId &&
       audit.gripSlip.gripStartFrame >= startFrame && audit.gripSlip.releaseFrame <= endFrame + 1),
@@ -616,7 +616,9 @@ const ObserveRehearsalActionSchema = z.strictObject({
   'Project playback uses the native cut and full composed frames.')
   .refine(a => !a.continuous?.editorialSequenceId || (!a.layerIds && !a.includeTrajectory && !a.reachProbe &&
     Object.keys(a.continuous).every(key => ['editorialSequenceId', 'editorialOccurrenceId', 'editorialReview', 'startFrame', 'endFrame',
-      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'reuseOf'])].includes(key))),
+      ...(a.continuous?.editorialReview ? [] : ['priorityFrames', 'previewInitialPlayback', 'reuseOf', 'audit'])].includes(key)) &&
+    (!a.continuous.audit || Boolean(a.continuous.editorialOccurrenceId && a.continuous.audit.eyeOcclusion &&
+      Object.keys(a.continuous.audit).every(key => ['eyeOcclusion', 'pictureComparison'].includes(key))))),
   'Editorial comparison uses a bounded sequence range, not individual Shot probes or partial retries.')
   .refine(a => !a.continuous?.editorialOccurrenceId || Boolean(a.continuous.editorialSequenceId && !a.continuous.editorialReview),
   'Selecting an editorial occurrence requires a non-review editorial sequence range.')

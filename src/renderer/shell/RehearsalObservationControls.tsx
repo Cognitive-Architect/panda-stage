@@ -83,9 +83,9 @@ const PriorityPreview = z.object({
 
 function PriorityPresentation({ value, laneOrder, eyeMarker }: {
   value: z.infer<typeof PriorityPreview>; laneOrder: readonly string[];
-  eyeMarker?: { width: number; height: number; mark: (region: string) => void };
+  eyeMarker?: { width: number; height: number; mark: (region: string, kind: 'eye' | 'hand') => void };
 }) {
-  const [marker, setMarker] = useState<{ id: string; first?: { x: number; y: number } }>();
+  const [marker, setMarker] = useState<{ id: string; kind: 'eye' | 'hand'; first?: { x: number; y: number } }>();
 
   const surface = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<ReadonlySet<string>>(new Set());
@@ -163,11 +163,11 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
             const x = (event.clientX - bounds.left) / bounds.width * eyeMarker.width;
             const y = (event.clientY - bounds.top) / bounds.height * eyeMarker.height;
             if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > eyeMarker.width || y < 0 || y > eyeMarker.height) return;
-            if (!marker.first) { setMarker({ id: row.id, first: { x, y } }); return; }
+            if (!marker.first) { setMarker({ id: row.id, kind: marker.kind, first: { x, y } }); return; }
             const left = Math.round(Math.min(x, marker.first.x)), top = Math.round(Math.min(y, marker.first.y));
             const right = Math.round(Math.max(x, marker.first.x)), bottom = Math.round(Math.max(y, marker.first.y));
             if (right <= left || bottom <= top) return;
-            eyeMarker.mark([left, top, right - left, bottom - top].join(','));
+            eyeMarker.mark([left, top, right - left, bottom - top].join(','), marker.kind);
             setMarker(undefined);
           }}
           onLoad={event => {
@@ -193,9 +193,11 @@ function PriorityPresentation({ value, laneOrder, eyeMarker }: {
           }} />
           <figcaption>{row.label}</figcaption>
           {eyeMarker && loaded.has(row.id) && row.width * eyeMarker.height === row.height * eyeMarker.width &&
-            <Button variant="secondary" onClick={() => setMarker(marker?.id === row.id ? undefined : { id: row.id })}>
-              {marker?.id === row.id ? '取消标注眼框' : '在 ' + row.label + ' 图上标注眼框'}</Button>}
-          {marker?.id === row.id && <span role="status">{marker.first ? '点选另一角' : '点选眼框一角'}</span>}
+            <><Button variant="secondary" onClick={() => setMarker(marker?.id === row.id && marker.kind === 'eye' ? undefined : { id: row.id, kind: 'eye' })}>
+              {marker?.id === row.id && marker.kind === 'eye' ? '取消标注眼框' : '在 ' + row.label + ' 图上标注眼框'}</Button>
+              <Button variant="secondary" onClick={() => setMarker(marker?.id === row.id && marker.kind === 'hand' ? undefined : { id: row.id, kind: 'hand' })}>
+                {marker?.id === row.id && marker.kind === 'hand' ? '取消标注手框' : '在 ' + row.label + ' 图上标注手框'}</Button></>}
+          {marker?.id === row.id && <span role="status">{marker.first ? '点选另一角' : marker.kind === 'hand' ? '点选手框一角' : '点选眼框一角'}</span>}
         </figure>;
       })}
     </div>
@@ -235,14 +237,17 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
       const eye = report.performanceReview.eye, peak = eye.peak;
       const retained = peak && report.retainedFrames.some(range => peak.frame >= range.startFrame && peak.frame <= range.endFrame);
       return <section aria-label="眼部遮挡几何疑点">
-        <p>眼部遮挡几何疑点（非像素裁判） · {{ clear: '未见几何疑点', occluded: '发现几何疑点', unverified: '未能核对' }[eye.status]}</p>
+        <p>{eye.outputScope ? '指定出镜 · 作品帧钟 · ' : ''}{eye.input.regionKind === 'hand' ? '手部' : '眼部'}遮挡几何疑点（非像素裁判） · {{ clear: '未见几何疑点', occluded: '发现几何疑点', unverified: '未能核对' }[eye.status]}</p>
         <p>已核几何：{eye.checkedRanges.map(range => 'F' + range.firstFrame + '–F' + range.lastFrame).join('、') || '无'}。</p>
         {eye.input.ignoredFrames?.length ? <p>声明故意遮眼 F{eye.input.ignoredFrames.join('、F')}；实际几何相叠但略过提示 F{eye.ignoredFrames.join('、F') || '无'}。</p> : null}
         {eye.unverifiedRanges.map(range => <p key={range.firstFrame}>未查 F{range.firstFrame}–F{range.lastFrame}：{range.reason}</p>)}
         {peak && <p>峰帧 F{peak.frame} · {(peak.overlapRatio * 100).toFixed(1)}% 几何眼框相叠
           {jump && retained && <Button variant="secondary" onClick={() => jump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>定位遮挡峰帧</Button>}{eyeReferenceJump && <Button variant="secondary" onClick={() => eyeReferenceJump({ timeMs: peak.timeMs, layerIds: [eye.input.occluderLayerId, eye.input.subjectLayerId] })}>回原版同帧</Button>}{!retained && ' · 对应成像缺失'}</p>}
+        {!eye.contourSamples?.length && <p>真实轮廓未知；原生像素下的普通刚性图像才可自动核对。</p>}
+        {eye.contourSamples?.map(sample => <p key={sample.frame}>F{sample.frame} · 实际成像与刚性素材透明轮廓核对：
+          遮盖 {sample.coveredPixels} 像素，露出 {sample.exposedPixels} 像素，未知 {sample.unknownPixels} 像素。</p>)}
         {eye.peakPictureFrames?.length ? <div>
-          <p>峰帧与邻帧留档（像素是否挡眼仍未知，请对照实际画格）</p>
+          <p>峰帧与邻帧留档（{eye.contourSamples?.length ? '未核部分仍未知，请对照实际画格' : '像素是否挡眼仍未知，请对照实际画格'}）</p>
           {eye.peakPictureFrames.map(frame => {
             const available = report.retainedFrames.some(range => frame.frame >= range.startFrame && frame.frame <= range.endFrame);
             return <p key={frame.frame}>F{frame.frame} · {available ? '已留档' : '缺帧'}
@@ -446,10 +451,10 @@ export function RehearsalObservationControls({
     !Number.isSafeInteger(firstInSequence) || !Number.isSafeInteger(lastInSequence) ||
     firstInSequence < 0 || lastInSequence < firstInSequence || lastInSequence >= editorial.frameCount || lastInSequence - firstInSequence >= MAX_PROJECT_REHEARSAL_FRAMES;
   const [choice, setChoice] = useState<ReadonlySet<string> | null>(null);
-  const [format, setFormat] = useState<'default' | '720p'>('default');
+  const [format, setFormat] = useState<'default' | '720p' | 'native'>('default');
   const [cropWidth, setCropWidth] = useState<number>();
   const [cropHeight, setCropHeight] = useState<number>();
-  const output = format === '720p' ? { width: 1280, height: 720 } : defaultOutput;
+  const output = format === '720p' ? { width: 1280, height: 720 } : format === 'native' && stageSize ? stageSize : defaultOutput;
   const followWidth = cropWidth ?? Math.max(2, Math.round(output.width * .38));
   const followHeight = cropHeight ?? Math.max(2, Math.round(output.height * .42));
   const followInvalid = Boolean(followTargets?.length && (!Number.isInteger(followWidth) || followWidth < 2 || followWidth > output.width ||
@@ -529,17 +534,19 @@ export function RehearsalObservationControls({
     (!!noteCandidate && !chosen.some(candidate => candidate.id === noteCandidate)));
   const support = followTargets?.find(target => target.boneId && target.layerId + ':' + target.boneId === supportKey);
   const sound = soundChecks?.find(item => item.cueId + ':' + item.clipId === soundKey);
-  const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => row.id)]);
+  const overlapScope = JSON.stringify([scope, shotId, first, last, output.width, output.height, chosen.map(row => [row.id, row.version]), targetScope, targetFrame]);
   const perf = performanceDraft.scope === overlapScope ? performanceDraft : { scope: overlapScope, eyeLayer: '', subject: '', region: '', ignored: '',
     handLayer: '', handPart: '', handPoint: '', propLayer: '', propPart: '', propPoint: '', gripStart: '', release: '', occluded: '', intentional: '' };
   const setPerf = (key: keyof typeof perf, value: string) => setPerformanceDraft({ ...perf, [key]: value });
+  const [regionKindDraft, setRegionKindDraft] = useState<{ scope: string; kind: 'eye' | 'hand' }>();
+  const regionKind = regionKindDraft?.scope === overlapScope ? regionKindDraft.kind : undefined;
   const optionalNumbers = (value: string) => value.trim() ? numbers(value) : [];
   const regionParts = optionalNumbers(perf.region), hand = optionalNumbers(perf.handPoint), prop = optionalNumbers(perf.propPoint);
   const wantsEye = Boolean(perf.eyeLayer || perf.subject || perf.region || perf.ignored);
   const wantsGrip = Boolean(perf.handLayer || perf.handPart || perf.handPoint || perf.propLayer || perf.propPart || perf.propPoint ||
     perf.gripStart || perf.release || perf.occluded || perf.intentional);
   const eyeRule = RehearsalOcclusionRuleSchema.safeParse({ occluderLayerId: perf.eyeLayer, subjectLayerId: perf.subject,
-    eyeRegion: { x: regionParts[0], y: regionParts[1], width: regionParts[2], height: regionParts[3] }, eyeRegionSpace: 'display', ignoredFrames: optionalNumbers(perf.ignored) });
+    eyeRegion: { x: regionParts[0], y: regionParts[1], width: regionParts[2], height: regionParts[3] }, eyeRegionSpace: 'display', ...(regionKind && { regionKind }), ignoredFrames: optionalNumbers(perf.ignored) });
   const gripRule = RehearsalGripRuleSchema.safeParse({ referenceId: setId,
     handPoint: { layerId: perf.handLayer, partId: perf.handPart, x: hand[0], y: hand[1] },
     propPoint: { layerId: perf.propLayer, partId: perf.propPart, x: prop[0], y: prop[1] },
@@ -1158,9 +1165,11 @@ export function RehearsalObservationControls({
     <details><summary>观察画面设置</summary>
       <div className="rehearsal-continuous-controls">
         <label>原景分辨率 <select value={format} disabled={busy}
-          onChange={event => setFormat(z.enum(['default', '720p']).parse(event.currentTarget.value))}>
+          onChange={event => setFormat(z.enum(['default', '720p', 'native']).parse(event.currentTarget.value))}>
           <option value="default">{defaultOutput.width}×{defaultOutput.height}（默认）</option>
           <option value="720p">1280×720</option>
+          {stageSize && (defaultOutput.width !== stageSize.width || defaultOutput.height !== stageSize.height) &&
+            <option value="native">{stageSize.width}×{stageSize.height}（原生像素）</option>}
         </select></label>
         {!!followTargets?.length && <>
           <label>跟拍框宽 <input type="number" min={2} max={output.width} disabled={busy}
@@ -1238,8 +1247,9 @@ export function RehearsalObservationControls({
     {!expired && priorityError?.binding === priorityContextBinding && <span role="alert">{priorityError.message}</span>}
     {shownPreview && acceptedAction && <PriorityPresentation key={priorityBinding} value={shownPreview} laneOrder={acceptedAction.candidateIds}
       eyeMarker={stageSize && acceptedAction.shotId === shotId && scopeApplicable && !!auditLayers?.length && !busy && !acceptedAction.region &&
-        !acceptedAction.continuous?.follow && !acceptedAction.continuous?.projectTimeline && !acceptedAction.continuous?.editorialSequenceId &&
-        acceptedAction.output?.fit !== 'crop' ? { ...stageSize, mark: region => setPerf('region', region) } : undefined} />}
+        !acceptedAction.continuous?.follow && !acceptedAction.continuous?.projectTimeline &&
+        (!acceptedAction.continuous?.editorialSequenceId || acceptedAction.continuous.editorialOccurrenceId === manualOccurrence?.id && priorityFrame === targetFrame) &&
+        acceptedAction.output?.fit !== 'crop' ? { ...stageSize, mark: (region, kind) => { setPerf('region', region); setRegionKindDraft({ scope: overlapScope, kind }); } } : undefined} />}
     <details><summary>审片疑点</summary>
       {!!followTargets?.some(target => target.boneId) && <label>本段审查骨点
         <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>
@@ -1272,6 +1282,23 @@ export function RehearsalObservationControls({
           ['occluded', '已知遮挡帧（逗号分隔）', ''], ['intentional', '故意偏移帧（保留测量）', '']] as const).map(([key, label, placeholder]) =>
           <label key={key}>{label}<input value={perf[key]} placeholder={placeholder} maxLength={200} disabled={busy}
             onChange={event => setPerf(key, event.currentTarget.value)} /></label>)}
+        {manualOccurrence && editorial && <Button variant="secondary" disabled={busy || !targetValid || !eyeRule.success || !chosen.length ||
+          !stageSize || output.width * stageSize.height !== output.height * stageSize.width || output.fit === 'crop'}
+          onClick={() => {
+            if (!stageSize || !eyeRule.success || !targetValid) return;
+            const eye = eyeRule.data.eyeRegion;
+            const x = Math.floor(eye.x * output.width / stageSize.width), y = Math.floor(eye.y * output.height / stageSize.height);
+            const width = Math.ceil((eye.x + eye.width) * output.width / stageSize.width) - x;
+            const height = Math.ceil((eye.y + eye.height) * output.height / stageSize.height) - y;
+            const roi = { x, y, width, height };
+            if (!observationRegionFits(roi, output.width, output.height)) return;
+            const startFrame = Math.max(manualOccurrence.first, targetFrame - 1), endFrame = Math.min(manualOccurrence.last, targetFrame + 1);
+            void perform({ kind: 'observe', setId, shotId, jobId: crypto.randomUUID(), expectedRevision: revision,
+              candidateIds: selectedCandidates, output, continuous: { editorialSequenceId: editorial.id,
+                editorialOccurrenceId: manualOccurrence.id, startFrame, endFrame, priorityFrames: [targetFrame],
+                audit: { eyeOcclusion: { ...eyeRule.data, ignoredFrames: [] },
+                  pictureComparison: { referenceId: setId, candidateId: chosen[0]!.id, region: roi } } } });
+          }}>查所选出镜眼框与真实画格</Button>}
         {performanceInvalid && <p role="alert">请选择有效的图层、框或握点及窗口；握持比较至少需一个候选。</p>}
       </details>}
       {!!soundChecks?.length && <label>接触声 <select value={sound ? soundKey : ''} disabled={busy}
@@ -1419,12 +1446,12 @@ export function RehearsalObservationControls({
         {!running && row.audit && <AuditReadout report={row.audit}
           selectEyePicture={scopeApplicable && !expired && jobId ? frame => setPrioritySelection({ jobId, frame, audit: true }) : undefined}
           eyePictureAvailable={frame => receipt.candidates.some(candidate => candidate.audit?.retainedFrames.some(range => frame >= range.startFrame && frame <= range.endFrame))}
-          jump={jumpToAudit ? finding =>
+          jump={jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
           jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.id, row.version) : undefined}
-          referenceJump={row.audit.pictureEvidence && jumpToAudit ? finding =>
+          referenceJump={row.audit.pictureEvidence && jumpToAudit && !row.audit.performanceReview?.eye?.outputScope ? finding =>
             jumpToAudit(row.audit!.shotId, finding, receipt.revision, row.audit!.pictureEvidence!.referenceId,
               receipt.candidates.find(candidate => candidate.id === row.audit!.pictureEvidence!.referenceId)?.version) : undefined}
-          eyeReferenceJump={row.id !== setId && row.audit.performanceReview?.eye?.peak && jumpToAudit &&
+          eyeReferenceJump={row.id !== setId && row.audit.performanceReview?.eye?.peak && !row.audit.performanceReview.eye.outputScope && jumpToAudit &&
             receipt.candidates.find(candidate => candidate.id === setId)?.audit?.retainedFrames.some(range =>
               row.audit!.performanceReview!.eye!.peak!.frame >= range.startFrame && row.audit!.performanceReview!.eye!.peak!.frame <= range.endFrame) ? finding =>
               jumpToAudit(row.audit!.shotId, finding, receipt.revision, setId, receipt.candidates.find(candidate => candidate.id === setId)?.version) : undefined}

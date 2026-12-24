@@ -1,5 +1,6 @@
 import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
-import { readRehearsalPerformanceReview } from './desktop-automation-performance-review';
+import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
+import { readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { batchObservationStatusView } from './desktop-automation-observation-receipts';
@@ -1008,9 +1009,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const continuous = batch.continuousRows?.get(id);
     if (!batch.audit || !batch.continuousFrames || continuous?.finalShotFrame === undefined) return;
     const samples: AuditSample[] = [...available].map(([frameIndex, { frame }]) => ({
-      frameIndex, shotTimeMs: frame.shotTimeMs, anomalies: frame.anomalies,
-      layerIds: frame.state.layers.map(layer => layer.layerId),
-      truncated: frame.state.truncated || frame.anomalies.length >= 24,
+      frameIndex, shotTimeMs: frame.editorial?.timeMs ?? frame.shotTimeMs, anomalies: batch.editorialSequenceId ? [] : frame.anomalies,
+      layerIds: batch.editorialSequenceId ? [] : frame.state.layers.map(layer => layer.layerId),
+      truncated: !!batch.editorialSequenceId || frame.state.truncated || frame.anomalies.length >= 24,
       support: frame.auditSupportPoint, loopPoint: frame.auditLoopPoint,
     }));
     const report = rehearsalAuditReport({
@@ -1021,7 +1022,11 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const lane = batch.assessment.find(row => row.id === id)!;
     const comparison = batch.audit.rules.pictureComparison;
     const reference = comparison?.candidateId === id && batch.assessment.find(row => row.id === comparison.referenceId);
-    return { ...report, ...(continuous.performanceReview && { performanceReview: continuous.performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
+    const performance = continuous.performanceReview;
+    const eye = performance?.eye;
+    const performanceReview = eye?.contourSamples ? { ...performance, eye: { ...eye,
+      contourSamples: eye.contourSamples.filter(sample => available.has(sample.frame)) } } : performance;
+    return { ...report, ...(performanceReview && { performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
       ...note, evidence: {
         candidateVersion: lane.version,
         picture: available.has(note.frame) ? 'retained-not-inspected' as const : 'missing' as const,
@@ -2595,7 +2600,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               if (!priorityOnly && batch.audit) {
                 let finalFrame = Math.max(0, Math.ceil(target.durationMs * preview.fps / 1000) - 1);
                 if (finalFrame > 0 && frameTimeMs(finalFrame, preview.fps) >= target.durationMs) finalFrame--;
-                continuous.finalShotFrame = finalFrame;
+                continuous.finalShotFrame = editorial ? batch.continuousFrames!.at(-1)! : finalFrame;
                 continuous.noteSources = new Set(batch.audit.rules.notes?.flatMap(note => {
                   const time = frameTimeMs(note.frame, preview.fps);
                   return note.candidateId === variant.id && note.source && matchesAuditNoteSource(target, time, note.source, note.layerId)
@@ -2613,7 +2618,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                       reference = { id: referenceRow.id, version: referenceRow.version, project: prepared.preview, shot: prepared.target };
                     } catch { /* Failed projection must not block observation. */ }
                   }
-                  continuous.performanceReview = await readRehearsalPerformanceReview(projectRoot, batch.frozenMedia, batch.audit.rules,
+                  continuous.performanceReview = editorial && editorialSequenceId && editorialOccurrenceId
+                    ? await readEditorialEyeReview(projectRoot, batch.frozenMedia, batch.audit.rules,
+                      { id: row.id, version: row.version, project: preview, shot: target }, batch.continuousFrames!, editorialSequenceId, editorialOccurrenceId, action.cameraMode ?? 'static', {
+                        id: frozenBaseline.project.editorialSequences?.find(sequence => sequence.id === editorialSequenceId)?.occurrences
+                          .find(occurrence => occurrence.id === editorialOccurrenceId)?.takeId ??
+                          frozenBaseline.project.shotTakes?.find(set => set.shotId === action.shotId)?.activeId,
+                      })
+                    : await readRehearsalPerformanceReview(projectRoot, batch.frozenMedia, batch.audit.rules,
                     { id: row.id, version: row.version, project: preview, shot: target },
                     batch.continuousFrames![0]!, batch.continuousFrames!.at(-1)!, reference, action.cameraMode ?? 'static');
                 }
@@ -2804,12 +2816,48 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             const b = retainedContinuousFrames(batch, picture.candidateId);
             batch.picturePairs = await captureRehearsalPixelPairs(picture, renderSettings, frameIndexes, async frame => {
               const left = a.get(frame), right = b.get(frame);
-              const expectedTime = frameTimeMs(frame, batch.fps!);
-              if (!left || !right || left.frame.shotTimeMs !== expectedTime || right.frame.shotTimeMs !== expectedTime) return;
+              const expectedTime = sampleTime(frame, batch.fps!);
+              if (!left || !right) return;
+              if (editorialOccurrenceId) {
+                const l = left.frame.editorial, r = right.frame.editorial;
+                if (l?.occurrenceId !== editorialOccurrenceId || r?.occurrenceId !== editorialOccurrenceId ||
+                    l.timeMs !== expectedTime || r.timeMs !== expectedTime) return;
+                const checked = (id: string) => batch.continuousRows?.get(id)?.performanceReview?.eye?.outputScope?.exclusiveFrames.includes(frame);
+                if (!checked(picture.referenceId) || !checked(picture.candidateId)) return;
+              } else if (left.frame.shotTimeMs !== expectedTime || right.frame.shotTimeMs !== expectedTime) return;
               const first = await readCapturedFrame(left.job, left.frame.path, batch);
               const second = await readCapturedFrame(right.job, right.frame.path, batch);
               if (first && second) return { frame, timeMs: expectedTime, a: first, b: second };
             }, () => batch.cancelling);
+          }
+          const contourRule = batch.audit?.rules.eyeOcclusion;
+          if (contourRule && !action.region && !action.layerIds && !action.continuous?.follow && frameIndexes) {
+            for (const variant of variants) {
+              try {
+                const row = batch.continuousRows.get(variant.id), eye = row?.performanceReview?.eye;
+                if (!eye) continue;
+                const { preview, target, editorial } = prepareVariant(variant);
+                if (renderSettings.width !== preview.width || renderSettings.height !== preview.height) continue;
+                const selected = eye.peakPictureFrames?.map(item => item.frame) ?? batch.priorityFrames ?? frameIndexes.slice(0, 1);
+                const samples: NonNullable<typeof eye.contourSamples> = [];
+                const retained = retainedContinuousFrames(batch, variant.id);
+                for (const frame of selected.slice(0, 3)) {
+                  const capture = retained.get(frame);
+                  if (!capture || batch.cancelling) continue;
+                  const timeMs = sampleTime(frame, preview.fps);
+                  const mapped = editorial && mapProjectTime(editorial.audition, timeMs);
+                  if (mapped && (!eye.outputScope?.exclusiveFrames.includes(frame) || mapped.transition ||
+                    mapped.occurrenceId !== editorialOccurrenceId || !mapped.shot ||
+                    capture.frame.editorial?.occurrenceId !== mapped.occurrenceId || capture.frame.editorial.timeMs !== timeMs)) continue;
+                  const bytes = await readCapturedFrame(capture.job, capture.frame.path, batch);
+                  if (!bytes || retainedContinuousFrames(batch, variant.id, frame).get(frame)?.frame !== capture.frame) continue;
+                  const result = await readRigidOcclusionContour(projectRoot, batch.frozenMedia, preview,
+                    mapped?.shot ?? target, mapped?.shotLocalTimeMs ?? timeMs, frame, contourRule, bytes, action.cameraMode ?? 'static');
+                  if (result) samples.push({ ...result, timeMs });
+                }
+                if (samples.length && !batch.cancelling && !invalidateStaleContinuous(batch)) eye.contourSamples = samples;
+              } catch { /* Actual retained images remain available even if contour cannot be verified. */ }
+            }
           }
           const owner = [...batch.continuousRows.values()].flatMap(row => row.jobs).find(job => job.owned && job.status === 'completed');
           const owned = owner?.owned;
@@ -3257,7 +3305,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const { jobId, session, expectedRevision, shotId, focusFrames = [] } = command;
       const budget = command.budget ?? { level: 'balanced' as const };
       const batch = accessibleBatch(jobId);
-      if (!batch?.continuousFrames?.length || batch.editorialSequenceId || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
+      if (!batch?.continuousFrames?.length || (batch.editorialSequenceId && !batch.audit?.rules.eyeOcclusion) || batch.projectTimeline || !matchesObservationScope(batch, root, session, expectedRevision) ||
           batch.scope.shotId !== shotId) {
         return fail('NOT_FOUND', '此排练观察已不属于当前镜头或工程版本。');
       }

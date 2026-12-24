@@ -1431,9 +1431,17 @@ it('submits explicitly selected eye and grip audit scope and returns exact retai
     await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 60 })));
     expect(labelControl<HTMLInputElement>('眼框舞台', 'input').value).toBe('20,40,60,80');
     expect(submit).toHaveBeenCalledTimes(1);
+    await press('在 原版 图上标注手框');
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 10, clientY: 20 })));
+    await act(async () => image.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 40, clientY: 60 })));
+    expect(labelControl<HTMLInputElement>('眼框舞台', 'input').value).toBe('20,40,60,80');
     await press('返回优先画格');
     expect(host.querySelector('img')).toBeNull();
     expect([...host.querySelectorAll('button')].some(row => row.textContent === '返回优先画格')).toBe(false);
+    await press('取帧并查疑点');
+    expect(submit.mock.calls.at(-1)?.[0]).toMatchObject({ continuous: { audit: {
+      eyeOcclusion: { regionKind: 'hand', eyeRegion: { x: 20, y: 40, width: 60, height: 80 } },
+    } } });
     await press('查看前镜原版');
     expect(submit.mock.calls.at(-1)?.[0]).toMatchObject({ kind: 'observe', shotId: adjacentId });
     expect(host.querySelector('img')).toBeNull();

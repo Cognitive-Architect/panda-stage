@@ -386,6 +386,27 @@ it('compares a cropped, retimed, repeated two-Shot cut with the frozen editorial
     expect((await ff.probeAudioFile(startAudio)).durationSeconds).toBeCloseTo(0.5, 2);
     expect(editorProjectStore.getSnapshot()).toBe(before);
 
+    // The eye audit only binds the selected occurrence; the source layer is
+    // unavailable in this tiny one-layer fixture, but actual composed ROI pairs
+    // still establish pixel differences without claiming occlusion.
+    const eyeAudit = { ...request, jobId: randomUUID(), continuous: {
+      editorialSequenceId: sequenceId, editorialOccurrenceId: appearances[1], startFrame: 2, endFrame: 5,
+      audit: { eyeOcclusion: { occluderLayerId: layer.id, subjectLayerId: IDS.layerChar,
+        eyeRegion: { x: 0, y: 0, width: 10, height: 10 } },
+        pictureComparison: { referenceId: full.setId, candidateId: full.candidates[0].id,
+          region: { x: 0, y: 0, width: 1, height: 1 } } },
+    } };
+    expect((await run('rehearsal', { session, action: eyeAudit })).ok).toBe(true);
+    await observation.whenSettled(eyeAudit.jobId);
+    const audited = (await run('job.status', { jobId: eyeAudit.jobId })).data;
+    expect(audited.candidates[1].audit.performanceReview.eye).toMatchObject({
+      outputScope: { sequenceId, occurrenceId: appearances[1], candidateId: full.candidates[0].id, exclusiveFrames: [3, 4, 5] },
+      status: 'unverified', evidence: 'geometric-suspicion',
+    });
+    expect(audited.candidates[1].audit.pictureEvidence).toMatchObject({
+      compared: [{ startFrame: 3, endFrame: 5 }], unexamined: [{ startFrame: 2, endFrame: 2 }],
+      changes: [3, 4, 5].map(frame => expect.objectContaining({ frame, changedPixels: 1 })),
+    });
     // A new job must not audition a same-name replacement. Frozen results
     // already materialized by the previous job remain valid and separate.
     const replaced = Buffer.from(wave);
