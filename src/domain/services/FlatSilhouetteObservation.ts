@@ -1,13 +1,18 @@
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { resolveLayerVisualParts } from '../selectors/visualParts';
+import type { LayerVisualPart } from '../selectors/visualParts';
 import type { Project, Shot } from '../models';
 import { resolveShotCoverageMasks } from '../coverage-mask';
 import type { ObservationSilhouetteProbe } from '../../shared/desktop-frame-observation';
 
 const allowedTimelineEvents = new Set(['move', 'scale', 'shake', 'flip', 'opacity']);
-const lane = (role: 'tip' | 'torso' | 'front' | 'clipped-tip', layers: Iterable<string>) =>
-  ({ role, layers: new Set(layers) });
+const lane = (role: 'tip' | 'torso' | 'front' | 'clipped-tip', layers: Iterable<string>, parts?: ReadonlySet<string>) =>
+  ({ role, layers: new Set(layers), parts });
 /** Native pixel contours ignore author clips; the visibility pass preserves the
  * exact formal footprint masks of the relevant PNGs and source-over foreground. */
-export function planFlatSilhouette(project: Project, shot: Shot, { tipLayerId, torsoLayerId }: ObservationSilhouetteProbe) {
+export function planFlatSilhouette(project: Project, shot: Shot, probe: ObservationSilhouetteProbe, times: readonly number[] = []) {
+  const { tipLayerId, torsoLayerId } = probe;
+  if (probe.tipPartId && probe.torsoPartIds) return planPartSilhouette(project, shot, probe.tipLayerId, probe.tipPartId, probe.torsoPartIds, times);
   const tip = shot.layers.find(layer => layer.id === tipLayerId);
   const torso = shot.layers.find(layer => layer.id === torsoLayerId);
   const background = shot.layers.find(layer => layer.id === shot.backgroundLayerId);
@@ -37,17 +42,73 @@ export function planFlatSilhouette(project: Project, shot: Shot, { tipLayerId, t
   return {
     // A truly empty foreground has exactly zero attenuation; do not queue an
     // empty Stage projection (the formal renderer needs a loaded layer).
-    hasFront: front.size > 0, hasTipMask: tipMaskId !== undefined,
+    hasFront: front.size > 0, hasTipMask: tipMaskId !== undefined, verifiedPartTimes: undefined as ReadonlySet<number> | undefined,
     lanes: [lane('tip', [tip.id]), lane('torso', [torso.id]),
       ...(front.size ? [lane('front', front)] : []),
       ...(tipMaskId ? [lane('clipped-tip', [tip.id, tipMaskId])] : [])],
   };
 }
 
-export function flatSilhouetteProjection(project: Project, shotId: string, included: ReadonlySet<string>): Project {
+export function flatSilhouetteProjection(project: Project, shotId: string, included: ReadonlySet<string>, parts?: ReadonlySet<string>): Project {
   return { ...project, shots: project.shots.map(shot => shot.id !== shotId ? shot : {
     ...shot, backgroundLayerId: null, dialogues: shot.dialogues.map(line => ({ ...line, subtitleHidden: true })),
-    layers: shot.layers.map(layer => included.has(layer.id) ? layer
+    layers: shot.layers.map(layer => included.has(layer.id) ? (() => {
+      if (!parts || layer.source.kind !== 'character') return layer;
+      const characterId = layer.source.characterId;
+      const character = project.characters.find(row => row.id === characterId);
+      if (character?.mode !== 'adaptive-parts') return layer;
+      return { ...layer, characterPartOverrides: { ...layer.characterPartOverrides,
+        ...Object.fromEntries(character.parts.filter(part => !parts.has(part.partId)).map(part =>
+          [part.partId, { ...layer.characterPartOverrides?.[part.partId], visible: false }])) } };
+    })()
       : { ...layer, visible: false, maskTargets: undefined }),
   }) };
+}
+
+// Narrow native Part isolation: retain the Character definition, source pivot,
+// animation and Bone graph; prove evaluated selected visuals identical to the
+// original at each requested time before accepting pixels from a private lane.
+// No front/occlusion inference is made within this single Character.
+function planPartSilhouette(project: Project, shot: Shot, layerId: string, tipId: string, torsoIds: readonly string[], times: readonly number[]) {
+  const layer = shot.layers.find(row => row.id === layerId);
+  if (layer?.source.kind !== 'character' || layerId === shot.backgroundLayerId ||
+      shot.camera || shot.sharedSceneLink || shot.layers.some(row => row.maskTargets?.length || row.adjustment) ||
+      layer.visualEffects || layer.effectStack?.length || layer.depth || layer.depthKeys?.length ||
+      layer.parentLayerId || layer.parentAttachment || layer.parentKeys?.length || layer.parentSpaceOffset ||
+      layer.cameraSpace === 'screen' || layer.pinWarp || layer.particleEmitter) return;
+  const characterId = layer.source.characterId;
+  const character = project.characters.find(row => row.id === characterId);
+  if (character?.mode !== 'adaptive-parts' || ![tipId, ...torsoIds].every(id => character.parts.some(part => part.partId === id))) return;
+  const lanes = [lane('tip', [layerId], new Set([tipId])), lane('torso', [layerId], new Set(torsoIds))];
+  const projected = lanes.map(row => flatSilhouetteProjection(project, shot.id, row.layers, row.parts));
+  const draw = (model: Project, time: number, isolated = false) => {
+    const target = model.shots.find(row => row.id === shot.id)!;
+    const evaluation = evaluateShotAtTime(target, time, model);
+    if (isolated && evaluation.layers.some(row => row.id !== layerId && !row.control && row.visible && row.opacity > 0)) return;
+    const owner = evaluation.layers.find(row => row.id === layerId);
+    if (!owner?.visible || owner.opacity <= 0 || owner.parentSpaceUnavailable) return;
+    const visual = resolveLayerVisualParts(model, target, owner, time);
+    return { owner: visual.ownerTransform, alpha: owner.opacity,
+      parts: visual.parts.filter(part => part.visible !== false && (part.opacity ?? 1) > 0) };
+  };
+  const idOf = (part: LayerVisualPart) => part.source.kind === 'adaptive-part' ? part.source.characterPartId : undefined;
+  const png = new Set(project.assets.filter(asset => asset.kind === 'image' && asset.mimeType === 'image/png').map(asset => asset.id));
+  const verifiedPartTimes = new Set(times.filter(time => {
+    try {
+      const original = draw(project, time);
+      if (!original) return false;
+      return lanes.every((row, index) => {
+        const wanted = row.parts!;
+        const expected = original.parts.filter(part => wanted.has(idOf(part) ?? ''));
+        if (expected.length !== wanted.size || new Set(expected.map(idOf)).size !== wanted.size ||
+            expected.some(part => !part.assetId || !png.has(part.assetId) || part.flaGraphic || part.vectorSkin?.fallback ||
+              part.bitmapSkinStatus?.fallback || part.nestedGroup || part.particleBatch ||
+              (part.compositionClips?.length ?? 0) > 0)) return false;
+        const isolated = draw(projected[index]!, time, true);
+        return !!isolated && JSON.stringify(isolated) === JSON.stringify({ owner: original.owner, alpha: original.alpha, parts: expected });
+      });
+    } catch { return false; }
+  }));
+  if (!verifiedPartTimes.size) return;
+  return { hasFront: false, hasTipMask: false, lanes, verifiedPartTimes };
 }

@@ -37,6 +37,7 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     let snapshot = { project, revision: 2, dirty: false, openInstanceId: 1 };
     let loaded: ExportLoadFormalRequest | undefined;
     const observedLayers: string[][] = [];
+    const parts = [randomUUID(), randomUUID()];
     let resume!: () => void;
     const held = new Promise<void>(resolve => { resume = resolve; });
     const renderer: FrameRenderer = {
@@ -53,7 +54,9 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
         observedLayers.push(layerIds);
         if (observedLayers.length === 1) await held;
         const data = new Uint8Array(captured.width * captured.height * 4);
-        const x = layerIds.includes(torso.id) ? 0 : (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
+        const actor = captured.shots[0]!.layers.find(layer => layer.source.kind === 'character');
+        const x = layerIds.includes(torso.id) || actor?.characterPartOverrides?.[parts[1]!]?.visible === false ? 0 :
+          (request.shotLocalTimeMs ?? 0) < 1 ? 1 : 2;
         if (layerIds.length && !layerIds.includes(matte.id) &&
             (!layerIds.includes(tip.id) || request.shotLocalTimeMs !== 83)) data[4 * x + 3] = 255;
         return { ...request, width: captured.width, height: captured.height,
@@ -151,6 +154,24 @@ it('admits flat silhouette evidence on the formal frozen capture queue and never
     expect(observations.inspect({ name: 'job.status', jobId: openId })).toMatchObject({ ok: true, data: {
       status: 'completed', foregroundBasis: 'no-drawable-layer',
       frameSamples: [{ status: 'measured', visibleAlphaFraction: 1 }],
+    } });
+    const actor = base.shots[0]!.layers[2]!;
+    const rigProject = ProjectSchema.parse({ ...project, voiceProfiles: base.voiceProfiles, characters: [{
+      id: IDS.character, mode: 'adaptive-parts', name: 'Parts', defaultVoiceProfileId: IDS.voiceProfile,
+      defaultScale: 1, defaultFlipX: false,
+      parts: parts.map((partId, index) => ({ partId, source: { kind: 'source-instance', sourceId: partId, sourcePoseFrame: 0, effectiveFrame: 0 },
+        assetId: project.assets[0]!.id, imageMapping: { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 },
+        restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index, ty: 0 },
+        staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
+    }], shots: [{ ...project.shots[0], layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }], timelineEvents: [] }] });
+    snapshot = { ...snapshot, project: rigProject, revision: 7 };
+    const rigId = randomUUID();
+    const rigProbe = { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: parts[1]!, torsoPartIds: [parts[0]!], includeProtrusion: true as const };
+    expect(observations.request({ ...cmd, jobId: rigId, expectedRevision: 7, silhouetteProbe: rigProbe }, root)).toMatchObject({ ok: true });
+    await observations.whenSettled(rigId);
+    expect(observations.inspect({ name: 'job.status', jobId: rigId })).toMatchObject({ ok: true, data: {
+      status: 'completed', measuredSamples: 2, contourScope: 'isolated-native-character-parts-in-stage-grid', visibilityBasis: 'unknown',
+      frameSamples: [{ protrusionPx: 1, visibleAlphaFraction: null }, { protrusionPx: 2, visibleAlphaFraction: null }],
     } });
     observations.cancelActiveCapture();
   } finally {

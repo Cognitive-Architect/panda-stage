@@ -43,8 +43,13 @@ export const ObservationReachProbeSchema = z.strictObject({
 });
 export type ObservationReachProbe = z.infer<typeof ObservationReachProbeSchema>;
 
-export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid(), includeProtrusion: z.literal(true).optional() })
-  .refine(({ tipLayerId, torsoLayerId }) => tipLayerId !== torsoLayerId, 'Choose distinct ordinary image layers.');
+export const ObservationSilhouetteProbeSchema = z.strictObject({ tipLayerId: z.uuid(), torsoLayerId: z.uuid(), includeProtrusion: z.literal(true).optional(),
+  tipPartId: z.string().min(1).max(160).optional(), torsoPartIds: z.array(z.string().min(1).max(160)).min(1).max(32).optional() })
+  .refine(probe => probe.tipPartId || probe.torsoPartIds
+    ? probe.tipLayerId === probe.torsoLayerId && !!probe.tipPartId && !!probe.torsoPartIds &&
+      !probe.torsoPartIds.includes(probe.tipPartId) && new Set(probe.torsoPartIds).size === probe.torsoPartIds.length &&
+      probe.includeProtrusion === true
+    : probe.tipLayerId !== probe.torsoLayerId, 'Choose distinct ordinary layers, or explicit disjoint Parts of one Character instance.');
 export type ObservationSilhouetteProbe = z.infer<typeof ObservationSilhouetteProbeSchema>;
 
 export const ObservationOutputSchema = z.strictObject({

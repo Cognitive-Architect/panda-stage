@@ -30,3 +30,40 @@ it('reports no protrusion when the tip is inside, and unknown if either contour 
   expect(measureSilhouetteAlpha(width, height, point, empty, empty, true)).toMatchObject({ outsideTorsoPixels: null, protrusionPx: null, farthestTipPixel: null });
   expect(measureSilhouetteAlpha(width, height, empty, point, empty, true)).toMatchObject({ outsideTorsoPixels: null, protrusionPx: null, farthestTipPixel: null });
 });
+
+import { ProjectSchema, evaluateShotAtTime } from '../../src/domain';
+import { flatSilhouetteProjection, planFlatSilhouette } from '../../src/domain/services/FlatSilhouetteObservation';
+import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
+import { buildProject, IDS } from './domain/testProject';
+
+it('isolates explicit adaptive Parts without changing source pivot or pose and rejects ambiguous selection', () => {
+  const base = buildProject();
+  const ids = ['71000000-0000-4000-8000-000000000001', '71000000-0000-4000-8000-000000000002'];
+  const actor = base.shots[0]!.layers[2]!;
+  const project = ProjectSchema.parse({ ...base, characters: [{
+    id: IDS.character, name: 'figure', mode: 'adaptive-parts', defaultVoiceProfileId: IDS.voiceProfile,
+    defaultScale: 1, defaultFlipX: false,
+    parts: ids.map((partId, index) => ({ partId, source: { kind: 'source-instance', sourceId: partId, sourcePoseFrame: 0, effectiveFrame: 0 },
+      assetId: IDS.assetChar, imageMapping: { sourceWidth: 640, sourceHeight: 640, crop: { x: 0, y: 0, width: 640, height: 640 }, exportScale: 1 },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 300, ty: 0 },
+      staticAdjustment: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0 }, drawOrder: index, visible: true })),
+  }], shots: [{ ...base.shots[0], backgroundLayerId: null, timelineEvents: [],
+    layers: [{ ...actor, source: { kind: 'character', characterId: IDS.character } }] }] });
+  const shot = project.shots[0]!;
+  const probe = { tipLayerId: actor.id, torsoLayerId: actor.id, tipPartId: ids[1]!, torsoPartIds: [ids[0]!], includeProtrusion: true as const };
+  const original = JSON.stringify(project);
+  const plan = planFlatSilhouette(project, shot, probe, [0, 42]);
+  expect(plan?.verifiedPartTimes).toEqual(new Set([0, 42]));
+  const originalVisual = resolveLayerVisualParts(project, shot, evaluateShotAtTime(shot, 42, project).layers[0]!, 42);
+  const lane = plan!.lanes[0]!;
+  const projected = flatSilhouetteProjection(project, shot.id, lane.layers, lane.parts);
+  const isolatedShot = projected.shots[0]!;
+  const visual = resolveLayerVisualParts(projected, isolatedShot, evaluateShotAtTime(isolatedShot, 42, projected).layers[0]!, 42);
+  expect(visual.parts.filter(part => part.visible !== false)).toEqual(originalVisual.parts.filter(part =>
+    part.source.kind === 'adaptive-part' && part.source.characterPartId === ids[1]));
+  expect(JSON.stringify(project)).toBe(original);
+  expect(planFlatSilhouette(project, shot, { ...probe, tipPartId: 'missing' }, [0])).toBeUndefined();
+  const hidden = ProjectSchema.parse({ ...project, shots: [{ ...shot, layers: [{ ...shot.layers[0]!,
+    characterPartOverrides: { [ids[1]!]: { visible: false } } }] }] });
+  expect(planFlatSilhouette(hidden, hidden.shots[0]!, probe, [0])).toBeUndefined();
+});
