@@ -21,7 +21,9 @@ it('accounts separately for queue, selected feedback, full result and overlappin
   const result = summarizeRun(run,all(jobs),[{start:t(10),end:t(25)},{start:t(20),end:t(30)}]);
   expect(result).toMatchObject({queueSeconds:10,selectedFeedback:{result:'success',seconds:25},finalCompleteSeconds:60,
     totalCompletedJobSpanSeconds:60,peakCompletedJobConcurrency:5,completedRunnerMinutes:(10+20+20+22+24+26+2+10)/60,
-    agentBlockedSeconds:20,eligibleForSuccessComparison:true,scope:{layout:'4',known:true}});
+    agentBlockedSeconds:20,eligibleForSuccessComparison:true,scope:{layout:'4',known:true},
+    phaseBreakdown:{lastBusinessCompletion:{name:'CI / integration-1',completedAt:t(46)},
+      aggregation:{afterRouteBeforeBusinessSeconds:0,afterBusinessBeforeCoreSeconds:2,afterCoreBeforeFinalSeconds:0}}});
 });
 it('retains partial diagnosis for arrays, truncated pagination, or final-only snapshots', () => {
   const final = job('Final CI result',50,60);

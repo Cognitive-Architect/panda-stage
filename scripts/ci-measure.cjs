@@ -1,5 +1,6 @@
 const { readFileSync } = require('node:fs');
 const { matrixPlan } = require('./ci-matrix.cjs');
+const { summarizePhases } = require('./ci-timing.cjs');
 
 const time = value => {
   const result = Date.parse(value ?? '');
@@ -152,6 +153,7 @@ function summarizeRun(run, payload, blocked, observations) {
     observedPeakConcurrency: peak,
     completedRunnerMinutes: completeData && firstAttempt ? intervals.reduce((sum,x) => sum + x.end-x.start,0) / 60000 : null,
     peakCompletedJobConcurrency: completeData && firstAttempt ? peak : null,
+    phaseBreakdown: summarizePhases(jobs, completeData),
     unfinishedJobs: active.map(job => job.name),
     jobs: jobs.map(job => ({ name:job.name, result:job.conclusion ?? null, seconds:seconds(time(job.completed_at),time(job.started_at)) })),
   };

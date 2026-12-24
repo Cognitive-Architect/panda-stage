@@ -56,6 +56,23 @@ describe('Flash CI complete-check contract (FC06–FC09)', () => {
     expect(() => verifyReceipts('4', candidate, stale)).toThrow(/invalid receipt/i);
   });
 
+  it('keeps optional timing comparisons separate from the native complete-coverage verdict', () => {
+    const source = {candidate,runId:'42',attempt:1,runtime:{platform:'win32',arch:'x64',node:'v22.20.0',pnpm:'10.13.1',
+      imageOS:'win25',imageVersion:'20261213',clean:true,nodeOptions:'none'}};
+    const timed = receipts('4').map(receipt => ({ ...receipt, source, results:receipt.results.map(result => ({
+      ...result, fileTimings:(result.files ?? []).map(file => ({file,environmentSetupMs:1,prepareMs:2,collectMs:3,setupMs:4,testsMs:5})),
+    }))}));
+    const summary = verifyReceipts('4',candidate,timed);
+    expect(summary).toMatchObject({complete:true,counts:{unit:{passed:2},integration:{passed:1}},shardBalanceComparison:{
+      unit:{kind:'offline-estimate-only',estimatedFileCount:0},integration:{kind:'offline-estimate-only',estimatedFileCount:0},
+    }});
+    timed.find(receipt=>receipt.id==='unit-2')!.results[0]!.fileTimings.push({file:'tests/unit/unexpected.test.ts',environmentSetupMs:-1,
+      prepareMs:2,collectMs:3,setupMs:4,testsMs:5});
+    expect(verifyReceipts('4',candidate,timed)).toMatchObject({complete:true,shardBalanceComparison:{unit:{kind:'unavailable'}}});
+    timed.find(receipt=>receipt.id==='unit-2')!.results[0]!.status='failure';
+    expect(summarizeReceipts('4',candidate,timed)).toMatchObject({complete:false,shardBalanceComparison:{unit:{kind:'unavailable'}}});
+  });
+
   it('rejects same-count coverage where a test is omitted and another runs twice', () => {
     const bad = receipts('4');
     const first = bad.find(r => r.id === 'unit-1')!;

@@ -3,6 +3,7 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } = require('node:fs');
 const path = require('node:path');
 const { totalmem, tmpdir } = require('node:os');
+const { summarizeShardBalance } = require('./ci-timing.cjs');
 const root = path.resolve(__dirname, '..');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 const checks = ['renderer-types', 'electron-types', 'lint', 'build'];
@@ -123,7 +124,13 @@ function summarizeReceipts(layout, candidate, receipts, readProblems = [], jobSt
       problems.push(`Missing or duplicated ${suite} file coverage`);
     }
   }
-  return { complete: problems.length === 0, problems, tasks, counts, skips,
+  const complete = problems.length === 0;
+  // This is a performance observation only. A missing or malformed timing
+  // sample cannot change the original native coverage verdict.
+  let shardBalanceComparison;
+  try { shardBalanceComparison = summarizeShardBalance(complete, candidate, receipts); }
+  catch { shardBalanceComparison = { kind:'unavailable', reason:'Timing comparison unavailable' }; }
+  return { complete, problems, tasks, counts, skips, shardBalanceComparison,
     files: Object.fromEntries(suites.map(suite => [suite, observed[suite].length])),
     expectedFiles: Object.fromEntries(suites.map(suite => [suite, manifests[suite]?.length ?? null])),
     executionMinutes: elapsedMs / 60000 };
