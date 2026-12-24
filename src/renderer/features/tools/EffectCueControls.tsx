@@ -4,7 +4,7 @@ import type { AudioClip, Project, Shot } from '../../../domain';
 import { findFootstepSounds, footstepSoundCatalog, footstepSoundDimensions, type FootstepSoundChoice } from '../../../domain/services/FootstepSoundSelection';
 import { planSourceCueRetime } from '../../../domain/services/EffectCueSourceImpact';
 import { AudioClipService } from '../../../domain/services/AudioClipService';
-import { bindEffectCue, effectDrivers, planAlignAudioClipSyncPointToCue, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
+import { bindEffectCue, effectDrivers, planAlignAudioClipSyncPointToCue, resolveClipSyncPoint, setEffectMarker, setEffectCueAudioTiming, unbindEffectCue } from '../../../domain/services/EffectCueService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui';
@@ -13,10 +13,11 @@ import { useTimelineUi } from '../timeline/timelineUiStore';
 import { impactClipTiming, useImpactAudition } from '../timeline/useImpactAudition';
 import { buildWaveformPeaks } from '../timeline/audioWaveformGeometry';
 
-function ImpactPicker({ shotId, clip, locked, align }: {
-  shotId: string; clip: AudioClip; locked: boolean; align: (sourceMs: number) => void;
+function ImpactPicker({ shotId, clip, locked, offset, align }: {
+  shotId: string; clip: AudioClip; locked: boolean; offset: number; align: (sourceMs: number, cueOffsetMs: number) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [delay, setDelay] = useState(String(offset));
   const [draft, setDraft] = useState(String(clip.syncPointSourceMs ?? clip.offsetMs));
   const duration = clip.endMs - clip.startMs;
   const end = clip.offsetMs + duration;
@@ -46,11 +47,13 @@ function ImpactPicker({ shotId, clip, locked, align }: {
     {message && <span role="status">{message}</span>}
     <label>片内响点（ms）<input type="number" min={clip.offsetMs} max={end - 1} step={1}
       disabled={locked} value={draft} onChange={event => setDraft(event.target.value)} /></label>
+    <label>相对偏移（ms）<input type="number" min={-60000} max={60000} step={1} disabled={locked}
+      value={delay} onChange={event => setDelay(event.target.value)} /></label>
     {!valid && <span role="alert">请在裁切范围内重新选点</span>}
     <Button type="button" variant="secondary" disabled={!canPlay}
       onClick={toggle}>{playing ? '停止试听' : '循环试听'}</Button>
-    <Button type="button" variant="secondary" disabled={locked || !valid}
-      onClick={() => { stop(); align(point); }}>对准动作标记</Button>
+    <Button type="button" variant="secondary" disabled={locked || !valid || !delay || !Number.isSafeInteger(Number(delay)) || Math.abs(Number(delay)) > 60000}
+      onClick={() => { stop(); align(point, Number(delay)); }}>对准动作标记</Button>
   </details>;
 }
 
@@ -206,18 +209,21 @@ export function EffectCueControls({ shot, onPreview }: { shot: Shot; onPreview?:
         });
         const driverMarker = cue.driver.kind === 'marker' ? cue.driver.id : undefined;
         const contact = shot.timelineMarkers?.find(marker => marker.id === driverMarker)?.footContact;
+        const currentSyncOffset = cue.audioSyncOffsets?.find(row => row.clipId === id)?.offsetMs ?? 0;
+        const resolvedSync = resolveClipSyncPoint(clip);
         return [<li key={id}>{clip.name} · {locked ? '时间已锁定' : `偏移 ${offset > 0 ? '+' : ''}${offset} ms`}
           {clip.syncPointSourceMs !== undefined ? ` · 响点 ${clip.syncPointSourceMs}ms` : ''}{' '}
+          {resolvedSync?.outOfTrimRange && <span role="alert">（原响点已裁出当前范围，请重新选点）</span>}
           <Button type="button" variant="secondary" onClick={() => timing(locked ? 'follow' : 'lock')}>
             {locked ? '恢复声音跟随' : '锁定声音时间'}
           </Button>{' '}<Button type="button" variant="secondary" onClick={() => timing('detach')}>仅断开此声音</Button>
           {clip.role !== 'dialogue' && <ImpactPicker
-            key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, cue.id, cue.driver, cue.lastDriverMs, locked, impactClipTiming(clip),
+            key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, cue.id, cue.driver, cue.lastDriverMs, locked, impactClipTiming(clip), currentSyncOffset,
               snapshot?.project.assets.find(asset => asset.id === clip.assetId)?.sha256])}
-            shotId={shot.id} clip={clip} locked={locked} align={syncMs => run(() => {
+            shotId={shot.id} clip={clip} locked={locked} offset={currentSyncOffset} align={(syncMs, cueOffsetMs) => run(() => {
               if (!snapshot || editorProjectStore.getSnapshot() !== snapshot) throw new Error('工程已变化，请重新核对接点。');
               editorProjectStore.editProject(project => {
-                const res = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, id, { syncPointSourceMs: syncMs });
+                const res = planAlignAudioClipSyncPointToCue(project, shot.id, cue.id, id, { syncPointSourceMs: syncMs, cueOffsetMs });
                 if (!res.ok) throw new Error(res.reason ?? '无法对准动作标记。');
                 return res.project;
               }, '对准撞击响点');

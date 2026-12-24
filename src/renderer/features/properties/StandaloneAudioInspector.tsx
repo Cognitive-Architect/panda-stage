@@ -1,3 +1,5 @@
+import { ImpactTrimConflict } from '../../../domain/services/AudioClipService';
+import { useImpactTrim } from '../timeline/useImpactTrim';
 import { useRef, useState } from 'react';
 import { AudioLines } from 'lucide-react';
 import { frameTimeMs, TIMELINE_FPS, type AudioClip } from '../../../domain';
@@ -12,6 +14,7 @@ export function StandaloneAudioInspector({ clip, title, snapshot, shotId, suspen
   clip: AudioClip; title: string; snapshot: EditorProjectSnapshot; shotId: string; suspended?: boolean;
 }): React.JSX.Element {
   const [error, setError] = useState('');
+  const { resolveTrim, confirmDialog } = useImpactTrim(shotId, clip, setError);
   const panelRef = useRef<HTMLElement>(null);
   const instance = editorProjectStore.getProjectInstanceId();
   const scope = JSON.stringify([instance, shotId, clip.id, snapshot.revision, suspended]);
@@ -20,7 +23,7 @@ export function StandaloneAudioInspector({ clip, title, snapshot, shotId, suspen
       editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getSnapshot()?.revision !== snapshot.revision ||
       shotStore.getCurrentShotId() !== shotId || audioClipSelectionStore.getSelectedAudioClipId() !== clip.id) return;
     try { command(); setError(''); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : '无法调整音频片段。'); }
+    catch (cause) { if (cause instanceof ImpactTrimConflict) { void resolveTrim(cause); return; } setError(cause instanceof Error ? cause.message : '无法调整音频片段。'); }
   };
   const field = (label: string, unit: string, value: number, commit: (value: number) => void, options?: { label?: string; max?: number; precise?: number }) => (
     <div className="standalone-audio-property">
@@ -48,6 +51,7 @@ export function StandaloneAudioInspector({ clip, title, snapshot, shotId, suspen
       {field('裁剪入点', 'ms', clip.startMs, start => audioClipStore.trimStart(clip.id, Math.round(start)))}
       {field('裁剪出点', 'ms', clip.endMs, end => audioClipStore.trimEnd(clip.id, Math.round(end)))}
     </details>
+    {confirmDialog}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

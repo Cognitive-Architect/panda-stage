@@ -1,11 +1,14 @@
+import { AudioClipService, ImpactTrimConflict } from '../../src/domain/services/AudioClipService';
 import { describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 import {
   bindEffectCue,
   planAlignAudioClipSyncPointToCue,
+  planAudioClipTrimWithCueSync,
   resolveClipSyncPoint,
   setAudioClipSyncPoint,
+  setEffectCueAudioTiming,
   setEffectMarker,
 } from '../../src/domain/services/EffectCueService';
 import { planEffectCueRetime } from '../../src/domain/services/EffectCueRetimeService';
@@ -167,6 +170,62 @@ describe('audio clip sync point selection and cue alignment (#2135)', () => {
       editorProjectStore.clear();
     }
   });
+
+  it('preserves intentional +1/-1 frame offset without drift across repeated retimes, handles trim keeping or removing impact, and supports detach (#2136)', () => {
+    const f = buildShot16Fixture();
+    // 24 fps: 1 frame = 42ms, 3 frames = 125ms
+    const late1Frame = planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, f.bagClipId, { syncPointSourceMs: 120, cueOffsetMs: 42 });
+    expect(late1Frame.ok).toBe(true);
+    expect(late1Frame.impactShotMs).toBe(875); // 833 + 42
+    expect(late1Frame.project.shots[0]!.audioClips.find(c => c.id === f.bagClipId)).toMatchObject({ startMs: 755, endMs: 1355 });
+
+    // Delay landing by 3 frames (833 -> 958), then move back and forth repeatedly: zero drift
+    let cur = late1Frame.project;
+    for (const target of [958, 833, 1000, 958]) {
+      const step = planEffectCueRetime(cur, f.shotId, f.cueId, target);
+      expect(step.receipt.conflicts).toEqual([]);
+      cur = step.project;
+    }
+    const bagAfterJitter = cur.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+    expect(bagAfterJitter.startMs + (bagAfterJitter.syncPointSourceMs! - bagAfterJitter.offsetMs)).toBe(958 + 42);
+
+    // Lead by 1 frame (-42ms) works symmetrically
+    const early1Frame = planAlignAudioClipSyncPointToCue(cur, f.shotId, f.cueId, f.bagClipId, { syncPointSourceMs: 120, cueOffsetMs: -42 });
+    expect(early1Frame.ok).toBe(true);
+    expect(early1Frame.impactShotMs).toBe(958 - 42);
+
+    // Trim part of pre-roll (offsetMs 0 -> 50, duration 550): impact 120ms stays inside [50, 600] and stays anchored at 958 + 42
+    const trimmedKeep = planAudioClipTrimWithCueSync(cur, f.shotId, f.bagClipId, { offsetMs: 50, durationMs: 550 });
+    expect(trimmedKeep.status).toBe('aligned');
+    const bagTrimmedKeep = trimmedKeep.project.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+    expect(bagTrimmedKeep).toMatchObject({ offsetMs: 50, startMs: 958 + 42 - (120 - 50), syncPointSourceMs: 120 });
+
+    // Trim past impact (offsetMs 0 -> 150): flagged as impact-trimmed-out, never silently falls back to onset
+    const trimmedOut = planAudioClipTrimWithCueSync(cur, f.shotId, f.bagClipId, { offsetMs: 150, durationMs: 450 });
+    expect(trimmedOut.status).toBe('impact-trimmed-out');
+    expect(trimmedOut.fallbackToOnset).toBe(false);
+    expect(trimmedOut.reason).toContain('120');
+    expect(trimmedOut.project).toBe(cur);
+
+    // Lock -> move marker -> unlock back to follow preserves new relative offset without breaking retime
+    const locked = setEffectCueAudioTiming(cur, f.shotId, f.cueId, f.bagClipId, 'lock');
+    const movedWhileLocked = planEffectCueRetime(locked, f.shotId, f.cueId, 1083);
+    expect(movedWhileLocked.receipt.conflicts).toEqual([]);
+    const restoredFollow = setEffectCueAudioTiming(movedWhileLocked.project, f.shotId, f.cueId, f.bagClipId, 'follow');
+    const movedAfterRestore = planEffectCueRetime(restoredFollow, f.shotId, f.cueId, 1125);
+    expect(movedAfterRestore.receipt.conflicts).toEqual([]);
+
+    // Detach follow: sound stays at current timestamp; moving marker afterwards does NOT move it
+    const detached = setEffectCueAudioTiming(cur, f.shotId, f.cueId, f.bagClipId, 'detach');
+    const bagBeforeDetachMove = detached.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!;
+    expect(bagBeforeDetachMove.startMs).toBe(bagAfterJitter.startMs);
+    expect(detached.shots[0]!.effectCues).toBeUndefined();
+
+    // Persist roundtrip preserves syncPointSourceMs and cue audioSyncOffsets
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(cur)));
+    expect(reopened.shots[0]!.audioClips.find(c => c.id === f.bagClipId)!.syncPointSourceMs).toBe(120);
+    expect(reopened.shots[0]!.effectCues![0]!.audioSyncOffsets).toEqual([{ clipId: f.bagClipId, offsetMs: 42 }]);
+  });
 });
 
 it('rejects the exclusive source end when choosing or aligning an impact (#2153 R3)', () => {
@@ -177,4 +236,21 @@ it('rejects the exclusive source end when choosing or aligning an impact (#2153 
   expect(() => setAudioClipSyncPoint(f.project, f.shotId, clip.id, 120)).toThrow();
   expect(planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, clip.id, { syncPointSourceMs: 120 }).ok).toBe(false);
   expect(planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, clip.id, { syncPointSourceMs: 119 }).ok).toBe(true);
+});
+
+it('formal trims preserve the late frame or allow explicit re-picking before commit (#2153 R3)', () => {
+  const f = buildShot16Fixture();
+  const service = new AudioClipService();
+  const target = { shotId: f.shotId, clipId: f.bagClipId };
+  const project = planAlignAudioClipSyncPointToCue(f.project, f.shotId, f.cueId, f.bagClipId,
+    { syncPointSourceMs: 120, cueOffsetMs: 42 }).project;
+  const bag = (p: typeof project) => p.shots[0]!.audioClips.find(c => c.id === target.clipId)!;
+  const start = bag(project).startMs;
+  expect(bag(service.trimStart(project, { ...target, startMs: start + 50 }))).toMatchObject({
+    offsetMs: 50, startMs: 805, syncPointSourceMs: 120 });
+  expect(() => service.trimStart(project, { ...target, startMs: start + 150 })).toThrow(ImpactTrimConflict);
+  expect(() => service.trimEnd(project, { ...target, endMs: start + 120 })).toThrow(ImpactTrimConflict);
+  expect(bag(project)).toMatchObject({ startMs: 755, offsetMs: 0, syncPointSourceMs: 120 });
+  expect(bag(service.trimImpact(project, { ...target, offsetMs: 150, durationMs: 450, replacementMs: 180 })))
+    .toMatchObject({ offsetMs: 150, startMs: 845, syncPointSourceMs: 180 });
 });
