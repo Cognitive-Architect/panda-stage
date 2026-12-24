@@ -69,7 +69,24 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
   const startFrame = requestedFrames[0]!, endFrame = requestedFrames.at(-1)!;
   const geometryIds = new Set(samples.flatMap(sample => sample.layerIds));
   const found = new Map<string, RehearsalAuditFinding>();
-  const note = (key: string, item: RehearsalAuditFinding) => { if (!found.has(key)) found.set(key, item); };
+  const note = (key: string, item: RehearsalAuditFinding) => {
+    const peak = item.distance === undefined ? undefined : { frame: item.frame, timeMs: item.timeMs, distance: item.distance, message: item.message };
+    const first = found.get(key);
+    if (!first) {
+      found.set(key, { ...item, observedRuns: [{ startFrame: item.frame, endFrame: item.frame, timeMs: item.timeMs, message: item.message, ...(peak && { peak }) }] });
+      return;
+    }
+    const runs = first.observedRuns!;
+    const tail = runs.at(-1)!;
+    // One observed object/code can recur; an intervening missing/clean frame
+    // cannot turn separated sightings into a continuous adverse interval.
+    if (tail.endFrame === item.frame) return;
+    if (tail.endFrame === item.frame - 1 && !(item.evidence === 'geometry' &&
+        (received.get(tail.endFrame)?.truncated || received.get(item.frame)?.truncated))) {
+      tail.endFrame = item.frame;
+      if (peak && (!tail.peak || peak.distance > tail.peak.distance)) tail.peak = peak;
+    } else runs.push({ startFrame: item.frame, endFrame: item.frame, timeMs: item.timeMs, message: item.message, ...(peak && { peak }) });
+  };
   let geometryComplete = true;
   let supportCertain = true;
   let anchor: Points | undefined;
@@ -135,6 +152,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     retainedFrames: rehearsalAuditRanges(requestedFrames.filter(frame => received.has(frame))),
     missingFrames: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame))),
     geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
+    geometryUnchecked: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame) || received.get(frame)!.truncated)),
     supportUnchecked: rehearsalAuditRanges(uncheckedSupport),
     ...(rules.fixedSupport && { supportEvidence: { layerId: rules.fixedSupport.layerId, boneId: rules.fixedSupport.boneId,
       basis: 'stage-world-bone-origin' as const, tolerance: rules.fixedSupport.tolerance ?? 2, samples: supportSamples, peakChecked } }),
@@ -161,7 +179,7 @@ export function groupRehearsalAuditSources(
   const groups = new Map<string, RehearsalAuditGroup>();
   for (const { id: candidateId, label, audit } of rows) {
     if (!audit) continue;
-    const coverage = { outsideSelection: audit.outsideSelection, missingFrames: audit.missingFrames, supportUnchecked: audit.supportUnchecked };
+    const coverage = { outsideSelection: audit.outsideSelection, missingFrames: audit.missingFrames, supportUnchecked: audit.supportUnchecked, geometryUnchecked: audit.geometryUnchecked };
     const append = (key: string, metadata: Pick<RehearsalAuditGroup, 'kind' | 'boneId' | 'clipId'>,
       entry: RehearsalAuditGroup['entries'][number]) => {
       const id = audit.shotId + ':' + key;
@@ -177,9 +195,17 @@ export function groupRehearsalAuditSources(
         : sound ? 'sound:' + sound.cueId + ':' + sound.clipId
         : layerIds.length ? 'layer:' + code + ':' + [...layerIds].sort().join(':')
         : 'unknown:' + candidateId + ':' + code + ':' + frame;
-      append(key, { kind: fixed ? 'support' : sound ? 'sound' : 'layer', boneId: fixed?.boneId, clipId: sound?.clipId },
-        { candidateId, label, frame, timeMs, layerIds, retained: audit.retainedFrames.some(range =>
-          frame >= range.startFrame && frame <= range.endFrame), ...coverage, message });
+      const runs: NonNullable<RehearsalAuditFinding['observedRuns']> = finding.observedRuns ?? [{ startFrame: frame, endFrame: frame, timeMs }];
+      for (const run of runs) {
+        const locatorFrame = run.peak?.frame ?? run.startFrame;
+        append(key, { kind: fixed ? 'support' : sound ? 'sound' : 'layer', boneId: fixed?.boneId, clipId: sound?.clipId },
+          { candidateId, label, frame: locatorFrame, timeMs: run.peak?.timeMs ?? run.timeMs, layerIds,
+            observedRun: run, retained: audit.retainedFrames.some(range =>
+              locatorFrame >= range.startFrame && locatorFrame <= range.endFrame), ...coverage,
+            message: run.peak
+              ? run.peak.message ?? (locatorFrame === frame ? message : code)
+              : run.message ?? (locatorFrame === frame ? message : code) });
+      }
     }
     for (const [index, note] of audit.authoredNotes.entries()) {
       const layerIds = note.layerId ? [note.layerId] : [];
@@ -190,7 +216,8 @@ export function groupRehearsalAuditSources(
           ...(note.source && note.sourceStatus === 'resolved' && { source: note.source }), ...coverage, message: note.text });
     }
   }
-  return [...groups.values()].sort((left, right) => right.entries.length - left.entries.length ||
+  return [...groups.values()].sort((left, right) => new Set(right.entries.map(row => row.candidateId)).size -
+    new Set(left.entries.map(row => row.candidateId)).size ||
     Math.min(...left.entries.map(row => row.frame)) - Math.min(...right.entries.map(row => row.frame)));
 }
 

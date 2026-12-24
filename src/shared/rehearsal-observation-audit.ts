@@ -70,11 +70,14 @@ export const RehearsalObservationAuditSchema = z.strictObject({
 });
 export type RehearsalObservationAudit = z.infer<typeof RehearsalObservationAuditSchema>;
 
+const AuditRun = Range.extend({ timeMs: Frame, message: z.string().optional(), peak: z.strictObject({ frame: Frame, timeMs: Frame, message: z.string().optional(),
+  distance: z.number().nonnegative() }).optional() });
 export const RehearsalAuditFindingSchema = z.strictObject({
   code: z.enum(['off-canvas', 'invisible-layer', 'missing-asset', 'parent-fallback', 'layer-overlap', 'support-drift', 'contact-sound-clock']),
   evidence: z.enum(['geometry', 'world-support', 'authored-clock']),
   frame: Frame, timeMs: z.int().nonnegative(), layerIds: z.array(z.uuid()).max(2),
   clipId: z.uuid().optional(), boneId: z.uuid().optional(), message: z.string(), firstCertainInRange: z.boolean(),
+  observedRuns: z.array(AuditRun).max(24).optional(),
   distance: z.number().nonnegative().optional(), actualOffsetMs: z.int().optional(), expectedOffsetMs: z.int().optional(),
 });
 export type RehearsalAuditFinding = z.infer<typeof RehearsalAuditFindingSchema>;
@@ -114,6 +117,7 @@ export type RehearsalSupportEvidence = z.infer<typeof RehearsalSupportEvidenceSc
 export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
+  geometryUnchecked: z.array(Range).max(24).optional(),
   supportUnchecked: z.array(Range).max(24), supportEvidence: RehearsalSupportEvidenceSchema.optional(), intentionalSlide: RehearsalObservationAuditSchema.shape.intentionalSlide,
   intentionalSlideStatus: z.enum(['applied', 'not-applied']).optional(),
   stagedOverlap: StagedOverlap.extend({ excluded: z.array(Range).max(24) }).optional(),
@@ -133,7 +137,8 @@ export const RehearsalAuditGroupSchema = z.strictObject({
   boneId: z.uuid().optional(), clipId: z.uuid().optional(),
   entries: z.array(z.strictObject({ candidateId: z.uuid(), label: z.string(), frame: Frame,
     timeMs: z.int().nonnegative().optional(), layerIds: z.array(z.uuid()), message: z.string(),
-    retained: z.boolean(), source: AuthoredReviewSourceSchema.optional(), outsideSelection: z.array(Range), missingFrames: z.array(Range), supportUnchecked: z.array(Range),
+    retained: z.boolean(), observedRun: AuditRun.optional(), geometryUnchecked: z.array(Range).optional(),
+    source: AuthoredReviewSourceSchema.optional(), outsideSelection: z.array(Range), missingFrames: z.array(Range), supportUnchecked: z.array(Range),
   })),
 });
 export type RehearsalAuditGroup = z.infer<typeof RehearsalAuditGroupSchema>;

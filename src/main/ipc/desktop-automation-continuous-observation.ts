@@ -389,11 +389,13 @@ const columns=candidates.map(candidate=>{
     heading.textContent='审片疑点 · 成像与听感仍需人工核对';audit.append(heading);
     const labels={'off-canvas':'锚点出画','invisible-layer':'图层不可见','missing-asset':'未求出素材','parent-fallback':'装配回退','layer-overlap':'锚点接近','support-drift':'固定支撑点位移','contact-sound-clock':'接触声时序偏移'};
     for(const item of candidate.audit.findings){
-      const line=create('p'), button=create('button');
-      const target=candidate.frames.findIndex(frame=>frame.frameIndex===item.frame&&frame.src);
-      button.type='button';button.disabled=target<0;button.textContent='F'+item.frame+' · '+labels[item.code];
-      button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
-      line.append(button);audit.append(line);
+      for(const run of item.observedRuns??[{startFrame:item.frame,endFrame:item.frame}]){
+        const line=create('p'), button=create('button'), selected=run.peak?.frame??run.startFrame;
+        const target=candidate.frames.findIndex(frame=>frame.frameIndex===selected&&frame.src);
+        button.type='button';button.disabled=target<0;button.textContent='F'+run.startFrame+(run.endFrame===run.startFrame?'':'–F'+run.endFrame)+' · '+labels[item.code]+(run.peak?' · 峰值 F'+selected:'');
+        button.onclick=()=>{viewClock.value='real';move(target);syncAudio();};
+        line.append(button);audit.append(line);
+      }
     }
     const picture=candidate.audit.pictureEvidence;
     if(picture){

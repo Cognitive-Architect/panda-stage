@@ -341,6 +341,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       pictureReview: 'not-inspected', soundReview: testAudio ? 'available-not-listened' : 'not-captured',
       findings: expect.arrayContaining([expect.objectContaining({
         code: 'off-canvas', evidence: 'geometry', frame: 32, layerIds: [IDS.layerChar], firstCertainInRange: true,
+        observedRuns: expect.arrayContaining([expect.objectContaining({ startFrame: 32, timeMs: frameTimeMs(32) })]),
       })]) });
     expect(first.authoredNotes).toEqual([]);
     expect(continuous.candidates[1].audit.authoredNotes).toMatchObject([{
@@ -445,7 +446,7 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
       const partial = (await run('job.status', { jobId: partialId })).data;
       expect(partial).toMatchObject({ status: 'partial', completedCandidates: 4, playbackAvailable: true });
       expect(partial.candidates[0]).toMatchObject({ completedFrames: 18, missing: [{ startFrame: 23, endFrame: 23 }] });
-      expect(partial.candidates[0].audit).toMatchObject({ geometryIncomplete: true,
+      expect(partial.candidates[0].audit).toMatchObject({ geometryIncomplete: true, geometryUnchecked: [{ startFrame: 23, endFrame: 23 }],
         missingFrames: [{ startFrame: 23, endFrame: 23 }], findings: expect.arrayContaining([
           expect.objectContaining({ code: 'off-canvas', frame: 32, firstCertainInRange: false }),
         ]) });

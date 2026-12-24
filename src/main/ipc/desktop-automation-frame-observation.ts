@@ -2830,7 +2830,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...finding, retainedFrame: lane.frames.has(finding.frame),
         }));
         return [{ candidateId: lane.id, candidateVersion: lane.version, geometryIncomplete: audit.geometryIncomplete,
-          supportEvidence: audit.supportEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
+          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
           authoredNotes: audit.authoredNotes, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
@@ -2850,7 +2850,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       };
       for (const lane of auditedLanes) {
         if (lane.supportEvidence?.peakChecked) nominateAudit(lane.candidateId, lane.supportEvidence.peakChecked.frame);
-        for (const finding of lane.findings) nominateAudit(lane.candidateId, finding.frame);
+        for (const finding of lane.findings) {
+          nominateAudit(lane.candidateId, finding.frame);
+          for (const run of finding.observedRuns ?? []) {
+            nominateAudit(lane.candidateId, run.startFrame);
+            if (run.peak) nominateAudit(lane.candidateId, run.peak.frame);
+          }
+        }
         for (const note of lane.authoredNotes) nominateAudit(lane.candidateId, note.frame);
       }
       for (const frame of frames) {

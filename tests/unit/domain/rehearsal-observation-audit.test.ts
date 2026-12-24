@@ -249,3 +249,35 @@ it('does not use a left-foot intentional slide to reset the measured right-foot 
   expect(old.findings).toMatchObject([{ code: 'support-drift', frame: 3, boneId: leftFoot },
     { code: 'contact-sound-clock', frame: 3, actualOffsetMs: -100 }]);
 });
+
+it('preserves every separated anomaly run and its measured support peak without connecting missing frames', () => {
+  const layerId = IDS.layerChar, boneId = randomUUID(), frames = [0, 1, 2, 3, 4, 5, 6, 7];
+  const samples: AuditSample[] = [0, 1, 2, 4, 5, 6, 7].map(frame => ({
+    frameIndex: frame, shotTimeMs: frameTimeMs(frame), layerIds: [layerId], truncated: frame === 5,
+    support: { x: [0, 4, 7, 0, 15, 0, 0, 5][frame]!, y: 0 },
+    anomalies: [1, 2, 4, 5, 7].includes(frame) ? [{
+      code: 'off-canvas', severity: 'info', layerIds: [layerId], message: 'out of frame at x=' + frame,
+    }] : [],
+  }));
+  const rules = { fixedSupport: { layerId, boneId, startFrame: 0, endFrame: 7 } };
+  const report = RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: IDS.shot, requestedFrames: frames,
+    finalShotFrame: 7, samples: [...samples].reverse(), rules, soundtrack: false }));
+  expect(report.geometryUnchecked).toEqual([{ startFrame: 3, endFrame: 3 }, { startFrame: 5, endFrame: 5 }]);
+  expect(report.findings[0]?.observedRuns).toMatchObject([
+    { startFrame: 1, endFrame: 2, timeMs: frameTimeMs(1) },
+    { startFrame: 4, endFrame: 4, timeMs: frameTimeMs(4) },
+    { startFrame: 5, endFrame: 5, timeMs: frameTimeMs(5) },
+    { startFrame: 7, endFrame: 7, timeMs: frameTimeMs(7) },
+  ]);
+  const support = report.findings.find(row => row.code === 'support-drift')!;
+  expect(support.observedRuns).toMatchObject([
+    { startFrame: 1, endFrame: 2, timeMs: frameTimeMs(1), peak: { frame: 2, timeMs: frameTimeMs(2), distance: 7 } },
+    { startFrame: 4, endFrame: 4, timeMs: frameTimeMs(4), peak: { frame: 4, timeMs: frameTimeMs(4), distance: 15 } },
+    { startFrame: 7, endFrame: 7, timeMs: frameTimeMs(7), peak: { frame: 7, timeMs: frameTimeMs(7), distance: 5 } },
+  ]);
+  const groups = groupRehearsalAuditSources([{ id: randomUUID(), label: 'A', audit: report }], rules);
+  expect(groups.find(group => group.kind === 'support')?.entries.map(row => row.frame)).toEqual([2, 4, 7]);
+  expect(groups.find(group => group.kind === 'layer')?.entries.map(row => [row.frame, row.message])).toEqual(
+    [1, 4, 5, 7].map(frame => [frame, 'out of frame at x=' + frame]));
+  expect(support.observedRuns?.[0]?.peak?.message).toBe(support.message);
+});
