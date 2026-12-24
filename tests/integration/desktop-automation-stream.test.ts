@@ -12,6 +12,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerMotionService, ShotService } from '../../src/domain';
+import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 import { applyActionRecipe, ProjectSchema, saveActionRecipe, CharacterNodeMotionService, CharacterBoneService } from '../../src/domain';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
@@ -162,7 +163,8 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
     userData: dir, appVersion: 'stream-test', exportJobs, readLiveProjectSnapshot, seriesContinuity, directorReviews,
     getWindow: () => ready() ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
-  const rehearsal = (command: unknown) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1]({ sender, senderFrame }, command);
+  const rehearsal = (command: unknown, trusted = true) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1](
+    { sender, senderFrame: trusted ? senderFrame : { routingId: -1 } }, command);
   return { stop, file: path.join(dir, filename), rehearsal, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
@@ -2481,11 +2483,12 @@ it('dispatches a formal prop revision write only after Main checks both managed 
   }));
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
   const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
-  let verifiedDispatches = 0;
+  let verifiedDispatches = 0, actualTransactions = false, forceUnknown = false;
   const wire = await openWire(dir, request => {
     if (request.command.name === 'script.prop-revision.verified') {
       verifiedDispatches++;
-      return { ok: true, data: { checked: true } };
+      if (!actualTransactions) return { ok: true, data: { checked: true } };
+      if (forceUnknown) return { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '待核对' };
     }
     const result = executeDesktopAutomation(request, () => false);
     if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
@@ -2530,6 +2533,75 @@ it('dispatches a formal prop revision write only after Main checks both managed 
     expect(verifiedDispatches).toBe(2);
     expect((await client.send({ ...command, name: 'script.prop-revision.verified' })).result).toMatchObject({ ok: false });
     expect(verifiedDispatches).toBe(2);
+    // The trusted creator uses precisely the existing IPC → private Main
+    // loopback → authoritative bytes check → native transaction route.
+    actualTransactions = true;
+    await writeFile(path.join(root, assets[1]!.relativePath), replacement);
+    const simpleShot = { ...initial.project.shots[0]!, timelineEvents: [], audioClips: [], dialogueAnchors: [], effectCues: [],
+      layers: initial.project.shots[0]!.layers.filter(layer => layer.id === IDS.layerAsset || layer.id === shot.backgroundLayerId)
+        .map(layer => ({ ...layer, locked: false, shotMotion: undefined })) };
+    const native = ProjectSchema.parse({ ...initial.project, shots: [simpleShot] });
+    const clean = ProjectSchema.parse({ ...native, genesisScriptSources: native.genesisScriptSources!.map(source => ({ ...source,
+      shots: source.shots.map(base => ({ ...base, snapshot: stableReceiptJson(native.shots[0]!) })) })) });
+    editorProjectStore.open(root, clean);
+    const nativeScope = () => ({ sessionId: wire.sessionId, projectId: clean.id, instanceId: editorProjectStore.getProjectInstanceId()! });
+    const nativeCommand = (action: unknown) => ({ name: 'script.prop-revision', session: nativeScope(),
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, action });
+    const nativeRequest = { sourceId: sourceRecordId, operationId: randomUUID(), review: { sourceAssetId: sourceId,
+      replacementAssetId: replacementId, occurrenceId: pictureOccurrenceId, targetId: IDS.layerAsset,
+      compare: { workId, version: 'V2', replacements: [{ key: 'excerpt', at, text: 'receipt' }], removedKeys: [] },
+      causalReview: causalQuery.target.causalReview } };
+    const read = { ...causalQuery, snapshot: { ...nativeScope(), revision: editorProjectStore.getSnapshot()!.revision } };
+    expect(await wire.rehearsal(read, false)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await wire.rehearsal({ ...read, snapshot: { ...read.snapshot, projectId: randomUUID() } })).toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    expect(await wire.rehearsal({ ...read, snapshot: { ...read.snapshot, revision: read.snapshot.revision + 1 } })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await wire.rehearsal(read)).toMatchObject({ ok: true, data: { causalReview: { rows: [{ status: 'located', pictureAsset: { mediaEvidence: 'actual-file-digest' } }] } } });
+    await writeFile(path.join(root, assets[0]!.relativePath), replacement);
+    expect(await wire.rehearsal(read)).toMatchObject({ ok: true, data: { causalReview: { rows: [{ status: 'unknown' }] } } });
+    await writeFile(path.join(root, assets[0]!.relativePath), original);
+    const nativeInitial = editorProjectStore.getSnapshot()!;
+    const preview = await wire.rehearsal(nativeCommand({ kind: 'plan', request: nativeRequest }));
+    expect(preview).toMatchObject({ ok: true, data: { status: 'preview-only' } });
+    const apply = nativeCommand({ kind: 'apply', confirm: true, request: nativeRequest, expectedDigest: preview.data.receipt.beforeDigest });
+    expect(await wire.rehearsal({ ...apply, name: 'script.prop-revision.verified' })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await wire.rehearsal({ ...apply, projectRoot: '/arbitrary-path' })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(await wire.rehearsal(apply, false)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    await writeFile(path.join(root, assets[1]!.relativePath), original);
+    expect(await wire.rehearsal(apply)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.getSnapshot()).toBe(nativeInitial);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await writeFile(path.join(root, assets[1]!.relativePath), replacement);
+    forceUnknown = true;
+    expect(await wire.rehearsal(apply)).toMatchObject({ ok: false, code: 'TIMEOUT', outcomeUnknown: true });
+    expect(editorProjectStore.getSnapshot()).toBe(nativeInitial);
+    forceUnknown = false;
+    expect(await wire.rehearsal(apply)).toMatchObject({ ok: true, data: { status: 'applied', mediaFilesChecked: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)?.source).toEqual({ kind: 'asset', assetId: replacementId });
+    expect(await wire.rehearsal(apply)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const nextRequest = { ...nativeRequest, operationId: randomUUID(), review: { ...nativeRequest.review, baseVersion: 'V2',
+      sourceAssetId: replacementId, replacementAssetId: thirdId, compare: { ...nativeRequest.review.compare, version: 'V3',
+        replacements: [{ key: 'excerpt', at, text: 'new ticket' }] } } };
+    const nextPlan = await wire.rehearsal(nativeCommand({ kind: 'plan', request: nextRequest }));
+    expect(nextPlan).toMatchObject({ ok: true, data: { status: 'preview-only' } });
+    expect(await wire.rehearsal(nativeCommand({ kind: 'apply', confirm: true, request: nextRequest,
+      expectedDigest: nextPlan.data.receipt.beforeDigest }))).toMatchObject({ ok: true, data: { status: 'applied' } });
+    const after = editorProjectStore.getSnapshot()!.project;
+    expect(after.genesisScriptSources![0]!.propRevisions?.map(row => row.request.review.compare.version)).toEqual(['V2','V3']);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    editorProjectStore.open(root, ProjectSchema.parse(JSON.parse(JSON.stringify(after))));
+    const reopened = editorProjectStore.getSnapshot()!;
+    const withdraw = nativeCommand({ kind: 'withdraw', confirm: true, sourceId: sourceRecordId, operationId: nextRequest.operationId });
+    await writeFile(path.join(root, assets[2]!.relativePath), original);
+    expect(await wire.rehearsal(withdraw)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.getSnapshot()).toBe(reopened);
+    await writeFile(path.join(root, assets[2]!.relativePath), third);
+    expect(await wire.rehearsal(withdraw)).toMatchObject({ ok: true, data: { status: 'withdrawn' } });
+    expect(editorProjectStore.getSnapshot()!.project.genesisScriptSources![0]!.propRevisions?.map(row => row.request.review.compare.version)).toEqual(['V2']);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(await wire.rehearsal(nativeCommand({ kind: 'withdraw', confirm: true, sourceId: sourceRecordId,
+      operationId: nativeRequest.operationId }))).toMatchObject({ ok: true, data: { status: 'withdrawn' } });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(clean);
   } finally {
     client.stop();
     wire.stop();

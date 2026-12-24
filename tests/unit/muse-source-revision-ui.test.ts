@@ -9,7 +9,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { applyMuseCausalShorten, planMuseCausalShorten, withdrawMuseCausalShorten } from '../../src/domain/scene/museCausalCut';
-import { DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema, DesktopRehearsalWorkbenchCommandSchema, type DesktopRehearsalWorkbenchCommand, type DesktopAutomationResult } from '../../src/shared/desktop-automation-api';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectSchema } from '../../src/domain';
 import { readMuseAdaptation } from '../../src/domain/scene/museAdaptation';
@@ -387,6 +387,35 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const actions = { plan: vi.fn(async () => ({ ok: false as const, message: '仅核对请求' })), commit: vi.fn(), preview: vi.fn() };
+  // Simulate the trusted preload boundary, not the GUI calling the internal
+  // verified command. Integration tests below the bridge exercise actual files.
+  let guiFailure: 'wrong-scope' | 'refused' | 'unknown' | undefined;
+  let holdGuiScope: Promise<void> | undefined;
+  const guiSessionId = crypto.randomUUID();
+  const guiBridge = vi.fn(async (raw: DesktopRehearsalWorkbenchCommand): Promise<DesktopAutomationResult> => {
+    const command = DesktopRehearsalWorkbenchCommandSchema.parse(raw);
+    const current = editorProjectStore.getSnapshot()!;
+    if (command.name === 'query' && command.target.kind === 'project' && holdGuiScope) await holdGuiScope;
+    if (guiFailure === 'wrong-scope' && command.name === 'query' && command.target.kind === 'project')
+      return { ok: true, data: { session: { sessionId: guiSessionId, projectId: current.project.id, instanceId: editorProjectStore.getProjectInstanceId()! },
+        revision: current.revision, project: { root: 'unrelated.pandastage' } } };
+    const mutation = command.name === 'script.prop-revision' && command.action.kind !== 'plan';
+    if (mutation && guiFailure === 'refused') return { ok: false, code: 'REVISION_CONFLICT', message: '实际素材已变化' };
+    if (mutation && guiFailure === 'unknown') return { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '结果未确认' };
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: guiSessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
+      command: mutation ? { ...command, name: 'script.prop-revision.verified' } : command,
+    }), () => false);
+    if (result.ok && command.name === 'query' && command.target.kind === 'script-source') {
+      const target = command.target;
+      const source = current.project.genesisScriptSources!.find(row => row.id === target.sourceId)!;
+      return { ...result, data: { ...result.data, causalReview: museAdaptationScene.previewMuseCausalReview(current.project, source,
+        target.causalReview, false, new Map(current.project.assets.flatMap(asset => asset.sha256 ? [[asset.id, asset.sha256] as const] : []))) } };
+    }
+    return result;
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal: guiBridge } });
+
   const select = (prefix: string, value: string, scope: ParentNode = host) => act(() => {
     const node = [...scope.querySelectorAll('label')].find(row => row.textContent?.startsWith(prefix))!.querySelector('select')!;
     node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
@@ -399,7 +428,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
   const button = (label:string) => [...host.querySelectorAll('button')].find(row => row.textContent === label)!;
   const check = (prefix:string, scope: ParentNode = host) => act(() => [...scope.querySelectorAll('label')].find(row => row.textContent?.includes(prefix))!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
   const field = (legend: string) => [...host.querySelectorAll('fieldset')].find(row => row.querySelector('legend')?.textContent === legend)!;
-  const causalForm = (review: typeof causal | typeof propRequest.causalReview) => {
+  const causalForm = async (review: typeof causal | typeof propRequest.causalReview) => {
     select('作品序列', review.sequenceId);
     const current = editorProjectStore.getSnapshot()!.project.editorialSequences!.find(row => row.id === review.sequenceId)!;
     for (const id of review.affectedOccurrenceIds) {
@@ -414,12 +443,12 @@ it('previews exact source revision, lists original-shot prop review only, and se
       select('因果用途', binding.role, scope);
       edit('选择理由', binding.reason, scope);
     });
-    act(() => button('比较迁移、缩短、保留').click());
+    await act(async () => button('比较迁移、缩短、保留').click());
   };
   try {
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
     select('作品', sourceId);
-    causalForm(causal);
+    await causalForm(causal);
     expect(host.textContent).toContain('必须保留');
     expect(host.textContent).toContain('未定位 0 条线索提示');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
@@ -454,13 +483,13 @@ it('previews exact source revision, lists original-shot prop review only, and se
     const uiPropSnapshot = editorProjectStore.getSnapshot()!;
     await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot:uiPropSnapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
     select('作品', sourceId);
-    causalForm(propRequest.causalReview);
+    await causalForm(propRequest.causalReview);
     select('原道具出镜','1'); select('替换道具素材',replacementAsset);
     const seenPropReview = vi.spyOn(museAdaptationScene, 'previewMusePropRevision');
     const propSection = [...host.querySelectorAll('summary')].find(row => row.textContent === '原著修订与道具候选')!.parentElement!;
     select('原段落','ledger',propSection); edit('新版本','V2',propSection); edit('新版本原文','她翻出收据。',propSection);
     act(() => [...propSection.querySelectorAll('button')].find(row => row.textContent === '比较原著版本影响')!.click());
-    act(() => button('比较道具修订').click());
+    await act(async () => button('比较道具修订').click());
     expect(host.textContent).toContain('原生可比候选，素材未核验');
     expect(host.textContent).toContain('同名未绑定 1');
     // Mixed changes belong to one edition, not independent revisions.
@@ -471,7 +500,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
     act(() => button('纳入此段并添加另一处').click());
     act(() => button('比较原著版本影响').click());
     expect(host.textContent).toContain('本次新版共替换 2 段、移除 1 段');
-    act(() => button('比较道具修订').click());
+    await act(async () => button('比较道具修订').click());
     expect(host.textContent).toContain('原生可比候选，素材未核验');
     expect(seenPropReview).toHaveBeenLastCalledWith(uiPropSnapshot.project, uiPropSnapshot.project.genesisScriptSources![0],
       { ...propRequest, compare: { ...propRequest.compare, replacements: [
@@ -506,18 +535,78 @@ it('previews exact source revision, lists original-shot prop review only, and se
       return current;
     };
     const laterGui = await renderProject(adoptedProp, 'gui-prop-later.pandastage');
-    causalForm(propRequest.causalReview);
+    await causalForm(propRequest.causalReview);
     select('原道具出镜','1'); select('替换道具素材',thirdAsset);
     expect(host.textContent).toContain('依据版本 V2');
     const laterSection = [...host.querySelectorAll('summary')].find(row => row.textContent === '原著修订与道具候选')!.parentElement!;
     select('原段落','ledger',laterSection); edit('新版本','V3',laterSection); edit('新版本原文','她翻出新的凭证。',laterSection);
     act(() => button('比较原著版本影响').click());
-    act(() => button('比较道具修订').click());
+    await act(async () => button('比较道具修订').click());
     expect(host.textContent).toContain('原生可比候选，素材未核验');
     expect(seenPropReview).toHaveBeenLastCalledWith(laterGui.project, laterGui.project.genesisScriptSources![0], laterRequest.review);
     expect(editorProjectStore.getSnapshot()).toBe(laterGui);
+    // An explicit confirmation goes through the *public* command and exact plan digest.
+    const lastPlan = guiBridge.mock.calls.map(call => call[0]).filter(command => command.name === 'script.prop-revision' && command.action.kind === 'plan').at(-1);
+    expect(lastPlan).toMatchObject({ name: 'script.prop-revision', expectedRevision: laterGui.revision, action: { request: { review: laterRequest.review } } });
+    expect(button('核验并采纳道具修订')).toBeDefined();
+    // Changing the selected source while scope lookup is pending must never
+    // dispatch the old form's mutation, even though Project revision is unchanged.
+    let releaseScope!: () => void;
+    holdGuiScope = new Promise<void>(resolve => { releaseScope = resolve; });
+    const priorWrites = guiBridge.mock.calls.filter(([request]) => request.name === 'script.prop-revision' && request.action.kind === 'apply').length;
+    act(() => button('核验并采纳道具修订').click());
+    select('作品','');
+    await act(async () => { releaseScope(); holdGuiScope = undefined; });
+    expect(guiBridge.mock.calls.filter(([request]) => request.name === 'script.prop-revision' && request.action.kind === 'apply')).toHaveLength(priorWrites);
+    expect(editorProjectStore.getSnapshot()).toBe(laterGui);
+    select('作品',sourceId);
+    await causalForm(propRequest.causalReview);
+    select('原道具出镜','1'); select('替换道具素材',thirdAsset);
+    const reopenedSection = [...host.querySelectorAll('summary')].find(row => row.textContent === '原著修订与道具候选')!.parentElement!;
+    select('原段落','ledger',reopenedSection); edit('新版本','V3',reopenedSection); edit('新版本原文','她翻出新的凭证。',reopenedSection);
+    act(() => button('比较原著版本影响').click());
+    await act(async () => button('比较道具修订').click());
+    await act(async () => button('取消道具修订预览').click());
+    expect(editorProjectStore.getSnapshot()).toBe(laterGui);
+    expect(button('核验并采纳道具修订')).toBeUndefined();
+    await act(async () => button('比较道具修订').click());
+    guiFailure = 'wrong-scope';
+    await act(async () => button('核验并采纳道具修订').click());
+    expect(editorProjectStore.getSnapshot()).toBe(laterGui);
+    guiFailure = undefined;
+    await act(async () => button('比较道具修订').click());
+    guiFailure = 'refused';
+    await act(async () => button('核验并采纳道具修订').click());
+    expect(editorProjectStore.getSnapshot()).toBe(laterGui);
+    expect(host.textContent).toContain('实际素材已变化');
+    guiFailure = undefined;
+    await act(async () => button('比较道具修订').click());
+    await act(async () => button('核验并采纳道具修订').click());
+    const guiAdopted = editorProjectStore.getSnapshot()!.project;
+    expect(guiAdopted.genesisScriptSources![0]!.propRevisions?.map(row => row.request.review.compare.version)).toEqual(['V2','V3']);
+    expect(guiAdopted.shots[0]!.layers.find(row => row.id === prop.id)?.source).toEqual({kind:'asset',assetId:thirdAsset});
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const guiReopen = await renderProject(ProjectSchema.parse(JSON.parse(JSON.stringify(guiAdopted))), 'gui-prop-reopen.pandastage');
+    act(() => button('预览撤回道具修订 · 记录 2').click());
+    act(() => button('取消撤回道具修订').click());
+    expect(editorProjectStore.getSnapshot()).toBe(guiReopen);
+    act(() => button('预览撤回道具修订 · 记录 2').click());
+    guiFailure = 'unknown';
+    await act(async () => button('核验并确认撤回道具修订').click());
+    expect(host.textContent).toContain('道具操作结果未确认');
+    expect(button('预览撤回道具修订 · 记录 2').disabled).toBe(true);
+    expect(editorProjectStore.getSnapshot()).toBe(guiReopen);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    guiFailure = undefined;
+    // Re-open authoritative native state and explicitly withdraw the retained receipt.
+    await renderProject(guiAdopted, 'gui-prop-checked.pandastage');
+    act(() => button('预览撤回道具修订 · 记录 2').click());
+    await act(async () => button('核验并确认撤回道具修订').click());
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(adoptedProp);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(guiBridge.mock.calls.every(([command]) => command.name !== ('script.prop-revision.verified' as string))).toBe(true);
     const guiCut = await renderProject(simple, 'gui-cut.pandastage');
-    causalForm(causal);
+    await causalForm(causal);
     edit('普通末次出镜缩短至源时刻','450');
     act(() => button('预览安全缩短').click());
     expect(button('采纳安全缩短')).toBeDefined();
@@ -530,16 +619,16 @@ it('previews exact source revision, lists original-shot prop review only, and se
     edit('选择理由','另外的确切理由',field('线索依据 2'));
     expect(button('采纳安全缩短')).toBeUndefined();
     edit('选择理由',causal.bindings[1]!.reason,field('线索依据 2'));
-    act(() => button('比较迁移、缩短、保留').click());
+    await act(async () => button('比较迁移、缩短、保留').click());
     act(() => button('预览安全缩短').click());
     expect(editorProjectStore.getSnapshot()).toBe(guiCut);
     // Reopening the same project identity still invalidates pending confirmation.
     await renderProject(simple, 'gui-cut-reopened.pandastage');
     expect(button('采纳安全缩短')).toBeUndefined();
-    causalForm(causal);
+    await causalForm(causal);
     edit('普通末次出镜缩短至源时刻','450');
     act(() => button('预览安全缩短').click());
-    act(() => button('采纳安全缩短').click());
+    await act(async () => button('采纳安全缩短').click());
     const accepted = editorProjectStore.getSnapshot()!.project;
     expect(accepted.genesisScriptSources![0]!.causalCuts![0]!.request.review).toEqual(causal);
     expect(accepted.editorialSequences).toEqual(adopted.editorialSequences);

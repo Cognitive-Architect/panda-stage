@@ -4500,6 +4500,8 @@ export async function startDesktopAutomation(options: {
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Review change status is not yet known. Recheck the same operation ID.' }
           : collectRehearsalReceipt
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'The candidate confirmation is not yet proven. Look up its original selection; do not repeat it.' }
+          : command.name === 'script.prop-revision.verified'
+          ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '道具操作结果暂未确认，请核对原操作记录，不要重复提交。' }
           : command.name === 'asset.delete'
           ? { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: 'Deletion may have reached disk. Check the saved Project before retrying.' }
           : command.name === 'fla.snapshot.import' || command.name === 'fla.graphic.import' || command.name === 'fla.parts.import' || command.name === 'fla.sequence.import'
@@ -4621,6 +4623,21 @@ export async function startDesktopAutomation(options: {
   options.ipcMain.handle(IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL, async (event, value: unknown) => {
     const command = DesktopRehearsalWorkbenchCommandSchema.safeParse(value);
     if (!trustedSender(event) || !command.success) return failure('INVALID_REQUEST', 'Invalid rehearsal workbench request.');
+    const museCommand = command.data.name === 'script.prop-revision' || command.data.name === 'query' && 'snapshot' in command.data
+      ? command.data : undefined;
+    if (museCommand) {
+      const window = options.getWindow();
+      if (!window || !options.readLiveProjectSnapshot) return failure('UNAVAILABLE', '无法核实当前工程。');
+      const requested = museCommand.name === 'query' ? museCommand.snapshot : museCommand.session;
+      const revision = museCommand.name === 'query' ? museCommand.snapshot.revision : museCommand.expectedRevision;
+      const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+        readObservationScope(window, requested, revision, resolve));
+      if (!scope.ok) return scope;
+      if (!trustedSender(event)) return failure('UNAVAILABLE', '编辑器已关闭。');
+      const current = options.readLiveProjectSnapshot(scope.root);
+      if (current?.project.id !== requested.projectId || current.openInstanceId !== requested.instanceId || current.revision !== revision)
+        return failure('REVISION_CONFLICT', '原著核对期间工程已变化。');
+    }
     if (command.data.name === 'production.status' || command.data.name === 'production.feedback-draft' || command.data.name === 'source.archive') {
       const window = options.getWindow();
       if (!window) return failure('UNAVAILABLE', '无法核实当前工程。');
@@ -4644,11 +4661,19 @@ export async function startDesktopAutomation(options: {
         if (bytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES * 8) { client.destroy(); return; }
         chunks.push(chunk);
       });
-      client.once('error', () => resolve(failure('UNAVAILABLE', 'The formal rehearsal entry disconnected.')));
-      client.once('close', () => resolve(failure('UNAVAILABLE', 'The formal rehearsal response was incomplete.')));
-      client.once('connect', () => client.write(JSON.stringify({
-        protocol: DESKTOP_AUTOMATION_PROTOCOL, credential: secret.toString('hex'), command: command.data,
-      }) + '\n'));
+      let sent = false;
+      const unknownMuseWrite = () => sent && command.data.name === 'script.prop-revision' && command.data.action.kind !== 'plan';
+      const transportFailure = (message: string): DesktopAutomationResult => unknownMuseWrite()
+        ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '道具操作回执未能确认，请核对原操作记录，不要重复提交。' }
+        : failure('UNAVAILABLE', message);
+      client.once('error', () => resolve(transportFailure('The formal rehearsal entry disconnected.')));
+      client.once('close', () => resolve(transportFailure('The formal rehearsal response was incomplete.')));
+      client.once('connect', () => {
+        sent = true;
+        client.write(JSON.stringify({
+          protocol: DESKTOP_AUTOMATION_PROTOCOL, credential: secret.toString('hex'), command: command.data,
+        }) + '\n');
+      });
       client.once('end', () => {
         try {
           const result = DesktopAutomationResultSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -4663,7 +4688,8 @@ export async function startDesktopAutomation(options: {
             !request.action.preview && request.action.operationId) {
             resolve({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
               message: 'Review reply could not be decoded. Recheck the original operation ID.' });
-          } else resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.'));
+          } else if (unknownMuseWrite()) resolve(transportFailure('The formal rehearsal response was invalid.'));
+          else resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.'));
         }
       });
     });

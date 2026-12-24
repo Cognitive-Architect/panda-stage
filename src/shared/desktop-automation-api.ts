@@ -13,7 +13,7 @@ import { PropPickupComparisonSchema, PropPickupContinuitySchema } from '../domai
 import { FeedbackDraftActionSchema } from './production-feedback-draft';
 import { EditorialTransitionChoiceSchema, EditorialTransitionPlanSchema, EditorialTransitionReceiptSchema } from '../domain/models/editorialTransitionChoice';
 import { ComicPerfCueSchema } from '../domain/models/comicPerfCue';
-import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema, MuseCausalShortenSchema, MusePropRevisionRequestSchema } from '../domain/models/museAdaptation';
+import { MuseAdaptationSchema, MuseAdaptationReportQuerySchema, MuseSourceSelectionQuerySchema, MuseRuleUpgradeSchema, MuseCausalReviewSchema, MuseCausalShortenSchema, MusePropRevisionRequestSchema } from '../domain/models/museAdaptation';
 import { EditorialRevealOrderSelectionSchema, EditorialRevealSchema } from '../domain/models/editorialReveal';
 import { DialogueVoiceSpliceInputSchema } from '../domain/services/DialogueVoiceSplice';
 import { AppearanceTurnInputSchema } from '../domain/models/appearanceTurn';
@@ -1081,6 +1081,21 @@ const PropMouthActionInputSchema = z.strictObject({
   depthMode: z.enum(['preserve', 'inherit']).optional(),
 });
 
+export const DesktopMusePropRevisionCommandSchema = z.strictObject({ name: z.literal('script.prop-revision'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('plan'), request: MusePropRevisionRequestSchema }),
+    z.strictObject({ kind: z.literal('apply'), request: MusePropRevisionRequestSchema, expectedDigest: z.hash('sha256'), confirm: z.literal(true) }),
+    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
+  ]) });
+export type DesktopMusePropRevisionCommand = z.infer<typeof DesktopMusePropRevisionCommandSchema>;
+
+// The native creator uses the existing authenticated Main query and mutation
+// route. Renderer IPC cannot name an arbitrary query, file or verified command.
+export const DesktopMuseCausalWorkbenchQuerySchema = z.strictObject({
+  name: z.literal('query'),
+  target: z.strictObject({ kind: z.literal('script-source'), sourceId: z.uuid(), causalReview: MuseCausalReviewSchema }),
+  snapshot: SessionSchema.extend({ revision: TimeMsSchema }),
+});
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopEditorialRevealSchema,
   DesktopCameraBorrowSchema,
@@ -1857,11 +1872,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.strictObject({ name: z.literal('script.style.preferences.save'), ...Scene, expectedRevision: TimeMsSchema,
     scope: z.enum(['personal', 'series', 'episode']), values: DirectorPreferencePatchSchema.nullable() }),
   z.strictObject({ name: z.literal('rehearsal.follow-method'), ...Scene, expectedRevision: TimeMsSchema, action: FollowMethodActionSchema }),
-  z.strictObject({ name: z.literal('script.prop-revision'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('plan'), request: MusePropRevisionRequestSchema }),
-    z.strictObject({ kind: z.literal('apply'), request: MusePropRevisionRequestSchema, expectedDigest: z.hash('sha256'), confirm: z.literal(true) }),
-    z.strictObject({ kind: z.literal('withdraw'), sourceId: z.uuid(), operationId: z.uuid(), confirm: z.literal(true) }),
-  ]) }),
+  DesktopMusePropRevisionCommandSchema,
   z.strictObject({ name: z.literal('script.causal-cut'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('plan'), request: MuseCausalShortenSchema }),
     z.strictObject({ kind: z.literal('apply'), request: MuseCausalShortenSchema, expectedDigest: z.hash('sha256') }),
@@ -2146,6 +2157,7 @@ export const DesktopRehearsalWorkbenchCommandSchema = z.union([
   DesktopReferenceFootContactSchema,
   DesktopProductionComparisonWorkbenchSchema,
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
+  DesktopMusePropRevisionCommandSchema, DesktopMuseCausalWorkbenchQuerySchema,
   DesktopDirectorCommandSchema.refine(({ action }) =>
     action.kind === 'list' || action.kind === 'reverse' || action.kind === 'restore' ||
       (action.kind === 'detail' && action.receiptMode === 'brief')),
