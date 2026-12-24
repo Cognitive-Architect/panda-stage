@@ -307,9 +307,7 @@ export function applyOrdinaryPositionRangeRetime(project: Project, shotId: strin
     { startMs: start, endMs: end, mode: input.mode, frames: input.frames ?? 0 });
 }
 
-/** Native all-or-nothing range edits. Only a closed linear pulse surrounded
- * by independently unchanged holds can be moved/scaled without changing
- * interpolated values outside the explicitly authorized source-local range. */
+/** Both boundaries must hold independently. An open flight holds its last value after the final key. */
 export function planOrdinaryPositionGroupRetime(project: Project, shotId: string, raw: OrdinaryPositionGroupRetime,
   createId = () => crypto.randomUUID()) {
   const input = OrdinaryPositionGroupRetimeSchema.parse(raw);
@@ -336,8 +334,11 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
   let edited = base;
   const results = [];
   for (const entry of input.entries) {
+    const layer = shot.layers.find(row => row.id === entry.layerId);
+    const label = `${layer?.name ?? '图层'}（${entry.layerId.slice(0, 8)}）${entry.property.endsWith('X') ? 'X' : 'Y'} 轴`;
+    if (!layer || layer.locked) throw Error(label + '：对象不存在或已锁定。');
     const image = ordinaryImage(base, shotId, entry.layerId);
-    if (!plainOrdinaryImage(base, image, !!span)) throw Error('所选对象存在接触、锁定或共享执行依赖。');
+    if (!plainOrdinaryImage(base, image, !!span)) throw Error(label + '：存在接触、锁定或共享执行依赖。');
     const track = targetTracks(image.layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId: entry.layerId })
       .find(row => row.property === entry.property);
     const selected = entry.expectedKeys;
@@ -350,13 +351,22 @@ export function planOrdinaryPositionGroupRetime(project: Project, shotId: string
     const before = track?.keys[startIndex - 1], after = track?.keys[endIndex + 1];
     const startMs = frameTimeMs(Math.min(startFrame, newStartFrame));
     const endMs = frameTimeMs(Math.max(endFrame, newEndFrame));
-    if (!track || startIndex < 0 || endIndex <= startIndex || stableReceiptJson(track.keys.slice(startIndex, endIndex + 1)) !== stableReceiptJson(selected) ||
-        selected.some(key => !isValidFrameTime(key.timeMs) || key.dialogueAnchorId || key.curveToNext || key.interpolationToNext !== 'linear') ||
-        first.value !== last.value || (before && (before.value !== first.value || before.curveToNext || before.dialogueAnchorId)) ||
-        (after && (after.value !== last.value || after.dialogueAnchorId)) || newStartFrame < 0 ||
-        startMs < input.startMs || endMs >= input.endMs ||
-        input.protectedRanges?.some(range => range.startMs <= endMs && range.endMs > startMs))
-      throw Error('选段已变更、插值不独立或超出授权/保护区间。');
+    if (!track || startIndex < 0 || endIndex <= startIndex ||
+        stableReceiptJson(track.keys.slice(startIndex, endIndex + 1)) !== stableReceiptJson(selected))
+      throw Error(label + '：选段已变更，请重新选择。');
+    const invalid = selected.find(key => !isValidFrameTime(key.timeMs) || key.dialogueAnchorId ||
+      key.curveToNext || key.interpolationToNext !== 'linear');
+    if (invalid) throw Error(label + '：' + invalid.timeMs + ' ms 有锁点或非线性插值。');
+    if ((!before && first.value !== last.value) || (before && (before.value !== first.value ||
+        before.curveToNext || before.dialogueAnchorId || before.interpolationToNext !== 'linear' ||
+        frameTimeMs(newStartFrame) <= before.timeMs)))
+      throw Error(label + '：起点会影响前键或相邻插值。');
+    if (after && (after.value !== last.value || after.dialogueAnchorId || frameTimeMs(newEndFrame) >= after.timeMs))
+      throw Error(label + '：终点会影响后键或相邻插值。');
+    if (newStartFrame < 0 || startMs < input.startMs || endMs >= input.endMs)
+      throw Error(label + (newStartFrame < 0 || startMs < input.startMs ? '：起点超出授权区间。' : '：终点超出授权区间。'));
+    if (input.protectedRanges?.some(range => range.startMs <= endMs && range.endMs > startMs))
+      throw Error(label + '：选段或目标范围与保护区间重叠。');
     const target = { shotId, target: { kind: 'layer' as const, layerId: entry.layerId }, property: entry.property };
     // If shrinking, shrink before moving; if growing, move before growing
     // when moving left so an intermediate would not force a false collision.

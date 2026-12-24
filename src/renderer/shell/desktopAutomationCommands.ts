@@ -312,6 +312,18 @@ function editProject(project: Project, operation: PureEdit): { project: Project;
     label: '应用操作配方', target: { shotId, layerId, recipeId, startMs } };
 }
 
+function captureOccurrenceSelection(shotId: string) {
+  const owner = editorProjectStore.getProjectInstanceId();
+  const ids = selectionStore.getSelectedLayerIds(), primary = selectionStore.getSelectedLayerId();
+  const anchor = selectionStore.getSelectionAnchorLayerId(), bound = selectionStore.isLayerSelectionScopeBound();
+  const items = selectionStore.getSelectedTimeItems(), anchorId = selectionStore.getTimeSelectionAnchorId();
+  return () => {
+    if (editorProjectStore.getProjectInstanceId() !== owner || shotStore.getCurrentShotId() !== shotId) return;
+    if (primary) selectionStore.restoreLayerSelection(ids, primary, anchor, bound);
+    selectionStore.selectTimeItems(items, { anchorId });
+  };
+}
+
 type SerialOperation = PureEdit | { name: 'undo' };
 function commitOne(operation: SerialOperation): DesktopAutomationResult {
   const current = editorProjectStore.getSnapshot()!;
@@ -1033,8 +1045,12 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...prepared.receipt });
     }
     if (isSharedAuthoringEdit(command)) {
+      const restore = command.name === 'layer.keyframe' && command.edit.kind === 'retime-position-group' &&
+        !command.edit.preview && command.edit.occurrenceId && shotStore.getCurrentShotId() === command.shotId
+        ? captureOccurrenceSelection(command.shotId) : undefined;
       const change = editorProjectStore.editProjectWithResult<Record<string, unknown>>(
         project => applySharedAuthoringEdit(project, command),
+        { replayEffects: restore && { afterUndo: restore, afterRedo: restore } },
       );
       return outcome(current.revision, { command: command.name, ...change.value });
     }

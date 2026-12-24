@@ -184,8 +184,21 @@ export function planEditorialCueRetime(project: Project, input: Input, createId 
   const toMs = sourceAt(toFrame);
   if (!inside(toMs) || toMs === fromMs || toFrame > 0 && sample(toFrame - 1) >= span.startMs && sourceAt(toFrame - 1) >= toMs)
     throw new Error('目标成片帧不能单独映射为新的接点；原演法保留。');
-  const working = span.shot === original ? project : { ...project,
-    shots: project.shots.map(row => row.id === original.id ? span.shot : row) };
+  // A pinned take can move just the recording while inheriting the source
+  // sync offset. Use its audible position only when retiming that occurrence.
+  let local = span.shot;
+  if (picked.takeId && cue.driver.kind === 'marker' && cue.audioSyncOffsets?.length) {
+    const offsets = cue.audioSyncOffsets.map(sync => {
+      const clip = span.shot.audioClips.find(row => row.id === sync.clipId);
+      const source = original.audioClips.find(row => row.id === sync.clipId);
+      if (!source || clip?.syncPointSourceMs === undefined || clip.startMs === source.startMs ||
+          cue.lockedAudioClipIds?.includes(sync.clipId)) return sync;
+      return { ...sync, offsetMs: clip.startMs + clip.syncPointSourceMs - clip.offsetMs - fromMs };
+    });
+    local = { ...span.shot, effectCues: span.shot.effectCues?.map(row => row.id === cue.id
+      ? { ...cue, audioSyncOffsets: offsets } : row) };
+  }
+  const working = local === original ? project : { ...project, shots: project.shots.map(row => row.id === original.id ? local : row) };
   let native = planEffectCueRetime(working, original.id, input.cueId, toMs, input.audioPolicy);
   let compressed: SecondaryOption | undefined;
   if (native.receipt.conflicts.length || !native.receipt.changed) {
