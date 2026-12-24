@@ -2005,11 +2005,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const sources = action.picks.map(({ setId, candidateVersion, pick }) => {
         const origin = sets.get(setId);
         const candidate = origin?.candidates.get(pick.candidateId);
-        if (!origin?.batch || origin.batch.grid || origin.revision !== action.expectedRevision ||
+        if (!origin?.batch || origin.revision !== action.expectedRevision ||
             batchBaselineDigest(origin.base) !== identity || !candidate || candidate.version !== candidateVersion ||
             !origin.batch.rows.some(row => row.id === candidate.id && row.status === 'ready') ||
             candidate.retained || candidate.adoptionGate || candidate.artworkVersions.length || candidate.batchArtworkBindings?.length)
-          throw new Error('只接受当前同一正式基线、已完成且明确版本的普通批次原生候选；素材换源、网格文件证据或特殊授权须原路径核对。');
+          throw new Error('只接受当前同一正式基线、已完成且明确版本的普通批次原生候选；素材换源、特殊授权须原路径核对。');
         return { origin, candidate, pick };
       });
       const shotIds = sources[0]!.origin.shotIds;
@@ -2041,6 +2041,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     }
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (set.crossBatchLocks && action.kind === 'batch-status')
+      return result({ status: 'batch-status', setId: set.id, crossBatchBridge: true, revision: set.revision });
     if (set.crossBatchLocks && !['combine', 'compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
       return { ok: false, code: 'INVALID_REQUEST', message: '跨批合版只在当前正式版本核对采纳，不派生或留存旧授权。' };
     if (set.crossBatchLocks && set.revision !== editor.current.revision && action.kind !== 'release')

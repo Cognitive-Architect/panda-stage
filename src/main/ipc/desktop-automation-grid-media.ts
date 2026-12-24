@@ -15,8 +15,8 @@ export const gridCatalogDigest = (project: Project) => createHash('sha256').upda
 /** Pin the real bytes at registration using the same trusted project asset
  * reader as Genesis, including newly pinned legacy assets. Whole selected
  * shot dependencies and every declared artwork choice belong to this plan. */
-export async function pinGridMedia(root: string, project: Project, shotIds: readonly string[], grid: Grid): Promise<GridMediaPin> {
-  const ids = new Set<string>();
+export async function pinGridMedia(root: string, project: Project, shotIds: readonly string[], grid?: Grid, additionalAssetIds: readonly string[] = []): Promise<GridMediaPin> {
+  const ids = new Set<string>(additionalAssetIds);
   let unresolved = 0;
   for (const shotId of shotIds) {
     const closure = projectShotAssetClosure(project, shotId);
@@ -24,7 +24,7 @@ export async function pinGridMedia(root: string, project: Project, shotIds: read
     unresolved += closure.issueCount;
     for (const id of closure.assetIds) ids.add(id);
   }
-  for (const axis of grid.axes) if (axis.kind === 'artwork-source') {
+  for (const axis of grid?.axes ?? []) if (axis.kind === 'artwork-source') {
     ids.add(axis.originalAssetId);
     for (const id of axis.values) ids.add(id);
   }

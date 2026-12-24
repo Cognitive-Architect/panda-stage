@@ -1654,6 +1654,104 @@ it.each([
   }
 }, 25_000);
 
+it('pins formal cross-batch sources and rechecks actual media before native merge and adoption', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cross-batch-media-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '跨批素材核对' });
+  const fixture = buildProject();
+  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), png);
+    return { ...asset, relativePath, width: 16, height: 12, sha256: createHash('sha256').update(png).digest('hex') };
+  }));
+  const audioId = randomUUID(), replacementId = randomUUID(), clipId = randomUUID();
+  const wave = Buffer.alloc(44 + 16000);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(8000, 24); wave.writeUInt32LE(16000, 28); wave.writeUInt16LE(2, 32);
+  wave.writeUInt16LE(16, 34); wave.write('data', 36); wave.writeUInt32LE(16000, 40);
+  const replacementWave = Buffer.from(wave); replacementWave.writeInt16LE(1234, 44);
+  const changedWave = Buffer.from(wave); changedWave.writeInt16LE(-1234, 44);
+  const replacementFile = path.join(root, 'assets/replacement.wav');
+  await writeFile(path.join(root, 'assets/original.wav'), wave);
+  await writeFile(replacementFile, replacementWave);
+  // Replacement is intentionally absent from original scene closure.
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id,
+    assets: [...assets,
+      { id: audioId, kind: 'audio', name: '原声', relativePath: 'assets/original.wav', mimeType: 'audio/wav', durationMs: 1000,
+        sha256: createHash('sha256').update(wave).digest('hex') },
+      { id: replacementId, kind: 'audio', name: '新声', relativePath: 'assets/replacement.wav', mimeType: 'audio/wav', durationMs: 1000,
+        sha256: createHash('sha256').update(replacementWave).digest('hex') }],
+    shots: fixture.shots.map(shot => ({ ...shot, audioClips: [{ id: clipId, assetId: audioId, name: '巴掌',
+      role: 'sfx', startMs: 0, endMs: 400, offsetMs: 0, volume: 1 }] })),
+  }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const expectedRevision = initial.revision;
+  const start = async (declaration: object) => {
+    const setId = randomUUID();
+    expect(await gui({ kind: 'start-batch', planId: setId, expectedRevision, goal: '跨批', shotIds: [IDS.shot], ...declaration }))
+      .toMatchObject({ ok: true, data: { mediaEvidence: 'actual-file-digests' } });
+    const page = await gui({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const candidateId = (page.data.rows as { id: string }[])[0]!.id;
+    expect(await gui({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [candidateId] }))
+      .toMatchObject({ ok: true, data: { ready: 1 } });
+    return { setId, candidateVersion: 1, pick: { candidateId, scope: { shotIds: [IDS.shot] } } };
+  };
+  try {
+    const position = await start({ grid: { version: 1, labelPrefix: '位移', sampling: { kind: 'uniform', count: 1 },
+      axes: [{ kind: 'layer-root-key', label: '位移', shotId: IDS.shot, layerId: IDS.layerAsset,
+        timeMs: 500, property: 'transform.offsetX', values: [72, 80] }] } });
+    const camera = await start({ variants: [{ label: '机位', operations: [
+      { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } },
+      { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.35 } } },
+      { name: 'audio.edit', shotId: IDS.shot, clipId, edit: { kind: 'replace-source', assetId: replacementId } },
+    ] }] });
+    const combine = { kind: 'combine-batches', label: '跨批合版', expectedRevision, picks: [position, camera] };
+    const file = path.join(root, assets.find(asset => asset.id === IDS.assetBg)!.relativePath);
+    const altered = encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(8, 9, 10, 255) });
+    await writeFile(file, altered);
+    expect(await gui(combine)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(file, png);
+    await writeFile(replacementFile, changedWave);
+    expect(await gui(combine)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(replacementFile, replacementWave);
+    expect(await gui({ ...combine, picks: [{ ...position, candidateVersion: 2 }, camera] })).toMatchObject({ ok: false });
+    const merged = await gui(combine);
+    expect(merged, JSON.stringify(merged)).toMatchObject({ ok: true, data: { mediaEvidence: 'actual-file-digests' } });
+    if (!merged.ok) throw Error(merged.message);
+    const candidateId = (merged.data.candidate as { id: string }).id;
+    const bridge = merged.data.setId as string;
+    expect(await gui({ kind: 'compare', setId: bridge, candidateIds: [candidateId] })).toMatchObject({ ok: true });
+    expect(await gui({ kind: 'preview', setId: bridge, candidateId, shotId: IDS.shot })).toMatchObject({ ok: true });
+    await writeFile(file, altered);
+    expect(await gui({ kind: 'confirm', setId: bridge, candidateId, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    await writeFile(file, png);
+    await writeFile(replacementFile, changedWave);
+    expect(await gui({ kind: 'confirm', setId: bridge, candidateId, expectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+    await writeFile(replacementFile, replacementWave);
+    expect(await gui({ kind: 'confirm', setId: bridge, candidateId, expectedRevision }))
+      .toMatchObject({ ok: true, data: { changed: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.audioClips?.[0]?.assetId).toBe(replacementId);
+  } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it('invalidates only isolated changed grid artwork rows and preserves original independent candidates', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-grid-isolated-media-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();

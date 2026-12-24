@@ -415,7 +415,26 @@ export async function startDesktopAutomation(options: {
   type GridProof = { session: ProductionReceipt['session']; root: string; revision: number; baseline: string;
     shotIds: string[]; grid: z.infer<typeof RehearsalBatchGridSchema>; media: GridMediaPin;
     isolatedInvalidation?: { assetIds: string[]; preservedIds: string[] } };
+  type BatchMediaProof = Pick<GridProof, 'session' | 'root' | 'revision' | 'baseline' | 'shotIds' | 'media'>;
+  const ordinaryBatchProofs = new Map<string, BatchMediaProof>();
+  const crossBatchProofs = new Map<string, BatchMediaProof>();
   const gridProofs = new Map<string, GridProof>();
+  function batchMediaLive(proof: BatchMediaProof, session: GridProof['session']) {
+    const snapshot = options.readLiveProjectSnapshot?.(proof.root);
+    return sameProductionSession(proof.session, session) && snapshot?.openInstanceId === session.instanceId &&
+      snapshot.project.id === session.projectId && snapshot.revision === proof.revision &&
+      gridCatalogDigest(snapshot.project) === proof.baseline ? snapshot.project : undefined;
+  }
+  async function recheckBatchProof(proof: BatchMediaProof, session: GridProof['session']) {
+    const project = batchMediaLive(proof, session);
+    if (!project || !gridMediaReady(proof.media)) return false;
+    const pin = await pinProjectMedia(proof.root, project, new Set(proof.media.rows.map(row => row.assetId))).catch(() => undefined);
+    return !!pin && isDeepStrictEqual(pin, proof.media) && !!batchMediaLive(proof, session);
+  }
+  function boundedBatchProof(map: Map<string, BatchMediaProof>, id: string, proof: BatchMediaProof) {
+    map.set(id, proof);
+    if (map.size > 128) map.delete(map.keys().next().value!);
+  }
   const gridBusy = new Set<string>();
   const screeningBusy = new Set<string>();
   const gridMediaDigest = (media: GridMediaPin) => createHash('sha256').update(stableReceiptJson(media)).digest('hex');
@@ -3355,6 +3374,15 @@ export async function startDesktopAutomation(options: {
         // media. Before a known grid is actually observed or retained/adopted,
         // verify its original file proof instead of treating readiness as evidence.
         if (action.kind === 'preview' || action.kind === 'observe' || action.kind === 'retain' || action.kind === 'confirm') {
+          const crossProof = crossBatchProofs.get(action.setId);
+          if (crossProof) {
+            if (action.kind === 'observe' && (action.continuous?.projectTimeline || action.continuous?.editorialSequenceId ||
+                !crossProof.shotIds.includes(action.shotId)) || action.kind === 'preview' && !crossProof.shotIds.includes(action.shotId) ||
+                !await recheckBatchProof(crossProof, command.session) || crossBatchProofs.get(action.setId) !== crossProof) {
+              reply(failure('REVISION_CONFLICT', '跨批实际素材或观察范围已变化。')); return;
+            }
+            if (socket.destroyed) return;
+          }
           const proof = gridProofs.get(action.setId);
           if (proof) {
             const scope = await new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
@@ -3390,7 +3418,7 @@ export async function startDesktopAutomation(options: {
               reply(failure('REVISION_CONFLICT', media && gridMediaConflict(proof.media, media) || '原网格实际素材已变化，请重新登记。')); return;
             }
             if (socket.destroyed) return;
-          } else {
+          } else if (!crossProof) {
             const id = action.setId;
             if (gridBusy.has(id)) { reply(failure('UNAVAILABLE', '同一网格正在核对，等待原回执。')); return; }
             gridBusy.add(id);
@@ -3399,7 +3427,7 @@ export async function startDesktopAutomation(options: {
               undefined, async result => { gridBusy.delete(id); resolve(result); return undefined; }));
             if (socket.destroyed) return;
             if (page.ok && (page.data.status !== 'batch-status' || page.data.setId !== id ||
-                'gridVersion' in page.data || 'baselineDigest' in page.data)) {
+                'gridVersion' in page.data || 'baselineDigest' in page.data || 'crossBatchBridge' in page.data)) {
               reply(failure('REVISION_CONFLICT', '原网格实际素材证明已不存在，请重新登记。')); return;
             }
             // Non-batch rehearsals have no batch page. Leave their original
@@ -3407,6 +3435,93 @@ export async function startDesktopAutomation(options: {
             // not bypass the proof check.
             if (!page.ok && page.code !== 'INVALID_REQUEST' && page.code !== 'NOT_FOUND') { reply(page); return; }
           }
+        }
+        // Ordinary registration retains the real dependency byte pin too.
+        // Its normal native path remains available when no proof can be
+        // established; such a batch simply cannot enter a cross-batch merge.
+        if (action.kind === 'start-batch' && !action.grid && options.readLiveProjectSnapshot) {
+          const id = action.planId;
+          gridBusy.add(id);
+          readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+            void (async () => {
+              let proof: BatchMediaProof | undefined;
+              if (scope.ok) try {
+                const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+                if (snapshot && snapshot.openInstanceId === command.session.instanceId &&
+                    snapshot.project.id === command.session.projectId && snapshot.revision === action.expectedRevision) {
+                  const extra = (action.variants ?? []).flatMap(variant => variant.operations.flatMap(op =>
+                    op.name === 'audio.place' ? [op.assetId] : op.name === 'audio.edit' && op.edit.kind === 'replace-source' ?
+                      [op.edit.assetId] : op.name === 'shot.artwork-return' ? [op.input.originalAssetId, op.input.replacementAssetId] : []));
+                  const media = await pinGridMedia(scope.root, snapshot.project, action.shotIds, undefined, extra);
+                  const candidate = { session: command.session, root: scope.root, revision: action.expectedRevision,
+                    baseline: gridCatalogDigest(snapshot.project), shotIds: action.shotIds, media };
+                  if (gridMediaReady(media) && batchMediaLive(candidate, command.session)) proof = candidate;
+                }
+              } catch { /* ordinary native registration remains available */ }
+              if (socket.destroyed) { gridBusy.delete(id); return; }
+              dispatch(readyWindow, command, undefined, async result => {
+                try {
+                  if (proof && result.ok && result.data.status === 'batch-registered' && result.data.registration === 'new' &&
+                      result.data.setId === id && result.data.revision === action.expectedRevision &&
+                      await recheckBatchProof(proof, command.session)) {
+                    boundedBatchProof(ordinaryBatchProofs, id, proof);
+                    return { ...result, data: { ...result.data, mediaEvidence: 'actual-file-digests', mediaEvidenceScope: 'registration-only' } };
+                  }
+                  return result;
+                } finally { gridBusy.delete(id); }
+              });
+            })();
+          });
+          return;
+        }
+        if (action.kind === 'combine-batches') {
+          const ids = [...new Set(action.picks.map(row => row.setId))];
+          const source = (id: string) => gridProofs.get(id) ?? ordinaryBatchProofs.get(id);
+          const proofs = ids.map(source);
+          if (ids.some(id => gridBusy.has(id)) || proofs.some(proof => !proof ||
+              'isolatedInvalidation' in proof && proof.isolatedInvalidation ||
+              proof.revision !== action.expectedRevision || !gridMediaReady(proof.media))) {
+            reply(failure('REVISION_CONFLICT', '跨批来源没有已登记的实际素材证明或正在核对。')); return;
+          }
+          const common = proofs[0]!;
+          const scopeKey = JSON.stringify([...common.shotIds].sort());
+          if (proofs.some(proof => proof!.root !== common.root || proof!.baseline !== common.baseline ||
+              !sameProductionSession(proof!.session, command.session) || JSON.stringify([...proof!.shotIds].sort()) !== scopeKey)) {
+            reply(failure('REVISION_CONFLICT', '跨批素材基线或镜头范围不兼容。')); return;
+          }
+          for (const id of ids) gridBusy.add(id);
+          const unlock = () => ids.forEach(id => gridBusy.delete(id));
+          void (async () => {
+            try {
+              const mediaRows = new Map<string, GridMediaPin['rows'][number]>();
+              for (const proof of proofs) for (const row of proof!.media.rows) {
+                const previous = mediaRows.get(row.assetId);
+                if (previous && !isDeepStrictEqual(previous, row)) {
+                  unlock(); reply(failure('REVISION_CONFLICT', '跨批次原始素材版本不一致。')); return;
+                }
+                mediaRows.set(row.assetId, row);
+              }
+              const combined: BatchMediaProof = { ...common, media: { rows: [...mediaRows.values()].sort((a, b) => a.assetId.localeCompare(b.assetId)), unresolved: 0 } };
+              if (!await recheckBatchProof(combined, command.session) || ids.some((id, i) => source(id) !== proofs[i]) || socket.destroyed) {
+                unlock(); reply(failure('REVISION_CONFLICT', '跨批实际素材或工程版本变化。')); return;
+              }
+              dispatch(readyWindow, command, undefined, async result => {
+                try {
+                  if (!result.ok || result.data.status === 'conflict') return result;
+                  const shape = z.object({ setId: z.uuid(), baselineDigest: z.hash('sha256'),
+                    sourceBatches: z.array(z.object({ setId: z.uuid(), candidateId: z.uuid(), candidateVersion: z.int().positive() })) }).safeParse(result.data);
+                  if (!shape.success || shape.data.baselineDigest !== common.baseline ||
+                      !isDeepStrictEqual(shape.data.sourceBatches, action.picks.map(row => ({
+                        setId: row.setId, candidateId: row.pick.candidateId, candidateVersion: row.candidateVersion,
+                      }))) || !await recheckBatchProof(combined, command.session) || ids.some((id, i) => source(id) !== proofs[i]))
+                    return failure('REVISION_CONFLICT', '不能证明确切跨批回执；不授予合版素材授权。');
+                  boundedBatchProof(crossBatchProofs, shape.data.setId, combined);
+                  return { ...result, data: { ...result.data, mediaEvidence: 'actual-file-digests', mediaEvidenceScope: 'checked-for-this-request' } };
+                } finally { unlock(); }
+              });
+            } catch { unlock(); reply(failure('COMMAND_FAILED', '跨批实际素材证明不可用。')); }
+          })();
+          return;
         }
         const gridStart = action.kind === 'start-batch' && action.grid ? action : undefined;
         const gridRebuild = action.kind === 'batch-rebuild' ? action : undefined;
@@ -3547,13 +3662,16 @@ export async function startDesktopAutomation(options: {
         if (action.kind === 'batch-status' || action.kind === 'batch-shortlist' || action.kind === 'release' ||
             action.kind === 'derive' || action.kind === 'combine') {
           const proof = gridProofs.get(action.setId);
-          if (proof && sameProductionSession(proof.session, command.session)) {
+          const sourceProof = proof ?? ordinaryBatchProofs.get(action.setId) ?? crossBatchProofs.get(action.setId);
+          if (sourceProof && sameProductionSession(sourceProof.session, command.session)) {
             const modifiesGrid = action.kind !== 'batch-status';
             if (modifiesGrid) gridBusy.add(action.setId);
             dispatch(readyWindow, command, undefined, result => {
               if (modifiesGrid) gridBusy.delete(action.setId);
               if (result.ok && action.kind === 'release' && !action.candidateId) {
                 if (gridProofs.get(action.setId) === proof) gridProofs.delete(action.setId);
+                if (ordinaryBatchProofs.get(action.setId) === sourceProof) ordinaryBatchProofs.delete(action.setId);
+                if (crossBatchProofs.get(action.setId) === sourceProof) crossBatchProofs.delete(action.setId);
                 return result;
               }
               return action.kind === 'batch-status' || action.kind === 'batch-shortlist' ? gridReply(result, proof) : result;
@@ -3911,6 +4029,7 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal' && command.action.kind === 'confirm') {
         const { observeAfter, setId, candidateId, acceptPartialMedia, adoption, reviewOccurrence } = command.action;
+        const crossConfirmationProof = crossBatchProofs.get(setId);
         if (command.session.sessionId !== sessionId) {
           reply(failure('STALE_SESSION', 'The requested desktop session is no longer active.'));
           return;
@@ -4116,6 +4235,11 @@ export async function startDesktopAutomation(options: {
             if ((reaction || styleProof) && !await currentStyleSound()) {
               release?.(); return failure('REVISION_CONFLICT', '原声或反应音效的实际素材版本已变化，未采纳。');
             }
+            if (crossConfirmationProof && (crossBatchProofs.get(setId) !== crossConfirmationProof ||
+                scope.root !== crossConfirmationProof.root || !await recheckBatchProof(crossConfirmationProof, command.session) ||
+                crossBatchProofs.get(setId) !== crossConfirmationProof)) {
+              release?.(); return failure('REVISION_CONFLICT', '跨批素材在正式采纳前已变化，未采纳。');
+            }
             if (socket.destroyed) { release?.(); return; }
             dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
               if (!result.ok) return result;
@@ -4235,7 +4359,8 @@ export async function startDesktopAutomation(options: {
         const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
           (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
-          command.action.kind === 'start-batch' && command.action.grid && gridBusy.has(command.action.planId) ||
+          command.action.kind === 'start-batch' && gridBusy.has(command.action.planId) ||
+          command.action.kind === 'combine-batches' && command.action.picks.some(row => gridBusy.has(row.setId)) ||
           (command.action.kind === 'batch-rebuild' || command.action.kind === 'batch-advance' || command.action.kind === 'batch-refresh-media' ||
             command.action.kind === 'batch-shortlist' || command.action.kind === 'derive' || command.action.kind === 'combine' ||
             command.action.kind === 'release') && gridBusy.has(command.action.setId)
