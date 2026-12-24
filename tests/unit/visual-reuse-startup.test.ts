@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -10,14 +10,40 @@ async function fixture(packaged = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'visual-start-'));
   const page = path.join(root, 'hidden.html');
   await writeFile(page, '<script src="./assets/hidden-abcdef12.js"></script>');
-  const window = { visualCacheIdentity: 'canvas:png:0' };
+  const window = { visualCacheIdentity: 'canvas:png:0', invalidateVisualCache: vi.fn() };
   const gpu = vi.fn(async () => ({ gpuDevice: [{ active: true }], auxAttributes: { glRenderer: 'ANGLE' } }));
   const app = {
     isPackaged: packaged, getPath: () => root, getGPUInfo: gpu, getGPUFeatureStatus: () => ({ rasterization: 'enabled' }),
     commandLine: { hasSwitch: () => false, getSwitchValue: () => '' }, getLocale: () => 'zh-CN',
   };
-  return { root, window, gpu, start: () => startVisualReuse(app, window, page) };
+  return { root, page, window, gpu, start: () => startVisualReuse(app, window, page) };
 }
+
+it('retires the old window and frames when a static source build changes in place', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture();
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  const reuse = f.start();
+  await reuse.ready;
+  const first = reuse.readVisualEpoch();
+  expect(first).toBeTruthy();
+  await writeFile(f.page, '<script src="./assets/hidden-12345678.js"></script>');
+  // A same-size rewrite can share the original timestamp on coarse filesystems.
+  await utimes(f.page, 1, 1);
+  expect(reuse.readVisualEpoch()).toBeUndefined();
+  expect(f.window.invalidateVisualCache).toHaveBeenCalledOnce();
+  await reuse.ready;
+  const second = reuse.readVisualEpoch();
+  expect(second).toBeTruthy();
+  expect(second).not.toBe(first);
+  expect(reuse.readVisualEpoch()).toBe(second);
+  await rm(f.page);
+  expect(reuse.readVisualEpoch()).toBeUndefined();
+  await writeFile(f.page, '<script src="./assets/hidden-87654321.js"></script>');
+  expect(reuse.readVisualEpoch()).toBeUndefined();
+  await reuse.ready;
+  expect(reuse.readVisualEpoch()).toBeTruthy();
+});
 
 it('verifies static source previews without opening persistent export storage', async ({ onTestFinished }) => {
   vi.stubEnv('VITE_DEV_SERVER_URL', '');
