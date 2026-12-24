@@ -80,6 +80,7 @@ import { enterCompositionEditor, exitCompositionEditor } from './compositionEdit
 import { editNativeLibraryMode } from '../../domain/services/NativeResourceLibraryInstallation';
 import { setResourceLibraryCharacterMode } from '../../domain/services/ResourceLibraryCharacterSync';
 import { shotApproval } from '../../domain/services/ShotFinalService';
+import { applyShotTakeComposition, planShotTakeComposition } from '../../domain/services/ShotTakeComposeService';
 import { listShotTakes } from '../../domain/services/ShotTakeService';
 import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutomationDirectorUnit';
 import { directorKeyConflictValues, directorReverseGroups, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
@@ -1975,6 +1976,32 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     if (command.name === 'effects.unbind') {
       editorProjectStore.editProject(project => unbindEffectCue(project, command.shotId, command.cueId), '解除特效关联');
       return outcome(current.revision, { command: command.name, cueId: command.cueId });
+    }
+    if (command.name === 'shot.take.compose.plan') {
+      const plan = planShotTakeComposition(current.project, command);
+      const previewed = command.previewInEditor && plan.candidateProject
+        ? previewDraft(plan.candidateProject, command.shotId, 'shot', {
+          width: plan.candidateProject.width, height: plan.candidateProject.height, fit: 'contain', startTimeMs: command.startTimeMs ?? 0,
+        })
+        : undefined;
+      return outcome(current.revision, {
+        command: command.name, shotId: plan.shotId, baseTakeId: plan.baseTakeId,
+        canApply: plan.canApply, conflicts: plan.conflicts, sources: plan.sources,
+        ...(previewed !== undefined ? { previewed } : {}),
+      });
+    }
+    if (command.name === 'shot.take.compose.apply') {
+      let appliedTakeId = '';
+      let appliedSources: ReturnType<typeof planShotTakeComposition>['sources'] | undefined;
+      editorProjectStore.editProject(project => {
+        const applied = applyShotTakeComposition(project, command);
+        appliedTakeId = applied.takeId;
+        appliedSources = applied.plan.sources;
+        return applied.project;
+      }, '合成跨版创作方案');
+      return outcome(current.revision, {
+        command: command.name, shotId: command.shotId, takeId: appliedTakeId, sources: appliedSources,
+      });
     }
     if (command.name === 'composition.list') return outcome(current.revision, {
       command: command.name, compositions: (current.project.compositions ?? []).map(item =>
