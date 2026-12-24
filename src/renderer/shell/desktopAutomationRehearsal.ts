@@ -55,6 +55,7 @@ import { resolveCompositionAudioClips } from '../../domain/composition-playback'
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
+import type { ComicListenerTrialAuthorization, ComicListenerTrialReceipt } from '../../domain/models/comicPerfCue';
 import { followEffectCues } from '../../domain/services/EffectCueService';
 import {
   analyzeRehearsalSharedImpact,
@@ -88,7 +89,7 @@ type BatchArtworkBinding = { layerId: string; version: ShotArtworkVersions };
 type AdoptionGate = NonNullable<RehearsalDraft['adoptionGate']>;
 type RetimeBaseline = NonNullable<RehearsalDraft['retimeBaseline']>;
 type Candidate = { id: string; label: string; version: number; parentIds: string[]; project: Project; changes: RehearsalChange[];
-  adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
+  comicListenerTrial?: ComicListenerTrialReceipt; adoptionGate?: AdoptionGate; followingPaths: RehearsalSelector[][]; cost: number; artworkVersions: ShotArtworkVersions[]; batchArtworkBindings?: BatchArtworkBinding[]; retained?: RehearsalDraft; retimeBaseline?: RetimeBaseline; combined?: true };
 
 type BatchRow = { id: string; label: string; direction?: string; gridRow?: GridRow; operations?: Variant['operations']; cost: number; attempts: number;
   status: 'pending' | 'ready' | 'failed' | 'released'; error?: string };
@@ -127,6 +128,7 @@ type Set = {
   assemblyHandRepair?: Z.infer<typeof AssemblyHandRepairOperationGuardSchema>;
   assemblyHandPreviewed?: boolean;
   liveComicCue?: true;
+  comicListenerTrial?: ComicListenerTrialAuthorization;
   soundTrial?: true;
   soundTrialPreview?: number;
   occurrenceSound?: { sourceAssetId: string; sequenceId: string; occurrenceId: string; cueId: string; clipId: string; unavailable: { mode: OccurrenceSoundInput['mode']; reason: string }[]; accepted?: { takeId: string; revision: number }; choices: Map<string, { mode: OccurrenceSoundInput['mode']; plan: ReturnType<typeof planOccurrenceSound> }>; viewed: globalThis.Set<string> };
@@ -460,6 +462,7 @@ function summary(candidate: Candidate, projectForImpact: Project) {
   const impact = analyzeRehearsalSharedImpact(projectForImpact, candidate.project);
   return {
     id: candidate.id, version: candidate.version, label: candidate.label, parentIds: candidate.parentIds,
+    ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
     changed: candidate.changes.length, paths: candidate.changes.map(change => change.path),
     ...(reportsCueImpact(candidate) ? candidateImpact(projectForImpact, candidate.project, candidate.changes, candidate.followingPaths) : {}),
     ...(impact.hasSharedChanges ? { sharedImpact: impact } : {}),
@@ -1775,12 +1778,32 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             trialOps.some(row => identity(row) !== identity(trialOps[0]!)))
           return { ok: false, code: 'INVALID_REQUEST', message: '同组响点试听必须是同一授权音效的提前、正拍、静音三个独立选择。' };
       }
+      const listenerOps = action.variants.flatMap(variant => variant.operations.flatMap(op => {
+        if (op.name !== 'shot.comic-cue') return [];
+        const gaze = op.input.listenerGaze, reaction = op.input.listenerReaction;
+        if (gaze) { const { mode, ...selection } = gaze; return [{ mode, authorization: {
+          channel: 'gaze' as const, shotId: op.shotId, selection,
+        } } as ComicListenerTrialReceipt]; }
+        if (reaction) { const { mode, ...selection } = reaction; return [{ mode, authorization: {
+          channel: 'reaction' as const, shotId: op.shotId, selection,
+        } } as ComicListenerTrialReceipt]; }
+        return [];
+      }));
+      const listenerAuthorization = listenerOps[0]?.authorization;
+      // Existing independent reaction proposals can still prepare a single
+      // alternative. Only a multi-variant comparison needs a matching pair.
+      const independentReaction = listenerAuthorization?.channel === 'reaction' &&
+        action.variants.length === 1 && listenerOps.length === 1;
+      if (listenerAuthorization && !independentReaction && (action.variants.length !== 2 || listenerOps.length !== 2 ||
+          listenerOps[0]!.mode === listenerOps[1]!.mode ||
+          stableReceiptJson(listenerAuthorization) !== stableReceiptJson(listenerOps[1]!.authorization)))
+        return { ok: false, code: 'INVALID_REQUEST', message: '同组听者试演须对应同一知情标记、对白、对象及独立通道的两个不同选择。' };
       const scopeOptions: RehearsalScopeOptions = {
         allowSharedDefinitions: action.allowSharedDefinitions === true,
         allowSharedScenes: action.allowSharedScenes === true,
       };
       const set: Set = { id: crypto.randomUUID(), goal: action.goal, shotIds: action.shotIds, base: editor.current.project,
-        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(trialOps.length && { soundTrial: true as const }) };
+        revision: editor.current.revision, scopeOptions, candidates: new Map(), ...(comicCue && { liveComicCue: true as const }), ...(listenerAuthorization && { comicListenerTrial: listenerAuthorization }), ...(trialOps.length && { soundTrial: true as const }) };
       const limitations: string[] = [];
       const hasLocalSteps = comicCue || action.variants.some(variant => variant.operations.some(op => op.name === 'foot-contact.rehearse' || op.name === 'shot.artwork-return'));
       const handOperation = action.variants.flatMap(row => row.operations).find(op => op.name === 'character.part.instance.edit' &&
@@ -1793,10 +1816,17 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           throw Error('场记回填必须独立试演一个确切换件。');
         set.assemblyHandRepair = handOperation.edit.assemblyRepair;
       }
-      const candidates = hasLocalSteps ? [summary(makeCandidate(set, 'A · 原版', set.base, []), set.base)] : [];
-      for (const variant of action.variants) {
+      const candidates = [];
+      if (hasLocalSteps) {
+        const original = makeCandidate(set, 'A · 原版', set.base, []);
+        if (listenerAuthorization) original.comicListenerTrial = { authorization: listenerAuthorization, mode: 'original' };
+        candidates.push(summary(original, set.base));
+      }
+      for (const [index, variant] of action.variants.entries()) {
         try {
-          candidates.push(summary(build(set, variant), set.base));
+          const candidate = build(set, variant);
+          if (listenerAuthorization) candidate.comicListenerTrial = listenerOps[index];
+          candidates.push(summary(candidate, set.base));
         } catch (error) {
           const step = variant.operations.length === 1 ? variant.operations[0] : undefined;
           if (!(error instanceof FootContactRehearsalLimit) || step?.name !== 'foot-contact.rehearse') throw error;
@@ -1834,6 +1864,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       sets.set(set.id, set);
       return result({ setId: set.id, revision: set.revision, candidates,
+        ...(set.comicListenerTrial && { comicListenerTrial: set.comicListenerTrial }),
         ...(limitations.length ? { limitations } : {}),
         ...(scopeOptions.allowSharedDefinitions || scopeOptions.allowSharedScenes ? { scopeOptions } : {}) });
     }
@@ -3295,6 +3326,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         ...(unfrozenMedia.length ? { unfrozenMedia: unfrozenMedia.slice(0, 128), unfrozenMediaCount: unfrozenMedia.length } : {}),
         ...(beforeConfirmation ? { retainedForConfirmation: true } : {}),
         ...(set.liveComicCue ? { liveComicCue: true } : {}),
+        ...(beforeConfirmation && candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
         ...(comic && { comicChoiceHistory: comic }),
         ...(beforeConfirmation && set.comicLiveArtwork?.has(candidate.id) && { comicLiveArtwork: set.comicLiveArtwork.get(candidate.id) }),
         ...(set.intent?.styleReaction && { styleReaction: set.intent.styleReaction }),
@@ -3415,7 +3447,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         return result({ setId: set.id, candidate: summary(build(set, action.variant, action.candidateId ? find(action.candidateId) : undefined), set.base) });
       case 'compare': {
         let remaining = 64 * 1024;
-        return result({ setId: set.id, goal: set.goal, shotIds: set.shotIds, baseRevision: set.revision, currentRevision: editor.current.revision,
+        return result({ setId: set.id, goal: set.goal, ...(set.comicListenerTrial && { comicListenerTrial: set.comicListenerTrial }), shotIds: set.shotIds, baseRevision: set.revision, currentRevision: editor.current.revision,
           candidates: action.candidateIds.map(id => {
             const candidate = find(id);
             const details = [];
@@ -3854,7 +3886,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           repair.previewed.set(candidate.id, { version: candidate.version, revision: editor.current.revision });
         }
         return result({ status: 'previewed', candidateId: candidate.id, version: candidate.version, shotId: action.shotId,
-          revision: editor.current.revision, ...(action.auditLocation ? { auditLocation: action.auditLocation } : {}),
+          revision: editor.current.revision, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }), ...(action.auditLocation ? { auditLocation: action.auditLocation } : {}),
           ...(retained ? retainedRehearsalCoverage(retained) : {}) });
       }
       case 'retain': {
@@ -4069,7 +4101,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         }
         if (editor.prepareConfirmation) {
           if (rebased.project === current) return result({ status: 'confirmed', candidateId: candidate.id,
-            revision: editor.current.revision, changed: false });
+            revision: editor.current.revision, changed: false, ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }) });
           if (adoption?.mode === 'produce' && proof) candidate.adoptionGate = { required: adoption.required, proof, deferred };
           const changes = withSources(rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.changes);
           const confirmationId = preparedConfirmations.get(candidate) ?? crypto.randomUUID();
@@ -4166,6 +4198,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (repair && revision !== editor.current.revision) repair.accepted = candidate.id;
         return result({
           status: 'confirmed', candidateId: candidate.id, revision, changed: revision !== editor.current.revision,
+          ...(candidate.comicListenerTrial && { comicListenerTrial: candidate.comicListenerTrial }),
           ...(reportsCueImpact(candidate) ? candidateImpact(current, rebased.project,
             rehearsalChanges(current, rebased.project, set.shotIds, set.scopeOptions), candidate.followingPaths) : {}),
           ...(sharedImpact.hasSharedChanges ? { sharedImpact } : {}),

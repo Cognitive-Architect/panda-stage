@@ -2,6 +2,7 @@
 import { ProjectSchema, upsertCharacterActionEvent, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -317,28 +318,55 @@ it('delays or omits an explicit independent listener reaction on the same record
   const root = createRoot(host), sessionId = randomUUID();
   const session = { sessionId, projectId: base.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const seen: Project[] = [];
+  const receipts: Record<string, unknown>[] = [];
   let task: Promise<void> | undefined;
   const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
     const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
       deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), model => { seen.push(model); return true; });
     if (!result.ok) throw Error(result.message);
+    receipts.push(result.data);
     return result.data;
   };
   const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(run); };
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   try {
+    for (const changed of [{ knowledge: 'saw' as const }, { eventId: randomUUID() }, { dialogueId: randomUUID() }, { listenerLayerId: IDS.layerChar }]) {
+      await expect(run({ kind: 'start', goal: '不同授权', shotIds: [shot.id], expectedRevision: before.revision,
+        variants: (['delay-two', 'omit'] as const).map((mode, index) => ({ label: String(index), operations: [{
+          name: 'shot.comic-cue', shotId: shot.id, input: { listenerReaction: { ...reaction, knowledge: 'heard', mode, ...(index ? changed : {}) } },
+        }] })) })).rejects.toThrow('同组听者试演');
+    }
+    const legacy = await run({ kind: 'start', goal: '独立旧反应试演', shotIds: [shot.id], expectedRevision: before.revision,
+      variants: [{ label: '略去', operations: [{ name: 'shot.comic-cue', shotId: shot.id,
+        input: { listenerReaction: { ...reaction, mode: 'omit' } } }] }],
+    });
+    expect(legacy.comicListenerTrial).toMatchObject({ channel: 'reaction', selection: reaction });
+    expect((legacy.comicListenerTrial as { selection: Record<string, unknown> }).selection).not.toHaveProperty('knowledge');
+    expect(legacy.candidates).toHaveLength(2);
+    const legacyCandidate = (legacy.candidates as { id: string; version: number; changed: number }[]).find(row => row.changed > 0)!;
+    const legacyPreview = await run({ kind: 'preview', setId: String(legacy.setId), candidateId: legacyCandidate.id, shotId: shot.id,
+      currentCandidate: { revision: before.revision, version: legacyCandidate.version } });
+    expect(legacyPreview.status).toBe('previewed');
+    expect(seen.at(-1)!.shots[0]).toEqual(plan('omit').shots[0]);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await run({ kind: 'release', setId: String(legacy.setId) });
+    receipts.length = 0;
     await act(() => root.render(createElement(ComicBeatControls, { shot: before.project.shots[0]!, characters: base.characters,
       revision: before.revision, blocked: false, dispatch, release: async id => { await run({ kind: 'release', setId: id }); } })));
     const select = (label: string, value: string) => {
       const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
       act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
     };
-    select('触发对白原声', dialogueId); select('独立听者动作', event.id);
+    select('触发对白原声', dialogueId); select('作者知情标记', 'heard'); select('独立听者动作', event.id);
     const button = [...host.querySelectorAll('button')].find(node => node.textContent === '匿名比较三版')!;
     expect(button.disabled).toBe(false);
     await act(async () => { button.click(); await task; });
     const rows = [...host.querySelectorAll('span')].filter(node => /^方案 [123]$/u.test(node.textContent ?? '')).map(node => node.parentElement!);
     expect(rows).toHaveLength(3);
+    expect(host.querySelector('[data-testid="comic-listener-authorization"]')?.textContent).toContain('已听见');
+    expect(receipts.at(-1)?.comicListenerTrial).toMatchObject({ channel: 'reaction',
+      selection: { ...reaction, knowledge: 'heard' } });
+    expect(receipts.at(-1)?.candidates).toEqual(expect.arrayContaining([expect.objectContaining({ comicListenerTrial: expect.objectContaining({ mode: 'original' }) })]));
     let delayedRow: HTMLElement | undefined;
     for (const row of rows) {
       await act(async () => { [...row.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
@@ -347,8 +375,25 @@ it('delays or omits an explicit independent listener reaction on the same record
     expect(seen.map(model => model.shots[0])).toEqual(expect.arrayContaining([shot, plan('delay-two').shots[0], plan('omit').shots[0]]));
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(delayedRow).toBeDefined();
+    const groupReceipt = receipts.find(row => Array.isArray(row.candidates))!;
+    const delayedPreview = receipts.find(row => row.status === 'previewed' &&
+      (row.comicListenerTrial as { mode: string } | undefined)?.mode === 'delay-two')!;
+    const prepared = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(),
+      appVersion: 'test', deadlineMs: Date.now() + 5000, prepareRehearsalConfirmation: true,
+      command: { name: 'rehearsal', session, action: { kind: 'confirm', setId: groupReceipt.setId,
+        candidateId: delayedPreview.candidateId, expectedRevision: before.revision } },
+    }), () => false);
+    if (!prepared.ok) throw Error(prepared.message);
+    expect(prepared.data.status).toBe('confirmation-draft-ready');
+    expect(RehearsalDraftSchema.parse(prepared.data.retainedDraft).comicListenerTrial).toMatchObject({
+      mode: 'delay-two', authorization: { channel: 'reaction', selection: { ...reaction, knowledge: 'heard' } },
+    });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
     await act(async () => { [...delayedRow!.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!.click(); await task; });
     const adopted = editorProjectStore.getSnapshot()!.project;
+    expect(receipts.find(row => row.status === 'confirmed')?.comicListenerTrial).toMatchObject({
+      mode: 'delay-two', authorization: { channel: 'reaction', selection: { ...reaction, knowledge: 'heard' } },
+    });
     expect(adopted.shots[0]).toEqual(plan('delay-two').shots[0]);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(editorProjectStore.undo()).toBe(true);
@@ -497,4 +542,97 @@ it('tries exactly the native authored impact offset without changing any picture
     expect(previewGeneration).toBe(4);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 
+});
+
+it('compares author-marked independent pupil gaze and neutral two-frame pause on the same native recording and camera', async () => {
+  const { buildBoneFixture } = await import('../helpers/boneTreeFixtures');
+  const fixture = buildBoneFixture(), [eye, head, other] = fixture.partIds;
+  const dialogueId = randomUUID(), assetId = randomUUID(), clipId = randomUUID();
+  const project = ProjectSchema.parse({ ...fixture.project,
+    characters: fixture.project.characters.map(row => row.id === fixture.characterId ? { ...row, headMotionBinding: { partIds: [head] } } : row),
+    assets: [...fixture.project.assets, { id: assetId, kind: 'audio', name: '原声', relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+    shots: fixture.project.shots.map(shot => ({ ...shot, camera: { mode: 'static', keys: [] },
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, x: 1300, y: 450, source: { kind: 'asset', assetId: IDS.assetChar } } : layer),
+      dialogues: [{ id: dialogueId, text: '先看这边', startMs: 500, endMs: 1000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+        voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, audioClipId: clipId }],
+      audioClips: [{ id: clipId, role: 'dialogue', assetId, startMs: 500, endMs: 1000, name: '原声', offsetMs: 0, volume: 1 }],
+    })),
+  });
+  const shot = project.shots[0]!, input = { dialogueId, listenerLayerId: fixture.layerId, targetLayerId: IDS.layerAsset,
+    originPartId: head!, eyePartId: eye!, knowledge: 'heard' as const, holdFrames: 4, travel: 6 };
+  expect(ComicPerfCueSchema.safeParse({ listenerGaze: { ...input, knowledge: undefined, mode: 'immediate' } }).success).toBe(false);
+  const trial = (mode: 'immediate' | 'pause-two') => rehearseComicPerfCue(project, shot.id, { listenerGaze: { ...input, mode } });
+  const immediate = trial('immediate'), paused = trial('pause-two');
+  expect(() => rehearseComicPerfCue(project, shot.id, { listenerGaze: { ...input, holdFrames: 24, mode: 'pause-two' } })).toThrow(/保护范围/u);
+  const locked = ProjectSchema.parse({ ...project, shots: project.shots.map(row => ({ ...row,
+    layers: row.layers.map(layer => layer.id === fixture.layerId ? { ...layer, locked: true } : layer),
+  })) });
+  expect(() => rehearseComicPerfCue(locked, shot.id, { listenerGaze: { ...input, mode: 'immediate' } })).toThrow();
+  const tracks = (value: Project) => value.shots[0]!.layers.find(row => row.id === fixture.layerId)?.shotMotion?.tracks ?? [];
+  const keys = (value: Project) => tracks(value).find(row => row.target.kind === 'character-part' &&
+    row.target.partId === eye && row.property === 'transform.offsetX')!.keys;
+  expect(keys(immediate).find(key => key.timeMs === 500)?.value).toBeGreaterThan(0);
+  expect(keys(paused).find(key => key.timeMs === 542)?.value).toBe(0);
+  expect(keys(paused).find(key => key.timeMs === 583)?.value).toBeGreaterThan(0);
+  for (const model of [immediate, paused]) {
+    expect(model.shots[0]!.camera).toEqual(shot.camera);
+    expect(model.shots[0]!.dialogues).toEqual(shot.dialogues);
+    expect(model.shots[0]!.audioClips).toEqual(shot.audioClips);
+    expect(model.shots[0]!.layers.filter(row => row.id !== fixture.layerId)).toEqual(shot.layers.filter(row => row.id !== fixture.layerId));
+    expect(tracks(model).some(row => row.target.kind === 'character-part' && [head, other].includes(row.target.partId))).toBe(false);
+  }
+  const fallback = rehearseComicPerfCue(project, shot.id, { listenerGaze: { ...input, eyePartId: undefined, mode: 'immediate' } });
+  expect(tracks(fallback).some(row => row.target.kind === 'character-part' && row.target.partId === head)).toBe(true);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host), sessionId = randomUUID();
+  editorProjectStore.open('listener-gaze-trial.pandastage', project);
+  const before = editorProjectStore.getSnapshot()!;
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const seen: Project[] = [];
+  const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
+    const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), model => { seen.push(model); return true; });
+    if (!response.ok) throw Error(response.message);
+    return response.data;
+  };
+  let task: Promise<void> | undefined;
+  const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(run); };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await expect(run({ kind: 'start', goal: '授权错配', shotIds: [shot.id], expectedRevision: before.revision,
+      variants: (['immediate', 'pause-two'] as const).map((mode, i) => ({ label: String(i), operations: [{
+        name: 'shot.comic-cue', shotId: shot.id, input: { listenerGaze: { ...input, mode, knowledge: i ? 'saw' : 'heard' } },
+      }] })) })).rejects.toThrow('同组听者试演');
+    await act(() => root.render(createElement(ComicBeatControls, { shot, project, characters: project.characters, revision: before.revision,
+      blocked: false, dispatch, release: async id => { await run({ kind: 'release', setId: id }); } })));
+    const select = (label: string, value: string) => {
+      const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+    };
+    select('触发对白原声', dialogueId); select('听者', fixture.layerId); select('目光目标', IDS.layerAsset);
+    select('头部参考', head!); select('独立眼睛', eye!);
+    const button = [...host.querySelectorAll('button')].find(node => node.textContent === '匿名比较三版')!;
+    expect(button.disabled).toBe(true);
+    select('作者知情标记', 'heard');
+    expect(button.disabled).toBe(false);
+    await act(async () => { button.click(); await task; });
+    const rows = [...host.querySelectorAll('span')].filter(node => /^方案 [123]$/u.test(node.textContent ?? '')).map(node => node.parentElement!);
+    expect(rows).toHaveLength(3);
+    expect(host.querySelector('[data-testid="comic-listener-authorization"]')?.textContent).toContain('已听见');
+    let pauseRow: HTMLElement | undefined;
+    for (const row of rows) {
+      await act(async () => { [...row.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
+      const model = seen.at(-1)!;
+      if (tracks(model).length && keys(model).some(key => key.timeMs === 583 && key.value > 0) && !keys(model).some(key => key.timeMs === 500 && key.value > 0)) pauseRow = row;
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(pauseRow).toBeDefined();
+    await act(async () => { [...pauseRow!.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!.click(); await task; });
+    const adopted = editorProjectStore.getSnapshot()!.project;
+    expect(adopted.shots[0]!.audioClips).toEqual(shot.audioClips);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
+    expect(ProjectSchema.parse(JSON.parse(JSON.stringify(adopted))).shots[0]).toEqual(adopted.shots[0]);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });

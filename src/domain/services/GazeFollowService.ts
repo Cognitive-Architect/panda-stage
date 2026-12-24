@@ -119,6 +119,7 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
   }
   const eyeIds = new Set(input.eyePartIds), headIds = new Set(input.headPartIds);
   const ids = new Set([...eyeIds, ...headIds]);
+  const movingIds = input.headTravel === 0 ? eyeIds : ids;
   if (!headIds.has(input.originPartId) || !headIds.size || [...eyeIds].some(id => headIds.has(id))) {
     throw new Error('请明确选择头部参考、随头部件和不重叠的独立眼睛。');
   }
@@ -140,7 +141,7 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
   // changing interpolation crossing either guard cannot be replaced.
   const fromMs = frameTimeMs(start - 1), toMs = frameTimeMs(input.endFrame);
   const selectedTracks = clip.tracks.filter(track => track.target.kind === 'character-part' &&
-    ids.has(track.target.partId) && translateChannels.has(track.property));
+    movingIds.has(track.target.partId) && translateChannels.has(track.property));
   const stepRestore = new Set<string>();
   const trackKey = (partId: string, property: string) => `${partId}:${property}`;
   for (const track of selectedTracks) {
@@ -162,7 +163,7 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
   }
   // A live controller or layered character action may already own a Part channel. Do not silently switch its owner.
   const controllerIds = new Set([...Object.keys(actor.controllerValues ?? {}), ...actor.controllerTracks?.map(t => t.controllerId) ?? []]);
-  if (character.controllers?.some(controller => controllerIds.has(controller.id) && controller.samples.some(s => [...ids].some(id =>
+  if (character.controllers?.some(controller => controllerIds.has(controller.id) && controller.samples.some(s => [...movingIds].some(id =>
     s.parts?.[id]?.offsetX !== undefined || s.parts?.[id]?.offsetY !== undefined)))) {
     throw new Error('所选部件已有控制器驱动位移。');
   }
@@ -182,7 +183,7 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
     }
     if (shot.layers.some(layer => {
       const parent = resolveLayerParentBindingAtTime(layer, time);
-      return parent.parentLayerId === actor.id && parent.parentAttachment?.target.kind === 'character-part' && ids.has(parent.parentAttachment.target.partId);
+      return parent.parentLayerId === actor.id && parent.parentAttachment?.target.kind === 'character-part' && movingIds.has(parent.parentAttachment.target.partId);
     })) throw new Error('所选部件已有其他图层挂接，不能单独移动。');
     if (node.characterBonePose?.length) boneInverses.set(frame, characterBonePartDeltas({ character: rig, values: node.animationValues ?? [],
       layerId: actor.id, fixedCharacterCenter: clip.adaptiveBasis.fixedCharacterCenter, protectedPartIds: protectedParts,
@@ -215,7 +216,7 @@ export function planGazeFollow(project: Project, shotId: string, input: GazeFoll
   }
   if (unavailableFrames.length === input.endFrame - start) throw new Error('整个区段均无法定位目标，未生成试演。');
   let tracks = clip.tracks;
-  for (const id of ids) {
+  for (const id of movingIds) {
     const ref = { kind: 'character-part' as const, layerId: actor.id, partId: id };
     for (let frame = start - 1; frame <= input.endFrame; frame++) {
       const current = directions.get(frame) ?? zero;
