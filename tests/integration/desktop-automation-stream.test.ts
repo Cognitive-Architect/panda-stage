@@ -1577,6 +1577,86 @@ it.each([
   }
 }, 25_000);
 
+it('invalidates only isolated changed grid artwork rows and preserves original independent candidates', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-grid-isolated-media-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '独立画稿核对' });
+  const fixture = buildProject();
+  const png = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  const originalAsset = fixture.assets.find(asset => asset.id === IDS.assetBg)!;
+  const alternatives = [randomUUID(), randomUUID()];
+  const alternateBytes = alternatives.map((_, i) => encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(100 + i, 8, 9, 255) }));
+  const assets = await Promise.all([...fixture.assets,
+    ...alternatives.map((id, i) => ({ ...originalAsset, id, name: '画稿' + i, relativePath: 'alt-' + i + '.png' })),
+  ].map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    const bytes = alternateBytes[alternatives.indexOf(asset.id)] ?? png;
+    await writeFile(path.join(root, relativePath), bytes);
+    return { ...asset, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }));
+  const adjacentId = randomUUID(), adjacentBackgroundId = randomUUID();
+  const adjacent = { ...fixture.shots[0]!, id: adjacentId, name: '相邻镜头', backgroundLayerId: adjacentBackgroundId,
+    layers: fixture.shots[0]!.layers.filter(layer => layer.id === IDS.layerBg).map(layer => ({
+      ...layer, id: adjacentBackgroundId, source: { kind: 'asset', assetId: alternatives[0] },
+    })), timelineEvents: [] };
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets, shots: [...fixture.shots, adjacent] }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, currentRoot => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId };
+  const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const setId = randomUUID(), expectedRevision = initial.revision;
+  try {
+    expect(await gui({ kind: 'start-batch', planId: setId, expectedRevision, goal: '实际独立换源', shotIds: [IDS.shot],
+      grid: { version: 1, labelPrefix: '画稿', sampling: { kind: 'random', count: 4, seed: 7 }, axes: [
+        { kind: 'artwork-source', label: '素材', shotId: IDS.shot, layerId: IDS.layerAsset,
+          originalAssetId: IDS.assetBg, values: alternatives },
+        { kind: 'layer-root-key', label: '位移', shotId: IDS.shot, layerId: IDS.layerAsset,
+          timeMs: 500, property: 'transform.offsetX', values: [10, 20] },
+      ] } })).toMatchObject({ ok: true });
+    const page = await gui({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const rows = page.data.rows as { id: string; gridRow: { number: number; sourceNumber: number; parameters: { label: string; value: string | number }[] } }[];
+    const invalid = rows.filter(row => row.gridRow.parameters.some(param => param.value === alternatives[0]));
+    const preserved = rows.filter(row => !invalid.includes(row));
+    const prepared = await gui({ kind: 'batch-advance', setId, expectedRevision, candidateIds: rows.map(row => row.id) });
+    expect(prepared, JSON.stringify(prepared)).toMatchObject({ ok: true, data: { ready: 4 } });
+    const changedFile = path.join(root, assets.find(asset => asset.id === alternatives[0])!.relativePath);
+    await writeFile(changedFile, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(2, 3, 4, 255) }));
+    const refresh = { kind: 'batch-refresh-media', setId, expectedRevision, expectedBaseline: page.data.baselineDigest,
+      changedAssetIds: [alternatives[0]] };
+    expect(await gui(refresh)).toMatchObject({ ok: true, data: { status: 'batch-media-refreshed',
+      invalidatedRows: invalid.map(row => expect.objectContaining({ id: row.id, status: 'released', gridRow: row.gridRow })),
+      preservedIds: preserved.map(row => row.id), retainedOriginalMediaPin: true } });
+    const preview = await gui({ kind: 'preview', setId, candidateId: preserved[0]!.id, shotId: IDS.shot });
+    expect(preview, JSON.stringify(preview)).toMatchObject({ ok: true });
+    // The neighboring shot actually uses the damaged alternate. Merely
+    // selecting a preserved candidate cannot authorize crossing into it.
+    const across = await gui({ kind: 'observe', setId, expectedRevision, jobId: randomUUID(),
+      shotId: IDS.shot, candidateIds: [preserved[0]!.id],
+      continuous: { projectTimeline: true, startFrame: 0, endFrame: 100 } });
+    expect(across, JSON.stringify(across)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ kind: 'preview', setId, candidateId: preserved[0]!.id, shotId: adjacentId }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await gui({ kind: 'preview', setId, candidateId: invalid[0]!.id, shotId: IDS.shot })).toMatchObject({ ok: false });
+    const rebuild = { kind: 'batch-rebuild', setId, expectedRevision, expectedBaseline: page.data.baselineDigest, number: invalid[0]!.gridRow.number };
+    expect(await gui(rebuild)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(changedFile, alternateBytes[0]!);
+    expect(await gui(rebuild)).toMatchObject({ ok: true, data: { rows: [expect.objectContaining({
+      id: expect.not.stringContaining(invalid[0]!.id), gridRow: invalid[0]!.gridRow, status: 'ready' })] } });
+    expect(editorProjectStore.getSnapshot()?.revision).toBe(expectedRevision);
+  } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it('pins grid registration to actual dependency bytes and refuses same-number rebuild after external replacement', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-grid-media-'));
   const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();

@@ -2358,6 +2358,39 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           cueId: contactSound.cueId, clipId: contactSound.clipId, expectedOffsetMs: contactSound.expectedOffsetMs,
           entries: timingEntries, notReadyIds: scoped.filter(row => row.status !== 'ready').map(row => row.id) } }) });
     }
+    if (action.kind === 'batch-refresh-media') {
+      const batch = set.batch;
+      if (!batch?.grid || action.expectedBaseline !== batch.baselineDigest ||
+          action.expectedRevision !== set.revision || editor.current.revision !== set.revision ||
+          batchBaselineDigest(editor.current.project) !== batch.baselineDigest || batch.runner)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原网格冻结基线不存在或仍在准备。' };
+      // Derived/composed candidates do not carry an original grid row. Do
+      // not silently rebind their media to an alternative they may use.
+      const rowIds = new Set(batch.rows.map(row => row.id));
+      if ([...set.candidates.keys()].some(id => !rowIds.has(id)))
+        return { ok: false, code: 'UNAVAILABLE', message: '请先释放非网格派生候选，再核对素材。' };
+      const changed = new Set(action.changedAssetIds);
+      const axes = batch.grid.axes.filter(axis => axis.kind === 'artwork-source');
+      if ([...changed].some(id => !axes.some(axis => axis.values.includes(id))))
+        return { ok: false, code: 'INVALID_REQUEST', message: '变化素材不是原网格指定的换源选项。' };
+      const variants = expandBatchGrid(batch.grid);
+      if (variants.length !== batch.rows.length || batch.rows.some((row, i) =>
+        stableReceiptJson(row.gridRow) !== stableReceiptJson(variants[i]?.gridRow)))
+        return { ok: false, code: 'REVISION_CONFLICT', message: '原网格行编号与取样参数不一致。' };
+      const affected = batch.rows.filter(row => axes.some(axis => row.gridRow?.parameters.some(
+        parameter => parameter.label === axis.label && typeof parameter.value === 'string' && changed.has(parameter.value))));
+      for (const row of affected) {
+        set.candidates.delete(row.id);
+        row.status = 'released';
+        row.cost = retainedBatchRowCost(row);
+        delete row.operations;
+        delete row.error;
+      }
+      // Rebuild only these exact stable display numbers via batch-rebuild,
+      // which issues fresh candidate IDs. Old measurements cannot migrate.
+      return result({ status: 'batch-media-refreshed', ...batchProgress(set), invalidatedRows: affected.map(batchRow),
+        preservedIds: batch.rows.filter(row => !affected.includes(row)).map(row => row.id) });
+    }
     if (action.kind === 'batch-rebuild') {
       const batch = set.batch;
       if (!batch?.grid || action.expectedBaseline !== batch.baselineDigest)

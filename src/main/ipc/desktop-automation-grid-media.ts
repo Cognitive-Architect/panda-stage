@@ -66,3 +66,30 @@ export function gridMediaConflict(before: GridMediaPin, after: GridMediaPin) {
   if (!gridMediaReady(before) || !gridMediaReady(after)) return '部分素材依赖未能核对或超出核对范围，原编号只作历史。';
   return undefined;
 }
+
+/** The only safely separable byte changes without rebuilding the frozen
+ * baseline are artwork alternatives absent from all original dependencies. */
+export function isolatedGridMediaChanges(project: Project, shotIds: readonly string[], grid: Grid,
+  before: GridMediaPin, after: GridMediaPin): string[] | undefined {
+  if (!gridMediaReady(before) || after.unresolved || after.truncated || before.rows.length !== after.rows.length) return;
+  const originals = new Set<string>();
+  for (const shotId of shotIds) {
+    const closure = projectShotAssetClosure(project, shotId);
+    if (!closure || closure.issueCount) return;
+    for (const id of closure.assetIds) originals.add(id);
+  }
+  const alternatives = new Set<string>();
+  for (const axis of grid.axes) if (axis.kind === 'artwork-source') {
+    originals.add(axis.originalAssetId);
+    for (const id of axis.values) alternatives.add(id);
+  }
+  const changed: string[] = [];
+  for (const row of before.rows) {
+    const next = after.rows.find(item => item.assetId === row.assetId);
+    if (!next) return;
+    if (next.health === 'ready' && next.sha256 === row.sha256) continue;
+    if (originals.has(row.assetId) || !alternatives.has(row.assetId)) return;
+    changed.push(row.assetId);
+  }
+  return changed.sort();
+}
