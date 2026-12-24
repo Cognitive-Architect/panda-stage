@@ -21,7 +21,9 @@ it('accounts separately for queue, selected feedback, full result and overlappin
   const result = summarizeRun(run,all(jobs),[{start:t(10),end:t(25)},{start:t(20),end:t(30)}]);
   expect(result).toMatchObject({queueSeconds:10,selectedFeedback:{result:'success',seconds:25},finalCompleteSeconds:60,
     totalCompletedJobSpanSeconds:60,peakCompletedJobConcurrency:5,completedRunnerMinutes:(10+20+20+22+24+26+2+10)/60,
-    agentBlockedSeconds:20,eligibleForSuccessComparison:true,scope:{layout:'4',known:true}});
+    agentBlockedSeconds:20,eligibleForSuccessComparison:true,scope:{layout:'4',known:true},
+    phaseBreakdown:{lastBusinessCompletion:{name:'CI / integration-1',completedAt:t(46)},
+      aggregation:{afterRouteBeforeBusinessSeconds:0,afterBusinessBeforeCoreSeconds:2,afterCoreBeforeFinalSeconds:0}}});
 });
 it('retains partial diagnosis for arrays, truncated pagination, or final-only snapshots', () => {
   const final = job('Final CI result',50,60);
@@ -65,4 +67,60 @@ it('counts a scope-expansion validation failure without claiming selected feedba
   const expanded=job('Flash CI feedback (L2 only)',10,25,'failure',[step('Scope expanded to complete checks','failure',24)]);
   const result=summarizeRun({...run,conclusion:'failure'},all([expanded,job('Final CI result',50,60,'failure')]));
   expect(result).toMatchObject({selectedFeedback:null,firstFailedCheckCompletion:{seconds:24},finalCompleteSeconds:null});
+});
+
+it('preserves complete paginated jobs and distinguishes an observed first error from check completion and agent receipt', () => {
+  const jobs = normalJobs();
+  const pages = [ { total_count: jobs.length, jobs: jobs.slice(0, 4) }, { total_count: jobs.length, jobs: jobs.slice(3) } ];
+  const observed = [
+    { run: run.id, attempt: 1, jobId: jobs[1]!.id, kind: 'first-error-log', at: t(21), fragment: 'original line' },
+    { run: run.id, attempt: 1, jobId: jobs[1]!.id, kind: 'agent-received-feedback', at: t(27) },
+  ];
+  expect(summarizeRun(run, pages, undefined, observed)).toMatchObject({ paginationComplete: true,
+    firstErrorLog: { seconds: 21, fragment: 'original line' }, agentReceivedFeedback: { seconds: 27 },
+    selectedFeedback: { seconds: 25 }, queueSeconds: 10 });
+  expect(summarizeRun(run, pages.slice(0, 1))).toMatchObject({ paginationComplete: false,
+    firstErrorLog: null, agentReceivedFeedback: null });
+  expect(() => summarizeRun(run, pages, undefined, [{ ...observed[0], attempt: 2 }])).toThrow(/identity/);
+  expect(() => summarizeRun(run, [pages[0], { ...pages[1], jobs: [{ ...jobs[3], conclusion: 'failure' }] }])).toThrow(/duplicate/);
+});
+
+it('marks observations outside their own job window or with missing timestamps unknown, but allows delivery after completion', () => {
+  const failed = job('CI / unit-1',30,40,'failure',[step('Execute assigned checks','failure',39)]);
+  const observations = (kind:string, at:unknown) => [{ run:run.id, attempt:1, jobId:failed.id, kind, at }];
+  for (const at of [t(1),t(29),t(41),null,'not-a-date']) {
+    expect(summarizeRun(run,all([failed]),undefined,observations('first-error-log',at)).firstErrorLog).toBeNull();
+  }
+  for (const timestamps of [{conclusion:'skipped'},{started_at:null},{completed_at:null},{completed_at:t(29)}]) {
+    expect(summarizeRun(run,all([{ ...failed,...timestamps }]),undefined,observations('first-error-log',t(32))).firstErrorLog).toBeNull();
+  }
+  for (const at of [t(30),t(32),t(40)]) {
+    expect(summarizeRun(run,all([failed]),undefined,observations('first-error-log',at)).firstErrorLog).toMatchObject({at});
+  }
+  expect(summarizeRun(run,all([failed]),undefined,observations('agent-received-feedback',t(29))).agentReceivedFeedback).toBeNull();
+  expect(summarizeRun(run,all([failed]),undefined,observations('agent-received-feedback',t(45))).agentReceivedFeedback).toMatchObject({seconds:45});
+});
+
+it('links observed error evidence and in-flight job windows without inventing missing diagnostics', () => {
+  const failed = { ...job('CI / unit-1',30,40,'failure'), html_url:'https://github.com/owner/repo/actions/runs/1/job/12' };
+  const concurrent = job('CI / unit-2',20,50);
+  const finished = job('CI / static-build',10,32);
+  const later = job('Core CI',45,50);
+  const unknown = { ...job('CI / integration-1',20,45), completed_at:null, status:'in_progress' };
+  const beforeRun = job('CI / unit-3',-10,50);
+  const jobs = [failed, concurrent, finished, later, unknown, beforeRun];
+  const observed = { run:run.id, attempt:1, jobId:failed.id, kind:'first-error-log', at:t(32),
+    location:'src/domain/cart.ts:11', fragment:'TS2322: cannot assign value', possibleCause:'Wrong value type',
+    rerunCommand:['pnpm','ci:types'] };
+  const result = summarizeRun(run,all(jobs),undefined,[observed]);
+  expect(result.firstErrorLog).toMatchObject({
+    seconds:32, head:'candidate', job:failed.name, jobLink:failed.html_url,
+    location:observed.location, fragment:observed.fragment, possibleCause:observed.possibleCause,
+    rerunCommand:observed.rerunCommand,
+    runningAtError:[{jobId:failed.id,name:failed.name},{jobId:concurrent.id,name:concurrent.name}],
+    unknownJobWindows:[{jobId:unknown.id,name:unknown.name},{jobId:beforeRun.id,name:beforeRun.name}], jobSnapshotComplete:true,
+  });
+  expect(summarizeRun(run,jobs,undefined,[{
+    run:run.id, attempt:1, jobId:failed.id, kind:'first-error-log', at:t(33),
+  }]).firstErrorLog).toMatchObject({ location:null, fragment:null, possibleCause:null, rerunCommand:null, jobSnapshotComplete:false });
 });

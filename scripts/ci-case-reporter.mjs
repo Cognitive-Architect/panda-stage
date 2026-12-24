@@ -21,8 +21,19 @@ export default class CiCaseReporter {
   }
 
   onTestRunEnd(modules) {
-    const completed = [];
+    const completed = [], fileTimings = [];
     for (const module of modules) {
+      // Some failed or never executed modules have no timing diagnostic.
+      // Do not interfere with the existing collection/completion evidence.
+      try {
+        const diagnostic = module.diagnostic();
+        if (diagnostic) {
+          const timing = { file:module.relativeModuleId.replaceAll('\\','/'),
+            environmentSetupMs:diagnostic.environmentSetupDuration, prepareMs:diagnostic.prepareDuration,
+            collectMs:diagnostic.collectDuration, setupMs:diagnostic.setupDuration, testsMs:diagnostic.duration };
+          if (Object.entries(timing).every(([key,value]) => key === 'file' || (Number.isFinite(value) && value >= 0))) fileTimings.push(timing);
+        }
+      } catch { /* diagnostic only */ }
       for (const test of module.children.allTests()) {
         const result = test.result();
         completed.push({ id: test.id, file: module.relativeModuleId.replaceAll('\\', '/'), name: test.fullName, titlePath: titlePath(test),
@@ -30,6 +41,6 @@ export default class CiCaseReporter {
       }
     }
     if (!process.env.CI_CASE_RECEIPT) throw Error('Missing CI_CASE_RECEIPT');
-    writeFileSync(process.env.CI_CASE_RECEIPT, JSON.stringify({ collected: [...this.collected.values()], completed }));
+    writeFileSync(process.env.CI_CASE_RECEIPT, JSON.stringify({ collected: [...this.collected.values()], completed, fileTimings }));
   }
 }

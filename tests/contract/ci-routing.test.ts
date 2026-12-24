@@ -91,6 +91,91 @@ it('never drops cancelled source changes, even when the next commit is docs-only
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// Independent real Git fixtures keep each scenario below the existing test
+// deadline without moving setup out of the measured test or dropping assertions.
+function withSliceHistory(priorCount: number, run: (fixture: {
+  dir: string; script: string; domain: string; base: string; sliceBase: string; head: string;
+  git: (...args: string[]) => string; validationPlan: (options: {head: string; requested: string; sliceRequested?: string; event?: string; draft?: boolean; local?: boolean; expectedHead?: string}) => {files: string[]; kind: string; feedback: {base: string; kind: string; files: string[]}; pendingFiles: string[]; docsOnly: boolean};
+}) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-slice-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', [
+      '-c', 'user.name=CI Fixture', '-c', 'user.email=fixture@example.test', ...args,
+    ], { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    const script = join(dir, 'scripts', 'ci-routing.cjs');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', script);
+    const domain = join(dir, 'src', 'domain');
+    mkdirSync(domain, { recursive: true });
+    const commit = (message: string) => {
+      git('add', '.');
+      git('commit', '-qm', message);
+      return git('rev-parse', 'HEAD');
+    };
+    const base = commit('base');
+    for (let i = 0; i < priorCount; i++) writeFileSync(join(domain, `prior-${i}.ts`), 'export {};\n');
+    const sliceBase = commit('prior work');
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
+    const head = commit('latest slice');
+    const { validationPlan } = require(script);
+    run({ dir, script, domain, base, sliceBase, head, git, validationPlan });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+it('keeps 41 cumulative paths separate from one local committed slice', () => {
+  withSliceHistory(40, ({ base, sliceBase, head, validationPlan }) => {
+    const slice = validationPlan({ head, requested: sliceBase, local: true });
+    expect(slice.files).toEqual(['src/domain/latest.ts']);
+    expect(slice.kind).toBe('related');
+    const combined = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(combined.files).toHaveLength(41);
+    expect(combined.kind).toBe('full');
+    expect(combined.feedback).toMatchObject({ base: sliceBase, kind: 'related', files: ['src/domain/latest.ts'] });
+    expect(combined.pendingFiles).toHaveLength(40);
+  });
+});
+it('keeps cloud slice feedback separate from cumulative checks', () => {
+  withSliceHistory(40, ({ base, sliceBase, head, validationPlan }) => {
+    const cumulative = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
+    expect(cumulative.files).toHaveLength(41);
+    expect(cumulative.kind).toBe('full');
+    const cloud = validationPlan({ head, requested: base, sliceRequested: sliceBase, event: 'pull_request', draft: true, expectedHead: head });
+    expect(cloud.feedback.kind).toBe('related');
+    expect(cloud.docsOnly).toBe(false);
+    const unavailable = validationPlan({ head, requested: base, sliceRequested: 'invalid', local: true });
+    expect(unavailable.feedback.kind).toBe('full');
+  });
+});
+it('includes earlier explicit related paths in latest-slice feedback', () => {
+  withSliceHistory(40, ({ domain, base, sliceBase, head, validationPlan }) => {
+    writeFileSync(join(domain, 'latest.ts'), "import './prior-7';\nexport const latest = true;\n");
+    const related = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(related.feedback.files).toEqual(['src/domain/latest.ts', 'src/domain/prior-7.ts']);
+    expect(related.pendingFiles).toHaveLength(39);
+  });
+});
+it('includes staged changes even when worktree restored HEAD content', () => {
+  withSliceHistory(1, ({ domain, head, git, validationPlan }) => {
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = false;\n');
+    git('add', 'src/domain/latest.ts');
+    writeFileSync(join(domain, 'latest.ts'), 'export const latest = true;\n');
+    const staged = validationPlan({ head, requested: head, local: true });
+    expect(staged.files).toEqual(['src/domain/latest.ts']);
+  });
+});
+it('does not claim a clean workspace validated the committed slice', () => {
+  withSliceHistory(1, ({ dir, script }) => {
+    const clean = spawnSync(process.execPath, [script, 'local'], {
+      cwd: dir, encoding: 'utf8',
+      env: { ...process.env, BASE_SHA: '', SLICE_BASE_SHA: '', HEAD_SHA: '', EXPECTED_PR_HEAD: '', CI_EVENT: '',
+        CI_FORCE_FULL: '', GITHUB_OUTPUT: '', GITHUB_STEP_SUMMARY: '' },
+    });
+    expect(clean.status).toBe(2);
+    expect(clean.stdout).toContain('selection: full');
+  });
+});
+
 it('includes native source-inspection tests beyond the import graph', () => {
   const tests = sourceInspectionTests(['src/renderer/features/shots/ShotManager.tsx', 'src/renderer/features/timeline/TimelineDock.tsx']);
   expect(tests).toContain('tests/unit/editor-issue341-portrait-shot-inspector.test.ts');
@@ -168,4 +253,141 @@ it('reports a broken link and still reaches the selected business check', () => 
     expect(result.stderr).toContain('README.md: invalid link missing.md');
     expect(result.stderr).toContain('business failure');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('does not claim a staged deletion checked when a worktree copy is recreated', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-index-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir });
+    git('init', '-q');
+    mkdirSync(join(dir, 'scripts'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, 'README.md'), '# baseline');
+    git('add', '.'); git('commit', '-qm', 'base');
+    git('rm', '--cached', 'README.md');
+    const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD', SLICE_BASE_SHA: '' },
+    });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toContain('"status":"pending"');
+    expect(result.stdout).toContain('"indexConflicts":["README.md"]');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('detects newly broken incoming links after removing a previously tracked documentation target', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-doc-delete-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir });
+    git('init', '-q');
+    mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'docs'));
+    copyFileSync('scripts/ci-routing.cjs', join(dir, 'scripts/ci-routing.cjs'));
+    writeFileSync(join(dir, 'README.md'), '[guide](docs/guide.md)\n[old](old.md)\n[bad encoding](old%x.md)');
+    writeFileSync(join(dir, 'docs/guide.md'), '# guide');
+    git('add', '.'); git('commit', '-qm', 'base');
+    git('rm', 'docs/guide.md');
+    const result = spawnSync(process.execPath, ['scripts/ci-routing.cjs', 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HEAD_SHA: 'HEAD', BASE_SHA: 'HEAD', SLICE_BASE_SHA: '' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('README.md: invalid link docs/guide.md');
+    expect(result.stderr).not.toContain('invalid link old.md');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('checks incoming links from any tracked Markdown to removed code targets without reviving old debt', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-incoming-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q'); mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'src'));
+    const script = join(dir, 'scripts/ci-routing.cjs');
+    copyFileSync('scripts/ci-routing.cjs', script);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[guide](src/guide.ts)\n[old](old.md)');
+    writeFileSync(join(dir, 'src/guide.ts'), 'export {};');
+    git('add', '.'); git('commit', '-qm', 'base'); const base = git('rev-parse', 'HEAD');
+    git('mv', 'src/guide.ts', 'src/new.ts'); git('commit', '-qm', 'rename');
+    const head = git('rev-parse', 'HEAD');
+    const { validationPlan, checkDocs, checkPlanDocs } = require(script);
+    const plan = validationPlan({ head, requested: base, event: 'pull_request', draft: true });
+    expect(plan).toMatchObject({ docsCheck: true, docsOnly: false });
+    expect(() => checkDocs(base, head)).toThrow(/CONTRIBUTING.md: invalid link src\/guide.ts/);
+    expect(() => checkPlanDocs(plan)).toThrow(/CONTRIBUTING.md: invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[tag][read\nmore](src/guide.ts)');
+    expect(() => checkPlanDocs(plan)).toThrow(/invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[read][A]\n\n[a]: src/guide.ts');
+    expect(() => checkPlanDocs(plan)).toThrow(/invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[read][a]\n\n[a]:\n  src/guide.ts');
+    expect(() => checkPlanDocs(plan)).toThrow(/invalid link src\/guide.ts/);
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '~~~md\n[example](src/guide.ts)\n~~~\n[unused]: src/guide.ts');
+    expect(() => checkPlanDocs(plan)).not.toThrow();
+    writeFileSync(join(dir, 'CONTRIBUTING.md'), '[guide](src/new.ts)\n[old](old.md)');
+    git('commit', '-qam', 'repair');
+    expect(() => checkDocs(base, git('rev-parse', 'HEAD'))).not.toThrow();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('labels cumulative scope unknown with only a local slice checkpoint', () => {
+  withSliceHistory(1, ({ dir, script, base, head }) => {
+    mkdirSync(join(dir, 'docs')); writeFileSync(join(dir, 'docs/latest.md'), '# latest\n');
+    const run = (cumulative: string) => spawnSync(process.execPath, [script, 'local'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: cumulative, SLICE_BASE_SHA: head, HEAD_SHA: 'HEAD' },
+    });
+    const single = run('');
+    expect(single.stdout).toContain('"cumulativeRangeKnown":false');
+    expect(single.stdout).toContain('"pendingFiles":null');
+    const dual = run(base);
+    expect(dual.stdout).toContain('"cumulativeRangeKnown":true');
+    expect(dual.stdout).toContain('"pendingFiles":["src/domain/latest.ts","src/domain/prior-0.ts"]');
+  });
+});
+
+it('includes an earlier changed module reached through an unchanged re-export', () => {
+  withSliceHistory(1, ({ domain, git, validationPlan }) => {
+    writeFileSync(join(domain, 'price.ts'), 'export const amount = 1;\n');
+    writeFileSync(join(domain, 'bridge.ts'), "export { amount } from './price';\n");
+    writeFileSync(join(domain, 'cart.ts'), "import { amount } from './bridge';\nexport const total = amount;\n");
+    git('add', '.'); git('commit', '-qm', 'bridge baseline'); const base = git('rev-parse', 'HEAD');
+    writeFileSync(join(domain, 'price.ts'), 'export const amount = 2;\n');
+    writeFileSync(join(domain, 'prior-0.ts'), 'export const independent = true;\n');
+    git('commit', '-qam', 'prior edits'); const sliceBase = git('rev-parse', 'HEAD');
+    writeFileSync(join(domain, 'cart.ts'), "import { amount } from './bridge';\nexport const total = amount * 2;\n");
+    git('commit', '-qam', 'latest'); const head = git('rev-parse', 'HEAD');
+    const plan = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(plan.feedback.files).toEqual(['src/domain/cart.ts', 'src/domain/price.ts']);
+    expect(plan.pendingFiles).toEqual(['src/domain/prior-0.ts']);
+    writeFileSync(join(domain, 'cart.ts'), "import { amount } from /* stable */ './bridge';\nexport const total = amount * 2;\n");
+    const annotated = validationPlan({ head, requested: base, sliceRequested: sliceBase, local: true });
+    expect(annotated.feedback.files).toEqual(plan.feedback.files);
+    expect(annotated.pendingFiles).toEqual(plan.pendingFiles);
+  });
+});
+
+function withWhitespaceFixture(runScenario: (fixture: {
+  dir: string; doc: string; git: (...args: string[]) => string; run: () => import('node:child_process').SpawnSyncReturns<string>;
+}) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'panda-ci-untracked-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q'); mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'docs'));
+    const script = join(dir, 'scripts/ci-routing.cjs'); copyFileSync('scripts/ci-routing.cjs', script);
+    git('add', '.'); git('commit', '-qm', 'base'); const base = git('rev-parse', 'HEAD');
+    const doc = join(dir, 'docs/new.md'); writeFileSync(doc, 'test   \n');
+    const run = () => spawnSync(process.execPath, [script, 'local'], { cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: base, SLICE_BASE_SHA: '', HEAD_SHA: 'HEAD' } });
+    runScenario({ dir, doc, git, run });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+it('checks untracked whitespace without modifying the real index', () => {
+  withWhitespaceFixture(({ doc, git, run }) => {
+    const prior = git('status', '--porcelain');
+    expect(run().status).toBe(1);
+    expect(git('status', '--porcelain')).toBe(prior);
+    writeFileSync(doc, 'test\n'); expect(run().status).toBe(0);
+  });
+});
+
+it('keeps staged and committed added-file whitespace checks', () => {
+  withWhitespaceFixture(({ git, run }) => {
+    git('add', 'docs/new.md'); expect(run().status).toBe(1);
+    git('commit', '-qm', 'bad whitespace'); expect(run().status).toBe(1);
+  });
 });

@@ -29,6 +29,7 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.sha }}
       EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      SLICE_BASE_SHA: ${{ github.event.action == 'synchronize' && github.event.before || '' }}
       CI_EVENT: pull_request
       PR_DRAFT: 'true'
     steps:
@@ -148,15 +149,18 @@ jobs:
           CI_TASK: ${{ matrix.id }}
           CI_CANDIDATE: ${{ github.sha }}
           CI_RECEIPTS: ${{ runner.temp }}/flash-ci-receipt
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CI_PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: pnpm ci:matrix-job
       - name: Publish compact coverage receipt
         if: always() && needs.route.outputs.layout != '1'
         uses: actions/upload-artifact@v4
         with:
-          name: flash-ci-${{ matrix.id }}
+          name: flash-ci-${{ matrix.id }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/flash-ci-receipt/receipt.json
           if-no-files-found: error
-          overwrite: true
           retention-days: 3
 
   core:
@@ -178,15 +182,26 @@ jobs:
           pattern: flash-ci-*
           path: ${{ runner.temp }}/flash-ci-receipts
       - name: Collect available job conclusions
-        if: always() && !cancelled() && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1' && needs.checks.result != 'success'
+        if: always() && !cancelled() && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1' && (needs.checks.result != 'success' || github.run_attempt != '1' || github.event_name == 'pull_request')
+        continue-on-error: true
+        timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           STATUS_FILE: ${{ runner.temp }}/flash-ci-job-status.ndjson
         run: |
-          if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '.jobs[] | {name, status, conclusion}' > "$STATUS_FILE"; then
-            echo "Collected available job conclusions"
+          # Preserve each attempt, including earlier successful independent
+          # jobs retained by GitHub when only failed jobs were rerun.
+          rm -f "$STATUS_FILE" "$STATUS_FILE.pending"
+          if (
+            set -o pipefail
+            for ((attempt=1; attempt<=GITHUB_RUN_ATTEMPT; attempt++)); do
+              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs?per_page=100" --jq '.jobs[] | {id, name, status, conclusion}' | jq -c --argjson attempt "$attempt" '. + {attempt: $attempt}' || exit 1
+            done
+          ) > "$STATUS_FILE.pending"; then
+            mv "$STATUS_FILE.pending" "$STATUS_FILE"
+            echo "Collected available job conclusions by attempt"
           else
-            rm -f "$STATUS_FILE"
+            rm -f "$STATUS_FILE.pending" "$STATUS_FILE"
             echo "Job status API unavailable; missing receipts remain unverified" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Verify complete matrix coverage
@@ -225,6 +240,22 @@ jobs:
             test "$CHECKS" = success
             if [ "$LAYOUT" = 1 ]; then echo "Core CI: serial compatibility checks passed" >> "$GITHUB_STEP_SUMMARY"; else test "$COVERAGE" = success; fi
           fi
+
+      - name: Compare earlier independent checks (shadow only)
+        if: always() && !cancelled() && github.event_name == 'pull_request' && needs.route.outputs.docs_only == 'false' && needs.route.outputs.layout != '1'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_LAYOUT: ${{ needs.route.outputs.layout }}
+          CI_CANDIDATE: ${{ github.sha }}
+          CI_RECEIPTS: ${{ runner.temp }}/flash-ci-receipts
+          CI_JOB_STATUS: ${{ runner.temp }}/flash-ci-job-status.ndjson
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CI_PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: node scripts/ci-matrix.cjs shadow
 
   final:
     name: Final CI result

@@ -1,5 +1,6 @@
 const { readFileSync } = require('node:fs');
 const { matrixPlan } = require('./ci-matrix.cjs');
+const { summarizePhases } = require('./ci-timing.cjs');
 
 const time = value => {
   const result = Date.parse(value ?? '');
@@ -61,10 +62,74 @@ function plannedScope(jobs) {
   return { known: true, layout, successful };
 }
 
-function summarizeRun(run, payload, blocked) {
-  const jobs = Array.isArray(payload) ? payload : payload.jobs;
+// gh api --paginate --slurp produces a JSON array of page objects. A
+// flat historical array is still accepted, but cannot prove completeness.
+function jobSnapshot(payload) {
+  const pages = Array.isArray(payload) && payload.length && payload.every(page => Array.isArray(page.jobs)) ? payload : payload?.pages;
+  if (!Array.isArray(pages)) return { jobs: Array.isArray(payload) ? payload : payload?.jobs,
+    total: Array.isArray(payload) ? null : payload?.total_count };
+  const total = pages[0]?.total_count;
+  const byId = new Map();
+  for (const page of pages) {
+    if (!Array.isArray(page.jobs) || page.total_count !== total) throw Error('Inconsistent jobs pagination');
+    for (const job of page.jobs) {
+      if (byId.has(job.id) && JSON.stringify(byId.get(job.id)) !== JSON.stringify(job)) throw Error('Conflicting duplicate job identity across pages');
+      byId.set(job.id, job);
+    }
+  }
+  return { jobs: [...byId.values()], total };
+}
+
+function reportedObservations(run, jobs, observations, created, paginationComplete) {
+  if (observations === undefined) return { firstErrorLog: null, agentReceivedFeedback: null };
+  if (!Array.isArray(observations)) throw Error('Invalid feedback observations');
+  const allowed = ['first-error-log', 'agent-received-feedback'];
+  const entries = observations.flatMap(item => {
+    const job = jobs.find(job => job.id === item.jobId);
+    if (item.run !== run.id || item.attempt !== run.run_attempt || !job ||
+      !allowed.includes(item.kind)) throw Error('Feedback observation identity mismatch');
+    const at = time(item.at), start = time(job.started_at), end = time(job.completed_at);
+    const elapsed = seconds(at, created);
+    // A log must fall within its own job, not merely within the workflow.
+    // Missing or contradictory timestamps cannot establish an observation.
+    // Feedback delivery can lag job completion; it is not a log timestamp.
+    if (job.conclusion === 'skipped' || job.status === 'skipped' || elapsed === null || seconds(start, created) === null || seconds(at, start) === null ||
+      seconds(end, start) === null || (item.kind === 'first-error-log' && at > end)) return [];
+    return [{ ...item, seconds: elapsed }];
+  }).sort((a,b) => a.seconds - b.seconds);
+  const first = entries.find(item => item.kind === allowed[0]);
+  let firstErrorLog = null;
+  if (first) {
+    const job = jobs.find(job => job.id === first.jobId);
+    const at = time(first.at);
+    const runningAtError = [], unknownJobWindows = [];
+    for (const other of jobs) {
+      if (other.conclusion === 'skipped' || other.status === 'skipped') continue;
+      const start = time(other.started_at), end = time(other.completed_at);
+      const identity = { jobId: other.id, name: other.name };
+      if (seconds(start, created) === null || seconds(end, start) === null) {
+        // A missing boundary cannot prove that a task was running at the
+        // observed instant; a known future start rules it out.
+        if (start === null || end !== null || start <= at) unknownJobWindows.push(identity);
+      } else if (start <= at && at < end) runningAtError.push(identity);
+    }
+    const text = value => typeof value === 'string' && value.trim() ? value : null;
+    // Diagnostic details are supplied observations, not inferred from elapsed
+    // time. Preserve the original fragment and command; unknown stays null.
+    firstErrorLog = { ...first, head: run.head_sha, job: job.name, jobLink: job.html_url ?? null,
+      location: text(first.location), fragment: text(first.fragment), possibleCause: text(first.possibleCause),
+      rerunCommand: Array.isArray(first.rerunCommand) && first.rerunCommand.length &&
+        first.rerunCommand.every(arg => typeof arg === 'string') ? first.rerunCommand : text(first.rerunCommand),
+      runningAtError, unknownJobWindows, jobSnapshotComplete: paginationComplete };
+  }
+  return { firstErrorLog,
+    agentReceivedFeedback: entries.find(item => item.kind === allowed[1]) ?? null };
+}
+
+function summarizeRun(run, payload, blocked, observations) {
+  const { jobs, total } = jobSnapshot(payload);
   if (!Array.isArray(jobs) || !run.id || !run.head_sha || !Number.isInteger(run.run_attempt)) throw Error('Missing run or job identity');
-  const paginationComplete = !Array.isArray(payload) && Number.isInteger(payload.total_count) && payload.total_count === jobs.length;
+  const paginationComplete = Number.isInteger(total) && total === jobs.length;
   const coverage = plannedScope(jobs);
   if (new Set(jobs.map(job => job.id)).size !== jobs.length || jobs.some(job => !job.id ||
       job.run_id !== run.id || job.head_sha !== run.head_sha || job.run_attempt !== run.run_attempt)) throw Error('Mismatched or duplicate job identity');
@@ -113,6 +178,7 @@ function summarizeRun(run, payload, blocked) {
     cumulativeRetryFinalSeconds: eligible && !firstAttempt ? seconds(time(final.completed_at), created) : null,
     agentBlockedSeconds: blockedSeconds(blocked),
     selectedFeedback: feedback ? { result: feedback.conclusion, seconds: seconds(feedback.at, created) } : null,
+    ...reportedObservations(run, jobs, observations, created, paginationComplete),
     firstFailedCheckCompletion: failure ? { job: failure.job, step: failure.step, seconds: seconds(failure.at, created) } : null,
     // Occupancy from completed jobs only. Overlap counts on separate machines;
     // prior attempts/other cancelled runs require their own exported job records.
@@ -120,17 +186,18 @@ function summarizeRun(run, payload, blocked) {
     observedPeakConcurrency: peak,
     completedRunnerMinutes: completeData && firstAttempt ? intervals.reduce((sum,x) => sum + x.end-x.start,0) / 60000 : null,
     peakCompletedJobConcurrency: completeData && firstAttempt ? peak : null,
+    phaseBreakdown: summarizePhases(jobs, completeData),
     unfinishedJobs: active.map(job => job.name),
     jobs: jobs.map(job => ({ name:job.name, result:job.conclusion ?? null, seconds:seconds(time(job.completed_at),time(job.started_at)) })),
   };
 }
 
 if (require.main === module) {
-  const [runPath, jobsPath, blockedPath] = process.argv.slice(2);
-  if (!runPath || !jobsPath) throw Error('Usage: pnpm ci:measure <workflow-run.json> <workflow-jobs.json> [agent-blocked-intervals.json]');
+  const [runPath, jobsPath, blockedPath, observationsPath] = process.argv.slice(2);
+  if (!runPath || !jobsPath) throw Error('Usage: pnpm ci:measure <workflow-run.json> <workflow-jobs.json> [agent-blocked-intervals.json] [observed-feedback.json]');
   const run = JSON.parse(readFileSync(runPath,'utf8'));
   const data = JSON.parse(readFileSync(jobsPath,'utf8'));
-  console.log(JSON.stringify(summarizeRun(run, data, blockedPath ? JSON.parse(readFileSync(blockedPath,'utf8')) : undefined),null,2));
+  console.log(JSON.stringify(summarizeRun(run, data, blockedPath ? JSON.parse(readFileSync(blockedPath,'utf8')) : undefined, observationsPath ? JSON.parse(readFileSync(observationsPath,'utf8')) : undefined),null,2));
 }
 
 module.exports = { summarizeRun };

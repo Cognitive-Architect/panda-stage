@@ -4333,12 +4333,26 @@ it('finds approved story-time flashback, imports an independent old look and exa
 });
 type DistributedOmitFlashback=DesktopSeriesCommand extends infer C?C extends DesktopSeriesCommand?Omit<C,'name'|'seriesId'>:never:never;
 
+// Observe phase cost in the original end-to-end integration (no timeout
+// changes, fixture mocking or moving work out of the measured case).
+function resourceImportPhaseTrace(example: string) {
+  const start = performance.now();
+  let previous = start;
+  return (phase: string) => {
+    const now = performance.now();
+    console.info('CI phase #2201', JSON.stringify({ example, phase, elapsedMs: Math.round(now - previous), totalMs: Math.round(now - start) }));
+    previous = now;
+  };
+}
+
 it('publishes only explicitly selected saved trial parts as pending version without rewriting the source or old episode', async () => {
+  const phase = resourceImportPhaseTrace('selected-trial');
   const directory = await makeTempDir('panda-selected-trial-');
   const source = await createSourceFixture(directory);
   const folder = path.join(directory, 'library'); await mkdir(folder);
   const projects = new ProjectService(), library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, directory);
   await library.rememberDirectory(folder);
+  phase('initialize');
   const original = source.sourceProject.characters[0]!;
   if (original.mode !== 'adaptive-parts') throw Error('fixture');
   const imageAsset = source.sourceProject.assets.find(a => a.id === source.propAssetId)!;
@@ -4371,6 +4385,8 @@ it('publishes only explicitly selected saved trial parts as pending version with
     edit: { kind: 'attachment-key', mode: 'source', timeMs: 250,
       source: { kind: 'image', assetId: gesture.id, imageMapping: body.imageMapping } } }, () => {}).project;
   await projects.save(source.sourceRoot, trial);
+  const sourceBytes = await readFile(path.join(source.sourceRoot, 'project.json'));
+  phase('saved-trial');
   const scope = { projectRoot: source.sourceRoot, project: (await projects.openReadOnly(source.sourceRoot)).project, baseRevision: 1, openInstanceId: 9 };
   const readSnapshot = () => ({ ...scope, revision: 1 });
   const access = { library, resources: new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readSnapshot }), readSnapshot };
@@ -4386,6 +4402,7 @@ it('publishes only explicitly selected saved trial parts as pending version with
     trial: { selection, expectedDigest: result.trialPreview!.digest } }, scope)).rejects.toThrow('依赖已变化');
   await expect(runLibraryOperation(access, folder, { kind: 'trial-preview', characterId: original.id, selection }, scope)).rejects.toThrow('依赖已变化');
   await writeFile(gestureFile, gestureBytes);
+  phase('preview-and-dependency-refusals');
   const command = DesktopAutomationRendererRequestSchema.parse({ appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 5000,
     sessionId: randomUUID(), command: { name: 'resource.library', session: { sessionId: randomUUID(), projectId: scope.project.id, instanceId: 9 },
       expectedRevision: 1, libraryDirectory: folder, operation: { kind: 'publish', characterId: original.id, pendingReview: true,
@@ -4396,6 +4413,7 @@ it('publishes only explicitly selected saved trial parts as pending version with
   const trialVersion = (await library.list(folder))[0]!.versions.at(-1)!;
   expect(trialVersion.review).toBe('pending');
   expect((await library.resolveVersion(folder, first.entry.id)).version.id).toBe(first.version.id);
+  phase('pending-publication');
   const openEpisode = async (name: string, versionId?: string) => {
     const episode = await projects.create(path.join(directory, name + '.pandastage'), { name });
     const target = { projectRoot: episode.projectRoot, project: episode.project, baseRevision: 0, openInstanceId: 12 };
@@ -4409,6 +4427,7 @@ it('publishes only explicitly selected saved trial parts as pending version with
   };
   const oldEpisode = await openEpisode('old');
   const oldActor = (await projects.openReadOnly(oldEpisode)).project.characters[0];
+  const oldBytes = await readFile(path.join(oldEpisode, 'project.json'));
   expect(oldActor).toMatchObject({ parts: [{ displayName: body.displayName }], bones: [{ restLocal: { x: 0 } }] });
   const { castApprovedTrials } = await import('../../src/main/services/SeriesApprovedTrialCasting');
   const seriesProjects = new ProjectService({ castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projects, library, recognizedDefault) });
@@ -4419,6 +4438,7 @@ it('publishes only explicitly selected saved trial parts as pending version with
     slots: [{ id: slotId, label: '新集演员', kind: 'actor' as const, defaultId: oldActor!.id, required: true }] };
   const template = await seriesProjects.saveAsTemplate({ projectRoot: oldEpisode, project: installed, revision: 0,
     parentDirectory: directory, templateName: 'series', series: spec });
+  phase('old-episode-and-template');
   const { DesktopAutomationSocketCommandSchema } = await import('../../src/shared/desktop-automation-api');
   const create = (name: string, bindings?: Record<string, string>, resourceMode?: 'follow' | 'frozen' | 'independent') => {
     const parsed = DesktopAutomationSocketCommandSchema.parse({ name: 'series.template', sessionId: randomUUID(),
@@ -4447,6 +4467,7 @@ it('publishes only explicitly selected saved trial parts as pending version with
   expect(cast(explicitlyOld.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
   const frozenEpisode = await create('frozen-template-actor', undefined, 'frozen');
   expect(cast(frozenEpisode.project)?.importProvenance?.library?.versionId).toBe(first.version.id);
+  phase('all-version-modes');
   expect(await seriesProjects.readSeriesTemplate(template.projectRoot)).toEqual(template.project);
   expect((await projects.openReadOnly(beforePromotion.projectRoot)).project).toEqual(beforePromotion.project);
   const approved = await library.resolveVersion(folder, first.entry.id);
@@ -4467,13 +4488,18 @@ it('publishes only explicitly selected saved trial parts as pending version with
   expect((await projects.openReadOnly(oldEpisode)).project.characters[0]).toEqual(oldActor);
   const explicitOld = await openEpisode('explicit-old', first.version.id);
   expect((await projects.openReadOnly(explicitOld)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }] });
+  expect(await readFile(path.join(source.sourceRoot, 'project.json'))).toEqual(sourceBytes);
+  expect(await readFile(path.join(oldEpisode, 'project.json'))).toEqual(oldBytes);
+  phase('reopen-and-source-integrity');
 });
 
 it('imports only a verified handoff item through two isolated continuity stores, then reopens and edits a native action without changing its source', async () => {
+  const phase = resourceImportPhaseTrace('isolated-handoff');
   const { SeriesPerformanceHandoffPacketSchema } = await import('../../src/shared/desktop-automation-series-api');
   const { ProjectResourceImportSelectionSchema } = await import('../../src/shared/project-resource-import-api');
   const original = await createSourceFixture(await makeTempDir('panda-handoff-original-'));
   const receiving = await createSourceFixture(await makeTempDir('panda-handoff-receiver-'));
+  phase('initialize');
   const projects = new ProjectService(), actor = original.sourceProject.characters[0]!, receiver = receiving.sourceProject.characters[0]!;
   if (actor.mode !== 'adaptive-parts' || receiver.mode !== 'adaptive-parts') throw Error('fixture actors');
   const actionId = randomUUID(), part = actor.parts[0]!;
@@ -4491,6 +4517,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
   await projects.save(original.sourceRoot, sourceProject);
   const sourceBytes = await readFile(path.join(original.sourceRoot, 'project.json'));
   let live = { project: (await projects.save(receiving.sourceRoot, destination.project)).project, revision: 0, openInstanceId: 10, dirty: false };
+  phase('saved-projects');
   const targetRoot = await realpath(receiving.sourceRoot), readLive = (root: string) => root === targetRoot ? live : null;
   const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: readLive });
   const senderData = await makeTempDir('panda-handoff-sender-data-'), receiverData = await makeTempDir('panda-handoff-receiver-data-');
@@ -4534,6 +4561,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
   const preview = await call(receiverSeries, { ...check, packet: invalid });
   expect(preview).toMatchObject({ rows: [{ status: 'mapping-ready', editableAction: true, reason: '脚跟先着地', reasonAuthor: '作者' },
     { status: 'stale-or-not-approved', reasonCode: 'version-or-identity-mismatch' }] });
+  phase('independent-store-verification');
   const row = (preview.rows as { borrowOccurrence: Extract<DesktopSeriesCommand, { action: 'prepare-flashback' }>['occurrence']; characterId: string }[])[0]!;
   const before = await readFile(path.join(targetRoot, 'project.json'));
   const prepare = { action: 'prepare-flashback' as const, episodeId: 'new', occurrence: row.borrowOccurrence, currentCharacterId: row.characterId,
@@ -4547,6 +4575,7 @@ it('imports only a verified handoff item through two isolated continuity stores,
   expect(result.importedActions).toMatchObject([{ characterId: receiver.id }]);
   expect(result.project.shots).toEqual(live.project.shots);
   live = { ...live, project: result.project, revision: result.savedRevision };
+  phase('approved-import');
   const imported = result.importedActions![0]!.actionId;
   const reopened = (await projects.openReadOnly(targetRoot)).project;
   const placed = upsertCharacterActionEvent(reopened, targetShotId, destination.layer.id, { actionId: imported, startMs: 0, endMs: 500 });
@@ -4563,4 +4592,5 @@ it('imports only a verified handoff item through two isolated continuity stores,
   live = { ...live, project: final, revision: live.revision + 1 };
   const recheck = await call(receiverApp(), check);
   expect(recheck).toMatchObject({ rows: [{ status: 'mapping-ready', reason: '脚跟先着地' }] });
+  phase('reopen-edit-and-source-integrity');
 });

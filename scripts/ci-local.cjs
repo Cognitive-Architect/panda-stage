@@ -1,6 +1,6 @@
 const { createHash } = require('node:crypto');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } = require('node:fs');
+const { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 
@@ -67,13 +67,40 @@ function withCalculationCache(task, execute) {
   }
 }
 
+// Endpoint observations, not proof of an immutable build: a dirty or unknown
+// input is useful for diagnosis but never a receipt for a Git candidate.
+function observedCheck(label, execute, loan = undefined) {
+  const before = cleanCandidate();
+  const start = performance.now();
+  let passed = false;
+  try {
+    const result = execute();
+    passed = true;
+    return result;
+  } finally {
+    const after = cleanCandidate();
+    // A standalone verifier builds and runs inside one command, so there
+    // is no observed artifact loan. Its exit stays useful, not candidate proof.
+    const artifactContinuity = loan === undefined ? 'not-applicable' : !loan ? 'unknown'
+      : loan.artifacts === buildFingerprint() ? 'matched' : 'changed-or-missing';
+    const verified = before && before === after && (loan === undefined ||
+      (loan && loan.candidate === before && artifactContinuity === 'matched'));
+    const status = !passed ? 'failed' : verified ? 'passed-local' : 'unverified-input';
+    console.log('Local observation ' + JSON.stringify({ check: label, status,
+      beforeHead: before?.split(':')[0] ?? null, afterHead: after?.split(':')[0] ?? null,
+      elapsedMs: Math.round(performance.now() - start), artifactContinuity,
+      evidence: 'endpoint observation only; not a reusable CI pass' }));
+    if (passed && ((before && before !== after) || (loan && !verified))) process.exitCode ||= 2;
+  }
+}
+
 function check(task) {
   if (!['renderer-types', 'electron-types', 'lint'].includes(task)) throw Error(`Unknown local check: ${task}`);
-  withCalculationCache(task, file => {
+  observedCheck(task, () => withCalculationCache(task, file => {
     if (task === 'lint') pnpm(['exec', 'eslint', '.', ...(file ? ['--cache', '--cache-strategy', 'content', '--cache-location', file] : [])]);
     else pnpm(['exec', 'tsc', ...(task === 'electron-types' ? ['-p', 'tsconfig.electron.json'] : []), '--noEmit',
       ...(file ? ['--incremental', '--tsBuildInfoFile', file] : [])]);
-  });
+  }));
 }
 
 function cleanCandidate() {
@@ -121,11 +148,89 @@ function verifierArgs(name, scripts) {
   return [match[1], ...(match[2] ? match[2].split(/\s+/) : [])];
 }
 
+// Dist artifacts are writable and cannot be loaned to competing ci:verify
+// invocations. A held lock is not a test failure or permission to remove it.
+function withVerifierSlot(execute) {
+  const dir = path.join(root, '.cache', 'flash-ci');
+  const lock = path.join(dir, 'verifier-output.lock');
+  let descriptor;
+  try {
+    mkdirSync(dir, { recursive: true });
+    descriptor = openSync(lock, 'wx');
+    writeFileSync(descriptor, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(),
+      session: process.env.CI_LOCAL_SESSION ? createHash('sha256').update(process.env.CI_LOCAL_SESSION).digest('hex') : null }));
+  } catch (error) {
+    if (descriptor !== undefined) {
+      closeSync(descriptor);
+      try { rmSync(lock, { force: true }); } catch { /* report the path below */ }
+    }
+    let owner = 'owner unknown';
+    try {
+      const info = lstatSync(lock);
+      if (info.isFile() && info.size <= 8192) {
+        const record = JSON.parse(readFileSync(lock, 'utf8'));
+        if (Number.isSafeInteger(record?.pid) && record.pid > 0) owner = 'PID ' + record.pid;
+        if (typeof record?.startedAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(record.startedAt)) owner += ', created ' + record.startedAt;
+      }
+    } catch { /* interrupted owner may not have written a complete record */ }
+    console.log('Verifier outputs unavailable (' + (error.code ?? 'unknown') + '; ' + owner + '). Verification pending. Lock: ' + lock);
+    console.log('Retry when free or use isolated checkout/build outputs. If abandoned, manually remove this lock only after confirming no verifier/build process (including child processes) uses these outputs; do not remove it based on PID alone.');
+    process.exitCode ||= 2;
+    return;
+  }
+  try { return execute(); }
+  finally { closeSync(descriptor); rmSync(lock, { force: true }); }
+}
+
+// Optional, bounded same-session comparison only. A match does not allow
+// skipping a build: the environment and artifacts may still be mutable.
+function takePreviousBuild() {
+  // A single replaceable record bounds disk use even across many sessions.
+  const file = path.join(root, '.cache', 'flash-ci', 'build-shadow.json');
+  let previous = null;
+  try { if (statSync(file).size <= 8192) previous = JSON.parse(readFileSync(file, 'utf8')); }
+  catch { /* missing or malformed source is not reusable */ }
+  try { rmSync(file, { force: true }); } catch { return null; }
+  if (process.env.CI_NO_CACHE === '1' || !process.env.CI_LOCAL_SESSION) return null;
+  return { file, previous };
+}
+
+function observePreviousBuild(candidate, args, shadow) {
+  if (!shadow || !candidate || !args) return null;
+  const identity = createHash('sha256').update(JSON.stringify([candidate, process.env.CI_LOCAL_SESSION,
+    process.execPath, process.version, process.platform, process.arch,
+    // Environment is hashed, never logged or persisted as raw values.
+    Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b))])).digest('hex');
+  // Compare the parsed Electron script and ordered arguments independently
+  // from candidate/environment and artifacts. Older records lack this proof.
+  const commandIdentity = createHash('sha256').update(JSON.stringify(args)).digest('hex');
+  const commandMatches = typeof shadow.previous?.commandIdentity === 'string'
+    ? shadow.previous.commandIdentity === commandIdentity : null;
+  const artifacts = buildFingerprint();
+  console.log('Build shadow ' + JSON.stringify({ candidateHead: candidate.split(':')[0],
+    status: shadow.previous?.identity === identity && commandMatches && artifacts && shadow.previous.artifacts === artifacts
+      ? 'inputs-and-artifacts-match' : 'missing-or-changed', commandMatches, action: 'build-normally' }));
+  return { file: shadow.file, identity, commandIdentity };
+}
+
+function recordBuildShadow(shadow, artifacts, candidate) {
+  if (!shadow || !artifacts || cleanCandidate() !== candidate || buildFingerprint() !== artifacts) return;
+  const temporary = shadow.file + '.tmp';
+  try {
+    writeFileSync(temporary, JSON.stringify({ identity: shadow.identity, commandIdentity: shadow.commandIdentity, artifacts }));
+    renameSync(temporary, shadow.file);
+  } catch { /* optional timing/identity record only */ }
+  finally { try { rmSync(temporary, { force: true }); } catch { /* optional */ } }
+}
+
 function verifyBatch(names) {
   if (!names.length) throw Error('Usage: pnpm ci:verify verify:workbench verify:docked-shots');
   const currentScripts = () => JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).scripts;
   for (const name of names) verifierArgs(name, currentScripts());
+  // Invalidate before running any producer, including standalone fallbacks.
+  const previous = takePreviousBuild();
   let loan = null;
+  let shadow = null;
   for (const name of names) {
     const candidate = cleanCandidate();
     // A prior verifier may have changed or switched commits; resolve the
@@ -133,26 +238,29 @@ function verifyBatch(names) {
     const args = verifierArgs(name, currentScripts());
     if (process.env.CI_NO_CACHE === '1' || !candidate || !args) {
       loan = null;
-      pnpm(['run', name]);
+      shadow = null;
+      observedCheck(name, () => pnpm(['run', name]), null);
       continue;
     }
     if (!loan || loan.candidate !== candidate || loan.artifacts !== buildFingerprint()) {
-      pnpm(['build']);
+      shadow = observePreviousBuild(candidate, args, previous);
+      observedCheck('build', () => pnpm(['build']));
       const artifacts = buildFingerprint();
       if (cleanCandidate() !== candidate || !artifacts) {
         throw Error('Candidate or build outputs changed during preparation; run the standalone verifier');
       }
       loan = { candidate, artifacts };
     } else console.log(`Reusing exact in-session build for ${name}`);
-    pnpm(['exec', 'electron', ...args]);
+    observedCheck(name, () => pnpm(['exec', 'electron', ...args]), loan);
   }
+  if (loan) recordBuildShadow(shadow, loan.artifacts, loan.candidate);
 }
 
 function main() {
   const [action, ...args] = process.argv.slice(2);
   if (action === 'types') { check('renderer-types'); check('electron-types'); }
   else if (action === 'lint') check('lint');
-  else if (action === 'verify') verifyBatch(args);
+  else if (action === 'verify') withVerifierSlot(() => verifyBatch(args));
   else throw Error(`Unknown local CI action: ${action}`);
 }
 

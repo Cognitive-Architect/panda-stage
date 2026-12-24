@@ -9,7 +9,7 @@ instead check whitespace and relative links without installing dependencies.
 Mixed, unknown and empty diffs run Core; in mixed changes the route also checks applicable changed Markdown links using the same selection as L1/L2. A broken link in a mixed change is reported immediately. Independent checks still run and Core requires the original link outcome to pass. Unknown comparisons do not claim documentation validation. There is no file registration rule.
 
 [ci-routing.cjs](../scripts/ci-routing.cjs) computes the cumulative validation scope, documentation links and local/early feedback. It compares the whole PR base to HEAD,
-including deletions and both sides of renames. PRs check the actual synthetic merge candidate against its target base. Missing/invalid baselines expand to complete verification; HEAD^ is only a diagnostic diff, never proof of prior verification. Main pushes and manual dispatches always run the full path. The local L1 entry selects related tests from the current workspace and explicit changed test files; unknown/global/deleted inputs require the full path.
+including deletions and both sides of renames. Deleted targets (including source or resource files) also check incoming links in all tracked Markdown, not unrelated old link debt. Inline and reference links are checked outside fenced code examples. The docs-only whitelist is unchanged. PRs check the actual synthetic merge candidate against its target base. Missing/invalid baselines expand to complete verification; HEAD^ is only a diagnostic diff, never proof of prior verification. Main pushes and manual dispatches always run the full path. The local L1 entry selects related tests from the current workspace and explicit changed test files; unknown/global/deleted inputs require the full path.
 
 PR runs share an event/ref concurrency group and cancel superseded runs. Main and explicit manual requests use isolated run groups. Draft/Ready transitions trigger a new run without requiring a commit. **Final CI
 result** succeeds only when Core succeeds; it remains the stable complete-check context. Actual repository protection is configured separately. L2 does not stand in for L3.
@@ -22,9 +22,14 @@ Local feedback and configuration checks:
 
 ```powershell
 pnpm ci:feedback # HEAD vs current workspace, optional BASE_SHA for cumulative comparison
+# For a committed slice or long mother PR, set both verified checkpoints:
+$env:BASE_SHA = "<known cumulative ancestor>"
+$env:SLICE_BASE_SHA = "<known slice-start ancestor>"
+pnpm ci:feedback
+Remove-Item Env:SLICE_BASE_SHA, Env:BASE_SHA
 pnpm ci:full # explicit full local check
 node --check scripts/ci-routing.cjs
-pnpm exec vitest run tests/contract/ci-routing.test.ts tests/contract/ci-matrix.test.ts tests/contract/ci-local.test.ts tests/contract/ci-measure.test.ts
+pnpm exec vitest run tests/contract/ci-routing.test.ts tests/contract/ci-matrix.test.ts tests/contract/ci-local.test.ts tests/contract/ci-measure.test.ts tests/contract/ci-timing.test.ts
 git diff --check
 ```
 
@@ -44,13 +49,13 @@ or authorize automatic merges.
 
 ## Complete-check matrix trial
 
-The router produces an exact candidate and one native matrix. The construction
-PR tests 16 Windows jobs by default. An explicit dispatch layout takes precedence over the repository variable `FLASH_CI_LAYOUT`, which overrides the branch default. Set it to `1` for serial fallback, including on the trial branch. Without an override, ordinary PRs and main retain the serial layout until
+The router produces an exact candidate and one native matrix. The original Phase I construction
+branch has a 16-job branch fallback; the current Phase II PR uses the configured repository variable when present. An explicit dispatch layout takes precedence over the repository variable `FLASH_CI_LAYOUT`, which overrides the branch default. Set it to `1` for serial fallback, including on the trial branch. Without an override, ordinary PRs and main retain the serial layout until
 coverage and cost evidence support a switch. Explicit full runs can select
 1, 4, 8 or 16 jobs. All layouts include both typechecks, ESLint, the full
 unit/contract and integration configurations, and direct renderer/Electron builds.
 Vitest uses native shards with two workers per shard. A failed shard does not
-cancel unrelated checks. The first shard of each suite records the unsharded Vitest file manifest.
+cancel unrelated checks. The first shard of each suite records the unsharded Vitest file manifest. Native module timing (environment/setup/collect/prepare/tests) is diagnostic, not coverage or wall-clock equivalence.
 In each test process, the native reporter snapshots selected test identities
 and modes before execution, then checks final identity/status against the
 JSON report (including duplicate-named tests). Required cases cannot be
@@ -70,7 +75,8 @@ runner occupancy and end-to-end timings. The single-job compatibility layout exe
   and source-reading contracts from the workspace. For a cumulative branch set
   `$env:BASE_SHA = '<verified comparison SHA>'` first; this is comparison, not
   proof of earlier coverage. Exit 2 means the scope is uncertain/global and
-  requires explicit `pnpm ci:full`. Local results are not merge evidence.
+  requires expanding or stabilizing the input and checking the applicable cumulative candidate. Local results are not merge evidence.
+  On natural Draft synchronize events the previous source head can select the latest slice **against the actual synthetic merge candidate**, only when both ancestry comparisons are known. Earlier explicit references and relative import/re-export chains through unchanged modules may enlarge the selection; unresolved/global changes widen to cumulative scope. Without an explicit reliable cumulative BASE_SHA the local receipt reports cumulative range and pending paths as unknown, even if the selected workspace/slice checks pass. Untracked files also receive Git whitespace checks without changing the index. The full cumulative plan remains visible even for 41→1 paths or a later docs-only slice. Use a stable checkout; observed Git-tracked/index/untracked input changes or an unidentified workspace turn an otherwise successful observation into pending, not a pass; existing failures remain failures. Status receipts preserve selected/pending paths and actual check argv; a failed command's output supplies its original diagnostic. Never infer complete coverage from the previous head or a clean workspace.
 - `pnpm ci:types` and `pnpm ci:lint`: TypeScript noEmit native incremental
   check (separate Renderer/Electron files), and ESLint content cache.
   Source changes are checked; tool/config/lock/environment changes namespace
@@ -84,17 +90,14 @@ runner occupancy and end-to-end timings. The single-job compatibility layout exe
   for supported existing Electron verifiers in the same command, then each
   original verifier actually runs. Source edits, ignored public inputs,
   unrecognized script arguments or artifact changes fall back to rebuild or
-  standalone verification. Existing `pnpm verify:*` entries are unchanged.
+  standalone verification. Existing `pnpm verify:*` entries are unchanged. The shared-output slot is exclusive among `ci:verify` invocations; a busy or abandoned lock reports its exact location. Confirm all using verifier/build processes including children are stopped before manually removing an abandoned lock; otherwise use an isolated checkout. Standalone builds must not race the same output directory. Set `CI_LOCAL_SESSION` to a session identifier only to compare possible cross-command build reuse; shadow comparisons independently compare the parsed script and ordered arguments as well as candidate, environment and artifacts; absent command evidence cannot match. They always rebuild and do not grant reuse. Input/output drift reports an unverified observation.
 - `pnpm ci:full`: explicit uncached complete checks, independent of Draft or
   CI routing.
 
 The caches are local computation data, never successful validation records.
 Natural Windows CI still executes its actual checks. Across runs, carry
 unverified changes through the cumulative PR diff; no previous result is
-substituted unless its full identity and scope can be demonstrated. The
-current implementation does not adopt arbitrary cross-run success records,
-restore experimental transformation caches, migrate tests to Linux, or disable
-test isolation by default.
+substituted unless its full identity and scope can be demonstrated. The current implementation never grants cross-run coverage credit on the basis of a shadow result. For a native failed-job rerun, attempt-qualified artifacts and authoritative job ownership preserve earlier independent successes only for tasks GitHub did not rerun; current failures cannot be overwritten by older green receipts. The complete plan and Core/Final verdict remain authoritative. It does not restore experimental transformation caches, migrate tests to Linux, or disable test isolation by default.
 
 ## Measure rather than guess
 
@@ -103,7 +106,7 @@ pages, same run and attempt). `pnpm ci:measure run.json jobs.json`
 reports queue time, selected feedback/first failed check **completion**
 latency, the final result, observed runner minutes/concurrency and unfinished
 jobs. Export the jobs response envelope including the correct `total_count`;
-bare arrays and truncated/mismatched plan snapshots are not complete evidence.
+bare arrays and truncated/mismatched plan snapshots are not complete evidence. Paginated envelopes (e.g. `gh api --paginate --slurp`) can be supplied together; duplicate identities are deduplicated only when their records agree. Optional fourth JSON input (after blocked intervals) records explicitly observed first-error-log and agent-received-feedback entries with `run`, `attempt`, `jobId`, `kind`, `at` and optional location, original fragment, possibleCause and rerunCommand (string or argv). Log timestamps must fall inside the named job window; skipped jobs or missing/contradictory timestamps cannot establish observations. Delivery to the Agent may occur after a job ends. The receipt links the run/head/job and separates known running windows from unknown windows and incomplete snapshots. Missing observations remain null, separate from check completion.
 Only a verified applicable scope and terminal successful Core/Final plus
 overall workflow success may supply `finalCompleteSeconds` and
 `eligibleForSuccessComparison`. A lone successful Final step or a failure
@@ -135,3 +138,11 @@ minutes, while `completeData=false`, `eligibleForSuccessComparison=false`,
 A workflow that failed despite a successful Final is likewise not eligible.
 Capture the same-candidate, same-scope success evidence before calculating a
 speedup; the measurement helper does not infer that comparability from job names.
+
+### Continuous mother-PR handoff
+
+For every slice and repair, record in the existing issue/PR conversation: contract item, exact previous→produced commit, actual changed scope, independent review's specific target and decision, actual/retained validation evidence, known failures and remaining scopes, and next slice. Keep original finding numbers. If a new change invalidates an earlier review, review the affected overlap, not the entire unchanged history. If interrupted, inspect the current PR HEAD and cumulative missing coverage before editing. Do not treat a cancelled workflow's missing final step as success. Do not block unrelated work while a valid independent check is in progress. At final delivery use the latest actual candidate and distinguish delivered, independently reviewed, validated, integrated, and unverified. No automatic merge, rerun, or new issue is implied.
+
+Attempt-qualified artifacts retain earlier failures and successes instead of overwriting an old attempt. The **shadow only** comparison reads independently obtained same-PR Actions metadata and digest-checked historical artifacts within a bounded budget; comparison failure does not block CI, and `authorizedReuse` is empty. For static type/lint observations, different source heads or base/tree identities may be compared only after independent prior merge-parent/tree binding, known ancestry and equal applicable Git inputs (including mode, rules, configuration and lockfile) and toolchain/runtime. For regular 100644 blobs the prediction excludes Markdown (.md) and PNG/JPEG/WebP/GIF/SVG images under docs/. Both type checks also exclude the standalone eslint.config.mjs, which lint retains. Renderer types also exclude the separate tsconfig.electron.json. These exceptions do not change docs-only routing. Unknown or changed inputs, untrusted or missing origins, new failures and platform-sensitive checks retain execution. Even a matched prediction retains actual execution. Do not use old JSON as permission to skip tests. Use original complete layout or `pnpm ci:full` for fallback.
+
+The phase breakdown separates measured checkout/setup (setup-node cache may only be observable as a combined phase), install, assigned execution, artifact upload, Core coverage and Final scheduling. Missing timestamps stay unknown. Native shard balance comparison is **offline-estimate-only**: complete exact current file coverage, same platform, runtime and attempt are prerequisites; unknown/new file weights are explicit, and the native layout is still executed. Do not equate aggregate worker timing with elapsed wall time, or simulated balance with a measured speedup. Keep Windows route and existing typecheck tool unless same-candidate evidence supports an alternative, with exact diagnostic/file coverage and normal fallback.
