@@ -349,7 +349,9 @@ it('includes an earlier changed module reached through an unchanged re-export', 
   });
 });
 
-it('checks untracked whitespace without modifying the real index', () => {
+function withWhitespaceFixture(runScenario: (fixture: {
+  dir: string; doc: string; git: (...args: string[]) => string; run: () => import('node:child_process').SpawnSyncReturns<string>;
+}) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'panda-ci-untracked-'));
   try {
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], { cwd: dir, encoding: 'utf8' }).trim();
@@ -358,11 +360,22 @@ it('checks untracked whitespace without modifying the real index', () => {
     git('add', '.'); git('commit', '-qm', 'base'); const base = git('rev-parse', 'HEAD');
     const doc = join(dir, 'docs/new.md'); writeFileSync(doc, 'test   \n');
     const run = () => spawnSync(process.execPath, [script, 'local'], { cwd: dir, encoding: 'utf8', env: { ...process.env, BASE_SHA: base, SLICE_BASE_SHA: '', HEAD_SHA: 'HEAD' } });
+    runScenario({ dir, doc, git, run });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+it('checks untracked whitespace without modifying the real index', () => {
+  withWhitespaceFixture(({ doc, git, run }) => {
     const prior = git('status', '--porcelain');
     expect(run().status).toBe(1);
     expect(git('status', '--porcelain')).toBe(prior);
+    writeFileSync(doc, 'test\n'); expect(run().status).toBe(0);
+  });
+});
+
+it('keeps staged and committed added-file whitespace checks', () => {
+  withWhitespaceFixture(({ git, run }) => {
     git('add', 'docs/new.md'); expect(run().status).toBe(1);
     git('commit', '-qm', 'bad whitespace'); expect(run().status).toBe(1);
-    writeFileSync(doc, 'test\n'); git('commit', '-qam', 'repair whitespace'); expect(run().status).toBe(0);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });
