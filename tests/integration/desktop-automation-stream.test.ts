@@ -1490,6 +1490,40 @@ it('reuses mixed native key steps after saved takeover, recomputes affected scop
     expect(after.shots[0]!.timelineEvents.find(event => event.id === expressionId)).toEqual(before.project.shots[0]!.timelineEvents.find(event => event.id === expressionId));
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(before.project.shots);
+
+    // A missing first target blocks its explicit descendant but does not
+    // prevent the independent actor from being privately evaluated and retained.
+    await reopen(); await bind();
+    const graphId = randomUUID(), missing = randomUUID(), descendant = randomUUID(), independent = randomUUID();
+    const graphOps = [{ ...bone, layerId: randomUUID() }, { ...bone, edit: { ...bone.edit, timeMs: 750 } }, face];
+    const steps = [{ id: missing, dependsOn: [] }, { id: descendant, dependsOn: [missing] }, { id: independent, dependsOn: [] }];
+    expect(await send({ kind: 'start-sequence', planId: graphId, goal: '依赖续排', shotIds: [IDS.shot],
+      steps, variant: { label: '独立表演', operations: graphOps } })).toMatchObject({ ok: true });
+    expect(await readStatus(graphId, 'failed')).toMatchObject({ completed: 1, failureRetention: 'retained', failure: { step: 1 },
+      steps: [{ id: missing, status: 'failed' }, { id: descendant, status: 'blocked' }, { id: independent, status: 'ready' }] });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await reopen(); await bind();
+    const graphRecall = await send({ kind: 'sequence-recall', setId: graphId });
+    expect(graphRecall).toMatchObject({ ok: true, data: { reusablePrefix: 0, reusableSteps: 1, sequence: { completed: 1, stepStates: expect.any(Array) } } });
+    if (!graphRecall.ok) throw Error(graphRecall.message);
+    // Corrected first step may legitimately target a retained later key.
+    // Preserve the untouched official admission check while recalculating that dependent.
+    const overlapResume = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: graphId,
+      expectedReceiptId: (graphRecall.data.sequence as { receiptId: string }).receiptId, planId: overlapResume,
+      replacement: { ...face, edit: { ...face.edit, values: { 'transform.offsetX': 3 } } } })).toMatchObject({ ok: true });
+    expect(await readStatus(overlapResume, 'ready')).toMatchObject({ completed: 3, reusedSteps: 0, recalculatedSteps: 3 });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    const graphResume = randomUUID();
+    expect(await send({ kind: 'sequence-continue', setId: graphId,
+      expectedReceiptId: (graphRecall.data.sequence as { receiptId: string }).receiptId, planId: graphResume, replacement: bone }))
+      .toMatchObject({ ok: true });
+    const graphReady = await readStatus(graphResume, 'ready');
+    expect(graphReady).toMatchObject({ completed: 3, reusedSteps: 1, recalculatedSteps: 2 });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(await send({ kind: 'confirm', setId: graphResume, candidateId: (graphReady.candidate as { id: string }).id }))
+      .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     client.stop(); wire.stop(); editorProjectStore.clear(); vi.unstubAllGlobals();
     await rm(dir, { force: true, recursive: true });

@@ -209,7 +209,8 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         const sequence = await store.readSequence(projectId, root, id).catch(() => undefined);
         if (sequence) rows.push({ setId: id, receiptId: sequence.receiptId, baseline: sequence.baseline, goal: sequence.plan.goal,
           label: sequence.plan.variant.label, shotIds: sequence.plan.shotIds, completed: sequence.completed,
-          total: sequence.plan.variant.operations.length, failure: sequence.failure, reusablePrefix: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? (sequence.checkpoint ? sequence.completed : 0),
+          total: sequence.plan.variant.operations.length, failure: sequence.failure, reusablePrefix: sequence.plan.steps || sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? (sequence.checkpoint ? sequence.completed : 0),
+          ...(sequence.plan.steps && { reusableSteps: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : sequence.mixedCheckpoint?.steps.length ?? 0, steps: sequence.stepStates }),
           ...(sequence.mixedRetryRequiresNewPlan && { requiresNewPlan: true }), ...(sequence.mixedConflict && { conflictStep: sequence.mixedConflict.step }) });
       }
       return { rows, unreadable: names.length - rows.length };

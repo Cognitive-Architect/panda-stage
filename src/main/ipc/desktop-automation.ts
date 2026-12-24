@@ -3172,7 +3172,8 @@ export async function startDesktopAutomation(options: {
           if (action.kind === 'sequence-recall' || action.kind === 'sequence-list') {
             const read = action.kind === 'sequence-recall'
               ? rehearsalDrafts.readSequence(projectId, scope.root, action.setId).then(({ checkpoint, mixedCheckpoint, ...sequence }) =>
-                ({ status: 'sequence-recalled', sequence, reusablePrefix: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : mixedCheckpoint?.steps.length ?? (checkpoint ? sequence.completed : 0) }))
+                ({ status: 'sequence-recalled', sequence, reusablePrefix: sequence.plan.steps || sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : mixedCheckpoint?.steps.length ?? (checkpoint ? sequence.completed : 0),
+                  ...(sequence.plan.steps && { reusableSteps: sequence.mixedRetryRequiresNewPlan || sequence.mixedConflict ? 0 : mixedCheckpoint?.steps.length ?? 0 }) }))
               : rehearsalDrafts.listSequences(projectId, scope.root).then(list => ({ status: 'sequence-list', ...list }));
             void read.then(data => {
               if (socket.destroyed) return;

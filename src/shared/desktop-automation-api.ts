@@ -987,6 +987,7 @@ export const DesktopRehearsalOperationSchema = z.discriminatedUnion('name', [
 export const DesktopRehearsalSchema = makeDesktopRehearsalSchema(DesktopRehearsalOperationSchema);
 export const SequenceMediaIdentitySchema = z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') });
 const MixedSequenceStepSchema = z.strictObject({
+  stepIndex: z.int().nonnegative().optional(),
   seal: z.hash('sha256'),
   beforeKeys: z.array(z.json()).max(32), afterKeys: z.array(z.json()).max(32),
   changes: z.array(RehearsalChangeSchema).max(192),
@@ -995,22 +996,33 @@ const MixedSequenceStepSchema = z.strictObject({
 export const RetainedRehearsalSequenceSchema = z.strictObject({
   version: z.literal(1), receiptId: z.uuid(), projectId: z.uuid(), baseline: z.hash('sha256'),
   plan: rehearseSequenceStart(DesktopRehearsalOperationSchema), completed: z.int().nonnegative(),
+  stepStates: z.array(z.strictObject({ id: z.uuid(), status: z.enum(['pending', 'ready', 'failed', 'blocked']) })).max(192).optional(),
   failure: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64), message: z.string().max(240) }),
   checkpoint: z.strictObject({
     seal: z.hash('sha256'), contentDigest: z.hash('sha256'),
     assets: z.array(z.strictObject({ id: z.uuid(), relativePath: z.string().min(1).max(1000), sha256: z.hash('sha256') })).min(1).max(16),
     changes: z.array(RehearsalChangeSchema).max(192),
   }).optional(),
-  mixedCheckpoint: z.strictObject({ contentDigest: z.hash('sha256'), steps: z.array(MixedSequenceStepSchema).min(1).max(192),
+  mixedCheckpoint: z.strictObject({ contentDigest: z.hash('sha256'), steps: z.array(MixedSequenceStepSchema).max(192),
     admittedKeys: z.array(z.array(z.json()).max(32).nullable()).min(1).max(192).optional() }).optional(),
   mixedRetryRequiresNewPlan: z.literal(true).optional(),
   mixedConflict: z.strictObject({ step: z.int().positive(), operation: z.string().min(1).max(64),
     before: z.array(z.json()).max(32), current: z.array(z.json()).max(32), proposed: z.array(z.json()).max(32) }).optional(),
 }).refine(value => value.completed <= value.plan.variant.operations.length &&
   value.failure.step <= value.plan.variant.operations.length &&
+  (value.plan.steps ? !!value.stepStates && value.stepStates.length === value.plan.steps.length &&
+    value.stepStates.every((row, index) => row.id === value.plan.steps?.[index]?.id) &&
+    value.stepStates.filter(row => row.status === 'ready').length === value.completed &&
+    (['checkpoint', 'finalize'].includes(value.failure.operation) ||
+      value.stepStates[value.failure.step - 1]?.status === 'failed' &&
+      value.plan.variant.operations[value.failure.step - 1]?.name === value.failure.operation) : value.stepStates === undefined) &&
   (!value.checkpoint || value.completed > 0 && value.failure.step === value.completed + 1) &&
   (!value.mixedCheckpoint || !value.checkpoint && value.completed === value.mixedCheckpoint.steps.length &&
-    value.failure.step === value.completed + 1 && (!value.mixedCheckpoint.admittedKeys ||
+    (value.plan.steps ? !!value.mixedCheckpoint.admittedKeys && value.mixedCheckpoint.steps.every((entry, i, rows) =>
+      entry.stepIndex !== undefined && entry.stepIndex < value.plan.variant.operations.length &&
+      (i === 0 || entry.stepIndex > rows[i - 1]!.stepIndex!) && value.stepStates?.[entry.stepIndex]?.status === 'ready' && entry.stepIndex !== value.failure.step - 1) :
+      value.mixedCheckpoint.steps.length > 0 && value.mixedCheckpoint.steps.every(entry => entry.stepIndex === undefined) &&
+      value.failure.step === value.completed + 1) && (!value.mixedCheckpoint.admittedKeys ||
       value.mixedCheckpoint.admittedKeys.length === value.plan.variant.operations.length)) &&
   (!value.mixedConflict || value.mixedConflict.step === value.failure.step && value.mixedConflict.operation === value.failure.operation),
   'Retained progress must belong to the original plan.');

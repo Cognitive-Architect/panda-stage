@@ -99,6 +99,7 @@ type SequencePlan = {
   reusedPrefix?: number;
   mixed?: true;
   reusedSteps?: number;
+  stepStates?: { id: string; status: 'pending' | 'ready' | 'failed' | 'blocked' }[];
   recalculatedSteps?: number;
   media?: NonNullable<RetainedRehearsalSequence['checkpoint']>['assets'];
   mixedConflict?: RetainedRehearsalSequence['mixedConflict'];
@@ -736,6 +737,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       ...(retaining ? { retainingFailure: true } : sequence.failure && {
         failure: sequence.failure, ...(sequence.failureRetention && { failureRetention: sequence.failureRetention }),
       }),
+      ...(sequence.stepStates && { steps: sequence.stepStates }),
       ...(sequence.reusedPrefix && { reusedPrefix: sequence.reusedPrefix, readOnly: true }),
       ...(sequence.mixed && { reusedSteps: sequence.reusedSteps, recalculatedSteps: sequence.recalculatedSteps,
         ...(sequence.mixedConflict && { conflict: sequence.mixedConflict }) }),
@@ -1509,15 +1511,16 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (prior.checkpoint && sequenceCheckpointContentDigest(prior.plan, prior.completed, prior.checkpoint.changes.map(change =>
         ({ ...change, before: change.before, after: change.after }))) !== prior.checkpoint.contentDigest)
         return { ok: false, code: 'REVISION_CONFLICT', message: '原排练步骤内容已变；请手动准备新排练。' };
-      const failed = prior.plan.variant.operations[prior.completed];
-      if (!failed || prior.failure.step !== prior.completed + 1 || prior.failure.operation !== failed.name ||
+      const failedIndex = prior.failure.step - 1;
+      const failed = prior.plan.variant.operations[failedIndex];
+      if (!failed || (!prior.plan.steps && prior.failure.step !== prior.completed + 1) || prior.failure.operation !== failed.name ||
           !('shotId' in failed) || !('shotId' in action.replacement) || action.replacement.shotId !== failed.shotId)
         return { ok: false, code: 'INVALID_REQUEST', message: '只可替换留存中失败的原生步骤，替换项必须仍在同一镜头。' };
       const operations = [...prior.plan.variant.operations];
-      operations[prior.completed] = action.replacement;
+      operations[failedIndex] = action.replacement;
       const plan: RetainedRehearsalSequence['plan'] = { kind: 'start-sequence', planId: action.planId,
         expectedRevision: action.expectedRevision, expectedBaseline: bytesToHex(sha256(JSON.stringify(editor.current.project))),
-        goal: prior.plan.goal, shotIds: prior.plan.shotIds, variant: { label: prior.plan.variant.label, operations } };
+        goal: prior.plan.goal, shotIds: prior.plan.shotIds, ...(prior.plan.steps && { steps: prior.plan.steps }), variant: { label: prior.plan.variant.label, operations } };
       const invalid = sequenceDeclarationError(editor.current.project, plan);
       if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
       return result({ status: 'sequence-prepared-new', revision: action.expectedRevision, sourceReceiptId: prior.receiptId,
@@ -1535,11 +1538,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (mixedCheckpointDigest(before.plan, before.mixedCheckpoint.steps, before.mixedRetryRequiresNewPlan, before.mixedConflict, before.mixedCheckpoint.admittedKeys) !== before.mixedCheckpoint.contentDigest)
           return { ok: false, code: 'REVISION_CONFLICT', message: '留存混合步骤或计划内容已变。' };
         const operations = [...before.plan.variant.operations];
+        const graph = before.plan.steps;
+        const failedIndex = before.failure.step - 1;
         if (action.replacement) {
-          const failed = operations[before.completed];
+          const failed = operations[failedIndex];
           if (!failed || !('shotId' in failed) || !('shotId' in action.replacement) || failed.shotId !== action.replacement.shotId)
             return { ok: false, code: 'INVALID_REQUEST', message: '替换项须仍在失败步骤的原镜头。' };
-          operations[before.completed] = action.replacement;
+          operations[failedIndex] = action.replacement;
         }
         if (!operations.every(isMixedDirectKey))
           return { ok: false, code: 'UNAVAILABLE', message: '本次混合续排仅支持独立原生关键帧写入；需显式重新排练其他编辑。' };
@@ -1547,22 +1552,27 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // Compare at the official base, BEFORE any temporary prefix is
         // replayed. A missing original target can only be replaced explicitly
         // with an existing empty target, never overwrite a new hand key.
-        for (let index = before.completed; index < operations.length; index++) {
+        const retainedSteps = new Map(before.mixedCheckpoint.steps.map((entry, index) => [entry.stepIndex ?? index, entry]));
+        for (let index = graph ? 0 : before.completed; index < operations.length; index++) {
           const operation = operations[index]!;
           const current = mixedTargetKeys(editor.current.project, operation);
           const original = before.mixedCheckpoint.admittedKeys?.[index];
-          if (index === before.completed && action.replacement &&
+          if (index === failedIndex && action.replacement &&
               stableReceiptJson(operation) !== stableReceiptJson(before.plan.variant.operations[index])) {
             if (current?.length === 0) continue;
           } else if (current && original && stableReceiptJson(current) === stableReceiptJson(original)) continue;
-          else if (index === before.completed && action.replacement && current?.length === 0 && original == null) continue;
+          else if (index === failedIndex && action.replacement && current?.length === 0 && original == null) continue;
+          else if (graph && !retainedSteps.has(index) && original == null && (current === undefined || current.length === 0)) continue;
+          if (graph && retainedSteps.has(index)) return result({ status: 'sequence-suffix-conflict', revision: editor.current.revision,
+            step: index + 1, operation: operation.name, before: original ?? null, current: current ?? null,
+            proposed: retainedSteps.get(index)!.afterKeys, message: '已试算步骤的正式目标关键帧已手修；请比较两版。' });
           return result({ status: 'sequence-suffix-conflict', revision: editor.current.revision,
             step: index + 1, operation: operation.name, before: original ?? null, current: current ?? null,
             message: '未试算步骤的原目标关键帧未知或已手修；请明确准备新计划，未写入。' });
         }
         return executeDesktopRehearsal({ name: 'rehearsal', session, action: {
           kind: 'start-sequence', planId: action.planId, expectedRevision: action.expectedRevision,
-          goal: before.plan.goal, shotIds: before.plan.shotIds, variant: { label: before.plan.variant.label, operations },
+          goal: before.plan.goal, shotIds: before.plan.shotIds, ...(graph && { steps: graph }), variant: { label: before.plan.variant.label, operations },
         } }, { ...editor, stagedMixed: before.mixedCheckpoint, stagedMixedReceipt: before.receiptId });
       }
       if (!before.checkpoint)
@@ -1586,6 +1596,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const { shotIds, variant, goal, expectedRevision: revision, planId } = action;
       const invalid = sequenceDeclarationError(editor.current.project, action);
       if (invalid) return { ok: false, code: 'INVALID_REQUEST', message: invalid };
+      const graph = action.steps;
+      if (graph && !variant.operations.every(isMixedDirectKey))
+        return { ok: false, code: 'UNAVAILABLE', message: '依赖续排目前仅支持可独立证明的原生关键帧。' };
       const base = editor.current.project;
       const baseline = bytesToHex(sha256(JSON.stringify(base)));
       if (action.expectedBaseline && action.expectedBaseline !== baseline)
@@ -1599,12 +1612,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // Keep legacy pure-image continuation unchanged. New mixed proofs are
       // captured only for a declared all-direct-key plan with a character step.
       const journalEnabled = !prefix && variant.operations.every(isMixedDirectKey) &&
-        variant.operations.some(operation => operation.name !== 'layer.keyframe');
+        (Boolean(graph) || variant.operations.some(operation => operation.name !== 'layer.keyframe'));
       let journal: NonNullable<RetainedRehearsalSequence['mixedCheckpoint']>['steps'] | undefined = journalEnabled ? [] : undefined;
       const admittedKeys = journalEnabled ? variant.operations.map(operation => mixedTargetKeys(base, operation) ?? null) : undefined;
       let journalBytes = admittedKeys ? new TextEncoder().encode(JSON.stringify(admittedKeys)).byteLength : 0;
       if (journalBytes > 128 * 1024) { journal = undefined; journalBytes = 0; }
-      if (mixed && !journal) return { ok: false, code: 'UNAVAILABLE', message: '混合续排基准超出留存预算；请显式分段重排。' };
+      if ((mixed || graph) && !journal) return { ok: false, code: 'UNAVAILABLE', message: '混合续排基准超出留存预算；请显式分段重排。' };
       if (prefix) {
         // Durable JSON omits missing values; native changes explicitly carry
         // them to distinguish a new keyed value from a deletion.
@@ -1640,61 +1653,95 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const mixedCost = mixed ? JSON.stringify(mixed).length * 2 : 0;
       const initialCost = inputCost + mixedCost + (prefix ? JSON.stringify(prefix.proof.changes).length * 2 : 0);
       const sequence: SequencePlan = { signature, status: 'running', total: variant.operations.length, completed: prefix?.completed ?? 0,
-        cost: initialCost, inputCost, reusedPrefix: prefix?.completed, ...(mixed && { mixed: true, reusedSteps: 0, recalculatedSteps: 0 }) };
+        cost: initialCost, inputCost, reusedPrefix: prefix?.completed, ...((mixed || graph) && { mixed: true, reusedSteps: 0, recalculatedSteps: 0 }),
+        ...(graph && { stepStates: graph.map(step => ({ id: step.id, status: 'pending' })) }) };
       const set: Set = { id: planId, goal, base, revision, shotIds, scopeOptions: {}, sequence, candidates: new Map() };
       if (totalUse() + use(set) > CHANGE_BUDGET)
         return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不需要的排练组。' };
+      const savedSteps = new Map(mixed?.steps.map((entry, index) => [entry.stepIndex ?? index, entry]));
+      const recalculated = new globalThis.Set<string>();
+      let firstGraphFailure: SequencePlan['failure'];
+      let cursor = sequence.completed;
       sequence.runner = { session, readLive: editor.readLive, advance: () => {
-        const end = Math.min(sequence.completed + SEQUENCE_STEPS_PER_TURN, sequence.total);
+        const end = Math.min(cursor + SEQUENCE_STEPS_PER_TURN, sequence.total);
         let phase: 'edit' | 'checkpoint' | 'finalize' = 'edit';
         try {
-          while (sequence.completed < end) {
-            const operation = variant.operations[sequence.completed]!;
-            const oldStep = mixed?.steps[sequence.completed];
-            let updated: Project | undefined;
-            if (oldStep) {
-              const current = mixedStepScope(draft, operation);
-              if (!current) throw new Error('该原生关键帧依赖已失效，请重新定位目标。');
-              const keyHash = stableReceiptJson(current.keys);
-              if (keyHash !== stableReceiptJson(oldStep.beforeKeys)) {
-                sequence.mixedConflict = { step: sequence.completed + 1, operation: operation.name,
-                  before: oldStep.beforeKeys, current: current.keys, proposed: oldStep.afterKeys };
-                throw new Error('同一目标帧已有并行手修，未覆盖；请比较两版。');
-              }
-              if (current.seal === oldStep.seal) {
-                const changes = oldStep.changes.map(change => ({ ...change, before: change.before, after: change.after }));
-                const merged = applyRehearsalChanges(draft, changes, { requireSemanticBaseline: true });
-                if (!merged.conflicts.length) {
-                  const candidate = ProjectSchema.parse(merged.project);
-                  if (stableReceiptJson(mixedStepScope(candidate, operation)?.keys) === stableReceiptJson(oldStep.afterKeys)) {
-                    updated = candidate;
-                    sequence.reusedSteps = (sequence.reusedSteps ?? 0) + 1;
+          while (cursor < end) {
+            const index = cursor++;
+            const operation = variant.operations[index]!;
+            const node = graph?.[index];
+            const dependencies = node ? graph!.slice(0, index).filter((other, priorIndex) => {
+              const earlier = variant.operations[priorIndex]!;
+              return node.dependsOn.includes(other.id) ||
+                ('layerId' in earlier && 'layerId' in operation && 'shotId' in earlier && 'shotId' in operation &&
+                  earlier.shotId === operation.shotId && earlier.layerId === operation.layerId);
+            }) : [];
+            if (node && dependencies.some(dep => sequence.stepStates!.find(row => row.id === dep.id)?.status !== 'ready')) {
+              sequence.stepStates![index]!.status = 'blocked';
+              continue;
+            }
+            const oldStep = savedSteps.get(index);
+            try {
+              let updated: Project | undefined;
+              if (oldStep) {
+                const current = mixedStepScope(draft, operation);
+                if (!current) throw new Error('该原生关键帧依赖已失效，请重新定位目标。');
+                const keyHash = stableReceiptJson(current.keys);
+                // Graph continuation has independently checked every original base key
+                // before replay. A recalculated predecessor may legitimately change
+                // this private key; only that graph branch is recalculated.
+                if (keyHash !== stableReceiptJson(oldStep.beforeKeys) && !node) {
+                  sequence.mixedConflict = { step: index + 1, operation: operation.name,
+                    before: oldStep.beforeKeys, current: current.keys, proposed: oldStep.afterKeys };
+                  throw new Error('同一目标帧已有并行手修，未覆盖；请比较两版。');
+                }
+                if (keyHash === stableReceiptJson(oldStep.beforeKeys) && current.seal === oldStep.seal && !dependencies.some(dep => recalculated.has(dep.id))) {
+                  const changes = oldStep.changes.map(change => ({ ...change, before: change.before, after: change.after }));
+                  const merged = applyRehearsalChanges(draft, changes, { requireSemanticBaseline: true });
+                  if (!merged.conflicts.length) {
+                    const candidate = ProjectSchema.parse(merged.project);
+                    if (stableReceiptJson(mixedStepScope(candidate, operation)?.keys) === stableReceiptJson(oldStep.afterKeys)) {
+                      updated = candidate;
+                      sequence.reusedSteps = (sequence.reusedSteps ?? 0) + 1;
+                    }
                   }
                 }
+                if (!updated && !graph) sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
               }
-              if (!updated) sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
+              if (!updated && node) {
+                recalculated.add(node.id);
+                sequence.recalculatedSteps = (sequence.recalculatedSteps ?? 0) + 1;
+              }
+              updated ??= editor.edit(draft, operation);
+              if (journal) {
+                let entry: ReturnType<typeof mixedStepProof>;
+                try { entry = mixedStepProof(draft, updated, operation); } catch { /* an unprovable operation may still be rehearsed normally */ }
+                const cost = entry ? new TextEncoder().encode(JSON.stringify(node ? { ...entry, stepIndex: index } : entry)).byteLength : 0;
+                if (node && !entry) throw new Error('该步骤的原生依赖无法核验；请补齐素材或明确重排。');
+                if (!entry || journalBytes + cost > 128 * 1024) { journal = undefined; journalBytes = 0; }
+                else { journal.push(node ? { ...entry, stepIndex: index } : entry); journalBytes += cost; }
+              }
+              if ((mixed || graph) && !journal) throw new Error('该混合步骤不能安全验证；请显式重排。');
+              moves = advanceDirectRootMoves(draft, updated, operation, moves);
+              draft = updated;
+              sequence.completed++;
+              if (node) sequence.stepStates![index]!.status = 'ready';
+            } catch (error) {
+              if (!node || !journal || sequence.mixedConflict) throw error;
+              sequence.stepStates![index]!.status = 'failed';
+              firstGraphFailure ??= { step: index + 1, operation: operation.name,
+                message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
             }
-            updated ??= editor.edit(draft, operation);
-            if (journal) {
-              let entry: ReturnType<typeof mixedStepProof>;
-              try { entry = mixedStepProof(draft, updated, operation); } catch { /* an unprovable operation may still be rehearsed normally */ }
-              const cost = entry ? new TextEncoder().encode(JSON.stringify(entry)).byteLength : 0;
-              if (!entry || journalBytes + cost > 128 * 1024) { journal = undefined; journalBytes = 0; }
-              else { journal.push(entry); journalBytes += cost; }
-            }
-            if (mixed && !journal) throw new Error('该混合步骤不能安全验证；请显式重排。');
-            moves = advanceDirectRootMoves(draft, updated, operation, moves);
-            draft = updated;
-            sequence.completed++;
           }
           phase = 'checkpoint';
           const direct = rehearsalChanges(base, draft, shotIds);
           if (moves.length) moves = survivingDirectRootMoves(direct, moves);
           sequence.cost = inputCost + mixedCost + JSON.stringify(direct).length * 2 + journalBytes + (moves.length ? JSON.stringify(moves).length * 2 : 0);
           if (totalUse() > CHANGE_BUDGET) throw new Error('试算结果超出排练容量。');
-          if (sequence.completed !== sequence.total) return;
+          if (cursor !== sequence.total) return;
+          if (firstGraphFailure) throw new Error(firstGraphFailure.message);
           phase = 'finalize';
-          if (mixed) {
+          if (mixed || graph) {
             const assets = [...new Map(journal!.flatMap(step => step.assets).map(asset => [asset.id, asset])).values()];
             if (assets.length > 16) throw new Error('混合续排素材超出精确采纳核验范围，请分段。');
             sequence.media = assets;
@@ -1714,20 +1761,21 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           sequence.candidateId = candidateId;
           sequence.status = 'ready';
         } catch (error) {
-          const failed = phase === 'edit' ? variant.operations[sequence.completed] : undefined;
-          sequence.failure = { step: sequence.completed + (failed ? 1 : 0),
+          const failed = phase === 'edit' ? variant.operations[graph ? cursor - 1 : sequence.completed] : undefined;
+          if (graph && phase === 'edit') sequence.stepStates![cursor - 1]!.status = 'failed';
+          sequence.failure = (!sequence.mixedConflict && journal && firstGraphFailure) || { step: graph ? (sequence.mixedConflict?.step ?? cursor) : sequence.completed + (failed ? 1 : 0),
             operation: failed?.name ?? phase, message: (error instanceof Error ? error.message : '排练未能完成。').slice(0, 240) };
           let proof: RetainedRehearsalSequence['checkpoint'];
-          if (failed && sequence.completed) try {
+          if (!graph && failed && sequence.completed) try {
             const changes = rehearsalChanges(base, draft, shotIds);
             const checked = sequencePrefixProof(base, action, sequence.completed, changes);
             if (checked && totalUse() + JSON.stringify(checked).length * 2 <= CHANGE_BUDGET) proof = checked;
           } catch { /* keeping the no-checkpoint failed receipt is still useful */ }
-          const mixedRetryRequiresNewPlan = mixed && sequence.completed < mixed.steps.length ? true as const : undefined;
-          const mixedCheckpoint = failed && journal?.length && journal.length === sequence.completed
+          const mixedRetryRequiresNewPlan = sequence.mixedConflict || (!graph && mixed && sequence.completed < mixed.steps.length) ? true as const : undefined;
+          const mixedCheckpoint = (graph ? firstGraphFailure && journal && !sequence.mixedConflict && phase === 'checkpoint' : failed && journal?.length) && journal && journal.length === sequence.completed
             ? { steps: journal, admittedKeys, contentDigest: mixedCheckpointDigest(action, journal, mixedRetryRequiresNewPlan, sequence.mixedConflict, admittedKeys) } : undefined;
           sequence.retained = { version: 1, receiptId: crypto.randomUUID(), projectId: session.projectId, baseline, plan: action,
-            completed: sequence.completed, failure: sequence.failure, ...(mixedRetryRequiresNewPlan && { mixedRetryRequiresNewPlan }),
+            completed: sequence.completed, failure: sequence.failure, ...(sequence.stepStates && { stepStates: sequence.stepStates }), ...(mixedRetryRequiresNewPlan && { mixedRetryRequiresNewPlan }),
             ...(sequence.mixedConflict && { mixedConflict: sequence.mixedConflict }),
             ...(mixedCheckpoint ? { mixedCheckpoint } : proof && { checkpoint: proof }) };
           sequence.status = 'failed';
