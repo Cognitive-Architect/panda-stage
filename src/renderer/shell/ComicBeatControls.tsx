@@ -55,7 +55,7 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
   const canMuteVoice = !!voiceClip && !voiceClip.muted && voiceClip.volume > 0;
   const availableEffects = shot.audioClips.filter(clip => !clip.muted && clip.volume > 0 && canMuteComicEffect(shot, clip.id));
   const listenLine = shot.dialogues.find(row => row.id === listenLineId);
-  const listenerChoices = shot.timelineEvents.filter(row => row.type === 'character-action' && listenLine?.speakerLayerId &&
+  const listenerChoices = shot.timelineEvents.filter(row => (row.type === 'character-action' || row.type === 'expression' && row.comicCue?.cue.dialogueId === listenLineId) && listenLine?.speakerLayerId &&
     listenLine.speakerLayerId !== row.layerId && shot.layers.some(layer => layer.id === row.layerId && !layer.locked && layer.source.kind === 'character'));
   const listenerReaction = listenerChoices.find(row => row.id === listenReactionId);
   const pickedReaction = shot.timelineEvents.find(row => row.type === 'character-action' && row.id === reactionId);
@@ -175,8 +175,8 @@ export function ComicBeatControls({ shot, characters = [], revision, blocked, di
             <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}</select></label>
         <label>独立听者动作<select value={listenReactionId} onChange={event => setListenReaction(event.target.value)}>
           <option value="">选择对白首帧已编排的独立反应</option>{listenerChoices.map(row => <option key={row.id} value={row.id}>
-            {shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.name || '动作'} · {row.startMs}–{row.endMs} ms</option>)}</select></label>
-        <p>原版先编排独立反应；晚两帧或略去所选动作。既有眼神、声画及其它动作保留。仅接受已绑定的独立头部部件动作；不按动作名称猜测。没有独立瞳孔时可选择已有独立偏头动作。</p>
+            {shot.layers.find(layer => layer.id === row.layerId)?.name} · {row.type === 'character-action' ? row.name || '动作' : '表情'} · {row.startMs}–{row.endMs} ms</option>)}</select></label>
+        <p>原版先编排独立反应；晚两帧或略去所选动作。既有眼神、声画及其它动作保留。仅接受已绑定的独立头部部件动作或有正式生成身份的临时表情；不按名称猜测。没有独立瞳孔时可选择已有独立偏头动作。</p>
         <Button disabled={blocked || !listenLine || !listenerReaction} onClick={() => dispatch(async run => {
           if (!listenLine || !listenerReaction) return;
           const selection = { dialogueId: listenLine.id, listenerLayerId: listenerReaction.layerId, eventId: listenerReaction.id };

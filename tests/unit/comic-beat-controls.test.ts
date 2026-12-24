@@ -356,3 +356,41 @@ it('delays or omits an explicit independent listener reaction on the same record
     expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(plan('delay-two').shots[0]);
   } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
+
+it('auditions only a listener’s owned temporary composite expression pair, protecting the original face and other channels', () => {
+  const base = buildProject(), listener = randomUUID(), dialogueId = randomUUID(), audio = randomUUID(), clip = randomUUID();
+  const source = ProjectSchema.parse({ ...base, characters: base.characters.map(row => ({ ...row, mode: 'composite',
+    bodyAssetId: IDS.assetBg, facePlacement: { offsetX: 0, offsetY: 0, scale: 1 } })),
+  assets: [...base.assets, { id: audio, kind: 'audio', name: '原声', relativePath: 'assets/speech.wav', mimeType: 'audio/wav', durationMs: 1000 }],
+  shots: base.shots.map(shot => ({ ...shot, layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === IDS.layerChar)!, id: listener, name: '听者' }],
+    dialogues: [{ id: dialogueId, text: '先露线索', startMs: 500, endMs: 1000, speakerLayerId: IDS.layerChar, characterId: IDS.character,
+      voiceProfileId: IDS.voiceProfile, subtitleStyleId: IDS.subtitle, audioClipId: clip }],
+    audioClips: [{ id: clip, role: 'dialogue', assetId: audio, startMs: 500, endMs: 1000, name: '原声', offsetMs: 0, volume: 1 }] })) });
+  const authored = rehearseComicPerfCue(source, IDS.shot, { cue: { dialogueId, token: '线索', offsetFrames: 0, durationFrames: 6 },
+    target: { kind: 'expression', layerId: listener, expressionId: IDS.expressionAngry, mouth: 'keep' } });
+  const pair = authored.shots[0]!.timelineEvents;
+  const begin = pair.find(event => event.type === 'expression' && event.comicCue)!;
+  const plan = (candidate: Project, mode: 'delay-two' | 'omit') => rehearseComicPerfCue(candidate, IDS.shot, ComicPerfCueSchema.parse({
+    listenerReaction: { dialogueId, listenerLayerId: listener, eventId: begin.id, mode },
+  }));
+  const omitted = plan(authored, 'omit');
+  expect(omitted.shots[0]).toEqual(source.shots[0]);
+  const delayed = plan(authored, 'delay-two').shots[0]!;
+  expect(delayed.timelineEvents.map(event => [event.id, event.startMs])).toEqual(pair.map((event, index) => [event.id, index === 0 ? 583 : 833]));
+  expect({ ...delayed, timelineEvents: [] }).toEqual(source.shots[0]);
+  const stale = ProjectSchema.parse({ ...authored, shots: authored.shots.map(shot => ({ ...shot,
+    timelineEvents: shot.timelineEvents.map(event => event.id === begin.id && event.type === 'expression' ? { ...event, expressionId: IDS.expressionNormal } : event) })) });
+  expect(() => plan(stale, 'omit')).toThrow(/改变/u);
+  const occurrenceId = randomUUID();
+  const bound = ProjectSchema.parse({ ...authored, editorialSequences: [{ id: randomUUID(), name: '成片',
+    occurrences: [{ id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 3000 }],
+    reveals: [{ id: randomUUID(), name: '明确知情', audienceTargetMs: 500,
+      happens: { kind: 'frame', occurrenceId, shotId: IDS.shot, sourceTimeMs: 500 },
+      knowledge: [{ kind: 'character', characterId: IDS.character, state: 'heard',
+        at: { kind: 'driver', occurrenceId, shotId: IDS.shot, driver: { kind: 'event', id: begin.id, edge: 'start' } } }],
+      evidence: [], reactions: [] }],
+  }] });
+  expect(() => plan(bound, 'delay-two')).toThrow(/知情/u);
+  expect(() => plan(bound, 'omit')).toThrow(/知情/u);
+
+});
