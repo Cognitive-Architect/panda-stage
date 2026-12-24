@@ -47,6 +47,7 @@ const MAX_PENDING_ADOPTION_BYTES = 64 * 1024;
 // The archive is bounded both on disk and before decoding. It retains exact
 // settled receipts, never a replacement authority or a second budget owner.
 const MAX_SCREENING_HISTORY_BYTES = MAX_SEQUENCE_BYTES * MAX_RETAINED_SEQUENCES;
+const MAX_OBSERVATION_HISTORY_BYTES = MAX_SCREENING_OBSERVATION_BYTES * MAX_RETAINED_SEQUENCES;
 const ScreeningTombstoneSchema = RetainedBatchScreeningSchema.pick({
   receiptId: true, projectId: true, setId: true, sourceRevision: true, baseline: true, requestDigest: true,
 }).extend({ generation: z.int().positive(), recordDigest: z.hash('sha256'), status: z.literal('discarded') });
@@ -229,34 +230,110 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     return missing;
   }
 
+  const observationFile = (directory: string, setId: string) => path.join(directory, 'screening-observation-' + setId + '.json');
+  const observationArchiveFile = (directory: string) => path.join(directory, 'screening-observations-history.json.gz');
+  const settledObservations = (journal: ScreeningObservationJournal) =>
+    journal.jobs.every(job => !!job.evidence || !!job.rejectedBeforeAdmission);
+  const ObservationHistorySchema = z.array(ScreeningObservationJournalSchema)
+    .refine(rows => rows.every(settledObservations) && new Set(rows.map(row => row.setId)).size === rows.length);
+
+  async function readLiveScreeningObservations(projectId: string, directory: string, setId: string) {
+    const bytes = await readScreeningBytes(observationFile(directory, setId), MAX_SCREENING_OBSERVATION_BYTES);
+    if (!bytes) return;
+    const value = ScreeningObservationJournalSchema.parse(JSON.parse(bytes.toString('utf8')));
+    if (value.projectId !== projectId || value.setId !== setId) throw Error('Wrong screening observation identity.');
+    screeningObservationPayload(value);
+    return value;
+  }
+
+  async function readObservationHistory(projectId: string, directory: string) {
+    const bytes = await readScreeningBytes(observationArchiveFile(directory));
+    if (!bytes) return [];
+    const history = ObservationHistorySchema.parse(JSON.parse(gunzipSync(bytes, { maxOutputLength: MAX_OBSERVATION_HISTORY_BYTES }).toString('utf8')));
+    if (history.some(row => row.projectId !== projectId)) throw Error('Screening observation history identity changed.');
+    for (const row of history) screeningObservationPayload(row);
+    return history;
+  }
+
+  function observationHistoryBytes(history: ScreeningObservationJournal[]) {
+    const rows = ObservationHistorySchema.parse(history);
+    for (const row of rows) screeningObservationPayload(row);
+    const payload = JSON.stringify(rows);
+    if (Buffer.byteLength(payload) > MAX_OBSERVATION_HISTORY_BYTES) return;
+    const bytes = gzipSync(payload);
+    return bytes.byteLength <= MAX_SEQUENCE_BYTES ? bytes : undefined;
+  }
+
+  async function publishScreeningBytes(file: string, bytes: string | Buffer) {
+    const temporary = file + '.' + randomUUID() + '.tmp';
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      await rename(temporary, file);
+    } finally { await unlink(temporary).catch(() => undefined); }
+  }
+
+  async function readObservationCopies(projectId: string, directory: string, setId: string) {
+    let live = await readLiveScreeningObservations(projectId, directory, setId);
+    const history = await readObservationHistory(projectId, directory);
+    const archived = history.find(row => row.setId === setId);
+    // Reactivation publishes the exact live copy before removing history.
+    // If a concurrent reader misses both during that handoff, try live again.
+    if (!live && !archived) live = await readLiveScreeningObservations(projectId, directory, setId);
+    if (live && archived && !isDeepStrictEqual(live, archived)) throw Error('Conflicting screening observation archive entry.');
+    return { live, archived, history };
+  }
+
+  async function removeObservationHistoryCopies(projectId: string, directory: string, history: ScreeningObservationJournal[]) {
+    const names = new Set(await readdir(directory));
+    for (const archived of history) {
+      const file = observationFile(directory, archived.setId);
+      if (!names.has(path.basename(file))) continue;
+      const live = await readLiveScreeningObservations(projectId, directory, archived.setId);
+      if (live && !isDeepStrictEqual(live, archived)) throw Error('Conflicting screening observation archive entry.');
+      if (live) await unlink(file).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+    }
+  }
+
   async function writeScreeningObservations(projectId: string, root: string, setId: string,
     update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined | Promise<ScreeningObservationJournal | undefined>): Promise<ScreeningObservationJournal | undefined> {
     const named = await filename(projectId, root, setId);
-    const file = path.join(path.dirname(named), 'screening-observation-' + path.basename(named));
-    return writes.runExclusive(path.dirname(file), async () => {
-      const prior = await store.readScreeningObservations(projectId, root, setId);
+    const directory = path.dirname(named), file = observationFile(directory, setId);
+    return writes.runExclusive(directory, async () => {
+      const { live, archived, history } = await readObservationCopies(projectId, directory, setId);
+      const prior = live ?? archived;
       const value = await update(prior);
       if (!value) return;
-      if (!prior) {
-        const names = await readdir(path.dirname(file));
-        if (names.filter(name => name.startsWith('screening-observation-') && name.endsWith('.json')).length >= MAX_RETAINED_SEQUENCES)
-          throw Error('Screening observation storage full.');
-      }
       const payload = screeningObservationPayload(value);
-      const temp = file + '.' + randomUUID() + '.tmp';
-      const handle = await open(temp, 'wx', 0o600);
-      try {
-        try { await handle.writeFile(payload); await handle.sync(); } finally { await handle.close(); }
-        await rename(temp, file);
-        return value;
-      } finally { await unlink(temp).catch(() => undefined); }
+      if (!live) {
+        let names = await readdir(directory);
+        const liveCount = (entries: string[]) => entries.filter(name => /^screening-observation-[a-f0-9-]{36}\.json$/iu.test(name)).length;
+        if (liveCount(names) >= MAX_RETAINED_SEQUENCES) {
+          // Recover exact duplicates left by an interrupted archive before
+          // admission, never evict another actual journal to make room.
+          await removeObservationHistoryCopies(projectId, directory, history);
+          names = await readdir(directory);
+        }
+        if (liveCount(names) >= MAX_RETAINED_SEQUENCES) throw Error('Screening observation storage full.');
+      }
+      if (archived) {
+        // A resumed plan owns a normal live slot before any reservation.
+        // Publish its old exact value, remove the archive copy, then mutate.
+        // At either interrupted publication boundary the old budget survives.
+        if (!live) await publishScreeningBytes(file, screeningObservationPayload(archived));
+        const bytes = observationHistoryBytes(history.filter(row => row.setId !== setId));
+        if (!bytes) throw Error('Screening observation history full.');
+        await publishScreeningBytes(observationArchiveFile(directory), bytes);
+      }
+      await publishScreeningBytes(file, payload);
+      return value;
     });
   }
 
   const screeningFile = (directory: string, id: string) => path.join(directory, 'screening-' + id + '.json');
   const historyFile = (directory: string) => path.join(directory, 'screening-history.json.gz');
 
-  async function readScreeningBytes(file: string) {
+  async function readScreeningBytes(file: string, maxBytes = MAX_SEQUENCE_BYTES) {
     const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(error => {
       if (error?.code === 'ENOENT') return undefined;
       throw error;
@@ -264,7 +341,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     if (!handle) return;
     try {
       const details = await handle.stat();
-      if (!details.isFile() || details.size <= 0 || details.size > MAX_SEQUENCE_BYTES) throw Error('Invalid screening size.');
+      if (!details.isFile() || details.size <= 0 || details.size > maxBytes) throw Error('Invalid screening size.');
       const buffer = Buffer.alloc(details.size + 1);
       let offset = 0;
       while (offset < buffer.length) {
@@ -387,28 +464,8 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
   const store = {
     async readScreeningObservations(projectId: string, root: string, setId: string) {
       const named = await filename(projectId, root, setId);
-      const file = path.join(path.dirname(named), 'screening-observation-' + path.basename(named));
-      const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(error => {
-        if (error?.code === 'ENOENT') return undefined;
-        throw error;
-      });
-      if (!handle) return;
-      try {
-        const details = await handle.stat();
-        if (!details.isFile() || details.size <= 0 || details.size > MAX_SCREENING_OBSERVATION_BYTES) throw Error('Invalid screening observation size.');
-        const bytes = Buffer.alloc(details.size + 1);
-        let offset = 0;
-        while (offset < bytes.length) {
-          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-          if (!bytesRead) break;
-          offset += bytesRead;
-        }
-        if (offset !== details.size) throw Error('Screening observation changed during read.');
-        const value = ScreeningObservationJournalSchema.parse(JSON.parse(bytes.subarray(0, offset).toString('utf8')));
-        if (value.projectId !== projectId || value.setId !== setId) throw Error('Wrong screening observation identity.');
-        screeningObservationPayload(value);
-        return value;
-      } finally { await handle.close(); }
+      const { live, archived } = await readObservationCopies(projectId, path.dirname(named), setId);
+      return live ?? archived;
     },
     async updateScreeningObservations(projectId: string, root: string, receipt: RetainedBatchScreening,
       update: (prior: ScreeningObservationJournal | undefined) => ScreeningObservationJournal | undefined) {
@@ -502,14 +559,15 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       }
       return Promise.all([...rows.values()].map(async receipt => {
         const latest = latestScreening(receipt, records);
-        const journal = await store.readScreeningObservations(projectId, root, receipt.setId);
+        const { live: liveJournal, archived: archivedJournal } = await readObservationCopies(projectId, directory, receipt.setId);
+        const journal = liveJournal ?? archivedJournal;
         const settled = !records.some(row => row.setId === receipt.setId && unresolvedScreening(row)) &&
-          !journal?.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission);
+          (!journal || settledObservations(journal));
         return {
           receiptId: receipt.receiptId, setId: receipt.setId, goal: receipt.checkpoint?.goal ?? receipt.grid.labelPrefix,
           generation: receipt.generation, ready: receipt.preparation.readyIds.length, pending: receipt.preparation.pendingIds.length,
           status: !latest ? 'newer-or-unknown' : receipt.checkpoint ? 'checkpoint' : 'historical-only',
-          ...(latest && settled && liveIds.has(receipt.receiptId) && { archiveRequestDigest: receipt.requestDigest }),
+          ...(latest && settled && (liveIds.has(receipt.receiptId) || liveJournal) && { archiveRequestDigest: receipt.requestDigest }),
           compactable: !latest || !settled ? [] : records.flatMap(row => !('status' in row) && liveIds.has(row.receiptId) &&
             !discardedIds.has(row.receiptId) && row.setId === receipt.setId && row.generation && receipt.generation &&
             row.generation < receipt.generation ? [{ receiptId: row.receiptId, requestDigest: row.requestDigest }] : []),
@@ -550,18 +608,35 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         const prior = records.find(row => row.receiptId === id);
         if (!prior || 'status' in prior || prior.requestDigest !== requestDigest || discardedIds.has(id)) return false;
         if (!prior.generation || records.some(row => row.setId === prior.setId && unresolvedScreening(row))) return false;
-        const journal = await store.readScreeningObservations(projectId, root, prior.setId);
-        if (journal?.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return false;
+        const { live: liveJournal, archived: archivedJournal, history: observationHistory } =
+          await readObservationCopies(projectId, directory, prior.setId);
+        const journal = liveJournal ?? archivedJournal;
+        if (journal && !settledObservations(journal)) return false;
         const superseded = records.some(row => row.setId === prior.setId && !('status' in row) && row.generation &&
           row.generation > prior.generation! && !discardedIds.has(row.receiptId));
         // Only explicit exact archival can release a latest plan slot. Its
         // full record remains visible and still owns the current high-water;
         // plain discard may hide only a superseded, unreferenced history.
         if (archiveOnly) {
-          if (!superseded && !latestScreening(prior, records)) return false;
-          if (!liveIds.has(id)) return true;
-        } else if (!superseded || journal?.jobs.some(job => job.receiptId === id)) return false;
-        return archiveScreenings(projectId, directory, [{ record: archiveOnly ? prior : screeningTombstone(prior) }]);
+          const latest = latestScreening(prior, records);
+          if (!superseded && !latest) return false;
+          // Only explicit archival of this exact current settled plan can
+          // release its independent observation slot; a historical receipt
+          // alone cannot move the current budget owner.
+          const history = latest && liveJournal ? [...observationHistory.filter(row => row.setId !== prior.setId), liveJournal] : undefined;
+          const bytes = history && observationHistoryBytes(history);
+          if (history && !bytes) return false;
+          if (liveIds.has(id) && !await archiveScreenings(projectId, directory, [{ record: prior }])) return false;
+          if (bytes && history) {
+            await publishScreeningBytes(observationArchiveFile(directory), bytes);
+            // If interrupted after archival, exact duplicates are recovered
+            // by the same owner on retry without losing any paid evidence.
+            await removeObservationHistoryCopies(projectId, directory, history);
+          }
+          return true;
+        }
+        if (!superseded || journal?.jobs.some(job => job.receiptId === id)) return false;
+        return archiveScreenings(projectId, directory, [{ record: screeningTombstone(prior) }]);
       });
     },
     async claimScreening(projectId: string, root: string, input: ScreeningClaim) {
