@@ -54,3 +54,21 @@ export const OrdinaryPositionRangeRetimeSchema = z.strictObject({
     keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
 }).refine(row => row.mode === 'reverse' ? row.frames === undefined : row.frames !== undefined);
 export type OrdinaryPositionRangeRetime = z.infer<typeof OrdinaryPositionRangeRetimeSchema>;
+
+/** One bounded set of explicit native root-position ranges in the same source
+ * clock. Different offsets stagger the group; a single entry can be nudged. */
+export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
+  sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+  startMs: z.int().nonnegative(), endMs: z.int().positive(),
+  protectedRanges: z.array(z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive() })
+    .refine(range => range.endMs > range.startMs)).max(100).optional(),
+  entries: z.array(z.strictObject({
+    layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
+    expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>
+      keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
+    offsetFrames: z.int().min(-1000).max(1000),
+    frames: z.int().positive().max(1000).optional(),
+  })).min(1).max(24),
+}).refine(input => input.startMs < input.endMs && !!input.sequenceId === !!input.occurrenceId &&
+  new Set(input.entries.map(entry => entry.layerId + ':' + entry.property)).size === input.entries.length);
+export type OrdinaryPositionGroupRetime = z.infer<typeof OrdinaryPositionGroupRetimeSchema>;

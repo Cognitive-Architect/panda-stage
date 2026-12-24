@@ -110,7 +110,7 @@ import { ExportTargetSchema } from './desktop-export-target';
 import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
-import { OrdinaryLayerPopShakeSchema, OrdinaryPositionCompositionSchema, OrdinaryPositionRangeRetimeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
+import { OrdinaryLayerPopShakeSchema, OrdinaryPositionCompositionSchema, OrdinaryPositionRangeRetimeSchema, OrdinaryPositionGroupRetimeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
@@ -643,6 +643,7 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     })).min(1).max(100).refine(keys => new Set(keys.map(key => key.timeMs)).size === keys.length, 'Choose unique contact frames.') }),
     OrdinaryLayerPopShakeSchema.extend({ kind: z.literal('author-pop-shake') }),
     OrdinaryPositionRangeRetimeSchema.safeExtend({ kind: z.literal('retime-position-range'), preview: z.boolean().optional() }),
+    OrdinaryPositionGroupRetimeSchema.safeExtend({ kind: z.literal('retime-position-group'), preview: z.boolean().optional() }),
     OrdinaryPositionCompositionSchema.safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('revise-second-shake'), receipt: SecondShakeReceiptSchema,
       amplitude: z.number().finite().positive(), preview: z.boolean().optional() }),

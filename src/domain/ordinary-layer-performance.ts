@@ -3,12 +3,15 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
-  type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime } from './models/ordinaryLayerPerformance';
+  type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime,
+  OrdinaryPositionGroupRetimeSchema, type OrdinaryPositionGroupRetime } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
 import { evaluateTargetMotionValues, targetTracks, type TransformAnimationMotionValues } from './animation-track-ops';
 import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
+import { editorialClock, editorialView } from './selectors/editorialClock';
+import { shotTakeOverrides } from './services/RehearsalChanges';
 import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
 
 export { SecondShakeReceiptSchema } from './models/ordinaryLayerPerformance';
@@ -262,15 +265,15 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
 
 }
 
-function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>) {
+function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>, scopedTake = false) {
   return !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentAttachment && !layer.parentKeys?.length &&
     !layer.maskTargets && !shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
-      row.maskTargets?.includes(layer.id) || row.animationTimeLink?.sourceLayerId === layer.id ||
+      row.maskTargets?.includes(layer.id) || row.particleEmitter?.anchor?.layerId === layer.id || row.animationTimeLink?.sourceLayerId === layer.id ||
       row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) && !layer.effectStack?.length && !layer.visualEffects &&
     !layer.pinWarp && !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
     !layer.contactPasses?.length && !layer.doorGrip && !layer.endEffectorLocks && !layer.animationTimeLink &&
     !layer.depthKeys?.length && !layer.controllerTracks?.length && !shot.sharedSceneLink && !shot.recurringRules?.length &&
-    !project.shotTakes?.some(set => set.shotId === shot.id) && !shot.effectCues?.some(cue => cue.layerIds.includes(layer.id)) &&
+    (scopedTake || !project.shotTakes?.some(set => set.shotId === shot.id)) && !shot.effectCues?.some(cue => cue.layerIds.includes(layer.id) || cue.sourceLayerId === layer.id || cue.anchorLayerId === layer.id) &&
     !project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
       (pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id) ||
       (pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id)))) &&
@@ -302,4 +305,93 @@ export function applyOrdinaryPositionRangeRetime(project: Project, shotId: strin
   }
   return retimeAnimationPropertyRange(project, { shotId, target: { kind: 'layer', layerId }, property: input.property },
     { startMs: start, endMs: end, mode: input.mode, frames: input.frames ?? 0 });
+}
+
+/** Native all-or-nothing range edits. Only a closed linear pulse surrounded
+ * by independently unchanged holds can be moved/scaled without changing
+ * interpolated values outside the explicitly authorized source-local range. */
+export function planOrdinaryPositionGroupRetime(project: Project, shotId: string, raw: OrdinaryPositionGroupRetime,
+  createId = () => crypto.randomUUID()) {
+  const input = OrdinaryPositionGroupRetimeSchema.parse(raw);
+  assertShotEditable(project, shotId);
+  const source = project.shots.find(row => row.id === shotId);
+  if (!source) throw Error('镜头已不存在。');
+  const sequence = input.sequenceId ? project.editorialSequences?.find(row => row.id === input.sequenceId) : undefined;
+  const span = input.sequenceId ? editorialClock(editorialView(project, input.sequenceId)).spans
+    .find(row => row.occurrence?.id === input.occurrenceId) : undefined;
+  const occurrence = span?.occurrence;
+  const set = project.shotTakes?.find(row => row.shotId === shotId);
+  if (input.sequenceId && (!sequence || !span || !occurrence || span.shot.id !== shotId || span.reverse || span.rate !== 1 ||
+      sequence.cameraCut || occurrence.exchange?.gap || occurrence.rehearsalDraft || occurrence.pickupSelection ||
+      occurrence.cueRetimeSelection || occurrence.selectionReason || occurrence.selectionReasonTakeId ||
+      occurrence.intentionalAirborne?.length || occurrence.intentionalMisses?.length ||
+      (occurrence.takeId && !set?.takes.some(row => row.id === occurrence.takeId)) ||
+      input.startMs < span.sourceInMs || input.endMs > span.sourceOutMs))
+    throw Error('出场、演法、保护收据或源时间不适用。');
+  if (!span && (set || project.editorialSequences?.some(row => row.occurrences.some(item => item.shotId === shotId))))
+    throw Error('共享镜头必须明确指定独立出场。');
+  const shot = span?.shot ?? source;
+  if (input.endMs > shot.durationMs || input.protectedRanges?.some(range => range.endMs > shot.durationMs))
+    throw Error('授权或保护区间超出镜头。');
+
+  // Temporary materialization only. The native retime service never writes
+  // the source of an occurrence; its final alternate is saved as a Take.
+  const base: Project = span ? { ...project, shots: project.shots.map(row => row.id === shotId ? shot : row) } : project;
+  let edited = base;
+  const results = [];
+  for (const entry of input.entries) {
+    const image = ordinaryImage(base, shotId, entry.layerId);
+    if (!plainOrdinaryImage(base, image, !!span)) throw Error('所选对象存在接触、锁定或共享执行依赖。');
+    const track = targetTracks(image.layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId: entry.layerId })
+      .find(row => row.property === entry.property);
+    const selected = entry.expectedKeys;
+    const first = selected[0]!, last = selected.at(-1)!;
+    const startFrame = frameIndexForTimeMs(first.timeMs), endFrame = frameIndexForTimeMs(last.timeMs);
+    const frames = entry.frames ?? endFrame - startFrame;
+    const newStartFrame = startFrame + entry.offsetFrames, newEndFrame = newStartFrame + frames;
+    const startIndex = track?.keys.findIndex(key => key.timeMs === first.timeMs) ?? -1;
+    const endIndex = track?.keys.findIndex(key => key.timeMs === last.timeMs) ?? -1;
+    const before = track?.keys[startIndex - 1], after = track?.keys[endIndex + 1];
+    const startMs = frameTimeMs(Math.min(startFrame, newStartFrame));
+    const endMs = frameTimeMs(Math.max(endFrame, newEndFrame));
+    if (!track || startIndex < 0 || endIndex <= startIndex || stableReceiptJson(track.keys.slice(startIndex, endIndex + 1)) !== stableReceiptJson(selected) ||
+        selected.some(key => !isValidFrameTime(key.timeMs) || key.dialogueAnchorId || key.curveToNext || key.interpolationToNext !== 'linear') ||
+        first.value !== last.value || (before && (before.value !== first.value || before.curveToNext || before.dialogueAnchorId)) ||
+        (after && (after.value !== last.value || after.dialogueAnchorId)) || newStartFrame < 0 ||
+        startMs < input.startMs || endMs >= input.endMs ||
+        input.protectedRanges?.some(range => range.startMs <= endMs && range.endMs > startMs))
+      throw Error('选段已变更、插值不独立或超出授权/保护区间。');
+    const target = { shotId, target: { kind: 'layer' as const, layerId: entry.layerId }, property: entry.property };
+    // If shrinking, shrink before moving; if growing, move before growing
+    // when moving left so an intermediate would not force a false collision.
+    let movingStart = first.timeMs, movingEnd = last.timeMs;
+    if (frames > endFrame - startFrame && entry.offsetFrames < 0) {
+      edited = retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode: 'move', frames: entry.offsetFrames });
+      movingStart = frameTimeMs(newStartFrame); movingEnd = frameTimeMs(endFrame + entry.offsetFrames);
+    }
+    if (frames !== endFrame - startFrame) {
+      edited = retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode: 'scale', frames });
+      movingEnd = frameTimeMs(frameIndexForTimeMs(movingStart) + frames);
+    }
+    if (entry.offsetFrames && movingStart !== frameTimeMs(newStartFrame))
+      edited = retimeAnimationPropertyRange(edited, target, { startMs: movingStart, endMs: movingEnd, mode: 'move', frames: entry.offsetFrames });
+    const keys = edited.shots.find(row => row.id === shotId)!.layers.find(row => row.id === entry.layerId)!
+      .shotMotion!.tracks.find(row => row.target.kind === 'layer' && row.property === entry.property)!.keys;
+    results.push({ layerId: entry.layerId, property: entry.property,
+      keys: keys.filter(key => key.timeMs >= frameTimeMs(newStartFrame) && key.timeMs <= frameTimeMs(newEndFrame)) });
+  }
+  if (edited === base) return { project, previewProject: base, entries: results };
+  if (!span || !occurrence || !sequence) return { project: edited, previewProject: edited, entries: results };
+  const alternate = edited.shots.find(row => row.id === shotId)!;
+  const existing = set ?? { shotId, activeId: createId(), takes: [] };
+  const prior = existing.takes.length ? existing.takes : [{ id: existing.activeId, name: '原版', overrides: [] }];
+  const takeId = createId();
+  const candidate = ProjectSchema.parse({ ...project,
+    shotTakes: [...(project.shotTakes ?? []).filter(row => row.shotId !== shotId),
+      { ...existing, takes: [...prior, { id: takeId, name: '错帧变速 ' + takeId, overrides: shotTakeOverrides(source, alternate) }] }],
+    editorialSequences: project.editorialSequences!.map(row => row.id !== sequence.id ? row : {
+      ...row, occurrences: row.occurrences.map(item => item.id !== occurrence.id ? item : { ...item, takeId }),
+    }),
+  });
+  return { project: candidate, previewProject: edited, entries: results, takeId };
 }
