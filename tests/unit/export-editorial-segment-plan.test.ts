@@ -5,7 +5,7 @@ import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { ProjectSchema } from '../../src/domain';
 import { planEditorialSegmentQualification } from '../../src/main/services/export-editorial-segment-plan';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
-import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
+import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION, ExportRenderSettingsSchema } from '../../src/shared/export-output-profile';
 import { ExportReuseEstimateSchema } from '../../src/shared/export-production-check';
 import { iterateScopedExportFrames } from '../../src/shared/export-types';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
@@ -51,13 +51,13 @@ it('qualifies exact global output samples across repeated source, reverse trim a
   expect(blend.firstSourceMs).toBeGreaterThan(blend.lastSourceMs);
   expect(mapProjectTime(project, frames[blend.fromFrame]!.sourceTimeMs!).transition?.outgoingOccurrenceId).toBe(ids[0]);
   expect(result.rows[0]!.dependencyKey).not.toBe(result.rows[3]!.dependencyKey);
-  const resized = await plan({ ...candidate, renderSettings: { ...candidate.renderSettings, width: candidate.renderSettings.width + 2 } });
+  const resized = await plan({ ...candidate, renderSettings: ExportRenderSettingsSchema.parse({ ...candidate.renderSettings, width: candidate.renderSettings.width + 2 }) });
   expect(resized.rows[0]!.dependencyKey).not.toBe(result.rows[0]!.dependencyKey);
   const changed = structuredClone(candidate);
   changed.mediaManifest[0]!.sha256 = 'b'.repeat(64);
   expect((await plan(changed)).rows[1]!.dependencyKey).not.toBe(blend.dependencyKey);
   const neverRender = async () => { throw new Error('preflight must not render'); };
-  const service = new ExportService({ loadProbe: neverRender, loadFormal: neverRender, renderFrame: neverRender } as FrameRenderer,
+  const service = new ExportService({ loadProbe: neverRender, loadFormal: neverRender, renderFrame: neverRender, cancelJob: () => false } satisfies FrameRenderer,
     new FileSystemService('/test/never-written'));
   const receipt = await service.estimateReuse(candidate);
   expect(receipt).toMatchObject({ status: 'unavailable', editorialPlan: { status: 'planned', totalFrames: frames.length,

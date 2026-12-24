@@ -1722,7 +1722,7 @@ it('pins grid registration to actual dependency bytes and refuses same-number re
     lateReceipt = randomUUID();
     const lateSelection = { ...selection, retainScreening: { ...selection.retainScreening, receiptId: lateReceipt } };
     const timer = globalThis.setTimeout;
-    const shortened = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
+    const shortened = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((...[fn, ms, ...args]: Parameters<typeof setTimeout>) =>
       timer(fn, ms === 20_000 ? 100 : ms, ...args)) as typeof setTimeout);
     try {
       expect(await gui(lateSelection)).toMatchObject({ ok: false, code: 'TIMEOUT', outcomeUnknown: true });

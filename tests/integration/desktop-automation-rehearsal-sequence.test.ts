@@ -164,7 +164,7 @@ it('explicitly pauses an active native dependency graph and resumes only the rem
     const sessionId = randomUUID();
     const run = (action: object, retainedSequence?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
-      command: { name: 'rehearsal', session: session(), action }, ...(retainedSequence && { retainedSequence }),
+      command: { name: 'rehearsal', session: session(), action }, ...(retainedSequence !== undefined ? { retainedSequence } : {}),
     }), () => false);
     const revision = () => editorProjectStore.getSnapshot()!.revision;
     const operations = Array.from({ length: 13 }, (_, index) => ({ name: 'layer.keyframe', shotId: shot.id, layerId: layer.id,

@@ -208,7 +208,7 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     });
     // Range declarations bind exact output-frame intervals and leave both occurrences' unchecked complements.
     const ranges = [{ occurrenceId: repeat, startFrame: 23, endFrame: 36, note: '转场后核验',
-      disposition: 'intentional', pictureViewed: true, soundListened: true, subtitlesChecked: false, cutsChecked: true }];
+      disposition: 'intentional' as const, pictureViewed: true, soundListened: true, subtitlesChecked: false, cutsChecked: true }];
     const rangeReply = await send('export.queue', { sessionId, action: { kind: 'provenance', jobId, timeMs: 958,
       reviewRanges: ranges } });
     expect(rangeReply).toMatchObject({ ok: true, data: { reviewRangeCoverage: {

@@ -2030,7 +2030,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // Native failure messages can contain paths or imported user data.
         // Leave their original text on the explicitly authorized standard read.
         diagnosticData: () => {
-          if (!data.failure) return data;
+          if (!('failure' in data) || !data.failure) return data;
           const { message, ...failure } = data.failure;
           return { ...data, failure: { ...failure, messageWithheld: Boolean(message) },
             nextAction: { kind: 'sequence-status', setId: set.id, receiptMode: 'standard' } };
