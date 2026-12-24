@@ -281,3 +281,35 @@ it('preserves every separated anomaly run and its measured support peak without 
     [1, 4, 5, 7].map(frame => [frame, 'out of frame at x=' + frame]));
   expect(support.observedRuns?.[0]?.peak?.message).toBe(support.message);
 });
+
+it('compares only exact declared loop endpoints through native bone evaluation, retaining missing endpoints and locator identity', () => {
+  const rig = buildLegPairFixture(), boneId = LEG_PAIR_BONE_IDS.rightFoot;
+  const frames = [0, 1, 2];
+  const loopSeam = { layerId: rig.layerId, boneId, startFrame: 0, endFrame: 2 };
+  const inspect = (endShift: number, hideEnd = false) => {
+    const samples = frames.map(frame => {
+      const project = structuredClone(rig.project);
+      const shot = project.shots.find(row => row.id === rig.shotId)!;
+      shot.layers.find(layer => layer.id === rig.layerId)!.x += [0, 50, endShift][frame]!;
+      const shotTimeMs = frameTimeMs(frame, project.fps);
+      const loopPoint = frame === 2 && hideEnd ? undefined :
+        readAuditSupportPoint(project, shot, evaluateExportShotAtTime(project, shot, shotTimeMs).layers, loopSeam);
+      return { frameIndex: frame, shotTimeMs, layerIds: [rig.layerId], anomalies: [], truncated: false, loopPoint };
+    });
+    return RehearsalAuditReportSchema.parse(rehearsalAuditReport({ shotId: rig.shotId, requestedFrames: frames,
+      finalShotFrame: 2, samples, rules: { loopSeam }, soundtrack: false }));
+  };
+  const matched = inspect(0);
+  expect(matched.loopSeamEvidence?.result).toMatchObject({ status: 'checked', distance: 0 });
+  expect(matched.findings).toEqual([]);
+  const failed = inspect(12);
+  expect(failed.loopSeamEvidence?.result).toMatchObject({ status: 'checked', start: { frame: 0 },
+    end: { frame: 2 }, distance: expect.closeTo(12, 5) });
+  expect(failed.findings).toMatchObject([{ code: 'loop-seam', frame: 2, boneId, layerIds: [rig.layerId] }]);
+  const groups = groupRehearsalAuditSources([{ id: randomUUID(), label: 'candidate', audit: failed }], { loopSeam });
+  expect(groups).toMatchObject([{ kind: 'loop', boneId, entries: [{ frame: 2, layerIds: [rig.layerId], retained: true }] }]);
+  expect(failed.pictureReview).toBe('not-inspected');
+  const unknown = inspect(12, true);
+  expect(unknown.loopSeamEvidence?.result).toEqual({ status: 'unavailable', missingFrames: [2] });
+  expect(unknown.findings).toEqual([]);
+});

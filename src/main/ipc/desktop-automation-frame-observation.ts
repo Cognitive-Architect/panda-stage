@@ -143,7 +143,7 @@ type FollowTargets = NonNullable<NonNullable<NonNullable<ObserveRehearsalAction[
 function evaluateSample(project: Project, shot: Shot, timeMs: number,
   cameraAt: ReturnType<typeof prepareShotCamera>, layerIds: ReadonlySet<string> | undefined,
   follow?: { targets: FollowTargets; output: ExportOutputConfiguration }, fixedSupport?: RehearsalObservationAudit['fixedSupport'],
-  reachProbe?: ObservationReachProbe) {
+  reachProbe?: ObservationReachProbe, loopSeam?: RehearsalObservationAudit['loopSeam']) {
   const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
   const cameraTimeMs = shot.camera?.mode === 'manual' || shot.camera?.mode === 'hybrid'
     ? resolveExportFrameAuthoringTime(evaluated.timeMs, shot.durationMs) : evaluated.timeMs;
@@ -202,7 +202,9 @@ function evaluateSample(project: Project, shot: Shot, timeMs: number,
     }
   }
   const auditSupportPoint = fixedSupport && readAuditSupportPoint(project, shot, evaluated.layers, fixedSupport);
+  const auditLoopPoint = loopSeam && readAuditSupportPoint(project, shot, evaluated.layers, loopSeam);
   return {
+    ...(auditLoopPoint && { auditLoopPoint }),
     ...(auditSupportPoint && { auditSupportPoint }),
     ...(footPoints && { footPoints }),
     ...(reachProbe && { reachPx, reachScreen }),
@@ -301,7 +303,7 @@ type Job = {
   cancelling: boolean; waitingForRenderer?: AbortController; completion?: Promise<void>; nativeJobId?: string; snapshotId?: string; issues?: ExportPreparationIssue[];
   outputPath?: string; frames?: ObservedFrame[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean;
-  samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport'];
+  samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam'];
   geometry?: ReturnType<typeof readGeometry>;
   unavailableSilhouette?: { times: number[]; fps: number; includeProtrusion?: true };
   comparison?: { jobId: string; snapshotId: string; revision: number; frames: PairedFrame[] };
@@ -857,7 +859,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       frameIndex, shotTimeMs: frame.shotTimeMs, anomalies: frame.anomalies,
       layerIds: frame.state.layers.map(layer => layer.layerId),
       truncated: frame.state.truncated || frame.anomalies.length >= 24,
-      support: frame.auditSupportPoint,
+      support: frame.auditSupportPoint, loopPoint: frame.auditLoopPoint,
     }));
     const report = rehearsalAuditReport({
       shotId: batch.audit.shotId, requestedFrames: batch.continuousFrames, finalShotFrame: continuous.finalShotFrame,
@@ -1298,7 +1300,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           }
         }
         job.frames = captures.map(frame => ({ ...frame, ...evaluateSample(frozen.candidate.project, shot, frame.shotTimeMs, cameraAt, layerIds,
-          job.followTargets ? { targets: job.followTargets, output: job.renderSettings } : undefined, job.fixedSupport) }));
+          job.followTargets ? { targets: job.followTargets, output: job.renderSettings } : undefined, job.fixedSupport, undefined, job.loopSeam) }));
       }
       if (job.trajectory) job.geometry = geometryFromSamples(frozen.candidate.project, job.frames);
       if (job.frames && prior?.frames && prior.snapshotId && cmd.compareToJobId) {
@@ -2344,7 +2346,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   revision: batch.revision, shotId: action.shotId, count: segment.length, status: 'running', cancelling: false,
                   renderSettings, allowPartialFrames: true,
                   ...(motion?.candidateId === variant.id && { recordMotionFrames: true }), followTargets: action.continuous?.follow?.targets,
-                  fixedSupport: batch.audit?.rules.fixedSupport, rehearsal: { baseline: frozenBaseline, project: preview } };
+                  fixedSupport: batch.audit?.rules.fixedSupport, loopSeam: batch.audit?.rules.loopSeam, rehearsal: { baseline: frozenBaseline, project: preview } };
                 continuous.jobs.push(job);
                 active = job;
                 job.completion = run(job, projectRoot, { ...frozenBaseline, project: preview }, cmd, segment, undefined, workspace, editorial);
@@ -2880,7 +2882,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...finding, retainedFrame: lane.frames.has(finding.frame),
         }));
         return [{ candidateId: lane.id, candidateVersion: lane.version, geometryIncomplete: audit.geometryIncomplete,
-          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
+          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, loopSeamEvidence: audit.loopSeamEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock,
           authoredNotes: audit.authoredNotes, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
@@ -2900,6 +2902,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       };
       for (const lane of auditedLanes) {
         if (lane.supportEvidence?.peakChecked) nominateAudit(lane.candidateId, lane.supportEvidence.peakChecked.frame);
+        if (lane.loopSeamEvidence?.result.status === 'checked') {
+          nominateAudit(lane.candidateId, lane.loopSeamEvidence.startFrame);
+          nominateAudit(lane.candidateId, lane.loopSeamEvidence.endFrame);
+        }
         for (const finding of lane.findings) {
           nominateAudit(lane.candidateId, finding.frame);
           for (const run of finding.observedRuns ?? []) {

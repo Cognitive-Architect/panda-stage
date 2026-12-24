@@ -387,7 +387,7 @@ const columns=candidates.map(candidate=>{
   if(candidate.audit){
     const audit=create('details'), heading=create('summary');
     heading.textContent='审片疑点 · 成像与听感仍需人工核对';audit.append(heading);
-    const labels={'off-canvas':'锚点出画','invisible-layer':'图层不可见','missing-asset':'未求出素材','parent-fallback':'装配回退','layer-overlap':'锚点接近','support-drift':'固定支撑点位移','contact-sound-clock':'接触声时序偏移'};
+    const labels={'off-canvas':'锚点出画','invisible-layer':'图层不可见','missing-asset':'未求出素材','parent-fallback':'装配回退','layer-overlap':'锚点接近','support-drift':'固定支撑点位移','loop-seam':'循环端点骨点偏差','contact-sound-clock':'接触声时序偏移'};
     for(const item of candidate.audit.findings){
       for(const run of item.observedRuns??[{startFrame:item.frame,endFrame:item.frame}]){
         const line=create('p'), button=create('button'), selected=run.peak?.frame??run.startFrame;

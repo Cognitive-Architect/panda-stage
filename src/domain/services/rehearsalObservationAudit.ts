@@ -14,7 +14,7 @@ import type { ObservationAnomaly } from './observationAnomalies';
 type Points = { x: number; y: number };
 type Range = RehearsalAuditReport['requested'];
 export type AuditSample = { frameIndex: number; shotTimeMs: number; anomalies: readonly ObservationAnomaly[];
-  layerIds: readonly string[]; truncated: boolean; support?: Points };
+  layerIds: readonly string[]; truncated: boolean; support?: Points; loopPoint?: Points };
 export type AuditAudioClock = { kind: 'unavailable' } | { kind: 'checked'; frame: number; timeMs: number; clipId: string;
   layerIds: string[]; actualOffsetMs: number; expectedOffsetMs: number; toleranceMs: number };
 
@@ -137,6 +137,29 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
       firstCertainInRange: supportCertain && rule.startFrame >= startFrame, distance,
     });
   }
+  const loop = rules.loopSeam;
+  let loopSeamEvidence: RehearsalAuditReport['loopSeamEvidence'];
+  if (loop) {
+    const a = received.get(loop.startFrame), b = received.get(loop.endFrame);
+    const start = a?.loopPoint && { ...a.loopPoint, frame: a.frameIndex, timeMs: a.shotTimeMs };
+    const end = b?.loopPoint && { ...b.loopPoint, frame: b.frameIndex, timeMs: b.shotTimeMs };
+    const tolerance = loop.tolerance ?? 2;
+    if (!start || !end || !requestedFrames.includes(loop.startFrame) || !requestedFrames.includes(loop.endFrame)) {
+      loopSeamEvidence = { ...loop, tolerance, basis: 'stage-world-bone-origin', result: {
+        status: 'unavailable', missingFrames: [loop.startFrame, loop.endFrame].filter(frame =>
+          !requestedFrames.includes(frame) || !received.get(frame)?.loopPoint),
+      } };
+    } else {
+      const distance = Math.hypot(end.x - start.x, end.y - start.y);
+      loopSeamEvidence = { ...loop, tolerance, basis: 'stage-world-bone-origin', result: { status: 'checked', start, end, distance } };
+      if (distance > tolerance) note('loop:' + loop.layerId + ':' + loop.boneId, {
+        code: 'loop-seam', evidence: 'world-loop', frame: end.frame, timeMs: end.timeMs,
+        layerIds: [loop.layerId], boneId: loop.boneId, distance,
+        message: 'Selected loop endpoints have different stage-world bone origins; not a pixel or motion continuity verdict.',
+        firstCertainInRange: true,
+      });
+    }
+  }
   const clock = audioClock?.kind === 'checked' ? audioClock : undefined;
   const soundClock = !rules.contactSound ? 'not-requested' : !clock ? 'unavailable'
     : clock.frame < startFrame || clock.frame > endFrame ? 'out-of-range' : 'checked';
@@ -154,6 +177,7 @@ export function rehearsalAuditReport({ shotId, requestedFrames, finalShotFrame, 
     geometryLayerIds: [...geometryIds].slice(0, 24), geometryIncomplete: !geometryComplete || geometryIds.size > 24,
     geometryUnchecked: rehearsalAuditRanges(requestedFrames.filter(frame => !received.has(frame) || received.get(frame)!.truncated)),
     supportUnchecked: rehearsalAuditRanges(uncheckedSupport),
+    ...(loopSeamEvidence && { loopSeamEvidence }),
     ...(rules.fixedSupport && { supportEvidence: { layerId: rules.fixedSupport.layerId, boneId: rules.fixedSupport.boneId,
       basis: 'stage-world-bone-origin' as const, tolerance: rules.fixedSupport.tolerance ?? 2, samples: supportSamples, peakChecked } }),
     intentionalSlide: rules.intentionalSlide, ...(rules.intentionalSlide && { intentionalSlideStatus: appliedSlide ? 'applied' as const : 'not-applied' as const }),
@@ -191,14 +215,15 @@ export function groupRehearsalAuditSources(
       const { frame, timeMs, layerIds, clipId, message, code } = finding;
       const fixed = code === 'support-drift' && layerIds[0] === rules.fixedSupport?.layerId ? rules.fixedSupport : undefined;
       const sound = clipId && clipId === rules.contactSound?.clipId ? rules.contactSound : undefined;
-      const key = fixed ? 'support:' + fixed.layerId + ':' + fixed.boneId
+      const loop = code === 'loop-seam' && layerIds[0] === rules.loopSeam?.layerId ? rules.loopSeam : undefined;
+      const key = loop ? 'loop:' + loop.layerId + ':' + loop.boneId : fixed ? 'support:' + fixed.layerId + ':' + fixed.boneId
         : sound ? 'sound:' + sound.cueId + ':' + sound.clipId
         : layerIds.length ? 'layer:' + code + ':' + [...layerIds].sort().join(':')
         : 'unknown:' + candidateId + ':' + code + ':' + frame;
       const runs: NonNullable<RehearsalAuditFinding['observedRuns']> = finding.observedRuns ?? [{ startFrame: frame, endFrame: frame, timeMs }];
       for (const run of runs) {
         const locatorFrame = run.peak?.frame ?? run.startFrame;
-        append(key, { kind: fixed ? 'support' : sound ? 'sound' : 'layer', boneId: fixed?.boneId, clipId: sound?.clipId },
+        append(key, { kind: loop ? 'loop' : fixed ? 'support' : sound ? 'sound' : 'layer', boneId: loop?.boneId ?? fixed?.boneId, clipId: sound?.clipId },
           { candidateId, label, frame: locatorFrame, timeMs: run.peak?.timeMs ?? run.timeMs, layerIds,
             observedRun: run, retained: audit.retainedFrames.some(range =>
               locatorFrame >= range.startFrame && locatorFrame <= range.endFrame), ...coverage,

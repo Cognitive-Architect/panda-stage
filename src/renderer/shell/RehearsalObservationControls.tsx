@@ -136,7 +136,7 @@ const auditSourceOption = (source: AuthoredReviewSource) => source.kind + ':' + 
 
 const AUDIT_LABEL: Record<RehearsalAuditFinding['code'], string> = {
   'off-canvas': '锚点出画', 'invisible-layer': '图层不可见', 'missing-asset': '未求出素材', 'parent-fallback': '装配回退',
-  'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'contact-sound-clock': '接触声时序偏移',
+  'layer-overlap': '锚点接近', 'support-drift': '固定支撑点位移', 'loop-seam': '循环端点骨点偏差', 'contact-sound-clock': '接触声时序偏移',
 };
 function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditReport;
   jump?: (finding: RehearsalAuditLocator) => void; referenceJump?: (finding: RehearsalAuditLocator) => void }) {
@@ -162,6 +162,9 @@ function AuditReadout({ report, jump, referenceJump }: { report: RehearsalAuditR
     {report.outsideSelection.length > 0 && <p>窗口以外未查：{format(report.outsideSelection)}。</p>}
     {report.geometryIncomplete && <p>部分求值缺帧或对象不全，疑点仅代表现有证据。
       {!!report.geometryUnchecked?.length && ' 未核几何：' + format(report.geometryUnchecked)}</p>}
+    {report.loopSeamEvidence && <p>循环端点骨点（非像素或速度连续性） F{report.loopSeamEvidence.startFrame} → F{report.loopSeamEvidence.endFrame}：
+      {report.loopSeamEvidence.result.status === 'checked' ? report.loopSeamEvidence.result.distance.toFixed(1) + ' px' :
+        '未查 F' + report.loopSeamEvidence.result.missingFrames.join('、F')}。</p>}
     {report.supportUnchecked.length > 0 && <p>支撑未查：{format(report.supportUnchecked)}。</p>}
     {report.stagedOverlap && <p>有意相叠：{report.stagedOverlap.reason}。只略过两层的几何锚点接近提示：
       {format(report.stagedOverlap.excluded) || '未见相符的已查画格'}。不代表实际遮挡通过。</p>}
@@ -381,6 +384,7 @@ export function RehearsalObservationControls({
   const [preview, setPreview] = useState<{ scope: string; binding: string; value: z.infer<typeof PriorityPreview> }>();
   const [submissionError, setSubmissionError] = useState<{ scope: string; message: string }>();
   const [supportKey, setSupportKey] = useState('');
+  const [loopSeam, setLoopSeam] = useState(false);
   const [intentionalSlide, setIntentionalSlide] = useState(false);
   const [soundKey, setSoundKey] = useState('');
   const [overlapDraft, setOverlapDraft] = useState({ scope: '', first: '', second: '', reason: '' });
@@ -638,11 +642,12 @@ export function RehearsalObservationControls({
     if ((reuseOf && expired) || (!context && (invalid || followInvalid || (!audit && !chosen.length)))) return;
     const from = context ? context.edge === 'previous' ? Math.max(0, context.shot.frameCount - 12) : 0 : first;
     const to = context ? Math.min(context.shot.frameCount - 1, from + 11) : last;
-    if (to < from || (audit && overlapRequested && !overlapValid)) return;
+    if (to < from || (audit && ((overlapRequested && !overlapValid) || (loopSeam && !!support && to === from)))) return;
     const rules = audit ? {
       ...(overlapRequested && overlapValid && { stagedOverlap: { layerIds: [overlap.first, overlap.second] as [string, string],
         startFrame: from, endFrame: to, reason: overlap.reason.trim() } }),
-      ...(support?.boneId ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
+      ...(support?.boneId && loopSeam && from < to ? { loopSeam: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}),
+      ...(support?.boneId && !loopSeam ? { fixedSupport: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to },
         ...(intentionalSlide ? { intentionalSlide: { layerId: support.layerId, boneId: support.boneId, startFrame: from, endFrame: to } } : {}) } : {}),
       ...(sound ? { contactSound: { cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: expectedOffset } } : {}),
       ...(note.trim() ? { notes: [{ candidateId: noteCandidate || setId, frame: noteFrame, category: noteCategory, text: note.trim(),
@@ -1005,12 +1010,14 @@ export function RehearsalObservationControls({
     {!expired && priorityError?.scope === scope && priorityError.jobId === jobId && <span role="alert">{priorityError.message}</span>}
     {shownPreview && <PriorityPresentation key={priorityBinding} value={shownPreview} />}
     <details><summary>审片疑点</summary>
-      {!!followTargets?.some(target => target.boneId) && <label>本段固定骨点
+      {!!followTargets?.some(target => target.boneId) && <label>本段审查骨点
         <select value={support ? supportKey : ''} onChange={event => { setSupportKey(event.target.value); setIntentionalSlide(false); }} disabled={busy}>
-          <option value="">不查固定支撑</option>{followTargets.map((target, index) => target.boneId &&
+          <option value="">不查骨点</option>{followTargets.map((target, index) => target.boneId &&
             <option key={target.layerId + ':' + target.boneId} value={target.layerId + ':' + target.boneId}>跟拍骨点 {index + 1}</option>)}
         </select></label>}
-      {support && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
+      {support && <label><input type="checkbox" disabled={busy} checked={loopSeam}
+        onChange={event => setLoopSeam(event.target.checked)} />明示本段循环端点骨点应重合（不查固定支撑）</label>}
+      {support && !loopSeam && <label><input type="checkbox" disabled={busy} checked={intentionalSlide}
         onChange={event => setIntentionalSlide(event.target.checked)} />本段有意滑行</label>}
       {!!auditLayers && auditLayers.length > 1 && <details><summary>允许本段两层有意相叠</summary>
         {(['first', 'second'] as const).map((key, index) => <label key={key}>第 {index + 1} 层
@@ -1059,7 +1066,7 @@ export function RehearsalObservationControls({
         </select></label> : null}
         <label>疑似起因（人工选填）<input maxLength={180} value={cause} onChange={event => setCause(event.target.value)} disabled={busy} /></label>
       </details>
-      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || (overlapRequested && !overlapValid) ||
+      <Button variant="secondary" disabled={busy || invalid || followInvalid || noteInvalid || pictureInvalid || (overlapRequested && !overlapValid) || (loopSeam && !!support && first === last) ||
         (!!sound && (!Number.isInteger(expectedOffset) || Math.abs(expectedOffset) > 20000))}
         onClick={() => void start(undefined, true)}>取帧并查疑点</Button>
     </details>
@@ -1076,7 +1083,7 @@ export function RehearsalObservationControls({
     </div>
     {receipt?.reviewGroups?.length ? <details><summary>同源疑点 · {receipt.reviewGroups.length} 组</summary>
       {receipt.reviewGroups.map(group => <details key={group.id}>
-        <summary>{{ support: '同一脚部支撑', sound: '同一接触声', layer: '同一画面对象', note: '人工独立记录' }[group.kind]} · {group.entries.length} 条</summary>
+        <summary>{{ support: '同一脚部支撑', loop: '同一循环骨点', sound: '同一接触声', layer: '同一画面对象', note: '人工独立记录' }[group.kind]} · {group.entries.length} 条</summary>
         {group.entries.map((entry, index) => <p key={entry.candidateId + ':' + entry.frame + ':' + index}>
           {entry.label} · F{entry.frame} · {entry.message}
           {entry.observedRun && entry.observedRun.endFrame !== entry.observedRun.startFrame &&
