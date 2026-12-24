@@ -14,7 +14,7 @@ it('releases a full set of distinct plan slots only by explicit exact archive, p
   const projectId = randomUUID(), shotId = randomUUID(), layerId = randomUUID();
   const userData = path.join(directory, 'owner');
   let store = createRehearsalDraftStore(userData);
-  const makeReceipt = (setId = randomUUID()): RetainedBatchScreening => {
+  const makeReceipt = (setId: RetainedBatchScreening['setId'] = randomUUID()): RetainedBatchScreening => {
     const id = randomUUID();
     return RetainedBatchScreeningSchema.parse({
       receiptId: randomUUID(), projectId, setId, sourceRevision: 1, baseline: 'a'.repeat(64), requestDigest: 'b'.repeat(64),
