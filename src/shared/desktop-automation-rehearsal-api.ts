@@ -505,9 +505,15 @@ export const ScreeningObservationJournalSchema = z.strictObject({
     sessionId: z.uuid(), instanceId: z.int().nonnegative(), revision: z.int().nonnegative(),
     evidence: ScreeningObservationEvidenceSchema.optional(),
     rejectedBeforeAdmission: z.literal(true).optional(),
-  })).max(120),
+    cancelledBeforeStart: z.literal(true).optional(),
+  }).refine(job => !job.cancelledBeforeStart || (!job.rejectedBeforeAdmission && !job.evidence))).max(120),
 });
 export type ScreeningObservationJournal = z.infer<typeof ScreeningObservationJournalSchema>;
+/** Both exact terminal facts prove no capture started, but their histories differ. */
+export function screeningObservationUnstarted(job: Pick<ScreeningObservationJournal['jobs'][number], 'rejectedBeforeAdmission' | 'cancelledBeforeStart'>): boolean {
+  return !!(job.rejectedBeforeAdmission || job.cancelledBeforeStart);
+}
+
 
 const ObserveRehearsalActionSchema = z.strictObject({
   kind: z.literal('observe'), setId: z.uuid(), shotId: z.uuid(), jobId: z.uuid(), expectedRevision: z.int().nonnegative(),

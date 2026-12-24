@@ -2050,13 +2050,13 @@ it('settles a paid native queue cancellation before start and restores an exact 
     const recalled = await active.gui({ kind: 'batch-screening-recall', receiptId: firstReceiptId, expectedRevision: revision(), verifyResume: true });
     expect(recalled).toMatchObject({ ok: true, data: { resumeStatus: 'verified-restored-continuation-candidate',
       observationBudget: { reservedPictures: 0, acquiredPictures: 0, elapsedMs: 0, stopReason: 'ready',
-        jobs: [{ jobId: cancelledJob, pictures: 0, status: 'not-admitted' }] } } });
+        jobs: [{ jobId: cancelledJob, pictures: 0, status: 'cancelled-before-start' }] } } });
     expect(await observe(cancelledJob, firstReceiptId, [second])).toMatchObject({ ok: false });
     const nextJob = randomUUID();
     expect(await observe(nextJob, firstReceiptId, [second])).toMatchObject({ ok: true });
     await active.observation.whenSettled(nextJob);
     expect(await inspect(firstReceiptId, nextJob)).toMatchObject({ ok: true, data: { reservedPictures: 1, acquiredPictures: 1,
-      stopReason: 'image-budget', jobs: [{ jobId: cancelledJob, pictures: 0, status: 'not-admitted' },
+      stopReason: 'image-budget', jobs: [{ jobId: cancelledJob, pictures: 0, status: 'cancelled-before-start' },
         { jobId: nextJob, pictures: 1, status: 'historical-verified-bytes' }] } });
     expect(rendered).toBe(2);
   } finally { releaseCapture(); active.wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }

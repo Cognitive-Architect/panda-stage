@@ -14,7 +14,7 @@ import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import type { Asset, VideoAsset } from '../../domain/models/asset';
-import { ScreeningObservationJournalSchema, type ScreeningObservationJournal, type ScreeningObservationTerminalProof, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
+import { screeningObservationUnstarted, ScreeningObservationJournalSchema, type ScreeningObservationJournal, type ScreeningObservationTerminalProof, RetainedBatchScreeningSchema, type RetainedBatchScreening, MAX_REHEARSAL_DRAFT_BYTES, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, extendRehearsalAdoptionProof, preservesDeferredBeats, retainedAdoptionRequirements, type RehearsalDraft, type RehearsalPendingAdoption, type ShotArtworkVersions } from '../../shared/desktop-automation-rehearsal-api';
 
 import { RetainedRehearsalSequenceSchema, type RetainedRehearsalSequence } from '../../shared/desktop-automation-api';
 
@@ -238,7 +238,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
   const observationFile = (directory: string, setId: string) => path.join(directory, 'screening-observation-' + setId + '.json');
   const observationArchiveFile = (directory: string) => path.join(directory, 'screening-observations-history.json.gz');
   const settledObservations = (journal: ScreeningObservationJournal) =>
-    journal.jobs.every(job => !!job.evidence || !!job.rejectedBeforeAdmission);
+    journal.jobs.every(job => !!job.evidence || screeningObservationUnstarted(job));
   const ObservationHistorySchema = z.array(ScreeningObservationJournalSchema)
     .refine(rows => rows.every(settledObservations) && new Set(rows.map(row => row.setId)).size === rows.length);
 
@@ -456,7 +456,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
     if (!latestScreening(value, records) || discardedIds.has(value.receiptId) ||
         records.some(row => row.setId === value.setId && unresolvedScreening(row))) return false;
     const journal = await store.readScreeningObservations(projectId, root, value.setId);
-    if (journal?.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return false;
+    if (journal?.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job))) return false;
     const equivalent = records.flatMap(row => !('status' in row) && row.setId === value.setId &&
       row.generation && row.generation < value.generation! && liveIds.has(row.receiptId) &&
       !discardedIds.has(row.receiptId) && row.baseline === value.baseline && row.mediaDigest === value.mediaDigest &&
@@ -488,9 +488,9 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       // Only the exact reserved job and original media epoch can be settled.
       return writeScreeningObservations(projectId, root, setId, prior => {
         if (!prior || prior.baseline !== scope.baseline || prior.mediaDigest !== scope.mediaDigest ||
-            claim.evidence || claim.rejectedBeforeAdmission ||
+            claim.evidence || screeningObservationUnstarted(claim) ||
             !isDeepStrictEqual(prior.jobs.filter(row => row.jobId === claim.jobId), [claim])) return;
-        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, ...('cancelledBeforeStart' in evidence ? { rejectedBeforeAdmission: true as const } : { evidence }) } : row) };
+        return { ...prior, jobs: prior.jobs.map(row => row.jobId === claim.jobId ? { ...row, ...('cancelledBeforeStart' in evidence ? { cancelledBeforeStart: true as const } : { evidence }) } : row) };
       });
     },
     async rotateScreeningObservations(projectId: string, root: string, setId: string,
@@ -503,7 +503,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
       const rotated = await writeScreeningObservations(projectId, root, setId, async prior => {
         if (!expected) { absent = !prior; return; }
         if (!prior || !isDeepStrictEqual(prior, expected) ||
-            prior.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission)) return;
+            prior.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job))) return;
         if (recovery && (!await store.isLatestScreening(projectId, root, recovery.prior) ||
             recovery.prior.setId !== setId || recovery.prior.projectId !== projectId ||
             recovery.preceding.receiptId !== recovery.prior.receiptId || recovery.preceding.generation !== recovery.prior.generation ||
@@ -536,7 +536,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
             !prior.epochCheckpoint || prior.epochCheckpoint.receiptId !== receipt.receiptId ||
             prior.epochCheckpoint.generation !== receipt.generation || prior.epochCheckpoint.baseline !== prior.baseline ||
             prior.epochCheckpoint.mediaDigest !== prior.mediaDigest || predecessor.ledgerDigest !== screeningLedgerDigest(prior) ||
-            prior.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission) ||
+            prior.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job)) ||
             !predecessor.screening.mediaDigest) return;
         // Swap both exact checkpoints in one write. A second interruption
         // after this CAS cannot destroy the other valid saved-source epoch.

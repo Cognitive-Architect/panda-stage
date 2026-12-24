@@ -27,7 +27,7 @@ import { normalizeSingleSeriesEpisodeOptions } from '../../domain/models/seriesT
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-audio-api';
-import { RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, ScreeningObservationEvidenceSchema, type ScreeningObservationJournal, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
+import { screeningObservationUnstarted, RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, ScreeningObservationEvidenceSchema, type ScreeningObservationJournal, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
 import { verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
@@ -472,15 +472,15 @@ export async function startDesktopAutomation(options: {
       unresolvedMediaDependencies: proof.media.unresolved, ...(proof.media.truncated && { mediaProofTruncated: true }) } };
   }
   function screeningBudgetView(journal: ScreeningObservationJournal) {
-    const reservedPictures = journal.jobs.reduce((sum, job) => sum + (job.rejectedBeforeAdmission ? 0 : job.pictures), 0);
+    const reservedPictures = journal.jobs.reduce((sum, job) => sum + (screeningObservationUnstarted(job) ? 0 : job.pictures), 0);
     const acquiredPictures = journal.jobs.reduce((sum, job) => sum + (job.evidence?.candidates.reduce((n, lane) => n + lane.frames.length, 0) ?? 0), 0);
     const elapsedMs = journal.jobs.reduce((sum, job) => sum + (job.evidence?.elapsedMs ?? 0), 0);
     return { imageLimit: journal.imageLimit, timeLimitMs: journal.timeLimitMs, reservedPictures, acquiredPictures, elapsedMs,
       invalidatedCandidateIds: journal.invalidatedCandidateIds ?? [],
-      stopReason: journal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
+      stopReason: journal.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job)) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
         elapsedMs >= journal.timeLimitMs ? 'time-budget' : 'ready',
-      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, pictures, evidence, rejectedBeforeAdmission }) => ({
-        jobId, shotId, candidateVersions, frameIndexes, continuous, pictures: rejectedBeforeAdmission ? 0 : pictures, status: rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
+      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, pictures, evidence, rejectedBeforeAdmission, cancelledBeforeStart }) => ({
+        jobId, shotId, candidateVersions, frameIndexes, continuous, pictures: screeningObservationUnstarted({ rejectedBeforeAdmission, cancelledBeforeStart }) ? 0 : pictures, status: cancelledBeforeStart ? 'cancelled-before-start' : rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
       })), retainedArtifacts: 'not-revalidated', listening: 'not-claimed' };
   }
   async function settleNativeScreening(setId: string, session: GridProof['session'], root: string, proof: GridProof,
@@ -3413,7 +3413,7 @@ export async function startDesktopAutomation(options: {
               const journal = await rehearsalDrafts.readScreeningObservations(projectId, scope.root, receipt.setId);
               const job = journal?.jobs.find(row => row.jobId === action.jobId);
               if (!journal || !job) { reply(failure('NOT_FOUND', '没有该初选观察预约。')); return; }
-              if (!job.evidence && !job.rejectedBeforeAdmission) {
+              if (!job.evidence && !screeningObservationUnstarted(job)) {
                 const native = options.frameObservation;
                 if (native?.reconcileScreeningEvidence) {
                   await native.reconcileScreeningEvidence(job.jobId, { root: scope.root,
@@ -4006,7 +4006,7 @@ export async function startDesktopAutomation(options: {
                   // but never let it escape an outstanding paid reservation.
                   const priorJournal = await rehearsalDrafts.readScreeningObservations(command.session.projectId, scope.root, id);
                   if (priorJournal && (priorJournal.baseline !== existing!.baseline || priorJournal.mediaDigest !== gridMediaDigest(existing!.media) ||
-                      priorJournal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission))) {
+                      priorJournal.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job)))) {
                     finish(failure('UNAVAILABLE', '初选观察原任务结果未知或旧预算依据不匹配；不得变更观察依据。')); return;
                   }
                   // The journal has two bounded recovery endpoints. A later
@@ -4493,8 +4493,8 @@ export async function startDesktopAutomation(options: {
                 if (duplicate || value.baseline !== receipt.baseline || value.mediaDigest !== receipt.mediaDigest ||
                     versions.some(version => value.invalidatedCandidateIds?.includes(version.id)) ||
                     value.imageLimit !== plan.imageLimit || value.timeLimitMs !== plan.timeLimitMs ||
-                    value.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission || job.jobId === action.jobId) ||
-                    value.jobs.reduce((n, job) => n + (job.rejectedBeforeAdmission ? 0 : job.pictures), 0) + pictures > value.imageLimit ||
+                    value.jobs.some(job => !job.evidence && !screeningObservationUnstarted(job) || job.jobId === action.jobId) ||
+                    value.jobs.reduce((n, job) => n + (screeningObservationUnstarted(job) ? 0 : job.pictures), 0) + pictures > value.imageLimit ||
                     value.jobs.reduce((n, job) => n + (job.evidence?.elapsedMs ?? 0), 0) >= value.timeLimitMs) return;
                 return { ...value, jobs: [...value.jobs, { jobId: action.jobId, receiptId: plan.receiptId, shotId: action.shotId,
                   pictures, frameIndexes, continuous: !!action.continuous, candidateVersions: versions,
