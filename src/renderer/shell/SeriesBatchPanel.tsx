@@ -366,7 +366,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
               <button type="button" onClick={() => onOpen(templateSceneCopy.candidateProjectRoot,
                 { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开比较副本</button>
               <p>独立候选尚未实播验收。</p>
-              <p>采用将选定素材保存为新镜头方案，可切回原方案，不修改其他镜头或批次，不允许修改已定稿镜头。</p>
+              <p>采用将选定素材保存为新镜头方案，保留此前活动方案及其他既有方案，可切回原方案。不修改其他镜头或批次，不允许修改已定稿镜头。</p>
               <button type="button" disabled={busy} onClick={() => {
                 const target = templateSceneCopy.target;
                 void invoke({ kind: 'adopt-template-scene', batchId: upgradePreview.action.batchId,

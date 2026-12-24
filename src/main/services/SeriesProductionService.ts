@@ -1,4 +1,4 @@
-import { readRehearsalValue } from '../../domain/services/RehearsalChanges';
+import { readRehearsalValue, readShotTake } from '../../domain/services/RehearsalChanges';
 import { isDeepStrictEqual } from 'node:util';
 import { defaultSeriesCutId } from '../../shared/series-saved-scene';
 import { SeriesQuotaJournalSchema } from '../../shared/series-quota-api';
@@ -288,7 +288,7 @@ function templateSceneTargets(original: Project, target: Project, comparisons: S
         !newAsset.sha256 || newAsset.sha256 !== sourceAsset.sha256 ||
         newAsset.width !== sourceAsset.width || newAsset.height !== sourceAsset.height ||
         newAsset.mimeType !== sourceAsset.mimeType) return [];
-    return original.shots.flatMap(shot => shot.sharedSceneLink || original.shotTakes?.some(set => set.shotId === shot.id)
+    return original.shots.flatMap(shot => shot.sharedSceneLink
       ? [] : shot.layers.filter(layer => layer.id !== shot.backgroundLayerId && !layer.locked && layer.source.kind === 'asset' && layer.source.assetId === oldAsset.id)
         .map(layer => ({ shotId: shot.id, shotName: shot.name, layerId: layer.id, layerName: layer.name,
           slotId: slot.id, oldAssetId: oldAsset.id, newAssetId: newAsset.id })));
@@ -998,13 +998,34 @@ export class SeriesProductionService {
     if (action.kind === 'adopt-template-scene' && project.shotFinals?.some(final => final.shotId === target.shotId))
       throw new Error('镜头已定稿，只可建立独立比较副本。');
     const adoption = action.kind === 'adopt-template-scene';
-    const working = adoption ? editShotTake(project, target.shotId, { kind: 'fork', name: '新版素材方案' }) : project;
+    const priorSet = project.shotTakes?.find(set => set.shotId === target.shotId);
+    const priorShot = project.shots.find(shot => shot.id === target.shotId)!;
+    const usedNames = new Set(priorSet?.takes.map(take => take.name));
+    let name = '新版素材方案';
+    for (let suffix = 2; usedNames.has(name); suffix++) name = '新版素材方案 ' + suffix;
+    const working = adoption ? editShotTake(project, target.shotId, { kind: 'fork', name }) : project;
+    const workingSet = working.shotTakes?.find(set => set.shotId === target.shotId);
+    // In a newly created set the only inactive Take is the saved baseline;
+    // in an existing set the prior active identity is the sole true baseline.
+    const originalTakeId = adoption ? priorSet?.activeId ?? workingSet?.takes.find(take => take.id !== workingSet.activeId)?.id : undefined;
     const replaced = replaceLayerSourceInPlace(working, [{ shotId: target.shotId, layerId: target.layerId }],
       { kind: 'asset', assetId: target.newAssetId });
     if (replaced.applied.length !== 1) throw new Error('不能安全替换这一个选定图层。');
     const candidate = preserveShotTakes(working, replaced.project);
     const takes = adoption ? candidate.shotTakes!.find(set => set.shotId === target.shotId)! : undefined;
-    const originalTake = takes?.takes.find(take => take.id !== takes.activeId);
+    const originalTake = takes?.takes.find(take => take.id === originalTakeId);
+    // Rebase all existing alternatives against the new live Shot; prove every
+    // prior inactive Take still reconstructs exactly, rather than assuming
+    // that a preserved ID means unchanged authored content.
+    const candidateShot = candidate.shots.find(shot => shot.id === target.shotId)!;
+    const candidateSet = candidate.shotTakes?.find(set => set.shotId === target.shotId);
+    for (const take of priorSet?.takes ?? []) {
+      if (!adoption && take.id === priorSet?.activeId) continue; // original saved project remains intact for comparison
+      const retained = candidateSet?.takes.find(row => row.id === take.id);
+      if (!retained || retained.name !== take.name ||
+          !isDeepStrictEqual(readShotTake(candidateShot, retained.overrides), readShotTake(priorShot, take.overrides)))
+        throw new Error('已有镜头方案无法完整保留。');
+    }
     if (adoption) {
       if (!originalTake || !takes) throw new Error('原镜头方案无法保留。');
       const restored = editShotTake(candidate, target.shotId, { kind: 'switch', takeId: originalTake.id });
@@ -1034,26 +1055,27 @@ export class SeriesProductionService {
           mediaIdentity(targetMedia) !== originalMediaIdentity)
         throw new Error('新版模板或素材在复制期间变化，请重新预览。');
     };
+    const localAssets = [target.oldAssetId, target.newAssetId].map(id => project.assets.find(asset => asset.id === id)!);
+    const localMedia = await Promise.all(localAssets.map(async asset => {
+      const file = await resolveProjectAssetPath(root, asset.relativePath);
+      if (!file) throw new Error('原工程选定素材不可用。');
+      return { asset, file, identity: mediaIdentity(file) };
+    }));
+    if ((await verifyPinnedEpisodeAssets(root, localAssets)).length ||
+        (await verifyPinnedEpisodeAssets(templateRoot, [targetAsset])).length)
+      throw new Error('选定素材无法核对。');
     const local = new ProjectService({ coordinator: this.coordinator });
     const assertSource = () => {
       if (this.editorOwns(root) || canonicalPathKeySync(root) !== portablePathKey(canonicalRoot) || !readFileSync(file).equals(originalBytes))
         throw new Error('原分集在复制期间变化，未确认候选。');
       assertTarget();
+      for (const { asset, file: media, identity } of localMedia) {
+        if (canonicalPathKeySync(path.join(root, asset.relativePath)) !== portablePathKey(media) || mediaIdentity(media) !== identity)
+          throw new Error('原工程素材已变化，请重新预览。');
+      }
     };
     if (action.kind === 'adopt-template-scene') {
-      const sourceAsset = project.assets.find(asset => asset.id === target.newAssetId)!;
-      const sourceMedia = await resolveProjectAssetPath(root, sourceAsset.relativePath);
-      if (!sourceMedia) throw new Error('原工程选定素材不可用。');
-      const sourceIdentity = mediaIdentity(sourceMedia);
-      if ((await verifyPinnedEpisodeAssets(root, [sourceAsset])).length ||
-          (await verifyPinnedEpisodeAssets(templateRoot, [targetAsset])).length)
-        throw new Error('选定素材无法核对。');
-      const guard = () => {
-        assertSource();
-        if (canonicalPathKeySync(path.join(root, sourceAsset.relativePath)) !== portablePathKey(sourceMedia) ||
-            mediaIdentity(sourceMedia) !== sourceIdentity)
-          throw new Error('原工程素材已变化，请重新预览。');
-      };
+      const guard = assertSource;
       const document = await this.projects.transact(root, async transaction => {
         if (digest(transaction.existingDocument.project) !== action.expectedSavedDigest)
           throw new Error('原保存版本已变化，请重新预览。');

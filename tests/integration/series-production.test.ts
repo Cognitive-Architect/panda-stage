@@ -26,7 +26,7 @@ import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-r
 import type { SeriesBatchAction } from '../../src/shared/series-production-api';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { ShotService } from '../../src/domain/services/ShotService';
-import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { editShotTake, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
@@ -1289,7 +1289,7 @@ it.each(['current', 'legacy-missing', 'legacy-wrong'] as const)(
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('upgrades only explicitly selected unstarted episodes at a batch safe point, with durable per-episode version pins', async () => {
+it.each([false, true])('upgrades only explicitly selected unstarted episodes at a batch safe point, with durable per-episode version pins (prior takes: %s)', async existingTakes => {
   const root = await mkdtemp(path.join(tmpdir(), 'series-upgrade-'));
   try {
     const projects = new ProjectService();
@@ -1383,7 +1383,19 @@ it('upgrades only explicitly selected unstarted episodes at a batch safe point, 
       const staged = new LayerService().createFromAsset(savedOriginal, savedOriginal.shots.at(-1)!.id, {
         version: 2, type: 'asset-image', assetId: assets[0]!.asset.id, position: { x: 400, y: 300 },
       });
-      await projects.save(originalRoot, staged.project);
+      const stagedShotId = savedOriginal.shots.at(-1)!.id;
+      let prepared = staged.project;
+      if (existingTakes) {
+        const forked = editShotTake(prepared, stagedShotId, { kind: 'fork', name: '新版素材方案' });
+        prepared = preserveShotTakes(forked, { ...forked, shots: forked.shots.map(shot => shot.id !== stagedShotId ? shot : {
+          ...shot, layers: shot.layers.map(layer => layer.id === staged.layer.id ? { ...layer, x: layer.x + 17 } : layer),
+        }) });
+        const another = editShotTake(prepared, stagedShotId, { kind: 'fork', name: '当前手修' });
+        prepared = preserveShotTakes(another, { ...another, shots: another.shots.map(shot => shot.id !== stagedShotId ? shot : {
+          ...shot, layers: shot.layers.map(layer => layer.id === staged.layer.id ? { ...layer, y: layer.y + 11 } : layer),
+        }) });
+      }
+      await projects.save(originalRoot, prepared);
       const originalBytes = await readFile(path.join(originalRoot, 'project.json'));
       const journalBytes = await readFile(path.join(journal, batchId + '.json'));
       const scenePreview = await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } });
@@ -1455,6 +1467,20 @@ it('upgrades only explicitly selected unstarted episodes at a batch safe point, 
         .toEqual({ kind: 'asset', assetId: assets[1]!.asset.id });
       expect(current.shots.filter(shot => shot.id !== scene.shotId)).toEqual(baseline.shots.filter(shot => shot.id !== scene.shotId));
       expect(current.shotTakes?.find(set => set.shotId === scene.shotId)?.activeId).toBe(adopted.adoptedTakeId);
+      if (existingTakes) {
+        const beforeTakes = baseline.shotTakes!.find(set => set.shotId === scene.shotId)!;
+        expect(adopted.originalTakeId).toBe(beforeTakes.activeId);
+        expect(adopted.originalTakeId).not.toBe(beforeTakes.takes[0]!.id);
+        const newSet = current.shotTakes!.find(set => set.shotId === scene.shotId)!;
+        expect(newSet.takes).toHaveLength(beforeTakes.takes.length + 1);
+        expect(newSet.takes.find(take => take.id === adopted.adoptedTakeId)?.name).toBe('新版素材方案 2');
+        for (const take of beforeTakes.takes) {
+          const beforeShot = editShotTake(baseline, scene.shotId, { kind: 'switch', takeId: take.id }).shots.find(shot => shot.id === scene.shotId);
+          expect(editShotTake(current, scene.shotId, { kind: 'switch', takeId: take.id }).shots.find(shot => shot.id === scene.shotId)).toEqual(beforeShot);
+          if (take.id !== beforeTakes.activeId)
+            expect(editShotTake(independent, scene.shotId, { kind: 'switch', takeId: take.id }).shots.find(shot => shot.id === scene.shotId)).toEqual(beforeShot);
+        }
+      }
       const restored = editShotTake(current, scene.shotId, { kind: 'switch', takeId: adopted.originalTakeId });
       expect(restored.shots.find(shot => shot.id === scene.shotId)).toEqual(baseline.shots.find(shot => shot.id === scene.shotId));
       expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
