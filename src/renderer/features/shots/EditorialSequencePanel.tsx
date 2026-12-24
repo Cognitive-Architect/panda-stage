@@ -1,3 +1,4 @@
+import { EditorialOccurrenceKeyRework } from './EditorialOccurrenceKeyRework';
 import { EditorialTakeAuditionPanel } from './EditorialTakeAuditionPanel';
 import { EditorialTransitionChoicePanel } from './EditorialTransitionChoicePanel';
 import { separateArtworkOccurrence } from '../../../domain/services/EditorialArtworkOccurrenceService';
@@ -157,6 +158,7 @@ export function EditorialSequencePanel({ snapshot, disabled }: { snapshot: Edito
               {project.shotTakes?.find(set => set.shotId === row.shotId)?.takes.map(take => <option value={take.id} key={take.id}>{take.name}</option>)}
             </select></label>
             <EditorialTakeAuditionPanel snapshot={snapshot} sequenceId={active.id} occurrenceId={row.id} />
+            <EditorialOccurrenceKeyRework snapshot={snapshot} sequenceId={active.id} occurrenceId={row.id} />
             <details><summary>选版留档</summary>
             <label>{row.takeId ? '选版理由' : '出镜说明（不绑定当前演法）'}<input maxLength={240} key={row.selectionReason ?? ''} defaultValue={row.selectionReason ?? ''}
               onBlur={event => { const note = event.currentTarget.value.trim() || undefined; if (note !== row.selectionReason) change({ selectionReason: note, selectionReasonTakeId: note ? row.takeId : undefined }); }} /></label>

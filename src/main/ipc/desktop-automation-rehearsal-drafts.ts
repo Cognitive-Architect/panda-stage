@@ -1108,6 +1108,7 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
           id: draft.id, label: draft.label, source: draft.source, shotIds: draft.shotIds,
           retainedForConfirmation: draft.retainedForConfirmation === true,
           ...(draft.liveComicCue && { liveComicCue: true }),
+          ...(draft.occurrenceKeyArchive && { occurrenceKeyArchive: draft.occurrenceKeyArchive }),
           ...(draft.comicChoiceHistory && { comicChoiceHistory: draft.comicChoiceHistory,
             comicChoiceMissingImagesAtRetention: [draft.comicChoiceHistory.artwork.before, draft.comicChoiceHistory.artwork.after]
               .filter(version => !draft.images?.some(image => image.id === version.id && image.sha256 === version.sha256) ||

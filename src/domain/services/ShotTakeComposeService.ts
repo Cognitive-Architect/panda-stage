@@ -1,3 +1,5 @@
+import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
+export type { OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
 import { assertShotEditable } from '../models/shotFinal';
 import { ProjectSchema, type Project } from '../models/project';
 import { ShotSchema, type Shot } from '../models/shot';
@@ -446,24 +448,13 @@ export function applyOccurrenceTakeComposition(
  * horizontal motion key in one occurrence. The frozen project is the
  * proposal's original basis, never substituted with a current scalar value.
  * Adoption/version ownership belongs to the existing editor transaction. */
-export interface OccurrenceKeyReworkInput {
-  projectId: string;
-  sequenceId: string;
-  occurrenceId: string;
-  shotId: string;
-  layerId: string;
-  property: 'transform.offsetX';
-  keyTimeMs: number;
-  startMs: number;
-  endMs: number;
-  value: number;
-}
-export function planOccurrenceKeyRework(frozen: Project, current: Project, input: OccurrenceKeyReworkInput,
+export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: OccurrenceKeyReworkInput,
   createId = () => crypto.randomUUID()) {
   const conflict = (reason: string) => ({ status: 'conflict' as const, reason,
-    occurrenceId: input.occurrenceId, layerId: input.layerId, property: input.property,
-    startMs: input.startMs, endMs: input.endMs });
+    occurrenceId: raw.occurrenceId, layerId: raw.layerId, property: raw.property,
+    startMs: raw.startMs, endMs: raw.endMs });
   try {
+    const input = OccurrenceKeyReworkInputSchema.parse(raw);
     if (frozen.id !== input.projectId || current.id !== input.projectId || input.property !== 'transform.offsetX' ||
       ![input.keyTimeMs, input.startMs, input.endMs, input.value].every(Number.isFinite) ||
       input.startMs >= input.endMs) return conflict('缺少明确的出场、对象、属性或时间授权。');
@@ -509,6 +500,9 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, input
     const key = track?.keys[index], before = track?.keys[index - 1], after = track?.keys[index + 1];
     if (!key || !before || !after || key.dialogueAnchorId || before.timeMs < input.startMs || after.timeMs >= input.endMs)
       return conflict('关键帧的相邻插值范围超出授权，或者缺少稳定原键。');
+    if (input.protectedRanges?.some(range => range.endMs > live.span.shot.durationMs ||
+      range.startMs <= after.timeMs && range.endMs > before.timeMs))
+      return conflict('关键帧的相邻插值与导演保护区间重叠。');
     const materialize = (project: Project, shot: Shot): Project => ({ ...project, shots: project.shots.map(row => row.id === shot.id ? shot : row) });
     const base = materialize(frozen, old.span.shot), latest = materialize(current, live.span.shot);
     const proposed = editAnimationPropertyKey(base, { shotId: input.shotId, target, property: input.property, keyTimeMs: input.keyTimeMs }, { value: input.value });

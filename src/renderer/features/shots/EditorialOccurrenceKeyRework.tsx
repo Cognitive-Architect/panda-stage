@@ -1,0 +1,217 @@
+import { useEffect, useRef, useState } from 'react';
+import type { z } from 'zod';
+import type { RehearsalDraftSchema } from '../../../shared/desktop-automation-rehearsal-api';
+import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
+import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+
+type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
+type Scope = { session: Command['session']; setId: string };
+type Input = Extract<Command['action'], { kind: 'occurrence-key-start' }>['input'];
+type Props = { snapshot: EditorProjectSnapshot; sequenceId: string; occurrenceId: string };
+
+export function EditorialOccurrenceKeyRework(props: Props) {
+  return <ScopedOccurrenceKeyRework key={JSON.stringify([editorProjectStore.getProjectInstanceId(),
+    props.snapshot.project.id, props.sequenceId, props.occurrenceId])} {...props} />;
+}
+
+function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props) {
+  const span = editorialClock(editorialView(snapshot.project, sequenceId)).spans.find(row => row.occurrence?.id === occurrenceId);
+  const options = span ? span.shot.layers.flatMap(layer => {
+    if (layer.locked || layer.source.kind !== 'asset') return [];
+    const track = layer.shotMotion?.tracks.find(track => track.target.kind === 'layer' &&
+      track.target.layerId === layer.id && track.property === 'transform.offsetX');
+    return track?.keys.flatMap((key, index) => {
+      const before = track.keys[index - 1], after = track.keys[index + 1];
+      if (!before || !after || key.dialogueAnchorId || before.timeMs < span.sourceInMs || after.timeMs >= span.sourceOutMs) return [];
+      return [{ id: layer.id + ':' + key.timeMs, layer, key, startMs: before.timeMs, endMs: after.timeMs + 1 }];
+    }) ?? [];
+  }) : [];
+  const [selected, setSelected] = useState('');
+  const [value, setValue] = useState('');
+  const [chosenRevision, setChosenRevision] = useState<number>();
+  const [protectionChoice, setProtectionChoice] = useState('');
+  const [protectStart, setProtectStart] = useState('');
+  const [protectEnd, setProtectEnd] = useState('');
+  const [liveScope, setLiveScope] = useState<Input>();
+  const [unsettled, setUnsettled] = useState(false);
+  const [found, setFound] = useState<Array<{ scope: Input; owner: Scope }>>([]);
+  const [scope, setScope] = useState<Scope>();
+  const [review, setReview] = useState<{ candidateTakeId: string; revision: number; viewed: boolean }>();
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState('');
+  type Archive = NonNullable<z.infer<typeof RehearsalDraftSchema>['occurrenceKeyArchive']>;
+  const [archives, setArchives] = useState<Array<{ id: string; archive: Archive }>>([]);
+  const [archivePage, setArchivePage] = useState<{ offset: number; total: number }>();
+  const [archiveDetails, setArchiveDetails] = useState<string>();
+  const owner = useRef<Scope | undefined>(undefined);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false; // The session owner retains legal proposals; release is explicit.
+    };
+  }, []);
+  const chosen = chosenRevision === snapshot.revision ? options.find(option => option.id === selected) : undefined;
+  const validProtection = protectionChoice === 'none' || protectionChoice === 'range' && protectStart.trim() && protectEnd.trim() &&
+    Number.isSafeInteger(Number(protectStart)) && Number.isSafeInteger(Number(protectEnd)) &&
+    Number(protectStart) >= 0 && Number(protectEnd) > Number(protectStart);
+  const reconnect = async () => {
+    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
+    if (!queried.ok) throw Error(queried.message);
+    const session = queried.data.session as Command['session'] | undefined;
+    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+        editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
+    const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session,
+      action: { kind: 'occurrence-key-find', sequenceId, occurrenceId, expectedRevision: snapshot.revision } });
+    if (!reply.ok || reply.data.status !== 'occurrence-key-proposals') throw Error(reply.ok ? '无法查找候选。' : reply.message);
+    const rows = reply.data.rows as Array<{ setId: string; scope: Input }>;
+    if (alive.current) setFound(rows.map(row => ({ scope: row.scope, owner: { session, setId: row.setId } })));
+  };
+  const run = async (task: () => Promise<void>) => {
+    if (pending) return;
+    setPending(true); setMessage('');
+    try { await task(); }
+    catch (error) { if (alive.current) setMessage(error instanceof Error ? error.message : String(error)); }
+    finally { if (alive.current) setPending(false); }
+  };
+  const release = async () => {
+    const current = owner.current;
+    if (!current) return;
+    const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: current.session,
+      action: { kind: 'release', setId: current.setId } });
+    if (!reply.ok && reply.code !== 'NOT_FOUND') throw Error(reply.message);
+    owner.current = undefined;
+    if (alive.current) { setScope(undefined); setReview(undefined); setLiveScope(undefined); setFound([]); setUnsettled(false); }
+  };
+  const inspectArchives = async (offset: number) => {
+    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
+    if (!queried.ok) throw Error(queried.message);
+    const session = queried.data.session as Command['session'] | undefined;
+    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+        editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
+    const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
+      kind: 'list-drafts', expectedRevision: snapshot.revision, offset, limit: 24,
+    } });
+    if (!result.ok) throw Error(result.message);
+    if (!alive.current) return;
+    const rows = result.data.summaries as Array<{ id: string; occurrenceKeyArchive?: Archive }> | undefined;
+    setArchives((Array.isArray(rows) ? rows : []).flatMap(row => row.occurrenceKeyArchive?.input.sequenceId === sequenceId &&
+      row.occurrenceKeyArchive.input.occurrenceId === occurrenceId ? [{ id: row.id, archive: row.occurrenceKeyArchive }] : []));
+    setArchivePage({ offset, total: typeof result.data.total === 'number' ? result.data.total : offset });
+  };
+  const inspectArchive = async (draftId: string) => {
+    const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
+    if (!queried.ok) throw Error(queried.message);
+    const session = queried.data.session as Command['session'] | undefined;
+    if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+        editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新查询。');
+    const result = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
+      kind: 'resume', draftId, expectedRevision: snapshot.revision,
+    } });
+    if (!result.ok) throw Error(result.message);
+    if (result.data.status !== 'occurrence-key-archive') throw Error('留档无法核对。');
+    const archive = result.data.archive as Archive;
+    if (archive.input.occurrenceId !== occurrenceId || archive.input.sequenceId !== sequenceId) throw Error('留档出场不一致。');
+    const changes = result.data.changes as Array<{ before: unknown; after: unknown }>;
+    if (alive.current) setArchiveDetails('原作值：' + changes.map(change => String(change.before) + ' → ' + String(change.after)).join('、') +
+      ' · 授权 ' + archive.input.startMs + '–' + archive.input.endMs + 'ms' +
+      (archive.conflict ? ' · ' + archive.conflict : '') + ' · 旧记录仅供查看，不重放。');
+  };
+  if (!span) return null;
+  return <details>
+    <summary>本次出场局部返工</summary>
+    {!scope ? <>
+      <label>横移关键帧<select value={chosen ? selected : ''} disabled={pending} onChange={event => {
+        const option = options.find(row => row.id === event.target.value);
+        setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
+        setChosenRevision(snapshot.revision); setProtectionChoice('');
+      }}><option value="">选择对象和关键帧</option>
+        {options.map(option => <option key={option.id} value={option.id}>{option.layer.name} · {option.key.timeMs}ms</option>)}
+      </select></label>
+      {chosen && <><label>横移新值<input type="number" value={value} disabled={pending} onChange={event => setValue(event.target.value)} /></label>
+        <span>仅授权此出场 · {chosen.startMs}–{chosen.endMs - 1}ms（含相邻插值）</span>
+        <label>额外保护<select value={protectionChoice} disabled={pending} onChange={event => setProtectionChoice(event.target.value)}>
+          <option value="">确认保护范围</option><option value="none">无额外保护区间</option><option value="range">指定保护区间</option>
+        </select></label>{protectionChoice === 'range' && <><label>保护起点（源毫秒）<input type="number" value={protectStart} onChange={event => setProtectStart(event.target.value)} /></label>
+          <label>保护终点（源毫秒，不含）<input type="number" value={protectEnd} onChange={event => setProtectEnd(event.target.value)} /></label></>}</>}
+      <button type="button" disabled={pending || !chosen || !validProtection || !value.trim() || !Number.isFinite(Number(value))} onClick={() => void run(async () => {
+        if (!chosen || !validProtection || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程已修改，请重新选择。');
+        const queried = await window.pandaStage.desktopAutomation.rehearsal({ name: 'query', target: { kind: 'project' } });
+        if (!queried.ok) throw Error(queried.message);
+        const session = queried.data.session as Command['session'] | undefined;
+        if (!session || session.projectId !== snapshot.project.id || session.instanceId !== editorProjectStore.getProjectInstanceId() ||
+          editorProjectStore.getSnapshot() !== snapshot || !alive.current) throw Error('工程已变化，请重新选择。');
+        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action: {
+          kind: 'occurrence-key-start', expectedRevision: snapshot.revision, input: { projectId: snapshot.project.id,
+            sequenceId, occurrenceId, shotId: span.shot.id, layerId: chosen.layer.id, property: 'transform.offsetX',
+            keyTimeMs: chosen.key.timeMs, startMs: chosen.startMs, endMs: chosen.endMs, value: Number(value),
+            protectedRanges: protectionChoice === 'range' ? [{ startMs: Number(protectStart), endMs: Number(protectEnd) }] : [] },
+        } });
+        if (!reply.ok) throw Error(reply.message);
+        if (reply.data.status !== 'occurrence-key-proposed' || typeof reply.data.setId !== 'string')
+          throw Error(String(reply.data.reason ?? '无法建立本次局部返工。'));
+        const next = { session, setId: reply.data.setId };
+        if (!alive.current) return; // recover by exact occurrence lookup
+        owner.current = next; setScope(next); setLiveScope(reply.data.scope as Input);
+      })}>建立只读返工候选</button>
+      <button type="button" disabled={pending} onClick={() => void run(reconnect)}>查找未释放候选</button>
+      {found.map(row => <button type="button" key={row.owner.setId} disabled={pending} onClick={() => {
+        owner.current = row.owner; setScope(row.owner); setLiveScope(row.scope); setReview(undefined); setUnsettled(true);
+      }}>恢复 · {row.scope.keyTimeMs}ms → {row.scope.value}</button>)}
+    </> : <>
+      {liveScope && <p>授权：{liveScope.keyTimeMs}ms 横移至 {liveScope.value}；{liveScope.startMs}–{liveScope.endMs}ms（不含终点）；
+        {liveScope.protectedRanges?.length ? liveScope.protectedRanges.map(range => '保护 ' + range.startMs + '–' + range.endMs).join('、') : '无额外保护区间'}</p>}
+      {unsettled && <button type="button" disabled={pending} onClick={() => void run(async () => {
+        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
+          action: { kind: 'occurrence-key-review', setId: scope.setId, expectedRevision: snapshot.revision } });
+        if (!reply.ok) throw Error(reply.message);
+        if (reply.data.status === 'occurrence-key-accepted') setMessage('已采纳；留档未确认，可显式留档，不要重复采纳。');
+        else if (reply.data.status === 'occurrence-key-reviewed' || reply.data.status === 'conflict') setMessage('原请求未采纳；重新试看后方可选择。');
+        else throw Error('仍无法核对原请求，请勿重复提交。');
+        setReview(undefined); setUnsettled(false);
+      })}>核对原候选状态</button>}
+      {(['original', 'candidate'] as const).map(preview => <button key={preview} type="button" disabled={pending || unsettled} onClick={() => void run(async () => {
+        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
+          action: { kind: 'occurrence-key-review', setId: scope.setId, expectedRevision: snapshot.revision, preview } });
+        if (!reply.ok) throw Error(reply.message);
+        if (reply.data.status === 'occurrence-key-accepted') { setMessage('此候选已采纳；留档未确认，可显式留档，不要重复采纳。'); setReview(undefined); return; }
+        if (reply.data.status !== 'occurrence-key-reviewed' || typeof reply.data.candidateTakeId !== 'string' ||
+          typeof reply.data.revision !== 'number') { setReview(undefined); throw Error(String(reply.data.reason ?? '需重新建立候选。')); }
+        if (alive.current) setReview({ candidateTakeId: reply.data.candidateTakeId, revision: reply.data.revision, viewed: reply.data.candidatePreviewRequested === true });
+        if (reply.data.previewed !== true) throw Error('请先关闭其他预览。');
+      })}>{preview === 'original' ? '原版' : '按最新版本试看候选'}</button>)}
+      <button type="button" disabled={pending || unsettled || !review?.viewed || review.revision !== snapshot.revision} onClick={() => void run(async () => {
+        if (!review) return;
+        setReview(undefined); setUnsettled(true);
+        // A transport rejection after dispatch is unknown, not a retry invitation.
+        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
+          action: { kind: 'occurrence-key-accept', setId: scope.setId, candidateTakeId: review.candidateTakeId,
+            expectedRevision: review.revision, confirm: true } });
+        if (!reply.ok) throw Error(reply.message + '；请核对原候选状态。');
+        if (reply.data.status !== 'occurrence-key-accepted') throw Error('采纳未确认，请核对原候选，勿重复提交。');
+        if (alive.current) { setUnsettled(false); setMessage(reply.data.archiveStatus === 'retained' ? '已采纳并留档。' : '已采纳；留档未确认，可显式留档，不要重复采纳。'); }
+      })}>采纳此出场</button>
+      <button type="button" disabled={pending} onClick={() => void run(async () => {
+        const reply = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session: scope.session,
+          action: { kind: 'retain', setId: scope.setId, candidateId: scope.setId, expectedRevision: snapshot.revision } });
+        if (!reply.ok) throw Error(reply.message);
+        if (reply.data.status !== 'retained') throw Error('留档未确认。');
+        if (alive.current) setMessage('已保留返工事实，可在排练留档中回查。');
+      })}>保留返工记录</button>
+      <button type="button" disabled={pending || unsettled} onClick={() => void run(release)}>取消／释放</button>
+    </>}
+    <details><summary>已保存的返工事实</summary>
+      <button type="button" disabled={pending} onClick={() => void run(() => inspectArchives(0))}>查看留档</button>
+      {archives.map(row => <button type="button" key={row.id} disabled={pending} onClick={() => void run(() => inspectArchive(row.id))}>
+        {row.archive.decision === 'accepted' ? '已采纳' : row.archive.decision === 'conflict' ? '冲突' : '未采纳'} · {row.archive.input.keyTimeMs}ms
+      </button>)}
+      {archivePage && <><button type="button" disabled={pending || archivePage.offset === 0}
+        onClick={() => void run(() => inspectArchives(Math.max(0, archivePage.offset - 24)))}>上一页</button>
+        <button type="button" disabled={pending || archivePage.offset + 24 >= archivePage.total}
+          onClick={() => void run(() => inspectArchives(archivePage.offset + 24))}>下一页</button></>}
+      {archiveDetails && <p>{archiveDetails}</p>}
+    </details>
+    {message && <p role="status">{message}</p>}
+  </details>;
+}

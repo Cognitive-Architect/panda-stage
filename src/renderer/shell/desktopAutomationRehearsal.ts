@@ -1,3 +1,6 @@
+import { planOccurrenceKeyRework, type OccurrenceKeyReworkInput } from '../../domain/services/ShotTakeComposeService';
+import { editorialClock, editorialView } from '../../domain/selectors/editorialClock';
+import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { projectReceiptView } from '../../shared/receipt-mode';
 import { prepareEnsembleHandoff, replanEnsembleHandoff } from '../../domain/services/EnsembleHandoffService';
 import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
@@ -110,6 +113,9 @@ type SequencePlan = {
   inputCost: number;
 };
 type Set = {
+  occurrenceKey?: { input: OccurrenceKeyReworkInput; review?: { revision: number; source: Project;
+    plan: Extract<ReturnType<typeof planOccurrenceKeyRework>, { status: 'ready' }>; viewed: boolean };
+    accepted?: { revision: number; takeId: string }; conflict?: string; acceptedArchive?: RehearsalDraft };
   ensembleGrip?: true;
   ensembleFraming?: true;
   ensemblePartner?: true;
@@ -156,7 +162,7 @@ type Editor = {
   voiceLevelVerified?: true;
   mainRepairBudget?: MainRepairBudget;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
-  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot', startPausedAtMs?: number, verifyLiveSource?: true) => boolean;
+  preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true) => boolean;
   commit: (project: Project, label?: string) => number;
 };
 
@@ -672,6 +678,14 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         editor.retainedScreening?.receiptId === sets.get(action.setId)?.screeningStage))
     return { ok: false, code: 'REVISION_CONFLICT', message: '留存候选尚未通过正式素材核对。' };
 
+  // Ordinary set operations, particularly confirm/retain/derive, must not
+  // turn this occurrence-specific authorization into a source-Shot edit.
+  const occurrenceAction = action.kind === 'occurrence-key-find' || action.kind === 'occurrence-key-start' || action.kind === 'occurrence-key-review' ||
+    action.kind === 'occurrence-key-accept';
+  if (!occurrenceAction && action.kind !== 'retain' && !(action.kind === 'release' && !action.candidateId) &&
+      stagedIds.some(id => sets.get(id)?.occurrenceKey))
+    return { ok: false, code: 'INVALID_REQUEST', message: '此出场返工只允许按原授权复核、采纳或释放。' };
+
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = [], explicitRetime?: RetimeBaseline[number]) {
     const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
     if (locks && changedRehearsalLocks(set.base, project, locks).length) {
@@ -750,7 +764,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       (set.comicChoiceHistory ? JSON.stringify(set.comicChoiceHistory).length * 2 : 0) +
       (set.comicLiveArtwork ? JSON.stringify([...set.comicLiveArtwork]).length * 2 : 0) +
       (set.batch?.rows.reduce((total, row) => total + row.cost, set.batch.signature.length * 2 + (set.batch.gridCost ?? 0) + (set.batch.measurement?.cost ?? 0)) ?? 0) +
-      (set.sequence?.cost ?? 0);
+      (set.sequence?.cost ?? 0) + (set.occurrenceKey ? JSON.stringify(set.occurrenceKey.input).length * 2 + 512 : 0);
   }
   function totalUse() {
     return [...sets.values()].reduce((total, set) => total + use(set), 0);
@@ -870,7 +884,105 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     return makeCandidate(set, variant.label, project, parent ? [parent] : [], origin, parent?.combined, inherited, artworkVersions, compactId, batchArtwork);
   }
 
+  function occurrenceArchive(set: Set, draftId: string) {
+      const proposal = set.occurrenceKey!;
+      const original = planOccurrenceKeyRework(set.base, set.base, proposal.input);
+      const span = editorialClock(editorialView(set.base, proposal.input.sequenceId)).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
+      if (original.status !== 'ready' || !span) throw Error('原授权资料不可留存。');
+      return RehearsalDraftSchema.parse({ version: 1, id: draftId,
+        projectId: session.projectId, projectSchemaVersion: editor.current.project.schemaVersion, source: { candidateId: set.id, candidateVersion: 1 },
+        goal: set.goal, label: '限定出场 · 返工事实', shotIds: set.shotIds,
+        changes: nativeReceiptChanges(original.changes), baselineShots: [span.shot], historicalConflict: true,
+        occurrenceKeyArchive: { input: proposal.input, baselineRevision: set.revision,
+          decision: proposal.accepted ? 'accepted' : proposal.conflict ? 'conflict' : 'proposed',
+          ...(proposal.conflict && { conflict: proposal.conflict.slice(0, 500) }),
+          ...(proposal.accepted && { takeId: proposal.accepted.takeId, acceptedRevision: proposal.accepted.revision }) },
+      });
+  }
+
   try {
+    if (action.kind === 'occurrence-key-find') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已修改，请重新查询。' };
+      return result({ status: 'occurrence-key-proposals', rows: [...sets.values()].flatMap(set => {
+        const proposal = set.occurrenceKey;
+        return proposal && proposal.input.sequenceId === action.sequenceId && proposal.input.occurrenceId === action.occurrenceId
+          ? [{ setId: set.id, scope: proposal.input, ...proposal.accepted && { accepted: proposal.accepted } }] : [];
+      }), revision: editor.current.revision });
+    }
+    if (action.kind === 'occurrence-key-start') {
+      if (action.expectedRevision !== editor.current.revision || action.input.projectId !== session.projectId)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '请核对当前工程及授权范围。' };
+      const plan = planOccurrenceKeyRework(editor.current.project, editor.current.project, action.input);
+      if (plan.status !== 'ready') return result({ ...plan, revision: editor.current.revision });
+      const set: Set = { id: crypto.randomUUID(), goal: '限定出场 · 局部关键帧返工', shotIds: [action.input.shotId],
+        base: editor.current.project, revision: editor.current.revision, scopeOptions: {}, candidates: new Map(),
+        occurrenceKey: { input: structuredClone(action.input) } };
+      if (totalUse() + use(set) > CHANGE_BUDGET)
+        return { ok: false, code: 'UNAVAILABLE', message: '排练容量不足，请先释放不用的候选。' };
+      sets.set(set.id, set);
+      return result({ status: 'occurrence-key-proposed', setId: set.id, revision: set.revision, scope: set.occurrenceKey!.input,
+        changes: plan.changes, preserved: plan.preserved });
+    }
+    if (action.kind === 'occurrence-key-review' || action.kind === 'occurrence-key-accept') {
+      const set = sets.get(action.setId), proposal = set?.occurrenceKey;
+      if (!set || !proposal) return { ok: false, code: 'NOT_FOUND', message: '此出场返工授权已失效；请重新选定。' };
+      if (proposal.accepted) {
+        if (action.kind === 'occurrence-key-accept' && action.candidateTakeId !== proposal.accepted.takeId)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '已结算的候选编号不一致。' };
+        return result({ status: 'occurrence-key-accepted', setId: set.id, ...proposal.accepted,
+          ...(action.kind === 'occurrence-key-accept' && proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : {}) });
+      }
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已修改，请重新核对当前版本。' };
+      if (action.kind === 'occurrence-key-review') {
+        if (!proposal.review || proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision) {
+          const plan = planOccurrenceKeyRework(set.base, editor.current.project, proposal.input);
+          proposal.review = undefined;
+          if (plan.status !== 'ready') {
+            proposal.conflict = plan.reason;
+            return result({ ...plan, setId: set.id, revision: editor.current.revision });
+          }
+          proposal.conflict = undefined;
+          proposal.review = { revision: editor.current.revision, source: editor.current.project, plan, viewed: false };
+        }
+        const review = proposal.review;
+        let previewed: boolean | undefined;
+        if (action.preview) {
+          const view = editorialView(action.preview === 'candidate' ? review.plan.candidateProject : review.source, proposal.input.sequenceId);
+          const span = editorialClock(view).spans.find(row => row.occurrence?.id === proposal.input.occurrenceId);
+          if (!span) throw Error('当前出场已失效。');
+          previewed = editor.preview(view, proposal.input.shotId, undefined, 'project',
+            editorialTimeForSource(span, proposal.input.keyTimeMs), true);
+          if (action.preview === 'candidate' && previewed) review.viewed = true;
+        }
+        return result({ status: 'occurrence-key-reviewed', revision: review.revision, setId: set.id,
+          candidateTakeId: review.plan.takeId, scope: proposal.input, candidatePreviewRequested: review.viewed,
+          changes: review.plan.changes, preserved: review.plan.preserved, ...(previewed !== undefined && { previewed }) });
+      }
+      const review = proposal.review;
+      if (!review || review.source !== editor.current.project || review.revision !== editor.current.revision ||
+          review.plan.takeId !== action.candidateTakeId || !review.viewed)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '须重新预览当前版本的确切候选，不能采纳旧候选。' };
+      const revision = editor.commit(review.plan.candidateProject, '采纳指定出场局部返工');
+      proposal.accepted = { revision, takeId: review.plan.takeId };
+      proposal.review = undefined;
+      // Archival failure cannot roll back or masquerade as a failed formal edit.
+      try { proposal.acceptedArchive = occurrenceArchive(set, set.id); } catch { /* caller receives archive unavailable */ }
+      return result({ status: 'occurrence-key-accepted', setId: set.id, ...proposal.accepted,
+        ...(proposal.acceptedArchive ? { retainedDraft: proposal.acceptedArchive } : { archiveStatus: 'unavailable' }) });
+    }
+    if (action.kind === 'retain' && sets.get(action.setId)?.occurrenceKey) {
+      const set = sets.get(action.setId)!;
+      if (action.expectedRevision !== editor.current.revision || action.candidateId !== set.id)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '请确认当前留档范围。' };
+      const archive = occurrenceArchive(set, action.draftId ?? crypto.randomUUID());
+      return result({ status: 'draft-ready', retainedDraft: archive, revision: editor.current.revision });
+    }
+    if (action.kind === 'release' && !action.candidateId && sets.get(action.setId)?.occurrenceKey) {
+      sets.delete(action.setId);
+      return result({ status: 'released', setId: action.setId });
+    }
     if (action.kind === 'artwork-return-impact') {
       if (action.expectedRevision !== editor.current.revision) return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变更，请重新检查画稿。' };
       const { rows, referenceOnly, dimensions, referenceCount } = planShotArtworkReturn(editor.current.project, action.input);
@@ -1991,6 +2103,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       if (action.expectedRevision !== editor.current.revision || draft.projectSchemaVersion !== editor.current.project.schemaVersion) {
         return { ok: false, code: 'REVISION_CONFLICT', message: 'Read the current revision; drafts from another Project schema cannot be resumed.' };
       }
+      if (draft.occurrenceKeyArchive) return result({ status: 'occurrence-key-archive', draftId: draft.id,
+        archive: draft.occurrenceKeyArchive, changes: draft.changes, revision: editor.current.revision,
+        message: '仅恢复原返工事实与前后值；须从当前出场重新建立授权，不重播旧指令。' });
       if (draft.shotIds.some(id => !editor.current.project.shots.some(shot => shot.id === id))) {
         return { ok: false, code: 'REVISION_CONFLICT', message: 'A Shot in the retained draft no longer exists.' };
       }

@@ -4640,6 +4640,29 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
+      if (command.name === 'rehearsal' && command.action.kind === 'occurrence-key-accept') {
+        const action = command.action;
+        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
+        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          if (socket.destroyed) return;
+          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+            if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
+            const { retainedDraft, ...data } = result.data;
+            const draft = RehearsalDraftSchema.safeParse(retainedDraft);
+            if (!draft.success || draft.data.id !== action.setId || draft.data.projectId !== command.session.projectId ||
+                draft.data.source.candidateId !== action.setId || draft.data.occurrenceKeyArchive?.decision !== 'accepted' ||
+                draft.data.occurrenceKeyArchive.takeId !== action.candidateTakeId || data.takeId !== action.candidateTakeId)
+              return { ok: true, data: { ...data, archiveStatus: 'unavailable' } };
+            try {
+              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+              return { ok: true, data: { ...data, archiveStatus: saved === 'collision' ? 'unavailable' : 'retained',
+                ...(saved !== 'collision' && { draftId: draft.data.id }) } };
+            } catch { return { ok: true, data: { ...data, archiveStatus: 'unavailable' } }; }
+          });
+        });
+        return;
+      }
       if (command.name === 'rehearsal' && (command.action.kind === 'retain' || command.action.kind === 'resume' || command.action.kind === 'discard-draft' || command.action.kind === 'list-drafts')) {
         const action = command.action;
         if (command.session.sessionId !== sessionId) {
@@ -5042,7 +5065,8 @@ export async function startDesktopAutomation(options: {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
-        const collectRehearsalReceipt = command.name === 'rehearsal' && command.action.kind === 'confirm' && !prepareRehearsalConfirmation;
+        const collectRehearsalReceipt = command.name === 'rehearsal' && (command.action.kind === 'occurrence-key-accept' ||
+          command.action.kind === 'confirm' && !prepareRehearsalConfirmation);
         const collectGridRequest = projectResult && command.name === 'rehearsal' && (
           retainedScreening ? 'mutation' as const :
           (command.action.kind === 'batch-status' || command.action.kind === 'batch-shortlist' && command.action.verifyCachedBasis) && gridBusy.has(command.action.setId) ? 'probe' as const :
@@ -5221,7 +5245,10 @@ export async function startDesktopAutomation(options: {
       });
       let sent = false;
       const unknownMuseWrite = () => sent && (command.data.name === 'script.prop-revision' || command.data.name === 'script.causal-binding' || command.data.name==='script.causal-cut') && command.data.action.kind !== 'plan';
-      const transportFailure = (message: string): DesktopAutomationResult => unknownMuseWrite()
+      const unknownOccurrenceWrite = () => sent && command.data.name === 'rehearsal' && command.data.action.kind === 'occurrence-key-accept';
+      const transportFailure = (message: string): DesktopAutomationResult => unknownOccurrenceWrite()
+        ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '返工采纳回执未能确认，请核对原候选，不要重复提交。' }
+        : unknownMuseWrite()
         ? { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true, message: '原著操作回执未能确认，请核对原操作记录，不要重复提交。' }
         : failure('UNAVAILABLE', message);
       client.once('error', () => resolve(transportFailure('The formal rehearsal entry disconnected.')));
@@ -5246,7 +5273,7 @@ export async function startDesktopAutomation(options: {
             !request.action.preview && request.action.operationId) {
             resolve({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
               message: 'Review reply could not be decoded. Recheck the original operation ID.' });
-          } else if (unknownMuseWrite()) resolve(transportFailure('The formal rehearsal response was invalid.'));
+          } else if (unknownOccurrenceWrite() || unknownMuseWrite()) resolve(transportFailure('The formal rehearsal response was invalid.'));
           else resolve(failure('COMMAND_FAILED', 'The formal rehearsal response was invalid.'));
         }
       });

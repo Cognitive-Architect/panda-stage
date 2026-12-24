@@ -4066,3 +4066,82 @@ it.each(['rerank', 'capacity'])('preserves paid screening through exact archival
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('archives an occurrence-key acceptance that settles after its CLI connection closes, without replay', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-occurrence-accept-'));
+  const root = path.join(dir, 'episode.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '出场返工' });
+  const fixture = buildProject();
+  const sequenceId = randomUUID(), occurrenceId = randomUUID();
+  const property = 'transform.offsetX' as const;
+  const project = ProjectSchema.parse({
+    ...fixture, id: created.project.id,
+    assets: fixture.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath })),
+    shots: fixture.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer => layer.id !== IDS.layerAsset ? layer : {
+      ...layer, shotMotion: { tracks: [{ target: { kind: 'layer', layerId: layer.id }, property,
+        keys: [0, 500, 1000, 1500].map(timeMs => ({ timeMs, value: 30, interpolationToNext: 'linear' })) }] },
+    }) })),
+    activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '出场', occurrences: [
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
+      { id: occurrenceId, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 2000 },
+    ] }],
+  });
+  const plate = await readFile('tests/fixtures/assets/熊猫 图片.png');
+  for (const asset of project.assets) await writeFile(path.join(root, asset.relativePath), plate);
+  await projects.save(root, project);
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  let finishAccept: (() => void) | undefined;
+  let dispatches = 0;
+  const wire = await openWire(dir, request => {
+    if (request.command.name === 'rehearsal' && request.command.action.kind === 'occurrence-key-accept') {
+      dispatches++;
+      return new Promise(resolve => { finishAccept = () => resolve(executeDesktopAutomation(request, () => true)); });
+    }
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false,
+      navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  });
+  const { port, credential } = JSON.parse(await readFile(wire.file, 'utf8'));
+  const session = { projectId: project.id, sessionId: wire.sessionId, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action: {
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, ...action,
+  } });
+  const socket = createConnection({ host: '127.0.0.1', port });
+  try {
+    const proposed = await send({ kind: 'occurrence-key-start', input: {
+      projectId: project.id, sequenceId, occurrenceId, shotId: IDS.shot, layerId: IDS.layerAsset,
+      property, keyTimeMs: 1000, startMs: 500, endMs: 1501, value: 50,
+    } });
+    expect(proposed).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
+    const setId = proposed.data.setId;
+    const reviewed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true } });
+    const candidateTakeId = reviewed.data.candidateTakeId;
+    socket.write(JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, command: {
+      name: 'rehearsal', session, action: { kind: 'occurrence-key-accept', setId, candidateTakeId, confirm: true,
+        expectedRevision: editorProjectStore.getSnapshot()!.revision },
+    } }) + '\n');
+    await vi.waitFor(() => expect(finishAccept).toBeDefined());
+    const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    socket.destroy();
+    await closed;
+    // Let Main process the peer close before the dispatched write settles.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    finishAccept!();
+    await vi.waitFor(async () => expect(await send({ kind: 'list-drafts', offset: 0, limit: 24 }))
+      .toMatchObject({ ok: true, data: { summaries: expect.arrayContaining([expect.objectContaining({
+        id: setId, occurrenceKeyArchive: expect.objectContaining({ decision: 'accepted', takeId: candidateTakeId, input: expect.any(Object) }),
+      })]) } }));
+    expect(dispatches).toBe(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(await send({ kind: 'occurrence-key-review', setId }))
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId } });
+    expect(dispatches).toBe(1);
+  } finally {
+    socket.destroy(); wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true });
+  }
+});

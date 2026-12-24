@@ -1,3 +1,8 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRehearsalDraftStore } from '../../src/main/ipc/desktop-automation-rehearsal-drafts';
+import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { describe, expect, it } from 'vitest';
 import { shotTakeOverrides } from '../../src/domain/services/RehearsalChanges';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -362,7 +367,7 @@ it.each([true, false])('uses the actual pause source when base timing is explici
   expect(plan.sources.voice.takeId).toBe(f.takeCId);
 });
 
-it('rebuilds an old permitted second appearance key on the latest take, preserving independent hand edits', () => {
+it('rebuilds an old permitted second appearance key on the latest take, preserving independent hand edits', async () => {
   const f = buildShot9ThreeTakesFixture();
   const sequenceId = crypto.randomUUID(), first = crypto.randomUUID(), middle = crypto.randomUUID(), last = crypto.randomUUID();
   const property = 'transform.offsetX' as const;
@@ -417,6 +422,72 @@ it('rebuilds an old permitted second appearance key on the latest take, preservi
   }) });
   expect(planOccurrenceKeyRework(scoped, sameKey, request)).toMatchObject({ status: 'conflict' });
   expect(planOccurrenceKeyRework(scoped, edited, { ...request, startMs: 600 })).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 750, endMs: 775 }] })).toMatchObject({ status: 'conflict' });
+  expect(planOccurrenceKeyRework(scoped, edited, { ...request, protectedRanges: [{ startMs: 1100, endMs: 1200 }] })).toMatchObject({ status: 'ready' });
+  const folder = await mkdtemp(join(tmpdir(), 'panda-occurrence-rework-'));
+  editorProjectStore.open(folder, scoped);
+  try {
+    let session = { sessionId: crypto.randomUUID(), projectId: scoped.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const run = (action: object, rehearsalDraft?: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      rehearsalDraft, sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), (project, actualShotId, range, geometry) => {
+      expect(actualShotId).toBe(shotId);
+      expect(range).toBe('project');
+      expect(geometry?.startTimeMs).toBe(3708);
+      // Read-only preview uses actual selected occurrence with hand editing preserved.
+      expect(editorialClock(project).spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
+      return true;
+    });
+    const currentRevision = () => editorProjectStore.getSnapshot()!.revision;
+    const started = run({ kind: 'occurrence-key-start', input: request, expectedRevision: currentRevision() });
+    if (!started.ok) throw Error(started.message);
+    expect(started.data.status).toBe('occurrence-key-proposed');
+    const setId = started.data.setId;
+    expect(run({ kind: 'occurrence-key-find', expectedRevision: currentRevision(), sequenceId, occurrenceId: last }))
+      .toMatchObject({ ok: true, data: { rows: [{ setId, scope: request }] } });
+    expect(run({ kind: 'occurrence-key-find', expectedRevision: currentRevision(), sequenceId, occurrenceId: first }))
+      .toMatchObject({ ok: true, data: { rows: [] } });
+    // Explicit hand change through the same history owner before proposal review.
+    editorProjectStore.editProject(() => edited, '导演手调');
+    const liveBefore = editorProjectStore.getSnapshot()!.project;
+    const reviewed = run({ kind: 'occurrence-key-review', setId, preview: 'candidate', expectedRevision: currentRevision() });
+    if (!reviewed.ok) throw Error(reviewed.message);
+    expect(reviewed.data).toMatchObject({ status: 'occurrence-key-reviewed', previewed: true });
+    expect(editorProjectStore.getSnapshot()!.project).toBe(liveBefore);
+    const confirmed = run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId,
+      confirm: true, expectedRevision: currentRevision() });
+    expect(confirmed).toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: reviewed.data.candidateTakeId } });
+    const adopted = editorProjectStore.getSnapshot()!.project;
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(adopted)));
+    expect(editorialClock(reopened).spans[0]!.shot).toEqual(liveBefore.shots[0]);
+    expect(editorialClock(reopened).spans[2]!.shot.timelineEvents).toEqual(edited.shots[0]!.timelineEvents);
+    expect(editorialClock(reopened).spans[2]!.shot.layers.find(layer => layer.id === IDS.layerAsset)?.shotMotion?.tracks[0]?.keys[2]?.value).toBe(460);
+    expect(run({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId,
+      confirm: true, expectedRevision: currentRevision() })).toMatchObject(confirmed);
+    expect(editorProjectStore.getSnapshot()!.project).toBe(adopted);
+    expect(run({ kind: 'occurrence-key-accept', setId, candidateTakeId: crypto.randomUUID(),
+      confirm: true, expectedRevision: currentRevision() })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    if (!confirmed.ok) throw Error(confirmed.message);
+    const automatic = RehearsalDraftSchema.parse(confirmed.data.retainedDraft);
+    expect(automatic).toMatchObject({ id: setId, occurrenceKeyArchive: { decision: 'accepted', takeId: reviewed.data.candidateTakeId } });
+    const retained = run({ kind: 'retain', setId, candidateId: setId, expectedRevision: currentRevision() });
+    if (!retained.ok) throw Error(retained.message);
+    const draft = RehearsalDraftSchema.parse(retained.data.retainedDraft);
+    expect(draft.occurrenceKeyArchive).toMatchObject({ decision: 'accepted', takeId: reviewed.data.candidateTakeId,
+      input: request });
+    expect(await createRehearsalDraftStore(folder).retain(scoped.id, folder, draft)).toBe('stored');
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(liveBefore);
+    expect(run({ kind: 'release', setId })).toMatchObject({ ok: true });
+    editorProjectStore.clear(); editorProjectStore.open(folder, reopened);
+    session = { ...session, sessionId: crypto.randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()! };
+    const reloaded = await createRehearsalDraftStore(folder).resume(scoped.id, folder, draft.id);
+    const archive = run({ kind: 'resume', draftId: draft.id, expectedRevision: currentRevision() }, reloaded);
+    expect(archive).toMatchObject({ ok: true, data: { status: 'occurrence-key-archive', archive: draft.occurrenceKeyArchive } });
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(reopened);
+  } finally { editorProjectStore.clear(); await rm(folder, { recursive: true, force: true }); }
+
   const dependencies = (change: (layers: typeof scoped.shots[number]['layers']) => typeof scoped.shots[number]['layers']) =>
     ProjectSchema.parse({ ...scoped, shots: scoped.shots.map(shot => shot.id === shotId ? { ...shot, layers: change(shot.layers) } : shot) });
   const onTarget = (change: Partial<typeof scoped.shots[number]['layers'][number]>) =>

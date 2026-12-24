@@ -1,3 +1,4 @@
+import { OccurrenceKeyReworkInputSchema } from '../domain/models/occurrenceKeyRework';
 import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
@@ -307,6 +308,10 @@ export const RehearsalDraftSchema = z.strictObject({
   retainedForConfirmation: z.literal(true).optional(),
   assemblyHandRepair: AssemblyHandRepairOperationGuardSchema.optional(),
   historicalConflict: z.literal(true).optional(),
+  occurrenceKeyArchive: z.strictObject({ input: OccurrenceKeyReworkInputSchema,
+    baselineRevision: TimeMsSchema, decision: z.enum(['proposed', 'conflict', 'accepted']),
+    conflict: z.string().max(500).optional(), takeId: z.uuid().optional(), acceptedRevision: TimeMsSchema.optional(),
+  }).optional(),
   adoptionGate: RehearsalAdoptionGateSchema.optional(),
   liveComicCue: z.literal(true).optional(),
   comicChoiceHistory: ComicChoiceHistorySchema.optional(),
@@ -391,6 +396,13 @@ export const RehearsalDraftSchema = z.strictObject({
 ).refine(draft => !draft.baselineShots ||
   (new Set(draft.baselineShots.map(shot => shot.id)).size === draft.shotIds.length &&
     draft.baselineShots.every(shot => draft.shotIds.includes(shot.id))), 'Retained baseline Shots must match the declared scope.'
+).refine(draft => !draft.occurrenceKeyArchive || draft.historicalConflict === true &&
+  draft.shotIds.length === 1 && draft.shotIds[0] === draft.occurrenceKeyArchive.input.shotId &&
+  draft.projectId === draft.occurrenceKeyArchive.input.projectId &&
+  !draft.allowSharedScenes && !draft.allowSharedDefinitions &&
+  (draft.occurrenceKeyArchive.decision === 'accepted' ? Boolean(draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision !== undefined)
+    : !draft.occurrenceKeyArchive.takeId && draft.occurrenceKeyArchive.acceptedRevision === undefined),
+  'Occurrence archives describe facts, never authorize source changes.'
 ).refine(draft => !draft.historicalConflict || Boolean(draft.baselineShots), 'A read-only conflict draft must retain its original Shots.'
 ).refine(draft => !draft.imageLayerSources?.some(source =>
   !draft.shotIds.includes(source.shotId) || ![...draft.images ?? [], ...draft.videos ?? []].some(image => image.id === source.assetId)),
@@ -663,6 +675,12 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('artwork-return-impact'), expectedRevision: TimeMsSchema, input: ShotArtworkReturnInputSchema }),
+    z.strictObject({ kind: z.literal('occurrence-key-find'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid() }),
+    z.strictObject({ kind: z.literal('occurrence-key-start'), expectedRevision: TimeMsSchema, input: OccurrenceKeyReworkInputSchema }),
+    z.strictObject({ kind: z.literal('occurrence-key-review'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      preview: z.enum(['original', 'candidate']).optional() }),
+    z.strictObject({ kind: z.literal('occurrence-key-accept'), expectedRevision: TimeMsSchema, setId: z.uuid(),
+      candidateTakeId: z.uuid(), confirm: z.literal(true) }),
     z.strictObject({ kind: z.literal('ensemble-rhythm-start'), expectedRevision: TimeMsSchema, shotId: z.uuid(),
       selection: EnsembleRhythmSelectionSchema, anchorCueId: z.uuid(), movingCueId: z.uuid(), actorEventId: z.uuid(),
       cameraFraming: z.strictObject({ layerId: z.uuid(), keyTimeMs: TimeMsSchema }).optional(),
