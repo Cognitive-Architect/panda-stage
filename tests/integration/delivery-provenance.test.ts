@@ -414,14 +414,13 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
     ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
   const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
   const oldId = randomUUID(), newId = randomUUID(), audioId = randomUUID();
-  const wav = path.join(folder, 'audio.wav');
+  const wav = path.join(folder, 'audio.wav'), audioMaster = path.join(folder, 'same-audio.m4a'), otherAudio = path.join(folder, 'other-audio.m4a');
   const start = (({ candidate }: FrozenExportInput) => ({
     jobId: randomUUID(), completion: (async () => {
       const outputPath = candidate.outputIntent.targetPath;
       await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=2',
-        '-i', wav, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
-        '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
-        ...(outputPath.endsWith('changed-audio.mp4') ? ['-af', 'volume=0.5'] : []), '-t', '2', outputPath]);
+        '-i', outputPath.endsWith('changed-audio.mp4') ? otherAudio : audioMaster, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
+        '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-t', '2', outputPath]);
       return { outputPath, probe: await adapter.probeVideo(outputPath) };
     })(),
   })) as ExportService['startFormalExport'];
@@ -435,6 +434,11 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
     const diagnostic = pcmWav();
     for (let i = 44; i < diagnostic.length; i += 2) diagnostic.writeInt16LE((i * 271 % 2048) - 1024, i);
     await writeFile(wav, diagnostic);
+    // Reuse identical encoded audio in the two picture variants; this tests
+    // decoded sample equality, not AAC encoder scheduling reproducibility.
+    for (const [file, filters] of [[audioMaster, []], [otherAudio, ['-af', 'volume=0.5']]] as const) {
+      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, ...filters, '-c:a', 'aac', '-t', '2', file]);
+    }
     const service = new ProjectService();
     const created = await service.create(root, { name: '局部复查' });
     const seed = new ShotService().create(created.project, { name: '重复镜头', durationMs: 1000 });
@@ -457,6 +461,14 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
       await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
         { timeout: 10_000, interval: 25 });
     }
+    const oldPath = path.join(folder, 'old.mp4'), newPath = path.join(folder, 'new.mp4');
+    const oldMedia = deliveryMedia(await adapter.probeVideo(oldPath))!;
+    const newMedia = deliveryMedia(await adapter.probeVideo(newPath))!;
+    expect(newMedia).toEqual(oldMedia);
+    const oldProof = await adapter.readDeliveryReviewMedia(oldPath, oldMedia);
+    const newProof = await adapter.readDeliveryReviewMedia(newPath, newMedia);
+    expect(newProof.sound).toBe(oldProof.sound);
+    expect(newProof.frames.flatMap((hash, frame) => hash === oldProof.frames[frame] ? [] : [frame])).toEqual([10]);
     const declarations = [first, repeat].map((occurrenceId, i) => ({
       occurrenceId, startFrame: i * 24, endFrame: (i + 1) * 24, note: '人工声明', disposition: 'unresolved' as const,
       pictureViewed: true, soundListened: true, subtitlesChecked: true, cutsChecked: true,

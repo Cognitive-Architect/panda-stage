@@ -555,6 +555,7 @@ export class ExportQueue {
           sourceArchive.projectId === previous.projectId && sourceArchive.revision === previous.revision &&
           sourceArchive.capturedAt === previous.capturedAt) {
         result.reviewInheritance.status = 'not-equivalent';
+        result.reviewInheritance.reason = 'scope-or-media-not-equivalent';
         // Only compare full file bytes on explicit inheritance, and only after
         // exact frozen scope, probe and file-size checks. No export hot-path hash.
         if (equivalentDeliveryScope(sourceArchive, archive) && JSON.stringify(previous.media) === JSON.stringify(item.media) &&
@@ -595,7 +596,10 @@ export class ExportQueue {
                 }
               }
             }
-          } catch { /* Unknown proof: preserve existing review without inheriting it. */ }
+          } catch {
+            // Unknown proof: preserve existing review without inheriting it.
+            result.reviewInheritance.reason = 'decoded-proof-unavailable';
+          }
         }
       }
     }
