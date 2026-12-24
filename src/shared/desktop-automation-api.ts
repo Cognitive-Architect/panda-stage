@@ -1614,6 +1614,27 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('motion-preset.save'), ...GuardedScene, layerId: z.uuid(), title: NameSchema,
     startMs: TimeMsSchema, endMs: TimeMsSchema, replaceId: z.uuid().optional() }),
+  z.strictObject({ name: z.literal('motion.borrow.plan'), ...GuardedScene,
+    sourceLayerId: z.uuid(),
+    targets: z.array(z.strictObject({
+      layerId: z.uuid(),
+      directionX: z.union([z.literal(1), z.literal(-1)]).optional(),
+      heightScale: z.number().positive().finite().optional(),
+      delayFrames: z.number().int().nonnegative().optional(),
+    })).min(1).max(64),
+    sourceRangeMs: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema })
+      .refine(r => r.endMs >= r.startMs, '源区间终点不能早于起点。').optional(),
+    previewInEditor: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('motion.borrow.apply'), ...GuardedScene,
+    sourceLayerId: z.uuid(),
+    targets: z.array(z.strictObject({
+      layerId: z.uuid(),
+      directionX: z.union([z.literal(1), z.literal(-1)]).optional(),
+      heightScale: z.number().positive().finite().optional(),
+      delayFrames: z.number().int().nonnegative().optional(),
+    })).min(1).max(64),
+    sourceRangeMs: z.strictObject({ startMs: TimeMsSchema, endMs: TimeMsSchema })
+      .refine(r => r.endMs >= r.startMs, '源区间终点不能早于起点。').optional() }),
   z.strictObject({ name: z.literal('motion-preset.plan'), ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema, presetId: z.uuid() }),
   z.strictObject({ name: z.literal('motion-preset.apply'), ...GuardedScene, layerId: z.uuid(), timeMs: TimeMsSchema, presetId: z.uuid() }),
   z.strictObject({ name: z.literal('motion-preset.rename'), ...Scene, expectedRevision: TimeMsSchema, presetId: z.uuid(), title: NameSchema }),
