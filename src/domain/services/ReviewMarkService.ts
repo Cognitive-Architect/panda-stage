@@ -6,7 +6,8 @@ import { prepareShotCamera, resolveLayerCameraTransform } from '../shot-camera';
 import { multiplyAffineMatrices, projectAffinePoint } from '../../shared/affine-matrix';
 import { resolveVisualWorldMatrix } from '../layout/layerAlignDistribute';
 import { resolveLayerVisualParts, transformPointByVisualPart } from '../selectors/visualParts';
-import { editorialView } from '../selectors/editorialClock';
+import { editorialClock, editorialView } from '../selectors/editorialClock';
+import { sequenceSubtitleCaptions } from './EditorialPresentationService';
 import { mapProjectTime } from '../selectors/projectTime';
 import { exportFrameTimeMs } from '../timeline/frame-grid';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
@@ -123,6 +124,8 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark,
     !occurrences[index + 1]?.transitionIn && !shot.layers.some(layer => layer.source.kind !== 'asset' ||
       layer.maskTargets !== undefined || layer.pinWarp || layer.particleEmitter || layer.effectStack?.length ||
       layer.visualEffects || layer.adjustment || layer.parentLayerId || layer.parentKeys?.length);
+  const view = retainedPicture && editorialView(project, occurrence.sequenceId);
+  const span = view && editorialClock(view).spans.find(row => row.occurrence?.id === occurrence.occurrenceId);
   const cameraAt = prepareShotCamera(project, shot, 'static');
   const alternativeCameraAt = prepareShotCamera(project, shot, 'speaker-focus');
   return { evidence: 'author-intent-registration' as const, scope, authoring, pixelEvidence: 'unknown' as const,
@@ -134,6 +137,23 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark,
       // Only a retained native proof opts into the narrower dependency. Old
       // author-only registrations keep their original comparison semantics.
       if (retainedPicture) {
+        // The rigid contour proof excludes dialogue, timeline events and
+        // sequence captions. Geometry alone cannot certify these draw paths.
+        // Check the source frame and the exact occurrence's output clock;
+        // discrete/held events can keep affecting the picture after endMs.
+        if (!view || !span) return { frame, digest: null };
+        const outputTimeMs = retainedPicture.sourceTimeMs === timeMs ? retainedPicture.timeMs
+          : span.startMs + timeMs - span.sourceInMs;
+        const active = (range: { startMs: number; endMs: number }) => range.startMs <= timeMs && timeMs < range.endMs;
+        if (shot.dialogues.some(line => active(line) || (line.subtitleWindow && active(line.subtitleWindow))) ||
+          shot.timelineEvents.some(event => event.type !== 'shake' && event.startMs <= timeMs) ||
+          sequenceSubtitleCaptions(view, outputTimeMs)?.length) return { frame, digest: null };
+        const shakes = shot.timelineEvents.filter((event): event is Extract<Shot['timelineEvents'][number], { type: 'shake' }> =>
+          event.type === 'shake' && event.startMs <= timeMs && timeMs <= event.endMs);
+        // Only rigid translation without other motion or camera dependencies
+        // admits a spatial shake exclusion. Otherwise retain unknown.
+        if (shakes.length && (shot.dialogues.length || shot.layers.some(row => row.proceduralMotion || row.shotMotion) ||
+          shakes.some(event => !layers.some(layer => layer.id === event.layerId)))) return { frame, digest: null };
         const { region, subjectLayerId, occluderLayerId } = retainedPicture;
         layers = layers.filter(layer => {
           if ([subjectLayerId, occluderLayerId].includes(layer.id)) return true;
@@ -145,21 +165,31 @@ function occlusionRegistration(project: Project, source: Shot, mark: ReviewMark,
             if (part.flaGraphic || part.imageTransform || part.bitmapSkin || part.vectorSkin || part.nestedGroup ||
               part.particleBatch || part.compositionClips?.length) return true;
             const rect = part.localRect;
+            const localShakes = shakes.filter(event => event.layerId === layer.id);
+            // Shake is additive, bounded by the sum of amplitudes. Measured
+            // around the already shaken sample, twice that bound includes
+            // every phase even when multiple shakes overlap.
+            const dx = 2 * localShakes.reduce((sum, event) => sum + event.amplitudeX, 0);
+            const dy = 2 * localShakes.reduce((sum, event) => sum + event.amplitudeY, 0);
             // Two-pixel support margin; no claim for near-edge interpolation.
             return [cameraAt(timeMs), alternativeCameraAt(timeMs)].some(camera => {
               const view = resolveLayerCameraTransform(layer, camera, project.width, project.height);
               if (!view) return true;
-              const matrix = multiplyAffineMatrices(konvaTransformToMatrix(view), resolveVisualWorldMatrix(layer, visual));
+              const cameraMatrix = konvaTransformToMatrix(view);
+              const matrix = multiplyAffineMatrices(cameraMatrix, resolveVisualWorldMatrix(layer, visual));
+              const marginX = 2 + Math.abs(cameraMatrix.a) * dx + Math.abs(cameraMatrix.c) * dy;
+              const marginY = 2 + Math.abs(cameraMatrix.b) * dx + Math.abs(cameraMatrix.d) * dy;
               const corners = [{ x: rect.x, y: rect.y }, { x: rect.x + rect.width, y: rect.y },
                 { x: rect.x, y: rect.y + rect.height }, { x: rect.x + rect.width, y: rect.y + rect.height }]
                 .map(point => projectAffinePoint(matrix, transformPointByVisualPart(point, part)));
-              return !(Math.max(...corners.map(point => point.x)) + 2 < region.x ||
-                Math.min(...corners.map(point => point.x)) - 2 > region.x + region.width ||
-                Math.max(...corners.map(point => point.y)) + 2 < region.y ||
-                Math.min(...corners.map(point => point.y)) - 2 > region.y + region.height);
+              return !(Math.max(...corners.map(point => point.x)) + marginX < region.x ||
+                Math.min(...corners.map(point => point.x)) - marginX > region.x + region.width ||
+                Math.max(...corners.map(point => point.y)) + marginY < region.y ||
+                Math.min(...corners.map(point => point.y)) - marginY > region.y + region.height);
             });
           } catch { return true; }
         });
+        if (shakes.some(event => layers.some(layer => layer.id === event.layerId))) return { frame, digest: null };
       }
       const media = layers.map(layer => project.assets.find(asset => asset.id === layer.assetId));
       if (media.some(asset => asset?.kind !== 'image' || !asset.sha256 || asset.flaGraphicFrame ||

@@ -150,6 +150,29 @@ it('associates retained output ROI with exact current source appearance; keeps u
   const move = (project: typeof saved, layerId: string, x: number) => ProjectSchema.parse({ ...project, shots: project.shots.map(shot =>
     ({ ...shot, layers: shot.layers.map(layer => layer.id === layerId ? { ...layer, x } : layer) })) });
   expect(read(move(saved, extraLayer, 1200))).toEqual(read(saved));
+  const caption = { id: crypto.randomUUID(), text: '遮挡眼睛', startMs: 1125, endMs: 1167, anchorY: 0.1 };
+  const withSubtitle = (startMs: number, endMs: number) => ProjectSchema.parse({ ...saved,
+    editorialSequences: saved.editorialSequences!.map(sequence => ({ ...sequence,
+      subtitleCues: [{ ...caption, startMs, endMs }] })) });
+  const unverified = [{ frame: 3, pixelEvidence: 'unknown', status: 'unknown', historicalPicture: picture }];
+  expect(read(withSubtitle(1125, 1167))).toEqual(unverified);
+  expect(read(withSubtitle(125, 167))).toEqual(read(saved)); // another appearance of the same shot
+  expect(read(withSubtitle(1167, 1208))).toEqual(read(saved));
+  const line = { id: crypto.randomUUID(), text: '遮挡眼睛', speakerType: 'narrator',
+    subtitleStyleId: IDS.subtitle, subtitleAnchorY: 0.1, startMs: 125, endMs: 167 };
+  const withDialogue = (startMs: number, endMs: number) => ProjectSchema.parse({ ...saved,
+    shots: saved.shots.map(shot => ({ ...shot, dialogues: [{ ...line, startMs, endMs }] })) });
+  expect(read(withDialogue(125, 167))).toEqual(unverified);
+  expect(read(withDialogue(167, 208))).toEqual(read(saved));
+  const withShake = (startMs: number, endMs: number, layerId: string = IDS.layerAsset, amplitude = 4) => ProjectSchema.parse({ ...saved,
+    shots: saved.shots.map(shot => ({ ...shot, timelineEvents: [{ id: crypto.randomUUID(), layerId,
+      type: 'shake', startMs, endMs, amplitudeX: amplitude, amplitudeY: amplitude, frequencyHz: 1 }] })) });
+  expect(read(withShake(125, 167))).toEqual(unverified);
+  expect(read(withShake(167, 208))).toEqual(read(saved));
+  expect(read(withShake(125, 167, extraLayer))).toEqual(read(saved));
+  expect(read(withShake(125, 167, extraLayer, 1000))).toEqual(unverified);
+  expect(withSubtitle(1125, 1167).shots[0]!.reviewMarks![0]!.intentionalOcclusion).toEqual(mark.intentionalOcclusion);
+
   const overlapping = ProjectSchema.parse({ ...saved, shots: saved.shots.map(shot => ({ ...shot,
     layers: shot.layers.map(layer => layer.id === extraLayer ? { ...layer, x: 102, y: 102 } : layer) })) });
   expect(read(overlapping)?.[0]?.status).toBe('needs-review');
