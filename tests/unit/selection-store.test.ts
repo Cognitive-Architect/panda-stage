@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { LayerMotionService, ProjectSchema, migrateProject, ShotService, upsertCharacterActionEvent } from '../../src/domain';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerSelectionStore } from '../../src/renderer/stores/selectionStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
@@ -9,6 +10,28 @@ import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProje
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
 describe('LayerSelectionStore project boundary', () => {
+  it('does not carry an exact group or time selection into another take even when content IDs match', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const base = new LayerMotionService().applyTransform(buildProject(), {
+      shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 1000, autoKey: true,
+    }, { x: 100 });
+    try {
+      editor.open('D:/take-group', editShotTake(base, IDS.shot, { kind: 'fork', name: '第二次' }));
+      selection.select(IDS.layerChar);
+      selection.toggleLayerSelection(IDS.layerAsset);
+      selection.selectRootKeys([1000]);
+      expect(selection.getSelectedLayerIds()).toEqual([IDS.layerChar, IDS.layerAsset]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([1000]);
+      const current = editor.getSnapshot()!.project;
+      const other = current.shotTakes![0]!.takes.find(take => take.id !== current.shotTakes![0]!.activeId)!;
+      editor.updateProject(editShotTake(current, IDS.shot, { kind: 'switch', takeId: other.id }));
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([]);
+    } finally { selection.dispose(); shots.dispose(); }
+  });
+
   it('owns precise root-key selection as session state and reconciles deletion/layer/reopen boundaries', () => {
     const editor = new EditorProjectStore();
     const shots = new ShotStore(editor, new ShotService());

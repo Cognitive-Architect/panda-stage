@@ -5,6 +5,8 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { IDS, buildProject } from './domain/testProject';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
@@ -353,6 +355,90 @@ it('explicitly selects a different Shot’s protected background without changin
   expect(selectionStore.getSelectedLayerId()).toBeNull();
   expect(editorProjectStore.getSnapshot()).toBe(before);
   expect(editorProjectStore.history.getSnapshot()).toBe(history);
+});
+
+it('navigates only the exact visible group in the active occurrence/take, without creating history', () => {
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  const first = shot.layers.find(row => row.id === IDS.layerAsset)!;
+  first.name = '孢子';
+  const second = { ...structuredClone(first), id: '12900000-0000-4000-8000-000000000071', zIndex: 91 };
+  const third = { ...structuredClone(first), id: '12900000-0000-4000-8000-000000000072', zIndex: 92, visible: false };
+  shot.layers.push(second, third);
+  const withTake = editShotTake(project, shot.id, { kind: 'fork', name: '第二次' });
+  const takeId = withTake.shotTakes![0]!.activeId;
+  const otherTake = withTake.shotTakes![0]!.takes.find(take => take.id !== takeId)!.id;
+  const sequenceId = '12900000-0000-4000-8000-000000000073';
+  const occurrenceId = '12900000-0000-4000-8000-000000000074';
+  const otherOccurrenceId = '12900000-0000-4000-8000-000000000075';
+  const occurrence = { id: occurrenceId, shotId: shot.id, takeId, sourceInMs: 0, sourceOutMs: 1000 };
+  const priorOccurrence = { ...occurrence, id: otherOccurrenceId, takeId: otherTake };
+  const scoped = ProjectSchema.parse({ ...withTake, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '两次', occurrences: [priorOccurrence, occurrence] }] });
+  editorProjectStore.open('C:/tmp/group-navigation.pandastage', scoped);
+  shotStore.select(shot.id);
+  const sessionResponse = command({ name: 'state' });
+  if (!sessionResponse.ok) throw Error(sessionResponse.message);
+  const session = sessionResponse.data.session;
+  const request = { name: 'navigate', session, shotId: shot.id, layerIds: [first.id, second.id],
+    takeId, sequenceId, occurrenceId, timeMs: 500, focusTracks: 'selected' };
+  const before = editorProjectStore.getSnapshot();
+  const history = editorProjectStore.history.getSnapshot();
+  try {
+    selectionStore.select(IDS.layerChar);
+    timelineUiStore.seek(250, shot.durationMs);
+    expect(command({ ...request, layerIds: [first.id, third.id] })).toMatchObject({ ok: false });
+    expect(command({ ...request, occurrenceId: otherOccurrenceId })).toMatchObject({ ok: false });
+    expect(command({ ...request, takeId: otherTake })).toMatchObject({ ok: false });
+    expect(command({ ...request, timeMs: 1000 })).toMatchObject({ ok: false });
+    expect(() => command({ ...request, layerIds: [first.id, first.id] })).toThrow();
+    expect(selectionStore.getSelectedLayerIds()).toEqual([IDS.layerChar]);
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(250);
+    expect(command(request)).toMatchObject({ ok: true, data: { changed: false, layerIds: [first.id, second.id],
+      takeId, occurrenceId, focusTracks: 'selected', timeMs: 500 } });
+    expect(command({ name: 'state' })).toMatchObject({ ok: true, data: { selection: { layerIds: [first.id, second.id], takeId, sequenceId, occurrenceId } } });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([first.id, second.id]);
+    expect(timelineUiStore.getSnapshot()).toMatchObject({ trackFilter: 'selected', currentTimeMs: 500 });
+    expect(command({ ...request, focusTracks: 'all' })).toMatchObject({ ok: true, data: { layerIds: [first.id, second.id] } });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toBe(history);
+    expect(timelineUiStore.getSnapshot().trackFilter).toBe('all');
+
+    expect(command(request)).toMatchObject({ ok: true });
+    timelineUiStore.setFocusedTrackLayerId(first.id);
+    const replacementId = '12900000-0000-4000-8000-000000000076';
+    const replacement = { ...occurrence, id: replacementId };
+    editorProjectStore.updateProject(ProjectSchema.parse({ ...scoped, editorialSequences: [{
+      id: sequenceId, name: '换为新出场', occurrences: [priorOccurrence, replacement],
+    }] }));
+    // Same Shot, same Take, same layer IDs; the previous occurrence is gone.
+    expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+    expect(timelineUiStore.getSnapshot()).toMatchObject({ focusedTrackLayerId: null, currentTimeMs: 500, trackFilter: 'all' });
+    expect(command(request)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    const gap = { ...occurrence, exchange: { gap: true } };
+    editorProjectStore.updateProject(ProjectSchema.parse({ ...scoped, editorialSequences: [{
+      id: sequenceId, name: '新出场与空段', occurrences: [gap, replacement],
+    }] }));
+    expect(command(request)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(command({ ...request, occurrenceId: replacementId })).toMatchObject({ ok: true, data: { occurrenceId: replacementId } });
+    const nextSequenceId = '12900000-0000-4000-8000-000000000077';
+    editorProjectStore.updateProject(ProjectSchema.parse({ ...scoped, activeEditorialSequenceId: nextSequenceId, editorialSequences: [{
+      id: nextSequenceId, name: '另一序列', occurrences: [replacement],
+    }] }));
+    expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+    expect(timelineUiStore.getSnapshot().trackFilter).toBe('all');
+    expect(command({ ...request, occurrenceId: replacementId })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+
+    // Another identical active-take occurrence cannot be represented separately in the current canvas.
+    const ambiguous = ProjectSchema.parse({ ...scoped, editorialSequences: [{
+      id: sequenceId, name: '重复', occurrences: [{ ...occurrence, id: otherOccurrenceId }, occurrence],
+    }] });
+    editorProjectStore.open('C:/tmp/group-ambiguous.pandastage', ambiguous);
+    const reopened = command({ name: 'state' });
+    if (!reopened.ok) throw Error(reopened.message);
+    expect(command({ ...request, session: reopened.data.session })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+  } finally { timelineUiStore.setTrackFilter('all'); }
 });
 
 it('guards v1 editing envelopes against a GUI revision change and preserves unguarded v1 and sequence behavior', () => {

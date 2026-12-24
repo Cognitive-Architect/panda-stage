@@ -244,6 +244,21 @@ export function listShotOccurrences(project: Project, shotId: string): StagePick
   }
 }
 
+/**
+ * Scope represented by the ordinary editing canvas. Multiple appearances
+ * sharing its active Take remain ambiguous, not independently editable.
+ * The key changes when the active sequence, Take or represented source ranges
+ * change; unrelated clips or their output order do not invalidate selection.
+ */
+export function stagePickEditingScope(project: Project, shotId: string) {
+  const takeId = stagePickTakeId(project, shotId) ?? null;
+  const occurrences = listShotOccurrences(project, shotId).filter(row => (row.takeId ?? null) === takeId);
+  const sequenceId = project.activeEditorialSequenceId ?? null;
+  const key = JSON.stringify([sequenceId, takeId, occurrences.map(row =>
+    [row.occurrenceId, row.sourceInMs, row.sourceOutMs, row.rate, row.reverse]).sort()]);
+  return { takeId, sequenceId, occurrences, key };
+}
+
 /** Return the single unambiguous active occurrence of `shotId`, or undefined when none or multiple exist. */
 export function uniqueActiveOccurrence(project: Project, shotId: string): StagePickOccurrence | undefined {
   const matches = listShotOccurrences(project, shotId);

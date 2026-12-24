@@ -11,6 +11,7 @@ import {
   resolveCharacterBoneTree,
   resolveCharacterArmChains,
   resolveSemanticLayerIdsInShot,
+  stagePickEditingScope,
   sameAnimationTarget,
   type AnimationProperty,
   type AnimationTargetRef,
@@ -160,6 +161,7 @@ interface SelectionContext {
   projectId: string;
   projectRoot: string;
   shotId: string;
+  editingScope: string;
 }
 
 export interface CharacterInstanceEditScope {
@@ -517,7 +519,7 @@ export class LayerSelectionStore {
       const shotId = currentShot.getCurrentShotId();
       if (change.instanceChanged || change.shotListChanged ||
           (shotId !== null && change.changedShotIds.includes(shotId)) ||
-          change.changedFields.some(field => field === 'characters' || field === 'animations' || field === 'assets')) {
+          change.changedFields.some(field => field === 'characters' || field === 'animations' || field === 'assets' || field === 'shotTakes' || field === 'editorialSequences' || field === 'activeEditorialSequenceId')) {
         this.reconcileSelection();
       }
     });
@@ -1062,6 +1064,7 @@ export class LayerSelectionStore {
       projectId: snapshot.project.id,
       projectRoot: snapshot.projectRoot,
       shotId: shot.id,
+      editingScope: stagePickEditingScope(snapshot.project, shot.id).key,
       shot,
     };
   }
@@ -1072,7 +1075,8 @@ export class LayerSelectionStore {
       if (
         !context ||
         context.projectInstanceId !== this.timeSelectionContext?.projectInstanceId ||
-        context.shotId !== this.timeSelectionContext?.shotId
+        context.shotId !== this.timeSelectionContext?.shotId ||
+        context.editingScope !== this.timeSelectionContext?.editingScope
       ) {
         this.clearTimeSelection();
       } else {
@@ -1093,7 +1097,7 @@ export class LayerSelectionStore {
     if (this.selectedLayerIds.length === 0 && !this.selectedLayerId && !this.selectionAnchorLayerId) {
       return;
     }
-    // Switching project, switching shot, or reopening the same path (new projectInstanceId)
+    // Switching project, shot, active Take/occurrence scope, or reopening the same path (new projectInstanceId)
     // clears all stale selection, range anchor, and sub-selection session state.
     if (
       !context ||
@@ -1101,7 +1105,8 @@ export class LayerSelectionStore {
       context.projectInstanceId !== this.selectedContext.projectInstanceId ||
       context.projectId !== this.selectedContext.projectId ||
       context.projectRoot !== this.selectedContext.projectRoot ||
-      context.shotId !== this.selectedContext.shotId
+      context.shotId !== this.selectedContext.shotId ||
+      context.editingScope !== this.selectedContext.editingScope
     ) {
       this.applySelection([], null, null, null);
       return;

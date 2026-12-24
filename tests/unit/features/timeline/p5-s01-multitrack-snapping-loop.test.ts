@@ -2,6 +2,7 @@
 import { act, createElement, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { editShotTake } from '../../../../src/domain/services/ShotTakeService';
 import { LayerMotionService } from '../../../../src/domain';
 import {
   collectNavigableKeyTimes,
@@ -351,4 +352,53 @@ describe('P5-S01 multi-track TimelineDock workspace (#1597)', () => {
       container.remove();
     }
   });
+});
+
+it('focuses exact same-name canvas selection without selecting the hidden twin or changing the shot', async () => {
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  const first = shot.layers.find(layer => layer.id === IDS.layerAsset)!;
+  first.name = '孢子';
+  const second = { ...structuredClone(first), id: '00000000-0000-4000-8000-0000000000ab', zIndex: 91 };
+  const third = { ...structuredClone(first), id: '00000000-0000-4000-8000-0000000000ac', zIndex: 92, visible: false };
+  shot.layers.push(second, third);
+  editorProjectStore.open('D:/selection-focus.pandastage', editShotTake(project, shot.id, { kind: 'fork', name: '第二次' }));
+  shotStore.select(shot.id);
+  // CanvasStage's ordinary click and modifier-click invoke these formal selection commands.
+  selectionStore.select(first.id);
+  selectionStore.toggleLayerSelection(second.id);
+  timelineUiStore.seek(500, shot.durationMs);
+  timelineUiStore.setZoom(2);
+  const before = editorProjectStore.getSnapshot();
+  const history = editorProjectStore.history.getSnapshot();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(createElement(PendingDialoguePlacementProvider, null, createElement(TimelineDock))));
+    const control = (id: string) => container.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+    const visible = () => [...container.querySelectorAll('[data-layer-group]')].map(row => row.getAttribute('data-layer-group'));
+    await act(async () => control('timeline-filter-selected').click());
+    expect(visible()).toEqual([second.id, first.id]);
+    expect(selectionStore.getSelectedLayerIds()).toEqual([first.id, second.id]);
+    await act(async () => control('timeline-filter-all').click());
+    expect(visible()).toContain(third.id);
+    expect(selectionStore.getSelectedLayerIds()).toEqual([first.id, second.id]);
+    expect(timelineUiStore.getSnapshot()).toMatchObject({ currentTimeMs: 500, zoom: 2 });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+    await act(async () => {
+      timelineUiStore.setFocusedTrackLayerId(first.id);
+      const active = editorProjectStore.getSnapshot()!.project;
+      const set = active.shotTakes![0]!;
+      const other = set.takes.find(take => take.id !== set.activeId)!;
+      editorProjectStore.updateProject(editShotTake(active, shot.id, { kind: 'switch', takeId: other.id }));
+    });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+    expect(timelineUiStore.getSnapshot()).toMatchObject({ focusedTrackLayerId: null, currentTimeMs: 500, zoom: 2 });
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    timelineUiStore.setZoom(1);
+  }
 });

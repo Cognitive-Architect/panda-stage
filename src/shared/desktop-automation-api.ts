@@ -1509,7 +1509,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('remove'), eventId: z.uuid() }),
   ]) }),
   z.strictObject({ name: z.literal('navigate'), ...Scene, shotId: z.uuid(),
-    layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional() }),
+    layerId: z.uuid().nullable().optional(), timeMs: TimeMsSchema.optional(),
+    layerIds: z.array(z.uuid()).min(1).max(128).refine(ids => new Set(ids).size === ids.length).optional(),
+    takeId: z.uuid().nullable().optional(), sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
+    focusTracks: z.enum(['selected', 'all']).optional(),
+  }).refine(command => command.layerIds
+    ? command.layerId === undefined && command.takeId !== undefined &&
+      ((command.sequenceId === undefined) === (command.occurrenceId === undefined))
+    : command.takeId === undefined && command.sequenceId === undefined && command.occurrenceId === undefined && command.focusTracks === undefined,
+  'Group navigation requires exact layerIds, active takeId (null for no Take), and paired sequence/occurrence IDs when specified.'),
   cameraEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('project.create'), ...LifecycleGuard, parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
