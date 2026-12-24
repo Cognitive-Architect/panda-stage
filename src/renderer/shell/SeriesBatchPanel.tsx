@@ -120,6 +120,12 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         } else if (action.kind === 'copy-template-scene') {
           if (receiptRef.current?.batchId === action.batchId && response.value.templateSceneCopy)
             setTemplateSceneCopy(response.value.templateSceneCopy);
+        } else if (action.kind === 'adopt-template-scene') {
+          if (receiptRef.current?.batchId === action.batchId && response.value.templateSceneAdoption) {
+            setUpgradePreview(undefined);
+            setTemplateSceneCopy(undefined);
+            setIssue('选定图层已保存为新镜头方案，可切回原方案；原批次版本及其他镜头未改写。');
+          }
         } else if (action.kind === 'plan-existing') setSavedPlan(response.value.planning);
         else if (action.kind === 'takeover') {
           const sameHandoffTarget = () => receiptRef.current?.batchId === action.batchId &&
@@ -360,6 +366,17 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
               <button type="button" onClick={() => onOpen(templateSceneCopy.candidateProjectRoot,
                 { projectId: templateSceneCopy.candidateProjectId, shotId: templateSceneCopy.target.shotId, layerId: templateSceneCopy.target.layerId })}>打开比较副本</button>
               <p>独立候选尚未实播验收。</p>
+              <p>采用将选定素材保存为新镜头方案，可切回原方案，不修改其他镜头或批次，不允许修改已定稿镜头。</p>
+              <button type="button" disabled={busy} onClick={() => {
+                const target = templateSceneCopy.target;
+                void invoke({ kind: 'adopt-template-scene', batchId: upgradePreview.action.batchId,
+                  episodeId: row.episodeId, templateRoot: upgradePreview.action.templateRoot,
+                  expectedVersionId: upgradePreview.action.expectedVersionId, shotId: target.shotId,
+                  layerId: target.layerId, slotId: target.slotId, oldAssetId: target.oldAssetId,
+                  newAssetId: target.newAssetId, expectedSavedDigest: row.savedDigest!,
+                  expectedTargetSignature: upgradePreview.value.targetSignature });
+              }}>确认仅采用选定素材（原位保存）</button>
+
             </div>}
           </li>)}</ul>
           <p>只升级标为可升级的未开始分集，缺项和已开始分集保持原版。</p>

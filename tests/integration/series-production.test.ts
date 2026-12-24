@@ -25,6 +25,8 @@ import { SeriesDeliveryResponseSchema } from '../../src/shared/series-delivery-r
 import type { SeriesBatchAction } from '../../src/shared/series-production-api';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { editShotTake } from '../../src/domain/services/ShotTakeService';
+import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { saveActionRecipe } from '../../src/domain/actions/action-recipe';
 
@@ -1414,6 +1416,29 @@ it('upgrades only explicitly selected unstarted episodes at a batch safe point, 
       expect(await readFile(path.join(originalRoot, 'project.json'))).toEqual(originalBytes);
       expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
       await expect(restarted.command(copyRequest)).rejects.toThrow();
+      const { candidateName: _candidateName, ...selection } = copyRequest;
+      void _candidateName;
+      const adoptRequest = { ...selection, kind: 'adopt-template-scene' as const };
+      await expect(restarted.command({ ...adoptRequest, expectedSavedDigest: '0'.repeat(64) })).rejects.toThrow('版本已变化');
+      const final = editShotApproval(baseline, scene.shotId, 'finalize');
+      await projects.save(originalRoot, final);
+      const finalized = (await restarted.command({ ...base, scope: { kind: 'selected', episodeIds: [originalEpisode.episodeId] } })).templateUpgrade!;
+      await expect(restarted.command({ ...adoptRequest, expectedSavedDigest: finalized.rows[0]!.savedDigest! })).rejects.toThrow('已定稿');
+      // Restore exact original snapshot to continue the fixture's separate adoption branch.
+      await writeFile(path.join(originalRoot, 'project.json'), originalBytes);
+      const adopted = (await restarted.command(adoptRequest)).templateSceneAdoption!;
+      expect(adopted).toMatchObject({ projectId: baseline.id, originalWritten: true, originalSavedDigest: selectedScene.savedDigest });
+      expect(adopted.savedDigest).not.toBe(adopted.originalSavedDigest);
+      const current = (await projects.openReadOnly(originalRoot)).project;
+      expect(current.seriesTemplate).toEqual(baseline.seriesTemplate);
+      expect(current.shots.find(shot => shot.id === scene.shotId)?.layers.find(layer => layer.id === scene.layerId)?.source)
+        .toEqual({ kind: 'asset', assetId: assets[1]!.asset.id });
+      expect(current.shots.filter(shot => shot.id !== scene.shotId)).toEqual(baseline.shots.filter(shot => shot.id !== scene.shotId));
+      expect(current.shotTakes?.find(set => set.shotId === scene.shotId)?.activeId).toBe(adopted.adoptedTakeId);
+      const restored = editShotTake(current, scene.shotId, { kind: 'switch', takeId: adopted.originalTakeId });
+      expect(restored.shots.find(shot => shot.id === scene.shotId)).toEqual(baseline.shots.find(shot => shot.id === scene.shotId));
+      expect(await readFile(path.join(journal, batchId + '.json'))).toEqual(journalBytes);
+      await expect(restarted.command(adoptRequest)).rejects.toThrow('版本已变化');
       const review = await restarted.command({ kind: 'review-cuts', batchId });
       expect(review.review?.episodes.every(row => row.cut?.kind === 'editable-rough-cut')).toBe(true);
       await expect(restarted.command({ ...chosen, kind: 'apply-template-upgrade', token: proposal.templateUpgrade!.token })).rejects.toThrow('重新预览');

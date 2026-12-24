@@ -171,6 +171,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('preview-template-upgrade'), ...SeriesTemplateUpgrade.shape }),
   z.strictObject({ kind: z.literal('apply-template-upgrade'), ...SeriesTemplateUpgrade.shape, token: ManifestDigest }),
   z.strictObject({ kind: z.literal('copy-template-scene'), ...TemplateSceneSelection.shape, candidateName: ProjectNameSchema }),
+  z.strictObject({ kind: z.literal('adopt-template-scene'), ...TemplateSceneSelection.shape }),
   z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), ...EpisodeLocation }),
@@ -296,6 +297,8 @@ export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), temp
   templateSceneCopy: z.strictObject({ episodeId: z.uuid(), originalProjectId: z.uuid(), originalSavedDigest: ManifestDigest,
     targetVersionId: z.uuid(), targetSignature: ManifestDigest, target: TemplateSceneTarget, candidateProjectRoot: Location, candidateProjectId: z.uuid(),
     originalWritten: z.literal(false), qualification: z.literal('isolated-editable-scene-not-rendered') }).optional(),
+  templateSceneAdoption: z.strictObject({ episodeId: z.uuid(), projectId: z.uuid(), target: TemplateSceneTarget,
+    originalSavedDigest: ManifestDigest, savedDigest: ManifestDigest, originalTakeId: z.uuid(), adoptedTakeId: z.uuid(), originalWritten: z.literal(true) }).optional(),
   portablePacket: PortableEpisodeCheckPacketSchema.optional(), portableCheck: PortableEpisodeCheckSchema.optional(),
 });
 export const SeriesBatchResponseSchema = z.discriminatedUnion('ok', [
