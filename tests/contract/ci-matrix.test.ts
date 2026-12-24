@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const { matrixPlan, verifyReceipts, summarizeReceipts, loadReceipts, testReport, failedTestDiagnostic } = require('../../scripts/ci-matrix.cjs');
+const { matrixPlan, verifyReceipts, summarizeReceipts, loadReceipts, testReport, failedTestDiagnostic, rendererTypeHeapEnv } = require('../../scripts/ci-matrix.cjs');
 type Task = { id: string; commands: string[] };
 const candidate = 'test-candidate';
 
@@ -67,6 +67,17 @@ describe('Flash CI complete-check contract (FC06–FC09)', () => {
     empty.find(r => r.id === 'unit-1')!.results[0]!.files = [];
     expect(() => verifyReceipts('4', candidate, empty)).toThrow(/no verified test files/i);
   });
+});
+
+it('bounds the dedicated renderer heap while retaining caller Node options and Windows key casing', () => {
+  const GiB = 1024 ** 3;
+  expect(rendererTypeHeapEnv({}, 16 * GiB)).toEqual({ NODE_OPTIONS: '--max-old-space-size=6144' });
+  expect(rendererTypeHeapEnv({ Node_Options: '--enable-source-maps' }, 7 * GiB))
+    .toEqual({ Node_Options: '--enable-source-maps --max-old-space-size=5120' });
+  expect(rendererTypeHeapEnv({ node_options: '--max_old_space_size 4608 --enable-source-maps' }, 16 * GiB)).toEqual({});
+  expect(rendererTypeHeapEnv({ NODE_OPTIONS: '--max-old-space-size-percentage=60' }, 16 * GiB)).toEqual({});
+  expect(rendererTypeHeapEnv({ NODE_OPTIONS: '', node_options: '--enable-source-maps' }, 16 * GiB)).toEqual({});
+  expect(rendererTypeHeapEnv({}, 6 * GiB)).toEqual({});
 });
 
 const sampleFile = 'tests/unit/example.test.ts';
