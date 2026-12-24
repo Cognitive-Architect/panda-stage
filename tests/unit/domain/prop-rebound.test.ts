@@ -1,7 +1,7 @@
 import { buildProjectWithAnimation } from './testProject';
 import { EditorialReviewClueSchema, EditorialReviewEvidenceSchema } from '../../../src/shared/rehearsal-observation-audit';
 import { editorialReviewPosition, editorialTechniqueSamples, saveIntentionalMiss } from '../../../src/shared/rehearsal-editorial-observation';
-import { rehearsalAuditReport } from '../../../src/domain/services/rehearsalObservationAudit';
+import { rehearsalAuditReport, type AuditSample } from '../../../src/domain/services/rehearsalObservationAudit';
 import { executeDesktopAutomation } from '../../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../../src/shared/desktop-automation-api';
@@ -277,10 +277,10 @@ describe('explicitly authored missed hand in the native rebound path', () => {
         .toMatchObject({recorded:true,status:'unavailable'});
       expect(()=>saveIntentionalMiss(graphic,sequenceId,command.shotId,clue,null)).toThrow(/未核实/);
       const report=rehearsalAuditReport({shotId:command.shotId,requestedFrames:[11,12,13],finalShotFrame:47,
-        samples:[11,12,13].map(frame=>({frameIndex:frame,shotTimeMs:frameTimeMs(frame),truncated:false,
+        samples:[11,12,13].map<AuditSample>(frame=>({frameIndex:frame,shotTimeMs:frameTimeMs(frame),truncated:false,
           layerIds:[receiver.id,donor.id,command.layerId],
-          anomalies:[{code:'invisible-layer' as const,layerIds:[donor.id],message:'unrelated actor'},
-            {code:'layer-overlap' as const,layerIds:[receiver.id,command.layerId],message:'still observed'}],
+          anomalies:[{code:'invisible-layer',severity:'info',layerIds:[donor.id],message:'unrelated actor'},
+            {code:'layer-overlap',severity:'info',layerIds:[receiver.id,command.layerId],message:'still observed'}],
           support:{x:frame*10,y:0}})),
         rules:{fixedSupport:{layerId:donor.id,boneId:randomUUID(),startFrame:11,endFrame:13}},soundtrack:false});
       expect(report.findings.map(row=>row.code)).toEqual(expect.arrayContaining(['invisible-layer','layer-overlap','support-drift']));

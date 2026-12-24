@@ -30,4 +30,3 @@ export function buildFaceRepairFixture(originalHash = originalSha256, projectId:
     range: { startFrame: 5, endFrame: 8 }, tier: 'continuous', durableLocalBudget: true, maxAttempts: 3, maxElapsedMs: 60_000, maxCostMinor: 0 };
   return { project, scope, originalId: original.id, missingId: missing.id };
 }
-
