@@ -11,6 +11,7 @@ import {
   type AnimationBezier, type AnimationInterpolation, type AnimationKey, type Layer, type RichEasingDirection,
   type RichEasingFamily, type RichEasingPresetId, type Shot, type AnimationTargetRef, type AnimationTrack,
 } from '../../../domain';
+import { applyOrdinaryPositionRangeRetime } from '../../../domain/ordinary-layer-performance';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -134,7 +135,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   const [selectedTargets, setSelectedTargets] = useState<readonly string[]>([]);
   const [rangeStart, setRangeStart] = useState(0);
   const [rangeEnd, setRangeEnd] = useState<number>();
-  const [rangeMode, setRangeMode] = useState<'move' | 'scale' | 'hold'>('move');
+  const [rangeMode, setRangeMode] = useState<'move' | 'scale' | 'hold' | 'reverse'>('move');
   const [rangeFrames, setRangeFrames] = useState(1);
   const [actionName, setActionName] = useState('');
   const [headAnchor, setHeadAnchor] = useState('');
@@ -160,6 +161,9 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   const rangeKeys = track?.keys ?? [];
   const startMs = rangeKeys.some(({ timeMs }) => timeMs === rangeStart) ? rangeStart : 0;
   const endMs = rangeKeys.some(({ timeMs }) => timeMs === rangeEnd) ? rangeEnd! : (rangeKeys.at(-1)?.timeMs ?? 0);
+  const staleReverseRange = rangeMode === 'reverse' && (
+    !rangeKeys.some(key => key.timeMs === rangeStart) ||
+    (rangeEnd !== undefined && !rangeKeys.some(key => key.timeMs === rangeEnd)));
   const scopedRichSelection = richSelection &&
     richSelection.projectInstanceId === instance &&
     richSelection.shotId === shot.id &&
@@ -486,9 +490,19 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     const state = current();
     if (!state || !track || trackReadOnly || track.property === 'opacity') return;
     try {
-      const project = retimeAnimationPropertyRange(state.project,
-        { shotId: shot.id, target: track.target, property: track.property },
-        { startMs, endMs, mode: rangeMode, frames: rangeFrames });
+      if (staleReverseRange) throw Error('反放选段边界已变化，请重新选择。');
+      if (rangeMode === 'reverse' && (track.target.kind !== 'layer' ||
+        (track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY'))) {
+        throw Error('仅独立普通图片的闭合位移段支持反放。');
+      }
+      const project = rangeMode === 'reverse'
+        ? applyOrdinaryPositionRangeRetime(state.project, shot.id, layer.id, {
+          mode: 'reverse', property: track.property as 'transform.offsetX' | 'transform.offsetY',
+          expectedKeys: rangeKeys.filter(key => key.timeMs >= startMs && key.timeMs <= endMs),
+        })
+        : retimeAnimationPropertyRange(state.project,
+          { shotId: shot.id, target: track.target, property: track.property },
+          { startMs, endMs, mode: rangeMode, frames: rangeFrames });
       if (project !== state.project) editorProjectStore.updateProject(project, '调整属性选段时间');
       setError('');
     } catch (cause) {
@@ -793,22 +807,25 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     {track && !trackMissing && track.property !== 'opacity' ? <details className="animation-key-selection">
       <summary>选段时间</summary>
       <div className="animation-curve-fields">
-        <label>起始关键帧<select value={startMs} onChange={(event) => setRangeStart(Number(event.target.value))}>
+        <label>起始关键帧<select data-testid="retime-range-start" value={staleReverseRange ? rangeStart : startMs} onChange={(event) => setRangeStart(Number(event.target.value))}>
+          {staleReverseRange && !rangeKeys.some(key => key.timeMs === rangeStart) && <option value={rangeStart} disabled>请重新选择</option>}
           {rangeKeys.map(({ timeMs }) => <option key={timeMs} value={timeMs}>{formatTimecode(timeMs)}</option>)}
         </select></label>
-        <label>结束关键帧<select value={endMs} onChange={(event) => setRangeEnd(Number(event.target.value))}>
+        <label>结束关键帧<select data-testid="retime-range-end" value={staleReverseRange ? rangeEnd ?? endMs : endMs} onChange={(event) => setRangeEnd(Number(event.target.value))}>
+          {staleReverseRange && rangeEnd !== undefined && !rangeKeys.some(key => key.timeMs === rangeEnd) && <option value={rangeEnd} disabled>请重新选择</option>}
           {rangeKeys.map(({ timeMs }) => <option key={timeMs} value={timeMs}>{formatTimecode(timeMs)}</option>)}
         </select></label>
-        <label>操作<select value={rangeMode} onChange={(event) => setRangeMode(event.target.value as typeof rangeMode)}>
-          <option value="move">整体移动</option><option value="scale">等比改时</option><option value="hold">延长停留</option>
+        <label>操作<select data-testid="retime-range-mode" value={rangeMode} onChange={(event) => setRangeMode(event.target.value as typeof rangeMode)}>
+          <option value="move">整体移动</option><option value="scale">等比改时</option><option value="hold">延长停留</option>{track.target.kind === 'layer' && (track.property === 'transform.offsetX' || track.property === 'transform.offsetY') && <option value="reverse">闭合线性段反放</option>}
         </select></label>
-        <label>{rangeMode === 'move' ? '移动帧数' : rangeMode === 'scale' ? '新时长（帧）' : '停留帧数'}
-          <input type="number" step={1} min={rangeMode === 'move' ? undefined : 1} value={rangeFrames}
+        {rangeMode !== 'reverse' && <label>{rangeMode === 'move' ? '移动帧数' : rangeMode === 'scale' ? '新时长（帧）' : '停留帧数'}
+          <input data-testid="retime-range-frames" type="number" step={1} min={rangeMode === 'move' ? undefined : 1} value={rangeFrames}
             onChange={(event) => setRangeFrames(Number(event.target.value))} />
-        </label>
+        </label>}
       </div>
-      <Button disabled={layer.locked || startMs >= endMs || !Number.isSafeInteger(rangeFrames) ||
-        (rangeMode === 'move' ? rangeFrames === 0 : rangeFrames < 1)} onClick={retime}>应用到当前属性</Button>
+      <Button data-testid="retime-range-apply" disabled={layer.locked || staleReverseRange || startMs >= endMs ||
+        (rangeMode !== 'reverse' && (!Number.isSafeInteger(rangeFrames) ||
+          (rangeMode === 'move' ? rangeFrames === 0 : rangeFrames < 1)))} onClick={retime}>应用到当前属性</Button>
       <AnimationKeyRangeControls
         key={String(instance) + shot.id + layer.id}
         track={track} snapshot={snapshot} shotId={shot.id} durationMs={shot.durationMs}

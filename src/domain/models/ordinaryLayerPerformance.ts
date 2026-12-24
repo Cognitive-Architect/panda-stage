@@ -43,3 +43,12 @@ export const OrdinaryPositionCompositionSchema = z.strictObject({
   row.endFrame - row.startFrame <= 96 && (row.mode === 'blend' ? row.weight !== undefined : row.weight === undefined),
 'Select two distinct source layers, a bounded 2–97 frame interval and a weight only for blend.');
 export type OrdinaryPositionComposition = z.infer<typeof OrdinaryPositionCompositionSchema>;
+
+export const OrdinaryPositionRangeRetimeSchema = z.strictObject({
+  property: z.enum(['transform.offsetX', 'transform.offsetY']),
+  mode: z.enum(['scale', 'hold', 'reverse']),
+  frames: z.int().positive().max(1000).optional(),
+  expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>
+    keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
+}).refine(row => row.mode === 'reverse' ? row.frames === undefined : row.frames !== undefined);
+export type OrdinaryPositionRangeRetime = z.infer<typeof OrdinaryPositionRangeRetimeSchema>;

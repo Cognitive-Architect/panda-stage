@@ -19,7 +19,7 @@ import { layerStore } from '../../src/renderer/stores/layerStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
-import { IDS } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 
 const PROJECT_ROOT = 'D:/rich-easing-panel.pandastage';
 
@@ -422,4 +422,45 @@ it('shows paste collisions before editing and restores the range with one Undo',
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   await act(async () => { editorProjectStore.undo(); });
   expect(editorProjectStore.getSnapshot()!.project).toEqual(original.project);
+});
+
+it('requires explicit reverse endpoints after deletion and ignores the old decimal frame length', async () => {
+  const motion = new LayerMotionService();
+  const placed = new LayerService().createFromAsset(buildProject(), IDS.shot, {
+    version: 2, type: 'asset-image', assetId: IDS.assetBg, position: { x: 400, y: 300 },
+  });
+  const id = placed.layer.id;
+  const project = [[0, 0], [250, 0], [500, 25], [750, -10], [1000, 0], [1250, 0]]
+    .reduce((draft, [timeMs, x]) => motion.pastePoseSnapshot(draft, { shotId: IDS.shot, layerId: id, timeMs: timeMs! },
+      { 'transform.offsetX': x! }), placed.project);
+  await act(async () => {
+    editorProjectStore.open(PROJECT_ROOT, project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(id);
+  });
+  const mode = selectByTestId('retime-range-mode');
+  await setSelectValue(mode, 'scale');
+  const frames = container.querySelector<HTMLInputElement>('[data-testid="retime-range-frames"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(frames, '2.5');
+    frames.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(buttonByTestId('retime-range-apply').disabled).toBe(true);
+  await setSelectValue(mode, 'reverse');
+  await setSelectValue(selectByTestId('retime-range-start'), '250');
+  await setSelectValue(selectByTestId('retime-range-end'), '1000');
+  expect(buttonByTestId('retime-range-apply').disabled).toBe(false);
+  await act(async () => {
+    const current = editorProjectStore.getSnapshot()!;
+    editorProjectStore.updateProject(motion.deleteKey(current.project, { shotId: IDS.shot, layerId: id, timeMs: 250 }), 'Remove key');
+  });
+  const afterDeletion = editorProjectStore.getSnapshot()!;
+  expect(buttonByTestId('retime-range-apply').disabled).toBe(true);
+  expect(selectByTestId('retime-range-start').selectedOptions[0]?.textContent).toBe('请重新选择');
+  await act(async () => buttonByTestId('retime-range-apply').click());
+  expect(editorProjectStore.getSnapshot()).toBe(afterDeletion);
+  await setSelectValue(selectByTestId('retime-range-start'), '0');
+  expect(buttonByTestId('retime-range-apply').disabled).toBe(false);
+  await act(async () => buttonByTestId('retime-range-apply').click());
+  expect(editorProjectStore.getSnapshot()!.revision).toBe(afterDeletion.revision + 1);
 });

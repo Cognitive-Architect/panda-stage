@@ -268,7 +268,7 @@ export function editAnimationPropertyRange(
 /** Move uses a signed frame delta. Scale and hold use positive frame lengths. */
 export function retimeAnimationPropertyRange(
   project: Project, address: Omit<AnimationPropertyKeyAddress, 'keyTimeMs'>,
-  range: { startMs: number; endMs: number; mode: 'move' | 'scale' | 'hold'; frames: number },
+  range: { startMs: number; endMs: number; mode: 'move' | 'scale' | 'hold' | 'reverse'; frames: number },
 ): Project {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.target.layerId);
@@ -280,13 +280,28 @@ export function retimeAnimationPropertyRange(
   const start = track.keys.findIndex((key) => key.timeMs === range.startMs);
   const end = track.keys.findIndex((key) => key.timeMs === range.endMs);
   if (start < 0 || end <= start || !Number.isSafeInteger(range.frames) ||
-    (range.mode !== 'move' && range.frames <= 0)) throw new Error('请选择起止关键帧和有效帧数。');
+    (range.mode !== 'move' && range.mode !== 'reverse' && range.frames <= 0)) throw new Error('请选择起止关键帧和有效帧数。');
   if (range.mode === 'move' && range.frames === 0) return project;
   const frameIndex = (time: number) => Math.round(time * TIMELINE_FPS / 1_000);
   const startFrame = frameIndex(range.startMs);
   const endFrame = frameIndex(range.endMs);
   const keys = [...track.keys];
-  if (range.mode === 'hold') {
+  if (range.mode === 'reverse') {
+    const selected = keys.slice(start, end + 1);
+    // Only a closed, linear segment can reverse without affecting adjacent
+    // authored curves. Endpoints keep their original outgoing metadata.
+    if (selected[0]!.value !== selected.at(-1)!.value || selected.some(key => key.dialogueAnchorId) ||
+      selected.slice(0, -1).some(key => key.interpolationToNext !== 'linear' || key.curveToNext) ||
+      selected.some(key => !isValidFrameTime(key.timeMs))) {
+      throw Error('反放须为闭合线性选段，并且不含对白锚点。');
+    }
+    const reversed = selected.slice(0, -1).map((_key, i) => {
+      const source = selected[selected.length - i - 1]!;
+      return { timeMs: frameTimeMs(startFrame + endFrame - frameIndex(source.timeMs)),
+        value: source.value, interpolationToNext: 'linear' as const };
+    });
+    keys.splice(start, end - start + 1, ...reversed, selected.at(-1)!);
+  } else if (range.mode === 'hold') {
     const endKey = keys[end]!;
     keys[end] = { timeMs: endKey.timeMs, value: endKey.value, interpolationToNext: 'step' };
     keys.splice(end + 1, 0, { ...endKey, timeMs: frameTimeMs(endFrame + range.frames) });
@@ -304,7 +319,7 @@ export function retimeAnimationPropertyRange(
     key.timeMs > shot.durationMs || (index > 0 && key.timeMs <= keys[index - 1]!.timeMs))) {
     throw new Error('选段越界、遇到其他关键帧，或会移动固定起始帧。');
   }
-  if (range.mode !== 'hold' && keys.every((key, index) => key.timeMs === track.keys[index]?.timeMs)) return project;
+  if (range.mode !== 'hold' && keys.every((key, index) => JSON.stringify(key) === JSON.stringify(track.keys[index]))) return project;
   return commitTrackChanges(project, shot, layer, clip.tracks.map((candidate) =>
     candidate === track ? { ...track, keys } : candidate), keys.slice(start, end + 2).map(({ timeMs }) => timeMs));
 }

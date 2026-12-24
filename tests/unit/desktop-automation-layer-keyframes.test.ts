@@ -697,3 +697,47 @@ it('compares ordinary relative position modes with bounded native keys and does 
   expect(editorProjectStore.undo()).toBe(true);
   expect(view.snapshot().project).toEqual(base.project);
 });
+
+it('retimes a closed ordinary pulse only from exact native keys and leaves the next repeat intact', () => {
+  const view = workspace(buildProject(), { shotId: IDS.shot, layerId: IDS.layerAsset });
+  const placed = execute({ name: 'layer.place', session: view.session, expectedRevision: view.snapshot().revision,
+    shotId: view.shotId, source: { kind: 'image', assetId: IDS.assetBg }, position: { x: 500, y: 200 } });
+  if (!placed.ok) throw Error(placed.message);
+  const id = placed.data.layerId as string, property = 'transform.offsetX';
+  for (const [frame, value] of [[2, 0], [4, 30], [8, -20], [12, 0], [16, 0], [18, 30], [22, -20], [26, 0]] as const)
+    expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(frame), values: { [property]: value } }, view.snapshot().revision, id).ok).toBe(true);
+  const before = view.snapshot(), layer = (project: Project) => project.shots[0]!.layers.find(row => row.id === id)!;
+  const keys = (project: Project) => layer(project).shotMotion!.tracks.find(row => row.property === property)!.keys;
+  const expectedKeys = keys(before.project).filter(key => key.timeMs >= frameTimeMs(2) && key.timeMs <= frameTimeMs(12));
+  const edit = { kind: 'retime-position-range', property, expectedKeys, mode: 'scale', frames: 8 };
+  expect(view.keyframe({ kind: 'upsert', timeMs: frameTimeMs(5), values: { [property]: 19 } }, before.revision, id).ok).toBe(true);
+  const manual = view.snapshot();
+  expect(view.keyframe(edit, manual.revision, id)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(view.snapshot()).toBe(manual);
+  expect(editorProjectStore.undo()).toBe(true);
+  const hold = view.keyframe({ ...edit, mode: 'hold', frames: 2 }, view.snapshot().revision, id);
+  expect(hold).toMatchObject({ ok: true, data: { changed: true } });
+  expect(keys(view.snapshot().project).find(key => key.timeMs === frameTimeMs(14))?.value).toBe(0);
+  expect(editorProjectStore.undo()).toBe(true);
+  const current = view.snapshot();
+  expect(view.keyframe({ ...edit, preview: true }, current.revision, id)).toMatchObject({ ok: true, data: { changed: false } });
+  expect(view.snapshot()).toBe(current);
+  expect(view.keyframe(edit, current.revision, id)).toMatchObject({ ok: true, data: { changed: true } });
+  const changed = view.snapshot();
+  expect(keys(changed.project).filter(key => key.timeMs >= frameTimeMs(16))).toEqual(keys(before.project).filter(key => key.timeMs >= frameTimeMs(16)));
+  expect(view.keyframe(edit, changed.revision, id)).toMatchObject({ ok: false, code: 'COMMAND_FAILED' });
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(view.snapshot().project).toEqual(before.project);
+  const reversed = view.keyframe({ kind: 'retime-position-range', mode: 'reverse', property, expectedKeys }, view.snapshot().revision, id);
+  expect(reversed).toMatchObject({ ok: true, data: { changed: true } });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(view.snapshot().project)));
+  expect(keys(saved).find(key => key.timeMs === frameTimeMs(6))?.value).toBe(-20);
+  expect(keys(saved).find(key => key.timeMs === frameTimeMs(10))?.value).toBe(30);
+  for (const frame of [10, 2, 6, 12, 18, 22]) {
+    const oldTime = frameTimeMs(frame >= 2 && frame <= 12 ? 14 - frame : frame);
+    const old = evaluateShotAtTime(before.project.shots[0]!, oldTime, before.project).layers.find(row => row.id === id)!;
+    const shot = saved.shots[0]!;
+    expect(evaluateShotAtTime(shot, frameTimeMs(frame), saved).layers.find(row => row.id === id)!.x).toBeCloseTo(old.x, 5);
+    expect(evaluateExportShotAtTime(saved, shot, frameTimeMs(frame)).layers.find(row => row.id === id)!.x).toBeCloseTo(old.x, 5);
+  }
+});

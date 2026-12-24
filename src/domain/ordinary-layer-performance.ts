@@ -3,12 +3,12 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { ProjectSchema, type Project } from './models/project';
 import { assertShotEditable } from './models/shotFinal';
 import { OrdinaryPopShakeRecordSchema, SecondShakeReceiptSchema, type OrdinaryLayerPopShake,
-  type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition } from './models/ordinaryLayerPerformance';
+  type OrdinaryPopShakeRecord, type SecondShakeReceipt, type OrdinaryPositionComposition, type OrdinaryPositionRangeRetime } from './models/ordinaryLayerPerformance';
 import { stableReceiptJson } from './scene/stable-receipt-json';
 import { canInsertLayerRootMotion } from './layer-animation';
 import { evaluateTargetMotionValues, targetTracks } from './animation-track-ops';
-import { frameIndexForTimeMs, frameTimeMs } from './timeline/frame-grid';
-import { editAnimationPropertyKey } from './services/AnimationPropertyCurveService';
+import { frameIndexForTimeMs, frameTimeMs, isValidFrameTime } from './timeline/frame-grid';
+import { editAnimationPropertyKey, retimeAnimationPropertyRange } from './services/AnimationPropertyCurveService';
 
 export { SecondShakeReceiptSchema } from './models/ordinaryLayerPerformance';
 const property = 'transform.offsetX' as const;
@@ -165,20 +165,7 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
   const second = ordinaryImage(project, shotId, input.secondLayerId);
   if (layerId === first.layer.id || layerId === second.layer.id || first.layer.id === second.layer.id)
     throw Error('Choose two distinct source layers and a separate destination.');
-  const plain = ({ shot, layer }: typeof target) =>
-    !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentAttachment && !layer.parentKeys?.length &&
-    !layer.maskTargets && !shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
-      row.maskTargets?.includes(layer.id) || row.animationTimeLink?.sourceLayerId === layer.id ||
-      row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) && !layer.effectStack?.length && !layer.visualEffects &&
-    !layer.pinWarp && !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
-    !layer.contactPasses?.length && !layer.doorGrip && !layer.endEffectorLocks && !layer.animationTimeLink &&
-    !layer.depthKeys?.length && !layer.controllerTracks?.length && !shot.sharedSceneLink && !shot.recurringRules?.length &&
-    !project.shotTakes?.some(set => set.shotId === shot.id) && !shot.effectCues?.some(cue => cue.layerIds.includes(layer.id)) &&
-    !project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
-      (pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id) ||
-      (pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id)))) &&
-    !shot.timelineEvents.some(event => event.layerId === layer.id);
-  if (!plain(target) || !plain(first) || !plain(second)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
+  if (!plainOrdinaryImage(project, target) || !plainOrdinaryImage(project, first) || !plainOrdinaryImage(project, second)) throw Error('Ordinary composition does not admit constrained or dependent layers.');
   const properties = ['transform.offsetX', 'transform.offsetY'] as const;
   const sourceTracks = (row: typeof first) => {
     const tracks = row.layer.shotMotion?.tracks ?? [];
@@ -214,4 +201,46 @@ export function planOrdinaryPositionComposition(project: Project, shotId: string
     a.some(track => track.property === property) && b.some(track => track.property === property)),
     keys: input.mode === 'off' ? [] : [...(input.targetStartFrame ? [neutral(input.targetStartFrame - 1)] : []),
       ...keys, neutral(end + 1)], sampling: 'native-frame-baked-position-only' as const };
+}
+
+function plainOrdinaryImage(project: Project, { shot, layer }: ReturnType<typeof ordinaryImage>) {
+  return !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentAttachment && !layer.parentKeys?.length &&
+    !layer.maskTargets && !shot.layers.some(row => row.parentLayerId === layer.id || row.parentKeys?.some(key => key.parentLayerId === layer.id) ||
+      row.maskTargets?.includes(layer.id) || row.animationTimeLink?.sourceLayerId === layer.id ||
+      row.contactPasses?.some(pass => pass.handoffLink?.rightPropId === layer.id || pass.handoffSource?.propId === layer.id)) && !layer.effectStack?.length && !layer.visualEffects &&
+    !layer.pinWarp && !layer.particleEmitter && !layer.proceduralMotion && !layer.contactMarks &&
+    !layer.contactPasses?.length && !layer.doorGrip && !layer.endEffectorLocks && !layer.animationTimeLink &&
+    !layer.depthKeys?.length && !layer.controllerTracks?.length && !shot.sharedSceneLink && !shot.recurringRules?.length &&
+    !project.shotTakes?.some(set => set.shotId === shot.id) && !shot.effectCues?.some(cue => cue.layerIds.includes(layer.id)) &&
+    !project.shots.some(other => other.id !== shot.id && other.layers.some(row => row.contactPasses?.some(pass =>
+      (pass.handoffLink?.rightShotId === shot.id && pass.handoffLink.rightPropId === layer.id) ||
+      (pass.handoffSource?.shotId === shot.id && pass.handoffSource.propId === layer.id)))) &&
+    !shot.timelineEvents.some(event => event.layerId === layer.id);
+}
+
+
+/** Exact selected native position keys are a precondition, not an inferred
+ * performance. Closed pulses with a neutral following hold can change length
+ * without changing the next repetition or authored curve. */
+export function applyOrdinaryPositionRangeRetime(project: Project, shotId: string, layerId: string, input: OrdinaryPositionRangeRetime) {
+  assertShotEditable(project, shotId);
+  if (input.expectedKeys.length < 2 || input.expectedKeys.length > 100 ||
+      input.expectedKeys.some(key => !isValidFrameTime(key.timeMs)))
+    throw Error('Choose a bounded sequence of native frame keys.');
+  const image = ordinaryImage(project, shotId, layerId);
+  if (!plainOrdinaryImage(project, image)) throw Error('Selected image depends on other scene execution.');
+  const track = targetTracks(image.layer.shotMotion?.tracks ?? [], { kind: 'layer', layerId })
+    .find(row => row.property === input.property);
+  const start = input.expectedKeys[0]!.timeMs, end = input.expectedKeys.at(-1)!.timeMs;
+  const actual = track?.keys.filter(key => key.timeMs >= start && key.timeMs <= end);
+  if (!track || stableReceiptJson(actual) !== stableReceiptJson(input.expectedKeys) ||
+    input.expectedKeys.some(key => key.dialogueAnchorId)) throw Error('Selected native keys have changed.');
+  if (input.mode !== 'reverse') {
+    const last = input.expectedKeys.at(-1)!;
+    const next = track.keys.find(key => key.timeMs > end);
+    if (next && (next.value !== last.value || last.curveToNext || last.interpolationToNext !== 'linear'))
+      throw Error('The adjacent segment does not provide an independent hold.');
+  }
+  return retimeAnimationPropertyRange(project, { shotId, target: { kind: 'layer', layerId }, property: input.property },
+    { startMs: start, endMs: end, mode: input.mode, frames: input.frames ?? 0 });
 }
