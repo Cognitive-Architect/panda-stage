@@ -21,7 +21,11 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   const plan = planScriptLineVoiceRevision(snapshot.project, input);
   const choice = plan.choices.find(row => row.mode === mode);
   if (!choice?.project) throw new Error(choice?.blockers.join('；') || '未选择可用换录方案。');
-  const pins = [plan.oldAssetId, plan.assetId].flatMap(id => id ? [{ assetId: id,
+  const originalShot = snapshot.project.shots.find(row => row.id === input.shotId)!;
+  const generatedIds = new Set(input.followGeneratedDialogueIds ?? []);
+  const linkedAssets = originalShot.dialogues.filter(row => generatedIds.has(row.id) && choice.borrowTail?.movedDialogueIds.includes(row.id))
+    .flatMap(row => originalShot.audioClips.filter(clip => clip.id === row.audioClipId).map(clip => clip.assetId));
+  const pins = [...new Set([plan.oldAssetId, plan.assetId, ...linkedAssets, ...choice.soundChanges.map(row => row.assetId)])].flatMap(id => id ? [{ assetId: id,
     sha256: snapshot.project.assets.find(row => row.id === id)?.sha256 }] : []);
   await verifyCurrentAudioPins(snapshot, pins, api, live);
   let candidate = choice.project;
@@ -63,7 +67,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
   return { project: candidate, receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
     subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs },
-    borrowTail: choice.borrowTail, mouth: plan.mouth, mouthPoseCount } };
+    borrowTail: choice.borrowTail, soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
 }
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply' }>;

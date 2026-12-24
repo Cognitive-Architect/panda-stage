@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
-import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
+import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, scriptLineSoundCueOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
 import { prepareScriptLineVoiceCandidate, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
 import { editShotTake, preserveShotTakes } from '../../../domain/services/ShotTakeService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -26,6 +26,9 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const [reservedTailSilence, setReservedTailSilence] = useState('0');
   const [manualPerformancePolicy, setManualPerformancePolicy] = useState<BorrowTailManualPolicy>('keep-in-place');
   const [lockedDialogueIds, setLockedDialogueIds] = useState<string[]>([]);
+  const [soundCuePolicies, setSoundCuePolicies] = useState<SoundCuePolicy[]>([]);
+  const [followGeneratedDialogueIds, setFollowGeneratedDialogueIds] = useState<string[]>([]);
+  const [followPerformanceEventIds, setFollowPerformanceEventIds] = useState<string[]>([]);
   const [authorRanges, setAuthorRanges] = useState<{ kind: 'protect' | 'borrow'; startMs: number; endMs: number }[]>([]);
   const [onlyAuthorized, setOnlyAuthorized] = useState(false);
   const [rangeStart, setRangeStart] = useState('');
@@ -41,6 +44,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   useEffect(() => {
     setAuthorRanges([]); setOnlyAuthorized(false); setRangeStart(''); setRangeEnd(''); setPlan(undefined);
   }, [instance, shotId, dialogueId, sourceId]);
+  useEffect(() => { setSoundCuePolicies([]); setFollowGeneratedDialogueIds([]); setFollowPerformanceEventIds([]); }, [snapshot, shotId, dialogueId]);
   const target = describeScriptLineVoiceTarget(snapshot.project, shotId);
   const cancelRequest = useCallback(() => {
     const id = request.current;
@@ -54,7 +58,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     sourceEndMs: cropEnd.trim() ? Math.round(Number(cropEnd) * 1000) : undefined,
     reservedTailSilenceMs: reservedTailSilence.trim() ? Math.max(0, Math.round(Number(reservedTailSilence) * 1000)) : undefined,
     lockedDialogueIds: lockedDialogueIds.length ? lockedDialogueIds : undefined,
-    manualPerformancePolicy,
+    manualPerformancePolicy, soundCuePolicies, followGeneratedDialogueIds, followPerformanceEventIds,
     protectedRanges: authorRanges.filter(row => row.kind === 'protect').map(({ startMs, endMs }) => ({ startMs, endMs })),
     borrowableRanges: onlyAuthorized ? authorRanges.filter(row => row.kind === 'borrow').map(({ startMs, endMs }) => ({ startMs, endMs })) : undefined };
   function addAuthorRange() {
@@ -125,7 +129,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
         onChange={event => { setReservedTailSilence(event.target.value); setPlan(undefined); }} /></label>
       <label>后句手调口型与表情<select value={manualPerformancePolicy} disabled={disabled || busy}
         onChange={event => { setManualPerformancePolicy(event.target.value === 'follow-dialogue' ? 'follow-dialogue' : 'keep-in-place'); setPlan(undefined); }}>
-        <option value="keep-in-place">原位保留手调</option><option value="follow-dialogue">授权随句移动</option>
+        <option value="keep-in-place">原位保留手调</option><option value="follow-dialogue">逐项授权随句移动</option>
       </select></label>
       <label><input type="checkbox" checked={onlyAuthorized} disabled={disabled || busy} onChange={event => {
         setOnlyAuthorized(event.target.checked); setPlan(undefined);
@@ -146,6 +150,31 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
             disabled={disabled || busy} onClick={() => { setAuthorRanges(rows => rows.filter(item => item !== row)); setPlan(undefined); }}>移除</button>
         </div>)}
       </details>
+      {manualPerformancePolicy === 'follow-dialogue' && shot?.timelineEvents.filter(event => subsequentDialogues.some(row =>
+        event.type === 'mouth-pose' && event.origin === 'manual' && event.dialogueId === row.id ||
+        event.type === 'expression' && row.speakerLayerId === event.layerId && event.startMs >= row.startMs && event.startMs < row.endMs)).map(event =>
+        <label key={'performance:' + event.id}><input type="checkbox" checked={followPerformanceEventIds.includes(event.id)}
+          disabled={disabled || busy} onChange={change => {
+            setFollowPerformanceEventIds(ids => change.target.checked ? [...ids, event.id] : ids.filter(id => id !== event.id)); setPlan(undefined);
+          }} />授权{event.type === 'expression' ? '表情' : '手调口型'} {span(event)}</label>)}
+      {subsequentDialogues.filter(row => shot?.timelineEvents.some(event => event.type === 'mouth-pose' && event.origin === 'generated' && event.dialogueId === row.id)).map(row =>
+        <label key={'generated:' + row.id}><input type="checkbox" checked={followGeneratedDialogueIds.includes(row.id)} disabled={disabled || busy}
+          onChange={event => { setFollowGeneratedDialogueIds(ids => event.target.checked ? [...ids, row.id] : ids.filter(id => id !== row.id)); setPlan(undefined); }}>
+          </input>授权自动口型随句：{row.text}</label>)}
+      {scriptLineSoundCueOptions(snapshot.project, shotId).map(option => <label key={option.clipId}>{option.clipName} · {option.cueName}
+        <select aria-label={`声音归属 ${option.clipName}`} disabled={disabled || busy}
+          value={soundCuePolicies.find(row => row.clipId === option.clipId)?.mode ?? ''}
+          onChange={event => {
+            const mode = event.target.value;
+            const policy: SoundCuePolicy | undefined = mode === 'follow' || mode === 'lock'
+              ? { cueId: option.cueId, clipId: option.clipId, mode } : undefined;
+            setSoundCuePolicies(rows => [...rows.filter(row => row.clipId !== option.clipId), ...(policy ? [policy] : [])]);
+            setPlan(undefined);
+          }}>
+          <option value="">{option.fixed ? '已固定原位' : '未授权变动'}</option>
+          <option value="follow">{option.driver.kind === 'dialogue' || option.driver.kind === 'dialogue-anchor' ? '授权跟对白' : '授权跟动作或响点'}</option>
+          <option value="lock">固定镜头时间</option>
+        </select></label>)}
       {subsequentDialogues.map(row => <label key={row.id}>
         <input type="checkbox" checked={lockedDialogueIds.includes(row.id)} disabled={disabled || busy} onChange={event => {
           setLockedDialogueIds(prev => event.target.checked ? [...prev, row.id] : prev.filter(id => id !== row.id));
@@ -178,6 +207,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
               {item.label}（{span(item)}）
             </div>)}
           </div>}
+          {choice.soundChanges.map(row => <div key={row.clipId}>{shot?.audioClips.find(clip => clip.id === row.clipId)?.name} · {row.mode === 'follow' ? '授权跟随' : '固定原位'} {span(row.before)} → {span(row.after)}</div>)}
           {choice.blockers.map(message => <div key={message}>{message}</div>)}
           {choice.conflicts.map(row => <div key={row.dialogueId}>相邻对白：{row.text} · {span(row)}</div>)}
           {choice.conflictingAudio.map(row => <div key={row.clipId}>相邻配音：{row.name} · {span(row)}</div>)}
@@ -185,6 +215,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
           <button type="button" className="auto-scene-primary-btn" disabled={disabled || busy || !choice.project} onClick={() => void act(choice.mode, true)}>采纳{labels.action}</button>
         </li>;
       })}
+      {ready.unassociatedSounds.length > 0 && <li>未确认归属的独立音效保留原位：{ready.unassociatedSounds.map(row => row.name + ' ' + span(row.timing)).join('、')}</li>}
       <li>{ready.mouth === 'analyze' ? '新录音将重新分析自动口型，保留手调' : ready.mouth === 'none' ? '心声或旁白不新增张嘴' : ready.mouth === 'native' ? '沿用本角色的正式自动说话表现' : '需要确认说话实例'}</li>
     </ul>}
     {busy && <p role="status">正在核对录音与口型… <button type="button" onClick={() => { cancelRequest(); setPending(undefined); }}>取消</button></p>}
