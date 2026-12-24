@@ -1,9 +1,10 @@
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
-import { freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
+import { equivalentDeliveryScope, freezeDeliveryProvenance, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
 import type { DeliveryAudioWindow, SeriesRetarget } from '../../shared/series-delivery-api';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
 import { claimLocalProfileLease } from './local-profile-lease';
 import { z } from 'zod';
 import { CopyNames, deliveryPicture, type DeliveryCopy, type DeliveryFormat, type DeliveryOptions } from '../../shared/export-delivery';
@@ -141,12 +142,23 @@ export class ExportQueue {
     this.wake();
   }
 
-  private change<T>(fn: (draft: QueueIndex) => T) {
+  private change<T>(fn: (draft: QueueIndex) => T, guard?: () => Promise<void>) {
     const next = this.pending.then(async () => {
       const draft = structuredClone(this.index);
       const result = fn(draft);
+      await guard?.();
       try { await this.store.save(draft); }
       catch (error) { this.storageError = true; throw error; }
+      if (guard) {
+        try { await guard(); }
+        catch (error) {
+          // A changed external file must not publish a stale receipt. Keep
+          // this rollback inside the same serialization boundary.
+          try { await this.store.save(this.index); }
+          catch (rollbackError) { this.storageError = true; throw rollbackError; }
+          throw error;
+        }
+      }
       this.storageError = false;
       this.index = draft;
       return result;
@@ -490,7 +502,23 @@ export class ExportQueue {
     }
   }
 
-  async provenance({ jobId, timeMs, reviewPoints, reviewRanges, includeStoredReviewRanges, expectedReviewRangeVersion, reviewRangePatch, reviewRangeOffset }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
+  private async samePublishedBytes(a: QueueItem, b: QueueItem): Promise<boolean> {
+    if (!a.sourceIdentity || !b.sourceIdentity) return false;
+    const current = async (item: QueueItem) =>
+      sameTargetIdentity(item.sourceIdentity!, await readDeliveryIdentity(item.outputPath).catch(() => null));
+    const digest = async (file: string) => {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      return hash.digest('hex');
+    };
+    try {
+      if (!(await current(a)) || !(await current(b))) return false;
+      const [first, second] = await Promise.all([digest(a.outputPath), digest(b.outputPath)]);
+      return first === second && await current(a) && await current(b);
+    } catch { return false; }
+  }
+
+  async provenance({ jobId, timeMs, reviewPoints, reviewRanges, includeStoredReviewRanges, expectedReviewRangeVersion, reviewRangePatch, reviewRangeOffset, inheritReviewFromJobId }: DeliveryProvenanceAction): Promise<DeliveryProvenanceResult> {
     await this.pending;
     const item = find(this.index, jobId);
     if (!item) throw new QueueCommandError('UNKNOWN_JOB');
@@ -511,8 +539,36 @@ export class ExportQueue {
       result.reviewCoverage = locateDeclaredDeliveryReview(archive, reviewPoints, item.media);
     if (reviewRangePatch && (reviewRanges || expectedReviewRangeVersion === undefined))
       throw new QueueCommandError('INVALID_REVIEW_RANGE');
+    if (inheritReviewFromJobId && (inheritReviewFromJobId === jobId || reviewRanges || reviewRangePatch || expectedReviewRangeVersion === undefined))
+      throw new QueueCommandError('INVALID_REVIEW_RANGE');
     const stored = item.deliveryRangeReview?.declarations ?? [];
     let declarations = reviewRanges ?? stored;
+    let inheritedSource: QueueItem | undefined;
+    if (inheritReviewFromJobId && result.status === 'frozen') {
+      const previous = find(this.index, inheritReviewFromJobId);
+      const sourceArchive = previous && await this.store.readDeliveryProvenance(inheritReviewFromJobId).catch(() => undefined);
+      const affected = archive.picture.map(({ occurrenceId, index }) => ({ occurrenceId, index }));
+      result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'source-unavailable', affected };
+      if (previous?.state === 'completed' && previous.sourceIdentity && previous.deliveryRangeReview && sourceArchive &&
+          sourceArchive.projectId === previous.projectId && sourceArchive.revision === previous.revision &&
+          sourceArchive.capturedAt === previous.capturedAt) {
+        result.reviewInheritance.status = 'not-equivalent';
+        // Only compare full file bytes on explicit inheritance, and only after
+        // exact frozen scope, probe and file-size checks. No export hot-path hash.
+        if (equivalentDeliveryScope(sourceArchive, archive) && JSON.stringify(previous.media) === JSON.stringify(item.media) &&
+            previous.sourceIdentity.sizeBytes === item.sourceIdentity.sizeBytes &&
+            await this.samePublishedBytes(previous, item)) {
+          const known = new Set(stored.map(row => JSON.stringify(row)));
+          declarations = [...stored, ...previous.deliveryRangeReview.declarations.filter(row => {
+            const key = JSON.stringify(row);
+            if (known.has(key)) return false;
+            known.add(key); return true;
+          })];
+          inheritedSource = previous;
+          result.reviewInheritance = { sourceJobId: inheritReviewFromJobId, status: 'inherited', affected: [] };
+        }
+      }
+    }
     if (reviewRangePatch?.kind === 'append') declarations = [...stored, ...reviewRangePatch.declarations];
     if (reviewRangePatch?.kind === 'remove') {
       const removed = new Set(reviewRangePatch.indexes);
@@ -521,7 +577,7 @@ export class ExportQueue {
       declarations = stored.filter((_, index) => !removed.has(index));
     }
     if (declarations.length > DELIVERY_REVIEW_RANGE_CAPACITY) throw new QueueCommandError('REVIEW_RANGE_CAPACITY');
-    if (result.status === 'frozen' && (reviewRanges || includeStoredReviewRanges || reviewRangePatch))
+    if (result.status === 'frozen' && (reviewRanges || includeStoredReviewRanges || reviewRangePatch || inheritReviewFromJobId))
       result.reviewRangeCoverage = locateDeclaredDeliveryRanges(archive, declarations, item.media, item.deliveryRangeReview?.version ?? 0);
     // Verify the current published file last; a slow local draft lookup must
     // not let the UI present old evidence for a replacement written meanwhile.
@@ -529,11 +585,18 @@ export class ExportQueue {
     if (!sameTargetIdentity(item.sourceIdentity, current) || !sameTargetIdentity(item.sourceIdentity, find(this.index, jobId)?.sourceIdentity ?? null)) {
       return { status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' };
     }
-    if (expectedReviewRangeVersion !== undefined) {
-      if ((!reviewRanges && !reviewRangePatch) || result.status !== 'frozen' || !result.reviewRangeCoverage || this.stopped)
+    if (expectedReviewRangeVersion !== undefined && (!inheritReviewFromJobId || inheritedSource)) {
+      if ((!reviewRanges && !reviewRangePatch && !inheritedSource) || result.status !== 'frozen' || !result.reviewRangeCoverage || this.stopped)
         throw new QueueCommandError('INVALID_REVIEW_RANGE');
       const coverage = result.reviewRangeCoverage;
       if (coverage.ranges.some(row => row.status !== 'bound')) throw new QueueCommandError('INVALID_REVIEW_RANGE');
+      const guard = inheritedSource ? async () => {
+        for (const candidate of [inheritedSource!, item]) {
+          const observed = await readDeliveryIdentity(candidate.outputPath).catch(() => null);
+          if (!sameTargetIdentity(candidate.sourceIdentity!, observed))
+            throw new QueueCommandError('STALE_REVIEW_RANGE');
+        }
+      } : undefined;
       const version = await this.change(index => {
         const latest = find(index, jobId);
         if (!latest || latest.state !== 'completed' || latest.capturedAt !== item.capturedAt ||
@@ -541,9 +604,16 @@ export class ExportQueue {
           !sameTargetIdentity(item.sourceIdentity!, latest.sourceIdentity ?? null) ||
           (latest.deliveryRangeReview?.version ?? 0) !== expectedReviewRangeVersion)
           throw new QueueCommandError('STALE_REVIEW_RANGE');
+        if (inheritedSource) {
+          const source = find(index, inheritedSource.jobId);
+          if (!source || source.state !== 'completed' || source.capturedAt !== inheritedSource.capturedAt ||
+              source.deliveryRangeReview?.version !== inheritedSource.deliveryRangeReview?.version ||
+              !sameTargetIdentity(inheritedSource.sourceIdentity!, source.sourceIdentity ?? null))
+            throw new QueueCommandError('STALE_REVIEW_RANGE');
+        }
         latest.deliveryRangeReview = { version: expectedReviewRangeVersion + 1, declarations };
         return latest.deliveryRangeReview.version;
-      });
+      }, guard);
       coverage.recordVersion = version;
       const after = await readDeliveryIdentity(item.outputPath).catch(() => null);
       if (!sameTargetIdentity(item.sourceIdentity, after) ||

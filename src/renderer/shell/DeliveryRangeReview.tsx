@@ -15,28 +15,29 @@ const sound = {
 } as const;
 
 /** Stored delivery declarations stay attached to one archived delivery, not the live project. */
-export function DeliveryRangeReview({ item, disabled, jump }: { item: QueueReceipt; disabled: boolean; jump: (ms: number) => void }) {
+export function DeliveryRangeReview({ item, previous, disabled, jump }: { item: QueueReceipt; previous?: QueueReceipt; disabled: boolean; jump: (ms: number) => void }) {
   const [coverage, setCoverage] = useState<Coverage>();
   const [selection, setSelection] = useState<Declaration>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
+  const [inheritance, setInheritance] = useState<Frozen['reviewInheritance']>();
   const request = useRef(0);
   useEffect(() => () => { request.current++; }, []);
-  async function read(patch?: DeliveryProvenanceAction['reviewRangePatch'], offset = 0) {
+  async function read(patch?: DeliveryProvenanceAction['reviewRangePatch'], offset = 0, inherit = false) {
     if (pending || disabled) return;
     const token = ++request.current;
-    setPending(true); setError('');
+    setPending(true); setError(''); setInheritance(undefined);
     try {
       const reply = await window.pandaStage.exportPreparation.queue({ kind: 'provenance', jobId: item.jobId, timeMs: 0,
         reviewRangeOffset: offset,
-        ...(patch ? { reviewRangePatch: patch, expectedReviewRangeVersion: coverage?.recordVersion } : { includeStoredReviewRanges: true }) });
+        ...(inherit ? { inheritReviewFromJobId: previous?.jobId, expectedReviewRangeVersion: coverage?.recordVersion } : patch ? { reviewRangePatch: patch, expectedReviewRangeVersion: coverage?.recordVersion } : { includeStoredReviewRanges: true }) });
       if (token !== request.current) return;
       const data = reply.ok && 'status' in reply.data && reply.data.status === 'frozen' ? reply.data : undefined;
       if (!data || data.jobId !== item.jobId || data.projectId !== item.projectId || data.revision !== item.revision
         || data.capturedAt !== item.capturedAt || !data.reviewRangeCoverage) {
         setCoverage(undefined); setError('交付已变化或无法核对，请重新选择成片。'); return;
       }
-      setCoverage(data.reviewRangeCoverage); setSelection(undefined);
+      setCoverage(data.reviewRangeCoverage); setSelection(undefined); setInheritance(data.reviewInheritance);
     } catch {
       if (token === request.current) { setCoverage(undefined); setError('无法核对成片范围。'); }
     } finally { if (token === request.current) setPending(false); }
@@ -50,6 +51,10 @@ export function DeliveryRangeReview({ item, disabled, jump }: { item: QueueRecei
     <summary>成片范围核验</summary>
     <Button variant="secondary" disabled={disabled || pending} onClick={() => void read()}>查看未核范围</Button>
     {coverage && <>
+      {previous && previous.jobId !== item.jobId && <Button variant="secondary" disabled={disabled || pending}
+        onClick={() => void read(undefined, 0, true)}>核对旧版并继承等同声明</Button>}
+      {inheritance && <p role="status">{inheritance.status === 'inherited' ? '旧版冻结范围及文件内容相同，已继承声明。'
+        : '不能证明旧版等同；保留本版已有声明，以下出镜及相邻切口仍需按本版核验：' + inheritance.affected.map(row => row.index + 1).join('、')}</p>}
       <p>实际文件：{coverage.recordedFrames ?? '未知'} 帧；冻结范围：{coverage.expectedFrames} 帧。仅记录人工声明，非整片签收。</p>
       {coverage.occurrences.map(row => <details key={row.occurrenceId}>
         <summary>出镜 {row.index + 1} · {row.shotName}</summary>

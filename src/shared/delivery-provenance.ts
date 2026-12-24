@@ -81,6 +81,7 @@ export const DeliveryProvenanceActionSchema = z.strictObject({ kind: z.literal('
     z.strictObject({ kind: z.literal('append'), declarations: z.array(DeliveryReviewRangeSchema).min(1).max(DELIVERY_REVIEW_RANGE_PAGE) }),
     z.strictObject({ kind: z.literal('remove'), indexes: z.array(Time).min(1).max(DELIVERY_REVIEW_RANGE_PAGE) }),
   ]).optional(),
+  inheritReviewFromJobId: z.uuid().optional(),
   reviewRangeOffset: Time.optional(),
   includeStoredReviewRanges: z.literal(true).optional(),
   expectedReviewRangeVersion: Time.optional(),
@@ -99,6 +100,8 @@ export const DeliveryProvenanceResultSchema = z.discriminatedUnion('status', [
     transition: EditorialTransitionSchema.extend({ progress: z.number().min(0).max(1) }).optional(),
     sound: z.array(Sound.omit({ gainEnvelope: true }).extend({ sourceTimeMs: Scalar, gain: Scalar })).max(128),
     omittedSounds: Time, reviewCoverage: ReviewCoverage.optional(), reviewRangeCoverage: DeliveryReviewRangeCoverageSchema.optional(),
+    reviewInheritance: z.strictObject({ sourceJobId: z.uuid(), status: z.enum(['inherited', 'not-equivalent', 'source-unavailable']),
+      affected: z.array(z.strictObject({ occurrenceId: z.uuid(), index: Time })).max(2048) }).optional(),
   }),
 ]);
 export type DeliveryProvenanceResult = z.infer<typeof DeliveryProvenanceResultSchema>;

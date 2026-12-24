@@ -103,10 +103,17 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     await queue.open();
     const jobId = randomUUID(), outputPath = path.join(folder, 'old.mp4');
     const silentJobId = randomUUID();
+    const equivalentJobId = randomUUID();
     await queue.submit(root, { project: saved.project, revision: 7, dirty: false, openInstanceId: 12 }, {
       jobId, outputPath, target: { format: 'mp4', scope: { kind: 'sequence', sequenceId: seqId, selectedRange: true } },
     });
     await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId })).toMatchObject({ state: 'completed', released: true }),
+      { timeout: 10_000, interval: 25 });
+    await queue.submit(root, { project: saved.project, revision: 7, dirty: false, openInstanceId: 12 }, {
+      jobId: equivalentJobId, outputPath: path.join(folder, 'same.mp4'),
+      target: { format: 'mp4', scope: { kind: 'sequence', sequenceId: seqId, selectedRange: true } },
+    });
+    await vi.waitFor(async () => expect(await queue.command({ kind: 'status', jobId: equivalentJobId })).toMatchObject({ state: 'completed', released: true }),
       { timeout: 10_000, interval: 25 });
     queue.close();
     queue = new ExportQueue(makeStore(), exporter(false, 24));
@@ -227,6 +234,12 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     expect(recorded).toMatchObject({ reviewRangeCoverage: { recordVersion: 1 } });
     await expect(queue.provenance({ kind: 'provenance', jobId, timeMs: 958,
       reviewRanges: [], expectedReviewRangeVersion: 0 })).rejects.toThrow('STALE_REVIEW_RANGE');
+    const inherit = (target: string) => queue.provenance({ kind: 'provenance', jobId: target, timeMs: 0,
+      inheritReviewFromJobId: jobId, expectedReviewRangeVersion: 0 });
+    expect(DeliveryProvenanceResultSchema.parse(await inherit(equivalentJobId)))
+      .toMatchObject({ reviewInheritance: { status: 'inherited', affected: [] }, reviewRangeCoverage: { recordVersion: 1, ranges: [{ declaration: ranges[0] }] } });
+    expect(await inherit(silentJobId)).toMatchObject({ reviewInheritance: { status: 'not-equivalent', affected: [{ occurrenceId: first }, { occurrenceId: repeat }] },
+      reviewRangeCoverage: { rangeTotal: 0, recordVersion: 0 } });
     const reopenedReviewQueue = new ExportQueue(makeStore(), exporter());
     await reopenedReviewQueue.open();
     expect(await reopenedReviewQueue.provenance({ kind: 'provenance', jobId, timeMs: 958, includeStoredReviewRanges: true }))
@@ -251,8 +264,27 @@ it('reads archived repeated-shot transition and exact tape from a released, reop
     if (later.status !== 'frozen') throw new Error('Expected still valid evidence');
     expect(later.picture[1]).not.toHaveProperty('rehearsalDraftId');
     expect(later.picture[1]).toHaveProperty('selectionReason', '第二次露面故意迟一拍');
-    await rename(outputPath, path.join(folder, 'replaced-original.mp4'));
-    await writeFile(outputPath, 'other file');
+    // The published source may be replaced while the durable CAS is waiting
+    // for storage. The inherited declarations must never survive that race.
+    await queue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0,
+      reviewRanges: [], expectedReviewRangeVersion: 1 });
+    const save = ExportQueueStore.prototype.save;
+    const race = vi.spyOn(ExportQueueStore.prototype, 'save').mockImplementationOnce(async function (this: ExportQueueStore, index) {
+      await save.call(this, index);
+      await rename(outputPath, path.join(folder, 'replaced-original.mp4'));
+      await writeFile(outputPath, 'other file');
+    });
+    try {
+      await expect(queue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0,
+        inheritReviewFromJobId: jobId, expectedReviewRangeVersion: 2 })).rejects.toThrow('STALE_REVIEW_RANGE');
+    } finally { race.mockRestore(); }
+    expect(await queue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0, includeStoredReviewRanges: true }))
+      .toMatchObject({ reviewRangeCoverage: { recordVersion: 2, rangeTotal: 0 } });
+    const reopenedRaceQueue = new ExportQueue(makeStore(), exporter());
+    await reopenedRaceQueue.open();
+    expect(await reopenedRaceQueue.provenance({ kind: 'provenance', jobId: equivalentJobId, timeMs: 0, includeStoredReviewRanges: true }))
+      .toMatchObject({ reviewRangeCoverage: { recordVersion: 2, rangeTotal: 0 } });
+    reopenedRaceQueue.close();
     expect(await query(958, jobId, notes)).toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });
     expect(await queue.provenance({ kind: 'provenance', jobId, timeMs: 958, includeStoredReviewRanges: true }))
       .toEqual({ status: 'unknown', jobId, reason: 'OUTPUT_CHANGED' });

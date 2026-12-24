@@ -260,3 +260,14 @@ export function locateDeclaredDeliveryRanges(archive: DeliveryProvenanceArchive,
     }),
   };
 }
+
+/** Archive provenance is necessary but not sufficient for rendered equivalence.
+ * Compare full frozen scope, including transitions and all audio origins, without
+ * treating labels, per-shot digests or a probe as a pixel/audio proof. */
+export function equivalentDeliveryScope(a: DeliveryProvenanceArchive, b: DeliveryProvenanceArchive): boolean {
+  const scope = ({ jobId, revision, capturedAt, ...rest }: DeliveryProvenanceArchive) => {
+    void jobId; void revision; void capturedAt;
+    return rest;
+  };
+  return JSON.stringify(scope(a)) === JSON.stringify(scope(b));
+}
