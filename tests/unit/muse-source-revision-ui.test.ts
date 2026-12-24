@@ -551,7 +551,7 @@ it('previews exact source revision, lists original-shot prop review only, and se
   }
   expect(project).toEqual(original);
   editorProjectStore.open('source-revision.pandastage', project);
-  const snapshot = editorProjectStore.getSnapshot()!;
+  let snapshot = editorProjectStore.getSnapshot()!;
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const actions = { plan: vi.fn(async () => ({ ok: false as const, message: '仅核对请求' })), commit: vi.fn(), preview: vi.fn() };
@@ -567,13 +567,15 @@ it('previews exact source revision, lists original-shot prop review only, and se
     if (guiFailure === 'wrong-scope' && command.name === 'query' && command.target.kind === 'project')
       return { ok: true, data: { session: { sessionId: guiSessionId, projectId: current.project.id, instanceId: editorProjectStore.getProjectInstanceId()! },
         revision: current.revision, project: { root: 'unrelated.pandastage' } } };
-    const mutation = (command.name === 'script.prop-revision' || command.name === 'script.causal-binding') && command.action.kind !== 'plan';
+    const mutation = (command.name === 'script.prop-revision' || command.name === 'script.causal-binding' || command.name === 'script.causal-cut') && command.action.kind !== 'plan';
     if (mutation && guiFailure === 'refused') return { ok: false, code: 'REVISION_CONFLICT', message: '实际素材已变化' };
     if (mutation && guiFailure === 'unknown') return { ok: false, code: 'TIMEOUT', outcomeUnknown: true, message: '结果未确认' };
     const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
       sessionId: guiSessionId, requestId: crypto.randomUUID(), appVersion: 'test', deadlineMs: Date.now() + 5000,
       command: command.name === 'script.prop-revision' && command.action.kind !== 'plan' ? { ...command, name: 'script.prop-revision.verified' } :
-        command.name === 'script.causal-binding' && command.action.kind === 'confirm' ? { ...command, name: 'script.causal-binding.verified' } : command,
+        command.name === 'script.causal-binding' && command.action.kind === 'confirm' ? { ...command, name: 'script.causal-binding.verified' } :
+          command.name === 'script.causal-cut' && command.action.kind === 'apply' && command.action.request.migration
+            ? { ...command, name: 'script.causal-cut.verified' } : command,
     }), () => false);
     if (result.ok && command.name === 'query' && command.target.kind === 'script-source') {
       const target = command.target;
@@ -621,6 +623,15 @@ it('previews exact source revision, lists original-shot prop review only, and se
     expect(host.textContent).toContain('必须保留');
     expect(host.textContent).toContain('未定位 0 条线索提示');
     expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    const beforeSave = snapshot;
+    expect(editorProjectStore.markSaved(snapshot.project, snapshot.revision)).toBe('current');
+    snapshot = editorProjectStore.getSnapshot()!;
+    expect(snapshot).not.toBe(beforeSave);
+    expect(snapshot.project).toBe(beforeSave.project);
+    await act(async () => root.render(createElement(GenesisScriptUpdatePanel,{snapshot,actions,disabled:false,initialScript:'镜头：镜头\n对白：\n熊猫：收据。',back:()=>{},done:()=>{}})));
+    expect(field('线索依据 2').querySelector<HTMLInputElement>('input:not([type=checkbox])')!.value).toBe(causal.bindings[1]!.reason);
+    expect(host.textContent).toContain('未定位 0 条线索提示');
+    expect(field('受影响的出镜').querySelector<HTMLInputElement>('input:checked')).not.toBeNull();
     act(() => button('取消因果比较').click());
     check('按原著新版本返工');
     expect(button('预览差异').disabled).toBe(true);
@@ -836,5 +847,73 @@ it('previews exact source revision, lists original-shot prop review only, and se
     act(() => reverseButton.click());
     expect(editorProjectStore.getSnapshot()!.project.editorialSequences).toEqual(simple.editorialSequences);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    // A real migration can settle after an uncertain response and a workbench
+    // unmount. Preserve the exact admitted ID, not a new random request.
+    const migrationGui = await renderProject(confirmedTail, 'gui-migration-unknown.pandastage');
+    const prepareMigration = async () => {
+      await causalForm(migrationReview);
+      select('保留的目标出镜', occurrenceId);
+      select('同一原著素材的目标对象', originalProp.id);
+      edit('新提示作品时刻', '300');
+      act(() => button('预览迁移并删除末场').click());
+    };
+    await prepareMigration();
+    guiFailure = 'unknown';
+    await act(async () => button('采纳迁移并删除末场').click());
+    const cutWrites = () => guiBridge.mock.calls.map(call => call[0]).filter(command => command.name === 'script.causal-cut' && command.action.kind === 'apply');
+    const originalWrites = cutWrites();
+    const admitted = originalWrites.at(-1)!;
+    if (admitted.name !== 'script.causal-cut' || admitted.action.kind !== 'apply') throw Error('missing migration');
+    expect(editorProjectStore.getSnapshot()).toBe(migrationGui);
+    select('作品','');
+    select('作品',sourceId);
+    await prepareMigration();
+    expect(button('采纳迁移并删除末场').disabled).toBe(true);
+    await act(async () => button('核对原操作结果').click());
+    expect(host.textContent).toContain('尚无可确认的原操作记录');
+    expect(button('采纳迁移并删除末场').disabled).toBe(true);
+    expect(cutWrites()).toEqual(originalWrites);
+    // The actual admitted command finishes with its original operation ID.
+    const late = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: guiSessionId, requestId: crypto.randomUUID(), appVersion:'test', deadlineMs: Date.now() + 5000,
+      command: {...admitted, name:'script.causal-cut.verified'},
+    }), () => false);
+    expect(late.ok).toBe(true);
+    const lateSnapshot = editorProjectStore.getSnapshot()!;
+    expect(lateSnapshot.project.genesisScriptSources![0]!.causalCuts![0]!.request.operationId).toBe(admitted.action.request.operationId);
+    await act(async () => root.render(createElement(GenesisScriptUpdatePanel, {snapshot:lateSnapshot, actions, disabled:false,
+      initialScript:'镜头：镜头',back:()=>{},done:()=>{}})));
+    expect(button('核对原操作结果')).toBeDefined();
+    guiFailure = undefined;
+    await act(async () => button('核对原操作结果').click());
+    expect(button('核对原操作结果')).toBeUndefined();
+    expect(host.textContent).toContain('已核对原操作在当前工程中的记录');
+    expect(cutWrites()).toEqual(originalWrites);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    await renderProject(confirmedTail, 'gui-migration-other.pandastage');
+    expect(button('核对原操作结果')).toBeUndefined();
+
+    // A new native revision invalidates the old plan, but does not erase valid
+    // unrelated draft choices. A changed selected target is explicitly unselected.
+    await renderProject(project, 'gui-draft-recheck.pandastage');
+    await causalForm(causal);
+    editorProjectStore.editProject(current => ({ ...current, name: '无关项目名称手修' }), '无关手修');
+    const refresh = async () => root.render(createElement(GenesisScriptUpdatePanel, {
+      snapshot:editorProjectStore.getSnapshot()!, actions, disabled:false,initialScript:'镜头：镜头',back:()=>{},done:()=>{},
+    }));
+    await act(refresh);
+    const targetValue = (index: number) => [...field('线索依据 ' + index).querySelectorAll('label')]
+      .find(row => row.textContent?.startsWith('原生对象'))!.querySelector('select')!.value;
+    expect(targetValue(1)).toBe(causal.bindings[0]!.targetId);
+    expect(targetValue(2)).toBe(causal.bindings[1]!.targetId);
+    expect(host.textContent).not.toContain('未定位 0 条线索提示');
+    editorProjectStore.editProject(current => ({ ...current, shots:current.shots.map(row => ({ ...row,
+      layers:row.layers.map(layer => layer.id === originalProp.id ? {...layer,name:'确切对象已变化'} : layer),
+    })) }), '所选道具手修');
+    await act(refresh);
+    expect(targetValue(1)).toBe(causal.bindings[0]!.targetId);
+    expect(targetValue(2)).toBe('');
+    expect(field('线索依据 2').querySelector<HTMLInputElement>('input:not([type=checkbox])')!.value).toBe(causal.bindings[1]!.reason);
   } finally { await act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });

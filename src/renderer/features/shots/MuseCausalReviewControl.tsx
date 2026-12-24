@@ -1,9 +1,10 @@
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../../domain/scene/museCausalCut';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { MuseCausalReviewSchema, MusePropRevisionReviewSchema, type MuseCausalReview, type MusePropRevisionReview, type MusePropRevisionRequest, type MuseCausalBindingReceipt } from '../../../domain/models/museAdaptation';
 import { isNarratorDialogue } from '../../../domain/models/dialogue';
 import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSource';
 import { previewMuseCausalReview, previewMusePropRevision } from '../../../domain/scene/museAdaptation';
+import { stableReceiptJson } from '../../../domain/scene/stable-receipt-json';
 import { editorialClock, editorialView, type EditorialSpan } from '../../../domain/selectors/editorialClock';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -12,7 +13,7 @@ import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { MuseSourceRevisionControl } from './MuseSourceRevisionControl';
-import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite } from './museReviewWorkbench';
+import { invokeProp, invokeBinding, invokeCausalCut, planBindingFromWorkbench, planPropRevisionFromWorkbench, queryCausalEvidence, UncertainMuseWrite, sameMuseSnapshot, getPendingMuseWrite, subscribePendingMuseWrites, reconcileMuseWrite } from './museReviewWorkbench';
 
 const CHANNEL = { picture: '画面', dialogue: '对白', narration: '旁白', subtitle: '字幕', sound: '声音' };
 const ROLE = { motivation: '动机', prop: '道具', knowledge: '角色获知', payoff: '伏笔回收' };
@@ -22,17 +23,52 @@ type Binding = MuseCausalReview['bindings'][number];
 type Draft = { cue: string; occurrenceId: string; targetId: string; role: '' | Role; mustKeep: boolean; reason: string };
 const blank = (): Draft => ({ cue: '', occurrenceId: '', targetId: '', role: '', mustKeep: true, reason: '' });
 
-/** Remount editor selections when the opened project's actual snapshot changes.
- * A stale source or target selection must never silently become a new request. */
+/** Reset only when the actual open instance or original source version
+ * changes. Save metadata wrappers must not remount this workbench. */
 export function MuseCausalReviewControl(props: {
   snapshot: EditorProjectSnapshot; source: GenesisScriptSource; disabled: boolean;
 }) {
-  const [identity, setIdentity] = useState({ snapshot: props.snapshot, source: props.source, generation: 0 });
-  if (identity.snapshot !== props.snapshot || identity.source !== props.source) {
-    setIdentity({ snapshot: props.snapshot, source: props.source, generation: identity.generation + 1 });
-  }
-  if (!props.source.adaptation?.clues.length || !props.snapshot.project.editorialSequences?.length) return null;
-  return <Review key={identity.generation} {...props} />;
+  const { snapshot, source } = props;
+  if (!source.adaptation?.clues.length || !snapshot.project.editorialSequences?.length) return null;
+  const owner = JSON.stringify([editorProjectStore.getProjectInstanceId(), snapshot.projectRoot, snapshot.project.id,
+    source.id, source.adaptation.workId, source.adaptation.version]);
+  return <Review key={owner} {...props} />;
+}
+
+function draftContext(snapshot: EditorProjectSnapshot, source: GenesisScriptSource, sequenceId: string, draft: Draft) {
+  const [clueIndex, cueIndex] = draft.cue.split(':').map(Number);
+  const clue = source.adaptation?.clues[clueIndex!];
+  const cue = clue?.cues[cueIndex!];
+  const sequence = snapshot.project.editorialSequences?.find(row => row.id === sequenceId);
+  const span = sequence && editorialClock(editorialView(snapshot.project, sequence.id)).spans
+    .find(row => row.occurrence?.id === draft.occurrenceId);
+  const registration = span && source.shots.find(row => row.shotId === span.shot.id);
+  const occurrence = span && { occurrence: span.occurrence, takeId: span.occurrence?.takeId ??
+    snapshot.project.shotTakes?.find(row => row.shotId === span.shot.id)?.activeId ?? null };
+  const target = !span || !cue ? undefined : cue.channel === 'picture'
+    ? span.shot.layers.find(row => registration?.layerIds.includes(row.id) && row.id === draft.targetId)
+    : cue.channel === 'dialogue' || cue.channel === 'narration' ? span.shot.dialogues.find(row =>
+      isNarratorDialogue(row) === (cue.channel === 'narration') && row.id === draft.targetId &&
+      source.adaptationBindings?.some(binding => binding.shotId === span.shot.id && binding.dialogueId === row.id))
+    : cue.channel === 'subtitle' ? sequence?.subtitleCues?.find(row => row.id === draft.targetId)
+    : span.shot.audioClips.find(row => row.id === draft.targetId);
+  const assetId = target && 'source' in target && target.source.kind === 'asset' ? target.source.assetId
+    : target && 'assetId' in target ? target.assetId : undefined;
+  return { cue: cue && { clueKey: clue!.key, cue }, occurrence,
+    target: target && { target, asset: snapshot.project.assets.find(row => row.id === assetId) } };
+}
+
+function recheckDraft(before: EditorProjectSnapshot, beforeSource: GenesisScriptSource,
+  after: EditorProjectSnapshot, afterSource: GenesisScriptSource, sequenceId: string, row: Draft): Draft {
+  const old = draftContext(before, beforeSource, sequenceId, row);
+  const next = draftContext(after, afterSource, sequenceId, row);
+  if (row.cue && (!next.cue || stableReceiptJson(old.cue) !== stableReceiptJson(next.cue)))
+    return { ...row, cue: '', occurrenceId: '', targetId: '' };
+  if (row.occurrenceId && (!next.occurrence || stableReceiptJson(old.occurrence) !== stableReceiptJson(next.occurrence)))
+    return { ...row, occurrenceId: '', targetId: '' };
+  if (row.targetId && (!next.target || stableReceiptJson(old.target) !== stableReceiptJson(next.target)))
+    return { ...row, targetId: '' };
+  return row;
 }
 
 function Review({ snapshot, source, disabled }: {
@@ -49,8 +85,11 @@ function Review({ snapshot, source, disabled }: {
   const busyRef = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const isCurrent = () => mounted.current && editorProjectStore.getSnapshot() === snapshot;
-  const [unknown, setUnknown] = useState(false);
+  const instance = editorProjectStore.getProjectInstanceId();
+  const isCurrent = () => mounted.current && editorProjectStore.getProjectInstanceId() === instance &&
+    sameMuseSnapshot(snapshot, editorProjectStore.getSnapshot());
+  const pending = useSyncExternalStore(subscribePendingMuseWrites, () => getPendingMuseWrite(snapshot, source.id));
+  const unknown = !!pending;
   const [notice, setNotice] = useState('');
   const [bindingPlan, setBindingPlan] = useState<MuseCausalBindingReceipt>();
   const [bindingWithdrawal, setBindingWithdrawal] = useState<string>();
@@ -62,8 +101,8 @@ function Review({ snapshot, source, disabled }: {
     try { await operation(); }
     catch (failure) {
       if (mounted.current) {
-        if (failure instanceof UncertainMuseWrite) setUnknown(true);
-        setError(failure instanceof Error ? failure.message : '无法核实正式工程操作。');
+        // The session owner, not this component, retains uncertain writes.
+        if (!(failure instanceof UncertainMuseWrite)) setError(failure instanceof Error ? failure.message : '无法核实正式工程操作。');
       }
     } finally { busyRef.current = false; if (mounted.current) setBusy(false); }
   };
@@ -110,6 +149,35 @@ function Review({ snapshot, source, disabled }: {
   const invalidate = () => {
     setPreview(undefined); setCut(undefined); setPropPreview(undefined); setPropPlan(undefined); setBindingPlan(undefined); setBindingWithdrawal(undefined); setWithdrawal(undefined); setPropKey(''); setReplacement(''); setRevision(undefined); setError('');
   };
+  const [context, setContext] = useState({ snapshot, source });
+  if (!sameMuseSnapshot(context.snapshot, snapshot) || context.source !== source) {
+    // Recheck only chosen native targets; unrelated edits preserve selections
+    // and reasons. All confirmed plans still require the current revision.
+    setContext({ snapshot, source });
+    setDrafts(drafts.map(row => recheckDraft(context.snapshot, context.source, snapshot, source, sequenceId, row)));
+    if (!sequence) { setSequenceId(''); setAffected([]); }
+    else {
+      const previousSequence = context.snapshot.project.editorialSequences?.find(row => row.id === sequenceId);
+      setAffected(affected.filter(id => {
+        const prior = previousSequence?.occurrences.find(row => row.id === id);
+        const next = sequence.occurrences.find(row => row.id === id);
+        return !!next && stableReceiptJson(prior) === stableReceiptJson(next);
+      }));
+    }
+    if (migrationOccurrence) {
+      const prior = context.snapshot.project.editorialSequences?.find(row => row.id === sequenceId);
+      const oldSpan = prior && editorialClock(editorialView(context.snapshot.project, prior.id)).spans.find(row => row.occurrence?.id === migrationOccurrence);
+      const nextSpan = spanFor(migrationOccurrence);
+      if (!nextSpan || stableReceiptJson(oldSpan?.occurrence) !== stableReceiptJson(nextSpan.occurrence)) {
+        setMigrationOccurrence(''); setMigrationTarget('');
+      } else if (migrationTarget) {
+        const oldTarget = oldSpan?.shot.layers.find(row => row.id === migrationTarget);
+        const nextTarget = nextSpan.shot.layers.find(row => row.id === migrationTarget);
+        if (!nextTarget || stableReceiptJson(oldTarget) !== stableReceiptJson(nextTarget)) setMigrationTarget('');
+      }
+    }
+    invalidate();
+  }
   const updateDraft = (index: number, patch: Partial<Draft>) => {
     invalidate();
     setDrafts(drafts.map((row, i) => i === index ? { ...row, ...patch } : row));
@@ -211,9 +279,10 @@ function Review({ snapshot, source, disabled }: {
         const sequence = project.editorialSequences?.find(item => item.id === receipt.request.review.sequenceId);
         const occurrence = receipt.removedOccurrence ?? sequence?.occurrences.find(row => row.id === receipt.request.review.affectedOccurrenceIds[0]);
         const shot = project.shots.find(row => row.id === occurrence?.shotId);
-        return <Button key={receipt.request.operationId} variant="secondary" onClick={() => {
+        return <Button key={receipt.request.operationId} variant="secondary" disabled={unknown} onClick={() => {
           try {
             actual();
+            if(getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
             if(receipt.bindingMigration){void run(async()=>{await invokeCausalCut(snapshot,{kind:'withdraw',sourceId:source.id,
             operationId:receipt.request.operationId,confirm:true},isCurrent);invalidate();});return;}
           editorProjectStore.editProject(() => withdrawMuseCausalShorten(project, source.id, receipt.request.operationId), '撤回原著因果缩短');
@@ -292,7 +361,7 @@ function Review({ snapshot, source, disabled }: {
               sequenceId: preview.request.sequenceId, operationId: crypto.randomUUID(), binding }, isCurrent));
           })}>预览确认此条原著绑定</Button>}
           {'locator' in row && row.locator?.canOpenShot && <Button variant="secondary" onClick={() => {
-            if (editorProjectStore.getSnapshot() !== snapshot) return;
+            if (!isCurrent()) return;
             const location = row.locator!;
             const shot = project.shots.find(item => item.id === location.shotId);
             if (shot) { scenePreviewStore.clear(); shotStore.select(shot.id); timelineUiStore.seek(location.shotTimeMs, shot.durationMs); }
@@ -349,11 +418,13 @@ function Review({ snapshot, source, disabled }: {
           {cut && <><p>{cut.request.migration ? '移除独有末场出镜并迁移明确的原著画面依据，原镜头及原著记录保留' :
             cut.request.removeOccurrence ? '仅移除重复末场出镜，原镜头及前一副本保留' :
             '末次出镜源尾 ' + cut.priorOutMs + 'ms → ' + cut.request.sourceOutMs + 'ms'}，{cut.request.migration?'仅明确迁移的定位变化':'已核定位不变'}；待导演审片。</p>
-            <Button onClick={() => void run(async () => {
+            <Button disabled={unknown} onClick={() => void run(async () => {
+              if(getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
               setCut(undefined);
               const report = await queryCausalEvidence(snapshot, source, cut.request.review, isCurrent);
               actual();
               if (report.unresolved.length) throw Error('原著依据已变化，请重新比较。');
+              if(getPendingMuseWrite(snapshot, source.id)) throw new UncertainMuseWrite();
               if(cut.request.migration) await invokeCausalCut(snapshot,{kind:'apply',request:cut.request,expectedDigest:cut.beforeDigest},isCurrent);
               else editorProjectStore.editProject(() => applyMuseCausalShorten(project, cut.request, cut.beforeDigest).project, '采纳原著因果缩短');
               invalidate();
@@ -407,7 +478,12 @@ function Review({ snapshot, source, disabled }: {
       </>}
       {busy && <p role="status">正在核对正式工程…</p>}
       {notice && <p role="status">{notice}</p>}
-      {unknown && <p role="alert">道具操作结果未确认或原著绑定结果未确认，请在工程中核对已有记录，不要重复提交。</p>}
+      {pending && <><p role="alert">道具操作结果未确认或原著绑定、剪法结果未确认，请核对原操作，不要重复提交。</p>
+        <Button variant="secondary" disabled={!pending.unknown} onClick={() => void run(async () => {
+          const confirmed = await reconcileMuseWrite(snapshot, source.id, isCurrent);
+          if (confirmed) { invalidate(); setNotice('已核对原操作在当前工程中的记录。'); }
+          else setNotice('尚无可确认的原操作记录，请稍后再核对。');
+        })}>核对原操作结果</Button></>}
       {error && <p role="alert">{error}</p>}
     </fieldset>
   </details>;
