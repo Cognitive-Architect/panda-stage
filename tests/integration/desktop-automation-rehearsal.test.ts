@@ -1353,3 +1353,57 @@ it('reconstructs seeded native grid numbers after release without changing the o
     for (const batch of [a, b, c, uniform, focus]) run({ kind: 'release', setId: batch.setId });
   }
 });
+
+it('combines exact ready native candidates from distinct batches with union locks and one history entry', () => {
+  const assetId = randomUUID(), clipId = randomUUID();
+  const base = buildProject();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, name: '锁定巴掌声', kind: 'audio', relativePath: 'assets/slap.wav', mimeType: 'audio/wav', durationMs: 1000,
+  }], shots: base.shots.map(shot => shot.id === IDS.shot ? { ...shot, audioClips: [{ id: clipId, assetId,
+    name: '锁定巴掌声', role: 'sfx', offsetMs: 0, startMs: 0, endMs: 250, volume: 1 }] } : shot) });
+  editorProjectStore.open('cross-batch.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  let preview: Project | undefined;
+  const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5_000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), candidate => { preview = candidate; return true; });
+  const data = (answer: ReturnType<typeof run>) => { if (!answer.ok) throw Error(answer.message); return answer.data; };
+  const expectedRevision = initial.revision;
+  const lock = [{ field: 'shots' }, { id: IDS.shot }, { field: 'audioClips' }, { id: clipId }];
+  const start = (label: string, operations: unknown[], lockedPaths?: unknown[][]) => {
+    const setId = randomUUID();
+    data(run({ kind: 'start-batch', planId: setId, expectedRevision, goal: label, shotIds: [IDS.shot],
+      variants: [{ label, operations }], ...(lockedPaths && { lockedPaths }) }));
+    const candidateId = (data(run({ kind: 'batch-status', setId })).rows as { id: string }[])[0]!.id;
+    expect(run({ kind: 'batch-advance', setId, expectedRevision, candidateIds: [candidateId] }))
+      .toMatchObject({ ok: true, data: { ready: 1 } });
+    return { setId, candidateVersion: 1, pick: { candidateId, scope: { shotIds: [IDS.shot] } } };
+  };
+  const position = start('位移', [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+    edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': 72 } } }], [lock]);
+  const camera = start('机位', [{ name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'mode', mode: 'manual' } },
+    { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'key.set', timeMs: 500, changes: { zoom: 1.35 } } }]);
+  const sound = start('独立有声候选', [{ name: 'audio.edit', shotId: IDS.shot, clipId, edit: { kind: 'volume', volume: 0.4 } }]);
+  const combine = (picks: unknown[]) => run({ kind: 'combine-batches', expectedRevision, label: '跨批合版', picks });
+  expect(combine([{ ...position, candidateVersion: 2 }, camera])).toMatchObject({ ok: false });
+  expect(combine([position, sound])).toMatchObject({ ok: false });
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  const merged = data(combine([position, camera]));
+  expect(merged.sourceBatches).toMatchObject([position, camera].map(({ setId, candidateVersion, pick }) =>
+    ({ setId, candidateVersion, candidateId: pick.candidateId })));
+  const candidate = merged.candidate as { id: string };
+  expect(run({ kind: 'preview', setId: merged.setId, candidateId: candidate.id, shotId: IDS.shot })).toMatchObject({ ok: true });
+  expect(preview?.shots[0]?.camera).toMatchObject({ mode: 'manual', keys: expect.arrayContaining([expect.objectContaining({ zoom: 1.35 })]) });
+  expect(preview?.shots[0]?.audioClips).toEqual(project.shots[0]?.audioClips);
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  for (const source of [position, camera, sound]) expect(run({ kind: 'batch-status', setId: source.setId })).toMatchObject({ ok: true, data: { ready: 1 } });
+  expect(run({ kind: 'confirm', setId: merged.setId, candidateId: candidate.id, expectedRevision })).toMatchObject({ ok: true, data: { changed: true } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]?.audioClips).toEqual(project.shots[0]?.audioClips);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(initial.project);
+  expect(combine([position, camera])).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+  for (const setId of [merged.setId, position.setId, camera.setId, sound.setId]) run({ kind: 'release', setId });
+});

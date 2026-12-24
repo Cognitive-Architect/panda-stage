@@ -611,6 +611,9 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
     z.strictObject({ kind: z.literal('derive'), setId: z.uuid(), candidateId: z.uuid().optional(), variant }),
     z.strictObject({ kind: z.literal('compare'), setId: z.uuid(), candidateIds: z.array(z.uuid()).min(1).max(32), includeValues: z.boolean().optional() }),
     ObserveRehearsalActionSchema,
+    z.strictObject({ kind: z.literal('combine-batches'), expectedRevision: TimeMsSchema, label: z.string().trim().min(1).max(120),
+      picks: z.array(z.strictObject({ setId: z.uuid(), candidateVersion: z.int().positive(), pick })).min(2).max(32)
+        .refine(rows => new Set(rows.map(row => row.setId)).size >= 2, 'Choose at least two distinct batches.') }),
     z.strictObject({ kind: z.literal('combine'), setId: z.uuid(), label: z.string().trim().min(1).max(120),
       expectedRevision: z.number().int().nonnegative().optional(),
       picks: z.array(pick).min(1).max(32),

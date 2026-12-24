@@ -120,6 +120,7 @@ type Set = {
   comicLiveArtwork?: Map<string, NonNullable<RehearsalDraft['comicLiveArtwork']>>;
   comicChoiceHistoryUnavailable?: true;
   explicitBatchArtwork?: true;
+  crossBatchLocks?: RehearsalSelector[][];
   castingOnly?: true;
   voiceAudition?: { level: 'matched-copy' | 'manual-copy'; evidence: Map<string, ReturnType<typeof buildVoiceAudition>[number]['evidence']>; previewed: globalThis.Set<string> };
   originalAudioIds?: ReadonlySet<string>;
@@ -646,7 +647,8 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
   }
 
   function makeCandidate(set: Set, label: string, project: Project, parents: Candidate[], origin: readonly AttributedChange[] = [], combined = false, inherited = new Set<string>(), artworkVersions: readonly ShotArtworkVersions[] = [], compactId?: string, batchArtwork: readonly BatchArtworkBinding[] = [], explicitRetime?: RetimeBaseline[number]) {
-    if (set.batch?.lockedPaths && changedRehearsalLocks(set.base, project, set.batch.lockedPaths).length) {
+    const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
+    if (locks && changedRehearsalLocks(set.base, project, locks).length) {
       throw new Error('候选改动了导演锁定的内容。');
     }
     const changes = withSources(rehearsalChanges(set.base, project, set.shotIds, set.scopeOptions), origin);
@@ -1939,8 +1941,54 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
 
     if (action.kind === 'sequence-recall' || action.kind === 'sequence-list' || action.kind === 'sequence-discard')
       return { ok: false, code: 'UNAVAILABLE', message: '留存计划须经桌面草稿存储处理。' };
+    if (action.kind === 'combine-batches') {
+      if (action.expectedRevision !== editor.current.revision)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '正式工程已改变，请重新核对跨批来源。' };
+      const base = editor.current.project;
+      const identity = batchBaselineDigest(base);
+      const sources = action.picks.map(({ setId, candidateVersion, pick }) => {
+        const origin = sets.get(setId);
+        const candidate = origin?.candidates.get(pick.candidateId);
+        if (!origin?.batch || origin.batch.grid || origin.revision !== action.expectedRevision ||
+            batchBaselineDigest(origin.base) !== identity || !candidate || candidate.version !== candidateVersion ||
+            !origin.batch.rows.some(row => row.id === candidate.id && row.status === 'ready') ||
+            candidate.retained || candidate.adoptionGate || candidate.artworkVersions.length || candidate.batchArtworkBindings?.length)
+          throw new Error('只接受当前同一正式基线、已完成且明确版本的普通批次原生候选；素材换源、网格文件证据或特殊授权须原路径核对。');
+        return { origin, candidate, pick };
+      });
+      const shotIds = sources[0]!.origin.shotIds;
+      const scopeKey = JSON.stringify([...shotIds].sort());
+      if (sources.some(({ origin }) => JSON.stringify([...origin.shotIds].sort()) !== scopeKey))
+        throw new Error('跨批镜头范围不一致，请使用同一镜头范围重新排练。');
+      const locks = [...new Map(sources.flatMap(({ origin }) => origin.batch!.lockedPaths ?? [])
+        .map(path => [pathKey(path), path])).values()];
+      const bridge: Set = { id: crypto.randomUUID(), goal: action.label, shotIds, base, revision: action.expectedRevision,
+        scopeOptions: {}, crossBatchLocks: locks, candidates: new Map(sources.map(({ candidate }) => [candidate.id, candidate])) };
+      // Borrow immutable candidates only while running the same native combine.
+      // Do not move or release source batch rows. Drop bridge on rejection.
+      sets.set(bridge.id, bridge);
+      let keep = false;
+      try {
+        const merged = executeDesktopRehearsal({ name: 'rehearsal', session, action: {
+          kind: 'combine', setId: bridge.id, label: action.label, expectedRevision: action.expectedRevision,
+          picks: sources.map(({ pick }) => pick), conflictPolicy: 'report',
+        } }, editor);
+        if (!merged.ok || merged.data.status === 'conflict') return merged;
+        for (const { candidate } of sources) bridge.candidates.delete(candidate.id);
+        keep = true;
+        return result({ ...merged.data, sourceBatches: sources.map(({ origin, candidate }) => ({
+          setId: origin.id, candidateId: candidate.id, candidateVersion: candidate.version, label: candidate.label,
+        })), baselineDigest: identity, mediaEvidence: 'catalog-only', lockedPaths: locks });
+      } finally {
+        if (!keep) sets.delete(bridge.id);
+      }
+    }
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
+    if (set.crossBatchLocks && !['combine', 'compare', 'observe', 'preview', 'confirm', 'release'].includes(action.kind))
+      return { ok: false, code: 'INVALID_REQUEST', message: '跨批合版只在当前正式版本核对采纳，不派生或留存旧授权。' };
+    if (set.crossBatchLocks && set.revision !== editor.current.revision && action.kind !== 'release')
+      return { ok: false, code: 'REVISION_CONFLICT', message: '跨批来源已过期，请重新选择。' };
     if (action.kind === 'sequence-status') {
       if (!set.sequence) return { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
       const data = sequenceProgress(set);
@@ -3137,8 +3185,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         if (framingReview.length) return result({ status: 'conflict', reason: 'framing-context-changed',
           shotIds: framingReview, candidateId: candidate.id, revision: editor.current.revision,
           message: '同一镜头的表情和机位已有并行变更。保留旧候选用于比较，从当前版本重新试演后再决定是否采纳。' });
-        if (set.batch?.lockedPaths) {
-          const conflicts = changedRehearsalLocks(current, rebased.project, set.batch.lockedPaths);
+        const locks = set.batch?.lockedPaths ?? set.crossBatchLocks;
+        if (locks) {
+          const conflicts = changedRehearsalLocks(current, rebased.project, locks);
           if (conflicts.length) return result({ status: 'conflict', conflicts, revision: editor.current.revision,
             message: '采纳会改动导演锁定的内容。' });
         }
