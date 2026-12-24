@@ -1,3 +1,4 @@
+import { IntentionalMissScopeSchema } from '../domain/models/editorialSequence';
 import { z } from 'zod';
 import { ExportObservationRegionSchema } from './desktop-frame-observation';
 
@@ -16,19 +17,23 @@ export const AuthoredReviewSourceSchema = z.strictObject({
   kind: z.enum(['dialogue', 'timeline-event', 'audio-clip', 'marker']), id: z.uuid(),
 });
 export type AuthoredReviewSource = z.infer<typeof AuthoredReviewSourceSchema>;
-const EditorialTechnique = z.strictObject({
+const AirborneTechnique = z.strictObject({
   kind: z.literal('intentional-airborne'), startOffsetMs: Frame.max(10000).optional(), endOffsetMs: Frame.positive().max(10000).optional(),
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
+const EditorialTechnique = z.union([AirborneTechnique,
+  z.strictObject({kind:z.literal('intentional-miss'),relation:IntentionalMissScopeSchema})]);
 const EditorialTechniqueEvidence = z.strictObject({
-  kind: z.literal('intentional-airborne'), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
+  kind: z.enum(['intentional-airborne','intentional-miss']), status: z.enum(['declared-in-window', 'outside-window', 'unavailable']),
   sourceStartMs: Frame.optional(), sourceEndMs: Frame.optional(), recorded: z.literal(true).optional(),
   reason: z.string().optional(),
+  relation: IntentionalMissScopeSchema.optional(), geometry: z.literal('unverified').optional(),
 });
 export const EditorialReviewClueSchema = z.strictObject({
   occurrenceId: z.uuid(), frame: Frame, category: z.enum(['binding', 'timing', 'composition']),
   expectation: z.string().trim().min(1).max(180), note: z.string().trim().min(1).max(180),
   layerId: z.uuid().optional(), source: AuthoredReviewSourceSchema.optional(), technique: EditorialTechnique.optional(),
-}).refine(row => !row.technique || Boolean(row.layerId && row.source?.kind === 'timeline-event'),
+}).refine(row => !row.technique || Boolean(row.layerId && (row.technique.kind === 'intentional-miss' ?
+  row.layerId !== row.technique.relation.propLayerId && !row.source : row.source?.kind === 'timeline-event')),
   'A declared technique needs the exact actor and timeline event.');
 export type EditorialReviewClue = z.infer<typeof EditorialReviewClueSchema>;
 export const EditorialReviewEvidenceSchema = z.strictObject({

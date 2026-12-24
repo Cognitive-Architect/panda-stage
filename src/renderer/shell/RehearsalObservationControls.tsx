@@ -1252,9 +1252,11 @@ export function RehearsalObservationControls({
             row.editorialEvidence.position.sourceTimeMs + ' ms' : '未定位到同一实际出镜'}
           {' · '}{({ matched: '原生定位已核对', unavailable: '缺同一对象或事件依据', 'not-requested': '未指定对象或事件' })[row.editorialEvidence.authored]}
           {row.editorialEvidence.technique && (' · ' + (row.editorialEvidence.technique.recorded ? '已保存声明 · ' : '') + ({
-            'declared-in-window': '故意腾空（导演声明），其他疑点仍需核对',
-            'outside-window': '不在故意腾空时段',
-            unavailable: '无同一演员的明确腾空事件依据',
+            'declared-in-window': row.editorialEvidence.technique.kind === 'intentional-miss'
+              ? '有意漏接（导演声明、实际接触未核验），其他疑点仍需核对' : '故意腾空（导演声明），其他疑点仍需核对',
+            'outside-window': '不在声明时段',
+            unavailable: row.editorialEvidence.technique.kind === 'intentional-miss'
+              ? '缺少同一接手人、手骨及道具握点的原生依据' : '无同一演员的明确腾空事件依据',
           })[row.editorialEvidence.technique.status])}
           {row.editorialEvidence.technique?.reason && (' · 原声明：' + row.editorialEvidence.technique.reason)}
           {row.editorialEvidence.techniqueSamples && (' · 邻帧声明：' + row.editorialEvidence.techniqueSamples.map(sample =>

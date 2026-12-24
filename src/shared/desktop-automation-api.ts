@@ -1551,6 +1551,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     z.strictObject({ kind: z.literal('save'), sequenceId: z.uuid(), expectedRevision: TimeMsSchema, mix: EditorialAudioMixSchema }),
   ]) }),
   z.strictObject({ name: z.literal('editorial.sequence'), ...Scene, action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('miss.declare'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), shotId: z.uuid(),
+      expectedTakeId: z.uuid().nullable(), clue: EditorialReviewClueSchema }),
     z.strictObject({ kind: z.literal('airborne.declare'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), shotId: z.uuid(),
       expectedTakeId: z.uuid().nullable(), clue: EditorialReviewClueSchema }),
     z.strictObject({ kind: z.literal('take-audition'), expectedRevision: TimeMsSchema, sequenceId: z.uuid(), occurrenceId: z.uuid(),

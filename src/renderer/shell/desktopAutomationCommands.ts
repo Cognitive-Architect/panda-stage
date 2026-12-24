@@ -3,7 +3,7 @@ import { planMusePropRevision, applyMusePropRevision, withdrawMusePropRevision }
 import { directorStyleOccurrenceScope } from '../../shared/desktop-automation-director-api';
 import { planMuseCausalShorten, applyMuseCausalShorten, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { editFollowMethodLibrary } from '../../domain/services/FollowMethodLibrary';
-import { saveIntentionalAirborne } from '../../shared/rehearsal-editorial-observation';
+import { saveIntentionalAirborne, saveIntentionalMiss } from '../../shared/rehearsal-editorial-observation';
 import { applyMuseRuleUpgrade } from '../../domain/scene/museAdaptation';
 import { separateArtworkOccurrence } from '../../domain/services/EditorialArtworkOccurrenceService';
 import { PropGroupService } from '../../domain/services/PropGroupService';
@@ -1205,6 +1205,11 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const { action } = command, project = current.project;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'miss.declare') {
+        const next = saveIntentionalMiss(project,action.sequenceId,action.shotId,action.clue,action.expectedTakeId);
+        editorProjectStore.editProject(() => next, '保存有意漏接声明');
+        return outcome(current.revision,{status:'miss-declared'});
+      }
       if (action.kind === 'airborne.declare') {
         const next = saveIntentionalAirborne(project, action.sequenceId, action.shotId, action.clue, action.expectedTakeId);
         editorProjectStore.editProject(() => next, '保存有意腾空声明');

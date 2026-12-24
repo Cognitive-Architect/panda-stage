@@ -21,6 +21,16 @@ export const IntentionalAirborneDeclarationSchema = z.strictObject({
   endOffsetMs: Time.positive().max(10_000).optional(), reason: z.string().trim().min(1).max(180),
 }).refine(row => row.endOffsetMs === undefined || (row.startOffsetMs ?? 0) < row.endOffsetMs);
 export type IntentionalAirborneDeclaration = z.infer<typeof IntentionalAirborneDeclarationSchema>;
+export const IntentionalMissScopeSchema = z.strictObject({
+  propLayerId: IdSchema, handId: IdSchema, gripMarkId: IdSchema,
+  startFrame: Time.max(1_000_000), endFrame: Time.max(1_000_000),
+}).refine(row => row.endFrame > row.startFrame && row.endFrame - row.startFrame <= 288, '漏接声明需要明确有界帧段。');
+export const IntentionalMissDeclarationSchema = z.strictObject({
+  projectId: IdSchema, sequenceId: IdSchema, occurrenceId: IdSchema, shotId: IdSchema,
+  takeId: IdSchema.nullable(), layerId: IdSchema, characterId: IdSchema,
+  relation: IntentionalMissScopeSchema, identity: z.hash('sha256'),
+  reason: z.string().trim().min(1).max(180),
+});
 export const EditorialOccurrenceSchema = z.strictObject({
   id: IdSchema, shotId: IdSchema, takeId: IdSchema.optional(),
   sourceInMs: Time, sourceOutMs: Time,
@@ -37,6 +47,9 @@ export const EditorialOccurrenceSchema = z.strictObject({
   }).optional(),
   intentionalAirborne: z.array(IntentionalAirborneDeclarationSchema).max(16)
     .refine(rows => new Set(rows.map(row => row.eventId + '/' + row.layerId)).size === rows.length).optional(),
+  intentionalMisses: z.array(IntentionalMissDeclarationSchema).max(16)
+    .refine(rows => new Set(rows.map(row=>[row.layerId,row.relation.propLayerId,row.relation.handId,row.relation.gripMarkId,
+      row.relation.startFrame,row.relation.endFrame].join('/'))).size===rows.length).optional(),
   rehearsalDraft: z.strictObject({ draftId: IdSchema, takeId: IdSchema }).optional(),
 }).refine(row => row.sourceOutMs > row.sourceInMs, '引用需要正时长。');
 export const EditorialMarkerSchema = z.strictObject({ id: IdSchema, timeMs: Time, label: NameSchema,

@@ -27,7 +27,7 @@ function basis(project: Project, request: MuseCausalShorten) {
       sequence.transitionChoices?.length || sequence.range || occurrence.transitionIn ||
       occurrence.takeId || occurrence.reverse || (occurrence.rate ?? 1) !== 1 || occurrence.dialogueOffsetMs ||
       occurrence.exchange || occurrence.pickupSelection || occurrence.cueRetimeSelection ||
-      occurrence.intentionalAirborne?.length || occurrence.rehearsalDraft || occurrence.selectionReason || occurrence.selectionReasonTakeId ||
+      occurrence.intentionalAirborne?.length || occurrence.intentionalMisses?.length || occurrence.rehearsalDraft || occurrence.selectionReason || occurrence.selectionReasonTakeId ||
       project.shotTakes?.some(row => row.shotId === shot.id) || shot.sharedSceneLink)
     throw Error('存在复杂出镜、时钟或已确认剪辑选择；保留原版。');
   return { source, adaptation: source.adaptation, sequence, occurrence, shot };
@@ -47,7 +47,8 @@ function assertNoSavedDependants(project: Project, sequenceId: string) {
     row.transitionChoices?.some(receipt => receipt.choice.sequenceId === sequenceId) ||
     row.occurrences.some(occurrence => occurrence.pickupSelection?.input.sequenceId === sequenceId ||
       occurrence.cueRetimeSelection?.sequenceId === sequenceId ||
-      occurrence.intentionalAirborne?.some(item => item.sequenceId === sequenceId))
+      occurrence.intentionalAirborne?.some(item => item.sequenceId === sequenceId) ||
+      occurrence.intentionalMisses?.some(item => item.sequenceId === sequenceId))
   )) || project.shotSplitReceipts?.some(receipt => receipt.splitPairs.some(pair => pair.sequenceId === sequenceId)) ||
     project.shots.some(shot => refers(shot) || project.shotTakes?.find(row => row.shotId === shot.id)?.takes.some(take =>
       take.overrides.length > 0 && refers(readShotTake(shot, take.overrides)))) ||

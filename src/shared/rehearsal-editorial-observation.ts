@@ -1,3 +1,6 @@
+import { resolveCharacterPartVisualSource, resolveExpressionVisualSource, resolveMouthVisualSource } from '../domain/models/character';
+import { contactHandBones } from '../domain/character-semantic-slots';
+import { collectExportPreparationMedia } from '../domain/export-preparation';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Layer } from '../domain/models/layer';
@@ -8,7 +11,7 @@ import { stableReceiptJson } from '../domain/scene/stable-receipt-json';
 import { applyRehearsalChanges, readRehearsalValue, readShotTake, shotTakeOverrides, type RehearsalChange, type RehearsalScopeOptions } from '../domain/services/RehearsalChanges';
 import { rehearsalSemanticContext } from '../domain/services/rehearsal-semantic-guards';
 import { reachableCompositionShots } from '../domain/composition-playback';
-import { IntentionalAirborneDeclarationSchema, type EditorialTransition } from '../domain/models/editorialSequence';
+import { IntentionalAirborneDeclarationSchema, IntentionalMissDeclarationSchema, type EditorialTransition } from '../domain/models/editorialSequence';
 import { ANY_EVENT_TYPE_LABEL } from '../domain/services/TimelineEventBatchService';
 import type { Project } from '../domain/models/project';
 import { editorialClock, editorialSequence, editorialView } from '../domain/selectors/editorialClock';
@@ -21,7 +24,7 @@ import { mapProjectTime } from '../domain/selectors/projectTime';
 import { auditSourceActiveAt, matchesAuditNoteSource } from '../domain/services/rehearsalObservationAudit';
 import type { AuthoredReviewSource, EditorialReviewClue } from './rehearsal-observation-audit';
 import { resolveExportScope } from './export-types';
-import { resolveActiveSkinIdAtTime, resolveLayerCharacter } from '../domain/selectors/layerCharacterAppearance';
+import { resolveActiveSkinIdAtTime, resolveLayerCharacter, activeRiglessAppearance, resolveEffectiveRig } from '../domain/selectors/layerCharacterAppearance';
 
 export function rehearsalEditorialObservation(project: Project, sequenceId: string | undefined, startFrame: number, endFrame: number) {
   const audition = editorialView(project, sequenceId);
@@ -114,6 +117,72 @@ function airborneActorIdentity(project: Project, shot: Shot, actor: Layer, sourc
   return bytesToHex(sha256(stableReceiptJson({ source, appearance: actor.characterAppearance, skinId, registration })));
 }
 
+type MissRelation = z.infer<typeof import('../domain/models/editorialSequence').IntentionalMissScopeSchema>;
+function missIdentity(project:Project,shotId:string,occurrenceId:string,layerId:string,relation:MissRelation) {
+  const at = (frame:number) => editorialReviewFrame(project,shotId,occurrenceId,frame);
+  const first=at(relation.startFrame),last=at(relation.endFrame-1);
+  if (!first || !last || first.transition || last.transition || first.span?.reverse || first.span?.rate!==1) return;
+  const actor=first.shot.layers.find(row=>row.id===layerId);
+  const prop=first.shot.layers.find(row=>row.id===relation.propLayerId);
+  if (actor?.source.kind!=='character'||prop?.source.kind!=='asset'||actor.id===prop.id) return;
+  const characterId=actor.source.characterId;
+  const character=project.characters.find(row=>row.id===characterId);
+  if (character?.mode!=='adaptive-parts'||activeRiglessAppearance(character,actor)||
+      !contactHandBones(resolveEffectiveRig(character,actor)).some(row=>row.id===relation.handId)||
+      !prop.contactMarks?.some(row=>row.id===relation.gripMarkId&&row.kind==='grip')) return;
+  // Export collection is visibility-dependent. Seal the actual selected
+  // prop and all explicitly projected raster registrations even if hidden;
+  // a rendered collection alone is not source identity evidence.
+  const mediaIds=new Set([prop.source.assetId]);
+  const register=(source:{kind:string;assetId?:string}|null|undefined)=>{
+    if (!source) return true;
+    if (source.kind!=='image'||!source.assetId) return false;
+    mediaIds.add(source.assetId); return true;
+  };
+  for (const layer of [actor,prop]) for (const row of collectExportPreparationMedia(
+    {...project,shots:[first.shot]},layer.id,undefined,[])) mediaIds.add(row.asset.id);
+  const skins=[];
+  for(let frame=relation.startFrame;frame<relation.endFrame;frame++) {
+    const sample=at(frame);
+    if (!sample||sample.transition) return;
+    const activeSkin=resolveActiveSkinIdAtTime(character,actor,sample.shot.timelineEvents,sample.sourceTimeMs);
+    const resolved=resolveLayerCharacter(project,actor,activeSkin);
+    if (resolved?.mode!=='adaptive-parts'||!resolved.bones?.some(row=>row.id===relation.handId)||
+        resolved.talkingAnimationId||Object.keys(resolved.expressionTalkingSources??{}).length||
+        sample.shot.timelineEvents.some(event=>event.layerId===actor.id&&event.type==='character-action'&&
+          auditSourceActiveAt(event,sample.sourceTimeMs)&&resolved.actions?.some(action=>action.id===event.actionId&&'animationId' in action))||
+        !resolved.parts.every(part=>register(resolveCharacterPartVisualSource(part)))||
+        !(resolved.expressions??[]).every(expression=>register(resolveExpressionVisualSource(expression)))||
+        !register(resolveMouthVisualSource(resolved))||
+        !(resolved.mouthPoseSet?.poses??[]).every(pose=>register(pose.source))) return;
+    skins.push(activeSkin);
+  }
+  const media=[...mediaIds].sort().map(id=>project.assets.find(row=>row.id===id));
+  // Only ordinary raster registrations are proven here; dynamic FLA or
+  // animation-backed sources need their own definition-level proof.
+  if (media.some(row=>row?.kind!=='image'||!row.sha256||row.flaGraphicFrame||
+      !['image/png','image/jpeg','image/webp','image/gif','image/bmp'].includes(row.mimeType))) return;
+  const takeId=first.span?.occurrence?.takeId??project.shotTakes?.find(row=>row.shotId===shotId)?.activeId??null;
+  return {characterId,takeId,identity:bytesToHex(sha256(stableReceiptJson({relation,actor,prop,
+    context:first.shot,character,media,skins,fps:project.fps,firstSource:first.sourceTimeMs,lastSource:last.sourceTimeMs,takeId})))};
+}
+
+export function saveIntentionalMiss(project:Project,sequenceId:string,shotId:string,clue:EditorialReviewClue,expectedTakeId:string|null) {
+  const sequence=editorialSequence(project,sequenceId), occurrence=sequence?.occurrences.find(row=>row.id===clue.occurrenceId);
+  const audition=editorialView(project,sequenceId);
+  if (!sequence||!occurrence||clue.technique?.kind!=='intentional-miss'||!clue.layerId||
+      (occurrence.takeId??null)!==expectedTakeId||clue.frame<clue.technique.relation.startFrame||clue.frame>=clue.technique.relation.endFrame)
+    throw Error('请选择当前出镜和明确的漏接帧段。');
+  const relation=clue.technique.relation;
+  const proof=missIdentity(audition,shotId,occurrence.id,clue.layerId,relation);
+  if (!proof) throw Error('未核实具体接手者、手骨、道具握点或帧段；未保存声明。');
+  const value=IntentionalMissDeclarationSchema.parse({projectId:project.id,sequenceId,occurrenceId:occurrence.id,shotId,
+    ...proof,layerId:clue.layerId,relation,reason:clue.note});
+  return saveEditorialSequence(project,{...sequence,occurrences:sequence.occurrences.map(row=>row.id!==occurrence.id?row:{
+    ...row,intentionalMisses:[...(row.intentionalMisses??[]).filter(entry=>entry.layerId!==value.layerId||
+      stableReceiptJson(entry.relation)!==stableReceiptJson(value.relation)),value]})});
+}
+
 export function editorialReviewPosition(audition: Project, shotId: string, clue: EditorialReviewClue) {
   const sample = editorialReviewFrame(audition, shotId, clue.occurrenceId, clue.frame);
   if (!sample) return;
@@ -122,7 +191,22 @@ export function editorialReviewPosition(audition: Project, shotId: string, clue:
     (!clue.source || matchesAuditNoteSource(shot, sourceTimeMs, clue.source, clue.layerId));
   const saved = span?.occurrence?.intentionalAirborne?.find(row => row.layerId === clue.layerId &&
     clue.source?.kind === 'timeline-event' && row.eventId === clue.source.id);
-  const declaration = saved ?? clue.technique;
+  const miss = clue.technique?.kind==='intentional-miss' ? clue.technique.relation : undefined;
+  if (miss && clue.layerId) {
+    const found=span?.occurrence?.intentionalMisses?.find(row=>row.layerId===clue.layerId &&
+      stableReceiptJson(row.relation)===stableReceiptJson(miss));
+    const proof=missIdentity(audition,shotId,clue.occurrenceId,clue.layerId,miss);
+    const valid=proof && !transition && (!found || found.projectId===audition.id &&
+      found.sequenceId===audition.activeEditorialSequenceId && found.occurrenceId===clue.occurrenceId && found.shotId===shotId &&
+      found.characterId===proof.characterId && found.takeId===proof.takeId && found.identity===proof.identity);
+    return {position:{occurrenceId:clue.occurrenceId,shotId,frame:clue.frame,timeMs,sourceTimeMs,
+      ...(span?.occurrence?.takeId&&{takeId:span.occurrence.takeId})},
+      technique:{kind:'intentional-miss' as const,relation:miss,geometry:'unverified' as const,
+        ...(found&&{recorded:true as const,reason:found.reason}),
+        status:valid ? clue.frame>=miss.startFrame&&clue.frame<miss.endFrame?'declared-in-window' as const:'outside-window' as const:'unavailable' as const},
+      authored:valid?'matched' as const:'unavailable' as const};
+  }
+  const declaration = saved ?? (clue.technique?.kind==='intentional-airborne' ? clue.technique : undefined);
   const technique = declaration && (() => {
     const kind = 'intentional-airborne' as const;
     const recorded = saved ? { recorded: true as const, reason: saved.reason } : {};
@@ -161,7 +245,7 @@ export function saveIntentionalAirborne(project: Project, sequenceId: string, sh
   const event = clue.source?.kind === 'timeline-event' && sample?.shot.timelineEvents.find(row =>
     row.id === clue.source?.id && row.layerId === actor?.id && (row.type === 'character-action' || row.type === 'move'));
   const effectiveTake = occurrence?.takeId ?? project.shotTakes?.find(row => row.shotId === shotId)?.activeId ?? null;
-  if (!sequence || !occurrence || !sample || sample.transition || !actor || actor.source.kind !== 'character' || !event || !clue.technique || !auditSourceActiveAt(event, sample.sourceTimeMs) ||
+  if (!sequence || !occurrence || !sample || sample.transition || !actor || actor.source.kind !== 'character' || !event || clue.technique?.kind !== 'intentional-airborne' || !auditSourceActiveAt(event, sample.sourceTimeMs) ||
       (occurrence.takeId ?? null) !== expectedTakeId || effectiveTake &&
       !project.shotTakes?.some(row => row.shotId === shotId && row.takes.some(take => take.id === effectiveTake)) ||
       clue.technique.endOffsetMs !== undefined && event.startMs + clue.technique.endOffsetMs > event.endMs ||
