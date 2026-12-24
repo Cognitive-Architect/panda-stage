@@ -540,6 +540,8 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       const groups = action.kind === 'reverse' ? action.groups : undefined;
       const selection = action.kind === 'reverse' ? action.selection : undefined;
       const preserveConflicts = action.kind === 'reverse' ? action.preserveConflicts : undefined;
+      if (preserveConflicts && !selection && !saved.styleChoice)
+        return fail('INVALID_REQUEST', 'Choose a recorded style or source selection before preserving conflicts.');
       if (selection && !directorSelections(saved).some(source =>
         source.candidateId === selection.candidateId && source.candidateVersion === selection.candidateVersion &&
         source.selectionId === selection.selectionId)) {

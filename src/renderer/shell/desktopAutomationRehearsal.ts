@@ -131,7 +131,7 @@ type Set = {
   sequence?: SequencePlan;
   batch?: { rows: BatchRow[]; signature: string; grid?: Grid; baselineDigest?: string; gridCost?: number; lockedPaths?: RehearsalSelector[][]; autoStatus?: AutoBatchStatus; runner?: BatchRunner;
     measurement?: { basis: string; cost: number; candidates: WeakMap<Candidate, { version: number; signature: string; value: RehearsalBatchMeasurement }> } };
-  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
+  intent?: { mode?: 'style-camera' | 'style-sound' | 'style-gaze' | 'style-scene'; styleCameraTimeMs?: number; styleRuleId?: string; styleGaze?: DirectorStyleGazeReceipt; styleReaction?: DirectorStyleReactionReceipt; revealed: boolean; viewed: Map<string, number>; notes: Map<string, IntentNote & { version: number }>; skipped: number[] };
 };
 type Editor = {
   current: { project: Project; revision: number };
@@ -1303,6 +1303,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const set: Set = { id: crypto.randomUUID(), goal: style ? styleGoal : '导演意图排练', base, revision: editor.current.revision,
         shotIds: [action.shotId], scopeOptions: {}, candidates: new Map(), intent: {
           ...(style ? { mode: action.kind === 'style-sound-start' ? 'style-sound' as const : action.kind === 'style-gaze-start' ? 'style-gaze' as const : action.kind === 'style-scene-start' ? 'style-scene' as const : 'style-camera' as const } : {}),
+          ...(action.kind === 'style-camera-start' && { styleCameraTimeMs: action.timeMs, styleRuleId: action.inheritedStyleId }),
           ...(styleReaction && { styleReaction }), ...(styleGaze && { styleGaze }), revealed: false, viewed: new Map(), notes: new Map(), skipped: draft.skipped,
         } };
       const order = draft.trials.map(row => ({ row, random: crypto.randomUUID() })).sort((a, b) => a.random.localeCompare(b.random));
@@ -3230,7 +3231,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           return result({ status: 'confirmation-draft-ready', candidateId: candidate.id, revision: editor.current.revision, confirmationId,
             ...(proof && { adoptionProof: proof, adoptionTargets }), ...(set.sequence?.mixed && { sequenceMedia: set.sequence.media }), retainedDraft: retainedDraft(candidate, changes, candidate.id, true) });
         }
-        const namedReview = action.directorNote ?? (repair ? '脚步试修 · ' + candidate.label :
+        const namedReview = action.directorNote ?? (set.intent?.mode ? '风格采纳 · ' + candidate.label : repair ? '脚步试修 · ' + candidate.label :
           candidate.artworkVersions.length ? '画稿换源 · ' + candidate.label.slice(0, 100) :
             adoption?.mode === 'produce' ? '整段采纳 · ' + candidate.label.slice(0, 100) : candidate.combined ? candidate.label : undefined);
         // Comic Cue deliberately has no reusable Director receipt; ordinary,
@@ -3240,7 +3241,25 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           const preparedReceipt = prepareDirectorReview(current, rebased.project, set.shotIds, reviewTitle, set.scopeOptions);
           const exactRootMoves = completeRootMoveOrigins(preparedReceipt.changes, candidate.changes);
           const pickedRootMoves = candidate.combined ? completeRootMoveOrigins(candidate.changes, candidate.changes) : undefined;
+          const style = set.intent?.mode;
+          const segment = set.intent?.styleReaction?.segment ?? set.intent?.styleGaze?.segment;
+          // Persist only the verified comparison identities belonging to
+          // channels actually adopted. Tokens remain transient permission proof.
+          const references = ([
+            ['sound', 'audioClips', set.intent?.styleReaction?.comparison],
+            ['gaze', 'layers', set.intent?.styleGaze?.comparison],
+          ] as const).flatMap(([channel, field, reference]) => reference &&
+            preparedReceipt.changes.some(({ path }) => path[2] && 'field' in path[2] && path[2].field === field)
+            ? [{ channel, selection: reference.selection, relationship: reference.relationship }] : []);
+          const styleChoice = style && {
+            ...(references.length && { references }),
+            mode: style, source: set.goal, ruleId: set.intent?.styleRuleId ?? set.intent?.styleReaction?.inheritedStyleId ?? set.intent?.styleGaze?.inheritedStyleId, label: candidate.label, candidateId: candidate.id,
+            candidateVersion: candidate.version, shotId: set.shotIds[0]!,
+            startMs: segment?.startMs ?? set.intent!.styleCameraTimeMs!,
+            endMs: segment?.endMs ?? set.intent!.styleCameraTimeMs!,
+          };
           let receipt = recordDirectorSourceSelections({ ...preparedReceipt,
+            ...(styleChoice && { styleChoice }),
             ...(deferred && { deferredRehearsalBeats: deferred }),
             ...(candidate.artworkVersions.length && { artworkVersions: candidate.artworkVersions }),
             changes: withSources(preparedReceipt.changes, candidate.changes).map(change => {

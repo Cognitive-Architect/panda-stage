@@ -20,7 +20,7 @@ const rootValueComparison = z.object({ location: rootKeyLocation, path: z.array(
 type RootKeyLocation = z.infer<typeof rootKeyLocation>;
 type Selection = DirectorSelection & { label?: string; rootKeys?: RootKeyLocation[]; motionKeys?: RootKeyLocation[]; reviewLocations?: DirectorReviewLocation[] };
 type Review = { reviewId: string; status: string; title?: string; shotIds?: string[]; deferredShotIds?: string[];
-  savedPerformance?: DirectorReceipt['savedPerformance']; revisionOf?: { kind: 'reverse' | 'restore' } };
+  styleChoice?: DirectorReceipt['styleChoice']; savedPerformance?: DirectorReceipt['savedPerformance']; revisionOf?: { kind: 'reverse' | 'restore' } };
 type Preview = { savedTake?: DirectorReceipt; groups?: (DirectorReverseGroup & { status: string })[]; selections: Selection[]; wouldChange: boolean; conflicts: unknown[]; keptConflicts?: unknown[]; keyConflicts?: unknown[] };
 type Edit = DirectorReviewEdit;
 
@@ -224,7 +224,7 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
     }}>已存动作</Button>
     {open && <>
       {reviews.map(review => <div className="rehearsal-workbench-row" key={review.reviewId}>
-        <span>{review.title}{review.savedPerformance && <>
+        <span>{review.title}{review.styleChoice && <> · {review.styleChoice.label} · {review.styleChoice.startMs}–{review.styleChoice.endMs} ms</>}{review.savedPerformance && <>
           {review.savedPerformance.timeMs !== undefined && ' · 第 ' + frameIndexForTimeMs(review.savedPerformance.timeMs) + ' 帧'}
           {' · ' + new Date(review.savedPerformance.savedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric',
             hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
@@ -312,12 +312,12 @@ function ShotSelectionHistory({ session, revision, shotId, blocked, receiptCheck
             setNotice('保留当前关键帧，未写入。');
           }}>保留当前值</Button>
         </section>}
-        {!!preview.result.keptConflicts?.length && <p>保留 {preview.result.keptConflicts.length} 处冲突，其他可撤回项单独写入。</p>}
-        {preview.action.kind === 'reverse' && preview.action.selection && preview.result.conflicts.length > 0 &&
+        {!!preview.result.keptConflicts?.length && <p>保留 {preview.result.keptConflicts.length} 处冲突及必要关联，其他可撤回项单独写入。</p>}
+        {preview.action.kind === 'reverse' && (preview.action.selection || preview.review.styleChoice) && preview.result.conflicts.length > 0 &&
           <Button variant="secondary" disabled={blocked || pending} onClick={() =>
             preview.action.kind === 'reverse' && run(preview.review, { ...preview.action, preserveConflicts: true })}>预演保留冲突</Button>}
         {!preview.review.savedPerformance && preview.result.wouldChange && !preview.result.conflicts.length &&
-          (preview.action.kind === 'restore' || preview.action.groups || (preview.result.selections.length === 0 && !currentShotGroups.length) || preview.action.selection) &&
+          (preview.action.kind === 'restore' || preview.action.groups || (preview.result.selections.length === 0 && !currentShotGroups.length) || preview.action.selection || preview.review.styleChoice) &&
           <Button variant="secondary" disabled={blocked || pending} onClick={() =>
             run(preview.review, { ...preview.action, preview: false, operationId: crypto.randomUUID() })}>
             {preview.action.kind === 'restore' ? '确认恢复' : '确认撤回'}

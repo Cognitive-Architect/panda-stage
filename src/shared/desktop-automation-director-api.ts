@@ -1,3 +1,4 @@
+import { MuseHistorySelectionSchema } from './muse-search-api';
 import { ReceiptModeSchema } from './receipt-mode';
 import { z } from 'zod';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../domain/models/animationCore';
@@ -60,6 +61,17 @@ export const DirectorReceiptSchema = z.strictObject({
   coupledSceneShotIds: z.array(z.uuid()).optional(),
   revisionOf: DirectorRevisionSchema.optional(),
   confirmedRehearsal: ConfirmedRehearsalSchema.optional(),
+  styleChoice: z.strictObject({
+    mode: z.enum(['style-camera', 'style-sound', 'style-gaze', 'style-scene']),
+    references: z.array(z.strictObject({
+      channel: z.enum(['sound', 'gaze']),
+      selection: MuseHistorySelectionSchema,
+      relationship: z.enum(['callback', 'avoid-repeat']),
+    })).max(2).refine(rows => new Set(rows.map(row => row.channel)).size === rows.length).optional(),
+    source: z.string().min(1).max(500), ruleId: z.string().min(1).max(120).optional(), label: z.string().min(1).max(160),
+    candidateId: z.uuid(), candidateVersion: z.int().positive(),
+    shotId: z.uuid(), startMs: z.int().nonnegative(), endMs: z.int().nonnegative(),
+  }).refine(row => row.startMs <= row.endMs).optional(),
   savedPerformance: z.strictObject({ savedAt: z.int().nonnegative(), layerId: z.uuid(),
     kind: z.enum(['motion', 'expression']), timeMs: z.int().nonnegative().optional() }).optional(),
   deferredRehearsalBeats: RehearsalDeferredBeatsSchema.optional(),
@@ -74,7 +86,21 @@ export const DirectorReceiptSchema = z.strictObject({
     beforeRevision: z.number().int().nonnegative(),
     afterRevision: z.number().int().positive(),
   }).refine(capture => capture.afterRevision > capture.beforeRevision).optional(),
-}).refine(receipt => !receipt.confirmedRehearsal || (receipt.capture && !receipt.revisionOf),
+}).refine(receipt => !receipt.styleChoice || (!receipt.revisionOf && receipt.shotIds.length === 1 &&
+    receipt.shotIds[0] === receipt.styleChoice.shotId && !receipt.sharedScope &&
+    (receipt.styleChoice.references?.every(reference => receipt.changes.some(({ path }) => {
+      const channel = path[2];
+      return channel && 'field' in channel && channel.field === (reference.channel === 'gaze' ? 'layers' : 'audioClips');
+    })) ?? true) &&
+    receipt.changes.every(({ path }) => {
+      const channel = path[2], nativeField = path[4];
+      const gaze = channel && 'field' in channel && channel.field === 'layers' &&
+        nativeField && 'field' in nativeField && nativeField.field === 'shotMotion';
+      const sound = channel && 'field' in channel && channel.field === 'audioClips';
+      return receipt.styleChoice?.mode === 'style-camera' ? channel && 'field' in channel && channel.field === 'camera'
+        : receipt.styleChoice?.mode === 'style-sound' ? sound
+        : receipt.styleChoice?.mode === 'style-gaze' ? gaze : gaze || sound;
+    })), 'Style choice must own one native Shot and only its permitted channels.').refine(receipt => !receipt.confirmedRehearsal || (receipt.capture && !receipt.revisionOf),
   'The original confirmation needs its editor commit proof.').refine(receipt => !receipt.deferredRehearsalBeats ||
     (!receipt.revisionOf && receipt.deferredRehearsalBeats.every(beat => receipt.shotIds.includes(beat.shotId))),
   'Deferred notes only describe the original rehearsal scope.').refine(receipt => !receipt.sourceSelectionIds || receipt.sourceSelectionIds.length === receipt.changes.length,
@@ -116,8 +142,8 @@ export const DesktopDirectorCommandSchema = z.strictObject({
     z.strictObject({ kind: z.literal('reverse'), reviewId: z.uuid(), preview: z.boolean().optional(),
       selection: DirectorSelectionSchema.optional(), operationId: z.uuid().optional(), receiptOnly: z.literal(true).optional(), preserveConflicts: z.literal(true).optional(),
       groups: DirectorReverseGroupsSchema.optional() }).refine(action =>
-      !(action.groups && action.selection) && (!action.preserveConflicts || action.selection !== undefined) &&
-      (!action.selection || action.preview === true || action.operationId !== undefined) &&
+      !(action.groups && action.selection) && (!action.preserveConflicts || action.selection !== undefined || !action.groups) &&
+      (!(action.selection || action.preserveConflicts) || action.preview === true || action.operationId !== undefined) &&
       (!action.receiptOnly || (!action.preview && action.operationId !== undefined)),
     'Choose only one kind of reversals. Applying a source selection requires an operation ID.'),
     z.strictObject({ kind: z.literal('restore'), reviewId: z.uuid(), preview: z.boolean().optional(),

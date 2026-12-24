@@ -356,7 +356,11 @@ export function reverseDirectorReview(current: Project, receipt: DirectorReceipt
   };
   const coupling = (change: Change) => scopedIds.get(change) ?? (groupFor(change, receipt).kind === 'shared'
     ? 'shared' : change.retimeBundle);
+  // Style sound endpoints and gaze keys form independent channel bundles.
+  // Never partially reverse a channel whose baseline no longer matches.
+  const styleChannel = (change: Change) => receipt.styleChoice && fieldOf(change.path[2]);
   const linked = (left: Change, right: Change) =>
+    (styleChannel(left) !== undefined && styleChannel(left) === styleChannel(right)) ||
     (coupling(left) !== undefined && coupling(left) === coupling(right)) ||
     (artworkCoupling(left) !== undefined && artworkCoupling(left) === artworkCoupling(right));
   const blocked = requested.filter(change => !isExclusive(change) ||
