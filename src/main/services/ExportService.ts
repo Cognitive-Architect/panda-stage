@@ -16,7 +16,7 @@ import type { ExportCacheAction } from '../../shared/export-cache';
 import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
-  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
+  IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
   runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
 import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
@@ -2106,7 +2106,9 @@ export class ExportService {
       const foregroundPredictionReads: IdlePredictionEvent[] = [];
       const mixedSegments = Boolean(videoSupply && !idle && !project.activeEditorialSequenceId &&
         'format' in settings && settings.format === 'mp4' && segmentPreference !== '0');
-      const shotPayload = webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
+      const editorialSegments = !idle && segmentPreference === '1' && exportScope?.kind === 'sequence' &&
+        !videoSupply && 'format' in settings && settings.format === 'mp4';
+      const shotPayload = editorialSegments ? undefined : webmSegments ? 'png' : checkpoint?.trackOnly && segmentPreference !== '0'
         ? rgbaAttemptId ? 'rgba' : segmentPreference === '1' ? 'png' : undefined
         : undefined;
       if (!idleFrameResume && !input.candidate.stageSize && !restoredVideo && (!videoSupply || mixedSegments) && !h264Encoder && !this.renderer.directTargetOutput &&
@@ -2119,7 +2121,10 @@ export class ExportService {
         const packed = !idle && shotPayload === 'rgba' && !!this.renderer.supportsRgb24;
         const reuse = createVisualReuse(packed);
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath]);
-        const plan = encoder ? webmSegments
+        const plan = encoder ? editorialSegments
+          ? await planEditorialMp4Segments(input, record.totalFrames, route, encoder, signal,
+            this.visualIntermediate.subtitleEnvironment)
+          : webmSegments
           ? await planIndependentWebmSegments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,
             this.visualIntermediate.subtitleEnvironment) : mixedSegments
           ? await planMixedMp4Segments(input, frameSchedule(), record.totalFrames, route, encoder, shots, signal,

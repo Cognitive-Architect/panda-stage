@@ -25,10 +25,11 @@ import { isFrozenStill } from './export-still-shot';
 import { frameIndexForTimeMs, resolveExportFrameAuthoringTime } from '../../domain/timeline/frame-grid';
 import { frozenVisualInputs, pictureSettings, shotVisualCommon, visualManifest } from './export-visual-inputs';
 import { prepareRepeatFrame } from './export-repeat-frame';
+import { planEditorialSegmentQualification } from './export-editorial-segment-plan';
 
 export type SegmentDecoderProof = { decoder: string; averageVideoBitrateKbps?: number };
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; outputSpecKey?: string };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; outputSpecKey?: string };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
@@ -208,6 +209,53 @@ export async function planMixedMp4Segments(input: FrozenExportInput, frames: Ite
   return plan?.some(chunk => chunk.cacheable !== false) && plan.some(chunk => chunk.cacheable === false) ? plan : undefined;
 }
 
+/** Opt-in saved editorial stills. R5 describes the global frame intervals,
+ * but does not prove their pixels. Keep a separate execution key over the
+ * entire frozen document and verified actual still bytes. Transition groups
+ * are attempt-private; shortened/unknown groups use the ordinary fallback. */
+export async function planEditorialMp4Segments(input: FrozenExportInput,
+  frameCount: number, route: string, encoder: string, signal?: AbortSignal,
+  fontEnvironment?: string): Promise<Layout[] | undefined> {
+  const { candidate } = input;
+  const scope = candidate.scope;
+  if (scope?.kind !== 'sequence' || scope.profileId || candidate.dirtyAtCapture !== false ||
+      candidate.actorDelivery || candidate.stageSize || candidate.composition ||
+      input.media.some(row => row.kind === 'video')) return;
+  const settings = pictureSettings(candidate.renderSettings);
+  if (!('format' in settings) || settings.format !== 'mp4') return;
+  const plan = await planEditorialSegmentQualification(candidate, route, encoder, fontEnvironment, signal);
+  if (plan?.status !== 'planned' || plan.totalFrames !== frameCount || plan.rows.length < 2 ||
+      plan.rows.some(row => row.eligibility !== 'metadata-candidate')) return;
+  // The entire project (including inactive takes and transition inputs) is a
+  // deliberately conservative dependency, not a local-edit equivalence proof.
+  const manifest = new Map(candidate.mediaManifest.map(row => [row.assetId, row]));
+  const images: [string, string, string][] = [];
+  for (const media of input.media) {
+    if (media.kind !== 'image') continue;
+    const sha = createHash('sha256').update(media.bytes).digest('hex');
+    const row = manifest.get(media.assetId);
+    if (!isFrozenStill(media) || row?.kind !== 'image' || row.sha256 !== sha || row.mimeType !== media.mimeType) return;
+    images.push([media.assetId, media.mimeType, sha]);
+    signal?.throwIfAborted();
+  }
+  if (new Set(images.map(row => row[0])).size !== images.length ||
+      candidate.mediaManifest.filter(row => row.kind === 'image').length !== images.length) return;
+  const identity = hash(['editorial-still-segments-v1', route, encoder, candidate.project, scope,
+    candidate.cameraMode, candidate.presentationId, candidate.dialogueSilence, candidate.audioBus, candidate.mutedRoles,
+    candidate.mediaManifest, images.sort(([a], [b]) => a.localeCompare(b)), settings, fontEnvironment]);
+  let next = 0;
+  const layout: Layout[] = [];
+  for (const row of plan.rows) {
+    const count = row.endFrameExclusive - row.fromFrame;
+    if (row.fromFrame !== next || count < 3 || count > settings.fps * 2) return;
+    next += count;
+    layout.push({ from: row.fromFrame, count, cacheKey: hash([identity, row]),
+      ...(row.outgoingOccurrenceId && { cacheable: false as const, ineligibleReason: 'unverified-editorial-transition' as const }),
+      name: 'segment-' + String(layout.length).padStart(3, '0') + '.mp4' });
+  }
+  return next === frameCount && layout.some(row => row.cacheable !== false) ? layout : undefined;
+}
+
 export async function planIndependentMp4Segments(input: FrozenExportInput, frames: Iterable<ProjectFrameScheduleEntry>,
   frameCount: number, route: string, encoder: string, shotPayload?: 'rgba' | 'png',
   scopedShots = input.candidate.project.shots, signal?: AbortSignal, fontEnvironment?: string,
@@ -380,7 +428,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
     const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
-    if (chunk.cacheable === false) return { key, hit: false, slot: -1, miss: 'unverified-mixed-media' as const };
+    if (chunk.cacheable === false) return { key, hit: false, slot: -1, miss: chunk.ineligibleReason ?? 'unverified-mixed-media' as const };
     const repeatOf = chunk.shotId ? seen.get(key) : undefined;
     if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
     seen.set(key, index);
@@ -398,7 +446,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   // Retain previous versions when space permits, evict oldest entries first.
   const unused = [...free].sort(compareSlots);
   const priorityKeys = new Set(layout.flatMap((chunk, i) => chunk.priority && chunk.cacheable !== false ? [matches[i]!.key] : []));
-  const misses = matches.filter(match => !match.hit && match.miss !== 'unverified-mixed-media')
+  const misses = matches.filter(match => !match.hit && match.miss !== 'unverified-mixed-media' && match.miss !== 'unverified-editorial-transition')
     .sort((a, b) => Number(priorityKeys.has(b.key)) - Number(priorityKeys.has(a.key)));
   for (const match of misses) match.slot = unused.shift() ?? -1;
   return { reordered, matches, priorityKeys };
