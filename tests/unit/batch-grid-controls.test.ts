@@ -272,3 +272,103 @@ it('requires an explicit saved initial screening and one budgeted native observa
     host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear();
   }
 });
+
+it('offers only two new candidates after a real native rerank overlaps three acquired keyframes', async () => {
+  const project = buildProject();
+  editorProjectStore.open('batch-grid-overlap.pandastage', project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const native = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => false);
+  type Observe = Parameters<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>[0];
+  const jobs: { jobId: string; shotId: string; status: string; frameIndexes: number[];
+    candidateVersions: { id: string; version: number }[]; continuous: boolean;
+    evidence: { elapsedMs: number; status: 'completed'; candidates: { id: string; version: number; frames: { timeMs: number; sha256: string }[] }[] } }[] = [];
+  const budget = () => ({ imageLimit: 24, timeLimitMs: 60_000,
+    reservedPictures: jobs.reduce((n, job) => n + job.candidateVersions.length, 0),
+    acquiredPictures: jobs.reduce((n, job) => n + job.candidateVersions.length, 0),
+    elapsedMs: jobs.length, stopReason: 'ready', jobs });
+  let pending: Promise<void> | undefined, setId: string | undefined, receiptId: string | undefined;
+  const ranks: { recommendations: { id: string }[] }[] = [];
+  const dispatch: ComponentProps<typeof BatchGridControls>['dispatch'] = task => {
+    pending = task(async action => {
+      if (action.kind === 'batch-screening-recall') {
+        expect(action.receiptId).toBe(receiptId);
+        return { status: 'screening-recalled', receipt: { generation: ranks.length }, ...(jobs.length && { observationBudget: budget() }) };
+      }
+      if (action.kind === 'batch-screening-observation') {
+        expect(action.jobId).toBe(jobs.at(-1)?.jobId);
+        return budget();
+      }
+      const result = native(action);
+      if (!result.ok) throw Error(result.message);
+      if (action.kind === 'start-batch') setId = action.planId;
+      if (action.kind === 'batch-shortlist' && action.retainScreening) {
+        receiptId = action.retainScreening.receiptId;
+        ranks.push(result.data as unknown as { recommendations: { id: string }[] });
+        return { ...result.data, screeningReceiptId: receiptId, restartCheckpoint: 'retained' };
+      }
+      return result.data;
+    });
+  };
+  const submitObservation = vi.fn(async (action: Observe) => {
+    expect(action.samples?.kind).toBe('frames');
+    const frames = action.samples?.kind === 'frames' ? action.samples.frameIndexes : [];
+    const candidateVersions = action.candidateVersions!;
+    jobs.push({ jobId: action.jobId, shotId: action.shotId, status: 'historical-verified-bytes',
+      frameIndexes: frames, continuous: false, candidateVersions,
+      evidence: { elapsedMs: 1, status: 'completed', candidates: candidateVersions.map(version => ({
+        ...version, frames: frames.map(() => ({ timeMs: 0, sha256: 'a'.repeat(64) })),
+      })) } });
+    return { ok: true as const, data: { revision: initial.revision, status: 'completed', playbackAvailable: false,
+      candidates: candidateVersions.map(version => ({ ...version, label: '候选', completedFrames: 1, totalFrames: 1, retainedFrameCount: 1, missing: [] })) } };
+  });
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  const click = (label: string) => act(async () => {
+    const target = button(label)!; expect(target.disabled).toBe(false); target.click(); await pending;
+  });
+  const input = (label: string) => [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith(label))!.querySelector('input')!;
+  const fill = (label: string, value: string) => act(async () => {
+    const element = input(label);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(element, value);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await act(async () => root.render(createElement(BatchGridControls, {
+      shot: project.shots[0]!, fps: project.fps, revision: initial.revision, disabled: false, dispatch, session, submitObservation,
+      release: async id => { native({ kind: 'release', setId: id }); },
+    })));
+    const select = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith('图片'))!.querySelector('select')!;
+    await act(async () => { select.value = IDS.layerAsset; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await fill('横向偏移值', '10,20,30,40,50,60,70'); await fill('纵向偏移值', '');
+    await click('登记批量计划'); await click('推进本页最多八项');
+    const toggle = [...host.querySelectorAll('label')].find(item => item.textContent?.includes('留存初选并启用累计观察预算'))!.querySelector('input')!;
+    await act(async () => toggle.click());
+    await fill('目标舞台 X', '520');
+    await click('按本轮预算初选');
+    await click('取初选关键画格');
+    await click('核对原观察任务');
+    expect(submitObservation).toHaveBeenCalledTimes(1);
+    await fill('目标舞台 X', '570');
+    await click('仅重排已有实测');
+    const first = new Set(ranks[0]!.recommendations.map(row => row.id));
+    const second = ranks[1]!.recommendations.map(row => row.id);
+    expect(second.filter(id => first.has(id))).toHaveLength(3);
+    expect(host.textContent).toContain('本轮 3 个方案的关键画格已核验');
+    await click('取初选关键画格');
+    expect(submitObservation).toHaveBeenCalledTimes(2);
+    expect(submitObservation.mock.calls[1]![0].candidateIds).toEqual(second.filter(id => !first.has(id)));
+    await click('核对原观察任务');
+    expect(budget().acquiredPictures).toBe(7);
+    expect(button('取初选关键画格')).toBeUndefined();
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+  } finally {
+    if (setId) native({ kind: 'release', setId });
+    await act(async () => root.unmount());
+    host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear();
+  }
+});

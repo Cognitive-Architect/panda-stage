@@ -3359,3 +3359,103 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('projects partially overlapping retained shortlists onto only genuinely unobserved candidates', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-screening-overlap-'));
+  const root = path.join(dir, 'grid.pandastage'), projects = new ProjectService();
+  const created = await projects.create(root, { name: '重叠初选' });
+  const fixture = buildProject();
+  const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(180) });
+  const assets = await Promise.all(fixture.assets.map(async asset => {
+    const relativePath = 'assets/' + asset.relativePath;
+    await writeFile(path.join(root, relativePath), png);
+    return { ...asset, relativePath, width: 2, height: 2, sha256: createHash('sha256').update(png).digest('hex') };
+  }));
+  await projects.save(root, ProjectSchema.parse({ ...fixture, id: created.project.id, assets }));
+  editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
+  const initial = editorProjectStore.getSnapshot()!, revision = initial.revision;
+  const readLive = (currentRoot: string) => currentRoot === root ? {
+    ...editorProjectStore.getSnapshot()!, openInstanceId: editorProjectStore.getProjectInstanceId()!, dirty: false,
+  } : null;
+  let rendered = 0;
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('expected formal capture'); },
+    loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+    renderFrame: async request => { rendered++; return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(png) }; },
+    cancelJob: () => true,
+  };
+  const observation = createDesktopFrameObservationJobs(new ExportService(renderer, new FileSystemService(dir)), readLive, dir);
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => false);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false,
+      lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, readLive, undefined, undefined, observation);
+  const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
+  const setId = randomUUID();
+  const rank = (target: number, receiptId: string, maxNewMeasurements: number) => gui({
+    kind: 'batch-shortlist', setId, limit: 5, ranking: { allPrepared: true, maxNewMeasurements,
+      geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: target, y: 600 }, scalePx: 100, weight: 1 } },
+    retainScreening: { receiptId, expectedRevision: revision },
+  });
+  const capture = (action: object, receiptId: string, jobId: string) => gui({
+    ...action, jobId, output: { width: 2, height: 2 }, screening: { receiptId, imageLimit: 12, timeLimitMs: 60_000 },
+  });
+  try {
+    expect(await gui({ kind: 'start-batch', planId: setId, expectedRevision: revision, goal: '七版重叠初选',
+      shotIds: [IDS.shot], grid: { version: 1, labelPrefix: '位移', axes: [{ kind: 'layer-root-key', label: '横向',
+        shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 500, property: 'transform.offsetX',
+        values: [10, 20, 30, 40, 50, 60, 70] }] } })).toMatchObject({ ok: true });
+    const page = await gui({ kind: 'batch-status', setId });
+    if (!page.ok) throw Error(page.message);
+    const ids = (page.data.rows as { id: string }[]).map(row => row.id);
+    expect(await gui({ kind: 'batch-advance', setId, expectedRevision: revision, candidateIds: ids })).toMatchObject({ ok: true, data: { ready: 7 } });
+    const firstReceipt = randomUUID(), first = await rank(520, firstReceipt, 12);
+    if (!first.ok) throw Error(first.message);
+    type Proposal = { nextKeyframe?: { maximumPictures: number; action: { candidateIds: string[]; candidateVersions: { id: string; version: number }[] } };
+      stages: { observation: { pixelCheckedIds: string[]; audioListenedIds: string[] } } };
+    const proposalOf = (data: Record<string, unknown>) => (data.ranking as { observationProposal: Proposal }).observationProposal;
+    const firstProposal = proposalOf(first.data).nextKeyframe!;
+    expect(new Set(firstProposal.action.candidateIds)).toEqual(new Set(ids.slice(0, 5)));
+    const firstJob = randomUUID();
+    expect(await capture(firstProposal.action, firstReceipt, firstJob)).toMatchObject({ ok: true });
+    await observation.whenSettled(firstJob);
+    expect(rendered).toBe(5);
+    const firstEvidence = await gui({ kind: 'batch-screening-observation', receiptId: firstReceipt, jobId: firstJob, expectedRevision: revision });
+    expect(firstEvidence).toMatchObject({ ok: true, data: { reservedPictures: 5, acquiredPictures: 5 } });
+    const secondReceipt = randomUUID(), second = await rank(570, secondReceipt, 0);
+    if (!second.ok) throw Error(second.message);
+    const secondProposal = proposalOf(second.data);
+    expect(new Set((second.data.recommendations as { id: string }[]).map(row => row.id))).toEqual(new Set(ids.slice(2)));
+    expect(new Set(secondProposal.stages.observation.pixelCheckedIds)).toEqual(new Set(ids.slice(2, 5)));
+    expect(secondProposal.stages.observation.audioListenedIds).toEqual([]);
+    expect(new Set(secondProposal.nextKeyframe!.action.candidateIds)).toEqual(new Set(ids.slice(5)));
+    expect(secondProposal.nextKeyframe!.maximumPictures).toBe(2);
+    expect(rendered).toBe(5);
+    // A stale unfiltered mixed request must fail before reserving or drawing.
+    expect(await capture({ ...secondProposal.nextKeyframe!.action, candidateIds: ids.slice(2),
+      candidateVersions: ids.slice(2).map(id => ({ id, version: 1 })) }, secondReceipt, randomUUID()))
+      .toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(rendered).toBe(5);
+    const secondJob = randomUUID();
+    expect(await capture(secondProposal.nextKeyframe!.action, secondReceipt, secondJob)).toMatchObject({ ok: true });
+    await observation.whenSettled(secondJob);
+    const settled = await gui({ kind: 'batch-screening-observation', receiptId: secondReceipt, jobId: secondJob, expectedRevision: revision });
+    expect(settled).toMatchObject({ ok: true, data: { reservedPictures: 7, acquiredPictures: 7, stopReason: 'ready', jobs: [
+      { jobId: firstJob, pictures: 5 }, { jobId: secondJob, pictures: 2 },
+    ] } });
+    expect(rendered).toBe(7);
+    const third = await rank(570, randomUUID(), 0);
+    if (!third.ok) throw Error(third.message);
+    expect(proposalOf(third.data)).not.toHaveProperty('nextKeyframe');
+    expect(new Set(proposalOf(third.data).stages.observation.pixelCheckedIds)).toEqual(new Set(ids.slice(2)));
+    expect(rendered).toBe(7);
+    expect(editorProjectStore.getSnapshot()).toBe(initial);
+  } finally {
+    wire.stop(); observation.cancelActiveCapture(); editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

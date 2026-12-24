@@ -3,13 +3,14 @@ import { z } from 'zod';
 import type { Shot } from '../../domain/models/shot';
 import { exportFrameIndexAtOrAfter, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { DesktopRehearsalSchema, type DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, ScreeningObservationEvidenceSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
+import { missingScreeningObservation } from '../../shared/screening-observation-coverage';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
 import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Session = z.infer<typeof DesktopRehearsalSchema>['session'];
-type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number; stopReason?: string }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
+type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number; stopReason?: string }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { stages?: { observation?: { pixelCheckedIds?: string[] } }; nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string;
   gridRow: { number: number; sourceNumber?: number; parameters: { label: string; value: number | string }[] } };
@@ -19,7 +20,11 @@ type Page = { setId: string; revision: number; baselineDigest: string; total: nu
 const BudgetView = z.object({ imageLimit: z.int().positive(), timeLimitMs: z.int().positive(),
   reservedPictures: z.int().nonnegative(), acquiredPictures: z.int().nonnegative(),
   elapsedMs: z.number().nonnegative(), stopReason: z.string(),
-  jobs: z.array(z.object({ jobId: z.uuid(), status: z.string() })).max(120) });
+  invalidatedCandidateIds: z.array(z.uuid()).optional(),
+  jobs: z.array(z.object({ jobId: z.uuid(), status: z.string(), shotId: z.uuid().optional(),
+    frameIndexes: z.array(z.int().nonnegative()).optional(), continuous: z.boolean().optional(),
+    candidateVersions: z.array(z.object({ id: z.uuid(), version: z.int().positive() })).optional(),
+    evidence: ScreeningObservationEvidenceSchema.optional() })).max(120) });
 const SavedPlans = z.array(z.object({ receiptId: z.uuid(), setId: z.uuid(), goal: z.string(),
   generation: z.int().positive().optional(), ready: z.int().nonnegative(), pending: z.int().nonnegative(),
   status: z.enum(['checkpoint', 'historical-only', 'newer-or-unknown']) }));
@@ -147,13 +152,21 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const currentRank = rank?.setId === page?.setId && rank?.revision === revision ? rank : undefined;
   const proposal = currentRank?.ranking.observationProposal;
   const budgetAllowed = !disabled && !stale && (!budgetEnabled || !!validBudget?.success && !pendingJob && (!budgetView || budgetView.stopReason === 'ready'));
+  const checkedKeyframes = new Set(proposal?.stages?.observation?.pixelCheckedIds ?? []);
   const observationActions = session && proposal && rankRequest === rankingSignature && budgetAllowed ? [
     { label: '取初选关键画格', action: proposal.nextKeyframe?.action },
     { label: '取初选接触声连续窗口', action: proposal.continuousSound?.action },
   ].flatMap(row => {
     if (!row.action || typeof row.action !== 'object') return [];
     const parsed = DesktopRehearsalSchema.safeParse({ name: 'rehearsal', session, action: { ...row.action, jobId: session.sessionId } });
-    return parsed.success && parsed.data.action.kind === 'observe' ? [{ label: row.label, action: { ...parsed.data.action,
+    if (!parsed.success || parsed.data.action.kind !== 'observe') return [];
+    let action: ObserveRehearsalAction | undefined = parsed.data.action;
+    if (budgetEnabled && budgetView) {
+      const remaining = missingScreeningObservation(action, budgetView, fps, shot.durationMs);
+      if (row.label === '取初选关键画格') remaining.checkedIds.forEach(id => checkedKeyframes.add(id));
+      action = remaining.action;
+    }
+    return action ? [{ label: row.label, action: { ...action,
       ...(budgetEnabled && validBudget?.success && { screening: validBudget.data }) } }] : [];
   }) : [];
   function screen(maxNewMeasurements: number) {
@@ -180,7 +193,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
       setBudgetView(parsed.data);
       setImageLimit(String(parsed.data.imageLimit)); setTimeLimit(String(parsed.data.timeLimitMs / 1000));
       setPendingJob(parsed.data.jobs.find(job => job.status === 'outcome-unknown')?.jobId);
-    }
+    } else if (data.observationBudget === undefined) setBudgetView(undefined);
   }
   function listSaved() {
     dispatch(async run => {
@@ -340,7 +353,8 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           <p>新增测量 {currentRank.ranking.measurement.newMeasurements}；复用测量 {currentRank.ranking.measurement.reusedMeasurements}。未查声画不计通过。{currentRank.ranking.measurement.stopReason && reasonLabel[currentRank.ranking.measurement.stopReason]}
             {currentRank.ranking.diversity?.missingDirections !== undefined ? '实际缺少方向 ' + currentRank.ranking.diversity.missingDirections : '本位移网格未声明表演方向，不证明五种不同方向。'}</p>
           <ul>{currentRank.ranking.screening.map(row => <li key={row.id}>{row.label} · {row.decision}</li>)}</ul>
-          {proposal?.continuousSound && !proposal.continuousSound.action && <p>带声窗口未获建议：{proposal.continuousSound.status}</p>}
+          {budgetEnabled && rankRequest === rankingSignature && checkedKeyframes.size > 0 && <p>本轮 {checkedKeyframes.size} 个方案的关键画格已核验，不重复取得。</p>}
+          {proposal?.continuousSound && !proposal.continuousSound.action && <p>{proposal.continuousSound.status === 'retained-bytes-not-listened' ? '本轮带声窗口已有核验字节，未人工试听。' : '带声窗口未获建议：' + proposal.continuousSound.status}</p>}
           {session && submitObservation && <RehearsalObservationControls
             setId={page.setId} shotId={shot.id} revision={revision} session={session}
             candidates={currentRank.recommendations} currentFrame={Number(frame)} frameCount={exportFrameIndexAtOrAfter(shot.durationMs, fps)}

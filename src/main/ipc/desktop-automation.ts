@@ -1,10 +1,11 @@
 import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
-import { frameTimeMs } from '../../domain/timeline/frame-grid';
+import type { Project } from '../../domain';
 import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
 import { previewMuseCausalReview } from '../../domain/scene/museAdaptation';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
+import { missingScreeningObservation, screeningCoverage } from '../../shared/screening-observation-coverage';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
@@ -47,7 +48,7 @@ import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceMediaIdentitySchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopRehearsalWorkbenchCommandSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -478,8 +479,8 @@ export async function startDesktopAutomation(options: {
       invalidatedCandidateIds: journal.invalidatedCandidateIds ?? [],
       stopReason: journal.jobs.some(job => !job.evidence && !job.rejectedBeforeAdmission) ? 'outcome-unknown' : reservedPictures >= journal.imageLimit ? 'image-budget' :
         elapsedMs >= journal.timeLimitMs ? 'time-budget' : 'ready',
-      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, pictures, evidence, rejectedBeforeAdmission }) => ({
-        jobId, shotId, candidateVersions, pictures: rejectedBeforeAdmission ? 0 : pictures, status: rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
+      jobs: journal.jobs.map(({ jobId, shotId, candidateVersions, frameIndexes, continuous, pictures, evidence, rejectedBeforeAdmission }) => ({
+        jobId, shotId, candidateVersions, frameIndexes, continuous, pictures: rejectedBeforeAdmission ? 0 : pictures, status: rejectedBeforeAdmission ? 'not-admitted' : evidence?.candidates.some(lane => lane.frames.length || lane.sound) ? 'historical-verified-bytes' : evidence ? 'settled-no-verified-artifacts' : 'outcome-unknown', evidence,
       })), retainedArtifacts: 'not-revalidated', listening: 'not-claimed' };
   }
   async function settleNativeScreening(setId: string, session: GridProof['session'], root: string, proof: GridProof,
@@ -494,6 +495,45 @@ export async function startDesktopAutomation(options: {
         !await current() || gridProofs.get(setId) !== proof) return;
     return rehearsalDrafts.settleScreeningObservation(session.projectId, root, setId, job,
       { baseline: proof.baseline, mediaDigest: gridMediaDigest(proof.media) }, evidence.data);
+  }
+  function screeningShortlistView(data: Record<string, unknown>, journal: ScreeningObservationJournal,
+    session: GridProof['session'], project: Project) {
+    const parsed = z.object({ ranking: z.object({ observationProposal: z.object({
+      stages: z.object({ observation: z.record(z.string(), z.unknown()) }).passthrough(),
+      nextKeyframe: z.record(z.string(), z.unknown()).optional(),
+      continuousSound: z.record(z.string(), z.unknown()).optional(),
+    }).passthrough() }).passthrough() }).safeParse(data);
+    if (!parsed.success) return data;
+    const proposal = parsed.data.ranking.observationProposal;
+    const next = { ...proposal, stages: { ...proposal.stages, observation: { ...proposal.stages.observation } } };
+    for (const key of ['nextKeyframe', 'continuousSound'] as const) {
+      const item = proposal[key];
+      if (!item?.action || typeof item.action !== 'object') continue;
+      const command = DesktopRehearsalSchema.safeParse({ name: 'rehearsal', session,
+        action: { ...item.action, jobId: session.sessionId } });
+      if (!command.success || command.data.action.kind !== 'observe') continue;
+      const action = command.data.action;
+      const shot = project.shots.find(row => row.id === action.shotId);
+      if (!shot) continue;
+      const remaining = missingScreeningObservation(action, journal, project.fps, shot.durationMs);
+      if (!remaining.checkedIds.length) continue;
+      if (key === 'nextKeyframe') next.stages.observation.pixelCheckedIds = remaining.checkedIds;
+      const { action: _action, ...metadata } = item;
+      void _action;
+      if (remaining.action) {
+        const { jobId: _jobId, ...operation } = remaining.action;
+        void _jobId;
+        next[key] = { ...metadata, action: operation, candidateIds: operation.candidateIds,
+          candidateVersions: operation.candidateVersions,
+          maximumPictures: operation.candidateIds.length * (operation.continuous ?
+            operation.continuous.endFrame - operation.continuous.startFrame + 1 :
+            operation.samples?.kind === 'frames' ? operation.samples.frameIndexes.length : 0) };
+      } else {
+        if (key === 'nextKeyframe') delete next.nextKeyframe;
+        else next.continuousSound = { ...metadata, candidateIds: [], maximumPictures: 0, status: 'retained-bytes-not-listened' };
+      }
+    }
+    return { ...data, ranking: { ...parsed.data.ranking, observationProposal: next } };
   }
   type StyleProof = { session: ProductionReceipt['session']; root: string; revision: number;
     receipt: DirectorStyleReactionReceipt; media: GridMediaPin };
@@ -3610,7 +3650,18 @@ export async function startDesktopAutomation(options: {
                   void _checkpoint;
                   const registered = gridReply({ ...result, data: publicData }, proof);
                   if (!registered.ok) return registered;
-                  return { ok: true, data: { ...registered.data, screeningReceiptId: receiptId,
+                  const observationJournal = await rehearsalDrafts.readScreeningObservations(projectId, scope.root, action.setId);
+                  const currentSnapshot = options.readLiveProjectSnapshot?.(scope.root);
+                  const currentProject = currentSnapshot?.openInstanceId === command.session.instanceId &&
+                    currentSnapshot.revision === expectedRevision && currentSnapshot.project.id === projectId &&
+                    gridProofs.get(action.setId) === proof ? currentSnapshot.project : undefined;
+                  // The renderer owns proposal geometry; Main owns acquired
+                  // bytes. Project its shortlist only against the exact
+                  // current durable media/baseline, never a historic guess.
+                  const projected = receipt.data.checkpoint && currentProject && observationJournal &&
+                    observationJournal.baseline === receipt.data.baseline && observationJournal.mediaDigest === receipt.data.mediaDigest
+                    ? screeningShortlistView(registered.data, observationJournal, command.session, currentProject) : registered.data;
+                  return { ok: true, data: { ...projected, screeningReceiptId: receiptId,
                     persistedEvidenceScope: 'historical-registration-only', restartCheckpoint: receipt.data.checkpoint ? 'retained' : 'not-retained' } };
                 } catch {
                   return unknown;
@@ -4305,7 +4356,7 @@ export async function startDesktopAutomation(options: {
               if (!project) return notAdmitted('REVISION_CONFLICT', '无法核对初选实际帧时钟。');
               const invalid = screeningObservationPreflight(action, project, versions.length);
               if (invalid) return notAdmitted('INVALID_REQUEST', invalid);
-              const requestedTimes = frameIndexes.map(index => frameTimeMs(index, project.fps));
+              const durationMs = project.shots.find(shot => shot.id === action.shotId)!.durationMs;
               const pictures = frames * versions.length;
               const reserved = await rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
                 // A replacement may already be checking absence of a first
@@ -4313,14 +4364,7 @@ export async function startDesktopAutomation(options: {
                 if (gridBusy.has(action.setId) || gridProofs.get(action.setId) !== proof) return;
                 const value: ScreeningObservationJournal = prior ?? { setId: action.setId, projectId: command.session.projectId,
                   baseline: receipt.baseline, mediaDigest: receipt.mediaDigest!, imageLimit: plan.imageLimit, timeLimitMs: plan.timeLimitMs, jobs: [] };
-                // Discrete samples already acquired at the exact native time
-                // do not consume fresh image budget. A continuous window can
-                // legitimately require adjacent picture and audio together.
-                const duplicate = value.jobs.some(job => job.shotId === action.shotId && !!job.evidence &&
-                  (!action.continuous || job.continuous) && versions.some(version =>
-                    job.evidence!.candidates.some(lane => lane.id === version.id && lane.version === version.version &&
-                      (action.continuous ? requestedTimes.every(time => lane.frames.some(frame => frame.timeMs === time)) :
-                        requestedTimes.some(time => lane.frames.some(frame => frame.timeMs === time))))));
+                const duplicate = screeningCoverage(action, value, project.fps, durationMs).overlappingIds.length > 0;
                 if (duplicate || value.baseline !== receipt.baseline || value.mediaDigest !== receipt.mediaDigest ||
                     versions.some(version => value.invalidatedCandidateIds?.includes(version.id)) ||
                     value.imageLimit !== plan.imageLimit || value.timeLimitMs !== plan.timeLimitMs ||
