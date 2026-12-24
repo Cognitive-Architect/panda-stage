@@ -413,6 +413,13 @@ it('opens the playable prefix and scoped priority stills without advertising com
     expect([...host.querySelectorAll('img')].map(img => [img.alt, img.src])).toEqual([
       ['原版 · F20', 'data:image/png;base64,aGVsbG8='], ['候选 A · F20', 'data:image/png;base64,aGVsbG8='],
     ]);
+    const roi = host.querySelector('[data-observation-job]')!;
+    expect(roi.getAttribute('data-observation-job')).toBe(action.jobId);
+    expect(roi.getAttribute('data-observation-frame')).toBe('20');
+    expect(roi.getAttribute('data-observation-viewport-opportunity')).toBe('unknown');
+    expect([...roi.querySelectorAll('[data-observation-lane]')].map(row => [
+      row.getAttribute('data-observation-lane'), row.getAttribute('data-observation-version'), row.getAttribute('data-observation-decode'),
+    ])).toEqual([[setId, '1', 'unknown'], [candidateId, '1', 'unknown']]);
     expect(host.textContent).toContain('客户端呈现未证实');
     expect(host.textContent).not.toContain('视口相交并经过绘制机会');
     await act(async () => button('收起优先画格').click());
@@ -422,6 +429,8 @@ it('opens the playable prefix and scoped priority stills without advertising com
     await act(async () => button('查看 F20 对照').click());
     expect([...host.querySelectorAll('img')].map(img => img.alt)).toEqual(['原版 · F20']);
     expect(host.textContent).toContain('缺失画格 · F20');
+    expect(host.querySelector('[data-observation-lane="' + candidateId + '"]')?.getAttribute('data-observation-availability')).toBe('missing');
+    expect(host.querySelector('[data-observation-job]')?.getAttribute('data-observation-viewport-opportunity')).toBe('unknown');
     await act(async () => button('收起优先画格').click());
     expect(host.querySelector('img')).toBeNull();
     // A late read from the earlier drag must not replace the latest selection.

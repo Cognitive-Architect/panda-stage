@@ -89,7 +89,14 @@ function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof Prio
   const decodeSerial = useRef(0);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; decodeEpochs.current.clear(); }; }, []);
+  const mountedAt = useRef(performance.now());
+  const [decodedAtMs, setDecodedAtMs] = useState<number>();
+  const [viewportAtMs, setViewportAtMs] = useState<number>();
   const [presented, setPresented] = useState(false);
+  useEffect(() => {
+    if (!value.missingRows?.length && decoded.size === value.rows.length)
+      setDecodedAtMs(prior => prior ?? Math.round(performance.now() - mountedAt.current));
+  }, [decoded, value.rows.length, value.missingRows]);
   useEffect(() => {
     if (value.missingRows?.length || loaded.size !== value.rows.length) return;
     let first = 0, second = 0;
@@ -108,7 +115,12 @@ function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof Prio
       setPresented(false);
       if (!visible()) return;
       first = window.requestAnimationFrame(() => {
-        if (visible()) second = window.requestAnimationFrame(() => { if (visible()) setPresented(true); });
+        if (visible()) second = window.requestAnimationFrame(() => {
+          if (visible()) {
+            setPresented(true);
+            setViewportAtMs(prior => prior ?? Math.round(performance.now() - mountedAt.current));
+          }
+        });
       });
     };
     check();
@@ -123,15 +135,20 @@ function PriorityPresentation({ value, laneOrder }: { value: z.infer<typeof Prio
       window.removeEventListener('resize', check);
     };
   }, [loaded, value.rows.length, value.missingRows]);
-  return <section aria-label="优先画格呈现状态">
+  return <section aria-label="优先画格呈现状态" data-observation-job={value.jobId} data-observation-frame={value.frameIndex}
+    data-observation-viewport-opportunity={presented ? "observed" : "unknown"}
+    data-observation-timing-basis="priority-component-mount"
+    data-observation-decode-ms={!value.missingRows?.length && decoded.size === value.rows.length ? decodedAtMs : undefined}
+    data-observation-viewport-opportunity-ms={presented ? viewportAtMs : undefined}>
     <span role="status">{presented ? '全部优先画格已加载，视口相交并经过绘制机会（裁剪、遮挡和实际显示未核验）'
       : 'Main 画格已可读；客户端呈现未证实'} · 客户端明确解码 {decoded.size}/{value.rows.length} 张；不等于实际显示。</span>
     <div ref={surface} className="rehearsal-priority-previews" aria-label={'F' + value.frameIndex + ' 版本对照'}>
       {laneOrder.map(id => {
         const row = value.rows.find(item => item.id === id);
         const missing = value.missingRows?.find(item => item.id === id);
-        if (!row) return missing ? <figure key={id}><p role="status">{missing.reason === 'unavailable' ? '画格不可传输' : '缺失画格'} · F{value.frameIndex}</p><figcaption>{missing.label}</figcaption></figure> : null;
-        return <figure key={row.id}>
+        if (!row) return missing ? <figure key={id} data-observation-lane={missing.id} data-observation-version={missing.version} data-observation-availability={missing.reason}><p role="status">{missing.reason === 'unavailable' ? '画格不可传输' : '缺失画格'} · F{value.frameIndex}</p><figcaption>{missing.label}</figcaption></figure> : null;
+        return <figure key={row.id} data-observation-lane={row.id} data-observation-version={row.version}
+          data-observation-availability="readable" data-observation-decode={decoded.has(row.id) ? "decoded" : "unknown"}>
           <img src={'data:image/png;base64,' + row.pngBase64} alt={row.label + ' · F' + value.frameIndex}
           onLoad={event => {
             const image = event.currentTarget;

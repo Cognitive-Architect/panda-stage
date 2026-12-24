@@ -442,6 +442,7 @@ type Batch = {
     projectionBuilds: number;
     projectionReuses: number;
     firstReadableFrameMs?: number;
+    targetReadableMs?: number;
     prioritiesReadableMs?: number;
     firstPlayableMs?: number;
     firstAudiblePlayableMs?: number;
@@ -2197,11 +2198,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
 
       function markPrioritiesReadable() {
-        if (progress && batch.priorityFrames?.length && !batch.cancelling && !invalidateStaleContinuous(batch) &&
-            batch.assessment.every(row => {
-              const retained = retainedContinuousFrames(batch, row.id);
-              return batch.priorityFrames!.every(frame => retained.has(frame));
-            })) progress.prioritiesReadableMs = elapsed();
+        if (!progress || !batch.priorityFrames?.length || batch.cancelling || invalidateStaleContinuous(batch)) return;
+        const target = batch.priorityFrames[0]!;
+        const retained = batch.assessment.map(row => retainedContinuousFrames(batch, row.id));
+        // First requested priority is the director's target, not the entire
+        // target-plus-neighbor group. Record the first verified observation
+        // at a stage boundary, never a guessed per-frame completion time.
+        if (retained.length && retained.every(frames => frames.has(target))) progress.targetReadableMs ??= elapsed();
+        if (retained.length && retained.every(frames => batch.priorityFrames!.every(frame => frames.has(frame))))
+          progress.prioritiesReadableMs ??= elapsed();
       }
 
       async function borrowVerifiedFlatFrames(source: Batch) {
