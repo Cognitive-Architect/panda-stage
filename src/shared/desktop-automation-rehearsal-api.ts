@@ -691,6 +691,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       }).optional(),
       ranking: RehearsalBatchRankingSchema.optional(),
     }).refine(action => !(action.ranking && action.contactSound) && (!action.retainScreening || !!action.ranking?.allPrepared) && (!action.verifyCachedBasis || !action.retainScreening && !!action.ranking?.allPrepared && action.ranking.maxNewMeasurements === 0), 'Choose weighted ranking or the standalone contact clock; retention requires all-prepared screening.'),
+    z.strictObject({ kind: z.literal('batch-screening-list'), shotId: z.uuid(), expectedRevision: TimeMsSchema }),
     z.strictObject({ kind: z.literal('batch-screening-recall'), receiptId: z.uuid(), expectedRevision: TimeMsSchema,
       weights: z.strictObject({ geometry: BatchRankWeight, sound: BatchRankWeight.optional() }).optional(), verifyResume: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('batch-screening-observation'), receiptId: z.uuid(), expectedRevision: TimeMsSchema, jobId: z.uuid() }),

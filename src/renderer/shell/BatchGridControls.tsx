@@ -1,20 +1,33 @@
 import { useEffect, useRef, useState } from 'react';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { Shot } from '../../domain/models/shot';
 import { exportFrameIndexAtOrAfter, frameTimeMs } from '../../domain/timeline/frame-grid';
 import { DesktopRehearsalSchema, type DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, ScreeningObservationBudgetSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
 import { RehearsalObservationControls } from './RehearsalObservationControls';
 import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Session = z.infer<typeof DesktopRehearsalSchema>['session'];
-type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
+type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number; stopReason?: string }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string;
   gridRow: { number: number; sourceNumber?: number; parameters: { label: string; value: number | string }[] } };
 type Page = { setId: string; revision: number; baselineDigest: string; total: number; ready: number; pending: number;
   failed: number; released: number; mediaEvidence?: string; rows: Row[]; nextOffset: number | null };
+
+const BudgetView = z.object({ imageLimit: z.int().positive(), timeLimitMs: z.int().positive(),
+  reservedPictures: z.int().nonnegative(), acquiredPictures: z.int().nonnegative(),
+  elapsedMs: z.number().nonnegative(), stopReason: z.string(),
+  jobs: z.array(z.object({ jobId: z.uuid(), status: z.string() })).max(120) });
+const SavedPlans = z.array(z.object({ receiptId: z.uuid(), setId: z.uuid(), goal: z.string(),
+  generation: z.int().positive().optional(), ready: z.int().nonnegative(), pending: z.int().nonnegative(),
+  status: z.enum(['checkpoint', 'historical-only', 'newer-or-unknown']) }));
+type Budget = z.infer<typeof BudgetView>;
+type SavedPlan = z.infer<typeof SavedPlans>[number];
+const reasonLabel: Record<string, string> = { 'image-budget': '累计画格已到上限', 'time-budget': '累计耗时已到上限',
+  'outcome-unknown': '原任务尚未核验，不允许重放', ready: '可按原候选继续', 'measurement-count': '本轮测量次数已达上限',
+  'measurement-time': '本轮测量时间已达上限', 'sufficient-benefit': '已达到明确收益阈值' };
 
 const PAGE = 20;
 const values = (text: string) => text.split(/[,，]/u).map(value => value.trim() ? Number(value) : NaN);
@@ -39,6 +52,20 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const [page, setPage] = useState<Page>();
   const [rank, setRank] = useState<Ranked>();
   const [rankRequest, setRankRequest] = useState<string>();
+  const [budgetEnabled, setBudgetEnabled] = useState(false);
+  const [imageLimit, setImageLimit] = useState('24'), [timeLimit, setTimeLimit] = useState('60');
+  const [benefit, setBenefit] = useState(''), [measurementTime, setMeasurementTime] = useState('');
+  const [savedPlans, setSavedPlans] = useState<SavedPlan[]>();
+  const [savedReceipt, setSavedReceipt] = useState<{ id: string; generation?: number }>();
+  const [budgetView, setBudgetView] = useState<Budget>();
+  const [pendingJob, setPendingJob] = useState<string>();
+  const [resumeNotice, setResumeNotice] = useState<string>();
+  const [historicalBudget, setHistoricalBudget] = useState<Budget>();
+  const submittedJob = useRef<string | undefined>(undefined);
+  const knownRejectedJob = useRef<string | undefined>(undefined);
+  const validBudget = savedReceipt && ScreeningObservationBudgetSchema.safeParse({
+    receiptId: savedReceipt.id, imageLimit: Number(imageLimit), timeLimitMs: Number(timeLimit) * 1000,
+  });
   const [targetX, setTargetX] = useState('500'), [targetY, setTargetY] = useState('600');
   const [weight, setWeight] = useState('1');
   const [soundChoice, setSoundChoice] = useState(''), [soundOffset, setSoundOffset] = useState('0'), [soundWeight, setSoundWeight] = useState('1');
@@ -48,6 +75,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   }));
   const sound = sounds.find(row => row.cueId + ':' + row.clipId === soundChoice);
   const ranking = RehearsalBatchRankingSchema.safeParse({ allPrepared: true, maxNewMeasurements: 12,
+    ...(benefit.trim() && { stopAtError: Number(benefit) }), ...(measurementTime.trim() && { maxMeasurementMs: Number(measurementTime) }),
     geometry: { shotId: shot.id, layerId, frameIndex: Number(frame), target: { x: Number(targetX), y: Number(targetY) }, scalePx: 10, weight: Number(weight) },
     ...(sound && { sound: { shotId: shot.id, cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: Number(soundOffset), scaleMs: 10, weight: Number(soundWeight) } }),
   });
@@ -118,24 +146,145 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const stale = Boolean(page && page.revision !== revision);
   const currentRank = rank?.setId === page?.setId && rank?.revision === revision ? rank : undefined;
   const proposal = currentRank?.ranking.observationProposal;
-  const observationActions = session && proposal && rankRequest === rankingSignature ? [
+  const budgetAllowed = !disabled && !stale && (!budgetEnabled || !!validBudget?.success && !pendingJob && (!budgetView || budgetView.stopReason === 'ready'));
+  const observationActions = session && proposal && rankRequest === rankingSignature && budgetAllowed ? [
     { label: '取初选关键画格', action: proposal.nextKeyframe?.action },
     { label: '取初选接触声连续窗口', action: proposal.continuousSound?.action },
   ].flatMap(row => {
     if (!row.action || typeof row.action !== 'object') return [];
     const parsed = DesktopRehearsalSchema.safeParse({ name: 'rehearsal', session, action: { ...row.action, jobId: session.sessionId } });
-    return parsed.success && parsed.data.action.kind === 'observe' ? [{ label: row.label, action: parsed.data.action }] : [];
+    return parsed.success && parsed.data.action.kind === 'observe' ? [{ label: row.label, action: { ...parsed.data.action,
+      ...(budgetEnabled && validBudget?.success && { screening: validBudget.data }) } }] : [];
   }) : [];
   function screen(maxNewMeasurements: number) {
-    if (disabled || !page || stale || !ranking.success || !rankingSignature) return;
+    if (disabled || !page || stale || !ranking.success || !rankingSignature || budgetEnabled && (pendingJob || submittedJob.current)) return;
     dispatch(async run => {
+      const id = budgetEnabled ? crypto.randomUUID() : undefined;
+      if (id) { setSavedReceipt(undefined); setRankRequest(undefined); }
       const result = await run({ kind: 'batch-shortlist', setId: page.setId, limit: 5,
-        ranking: { ...ranking.data, maxNewMeasurements } });
-      if (alive.current) { setRank(result as unknown as Ranked); setRankRequest(rankingSignature); }
+        ranking: { ...ranking.data, maxNewMeasurements }, ...(id && { retainScreening: { receiptId: id, expectedRevision: revision } }) });
+      if (!alive.current) return;
+      setRank(result as unknown as Ranked); setRankRequest(rankingSignature);
+      if (id && result.screeningReceiptId === id && result.restartCheckpoint === 'retained') {
+        setSavedReceipt({ id });
+        const recalled = await run({ kind: 'batch-screening-recall', receiptId: id, expectedRevision: revision });
+        if (alive.current) applyRecall(recalled, id);
+      } else if (id) setResumeNotice('当前初选不能留存为可恢复计划，未取得观察授权。');
     });
   }
+  function applyRecall(data: Record<string, unknown>, receiptId: string) {
+    const generation = z.object({ generation: z.int().positive().optional() }).safeParse(data.receipt);
+    setSavedReceipt({ id: receiptId, generation: generation.success ? generation.data.generation : undefined });
+    const parsed = BudgetView.safeParse(data.observationBudget);
+    if (parsed.success) {
+      setBudgetView(parsed.data);
+      setImageLimit(String(parsed.data.imageLimit)); setTimeLimit(String(parsed.data.timeLimitMs / 1000));
+      setPendingJob(parsed.data.jobs.find(job => job.status === 'outcome-unknown')?.jobId);
+    }
+  }
+  function listSaved() {
+    dispatch(async run => {
+      const data = await run({ kind: 'batch-screening-list', shotId: shot.id, expectedRevision: revision });
+      if (alive.current) setSavedPlans(SavedPlans.parse(data.rows));
+    });
+  }
+  function restoreSaved(plan: SavedPlan) {
+    if (disabled || page || registering.current || owned.current) return;
+    dispatch(async run => {
+      if (registering.current || owned.current || !alive.current) return;
+      registering.current = true;
+      try {
+        const historical = await run({ kind: 'batch-screening-recall', receiptId: plan.receiptId, expectedRevision: revision });
+        if (!alive.current) return;
+        const saved = z.object({ ranking: RehearsalBatchRankingSchema }).safeParse(historical.receipt);
+        const authorizedSound = saved.success ? saved.data.ranking.sound : undefined;
+        if (!saved.success || saved.data.ranking.geometry.shotId !== shot.id ||
+            saved.data.ranking.geometry.scalePx !== 10 || saved.data.ranking.sound && saved.data.ranking.sound.scaleMs !== 10 ||
+            saved.data.ranking.diversity || !saved.data.ranking.allPrepared ||
+            authorizedSound && !sounds.some(sound => sound.cueId === authorizedSound.cueId && sound.clipId === authorizedSound.clipId) ||
+            !layers.some(layer => layer.id === saved.data.ranking.geometry.layerId)) {
+          setResumeNotice('此历史计划不适合当前图片网格；未重新绑定。');
+          return;
+        }
+        const data = await run({ kind: 'batch-screening-recall', receiptId: plan.receiptId, expectedRevision: revision, verifyResume: true });
+        if (!alive.current) {
+          if (data.resumeStatus === 'verified-restored-continuation-candidate') await release(plan.setId);
+          return;
+        }
+        const live = data.candidateAvailability === 'verified-current-grid' && data.resumeStatus === 'verified-restored-continuation-candidate';
+        if (!live) {
+          setResumeNotice('原计划未取得本工作台可接管的工程与素材授权；留存记录只能回看。');
+          return;
+        }
+        const group = { id: plan.setId, release };
+        owned.current = group;
+        setPage({ setId: plan.setId, revision, baselineDigest: '', total: plan.ready + plan.pending,
+          ready: plan.ready, pending: plan.pending, failed: 0, released: 0, rows: [], nextOffset: null });
+        setBudgetEnabled(true); applyRecall(data, plan.receiptId);
+        const r = saved.data.ranking;
+        setLayerId(r.geometry.layerId); setFrame(String(r.geometry.frameIndex)); setTargetX(String(r.geometry.target.x));
+        setTargetY(String(r.geometry.target.y)); setWeight(String(r.geometry.weight));
+        setBenefit(r.stopAtError === undefined ? '' : String(r.stopAtError));
+        setMeasurementTime(r.maxMeasurementMs === undefined ? '' : String(r.maxMeasurementMs));
+        setSoundChoice(r.sound ? r.sound.cueId + ':' + r.sound.clipId : '');
+        if (r.sound) { setSoundOffset(String(r.sound.expectedOffsetMs)); setSoundWeight(String(r.sound.weight)); }
+        setResumeNotice('已核对原计划；原测量不重做。可明确重排已有依据。');
+        await read(run, plan.setId, 0);
+      } finally { registering.current = false; }
+    });
+  }
+  function reconcile() {
+    if (!savedReceipt || !pendingJob) return;
+    const id = pendingJob;
+    dispatch(async run => {
+      let data: Record<string, unknown>;
+      try { data = await run({ kind: 'batch-screening-observation', receiptId: savedReceipt.id, jobId: id, expectedRevision: revision }); }
+      catch (error) {
+        // No journal row after an explicit, settled pre-admission rejection
+        // is safe to clear; unknown/transport failures stay blocked.
+        if (knownRejectedJob.current !== id) throw error;
+        const recalled = await run({ kind: 'batch-screening-recall', receiptId: savedReceipt.id, expectedRevision: revision });
+        const actual = BudgetView.safeParse(recalled.observationBudget);
+        if (actual.success && actual.data.jobs.some(job => job.jobId === id) ||
+            !actual.success && recalled.observationBudget !== undefined) throw error;
+        if (alive.current) {
+          if (actual.success) setBudgetView(actual.data);
+          setPendingJob(actual.success ? actual.data.jobs.find(job => job.status === 'outcome-unknown')?.jobId : undefined);
+          submittedJob.current = undefined; knownRejectedJob.current = undefined;
+        }
+        return;
+      }
+      if (!alive.current) return;
+      const parsed = BudgetView.parse(data); setBudgetView(parsed);
+      setPendingJob(parsed.jobs.find(job => job.status === 'outcome-unknown')?.jobId);
+      submittedJob.current = undefined; knownRejectedJob.current = undefined;
+    });
+  }
+  const submitBudgeted = submitObservation && (async (action: ObserveRehearsalAction): Promise<DesktopAutomationResult> => {
+    if (!budgetEnabled) return submitObservation(action);
+    if (!budgetAllowed || submittedJob.current || !action.screening || action.screening.receiptId !== savedReceipt?.id)
+      return { ok: false, code: 'REVISION_CONFLICT', message: '尚未核准本轮累计观察，或已有任务待核验。' };
+    submittedJob.current = action.jobId;
+    setPendingJob(action.jobId);
+    // Even an uncertain submission can have consumed budget. Only the
+    // original job's Main reconciliation releases this local guard.
+    const response = await submitObservation(action);
+    if (!response.ok && !response.outcomeUnknown && response.screeningAdmission?.jobId === action.jobId && response.screeningAdmission.status === 'not-admitted')
+      knownRejectedJob.current = action.jobId;
+    return response;
+  });
   return <details>
     <summary>图片位移批量试演</summary>
+    {!page && <><Button disabled={disabled} onClick={listSaved}>查看留存初选</Button>
+      {savedPlans?.map(plan => <div key={plan.receiptId}><span>{plan.goal} · 就绪 {plan.ready} · 待准备 {plan.pending} · {plan.status === 'checkpoint' ? '可核对' : '仅历史'}</span>
+        <Button disabled={disabled} onClick={() => dispatch(async run => {
+          const data = await run({ kind: 'batch-screening-recall', receiptId: plan.receiptId, expectedRevision: revision });
+          const parsed = BudgetView.safeParse(data.observationBudget);
+          if (alive.current) { setHistoricalBudget(parsed.success ? parsed.data : undefined); setResumeNotice('历史回执不授权取图。'); }
+        })}>查看历史</Button>
+        <Button disabled={disabled || plan.status !== 'checkpoint'} onClick={() => restoreSaved(plan)}>核对并恢复</Button></div>)}
+      {historicalBudget && <p role="status">历史预约 {historicalBudget.reservedPictures}/{historicalBudget.imageLimit} 张，核验 {historicalBudget.acquiredPictures} 张，耗时 {Math.round(historicalBudget.elapsedMs)} 毫秒。{reasonLabel[historicalBudget.stopReason] ?? historicalBudget.stopReason}。未核验当前文件是否仍可播放。</p>}</>}
+    {resumeNotice && <p role="status">{resumeNotice}</p>}
     <p>按当前镜头原生帧排列明确参数；仅生成私有候选，不改正式工程、对白或声音。</p>
     <fieldset disabled={frozen}>
       <label>图片<select value={layerId} onChange={event => setLayerId(event.target.value)}>
@@ -170,19 +319,32 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           <option value="">不查接触声</option>{sounds.map(row => <option key={row.cueId + ':' + row.clipId} value={row.cueId + ':' + row.clipId}>{row.label}</option>)}
         </select></label>{sound && <><label>预期相对毫秒<input type="number" value={soundOffset} onChange={event => setSoundOffset(event.target.value)} /></label>
           <label>声时钟权重<input type="number" min="0.01" max="100" value={soundWeight} onChange={event => setSoundWeight(event.target.value)} /></label></>}</>}
-        <Button disabled={disabled || stale || !ranking.success || !targetX.trim() || !targetY.trim() || !page.ready}
+        <label><input type="checkbox" checked={budgetEnabled} disabled={disabled || !!savedReceipt || !!pendingJob || !!budgetView}
+          onChange={event => setBudgetEnabled(event.currentTarget.checked)} />留存初选并启用累计观察预算</label>
+        {budgetEnabled && <>
+          <label>累计画格上限<input type="number" min={1} max={120} value={imageLimit} disabled={!!budgetView || !!pendingJob}
+            onChange={event => setImageLimit(event.target.value)} /></label>
+          <label>累计观察秒数<input type="number" min={0.001} max={600} value={timeLimit} disabled={!!budgetView || !!pendingJob}
+            onChange={event => setTimeLimit(event.target.value)} /></label>
+          <label>本轮测量毫秒上限（可选）<input type="number" min={0} max={10000} value={measurementTime} onChange={event => setMeasurementTime(event.target.value)} /></label>
+          <label>足够收益：误差不高于（可选）<input type="number" min={0} max={100000} value={benefit} onChange={event => setBenefit(event.target.value)} /></label>
+          {savedReceipt && <p>原初选已留存{savedReceipt.generation !== undefined && ' · 第 ' + savedReceipt.generation + ' 轮'}；每次观察仍须明确点击。</p>}
+          {budgetView && <p role="status">预约 {budgetView.reservedPictures}/{budgetView.imageLimit} 张，核验 {budgetView.acquiredPictures} 张；已核任务 {Math.round(budgetView.elapsedMs)} 毫秒 / {budgetView.timeLimitMs} 毫秒。{reasonLabel[budgetView.stopReason] ?? budgetView.stopReason}。历史字节摘要不表示当前还能播放或实际听过。</p>}
+          {pendingJob && <><p role="status">原观察任务待核验；不会自动再取图。</p><Button disabled={disabled || stale} onClick={reconcile}>核对原观察任务</Button></>}
+        </>}
+        <Button disabled={disabled || stale || !!pendingJob || !ranking.success || !targetX.trim() || !targetY.trim() || !page.ready}
           onClick={() => screen(12)}>按本轮预算初选</Button>
-        <Button disabled={disabled || stale || !ranking.success || !currentRank} onClick={() => screen(0)}>仅重排已有实测</Button>
+        <Button disabled={disabled || stale || !!pendingJob || !ranking.success || !currentRank && !savedReceipt} onClick={() => screen(0)}>仅重排已有实测</Button>
         {currentRank && <>
           {rankRequest !== rankingSignature && <p>参数已变化；以下为上轮结果，重新初选后才提供新观察建议。</p>}
-          <p>新增测量 {currentRank.ranking.measurement.newMeasurements}；复用测量 {currentRank.ranking.measurement.reusedMeasurements}。未查声画不计通过。
+          <p>新增测量 {currentRank.ranking.measurement.newMeasurements}；复用测量 {currentRank.ranking.measurement.reusedMeasurements}。未查声画不计通过。{currentRank.ranking.measurement.stopReason && reasonLabel[currentRank.ranking.measurement.stopReason]}
             {currentRank.ranking.diversity?.missingDirections !== undefined ? '实际缺少方向 ' + currentRank.ranking.diversity.missingDirections : '本位移网格未声明表演方向，不证明五种不同方向。'}</p>
-          <ul>{currentRank.ranking.screening.map(row => <li key={row.id}>{row.label} · {row.id} · {row.decision}</li>)}</ul>
+          <ul>{currentRank.ranking.screening.map(row => <li key={row.id}>{row.label} · {row.decision}</li>)}</ul>
           {proposal?.continuousSound && !proposal.continuousSound.action && <p>带声窗口未获建议：{proposal.continuousSound.status}</p>}
           {session && submitObservation && <RehearsalObservationControls
             setId={page.setId} shotId={shot.id} revision={revision} session={session}
             candidates={currentRank.recommendations} currentFrame={Number(frame)} frameCount={exportFrameIndexAtOrAfter(shot.durationMs, fps)}
-            output={{ width: 960, height: 540 }} shortlistActions={observationActions} submit={submitObservation} />}
+            output={{ width: 960, height: 540 }} shortlistActions={observationActions} screeningOnly={budgetEnabled} submit={submitBudgeted ?? submitObservation} />}
         </>}
       </details>
       {page.rows.map(row => <div key={row.gridRow.number}>
@@ -208,7 +370,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
         owned.current = undefined;
         try { await group.release(group.id); }
         catch (failure) { if (alive.current) owned.current = group; throw failure; }
-        if (alive.current) { setPage(undefined); setRank(undefined); }
+        if (alive.current) { setPage(undefined); setRank(undefined); setSavedReceipt(undefined); setBudgetView(undefined); setPendingJob(undefined); setBudgetEnabled(false); submittedJob.current = undefined; knownRejectedJob.current = undefined; }
       })}>结束整组（不再可重建）</Button>
     </section>}
   </details>;

@@ -3492,6 +3492,25 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     controls(jobId: string, root: string, session: ObservationCommand['session'], expectedRevision: number, action: 'status' | 'cancel' | 'open'): DesktopAutomationResult {
       const consumer = consumers.get(jobId);
       const batch = consumer?.batch ?? batches.get(jobId);
+      if (batch && action === 'status' && batch.mode === 'same-time') {
+        const request = JSON.parse(consumer?.signature ?? batch.signature)[0] as ObserveRehearsalAction;
+        const current = getSnapshot(root);
+        if (request.screening && request.jobId === jobId && request.samples?.kind === 'frames' &&
+            batch.scope.root === root && batch.revision === expectedRevision && isDeepStrictEqual(batch.scope.session, session) &&
+            current?.project.id === session.projectId && current.openInstanceId === session.instanceId && current.revision === expectedRevision) {
+          // Discrete authorized jobs have no playback document. Return only
+          // exact version and actually retained frame counts, never paths.
+          return ok({ jobId, revision: batch.revision, status: consumer?.cancelled ? 'cancelled' : batch.status,
+            playbackAvailable: false, candidates: batch.assessment.map(lane => {
+              const job = lane.job;
+              const verify = verifiedFrameReader(job);
+              const count = job?.status === 'completed' ? job.frames?.filter(frame => Boolean(verify(frame.path))).length ?? 0 : 0;
+              return { id: lane.id, version: lane.version, label: lane.label, completedFrames: count,
+                retainedFrameCount: count, totalFrames: request.samples!.kind === 'frames' ? request.samples!.frameIndexes.length : 0,
+                missing: [], ...(lane.error && { error: '取帧未完成' }) };
+            }) });
+        }
+      }
       if (!batch || !matchesObservationScope(batch, root, session, expectedRevision)) {
         return fail('NOT_FOUND', '此排练观察不属于当前工程与版本。');
       }

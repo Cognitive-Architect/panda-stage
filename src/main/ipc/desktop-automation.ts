@@ -3268,6 +3268,18 @@ export async function startDesktopAutomation(options: {
           }
           reply(failure('REVISION_CONFLICT', '留存网格尚未通过实际素材及回执核对；请重新核对原初选回执。')); return;
         }
+        if (action.kind === 'batch-screening-list') {
+          readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
+            if (!scope.ok) { reply(scope); return; }
+            void rehearsalDrafts.listScreenings(command.session.projectId, scope.root, action.shotId).then(rows => {
+              readObservationScope(readyWindow, command.session, action.expectedRevision, current => {
+                if (!current.ok || current.root !== scope.root) { reply(failure('STALE_SESSION', '工程目录已变化。')); return; }
+                reply({ ok: true, data: { status: 'screening-list', rows } });
+              });
+            }).catch(() => reply(failure('COMMAND_FAILED', '无法读取留存初选。')));
+          });
+          return;
+        }
         if (action.kind === 'batch-screening-observation') {
           readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
             if (!scope.ok) { reply(scope); return; }
@@ -4122,6 +4134,9 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'rehearsal' && command.action.kind === 'observe') {
         const action = command.action;
+        const notAdmitted = (code: FailureCode, message: string): DesktopAutomationResult => ({
+          ...failure(code, message), ...(action.screening && { screeningAdmission: { jobId: action.jobId, status: 'not-admitted' as const } }),
+        });
         const requestRehearsal = options.frameObservation?.requestRehearsal;
         if (!requestRehearsal) { reply(failure('UNAVAILABLE', 'Formal rehearsal observation is unavailable.')); return; }
         if (command.session.sessionId !== sessionId) {
@@ -4152,7 +4167,7 @@ export async function startDesktopAutomation(options: {
             const journal = await rehearsalDrafts.readScreeningObservations(command.session.projectId, scope.root, action.setId);
             if (journal && !action.screening) return failure('INVALID_REQUEST', '本组已启用累计观察预算；请使用原初选回执。');
             if (action.screening) {
-              if (!options.frameObservation?.screeningEvidence) return failure('UNAVAILABLE', '当前环境无法留存实际观察证据。');
+              if (!options.frameObservation?.screeningEvidence) return notAdmitted('UNAVAILABLE', '当前环境无法留存实际观察证据。');
               if (options.frameObservation.has(action.jobId)) return failure('REVISION_CONFLICT', '观察编号已存在；请核对原任务，不重新预约。');
               const plan = action.screening;
               const receipt = await rehearsalDrafts.readScreening(command.session.projectId, scope.root, plan.receiptId);
@@ -4168,13 +4183,13 @@ export async function startDesktopAutomation(options: {
                   !isDeepStrictEqual(action.candidateVersions, versions) || versions.some(({ id, version }) =>
                     !receipt.rows.some(row => row.id === id && row.version === version && row.status === 'scored')) ||
                   !await currentScreeningMedia(proof, scope.root, command.session, action.expectedRevision))
-                return failure('REVISION_CONFLICT', '初选观察授权、候选版本或实际素材未核对。');
+                return notAdmitted('REVISION_CONFLICT', '初选观察授权、候选版本或实际素材未核对。');
               const frameIndexes = action.samples?.kind === 'frames' ? action.samples.frameIndexes :
                 Array.from({ length: frames }, (_, index) => action.continuous!.startFrame + index);
               const project = options.readLiveProjectSnapshot?.(scope.root)?.project;
-              if (!project) return failure('REVISION_CONFLICT', '无法核对初选实际帧时钟。');
+              if (!project) return notAdmitted('REVISION_CONFLICT', '无法核对初选实际帧时钟。');
               const invalid = screeningObservationPreflight(action, project, versions.length);
-              if (invalid) return failure('INVALID_REQUEST', invalid);
+              if (invalid) return notAdmitted('INVALID_REQUEST', invalid);
               const requestedTimes = frameIndexes.map(index => frameTimeMs(index, project.fps));
               const pictures = frames * versions.length;
               const reserved = await rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
@@ -4198,7 +4213,7 @@ export async function startDesktopAutomation(options: {
                   sessionId: command.session.sessionId, instanceId: command.session.instanceId,
                   revision: action.expectedRevision }] };
               });
-              if (!reserved) return failure('UNAVAILABLE', '初选观察预算已停止或原任务结果未知；不得重复取图。');
+              if (!reserved) return notAdmitted('UNAVAILABLE', '初选观察预算已停止或原任务结果未知；不得重复取图。');
               const claimed = reserved.jobs.at(-1)!;
               settleRejected = () => rehearsalDrafts.updateScreeningObservations(command.session.projectId, scope.root, receipt, prior => {
                 if (!prior || !isDeepStrictEqual(prior.jobs.find(job => job.jobId === action.jobId), claimed)) return;

@@ -166,3 +166,106 @@ it.each(['registered', 'late-start', 'late-status'] as const)('releases only its
     host.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('requires an explicit saved initial screening and one budgeted native observation before reconciling its original job', async () => {
+  const project = buildProject();
+  editorProjectStore.open('batch-grid-budget-controls.pandastage', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  type Action = Parameters<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>[0];
+  let pending: Promise<void> | undefined, retainedId: string | undefined, setId: string | undefined;
+  let submitted: Action | undefined, rejectedId: string | undefined;
+  const calls: string[] = [];
+  const native = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+    sessionId: session.sessionId, requestId: crypto.randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+    command: { name: 'rehearsal', session, action },
+  }), () => false);
+  const dispatch: ComponentProps<typeof BatchGridControls>['dispatch'] = task => {
+    pending = task(async action => {
+      calls.push(action.kind);
+      if (action.kind === 'batch-screening-recall') return { status: 'screening-recalled', receipt: { generation: 1 } };
+      if (action.kind === 'batch-screening-observation') {
+        expect(action.jobId).toBe(submitted?.jobId); expect(action.receiptId).toBe(retainedId);
+        if (action.jobId === rejectedId) throw Error('没有该初选观察预约。');
+        return { imageLimit: 24, timeLimitMs: 60_000, reservedPictures: 24, acquiredPictures: 24, elapsedMs: 300,
+          stopReason: 'image-budget', jobs: [{ jobId: submitted!.jobId, status: 'historical-verified-bytes' }] };
+      }
+      const result = native(action);
+      if (!result.ok) throw Error(result.message);
+      if (action.kind === 'start-batch') setId = action.planId;
+      if (action.kind === 'batch-shortlist' && action.retainScreening) {
+        retainedId = action.retainScreening.receiptId;
+        // Renderer fixture supplies real native ranking; mock only Main's
+        // persistence/public proxy envelope, independently covered on disk.
+        return { ...result.data, screeningReceiptId: retainedId, restartCheckpoint: 'retained' };
+      }
+      return result.data;
+    });
+  };
+  const submitObservation = vi.fn<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>(async action => {
+    submitted = action;
+    if (!rejectedId) {
+      rejectedId = action.jobId;
+      return { ok: false, code: 'UNAVAILABLE', message: '预算不允许这一请求',
+        screeningAdmission: { jobId: action.jobId, status: 'not-admitted' } };
+    }
+    return { ok: true, data: { revision: snapshot.revision, status: 'running', playbackAvailable: false, candidates: [] } };
+  });
+  const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const status = vi.fn(async (request: { jobId: string; operation: string }) => {
+    expect(request.operation).toBe('status');
+    expect(request.jobId).toBe(submitted?.jobId);
+    return { ok: true, data: { jobId: request.jobId, status: 'completed', revision: snapshot.revision, playbackAvailable: false,
+      candidates: submitted!.candidateVersions!.map(row => ({ ...row, label: '候选', completedFrames: 1,
+        totalFrames: 1, retainedFrameCount: 1, missing: [] })) } };
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsalObservationControl: status } });
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent === label);
+  const click = (label: string) => act(async () => {
+    const target = button(label)!;
+    expect(target.disabled).toBe(false); target.click();
+    await pending;
+  });
+  try {
+    await act(async () => root.render(createElement(BatchGridControls, {
+      shot: project.shots[0]!, fps: project.fps, revision: snapshot.revision, disabled: false, dispatch, session, submitObservation,
+      release: async id => { native({ kind: 'release', setId: id }); },
+    })));
+    const select = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith('图片'))!.querySelector('select')!;
+    await act(async () => { select.value = IDS.layerAsset; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await click('登记批量计划'); await click('推进本页最多八项');
+    const toggle = [...host.querySelectorAll('label')].find(item => item.textContent?.includes('留存初选并启用累计观察预算'))!.querySelector('input')!;
+    await act(async () => toggle.click());
+    await click('按本轮预算初选');
+    expect(retainedId).toBeTruthy();
+    expect(submitObservation).not.toHaveBeenCalled();
+    expect(button('连续对照')).toBeUndefined();
+    await click('取初选关键画格');
+    expect(submitObservation).toHaveBeenCalledTimes(1);
+    expect(submitted).toMatchObject({ kind: 'observe', setId, screening: { receiptId: retainedId, imageLimit: 24, timeLimitMs: 60_000 },
+      candidateVersions: expect.arrayContaining([expect.objectContaining({ version: 1 })]) });
+    expect(button('取初选关键画格')).toBeUndefined();
+    expect(host.textContent).toContain('原观察任务待核验');
+    await click('核对原观察任务');
+    expect(calls.filter(call => call === 'batch-screening-observation')).toHaveLength(1);
+    expect(submitObservation).toHaveBeenCalledTimes(1);
+    // Known refusal and exact no-journal confirmation returns to ready.
+    // A fresh explicit click, not an automatic retry, creates a different ID.
+    await click('取初选关键画格');
+    expect(submitObservation).toHaveBeenCalledTimes(2);
+    expect(submitted?.jobId).not.toBe(rejectedId);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain('原任务已核对可读画格');
+    await click('核对原观察任务');
+    expect(calls.filter(call => call === 'batch-screening-observation')).toHaveLength(2);
+    expect(host.textContent).toContain('累计画格已到上限');
+    expect(button('取初选关键画格')).toBeUndefined();
+    expect(submitObservation).toHaveBeenCalledTimes(2);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove(); vi.unstubAllGlobals(); editorProjectStore.clear();
+  }
+});

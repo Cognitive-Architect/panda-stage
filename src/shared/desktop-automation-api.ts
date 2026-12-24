@@ -2189,6 +2189,7 @@ export const DesktopAutomationResultSchema = z.discriminatedUnion('ok', [
   ]), message: z.string(), recovery: ProjectResourceImportRecoverySchema.extend({
     residualPaths: z.union([ProjectResourceImportRecoverySchema.shape.residualPaths, AssetImportErrorSchema.shape.residualPaths]),
   }).optional(), outcomeUnknown: z.boolean().optional(),
+  screeningAdmission: z.strictObject({ jobId: z.uuid(), status: z.literal('not-admitted') }).optional(),
   partial: z.strictObject({
     kind: z.literal('project.create'), created: z.literal(true), opened: z.boolean(), createdRoot: z.string().min(1).max(32_767),
   }).optional() }).strict(),

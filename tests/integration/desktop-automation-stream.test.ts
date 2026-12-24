@@ -171,7 +171,9 @@ async function openWire(dir: string, dispatch: (request: DesktopAutomationRender
   const filename = (await readdir(dir)).find(file => !prior.includes(file))!;
   const rehearsal = (command: unknown, trusted = true) => ipc.handle.mock.calls.find(([channel]) => channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL)![1](
     { sender, senderFrame: trusted ? senderFrame : { routingId: -1 } }, command);
-  return { stop, file: path.join(dir, filename), rehearsal, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
+  const observationControl = (command: unknown) => ipc.handle.mock.calls.find(([channel]) =>
+    channel === IPC_CHANNELS.DESKTOP_AUTOMATION_REHEARSAL_OBSERVATION_CONTROL)![1]({ sender, senderFrame }, command);
+  return { stop, file: path.join(dir, filename), rehearsal, observationControl, sessionId: filename.slice('desktop-automation-'.length, -'.json'.length) };
 }
 
 it('probes the shipped Windows launcher without resolving installed Node or inheriting Electron probe modes', () => {
@@ -2844,7 +2846,7 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     wire.stop = () => { stop(); observation.cancelActiveCapture(); };
     const snapshot = editorProjectStore.getSnapshot()!;
     const session = { sessionId: wire.sessionId, projectId: snapshot.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
-    return { wire, observation, revision: snapshot.revision, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
+    return { wire, observation, session, revision: snapshot.revision, gui: (action: object) => wire.rehearsal({ name: 'rehearsal', session, action }) };
   };
   let active = await reopen();
   const setId = randomUUID(), receiptId = randomUUID();
@@ -2900,6 +2902,15 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
       ] } });
     expect(await active.gui(observe)).toMatchObject({ ok: true });
     await active.observation.whenSettled(jobId);
+    if (!testAudio) {
+      const status = await active.wire.observationControl({ operation: 'status', jobId, session: active.session, expectedRevision: active.revision });
+      expect(status).toMatchObject({ ok: true, data: { jobId, status: 'completed', candidates: ids.slice(0, 2).map(id =>
+        ({ id, version: 1, retainedFrameCount: 1 })) } });
+      expect(JSON.stringify(status)).not.toContain('frame_000000.png');
+      const foreign = await active.wire.observationControl({ operation: 'status', jobId,
+        session: { ...active.session, instanceId: active.session.instanceId + 1 }, expectedRevision: active.revision });
+      expect(foreign).toMatchObject({ ok: false });
+    }
     const evidence = await active.gui({ kind: 'batch-screening-observation', receiptId, jobId, expectedRevision: active.revision });
     expect(evidence, JSON.stringify([evidence, active.observation.inspect({ name: 'job.status', jobId })])).toMatchObject({
       ok: true, data: { reservedPictures: testAudio ? 4 : 2, acquiredPictures: testAudio ? 4 : 2, stopReason: 'image-budget', jobs: [
@@ -2912,11 +2923,17 @@ it('restores a saved hundred-candidate screening after a new desktop session wit
     });
     const renderedBeforeRestart = rendered;
     expect(renderedBeforeRestart).toBeGreaterThan(0);
-    expect(await active.gui({ ...observe, jobId: randomUUID() })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    const overBudget = randomUUID();
+    expect(await active.gui({ ...observe, jobId: overBudget })).toMatchObject({ ok: false, code: 'UNAVAILABLE',
+      screeningAdmission: { jobId: overBudget, status: 'not-admitted' } });
     active.wire.stop();
     editorProjectStore.clear();
     active = await reopen();
     const recall = { kind: 'batch-screening-recall', receiptId, expectedRevision: active.revision, verifyResume: true };
+    expect(await active.gui({ kind: 'batch-screening-list', shotId: IDS.shot, expectedRevision: active.revision }))
+      .toMatchObject({ ok: true, data: { status: 'screening-list', rows: [
+        { receiptId, setId, status: 'checkpoint', ready: 100, pending: 0 },
+      ] } });
     // Different bytes at the same managed path must not acquire old authorization.
     const media = path.join(root, assets[0]!.relativePath);
     await writeFile(media, encodeRgbaPng({ width: 1, height: 1, data: Uint8Array.of(13, 24, 255, 255) }));

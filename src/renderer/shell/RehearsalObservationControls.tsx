@@ -52,6 +52,7 @@ const ObservationReceipt = z.object({
   editorialSupport: EditorialRangeSupportSchema.optional(),
   reviewGroups: z.array(RehearsalAuditGroupSchema).optional(),
   candidates: z.array(z.object({ id: z.uuid(), label: z.string(), completedFrames: z.int(), totalFrames: z.int(),
+    retainedFrameCount: z.int().nonnegative().optional(),
     rasterWork: ExportRasterWorkSchema.extend({ acceptedCaptures: z.int().nonnegative() }).optional(),
     verifiedMotionFrames: z.int().positive().optional(), reusedFrames: z.int().nonnegative().optional(),
     error: z.string().optional(), audioError: z.string().optional(), alignment: z.object({ contacts: z.array(ObservedContact),
@@ -284,6 +285,7 @@ export interface RehearsalObservationControlsProps {
   declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
   shortlistActions?: readonly { label: string; action: ObserveRehearsalAction }[];
+  screeningOnly?: boolean;
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
@@ -300,7 +302,7 @@ function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: 
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, shortlistActions, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, shortlistActions, screeningOnly, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -507,6 +509,9 @@ export function RehearsalObservationControls({
           return;
         }
         const next = ObservationReceipt.parse(result.data);
+        if (screeningOnly && (next.jobId !== jobId || next.revision !== revision)) {
+          retry('原观察回执的任务或版本不匹配。'); return;
+        }
         transportDelay = 300;
         updateEntry(jobId, entry => applyReceipt(entry, next, order));
         if (next.status === 'running') timer = window.setTimeout(poll, 300);
@@ -516,7 +521,7 @@ export function RehearsalObservationControls({
     };
     timer = window.setTimeout(poll, 300);
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry, markExpired]);
+  }, [jobId, running, sessionId, projectId, instanceId, revision, updateEntry, markExpired, screeningOnly]);
 
   async function checkExpired(id: string) {
     const order = ++requestOrder.current;
@@ -828,6 +833,22 @@ export function RehearsalObservationControls({
       }
     } catch { updateEntry(jobId, entry => ({ ...entry, controlError: '无法操作这次观察。' })); }
   }
+
+  if (screeningOnly) return <section aria-label="累计预算正式观察">
+    <p>仅执行已核对初选给出的精确观察窗口。无自动取图或补取。</p>
+    {shortlistActions?.map(({ label, action }) => <Button key={label}
+      disabled={busy || !action.screening || action.setId !== setId || action.expectedRevision !== revision ||
+        action.shotId !== shotId || !action.candidateVersions?.every(row => candidates.some(candidate =>
+          candidate.id === row.id && candidate.version === row.version))}
+      onClick={() => void perform({ ...action, jobId: crypto.randomUUID() })}>{label}</Button>)}
+    {running && <p role="status">原任务正在等待或取得画格。</p>}
+    {receipt && !running && acceptedAction && !acceptedAction.continuous && receipt.candidates.length === acceptedAction.candidateVersions?.length &&
+      acceptedAction.candidateVersions?.every(version => receipt.candidates.some(row => row.id === version.id && row.version === version.version)) &&
+      <p role="status">原任务已核对可读画格 {receipt.candidates.reduce((n, row) => n + (row.retainedFrameCount ?? 0), 0)} 张；未人工查看。</p>}
+    {receipt?.playbackAvailable && <Button onClick={() => void control('open')}>播放原任务对照</Button>}
+    {running && acceptedAction?.continuous && <Button onClick={() => void control('cancel')}>停止原任务</Button>}
+    {submissionError?.scope === scope && <p role="alert">{submissionError.message}</p>}
+  </section>;
 
   return <section className="rehearsal-continuous" aria-label="连续对照">
     {!!reachBones?.length && <details><summary>几何外伸与缺帧</summary>

@@ -234,6 +234,29 @@ export function createRehearsalDraftStore(userData: string, videoDecoder?: Pick<
         } finally { await unlink(temp).catch(() => undefined); }
       });
     },
+    async listScreenings(projectId: string, root: string, shotId: string) {
+      const named = await filename(projectId, root, projectId);
+      const names = await readdir(path.dirname(named)).catch(error => {
+        if (error?.code === 'ENOENT') return [];
+        throw error;
+      });
+      const entries = names.filter(name => /^screening-[a-f0-9-]{36}\.json$/iu.test(name));
+      if (entries.length > MAX_RETAINED_SEQUENCES) throw Error('Screening storage exceeded.');
+      const records = await Promise.all(entries.map(name =>
+        store.readScreening(projectId, root, name.slice('screening-'.length, -'.json'.length))));
+      const rows = new Map<string, RetainedBatchScreening>();
+      for (const receipt of records) {
+        if ('status' in receipt || !receipt.shotIds.includes(shotId)) continue;
+        const prior = rows.get(receipt.setId);
+        if (!prior || (receipt.generation ?? 0) > (prior.generation ?? 0)) rows.set(receipt.setId, receipt);
+      }
+      return Promise.all([...rows.values()].map(async receipt => ({
+        receiptId: receipt.receiptId, setId: receipt.setId, goal: receipt.checkpoint?.goal ?? receipt.grid.labelPrefix,
+        generation: receipt.generation, ready: receipt.preparation.readyIds.length, pending: receipt.preparation.pendingIds.length,
+        status: !await store.isLatestScreening(projectId, root, receipt) ? 'newer-or-unknown' :
+          receipt.checkpoint ? 'checkpoint' : 'historical-only',
+      })));
+    },
     async readScreening(projectId: string, root: string, id: string) {
       const named = await filename(projectId, root, id);
       const file = path.join(path.dirname(named), 'screening-' + path.basename(named));
