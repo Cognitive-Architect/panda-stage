@@ -639,42 +639,53 @@ async function linkedPerformancePair(folder: string) {
 }
 
 it('finds the later approved performance beyond the first 24 saved sources', async () => {
+  const started = performance.now();
+  const phases: Record<string, number> = {};
+  const measure = async <T>(name: string, action: () => Promise<T>): Promise<T> => {
+    const start = performance.now();
+    try { return await action(); }
+    finally { phases[name] = (phases[name] ?? 0) + performance.now() - start; }
+  };
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-series-paging-'));
   try {
-    const { projects, staged: current, series, data, resource, chosen, mainSearch } = await linkedPerformancePair(folder);
+    const { projects, staged: current, series, data, resource, chosen, mainSearch } = await measure('setup', () => linkedPerformancePair(folder));
     const performance = { ...chosen, reasonAuthor: 'Agent draft', purpose: '开门表演', conditions: '普通戏不要僵直', usage: 'example' as const };
     const id = 'handoff-alias';
-    await data({ action: 'save-resource', resource: { ...resource, id, selection: chosen } });
-    const proof = await data({ action: 'review-performance', resourceRecordId: id });
-    await data({ action: 'approve-resource', resourceRecordId: id,
+    await measure('record', () => data({ action: 'save-resource', resource: { ...resource, id, selection: chosen } }));
+    const proof = await measure('review', () => data({ action: 'review-performance', resourceRecordId: id }));
+    await measure('approve', () => data({ action: 'approve-resource', resourceRecordId: id,
       expectedDefinitionHash: proof.definitionHash as string, expectedPerformanceHash: proof.performanceHash as string,
-      approval: { scope: { kind: 'series' }, director: 'Director', note: '开门', performance } });
+      approval: { scope: { kind: 'series' }, director: 'Director', note: '开门', performance } }));
     // A fixed per-request I/O window must not bury later approved works.
     // All are real saved sources linked by exact identity; no paths come from the search input.
     for (let index = 0; index < 24; index++) {
       const episodeId = 'a-' + String(index).padStart(2, '0');
       const otherSource = path.join(folder, 'historical-' + episodeId + '.pandastage');
-      const saved = await projects.create(otherSource, { name: episodeId });
-      await projects.save(otherSource, { ...current, id: saved.project.id, name: episodeId });
-      await data({ action: 'link-episode', episode: { episodeId, projectRoot: otherSource, projectId: saved.project.id,
-        productionOrder: index + 3, label: episodeId, story: { start: 2000 + index, end: 2001 + index } } });
-      await data({ action: 'save-resource', resource: { ...resource, id: episodeId, episodeId,
-        suitability: '普通驻足', selection: chosen } });
-      const checked = await data({ action: 'review-performance', resourceRecordId: episodeId });
-      await data({ action: 'approve-resource', resourceRecordId: episodeId,
+      const saved = await measure('create', () => projects.create(otherSource, { name: episodeId }));
+      await measure('save', () => projects.save(otherSource, { ...current, id: saved.project.id, name: episodeId }));
+      await measure('link', () => data({ action: 'link-episode', episode: { episodeId, projectRoot: otherSource, projectId: saved.project.id,
+        productionOrder: index + 3, label: episodeId, story: { start: 2000 + index, end: 2001 + index } } }));
+      await measure('record', () => data({ action: 'save-resource', resource: { ...resource, id: episodeId, episodeId,
+        suitability: '普通驻足', selection: chosen } }));
+      const checked = await measure('review', () => data({ action: 'review-performance', resourceRecordId: episodeId }));
+      await measure('approve', () => data({ action: 'approve-resource', resourceRecordId: episodeId,
         expectedDefinitionHash: checked.definitionHash as string, expectedPerformanceHash: checked.performanceHash as string,
-        approval: { scope: { kind: 'series' }, director: 'Director', note: '停步', performance: { ...performance, ...chosen, purpose: '驻足', conditions: '普通驻足' } } });
+        approval: { scope: { kind: 'series' }, director: 'Director', note: '停步', performance: { ...performance, ...chosen, purpose: '驻足', conditions: '普通驻足' } } }));
     }
     const beyond = { ...mainSearch, terms: ['开门表演'] };
-    expect(await series(beyond)).toMatchObject({ ok: true, data: { rows: [], nextOffset: null, sourceOffset: 0, nextSourceOffset: 24 } });
-    expect(await series({ ...beyond, sourceOffset: 24 })).toMatchObject({ ok: true, data: {
+    expect(await measure('first-query', () => series(beyond))).toMatchObject({ ok: true, data: { rows: [], nextOffset: null, sourceOffset: 0, nextSourceOffset: 24 } });
+    expect(await measure('second-query', () => series({ ...beyond, sourceOffset: 24 }))).toMatchObject({ ok: true, data: {
       sourceOffset: 24, nextSourceOffset: null, rows: expect.arrayContaining([
         expect.objectContaining({ sourceEpisodeId: 'e1', resourceRecordId: 'handoff-alias', status: 'verified' }),
       ]),
     } });
-
+    const noMatch = { ...mainSearch, terms: ['全程不存在的检索词'] };
+    expect(await measure('no-match-first', () => series(noMatch))).toMatchObject({ ok: true, data: { rows: [], nextOffset: null, sourceOffset: 0, nextSourceOffset: 24 } });
+    expect(await measure('no-match-last', () => series({ ...noMatch, sourceOffset: 24 }))).toMatchObject({ ok: true, data: { rows: [], nextOffset: null, sourceOffset: 24, nextSourceOffset: null } });
   } finally {
     await rm(folder, { recursive: true, force: true });
+    console.info('CI phases #2199', JSON.stringify({ totalMs: Math.round(performance.now() - started),
+      ...Object.fromEntries(Object.entries(phases).map(([name, ms]) => [name, Math.round(ms)])) }));
   }
 });
 
