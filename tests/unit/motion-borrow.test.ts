@@ -359,3 +359,22 @@ it('protects step, curve and delayed collisions through repeated reapply (#2153 
     expect(keys()).toEqual(expect.arrayContaining(manual));
   }
 });
+
+it('protects manual easing on the zero key when removing a borrow delay', () => {
+  const f = buildThreeSporesFixture();
+  const layerId = f.spore3Id;
+  const input = { shotId: f.shotId, sourceLayerId: f.spore1Id, targets: [{ layerId, delayFrames: 2 }] };
+  let project = applyMotionBorrow(f.project, input).project;
+  const first = () => project.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion!.tracks
+    .find(t => t.property === 'transform.offsetX')!.keys[0]!;
+  expect(first()).toMatchObject({ timeMs: 0, value: 0, interpolationToNext: 'step' });
+  first().interpolationToNext = 'ease-in';
+  for (const overwrite of [false, false, true]) {
+    const result = applyMotionBorrowReapply(ProjectSchema.parse(project), {
+      ...input, targets: [{ layerId, delayFrames: 0, overwriteManualTimesMs: overwrite ? [0] : [] }],
+    });
+    project = result.project;
+    expect(first().interpolationToNext).toBe(overwrite ? 'linear' : 'ease-in');
+    expect(result.plan.appliedTargets[0]!.preservedManualTimesMs).toEqual(overwrite ? [] : [0]);
+  }
+});

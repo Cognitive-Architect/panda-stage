@@ -60,6 +60,11 @@ function sampleNumericTrack(track: AnimationTrack | undefined, timeMs: number): 
   return evaluateAnimationTrackAtTime(track, timeMs);
 }
 
+// Only the untouched rest key inserted below is safe to replace without consent.
+function isDefaultRestKey(key: NumericKeyframe): boolean {
+  return key.timeMs === 0 && key.value === 0 && key.interpolationToNext === 'step' && !key.curveToNext;
+}
+
 function upsertPositionTrack(
   layer: Layer,
   property: PositionProperty,
@@ -203,7 +208,7 @@ export function planMotionBorrow(project: Project, input: MotionBorrowInput): Mo
     for (const track of [existingX, existingY]) {
       if (!track || track.property === 'appearance.visible') continue;
       for (const key of track.keys as readonly NumericKeyframe[]) {
-        if (key.timeMs === 0 && key.value === 0) continue;
+        if (isDefaultRestKey(key)) continue;
         if (key.timeMs >= firstTargetTimeMs && key.timeMs <= lastTargetTimeMs) {
           conflictingTimes.add(key.timeMs);
         }
@@ -350,7 +355,7 @@ export function inspectBorrowedMotionManualEdits(layer: Layer, incoming: readonl
   const addedSet = new Set<number>();
   for (const key of [...xKeys, ...yKeys]) {
     if (key.timeMs >= minTime && key.timeMs <= maxTime && !receiptTimeSet.has(key.timeMs)) {
-      if (key.timeMs === 0 && key.value === 0) continue;
+      if (isDefaultRestKey(key)) continue;
       addedSet.add(key.timeMs);
     }
   }
