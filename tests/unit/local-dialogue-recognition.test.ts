@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { LocalDialogueRecognition, parseLocalRecognition } from '../../src/main/services/LocalDialogueRecognition';
@@ -37,6 +37,20 @@ describe('local dialogue recognition boundaries', () => {
         version: 'fixture', files };
       await writeFile(path.join(directory, 'manifest.json'), JSON.stringify(manifest));
       expect(await recognize()).toEqual({ status: 'recording-changed' });
+      // Actual redirects must still be refused when realpath changes the
+      // spelling. A Windows junction needs no symlink privilege.
+      const alternate = await mkdtemp(path.join(os.tmpdir(), 'panda-asr-link-'));
+      try {
+        const redirected = path.join(alternate, 'redirected');
+        await symlink(directory, redirected, process.platform === 'win32' ? 'junction' : 'dir');
+        const parentRedirect = path.join(alternate, 'redirected-parent');
+        await symlink(path.dirname(directory), parentRedirect, process.platform === 'win32' ? 'junction' : 'dir');
+        for (const location of [redirected, path.join(parentRedirect, path.basename(directory))]) {
+          const redirectedService = new LocalDialogueRecognition(location, 'must-not-run');
+          expect(await redirectedService.recognize(location, { relativePath: 'assets/source.wav', sha256: 'a'.repeat(64) },
+            { startMs: 0, endMs: 1000 })).toEqual({ status: 'unavailable' });
+        }
+      } finally { await rm(alternate, { recursive: true, force: true }); }
       await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ ...manifest,
         files: { ...files, '../unexpected.dll': 'a'.repeat(64) } }));
       expect(await recognize()).toEqual({ status: 'unavailable' });

@@ -43,8 +43,24 @@ export class LocalDialogueRecognition {
 
   private async installed(deadline: number) {
     const dir = await realpath(this.installDirectory);
-    // Reject junctions/symlinks and undeclared files, including native DLLs.
-    if (path.relative(this.installDirectory, dir)) throw new Error('Unexpected runtime location');
+    // Windows may expand an ordinary 8.3 alias (for example a CI TEMP
+    // ancestor) without redirecting the runtime. A spelling difference alone
+    // is not a junction; inspect the original path components before accepting
+    // its canonical spelling, and still reject any actual redirection.
+    if (path.relative(this.installDirectory, dir)) {
+      if (process.platform !== 'win32') throw new Error('Unexpected runtime location');
+      let component = path.resolve(this.installDirectory);
+      const original = await lstat(component, { bigint: true });
+      const canonical = await lstat(dir, { bigint: true });
+      if (original.dev !== canonical.dev || original.ino !== canonical.ino)
+        throw new Error('Unexpected runtime location');
+      while (component !== path.dirname(component)) {
+        const details = await lstat(component);
+        if (!details.isDirectory() || details.isSymbolicLink()) throw new Error('Unexpected runtime location');
+        component = path.dirname(component);
+      }
+    }
+    // Reject symlinks and undeclared files, including native DLLs.
     const manifestPath = path.join(dir, manifestName);
     const details = await lstat(manifestPath);
     if (!details.isFile() || details.size > 32_768) throw new Error('Unexpected runtime manifest');
