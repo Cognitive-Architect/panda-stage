@@ -1,3 +1,4 @@
+import { projectReceiptView } from '../../shared/receipt-mode';
 import { assertEditorialReviewRange, editorialReviewPosition, inspectEditorialRangeSupport, isolateEditorialOccurrenceShot, rehearsalEditorialObservation, type EditorialRangeSupport } from '../../shared/rehearsal-editorial-observation';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
@@ -2862,7 +2863,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const auditReferencesOmitted = [...auditOwners].flatMap(([frame, owners]) =>
         [...owners].filter(id => !picked.get(id)?.has(frame)).map(candidateId => ({ candidateId,
           candidateVersion: lanes.find(lane => lane.id === candidateId)!.version, frame })));
-      return ok({ jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
+      const data = { jobId, shotId, revision: batch.revision, status: batch.status, level: budget.level,
         imageBudget: limit, imageReferences: limit - remaining, imageBytesReturned: 0, renderedFrames: 0,
         scope: 'representative-references-not-full-review', requestedFrameCount: frames.length, focusIncomplete, groups,
         ...(batch.audit && { auditEvidence: { candidates: auditedLanes, picture, referencesOmitted: auditReferencesOmitted } }),
@@ -2872,7 +2873,16 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           missing: rehearsalAuditRanges(frames.filter(frame => !lane.frames.has(frame))),
           availableNotSelected: rehearsalAuditRanges(frames.filter(frame => lane.frames.has(frame) && !picked.get(lane.id)?.has(frame))),
         })),
-      });
+      };
+      return ok(projectReceiptView(data, command.receiptMode, {
+        brief: () => ({ ...data, groups: groups.map(group => ({ ...group,
+          references: group.references.map(({ candidateId, candidateVersion, read }) => ({ candidateId, candidateVersion, read })) })),
+          nextAction: { ...command, receiptMode: 'standard' } }),
+        evidenceSummary: () => ({ candidateCount: lanes.length, fullGroupCount: groups.filter(group => group.completeGroup).length,
+          selectedReferenceCount: data.imageReferences, omittedAuditReferenceCount: auditReferencesOmitted.length }),
+        evidenceChecks: () => ({ audit: batch.audit ? 'recorded' : 'not-requested',
+          pictureComparison: picture ? 'recorded' : 'not-recorded', fullReview: 'not-claimed', renderedFrames: 0 }),
+      }));
     },
     async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
       root: string): Promise<DesktopAutomationResult> {

@@ -572,6 +572,8 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 使用 `production.status` 查单元结果、提交 revision 和 `directorReviewId`；带 `unit:{id}` 读取候选和前后求值、规划/提交用时。审阅凭证未保留时，已生效的编辑仍按实际结算，不可重放。预算超限标为 `BUDGET_EXHAUSTED`，不清除已完成单元，也不阻止无依赖的合法单元。未知写入可用原 operationId、会话及适用 generation 调 `production.reconcile`；只认同一被授权 Renderer 的原始迟到回执，不重放写入、不自动启动被阻塞单元。没有原始回执时仍标未知。现阶段不把此路径当成跨共享定义的修改、历史画格对照或重启后自动恢复。
 
+**按需回执视图**：`rehearsal` 的 `sequence-status`（action.receiptMode）、`rehearsal.frame.summary` 与 `production.status` 的单次 `view:"feedback"` 查询（receiptMode）支持 `brief/standard/detailed/diagnostic`。默认与显式 standard 完全保留原回执；brief 只压缩候选路径或重复画格显示字段，仍保留编号、状态、缺项及原查询入口。detailed 展开现有证据统计或单元身份；diagnostic 补充可证记录状态，不重新执行、渲染、扩大访问或声明人工验收。生产原始状态、单元分页和两次比较仍使用各自现有入口；观察的图像预算与回执视图相互独立。
+
 **对照两次返工（M51）**：先由剪辑师选两条同类任务的实际回执。在同一桌面会话和工程实例中传 `production.status` 的 `view:"feedback"`，当前任务用外层 `operationId`，早期任务传在 `compare:{operationId}`。报告列出实际单元、从提交到第一次收到已核实的副本／有音轨交付回执的时间（晚补查也会计入，不是产物实际生成时刻），以及仍可读的正式导出统计。单元 ID 只比较两次命名工作流的覆盖差异，不会推断质量或因果。没有相关结果时返回空值，不等于耗时为零；没有步骤记录、未完成或结果不明的任务不比较步骤差异。可选 `earlierNotes`、`currentNotes` 补人工时长、从提出要求算起的首看片时间和等待区间、外部往返及导演意见。并行等待按区间并集，费用明确估算或有记录，人工值不冒充应用实测。原速观感、外部成本、编码实质和安装版交付仍由真实使用核对。
 
 ## 角色兼容换源

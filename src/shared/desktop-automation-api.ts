@@ -1,3 +1,4 @@
+import { ReceiptModeSchema } from './receipt-mode';
 import { EditorialReviewClueSchema } from './rehearsal-observation-audit';
 import { MuseReadingActionSchema } from './muse-reading-archive';
 import { FollowMethodActionSchema } from '../domain/models/rehearsalFollowMethod';
@@ -465,7 +466,7 @@ export const DesktopRehearsalFrameReadCommandSchema = z.strictObject({ name: z.l
   byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() });
 export type DesktopRehearsalFrameReadCommand = z.infer<typeof DesktopRehearsalFrameReadCommandSchema>;
 export const DesktopRehearsalFrameSummaryCommandSchema = z.strictObject({
-  name: z.literal('rehearsal.frame.summary'), ...GuardedScene, jobId: z.uuid(),
+  name: z.literal('rehearsal.frame.summary'), ...GuardedScene, jobId: z.uuid(), receiptMode: ReceiptModeSchema.optional(),
   budget: z.discriminatedUnion('level', [
     z.strictObject({ level: z.enum(['minimal', 'economy', 'balanced', 'detailed']) }),
     z.strictObject({ level: z.literal('custom'), maxImages: z.int().min(1).max(48) }),
@@ -1952,7 +1953,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     expectedRevision: TimeMsSchema, operationId: z.uuid(), generation: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), durable: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('production.resume'), ...Scene, operationId: z.uuid(), expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('production.status'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
-    view: z.literal('feedback').optional(),
+    view: z.literal('feedback').optional(), receiptMode: ReceiptModeSchema.optional(),
     compare: ProductionFeedbackComparisonSchema.optional(),
     unit: z.strictObject({ id: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
       offset: TimeMsSchema.max(10_000).optional(), limit: z.number().int().min(1).max(50).optional() }).optional() }),

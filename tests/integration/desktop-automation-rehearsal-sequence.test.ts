@@ -77,6 +77,18 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     await vi.advanceTimersByTimeAsync(24 * 3);
     expect(status(exact)).toMatchObject({ status: 'ready', completed: 48 });
     const exactCandidate = readCandidate(exact);
+    const standard = status(exact);
+    expect(expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'standard' })).toEqual(standard);
+    const brief = expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'brief' });
+    expect(brief).toMatchObject({ receiptMode: 'brief', status: 'ready', setId: exact, completed: 48,
+      candidate: { id: exactCandidate, changed: (standard.candidate as { changed: number }).changed } });
+    expect(brief.candidate).not.toHaveProperty('paths');
+    expect(expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'detailed' })).toMatchObject({
+      ...standard, receiptMode: 'detailed', evidenceSummary: { candidateChangeCount: (standard.candidate as { changed: number }).changed },
+    });
+    expect(expectOk({ kind: 'sequence-status', setId: exact, receiptMode: 'diagnostic' })).toMatchObject({
+      ...standard, receiptMode: 'diagnostic', evidenceChecks: { candidate: 'recorded', retainedFailure: 'not-recorded' },
+    });
     assertObservation(exact, exactCandidate);
     preview(exact, exactCandidate);
     expect(projection!.shots).toEqual(reference.shots);
@@ -86,6 +98,9 @@ it('automatically computes 48/49 ordered operations privately and confirms both 
     expectOk(start(failure, [...first48, key(last.id, randomUUID(), 12, -30)]));
     await vi.advanceTimersByTimeAsync(24 * 5);
     expect(status(failure)).toMatchObject({ status: 'failed', completed: 48, failure: { step: 49, operation: 'layer.keyframe' } });
+    const failedDiagnostic = expectOk({ kind: 'sequence-status', setId: failure, receiptMode: 'diagnostic' });
+    expect(failedDiagnostic).toMatchObject({ status: 'failed', completed: 48, failure: { step: 49, operation: 'layer.keyframe', messageWithheld: true } });
+    expect(failedDiagnostic.failure).not.toHaveProperty('message');
     expect(run({ kind: 'preview', setId: failure, candidateId: failure, shotId: last.id })).toMatchObject({ ok: false });
     release(failure);
 

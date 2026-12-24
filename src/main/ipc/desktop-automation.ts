@@ -1,3 +1,4 @@
+import { projectReceiptView } from '../../shared/receipt-mode';
 import { createMuseReadingArchive } from './desktop-muse-reading-archive';
 import { createFeedbackPublication, type ControlledFeedbackBoard } from './desktop-production-feedback-publication';
 import { isDeepStrictEqual } from 'node:util';
@@ -1667,6 +1668,11 @@ export async function startDesktopAutomation(options: {
           status: upload.chunks.length === count ? 'ready' : 'uploading' } });
         return;
       }
+      if (command.name === 'production.status' && command.receiptMode &&
+          (command.view !== 'feedback' || command.unit || command.compare)) {
+        reply(failure('INVALID_REQUEST', 'Receipt mode applies to the production feedback summary; request detail or comparison separately.'));
+        return;
+      }
       if (command.name === 'production.resume' || command.name === 'production.submit' || command.name === 'edit.submit' ||
           command.name === 'production.status' || command.name === 'production.reconcile' || command.name === 'production.cancel') {
         if (command.session.sessionId !== sessionId) {
@@ -1971,12 +1977,26 @@ export async function startDesktopAutomation(options: {
                 ...(typeof row.audioPresent === 'boolean' ? { audioPresent: row.audioPresent } : {}),
               }));
             });
-            reply({ ok: true, data: { operationId: command.operationId, draftOnly: true, status: status.data.status,
+            const feedback = { operationId: command.operationId, draftOnly: true, status: status.data.status,
               scope: 'this-operation', unitCount: steps.length, succeededUnitCount: steps.filter(step => step.status === 'succeeded').length,
               issues, media, timingEvidence: 'not-recorded', ownerQualityEvidence: 'not-recorded',
               ...(!steps.length && prior.result && !prior.result.ok ? { operationFailure: prior.result.code } : {}),
               ...(issues.some(issue => issue.next === 'reconcile-original-operation') ? { candidateQuestion: 'Can the original result be verified without repeating the write?' } : {}),
-            } });
+            };
+            reply({ ok: true, data: projectReceiptView(feedback, command.receiptMode, {
+              brief: () => ({ ...feedback, nextAction: { name: 'production.status', operationId: command.operationId,
+                session: command.session, generation: command.generation, view: 'feedback', receiptMode: 'detailed' } }),
+              evidenceSummary: () => ({ units: steps.map(({ id, status: unitStatus, revision, shotIds, detailCount, code, dependency,
+                observationJobId, exportJobId, copyJobId, directorReviewId }) =>
+                ({ id, status: unitStatus, revision, shotIds, detailCount, code, dependency, observationJobId, exportJobId, copyJobId, directorReviewId })),
+                verifiedMediaCount: media.filter(row => row.verification === 'formal-media-probe').length }),
+              diagnosticData: () => ({ ...feedback, issues: issues.map(({ observed, ...issue }) =>
+                ({ ...issue, ...(observed !== undefined && { observedWithheld: true }) })),
+                nextAction: { name: 'production.status', operationId: command.operationId,
+                  session: command.session, generation: command.generation, view: 'feedback', receiptMode: 'standard' } }),
+              evidenceChecks: () => ({ operationResult: !prior.result ? 'not-settled' : status.data.status,
+                unitDetails: prior.unitDetails ? 'recorded' : 'not-recorded', ownerQuality: 'not-recorded', timing: 'not-recorded' }),
+            }) });
             return;
           }
           if (command.name === 'production.status' && command.unit) {

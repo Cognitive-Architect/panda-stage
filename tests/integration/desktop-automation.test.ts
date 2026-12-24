@@ -435,6 +435,18 @@ it('settles a dependent formal export and cannot start delivery after the Projec
       issues: [{ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' }],
       candidateQuestion: 'Can the original result be verified without repeating the write?',
     } });
+    const receiptMode = (mode: 'brief' | 'standard' | 'detailed' | 'diagnostic') =>
+      run('production.status', { ...uncertain, view: 'feedback', receiptMode: mode });
+    expect(await receiptMode('standard')).toEqual(draft);
+    expect(await receiptMode('brief')).toMatchObject({ ok: true, data: { ...draft.data, receiptMode: 'brief',
+      nextAction: { name: 'production.status', operationId: uncertain.operationId, view: 'feedback', receiptMode: 'detailed' } } });
+    expect(await receiptMode('detailed')).toMatchObject({ ok: true, data: { ...draft.data, receiptMode: 'detailed',
+      evidenceSummary: { units: [expect.objectContaining({ id: 'deliver', status: 'unknown' })] } } });
+    const diagnosis = await receiptMode('diagnostic');
+    expect(diagnosis).toMatchObject({ ok: true, data: { status: 'unknown', operationId: uncertain.operationId, receiptMode: 'diagnostic',
+      issues: [expect.objectContaining({ unitId: 'deliver', status: 'unknown', next: 'reconcile-original-operation' })],
+      evidenceChecks: { operationResult: 'unknown', ownerQuality: 'not-recorded' } } });
+    expect(diagnosis.data.issues[0]).not.toHaveProperty('observed');
     const privateFields = { expected: '一次看到有声结果', observed: '回执丢失，素材在 C:\\private\\file.png',
       workaround: '核对原任务', remaining: '下次查同一回执', cause: 'environment', outcome: 'partially-resolved-in-use', issueNumber: 1894, issueRepository: 'controlled/fixture' };
     const privateRequest = { session, operationId: args.operationId };
@@ -531,13 +543,19 @@ it('settles a dependent formal export and cannot start delivery after the Projec
     await run('production.submit', { ...args, ...failure, expectedRevision: revision });
     const uncertainFailure = await run('production.reconcile', failure);
     const failedJob = uncertainFailure.data.recoveryTarget.jobId;
-    jobData.set(failedJob, { ...jobData.get(failedJob), status: 'failed', error: 'Formal writer refused the destination.',
+    jobData.set(failedJob, { ...jobData.get(failedJob), status: 'failed', error: 'Formal writer refused C:\\private\\output.mp4.',
       incomplete: true, recoveryPath: path.join(dir, 'partial.mp4') });
     expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'unknown' } });
     jobData.set(failedJob, { ...jobData.get(failedJob), incomplete: false, recoveryPath: undefined });
     expect(await run('production.reconcile', failure)).toMatchObject({ data: { status: 'failed', steps: [
-      { id: 'deliver', status: 'failed', message: 'Formal writer refused the destination.' },
+      { id: 'deliver', status: 'failed', message: 'Formal writer refused C:\\private\\output.mp4.' },
     ] } });
+    const failedView = await run('production.status', { ...failure, view: 'feedback' });
+    expect(failedView.data.issues[0].observed).toContain('private');
+    const safeView = await run('production.status', { ...failure, view: 'feedback', receiptMode: 'diagnostic' });
+    expect(safeView).toMatchObject({ data: { status: 'failed', evidenceChecks: { operationResult: 'failed' },
+      issues: [{ unitId: 'deliver', status: 'failed', observedWithheld: true }] } });
+    expect(JSON.stringify(safeView)).not.toContain('private');
     expect(formalRequest.mock.calls.filter(([command]) => command.name === 'export.start')).toHaveLength(3);
   } finally {
     close();

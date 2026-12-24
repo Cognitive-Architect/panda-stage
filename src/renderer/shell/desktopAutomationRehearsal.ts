@@ -1,3 +1,4 @@
+import { projectReceiptView } from '../../shared/receipt-mode';
 import { prepareEnsembleHandoff, replanEnsembleHandoff } from '../../domain/services/EnsembleHandoffService';
 import { assertEnsembleRhythmCameraKey, reframeEnsembleRhythmCamera } from '../../domain/services/EnsembleRhythmCameraService';
 import { assertEnsembleRhythmFootSelection, assertEnsembleRhythmFootUnchanged, replanEnsembleRhythmFoot } from '../../domain/services/EnsembleRhythmFootService';
@@ -1892,8 +1893,28 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     const set = sets.get(action.setId);
     if (!set) return { ok: false, code: 'NOT_FOUND', message: 'This rehearsal is released or belongs to another Project instance.' };
     if (action.kind === 'sequence-status') {
-      return set.sequence ? result(sequenceProgress(set)) :
-        { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
+      if (!set.sequence) return { ok: false, code: 'INVALID_REQUEST', message: '这一组不是整段排练。' };
+      const data = sequenceProgress(set);
+      return result(projectReceiptView(data, action.receiptMode, {
+        brief: () => {
+          if (!data.candidate) return data;
+          const { paths, ...candidate } = data.candidate;
+          return { ...data, candidate, omittedPathCount: paths.length,
+            nextAction: { kind: 'sequence-status', setId: set.id, receiptMode: 'standard' } };
+        },
+        evidenceSummary: () => ({ candidateChangeCount: data.candidate?.changed ?? null,
+          completed: data.completed, remaining: data.remaining }),
+        // Native failure messages can contain paths or imported user data.
+        // Leave their original text on the explicitly authorized standard read.
+        diagnosticData: () => {
+          if (!data.failure) return data;
+          const { message, ...failure } = data.failure;
+          return { ...data, failure: { ...failure, messageWithheld: Boolean(message) },
+            nextAction: { kind: 'sequence-status', setId: set.id, receiptMode: 'standard' } };
+        },
+        evidenceChecks: () => ({ candidate: data.candidate ? 'recorded' : 'not-recorded',
+          retainedFailure: set.sequence?.failureRetention ?? 'not-recorded' }),
+      }));
     }
     if (action.kind === 'sequence-retain') {
       if (action.expectedRevision !== editor.current.revision)

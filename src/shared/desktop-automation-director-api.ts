@@ -1,3 +1,4 @@
+import { ReceiptModeSchema } from './receipt-mode';
 import { z } from 'zod';
 import { animationTargetIdentity, AnimationTargetRefSchema } from '../domain/models/animationCore';
 import type { RehearsalSelector } from '../domain/models/shotTake';
@@ -107,7 +108,7 @@ export const DesktopDirectorCommandSchema = z.strictObject({
       afterReviewId: z.uuid().optional(), limit: z.int().min(1).max(20).optional() }),
     z.strictObject({ kind: z.literal('detail'), reviewId: z.uuid(), comparisonJobId: z.uuid().optional(),
       includeRetainedStill: z.boolean().optional(),
-      receiptMode: z.enum(['brief', 'standard', 'detailed', 'diagnostic']).optional(),
+      receiptMode: ReceiptModeSchema.optional(),
     }).refine(action => action.receiptMode !== 'brief' || !(action.comparisonJobId || action.includeRetainedStill),
       'Brief reviews summarize the durable receipt; use standard or higher for evidence.'),
     z.strictObject({ kind: z.literal('retain-still'), reviewId: z.uuid(), comparisonJobId: z.uuid(),

@@ -1,3 +1,4 @@
+import { ReceiptModeSchema } from './receipt-mode';
 import { EnsembleRhythmSelectionSchema } from '../domain/models/ensembleRhythm';
 import { ComicArtworkChoiceSchema } from '../domain/models/comicArtworkChoice';
 import { RehearsalFollowMethodSchema } from '../domain/models/rehearsalFollowMethod';
@@ -550,7 +551,7 @@ export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
       goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32), variants: z.array(variant).min(1).max(32),
       allowSharedDefinitions: z.boolean().optional(), allowSharedScenes: z.boolean().optional() }),
     rehearseSequenceStart(operation),
-    z.strictObject({ kind: z.literal('sequence-status'), setId: z.uuid() }),
+    z.strictObject({ kind: z.literal('sequence-status'), setId: z.uuid(), receiptMode: ReceiptModeSchema.optional() }),
     z.strictObject({ kind: z.literal('sequence-retain'), setId: z.uuid(), expectedRevision: TimeMsSchema }),
     z.strictObject({ kind: z.literal('sequence-recall'), setId: z.uuid(), expectedRevision: TimeMsSchema }),
     z.strictObject({ kind: z.literal('sequence-continue'), setId: z.uuid(), expectedReceiptId: z.uuid(), planId: z.uuid(),

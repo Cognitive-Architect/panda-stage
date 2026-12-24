@@ -755,6 +755,19 @@ it('takes aligned formal PNG samples for five candidates, reuses frozen source b
     await expect(run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [40] })).rejects.toThrow(/连续观察范围/);
     expect(JSON.stringify(digest)).not.toContain('.png');
     expect(digest).not.toHaveProperty('auditEvidence');
+    const receiptMode = (mode: 'brief' | 'standard' | 'detailed' | 'diagnostic') =>
+      run('rehearsal.frame.summary', { ...summaryRequest, focusFrames: [33], receiptMode: mode }).then(reply => reply.data);
+    expect(await receiptMode('standard')).toEqual(digest);
+    const briefDigest = await receiptMode('brief');
+    expect(briefDigest).toMatchObject({ receiptMode: 'brief', status: digest.status, jobId: prioritized.jobId,
+      candidates: digest.candidates, imageReferences: 8, renderedFrames: 0,
+      groups: expect.arrayContaining([expect.objectContaining({ references: expect.arrayContaining([expect.objectContaining({ read: digest.groups[0].references[0].read })]) })]) });
+    expect(briefDigest.groups[0].references[0]).not.toHaveProperty('width');
+    expect(await receiptMode('detailed')).toMatchObject({ ...digest, receiptMode: 'detailed',
+      evidenceSummary: { candidateCount: 4, fullGroupCount: 2, selectedReferenceCount: 8 } });
+    expect(await receiptMode('diagnostic')).toMatchObject({ ...digest, receiptMode: 'diagnostic',
+      evidenceChecks: { audit: 'not-requested', renderedFrames: 0, fullReview: 'not-claimed' } });
+
     expect(renderedTimes).toHaveLength(beforeDigest);
 
     const frameRead = { session, expectedRevision: revision, shotId: IDS.shot, jobId: prioritized.jobId,
