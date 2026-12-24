@@ -85,7 +85,7 @@ export class HiddenWindowManager {
   private pendingFrame: PendingRequest<
     ExportRenderFrameRequest,
     ExportFrameReady
-  > | null = null;
+  > & { retryVisualGeneration?: string } | null = null;
   private formalReuseScopes = 0;
   private formalReuseIdle: NodeJS.Timeout | null = null;
   private canRetainLoadedWindow = false;
@@ -444,6 +444,7 @@ export class HiddenWindowManager {
 
   async renderFrame(
     rawRequest: ExportRenderFrameRequest,
+    retryVisualGeneration?: string,
   ): Promise<ExportFrameReady> {
     const request = ExportRenderFrameRequestSchema.parse(rawRequest);
     const base = this.rawFrameBase;
@@ -466,6 +467,7 @@ export class HiddenWindowManager {
     const promise = new Promise<ExportFrameReady>((resolve, reject) => {
       this.pendingFrame = {
         request,
+        retryVisualGeneration,
         resolve,
         reject,
         timeout: setTimeout(() => {
@@ -547,6 +549,11 @@ export class HiddenWindowManager {
 
     clearTimeout(pending.timeout);
     this.pendingFrame = null;
+    if (pending.retryVisualGeneration !== undefined && pending.retryVisualGeneration !== this.visualCacheGeneration) {
+      this.canRetainLoadedWindow = false;
+      pending.reject(new Error('The visual environment changed during the full RGBA fallback.'));
+      return;
+    }
     const responseAttempt = 'rgbaAttemptId' in payload ? payload.rgbaAttemptId : undefined;
     if (pending.request.rgbaAttemptId !== responseAttempt ||
         (pending.request.readCanvas === 'rgb24') !== ('rgbBytes' in payload)) {
@@ -561,7 +568,27 @@ export class HiddenWindowManager {
           payload.width !== base.width || payload.height !== base.height) {
         this.rawFrameBase = undefined;
         this.canRetainLoadedWindow = false;
-        pending.reject(new Error('Hidden RGBA patch does not match the accepted base frame.'));
+        // Retry precisely this slot once with no offered base. A missing base
+        // can mean visual environment invalidation, so do not reuse that
+        // renderer's capture in that case. Never accept the rejected pixels.
+        if (!base || pending.request.rgbaBaseFrameIndex === undefined) {
+          pending.reject(new Error('Hidden RGBA patch does not match the accepted base frame.'));
+          return;
+        }
+        const retry = { ...pending.request };
+        delete retry.rgbaBaseFrameIndex;
+        const discardedBytes = payload.rgbaPatch?.bytes.byteLength ?? 0;
+        const retryVisualGeneration = this.visualCacheGeneration;
+        void this.renderFrame(retry, retryVisualGeneration).then(frame => {
+          if (retryVisualGeneration !== this.visualCacheGeneration)
+            throw Error('The visual environment changed during the full RGBA fallback.');
+          if (!('rgbaBytes' in frame)) throw Error('Full RGBA fallback did not return a full frame.');
+          const raster = frame.rasterCapture;
+          pending.resolve({ ...frame, rasterCapture: {
+            paint: raster?.paint ?? 'unknown', composition: raster?.composition ?? 'unknown',
+            readback: 'full-raw', rejectedPatchBytes: discardedBytes,
+          } });
+        }).catch(pending.reject);
         return;
       }
       const { rgbaPatch, ...identity } = payload;

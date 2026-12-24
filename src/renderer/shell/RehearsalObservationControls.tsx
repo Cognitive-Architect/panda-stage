@@ -1118,7 +1118,8 @@ export function RehearsalObservationControls({
           row.reusedFrames !== undefined && ' · 已沿用 ' + row.reusedFrames + ' 帧'}
         {!running && row.rasterWork && <details><summary>本版有回执子任务的取图路径（{row.rasterWork.measured}/{row.rasterWork.acceptedCaptures} 次接受画格已记录）</summary>
           <p>绘制：整面 {row.rasterWork.paint.full ?? 0} · 裁剪绘制 {row.rasterWork.paint.clipped ?? 0} · 未重绘 {row.rasterWork.paint.unchanged ?? 0} · 未知 {row.rasterWork.paint.unknown ?? 0}。裁剪绘制不代表跳过场景遍历。</p>
-          <p>合成：整景后裁 {row.rasterWork.composition['observation-crop'] ?? 0} · 对齐区域合成 {row.rasterWork.composition['aligned-region'] ?? 0}；读回：全 RAW {row.rasterWork.readback['full-raw'] ?? 0} · 差量 RAW {row.rasterWork.readback['patch-raw'] ?? 0} · 无变化 RAW {row.rasterWork.readback['unchanged-raw'] ?? 0} · PNG 取图编码 {row.rasterWork.readback.png ?? 0}。</p>
+          <p>合成：整景后裁 {row.rasterWork.composition['observation-crop'] ?? 0} · 对齐区域合成 {row.rasterWork.composition['aligned-region'] ?? 0} · 未知合成 {row.rasterWork.composition.unknown ?? 0}；读回：全 RAW {row.rasterWork.readback['full-raw'] ?? 0} · 差量 RAW {row.rasterWork.readback['patch-raw'] ?? 0} · 无变化 RAW {row.rasterWork.readback['unchanged-raw'] ?? 0} · PNG 取图编码 {row.rasterWork.readback.png ?? 0}。</p>
+          {row.rasterWork.fullReadFallbacks !== undefined && <p>拒绝不匹配的差量后完整读回 {row.rasterWork.fullReadFallbacks} 次 · 未接受差量 {row.rasterWork.rejectedPatchBytes ?? 0} 字节。完整读回不等于整景重绘。</p>}
         </details>}
         {row.error ? ' · ' + row.error : ''}{row.audioError ? ' · ' + row.audioError : ''}
         {!!row.followFallbackFrames?.length && ' · 未定位或跳过：' +

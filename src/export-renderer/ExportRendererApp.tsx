@@ -768,7 +768,7 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, evaluationToken, failFrame, formalRequest, project.height, project.width, transition]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, evaluationToken, failFrame, formalRequest, frameRequest, project.height, project.width, transition]);
 
   return (
     <main className="hidden-stage-shell">

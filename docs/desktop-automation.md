@@ -933,3 +933,5 @@ DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 
 全组初选的阶段回执（#2182）：在原有 allPrepared 或 diversity 排名返回的 screening 之外，observationProposal 分列准备、原生测量与观察阶段的编号，包内 pixelCheckedIds / audioListenedIds 不冒充实际取图或试听。nextKeyframe 是对已选候选的同一正式 observe 命令参数建议（需要调用者提供新 jobId，按当前 revision 和 candidateVersions 核对，不自动执行），每版只建议一个确切采样帧。接触声仍以原排程为证；continuousSound 明示尚未指定连续窗口或试听，不能由时间测量推断实际听感。
 
 原著因果缩短：`script.causal-cut` 同一 session/revision，`action:{kind:"plan",request:{sourceId,review,operationId,sourceOutMs}}` 使用已明确选择的原著 review，返回只读 receipt。当前仅普通末次出镜、全部既有线索/揭晓/知情时间不动、无独立手修/定稿/复杂时钟或受保护声画事件时支持缩短；迁移与并角不猜目标。明确采纳用同一 request、`kind:"apply",expectedDigest:receipt.beforeDigest`。撤回 `kind:"withdraw",sourceId,operationId,confirm:true` 校验留存记录及现有剪法，保护后续手修；原镜头不删除，保留原版或未通过预检均不写。真实媒体与导演验收独立。
+
+**差量读回恢复（#2181 局部）：** 同一个正式任务、当前已接收底图仍存在时，如果收到的差量底图编号或尺寸与已接收底图不合，拒绝该差量，仅对当前请求重新读取一次完整 RGBA（不向渲染器提供底图编号）；旧画格不写。若底图已失效、完整读回期间视觉环境代次发生变化（例如字体/GPU环境变化），或第二次仍返回差量，拒绝该请求，沿用原有整帧/任务恢复机制。回执分别记录被拒差量字节和完整读回次数；无合成证据时记录未知，已有裁框证据则保留。未证明整景重绘、跨版本底图修块或持久局部损坏的像素等价。

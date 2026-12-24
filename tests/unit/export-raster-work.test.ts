@@ -13,3 +13,10 @@ it('separates measured capture classifications from unknown legacy receipts and 
   expect(mergeRasterWork([measured, legacy])).toEqual({ ...measured.raster, acceptedCaptures: 6 });
   expect(mergeRasterWork([legacy])).toBeUndefined();
 });
+
+it('records rejected patch payload bytes separately from accepted full read fallback', () => {
+  const work: ExportCaptureWork = { acceptedCaptures: 0, stages: {} };
+  countExportCapture(work, undefined, { paint: 'unknown', composition: 'unknown', readback: 'full-raw', rejectedPatchBytes: 12 });
+  countExportCapture(work, undefined, { paint: 'unchanged', composition: 'observation-crop', readback: 'full-raw', rejectedPatchBytes: 0 });
+  expect(mergeRasterWork([work])).toMatchObject({ acceptedCaptures: 2, measured: 2, fullReadFallbacks: 2, rejectedPatchBytes: 12, composition: { unknown: 1, 'observation-crop': 1 } });
+});

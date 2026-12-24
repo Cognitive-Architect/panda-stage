@@ -42,15 +42,17 @@ export type ExportCaptureTiming = z.infer<typeof ExportCaptureTimingSchema>;
 // is not a claim that Konva skipped scene traversal; output composition and
 // raw pixel transport do not prove any draw savings.
 export const ExportRasterPaintSchema = z.enum(['full', 'clipped', 'unchanged', 'unknown']);
-export const ExportRasterCompositionSchema = z.enum(['full-output', 'observation-crop', 'aligned-region', 'actor-crop']);
+export const ExportRasterCompositionSchema = z.enum(['full-output', 'observation-crop', 'aligned-region', 'actor-crop', 'unknown']);
 export const ExportRasterReadbackSchema = z.enum(['png', 'full-raw', 'patch-raw', 'unchanged-raw']);
 export const ExportRasterCaptureSchema = z.strictObject({
   paint: ExportRasterPaintSchema, composition: ExportRasterCompositionSchema, readback: ExportRasterReadbackSchema,
+  rejectedPatchBytes: Count.optional(),
 });
 export type ExportRasterCapture = z.infer<typeof ExportRasterCaptureSchema>;
 export const ExportRasterWorkSchema = z.strictObject({
   measured: Count, paint: z.partialRecord(ExportRasterPaintSchema, Count),
   composition: z.partialRecord(ExportRasterCompositionSchema, Count), readback: z.partialRecord(ExportRasterReadbackSchema, Count),
+  fullReadFallbacks: Count.optional(), rejectedPatchBytes: Count.optional(),
 });
 export type ExportRasterWork = z.infer<typeof ExportRasterWorkSchema>;
 export const ExportCaptureWorkSchema = z.strictObject({ acceptedCaptures: Count, raster: ExportRasterWorkSchema.optional(), stages: z.partialRecord(ExportCaptureStageSchema,
@@ -67,6 +69,8 @@ export function mergeRasterWork(rows: readonly ExportCaptureWork[]) {
     result.acceptedCaptures += row.acceptedCaptures;
     if (!row.raster) continue;
     result.measured += row.raster.measured;
+    if (row.raster.fullReadFallbacks !== undefined) result.fullReadFallbacks = (result.fullReadFallbacks ?? 0) + row.raster.fullReadFallbacks;
+    if (row.raster.rejectedPatchBytes !== undefined) result.rejectedPatchBytes = (result.rejectedPatchBytes ?? 0) + row.raster.rejectedPatchBytes;
     for (const key of ExportRasterPaintSchema.options) if (row.raster.paint[key] !== undefined)
       result.paint[key] = (result.paint[key] ?? 0) + row.raster.paint[key]!;
     for (const key of ExportRasterCompositionSchema.options) if (row.raster.composition[key] !== undefined)
@@ -110,6 +114,10 @@ export function countExportCapture(work: ExportCaptureWork, timing?: ExportCaptu
   if (raster) {
     const counts = work.raster ?? (work.raster = { measured: 0, paint: {}, composition: {}, readback: {} });
     counts.measured++;
+    if (raster.rejectedPatchBytes !== undefined) {
+      counts.fullReadFallbacks = (counts.fullReadFallbacks ?? 0) + 1;
+      counts.rejectedPatchBytes = (counts.rejectedPatchBytes ?? 0) + raster.rejectedPatchBytes;
+    }
     counts.paint[raster.paint] = (counts.paint[raster.paint] ?? 0) + 1;
     counts.composition[raster.composition] = (counts.composition[raster.composition] ?? 0) + 1;
     counts.readback[raster.readback] = (counts.readback[raster.readback] ?? 0) + 1;

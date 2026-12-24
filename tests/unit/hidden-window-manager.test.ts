@@ -621,7 +621,7 @@ describe('HiddenWindowManager frame failure correlation', () => {
   });
 });
 
-it('offers only the accepted raw baseline, reconstructs bounded patches and rejects stale patch lineage', async () => {
+it('offers only the accepted raw baseline, reconstructs bounded patches and retries a stale patch as a full read', async () => {
   vi.stubEnv('PANDA_STAGE_EXPORT_DIRTY_RECTS', '1');
   vi.stubEnv('PANDA_STAGE_EXPORT_DIRECT_TARGET', '0');
   const manager = new HiddenWindowManager({ formalDrawMode: 'explicit-sync', formalPngMode: 'legacy-blob' });
@@ -663,8 +663,44 @@ it('offers only the accepted raw baseline, reconstructs bounded patches and reje
     expect(reused).not.toHaveProperty('captureTiming');
 
     const fourth = manager.renderFrame(request(3));
-    manager.markFrameReady(42, { ...frame(3), rgbaBaseFrameIndex: 0, rgbaPatch: null });
-    await expect(fourth).rejects.toThrow(/accepted base frame/u);
+    manager.markFrameReady(42, { ...frame(3), rgbaBaseFrameIndex: 0,
+      rgbaPatch: { x: 1, y: 1, width: 1, height: 1, bytes: Uint8Array.from([1, 2, 3, 4]) } });
+    expect(FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1]).not.toHaveProperty('rgbaBaseFrameIndex');
+    const coldFrame = Uint8Array.from({ length: 64 }, (_, i) => 255 - i);
+    manager.markFrameReady(42, { ...frame(3), rgbaBytes: coldFrame });
+    await expect(fourth).resolves.toMatchObject({ rgbaBytes: coldFrame,
+      rasterCapture: { paint: 'unknown', composition: 'unknown', readback: 'full-raw', rejectedPatchBytes: 4 } });
+    const crop = manager.renderFrame(request(4));
+    manager.markFrameReady(42, { ...frame(4), rgbaBaseFrameIndex: 2, rgbaPatch: null });
+    manager.markFrameReady(42, { ...frame(4), rgbaBytes: coldFrame,
+      rasterCapture: { paint: 'unchanged', composition: 'observation-crop', readback: 'full-raw' } });
+    await expect(crop).resolves.toMatchObject({ rasterCapture: {
+      paint: 'unchanged', composition: 'observation-crop', readback: 'full-raw', rejectedPatchBytes: 0,
+    } });
+    const fifth = manager.renderFrame(request(5));
+    manager.markFrameReady(42, { ...frame(5), rgbaBaseFrameIndex: 2, rgbaPatch: null });
+    // A patch after the no-base request is never accepted or retried again.
+    manager.markFrameReady(42, { ...frame(5), rgbaBaseFrameIndex: 4, rgbaPatch: null });
+    await expect(fifth).rejects.toThrow(/accepted base frame/u);
+    const six = manager.renderFrame(request(6));
+    manager.markFrameReady(42, { ...frame(6), rgbaBytes: coldFrame });
+    await six;
+    const seven = manager.renderFrame(request(7));
+    manager.invalidateVisualCache();
+    manager.markFrameReady(42, { ...frame(7), rgbaBaseFrameIndex: 6, rgbaPatch: null });
+    await expect(seven).rejects.toThrow(/accepted base frame/u);
+    const eight = manager.renderFrame(request(8));
+    manager.markFrameReady(42, { ...frame(8), rgbaBytes: coldFrame });
+    await eight;
+    const nine = manager.renderFrame(request(9));
+    manager.markFrameReady(42, { ...frame(9), rgbaBaseFrameIndex: 6, rgbaPatch: null });
+    manager.invalidateVisualCache();
+    manager.markFrameReady(42, { ...frame(9), rgbaBytes: coldFrame });
+    await expect(nine).rejects.toThrow(/visual environment changed/u);
+    const ten = manager.renderFrame(request(10));
+    expect(FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)?.[1]).not.toHaveProperty('rgbaBaseFrameIndex');
+    manager.markFrameReady(42, { ...frame(10), rgbaBytes: coldFrame });
+    await ten;
   } finally {
     manager.close();
     vi.unstubAllEnvs();
