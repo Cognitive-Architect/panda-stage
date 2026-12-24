@@ -283,6 +283,7 @@ export interface RehearsalObservationControlsProps {
   jumpToEditorialClue?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId?: string | null) => void;
   declareAirborne?: (sequenceId: string, clue: z.infer<typeof EditorialReviewClueSchema>, revision: number, expectedTakeId: string | null) => void;
   jumpToContact?: (target: ObservedContactTarget, kind: ContactJump, receiptRevision: number) => void;
+  shortlistActions?: readonly { label: string; action: ObserveRehearsalAction }[];
   submit: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }
 
@@ -299,7 +300,7 @@ function FollowAdviceConfirmation({ condition, advice, disabled }: { condition: 
 }
 
 export function RehearsalObservationControls({
-  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, submit,
+  setId, shotId, revision, session, candidates, currentFrame, frameCount, output: defaultOutput, followTargets, adjacentShots, projectWindow, editorialObservation, contactLayers, soundChecks, auditSources, auditLayers, reachBones, jumpToAudit, jumpToEditorialClue, declareAirborne, jumpToContact, shortlistActions, submit,
 }: RehearsalObservationControlsProps) {
   const [first, setFirst] = useState(currentFrame);
   const [last, setLast] = useState(Math.min(frameCount - 1, currentFrame + 18));
@@ -538,6 +539,15 @@ export function RehearsalObservationControls({
     setBusy(true);
     setSubmissionError(undefined);
     try {
+      if (shortlistActions !== undefined) {
+        if (!shortlistActions.length) throw Error('当前初选已变化，请重新核对候选。');
+        const versions = action.candidateIds.map(id => ({ id, version: action.continuous && id === setId ? 1 :
+          candidates.find(row => row.id === id)?.version }));
+        if (versions.some(row => row.version === undefined) || action.candidateVersions?.some((row, index) =>
+          row.id !== versions[index]?.id || row.version !== versions[index]?.version))
+          throw Error('初选候选版本已变化，请重新初选。');
+        action = { ...action, candidateVersions: versions as { id: string; version: number }[] };
+      }
       if (verifySource && !await verifySource()) return;
       const response = await submit(action);
       if (!response.ok) {
@@ -838,6 +848,13 @@ export function RehearsalObservationControls({
             candidateIds: selectedCandidates, samples: reachWindow.data, delivery: 'geometry', reachProbe: reachProbe.data }); }}>只测几何外伸</Button>
     </details>}
 
+    {shortlistActions?.length ? <section aria-label="初选后续正式观察">
+      <p>按初选给出的精确候选版本与画格取证；不自动开始，不把声画采样当作审片结论。</p>
+      {shortlistActions.map(({ label, action }) => <Button key={label} disabled={busy || action.setId !== setId ||
+        action.expectedRevision !== revision || action.shotId !== shotId || !action.candidateVersions?.every(row =>
+          candidates.some(candidate => candidate.id === row.id && candidate.version === row.version))}
+        onClick={() => void perform({ ...action, jobId: crypto.randomUUID() })}>{label}</Button>)}
+    </section> : null}
     <div className="rehearsal-continuous-controls">
       <label>起始帧 <input type="number" min={0} max={frameCount - 1} value={Number.isNaN(first) ? '' : first}
         onChange={event => setFirst(event.target.valueAsNumber)} disabled={busy} /></label>

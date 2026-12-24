@@ -46,7 +46,7 @@ import { nativeReceiptChanges, prepareDirectorReview, recordDirectorSourceSelect
 import { captureStyleOccurrence, directorMotionKeyLocator, directorRootKeyLocator, DirectorReceiptSchema, MAX_DIRECTOR_RECEIPT_BYTES } from '../../shared/desktop-automation-director-api';
 import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveCompositionAudioClips } from '../../domain/composition-playback';
-import { frameIndexForTimeMs, frameTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { measureRehearsalBatchCandidate, rehearsalBatchMeasurementBasis, scoreRehearsalBatchCandidate, weightRehearsalBatchMeasurement, type RehearsalBatchMeasurement } from './rehearsalBatchRanking';
 import type { Project } from '../../domain/models/project';
 import { followEffectCues } from '../../domain/services/EffectCueService';
@@ -2339,6 +2339,38 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       // This is a read-only transition from native point/clock evidence to
       // the existing formal observation command. It does not start a job or
       // assert retained render/audio evidence (which belongs to Main).
+      // A shared, bounded audition window contains each recommended version's
+      // actual authored cue and clip onset (plus one adjacent frame on either
+      // side), never a fabricated audio score or a silently truncated clock.
+      const soundProposal = ranking?.sound && (() => {
+        const { shotId, cueId, clipId, expectedOffsetMs, toleranceMs } = ranking.sound!;
+        const shot = set.base.shots.find(row => row.id === shotId)!;
+        const clocks = recommendations.map(row => evidence.find(item => item.id === row.id)?.sound);
+        const base = { shotId, cueId, clipId, candidateIds: recommendations.map(row => row.id) };
+        if (!recommendations.length || clocks.some(row => row?.status !== 'checked'))
+          return { ...base, status: 'sound-clock-unavailable' };
+        const duration = Math.min(shot.durationMs, ...recommendations.map(row =>
+          set.candidates.get(row.id)?.project.shots.find(item => item.id === shotId)?.durationMs ?? 0));
+        if (!duration) return { ...base, status: 'sound-clock-unavailable' };
+        // Check the original millisecond clocks against the shared half-open
+        // Shot before rounding: an out-of-range onset can otherwise round back
+        // to the final legal frame, while a valid partial tail may round up.
+        const timesMs = clocks.flatMap(clock => clock?.status === 'checked'
+          ? [clock.cueTimeMs, clock.cueTimeMs + clock.actualOffsetMs, clock.cueTimeMs + expectedOffsetMs] : []);
+        if (timesMs.some(timeMs => timeMs < 0 || timeMs >= duration))
+          return { ...base, status: 'sound-clock-outside-shot' };
+        const lastFrame = frameIndexForTimeMs(lastValidFrameTime(duration - 1, set.base.fps), set.base.fps);
+        const points = timesMs.map(timeMs => Math.min(lastFrame, frameIndexForTimeMs(timeMs, set.base.fps)));
+        const startFrame = Math.max(0, Math.min(...points) - 1);
+        const endFrame = Math.min(lastFrame, Math.max(...points) + 1);
+        if (endFrame - startFrame >= 24) return { ...base, status: 'window-exceeds-budget', startFrame, endFrame };
+        return { ...base, status: 'window-and-audition-not-requested', requiresNewJobId: true,
+          maximumPictures: recommendations.length * (endFrame - startFrame + 1), action: {
+            kind: 'observe', setId: set.id, expectedRevision: set.revision, shotId, candidateIds: base.candidateIds,
+            candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
+            continuous: { startFrame, endFrame, audit: { contactSound: { cueId, clipId, expectedOffsetMs, toleranceMs } } },
+          } };
+      })();
       const observationProposal = ranking && screening && {
         stages: {
           preparation: { readyIds: ready.map(row => row.id), failedIds: scoped.filter(row => row.status === 'failed').map(row => row.id),
@@ -2359,9 +2391,7 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             requiresNewJobId: true, maximumPictures: recommendations.length,
             reason: 'verify-proposed-world-point-with-real-keyframe' },
         }),
-        ...(ranking.sound && { continuousSound: { status: 'window-and-audition-not-requested',
-          shotId: ranking.sound.shotId, cueId: ranking.sound.cueId, clipId: ranking.sound.clipId,
-          candidateIds: recommendations.map(row => row.id) } }),
+        ...(soundProposal && { continuousSound: soundProposal }),
       };
       return result({ status: 'batch-shortlist', ...batchProgress(set),
         basis: ranking ? 'weighted-stage-point-and-optional-authored-clock' :

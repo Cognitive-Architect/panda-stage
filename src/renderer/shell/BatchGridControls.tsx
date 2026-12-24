@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { Shot } from '../../domain/models/shot';
-import { frameTimeMs } from '../../domain/timeline/frame-grid';
-import type { DesktopRehearsalSchema } from '../../shared/desktop-automation-api';
-import { RehearsalBatchGridSchema } from '../../shared/desktop-automation-rehearsal-api';
+import { exportFrameIndexAtOrAfter, frameTimeMs } from '../../domain/timeline/frame-grid';
+import { DesktopRehearsalSchema, type DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import { RehearsalBatchGridSchema, RehearsalBatchRankingSchema, type ObserveRehearsalAction } from '../../shared/desktop-automation-rehearsal-api';
+import { RehearsalObservationControls } from './RehearsalObservationControls';
 import { Button } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
+type Session = z.infer<typeof DesktopRehearsalSchema>['session'];
+type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string;
   gridRow: { number: number; sourceNumber?: number; parameters: { label: string; value: number | string }[] } };
@@ -17,10 +20,12 @@ const PAGE = 20;
 const values = (text: string) => text.split(/[,，]/u).map(value => value.trim() ? Number(value) : NaN);
 const statusLabel = { pending: '等待', ready: '就绪', failed: '失败', released: '预览已释放' };
 
-export function BatchGridControls({ shot, fps, revision, disabled, dispatch, release }: {
+export function BatchGridControls({ shot, fps, revision, disabled, dispatch, release, session, submitObservation }: {
   shot: Shot; fps: number; revision: number; disabled: boolean;
   dispatch(task: (run: Run) => Promise<void>): void;
   release(setId: string): Promise<void>;
+  session?: Session;
+  submitObservation?: (action: ObserveRehearsalAction) => Promise<DesktopAutomationResult>;
 }) {
   const layers = shot.layers.filter(layer => !layer.locked && layer.source.kind === 'asset' && layer.id !== shot.backgroundLayerId);
   const [layerId, setLayerId] = useState(layers[0]?.id ?? '');
@@ -32,6 +37,21 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const [seed, setSeed] = useState('1');
   const [focusRow, setFocusRow] = useState('1');
   const [page, setPage] = useState<Page>();
+  const [rank, setRank] = useState<Ranked>();
+  const [rankRequest, setRankRequest] = useState<string>();
+  const [targetX, setTargetX] = useState('500'), [targetY, setTargetY] = useState('600');
+  const [weight, setWeight] = useState('1');
+  const [soundChoice, setSoundChoice] = useState(''), [soundOffset, setSoundOffset] = useState('0'), [soundWeight, setSoundWeight] = useState('1');
+  const sounds = (shot.effectCues ?? []).flatMap(cue => cue.audioClipIds.flatMap(clipId => {
+    const clip = shot.audioClips.find(row => row.id === clipId && !row.muted && row.volume > 0);
+    return clip ? [{ cueId: cue.id, clipId, label: cue.name + ' · ' + clip.name }] : [];
+  }));
+  const sound = sounds.find(row => row.cueId + ':' + row.clipId === soundChoice);
+  const ranking = RehearsalBatchRankingSchema.safeParse({ allPrepared: true, maxNewMeasurements: 12,
+    geometry: { shotId: shot.id, layerId, frameIndex: Number(frame), target: { x: Number(targetX), y: Number(targetY) }, scalePx: 10, weight: Number(weight) },
+    ...(sound && { sound: { shotId: shot.id, cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: Number(soundOffset), scaleMs: 10, weight: Number(soundWeight) } }),
+  });
+  const rankingSignature = ranking.success ? JSON.stringify(ranking.data) : undefined;
   const [offset, setOffset] = useState(0);
   const alive = useRef(true);
   const registering = useRef(false);
@@ -91,11 +111,29 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
 
   function update(action: Action) {
     if (disabled || !page || page.revision !== revision) return;
-    dispatch(async run => { await run(action); await read(run, page.setId, offset); });
+    dispatch(async run => { await run(action); setRankRequest(undefined); await read(run, page.setId, offset); });
   }
   if (!layers.length && !page) return null;
   const frozen = disabled || Boolean(page);
   const stale = Boolean(page && page.revision !== revision);
+  const currentRank = rank?.setId === page?.setId && rank?.revision === revision ? rank : undefined;
+  const proposal = currentRank?.ranking.observationProposal;
+  const observationActions = session && proposal && rankRequest === rankingSignature ? [
+    { label: '取初选关键画格', action: proposal.nextKeyframe?.action },
+    { label: '取初选接触声连续窗口', action: proposal.continuousSound?.action },
+  ].flatMap(row => {
+    if (!row.action || typeof row.action !== 'object') return [];
+    const parsed = DesktopRehearsalSchema.safeParse({ name: 'rehearsal', session, action: { ...row.action, jobId: session.sessionId } });
+    return parsed.success && parsed.data.action.kind === 'observe' ? [{ label: row.label, action: parsed.data.action }] : [];
+  }) : [];
+  function screen(maxNewMeasurements: number) {
+    if (disabled || !page || stale || !ranking.success || !rankingSignature) return;
+    dispatch(async run => {
+      const result = await run({ kind: 'batch-shortlist', setId: page.setId, limit: 5,
+        ranking: { ...ranking.data, maxNewMeasurements } });
+      if (alive.current) { setRank(result as unknown as Ranked); setRankRequest(rankingSignature); }
+    });
+  }
   return <details>
     <summary>图片位移批量试演</summary>
     <p>按当前镜头原生帧排列明确参数；仅生成私有候选，不改正式工程、对白或声音。</p>
@@ -124,6 +162,29 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
         kind: 'batch-advance', setId: page.setId, expectedRevision: revision,
         candidateIds: page.rows.filter(row => row.status === 'pending').slice(0, 8).map(row => row.id),
       })}>推进本页最多八项</Button>
+      <details><summary>初选与正式观察</summary>
+        <label>目标舞台 X<input type="number" value={targetX} onChange={event => setTargetX(event.target.value)} /></label>
+        <label>目标舞台 Y<input type="number" value={targetY} onChange={event => setTargetY(event.target.value)} /></label>
+        <label>几何权重<input type="number" min="0.01" max="100" value={weight} onChange={event => setWeight(event.target.value)} /></label>
+        {!!sounds.length && <><label>接触声音<select value={soundChoice} onChange={event => setSoundChoice(event.target.value)}>
+          <option value="">不查接触声</option>{sounds.map(row => <option key={row.cueId + ':' + row.clipId} value={row.cueId + ':' + row.clipId}>{row.label}</option>)}
+        </select></label>{sound && <><label>预期相对毫秒<input type="number" value={soundOffset} onChange={event => setSoundOffset(event.target.value)} /></label>
+          <label>声时钟权重<input type="number" min="0.01" max="100" value={soundWeight} onChange={event => setSoundWeight(event.target.value)} /></label></>}</>}
+        <Button disabled={disabled || stale || !ranking.success || !targetX.trim() || !targetY.trim() || !page.ready}
+          onClick={() => screen(12)}>按本轮预算初选</Button>
+        <Button disabled={disabled || stale || !ranking.success || !currentRank} onClick={() => screen(0)}>仅重排已有实测</Button>
+        {currentRank && <>
+          {rankRequest !== rankingSignature && <p>参数已变化；以下为上轮结果，重新初选后才提供新观察建议。</p>}
+          <p>新增测量 {currentRank.ranking.measurement.newMeasurements}；复用测量 {currentRank.ranking.measurement.reusedMeasurements}。未查声画不计通过。
+            {currentRank.ranking.diversity?.missingDirections !== undefined ? '实际缺少方向 ' + currentRank.ranking.diversity.missingDirections : '本位移网格未声明表演方向，不证明五种不同方向。'}</p>
+          <ul>{currentRank.ranking.screening.map(row => <li key={row.id}>{row.label} · {row.id} · {row.decision}</li>)}</ul>
+          {proposal?.continuousSound && !proposal.continuousSound.action && <p>带声窗口未获建议：{proposal.continuousSound.status}</p>}
+          {session && submitObservation && <RehearsalObservationControls
+            setId={page.setId} shotId={shot.id} revision={revision} session={session}
+            candidates={currentRank.recommendations} currentFrame={Number(frame)} frameCount={exportFrameIndexAtOrAfter(shot.durationMs, fps)}
+            output={{ width: 960, height: 540 }} shortlistActions={observationActions} submit={submitObservation} />}
+        </>}
+      </details>
       {page.rows.map(row => <div key={row.gridRow.number}>
         <p>方案 {row.gridRow.number}{row.gridRow.sourceNumber !== undefined && '（原网格 ' + row.gridRow.sourceNumber + '）'} ·
           {' ' + row.gridRow.parameters.map(item => item.label + ' ' + item.value).join(' / ')} · {statusLabel[row.status]}{row.error && '：' + row.error}</p>
@@ -147,7 +208,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
         owned.current = undefined;
         try { await group.release(group.id); }
         catch (failure) { if (alive.current) owned.current = group; throw failure; }
-        if (alive.current) setPage(undefined);
+        if (alive.current) { setPage(undefined); setRank(undefined); }
       })}>结束整组（不再可重建）</Button>
     </section>}
   </details>;

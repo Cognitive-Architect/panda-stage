@@ -806,7 +806,11 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       })} />
     <BatchGridControls key={projectId + ':' + shot.id + ':' + (session?.instanceId ?? '') + ':' + (session?.sessionId ?? '')}
       shot={shot} fps={editorProjectStore.getSnapshot()?.project.fps ?? 24} revision={revision}
-      disabled={!session || pending || !visible} dispatch={handle} release={async setId => {
+      disabled={!session || pending || !visible} dispatch={handle} session={session}
+      submitObservation={session ? async action => {
+        const admitted = await window.pandaStage.desktopAutomation.rehearsal({ name: 'rehearsal', session, action });
+        return admitted.ok ? { ok: true, data: { revision: action.expectedRevision, status: 'running', playbackAvailable: false, candidates: [] } } : admitted;
+      } : undefined} release={async setId => {
         const live = currentScope.current.session;
         if (!session || !live || live.sessionId !== session.sessionId || live.projectId !== session.projectId ||
             live.instanceId !== session.instanceId || editorProjectStore.getProjectInstanceId() !== session.instanceId ||

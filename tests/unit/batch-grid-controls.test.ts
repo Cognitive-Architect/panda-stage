@@ -14,6 +14,8 @@ it('registers, advances, releases and rebuilds the same plan number through the 
   editorProjectStore.open('batch-grid-controls.pandastage', project);
   const snapshot = editorProjectStore.getSnapshot()!;
   const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const submitObservation = vi.fn(async (_action: Parameters<NonNullable<ComponentProps<typeof BatchGridControls>['submitObservation']>>[0]) =>
+    ({ ok: true as const, data: { revision: snapshot.revision, status: 'completed', playbackAvailable: false, candidates: [] } }));
   let preview: Project | undefined;
   let setId: string | undefined;
   const replies: Record<string, unknown>[] = [];
@@ -48,7 +50,7 @@ it('registers, advances, releases and rebuilds the same plan number through the 
   });
   try {
     await act(async () => root.render(createElement(BatchGridControls, {
-      shot: project.shots[0]!, fps: project.fps, revision: snapshot.revision, disabled: false, dispatch, release,
+      shot: project.shots[0]!, fps: project.fps, revision: snapshot.revision, disabled: false, dispatch, release, session, submitObservation,
     })));
     const choose = (label: string, value: string) => act(async () => {
       const select = [...host.querySelectorAll('label')].find(item => item.textContent?.startsWith(label))!.querySelector('select')!;
@@ -60,6 +62,17 @@ it('registers, advances, releases and rebuilds the same plan number through the 
     expect(replies[0]).toMatchObject({ total: 4, pending: 4, sampling: { kind: 'random', seed: 1, count: 4 } });
     await click('推进本页最多八项');
     expect(host.textContent).toContain('就绪 4');
+    await click('按本轮预算初选');
+    expect(replies.at(-1)).toMatchObject({ status: 'batch-shortlist', ranking: { pixelCapture: false, measurement: { newMeasurements: expect.any(Number) } } });
+    expect(host.textContent).toContain('未查声画不计通过');
+    const proposed = (replies.at(-1)!.ranking as { observationProposal: { nextKeyframe: { action: Record<string, unknown> } } }).observationProposal.nextKeyframe.action;
+    expect(submitObservation).not.toHaveBeenCalled();
+    await click('取初选关键画格');
+    expect(submitObservation).toHaveBeenCalledTimes(1);
+    expect(submitObservation).toHaveBeenCalledWith({ ...proposed, jobId: expect.any(String) });
+    await click('仅重排已有实测');
+    expect(replies.at(-1)).toMatchObject({ ranking: { measurement: { newMeasurements: 0, maxNewMeasurements: 0 } } });
+    expect(submitObservation).toHaveBeenCalledTimes(1);
     await click('预览方案 1');
     const expected = preview!.shots[0]!;
     const initialRow = (replies.find(reply => reply.status === 'batch-status')!.rows as { id: string }[])[0]!;
