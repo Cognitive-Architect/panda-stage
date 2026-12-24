@@ -2857,12 +2857,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           if (contourRule && !action.region && !action.layerIds && !action.continuous?.follow && frameIndexes) {
             for (const variant of variants) {
               try {
-                const row = batch.continuousRows.get(variant.id), eye = row?.performanceReview?.eye;
+                const eye: RehearsalPerformanceReview['eye'] = batch.continuousRows.get(variant.id)?.performanceReview?.eye;
                 if (!eye) continue;
                 const { preview, target, editorial } = prepareVariant(variant);
                 if (renderSettings.width !== preview.width || renderSettings.height !== preview.height) continue;
                 const selected = eye.peakPictureFrames?.map(item => item.frame) ?? batch.priorityFrames ?? frameIndexes.slice(0, 1);
-                const samples: NonNullable<typeof eye.contourSamples> = [];
+                const samples: NonNullable<NonNullable<RehearsalPerformanceReview['eye']>['contourSamples']> = [];
                 const retained = retainedContinuousFrames(batch, variant.id);
                 for (const frame of selected.slice(0, 3)) {
                   const capture = retained.get(frame);
@@ -2871,7 +2871,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
                   const mapped = editorial && mapProjectTime(editorial.audition, timeMs);
                   if (mapped && (!eye.outputScope?.exclusiveFrames.includes(frame) || mapped.transition ||
                     mapped.occurrenceId !== editorialOccurrenceId || !mapped.shot ||
-                    capture.frame.editorial?.occurrenceId !== mapped.occurrenceId || capture.frame.editorial.timeMs !== timeMs)) continue;
+                    capture.frame.editorial?.occurrenceId !== mapped.occurrenceId || capture.frame.editorial?.timeMs !== timeMs)) continue;
                   const bytes = await readCapturedFrame(capture.job, capture.frame.path, batch);
                   if (!bytes || retainedContinuousFrames(batch, variant.id, frame).get(frame)?.frame !== capture.frame) continue;
                   const result = await readRigidOcclusionContour(projectRoot, batch.frozenMedia, preview,
