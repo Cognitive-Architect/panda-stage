@@ -1,11 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { ShotService } from '../../src/domain';
+import { DesktopAutomationSocketCommandSchema, DesktopRehearsalWorkbenchCommandSchema } from '../../src/shared/desktop-automation-api';
+import { createHash, randomUUID } from 'node:crypto';
+import { ProjectSchema, ShotService } from '../../src/domain';
+import { buildProject } from './domain/testProject';
 import { saveEditorialSequence } from '../../src/domain/services/EditorialSequenceService';
 import { commitEditorialTransitionChoice, planEditorialTransitionChoice, discardEditorialTransitionReceipt } from '../../src/domain/services/EditorialTransitionChoiceService';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { sealPortableProject } from '../../src/main/services/portable-project-seal';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService, type ProjectRevisionSnapshot } from '../../src/main/services/ProjectService';
@@ -303,4 +306,65 @@ describe('ProjectService.saveAsCopy instance protection', () => {
       guard,
     )).rejects.toMatchObject({ code: 'PROJECT_ALREADY_EXISTS' });
   });
+});
+
+
+it('receives only exact sealed bytes as a new independent local project without replay', async () => {
+  const sourceParent = await realpath(workspace()), recipient = await realpath(workspace());
+  const service = new ProjectService();
+  const created = await service.create(join(sourceParent, 'Origin.pandastage'), { name: 'Origin' });
+  const base = buildProject();
+  const fixture = ProjectSchema.parse({ ...base, id: created.project.id,
+    assets: base.assets.map(asset => ({ ...asset, relativePath: 'assets/' + asset.relativePath, sha256: createHash('sha256').update(asset.id).digest('hex') })) });
+  for (const asset of fixture.assets) {
+    const name = join(created.projectRoot, asset.relativePath);
+    await mkdir(dirname(name), { recursive: true });
+    await writeFile(name, asset.id);
+  }
+  const origin = await service.save(created.projectRoot, fixture);
+  const copy = await service.saveAsCopy({ projectRoot: origin.projectRoot, parentDirectory: sourceParent,
+    projectName: 'Portable', project: origin.project, revision: 3, openInstanceId: 1 }, () => undefined);
+  const seal = await sealPortableProject(copy.projectRoot, copy.project, origin.projectRoot, origin.project, 3);
+  const file = join(recipient, 'package.json');
+  await writeFile(file, seal.bytes);
+  expect(await service.inspectPortableCopy(file, seal.sha256)).toMatchObject({
+    originProjectId: origin.project.id, sealedProjectId: copy.project.id, revision: 3,
+    productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false,
+  });
+  const request = { packagePath: file, sha256: seal.sha256, parentDirectory: recipient, projectName: 'Received' };
+  const received = await service.receivePortableCopy(request);
+  expect(received.projectId).not.toBe(copy.project.id);
+  expect(received.projectId).not.toBe(origin.project.id);
+  expect(received).toMatchObject({ sha256: seal.sha256, operationState: 'unknown', resumeAvailable: false });
+  expect((await service.openReadOnly(received.projectRoot)).project.id).toBe(received.projectId);
+  for (const asset of fixture.assets) expect(await readFile(join(received.projectRoot, asset.relativePath), 'utf8')).toBe(asset.id);
+  await expect(service.receivePortableCopy(request)).rejects.toThrow();
+  expect((await service.openReadOnly(received.projectRoot)).project.id).toBe(received.projectId);
+  expect((await service.openReadOnly(origin.projectRoot)).project).toEqual(origin.project);
+  const tamper = { ...JSON.parse(seal.bytes.toString()), entries: [] };
+  const invalid = Buffer.from(JSON.stringify(tamper));
+  await writeFile(file, invalid);
+  await expect(service.inspectPortableCopy(file, seal.sha256)).rejects.toThrow();
+  await expect(service.receivePortableCopy({ ...request, projectName: 'Invalid', sha256: createHash('sha256').update(invalid).digest('hex') })).rejects.toThrow();
+  expect(existsSync(join(recipient, 'Invalid.pandastage'))).toBe(false);
+  const traversal = Buffer.from(JSON.stringify({ ...JSON.parse(seal.bytes.toString()), entries: [
+    ...JSON.parse(seal.bytes.toString()).entries,
+    { relativePath: 'assets/../escaped', bytesBase64: '', sha256: createHash('sha256').update('').digest('hex') },
+  ] }));
+  await writeFile(file, traversal);
+  await expect(service.receivePortableCopy({ ...request, projectName: 'Escape', sha256: createHash('sha256').update(traversal).digest('hex') })).rejects.toThrow();
+  expect(existsSync(join(recipient, 'Escape.pandastage'))).toBe(false);
+});
+
+it('allows portable copy handoff only from the authenticated socket command schema', () => {
+  const sessionId = randomUUID();
+  const inspect = { name: 'project.handoff', sessionId, action: {
+    kind: 'inspect', packagePath: '/local/portable.json', sha256: 'a'.repeat(64),
+  } };
+  const receive = { ...inspect, action: { ...inspect.action, kind: 'receive',
+    parentDirectory: '/local/projects', projectName: 'Received' } };
+  for (const command of [inspect, receive]) {
+    expect(DesktopAutomationSocketCommandSchema.safeParse(command).success).toBe(true);
+    expect(DesktopRehearsalWorkbenchCommandSchema.safeParse(command).success).toBe(false);
+  }
 });

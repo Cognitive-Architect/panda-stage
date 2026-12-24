@@ -926,7 +926,7 @@ DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 
 
 **普通位移组合（F-M3 局部）**：`layer.keyframe` 的 `edit.kind:"compose-position"` 选择同镜两个普通图片源 `firstLayerId/secondLayerId`、共同 `startFrame/endFrame` 与独立空白目标的 `targetStartFrame`；`mode` 为 `override`（动作二）、`add`（相对位移相加）、`blend`（仅此模式传 0–1 的 `weight`）、`off`（原样）。`preview:true` 同一规划无正式写入，返回实际冲突属性和有界原生帧采样键；正式应用一次事务，原动作不写。仅普通 X/Y，相对各源首帧、最多 97 个采样帧且末帧后须有恢复保护帧；不承诺亚帧曲线等价，也不自动覆盖已编辑目标、父子/遮罩/接触/非位置通道或共享演法。已有第二抖精确返工与普通动作借用照旧。
 
-**有限本地工程副本封存**：`project.save-as` 可显式传入 `sealPackage:true`；仅接受已保存、当前工程身份与修订一致且没有活动或结果未知生产、没有活动导出的副本。副本沿用原生复制事务，在正式发布前核对原保存清单和每个注册素材的实际源/副本字节；不扫描任意文件、缓存、恢复凭据或账户状态。封存结果为 8 MiB 上限以内的 JSON 清单及 Base64 字节，含源工程/独立副本 ID、原修订、每个文件相对路径与 SHA-256。`job.status` 返回 `packageRef`，在原会话及工程身份下用 `job.result.read` 的 `kind:"project-package"` 和原 SHA-256 有界读取，范围查询不重新复制。无引用则不表示目录可直接读取。当前只交付副本封存，不转移生产授权或活动锁、不提供接收端导入/续作、跨进程恢复或批次暂停证明。
+**有限本地工程副本封存**：`project.save-as` 可显式传入 `sealPackage:true`；仅接受已保存、当前工程身份与修订一致且没有活动或结果未知生产、没有活动导出的副本。副本沿用原生复制事务，在正式发布前核对原保存清单和每个注册素材的实际源/副本字节；不扫描任意文件、缓存、恢复凭据或账户状态。封存结果为 8 MiB 上限以内的 JSON 清单及 Base64 字节，含源工程/独立副本 ID、原修订、每个文件相对路径与 SHA-256。`job.status` 返回 `packageRef`，在原会话及工程身份下用 `job.result.read` 的 `kind:"project-package"` 和原 SHA-256 有界读取，范围查询不重新复制。无引用则不表示目录可直接读取。封存本身不转移生产授权或活动锁、不提供生产续作、跨进程恢复或批次暂停证明。接收独立副本见下方本地封存副本接收。
 
 **当前同基线跨批合版（F-P4 局部）**：`rehearsal` 的 `action.kind:"combine-batches"` 传 `expectedRevision,label,picks`；每项为 `{setId,candidateVersion,pick:{candidateId,paths|scope,retime?}}`，至少两组不同的已就绪普通显式批次原始候选。要求同工程实例、完全相同的当前基线及镜头范围，继承所有来源批次的锁，走原有合版冲突报告和随动求值；回执标明来源批次、候选与版本。正式工程不因合版而改写；返回独立 `setId` 后使用既有 compare/preview/observe/confirm/release，原批不被迁移或释放。跨批只对应当前正式版本，不留存或派生旧授权；当前不接素材换源、网格或特殊授权候选，媒体证据仅目录基线，非实际字节/像素/有声验收。原单批合版行为照旧。
 
@@ -935,3 +935,5 @@ DX07 分段排练同期声（#2068）：普通连续单镜、共同帧边界与 
 原著因果缩短：`script.causal-cut` 同一 session/revision，`action:{kind:"plan",request:{sourceId,review,operationId,sourceOutMs}}` 使用已明确选择的原著 review，返回只读 receipt。当前仅普通末次出镜、全部既有线索/揭晓/知情时间不动、无独立手修/定稿/复杂时钟或受保护声画事件时支持缩短；迁移与并角不猜目标。明确采纳用同一 request、`kind:"apply",expectedDigest:receipt.beforeDigest`。撤回 `kind:"withdraw",sourceId,operationId,confirm:true` 校验留存记录及现有剪法，保护后续手修；原镜头不删除，保留原版或未通过预检均不写。真实媒体与导演验收独立。
 
 **差量读回恢复（#2181 局部）：** 同一个正式任务、当前已接收底图仍存在时，如果收到的差量底图编号或尺寸与已接收底图不合，拒绝该差量，仅对当前请求重新读取一次完整 RGBA（不向渲染器提供底图编号）；旧画格不写。若底图已失效、完整读回期间视觉环境代次发生变化（例如字体/GPU环境变化），或第二次仍返回差量，拒绝该请求，沿用原有整帧/任务恢复机制。回执分别记录被拒差量字节和完整读回次数；无合成证据时记录未知，已有裁框证据则保留。未证明整景重绘、跨版本底图修块或持久局部损坏的像素等价。
+
+**本地封存副本接收（F-P6b 局部）**：将原封存引用的完整 JSON 字节保存到本机后，`project.handoff` 仅在已认证的 CLI socket 使用当前 `sessionId`（不开放 Renderer 任意本地路径），`action:{kind:"inspect",packagePath,sha256}` 核对确切封存摘要、原工程/副本身份、逐文件摘要和注册闭包，不返回文件内容。明确选择 `action:{kind:"receive",packagePath,sha256,parentDirectory,projectName}` 创建新独立工程身份，既有目标绝不覆盖；旧系列登记不会被复制为新机的生产操作身份。源工程及已完成副本独立，目标工程在原生工程中心打开；不复制恢复目录、生产任务或授权。两种回执均标记 `operationState:"unknown",resumeAvailable:false`，没有原任务结果证据时不盲目重放。本路径仅支持现行 8 MiB 封存格式，不代替甲乙端生产续作、冲突合版或跨设备授权。

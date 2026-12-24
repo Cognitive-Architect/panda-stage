@@ -3,7 +3,8 @@ import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { readPortableProjectSeal } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import {
@@ -384,6 +385,38 @@ export class ProjectService {
         throw this.mapError('create', destination, error);
       }
     });
+  }
+
+  async inspectPortableCopy(packagePath: string, sha256: string) {
+    const { entries, project, ...identity } = await readPortableProjectSeal(packagePath, sha256);
+    return { ...identity, assetFiles: entries.size, shotCount: project.shots.length,
+      productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false };
+  }
+
+  async receivePortableCopy(request: { packagePath: string; sha256: string; parentDirectory: string; projectName: string }) {
+    const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
+    const parent = await realpath(request.parentDirectory);
+    const destination = this.resolveNewProjectRoot(parent, request.projectName);
+    // An imported copy is deliberately not registered as the former series episode:
+    // that would reintroduce the origin's operation IDs and collision authority.
+    const detached = { ...sealed.project };
+    delete detached.seriesTemplate;
+    const document = await this.coordinator.runExclusive(destination, () =>
+      this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
+        requireAllAssets: true, commitGuard: () => undefined,
+        verifyCopy: async () => {
+          for (const [relative, bytes] of sealed.entries) {
+            const file = path.join(destination, ...relative.split('/'));
+            await mkdir(path.dirname(file), { recursive: true });
+            if (!this.pathService.same(await realpath(path.dirname(file)), path.dirname(file)))
+              throw Error('Receiving asset directory was redirected.');
+            await writeFile(file, bytes, { flag: 'wx' });
+          }
+        },
+      }));
+    return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
+      sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
+      productionState: 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
 
   private createCopySnapshot(project: Project, name: string): Project {

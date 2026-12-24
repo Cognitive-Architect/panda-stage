@@ -1934,6 +1934,11 @@ export const DesktopProductionFeedbackDraftSchema = z.strictObject({
 
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
+  z.strictObject({ name: z.literal('project.handoff'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256') }),
+    z.strictObject({ kind: z.literal('receive'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
+      parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
+  ]) }),
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),
   z.strictObject({ name: z.literal('series.production'), sessionId: z.uuid(), action: SeriesBatchActionSchema }),
   z.strictObject({ name: z.literal('series.template'), sessionId: z.uuid(), action: z.discriminatedUnion('kind', [

@@ -191,7 +191,7 @@ const sessionExport = (name: string) => name === 'export.queue' || name === 'exp
 const isJobControl = (name: string) => name === 'job.status' || name === 'job.cancel';
 const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
-const projectLifecycleNames = new Set(['project.create', 'project.open', 'project.close', 'project.save']);
+const projectLifecycleNames = new Set(['project.create', 'project.open', 'project.close', 'project.save', 'project.handoff']);
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : 'series.continuity', schema]),
 );
@@ -2357,6 +2357,17 @@ export async function startDesktopAutomation(options: {
         }, error => {
           if (!socket.destroyed) reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)));
         });
+        return;
+      }
+      if (command.name === 'project.handoff') {
+        const service = options.seriesTemplates?.projects;
+        if (!service) { reply(failure('UNAVAILABLE', 'Local project handoff is unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        const { action } = command;
+        const work = action.kind === 'inspect' ? service.inspectPortableCopy(action.packagePath, action.sha256)
+          : service.receivePortableCopy(action);
+        void work.then(data => { if (!socket.destroyed) reply({ ok: true, data }); },
+          () => { if (!socket.destroyed) reply(failure('COMMAND_FAILED', 'Package bytes, manifest, or destination could not be verified. No existing project was replaced.')); });
         return;
       }
       if (command.name === 'series.template') {

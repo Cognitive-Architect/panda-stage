@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 
@@ -82,4 +83,59 @@ export async function sealPortableProject(root: string, project: Project, source
     projectId: project.id, entries }));
   if (bytes.length > MAX_PACKAGE_BYTES) throw denied();
   return { bytes, sha256: digest(bytes) };
+}
+
+
+const PackageSchema = z.strictObject({
+  version: z.literal(1), kind: z.literal('project-copy'), originProjectId: z.uuid(),
+  revision: z.number().int().nonnegative().safe(), projectId: z.uuid(),
+  entries: z.array(z.strictObject({ relativePath: z.string().min(1), sha256: z.hash('sha256'), bytesBase64: z.string() })).min(1),
+});
+const portableParts = (relativePath: string) => {
+  const parts = relativePath.split('/');
+  if (parts[0] !== 'assets' || parts.length < 2 || parts.some(part => !part || part === '.' || part === '..' ||
+      /[\\:"<>|?*]/u.test(part) || [...part].some(character => character.charCodeAt(0) < 32) || /[. ]$/u.test(part) ||
+      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part))) throw denied();
+  return parts;
+};
+
+/** Recipient verifies explicitly chosen immutable local bytes, never a source path
+ * supplied by the package. The manifest contains no operation/authorization journal. */
+export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
+  if (!path.isAbsolute(packagePath) || path.extname(packagePath).toLowerCase() !== '.json') throw denied();
+  const absolute = path.resolve(packagePath);
+  const parent = path.dirname(absolute);
+  if (key(await realpath(parent)) !== key(parent)) throw denied();
+  const bytes = await readPortableFile(parent, [path.basename(absolute)], MAX_PACKAGE_BYTES);
+  if (digest(bytes) !== expectedSha256) throw denied();
+  const envelope = PackageSchema.parse(JSON.parse(bytes.toString('utf8')));
+  if (envelope.originProjectId === envelope.projectId) throw denied();
+  const entries = new Map<string, Buffer>();
+  const aliases = new Set<string>();
+  for (const item of envelope.entries) {
+    if (item.relativePath !== 'project.json') portableParts(item.relativePath);
+    const alias = item.relativePath.toLowerCase();
+    if (aliases.has(alias)) throw denied();
+    aliases.add(alias);
+    const decoded = Buffer.from(item.bytesBase64, 'base64');
+    if (decoded.toString('base64') !== item.bytesBase64 || digest(decoded) !== item.sha256) throw denied();
+    entries.set(item.relativePath, decoded);
+  }
+  const manifest = entries.get('project.json');
+  if (!manifest) throw denied();
+  const project = ProjectSchema.parse(JSON.parse(manifest.toString('utf8')));
+  assertPortable(project);
+  if (project.id !== envelope.projectId) throw denied();
+  entries.delete('project.json');
+  const expected = new Set<string>();
+  for (const asset of project.assets) {
+    const relative = asset.relativePath.replace(/\\/gu, '/');
+    portableParts(relative);
+    const entry = entries.get(relative);
+    if (!entry || (asset.sha256 && digest(entry) !== asset.sha256)) throw denied();
+    expected.add(relative);
+  }
+  if (expected.size !== entries.size || [...entries.keys()].some(name => !expected.has(name))) throw denied();
+  return { project, entries, originProjectId: envelope.originProjectId, sealedProjectId: envelope.projectId,
+    revision: envelope.revision, sha256: expectedSha256 };
 }
