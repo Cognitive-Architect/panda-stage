@@ -1825,7 +1825,7 @@ it('retains a verified native contour through the original occurrence ReviewMark
   const front = encodeRgbaPng({ width: 4, height: 4, data: Uint8Array.from(Array.from({ length: 16 }, (_, i) => i ? blue : [0, 0, 0, 0]).flat()) });
   const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
   const source = base.assets.find(asset => asset.id === IDS.assetBg)!;
-  const markId = randomUUID();
+  const markId = randomUUID(), handMarkId = randomUUID();
   const project = ProjectSchema.parse({ ...base, characters: [], voiceProfiles: [],
     assets: [{ ...source, relativePath: 'assets/back.png', width: 4, height: 4, sha256: hash(back) },
       { ...source, id: frontId, relativePath: 'assets/front.png', width: 4, height: 4, sha256: hash(front) }],
@@ -1833,7 +1833,9 @@ it('retains a verified native contour through the original occurrence ReviewMark
       layers: [{ ...base.shots[0]!.layers[0]!, x: 102, y: 102 },
         { ...base.shots[0]!.layers[1]!, x: 102, y: 102, source: { kind: 'asset', assetId: frontId } }],
       reviewMarks: [{ id: markId, tool: 'box', timeMs: 125, points: [{ x: 100, y: 100 }, { x: 104, y: 104 }], camera: true,
-        target: { layerId: IDS.layerBg, name: '背景', position: { x: 102, y: 102 } }, occurrence: { sequenceId, occurrenceId: second } }] }],
+        target: { layerId: IDS.layerBg, name: '背景', position: { x: 102, y: 102 } }, occurrence: { sequenceId, occurrenceId: second } },
+      { id: handMarkId, tool: 'box', timeMs: 125, points: [{ x: 100, y: 100 }, { x: 101, y: 101 }], camera: true,
+        target: { layerId: IDS.layerBg, name: '手部', position: { x: 102, y: 102 } }, occurrence: { sequenceId, occurrenceId: second } }] }],
     activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '重复出场', occurrences: [first, second].map(id =>
       ({ id, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 })) }],
   });
@@ -1901,5 +1903,26 @@ it('retains a verified native contour through the original occurrence ReviewMark
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(editorProjectStore.undo()).toBe(true);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.reviewMarks![0]!.intentionalOcclusion).toBeUndefined();
+    const fresh = (await run('query', { target: { kind: 'project' } })).data;
+    const hands = (await run('rehearsal', { session: fresh.session, action: { kind: 'start', goal: '可见手框', expectedRevision: fresh.revision,
+      shotIds: [IDS.shot], variants: [{ label: '另版', operations: [{ name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerAsset,
+        edit: { kind: 'upsert', timeMs: 0, values: { 'transform.offsetX': 4 } } }] }] } })).data;
+    const handJob = randomUUID();
+    await run('rehearsal', { session: fresh.session, action: { kind: 'observe', setId: hands.setId, shotId: IDS.shot, jobId: handJob,
+      expectedRevision: fresh.revision, candidateIds: [hands.setId], output: { width: project.width, height: project.height },
+      continuous: { editorialSequenceId: sequenceId, editorialOccurrenceId: second, startFrame: 27, endFrame: 27, priorityFrames: [27],
+        audit: { eyeOcclusion: { occluderLayerId: IDS.layerAsset, subjectLayerId: IDS.layerBg, regionKind: 'hand',
+          eyeRegion: { x: 100, y: 100, width: 1, height: 1 } } } } } });
+    await observation.whenSettled(handJob);
+    const handReceipt = (await run('job.status', { jobId: handJob })).data;
+    expect(handReceipt.candidates[0].audit.performanceReview.eye.contourSamples).toMatchObject([{ exposedPixels: 1, coveredPixels: 0, unknownPixels: 0 }]);
+    const handRequest = { session: fresh.session, expectedRevision: fresh.revision, shotId: IDS.shot, markId: handMarkId,
+      confirm: true, purpose: 'visible-hand' };
+    await expect(run('review.mark.occlusion-note', handRequest)).rejects.toThrow();
+    const handSaved = await run('review.mark.occlusion-note', { ...handRequest, observation: { jobId: handJob, candidateId: hands.setId,
+      candidateVersion: handReceipt.candidates[0].version, frameIndex: 27 } });
+    expect(handSaved.data.mark.visibleHand.retainedPicture).toMatchObject({ regionKind: 'hand', exposedPixels: 1, pngSha256: hash(png) });
+    expect(handSaved.data.mark.intentionalOcclusion).toBeUndefined();
+
   } finally { observation.cancelActiveCapture(); close(); editorProjectStore.clear(); await rm(directory, { recursive: true, force: true }); }
 }, 20_000);

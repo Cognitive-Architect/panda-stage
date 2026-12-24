@@ -19,6 +19,7 @@ import { describeStageLayerTarget, konvaTransformToMatrix, resolveStagePickOccur
 type ReviewEdit =
   | (Pick<ReviewMark, 'tool' | 'points' | 'timeMs' | 'range' | 'camera' | 'occurrence' | 'text'> & { action: 'add'; layerId?: string })
   | { action: 'recognize-occlusion'; id: string; retainedPicture?: OcclusionPictureReference }
+  | { action: 'record-visible-hand'; id: string; retainedPicture: OcclusionPictureReference }
   | { action: 'text'; id: string; text: string }
   | { action: 'target'; id: string; layerId: string }
   | { action: 'remove'; id: string };
@@ -230,6 +231,16 @@ export function editReviewMarks(project: Project, shotId: string, edit: ReviewEd
       if (previous.length >= 16) throw Error('该批注已保留16次记录，请新建批注以保留历史。');
       const updated = ReviewMarkSchema.parse({ ...found, intentionalOcclusion: [...previous, registration] });
       reviewMarks = original.map(mark => mark === found ? updated : mark);
+    } else if (edit.action === 'record-visible-hand') {
+      const picture = edit.retainedPicture;
+      const registration = occlusionRegistration(project, shot, found, picture);
+      if (!registration || picture.regionKind !== 'hand' || picture.unknownPixels || picture.coveredPixels ||
+        !picture.exposedPixels || picture.subjectLayerId !== found.target?.layerId ||
+        !registration.frames.some(row => frameTimeMs(row.frame, project.fps) === picture.sourceTimeMs && row.digest))
+        throw Error('只有实际留档完全可见的手框可用于握点返工；该标记不可核对。');
+      const updated = ReviewMarkSchema.parse({ ...found, visibleHand: { ...registration, evidence: 'author-visible-hand-registration', retainedPicture: picture } });
+      if (stableReceiptJson(found) === stableReceiptJson(updated)) return project;
+      reviewMarks = original.map(mark => mark === found ? updated : mark);
     } else if (edit.action === 'remove') reviewMarks = original.filter(mark => mark !== found);
     else if (edit.action === 'target') {
       const resolvedShot = resolveShotForMark(project, shot, found.occurrence);
@@ -252,17 +263,48 @@ export function editReviewMarks(project: Project, shotId: string, edit: ReviewEd
 
 /** Confirm the exact original retained frame once, with the existing ReviewMark
  * owner. A new mark is only created when author explicitly chooses the box. */
-export function recordRetainedOcclusionPicture(project: Project, picture: OcclusionPictureReference) {
+export function recordRetainedOcclusionPicture(project: Project, picture: OcclusionPictureReference, purpose: 'occlusion' | 'visible-hand' = 'occlusion') {
   const shot = project.shots.find(row => row.id === picture.shotId);
   if (!shot) throw Error('源镜已不存在。');
   const matches = shot.reviewMarks?.filter(mark => canAttachOcclusionPicture(project, shot, mark, picture)) ?? [];
   if (matches.length > 1) throw Error('存在多条相同框选批注，请指定原批注。');
-  if (matches.length === 1) return editReviewMarks(project, shot.id, { action: 'recognize-occlusion', id: matches[0]!.id, retainedPicture: picture });
+  if (matches.length === 1) return editReviewMarks(project, shot.id, { action: purpose === 'visible-hand' ? 'record-visible-hand' : 'recognize-occlusion', id: matches[0]!.id, retainedPicture: picture });
   const { x, y, width, height } = picture.region;
   const next = editReviewMarks(project, shot.id, { action: 'add', timeMs: picture.sourceTimeMs,
     tool: 'box', points: [{ x, y }, { x: x + width, y: y + height }], layerId: picture.subjectLayerId, camera: true,
     occurrence: { sequenceId: picture.sequenceId, occurrenceId: picture.occurrenceId, takeId: picture.takeId } });
   const mark = next.shots.find(row => row.id === shot.id)?.reviewMarks?.at(-1);
   if (!mark || next === project) throw Error('指定出镜的批注已不可用。');
-  return editReviewMarks(next, shot.id, { action: 'recognize-occlusion', id: mark.id, retainedPicture: picture });
+  return editReviewMarks(next, shot.id, { action: purpose === 'visible-hand' ? 'record-visible-hand' : 'recognize-occlusion', id: mark.id, retainedPicture: picture });
+}
+
+/** A stored native visible hand box must still match the exact candidate
+ * occurrence and the actual world grip point projected into the verified ROI.
+ * A marked box is not evidence of finger contact. */
+export function verifyVisibleHandMark(project: Project, shotId: string, markId: string, input: {
+  sequenceId: string; occurrenceId: string; candidateTakeId: string; handLayerId: string;
+  propLayerId: string; timeMs: number; hand: { x: number; y: number };
+}): boolean {
+  const shot = project.shots.find(row => row.id === shotId);
+  const mark = shot?.reviewMarks?.find(row => row.id === markId), saved = mark?.visibleHand;
+  if (!shot || !mark || !saved) return false;
+  const p = saved.retainedPicture;
+  if (p.regionKind !== 'hand' || p.coveredPixels || p.unknownPixels || !p.exposedPixels ||
+      p.sequenceId !== input.sequenceId || p.occurrenceId !== input.occurrenceId || p.takeId !== input.candidateTakeId ||
+      p.subjectLayerId !== input.handLayerId || p.occluderLayerId !== input.propLayerId || p.sourceTimeMs !== input.timeMs) return false;
+  const now = occlusionRegistration(project, shot, mark, p);
+  const frame = frameIndexForTimeMs(input.timeMs, project.fps);
+  const digest = saved.frames.find(row => row.frame === frame)?.digest;
+  if (!now || now.scope !== saved.scope || !digest || now.frames.find(row => row.frame === frame)?.digest !== digest) return false;
+  const actual = resolveShotForMark(project, shot, mark.occurrence);
+  const hand = evaluateShotAtTime(actual, input.timeMs, project).layers.find(layer => layer.id === input.handLayerId);
+  if (!hand || !hand.visible || hand.opacity !== 1) return false;
+  return (['static', 'speaker-focus'] as const).every(mode => {
+    const camera = prepareShotCamera(project, actual, mode)(input.timeMs);
+    const view = resolveLayerCameraTransform(hand, camera, project.width, project.height);
+    if (!view) return false;
+    const point = projectAffinePoint(konvaTransformToMatrix(view), input.hand);
+    return point.x >= p.region.x && point.x < p.region.x + p.region.width &&
+      point.y >= p.region.y && point.y < p.region.y + p.region.height;
+  });
 }

@@ -13,6 +13,7 @@ export const OccurrenceGripProofSchema = z.strictObject({
   gripStartFrame: z.number().int().nonnegative(), releaseFrame: z.number().int().positive(),
   checkDigest: z.string().regex(/^[a-f0-9]{64}$/),
   manualVisibleMark: z.literal(true),
+  visibleHandMarkId: z.uuid().optional(),
 }).refine(row => row.releaseFrame > row.gripStartFrame && row.baselineTakeId !== row.candidateTakeId);
 export type OccurrenceGripProof = z.infer<typeof OccurrenceGripProofSchema>;
 

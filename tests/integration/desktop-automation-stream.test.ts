@@ -12,6 +12,11 @@ import { PassThrough, Writable } from 'node:stream';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import * as desktopLayerKeys from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { recordRetainedOcclusionPicture } from '../../src/domain/services/ReviewMarkService';
+import { readRigidOcclusionContour } from '../../src/main/ipc/desktop-automation-occlusion-contour';
+import { inspectGripSlip } from '../../src/domain/services/GripSlipCheckService';
+import { editShotTake, listShotTakes, preserveShotTakes } from '../../src/domain/services/ShotTakeService';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import { LayerMotionService, ShotService } from '../../src/domain';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
@@ -4183,6 +4188,8 @@ it('archives an occurrence-key acceptance that settles after its CLI connection 
     expect(await send({ kind: 'occurrence-key-review', setId }))
       .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: true, archiveStatus: 'retained' } });
     expect(editorProjectStore.undo()).toBe(true);
+    expect(await send({ kind: 'occurrence-key-review', setId, expectedRevision: editorProjectStore.getSnapshot()!.revision - 1 }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' }))
       .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted', takeId: candidateTakeId, currentPinMatches: false, archiveStatus: 'retained' } });
     expect(await send({ kind: 'discard-draft', draftId: setId })).toMatchObject({ ok: true });
@@ -4303,4 +4310,108 @@ it('keeps the original occurrence sound collector and rejects release or repeat 
     expect(await send({ kind: 'release', setId })).toMatchObject({ ok: true });
     expect(dispatches).toBe(1);
   } finally { socket.destroy(); wire.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('rechecks only the actual held-hand and prop bytes at proof-bound start, review and acceptance', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-visible-grip-pin-'));
+  const root = path.join(dir, 'episode.pandastage');
+  const projects = new ProjectService();
+  const created = await projects.create(root, { name: '可见手点' });
+  const base = buildProject(), handAsset = randomUUID(), propAsset = randomUUID(), sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const peak = frameTimeMs(5, 24), property = 'transform.offsetX' as const;
+  const red = [220, 10, 10, 255], blue = [10, 10, 220, 255];
+  const handPng = encodeRgbaPng({ width: 100, height: 100, data: Uint8Array.from(Array.from({ length: 10000 }, () => red).flat()) });
+  const propPng = encodeRgbaPng({ width: 120, height: 120, data: Uint8Array.from(Array.from({ length: 14400 }, (_, i) =>
+    i === 50 * 120 + 27 ? [0, 0, 0, 0] : blue).flat()) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const handPath = path.join(root, 'assets/hand.png'), propPath = path.join(root, 'assets/prop.png');
+  await writeFile(handPath, handPng); await writeFile(propPath, propPng);
+  const source = base.assets.find(asset => asset.id === IDS.assetBg)!;
+  const handLayer = IDS.layerBg, propLayer = IDS.layerAsset;
+  const ordinary = ProjectSchema.parse({ ...base, id: created.project.id, characters: [], voiceProfiles: [],
+    assets: [{ ...source, id: handAsset, usage: 'character', relativePath: 'assets/hand.png', width: 100, height: 100, sha256: hash(handPng) },
+      { ...source, id: propAsset, usage: 'prop', relativePath: 'assets/prop.png', width: 120, height: 120, sha256: hash(propPng) }],
+    shots: [{ ...base.shots[0]!, backgroundLayerId: null, dialogues: [], audioClips: [], timelineEvents: [],
+      layers: [{ ...base.shots[0]!.layers[0]!, x: 300, y: 300, source: { kind: 'asset', assetId: handAsset } },
+        { ...base.shots[0]!.layers[1]!, x: 325, y: 310, source: { kind: 'asset', assetId: propAsset },
+          shotMotion: { tracks: [{ target: { kind: 'layer', layerId: propLayer }, property,
+            keys: [0, 4, 5, 6, 10, 20].map(frame => ({ timeMs: frameTimeMs(frame, 24), value: 0, interpolationToNext: 'linear' })) }] } }] }],
+  });
+  const fork = editShotTake(ordinary, IDS.shot, { kind: 'fork', name: '滑开版' });
+  const baselineTakeId = listShotTakes(fork, IDS.shot)!.find(row => !row.active)!.id;
+  const candidateTakeId = listShotTakes(fork, IDS.shot)!.find(row => row.active)!.id;
+  const slipped = preserveShotTakes(fork, ProjectSchema.parse({ ...fork, shots: fork.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id !== propLayer ? layer : { ...layer,
+      shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({ ...track,
+        keys: track.keys.map(key => key.timeMs === peak ? { ...key, value: 8 } : key) })) } }),
+  })) }));
+  const scoped = ProjectSchema.parse({ ...slipped, activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '双出镜', occurrences: [
+    { id: first, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, takeId: baselineTakeId },
+    { id: second, shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000, takeId: candidateTakeId },
+  ] }] });
+  const rgba = new Uint8Array(scoped.width * scoped.height * 4);
+  for (let y = 250; y < 350; y++) for (let x = 250; x < 350; x++) rgba.set(red, (y * scoped.width + x) * 4);
+  for (let y = 250; y < 370; y++) for (let x = 273; x < 393; x++) if (x !== 300 || y !== 300)
+    rgba.set(blue, (y * scoped.width + x) * 4);
+  const png = encodeRgbaPng({ width: scoped.width, height: scoped.height, data: rgba });
+  const media = {
+    getByteLength: async (_root: string, asset: typeof scoped.assets[number]) => asset.id === handAsset ? handPng.length : propPng.length,
+    read: async (_root: string, _project: typeof scoped, asset: typeof scoped.assets[number]) =>
+      ({ bytes: asset.id === handAsset ? handPng : propPng, mimeType: 'image/png' }),
+  };
+  const contour = await readRigidOcclusionContour(root, media, scoped, scoped.shots[0]!, peak, 29, {
+    subjectLayerId: handLayer, occluderLayerId: propLayer, regionKind: 'hand', eyeRegion: { x: 300, y: 300, width: 1, height: 1 },
+  }, png, 'static');
+  expect(contour?.exposedPixels).toBe(1);
+  const project = recordRetainedOcclusionPicture(scoped, { ...contour!, timeMs: 1208, sourceTimeMs: peak, jobId: randomUUID(),
+    projectId: scoped.id, shotId: IDS.shot, sequenceId, occurrenceId: second, takeId: candidateTakeId, candidateId: randomUUID(),
+    candidateVersion: 1, revision: 1, subjectLayerId: handLayer, occluderLayerId: propLayer, regionKind: 'hand' }, 'visible-hand');
+  const markId = project.shots[0]!.reviewMarks![0]!.id;
+  await projects.save(root, project); editorProjectStore.open(root, project);
+  const wire = await openWire(dir, request => {
+    const result = executeDesktopAutomation(request, () => true);
+    if (result.ok && request.command.name === 'query') result.data.desktopAvailability = {
+      hasProject: true, dirty: false, paused: false, busy: false, navigationBlocked: false, lifecycleAvailable: true, visualAvailable: true,
+    };
+    return result;
+  }, undefined, () => true, candidateRoot => {
+    const snapshot = editorProjectStore.getSnapshot();
+    return candidateRoot === root && snapshot ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId()! } : null;
+  });
+  try {
+    const session = { projectId: project.id, sessionId: wire.sessionId, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const send = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action: {
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, ...action,
+    } });
+    const grip = { baselineTakeId, candidateTakeId, handPoint: { layerId: handLayer, partId: handLayer + ':whole-image', x: 0.5, y: 0.5 },
+      propPoint: { layerId: propLayer, partId: propLayer + ':whole-image', x: 0.5, y: 0.5 }, gripStartFrame: 0, releaseFrame: 10 };
+    const check = inspectGripSlip(project, { ...grip, shotId: IDS.shot });
+    expect(check.worstSlipFrame).toMatchObject({ frame: 5, addedSlipPx: 8 });
+    const input = { projectId: project.id, sequenceId, occurrenceId: second, shotId: IDS.shot, layerId: propLayer,
+      property, keyTimeMs: peak, startMs: frameTimeMs(4, 24), endMs: frameTimeMs(6, 24) + 1, value: 0,
+      gripProof: { ...grip, manualVisibleMark: true, visibleHandMarkId: markId, checkDigest: check.checkDigest } };
+    await writeFile(handPath, propPng);
+    expect(await send({ kind: 'occurrence-key-start', input })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(handPath, handPng);
+    const proposed = await send({ kind: 'occurrence-key-start', input });
+    expect(proposed).toMatchObject({ ok: true, data: { status: 'occurrence-key-proposed' } });
+    const setId = proposed.data.setId;
+    await writeFile(propPath, handPng);
+    expect(await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    await writeFile(propPath, propPng);
+    const reviewed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(reviewed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed', previewed: true } });
+    await writeFile(handPath, propPng);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await writeFile(handPath, handPng);
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: reviewed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const refreshed = await send({ kind: 'occurrence-key-review', setId, preview: 'candidate' });
+    expect(refreshed).toMatchObject({ ok: true, data: { status: 'occurrence-key-reviewed' } });
+    expect(await send({ kind: 'occurrence-key-accept', setId, candidateTakeId: refreshed.data.candidateTakeId, confirm: true }))
+      .toMatchObject({ ok: true, data: { status: 'occurrence-key-accepted' } });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  } finally { wire.stop(); editorProjectStore.clear(); await rm(dir, { recursive: true, force: true }); }
 });

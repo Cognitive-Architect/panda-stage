@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readRigidOcclusionContour } from '../../src/main/ipc/desktop-automation-occlusion-contour';
+import { recordRetainedOcclusionPicture } from '../../src/domain/services/ReviewMarkService';
 import { readRehearsalPerformanceReview } from '../../src/main/ipc/desktop-automation-performance-review';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { RehearsalPerformanceReviewSchema } from '../../src/shared/rehearsal-observation-audit';
@@ -395,4 +397,70 @@ it('repairs the eight-pixel held-prop peak on only the selected occurrence and r
   expect(planOccurrenceKeyRework(masked, masked, { ...request,
     gripProof: { ...request.gripProof, checkDigest: maskedReport.checkDigest } }).status).toBe('conflict');
   expect(planOccurrenceKeyRework(scoped, scoped, { ...request, protectedRanges: [{ startMs: 200, endMs: 210 }] }).status).toBe('conflict');
+});
+
+it('uses a synthetic retained visible hand pixel at the eight-pixel slip peak and rejects an unrelated/covered marker', async () => {
+  const f = buildHeldBagFixture(), peakMs = frameTimeMs(5, 24);
+  const red = [220, 10, 10, 255], blue = [10, 10, 220, 255];
+  const handPng = encodeRgbaPng({ width: 100, height: 100, data: Uint8Array.from(Array.from({ length: 10000 }, () => red).flat()) });
+  const bagPng = encodeRgbaPng({ width: 120, height: 120, data: Uint8Array.from(Array.from({ length: 14400 }, (_, i) =>
+    i === 50 * 120 + 27 ? [0, 0, 0, 0] : blue).flat()) });
+  const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const ordinary = ProjectSchema.parse({ ...f.project,
+    assets: f.project.assets.map(asset => asset.name === '手' ? { ...asset, sha256: hash(handPng) } : asset.name === '麻袋'
+      ? { ...asset, sha256: hash(bagPng) } : asset),
+    shots: f.project.shots.map(shot => shot.id !== f.shotId ? shot : { ...shot, backgroundLayerId: null, timelineEvents: [], dialogues: [], layers:
+      shot.layers.filter(row => [f.handLayerId, f.bagLayerId].includes(row.id)).map(row => row.id !== f.handLayerId ? row : { ...row,
+        shotMotion: { tracks: row.shotMotion!.tracks.map(track => ({ ...track,
+          keys: [track.keys[0]!, { timeMs: peakMs, value: 100, interpolationToNext: 'linear' }, ...track.keys.slice(1)] })) } }) }) });
+  const fork = editShotTake(ordinary, f.shotId, { kind: 'fork', name: '滑开版' });
+  const baselineTakeId = listShotTakes(fork, f.shotId)!.find(row => !row.active)!.id;
+  const candidateTakeId = listShotTakes(fork, f.shotId)!.find(row => row.active)!.id;
+  const slipped = preserveShotTakes(fork, ProjectSchema.parse({ ...fork, shots: fork.shots.map(shot => shot.id !== f.shotId ? shot : {
+    ...shot, layers: shot.layers.map(layer => layer.id !== f.bagLayerId ? layer : { ...layer,
+      shotMotion: { tracks: layer.shotMotion!.tracks.map(track => ({ ...track,
+        keys: track.keys.map(key => key.timeMs === peakMs ? { ...key, value: 108 } : key) })) } }) }) }));
+  const sequenceId = randomUUID(), first = randomUUID(), second = randomUUID();
+  const scoped = ProjectSchema.parse({ ...slipped, activeEditorialSequenceId: sequenceId, editorialSequences: [{ id: sequenceId, name: '双出镜', occurrences: [
+    { id: first, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1000, takeId: baselineTakeId },
+    { id: second, shotId: f.shotId, sourceInMs: 0, sourceOutMs: 1000, takeId: candidateTakeId },
+  ] }] });
+  // Exact stage pixel of the authored hand grip: actual PNG exposes red hand
+  // through the bag's one-pixel transparent notch.
+  const pixels = new Uint8Array(scoped.width * scoped.height * 4);
+  for (let y = 250; y < 350; y++) for (let x = 250; x < 350; x++) pixels.set(red, (y * scoped.width + x) * 4);
+  for (let y = 250; y < 370; y++) for (let x = 273; x < 393; x++) {
+    if (x !== 300 || y !== 300) pixels.set(blue, (y * scoped.width + x) * 4);
+  }
+  const png = encodeRgbaPng({ width: scoped.width, height: scoped.height, data: pixels });
+  const media = { getByteLength: async (_root: string, asset: Project['assets'][number]) => asset.name === '手' ? handPng.length : bagPng.length,
+    read: async (_root: string, _project: Project, asset: Project['assets'][number]) => ({ bytes: asset.name === '手' ? handPng : bagPng, mimeType: 'image/png' }) };
+  const rule = { subjectLayerId: f.handLayerId, occluderLayerId: f.bagLayerId, regionKind: 'hand' as const, eyeRegion: { x: 300, y: 300, width: 1, height: 1 } };
+  const source = scoped.shots.find(row => row.id === f.shotId)!;
+  const contour = await readRigidOcclusionContour('fixture', media, scoped, source, peakMs, 29, rule, png, 'static');
+  expect(contour).toMatchObject({ coveredPixels: 0, exposedPixels: 1, unknownPixels: 0 });
+  const picture = { ...contour!, timeMs: 1208, sourceTimeMs: peakMs, jobId: randomUUID(), projectId: scoped.id, shotId: f.shotId, sequenceId,
+    occurrenceId: second, takeId: candidateTakeId, candidateId: randomUUID(), candidateVersion: 1, revision: 1,
+    subjectLayerId: f.handLayerId, occluderLayerId: f.bagLayerId, regionKind: 'hand' as const };
+  const marked = recordRetainedOcclusionPicture(scoped, picture, 'visible-hand');
+  const mark = marked.shots[0]!.reviewMarks!.at(-1)!;
+  expect(mark.intentionalOcclusion).toBeUndefined();
+  expect(mark.visibleHand?.retainedPicture.pngSha256).toBe(hash(png));
+  const grip = { baselineTakeId, candidateTakeId, handPoint: f.handPoint, propPoint: f.propPoint, gripStartFrame: 0, releaseFrame: 10 };
+  const report = inspectGripSlip(marked, { ...grip, shotId: f.shotId });
+  expect(report.worstSlipFrame).toMatchObject({ frame: 5, addedSlipPx: 8 });
+  const request = { projectId: marked.id, sequenceId, occurrenceId: second, shotId: f.shotId, layerId: f.bagLayerId,
+    property: 'transform.offsetX' as const, keyTimeMs: peakMs, startMs: frameTimeMs(4, 24), endMs: frameTimeMs(6, 24) + 1, value: 100,
+    gripProof: { ...grip, manualVisibleMark: true as const, visibleHandMarkId: mark.id, checkDigest: report.checkDigest } };
+  const corrected = planOccurrenceKeyRework(marked, marked, request);
+  expect(corrected.status).toBe('ready');
+  if (corrected.status !== 'ready') throw Error(corrected.reason);
+  expect(inspectGripSlip(corrected.candidateProject, { ...grip, shotId: f.shotId, candidateTakeId: corrected.takeId }).status).toBe('clear');
+  expect(corrected.candidateProject.shots).toEqual(marked.shots);
+  expect(corrected.candidateProject.editorialSequences![0]!.occurrences[0]).toEqual(marked.editorialSequences![0]!.occurrences[0]);
+  expect(planOccurrenceKeyRework(marked, marked, { ...request, gripProof: { ...request.gripProof, visibleHandMarkId: randomUUID() } }).status).toBe('conflict');
+  expect(() => recordRetainedOcclusionPicture(scoped, { ...picture, exposedPixels: 0, coveredPixels: 1 }, 'visible-hand')).toThrow();
+  const shiftedGrip = { ...grip, handPoint: { ...grip.handPoint, x: 0.6 } };
+  expect(planOccurrenceKeyRework(marked, marked, { ...request, gripProof: { ...request.gripProof, ...shiftedGrip,
+    checkDigest: inspectGripSlip(marked, { ...shiftedGrip, shotId: f.shotId }).checkDigest } }).status).toBe('conflict');
 });

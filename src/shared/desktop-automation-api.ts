@@ -1300,7 +1300,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     audioPolicy: EffectRetimeAudioPolicySchema.optional(), expectedImpactDigest: z.hash('sha256').optional() }),
   z.strictObject({ name: z.literal('review.mark.create'), ...GuardedScene,
     expectedPick: StagePickTokenSchema, text: z.string().trim().min(1).max(500) }),
-  z.strictObject({ name: z.literal('review.mark.occlusion-note'), ...GuardedScene, markId: z.uuid(), confirm: z.literal(true), observation: z.strictObject({ jobId: z.uuid(), candidateId: z.uuid(), candidateVersion: z.int().positive(), frameIndex: z.int().nonnegative() }).optional() }),
+  z.strictObject({ name: z.literal('review.mark.occlusion-note'), ...GuardedScene, markId: z.uuid(), confirm: z.literal(true), purpose: z.literal('visible-hand').optional(), observation: z.strictObject({ jobId: z.uuid(), candidateId: z.uuid(), candidateVersion: z.int().positive(), frameIndex: z.int().nonnegative() }).optional() }),
   z.strictObject({ name: z.literal('review.rework.plan'), ...ReviewReworkShape,
     previewInEditor: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('review.rework.apply'), ...ReviewReworkShape }),
@@ -2172,7 +2172,7 @@ export const DesktopAutomationRendererRequestSchema = z.object({
         z.strictObject({kind:z.literal('apply'),request:MuseCausalShortenSchema,expectedDigest:z.hash('sha256')}),
         z.strictObject({kind:z.literal('withdraw'),sourceId:z.uuid(),operationId:z.uuid(),confirm:z.literal(true)}),
       ])}),
-    z.strictObject({ name: z.literal('review.mark.occlusion-note.verified'), ...GuardedScene, markId: z.uuid(), confirm: z.literal(true), retainedPicture: OcclusionPictureReferenceSchema }),
+    z.strictObject({ name: z.literal('review.mark.occlusion-note.verified'), ...GuardedScene, markId: z.uuid(), confirm: z.literal(true), purpose: z.literal('visible-hand').optional(), retainedPicture: OcclusionPictureReferenceSchema }),
     z.strictObject({ name: z.literal('script.causal-binding.verified'), ...Scene, expectedRevision: TimeMsSchema,
       action: z.strictObject({ kind: z.literal('confirm'), request: MuseCausalBindingRequestSchema, expectedProof: z.hash('sha256'), confirm: z.literal(true) }) }),
     z.strictObject({ name: z.literal('script.prop-revision.verified'), ...Scene, expectedRevision: TimeMsSchema, action: z.discriminatedUnion('kind', [
@@ -2198,6 +2198,8 @@ export const DesktopAutomationRendererRequestSchema = z.object({
   prepareRehearsalConfirmation: z.literal(true).optional(),
   rehearsalConfirmationId: z.uuid().optional(),
   mainRepairBudget: MainRepairBudgetSchema.optional(),
+  occurrenceKeyMediaProbe: z.literal(true).optional(),
+  verifiedVisibleHandMarkId: z.uuid().optional(),
 }).strict();
 
 // Read-only, same authenticated Project instance as the formal CLI feedback.

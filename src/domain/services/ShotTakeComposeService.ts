@@ -1,5 +1,6 @@
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
 export type { OccurrenceKeyReworkInput } from '../models/occurrenceKeyRework';
+import { verifyVisibleHandMark } from './ReviewMarkService';
 import { inspectGripSlip, inspectGripSlipVersions, resolveGripSlipVersions } from './GripSlipCheckService';
 import { frameTimeMs } from '../timeline/frame-grid';
 import { assertShotEditable } from '../models/shotFinal';
@@ -554,6 +555,12 @@ export function planOccurrenceKeyRework(frozen: Project, current: Project, raw: 
         Math.abs(peak.baseline.offset.dy - peak.candidate.offset.dy) > 1e-6 ||
         Math.abs(input.value - (key.value + peak.baseline.offset.dx - peak.candidate.offset.dx)) > 1e-6)
         return conflict('握点证据、最差帧或最小横移修正不匹配；需重新检查。');
+      if (grip.visibleHandMarkId && (!oldCheck.worstSlipFrame || ![frozen, current].every((project, index) =>
+        verifyVisibleHandMark(project, input.shotId, grip.visibleHandMarkId!, {
+          sequenceId: input.sequenceId, occurrenceId: input.occurrenceId, candidateTakeId: grip.candidateTakeId,
+          handLayerId: grip.handPoint.layerId, propLayerId: grip.propPoint.layerId, timeMs: input.keyTimeMs,
+          hand: (index === 0 ? oldCheck.worstSlipFrame! : peak).candidate.hand,
+        })))) return conflict('实际可见手框已失效或握点不在已核验的画格区域。');
       if (!asset.sha256 || asset.usage !== 'prop') return conflict('道具素材身份未登记。');
       let gripAssetBasis: string | undefined;
       for (const project of [frozen, current]) {

@@ -3489,7 +3489,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       return ok({ jobId, projectId: session.projectId, shotId: batch.scope.shotId, sequenceId: scope.sequenceId, occurrenceId: scope.occurrenceId,
         ...(scope.takeId && { takeId: scope.takeId }), candidateId, candidateVersion, revision: expectedRevision,
-        sourceTimeMs: captured.frame.shotTimeMs, subjectLayerId: eye.input.subjectLayerId, occluderLayerId: eye.input.occluderLayerId, ...sample });
+        sourceTimeMs: captured.frame.shotTimeMs, subjectLayerId: eye.input.subjectLayerId, occluderLayerId: eye.input.occluderLayerId,
+        ...(eye.input.regionKind && { regionKind: eye.input.regionKind }), ...sample });
     },
     async readRehearsalFrame(command: DesktopRehearsalFrameReadCommand,
       root: string): Promise<DesktopAutomationResult> {

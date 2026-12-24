@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { z } from 'zod';
 import type { RehearsalDraftSchema } from '../../../shared/desktop-automation-rehearsal-api';
 import type { DesktopAutomationRendererRequest } from '../../../shared/desktop-automation-api';
+import { verifyVisibleHandMark } from '../../../domain/services/ReviewMarkService';
 import { inspectGripSlip } from '../../../domain/services/GripSlipCheckService';
 import { frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorialClock, editorialView } from '../../../domain/selectors/editorialClock';
@@ -31,6 +32,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
   }) : [];
   const [gripMode, setGripMode] = useState(false);
   const [grip, setGrip] = useState({ baseline: '', hand: '', handX: '', handY: '', propX: '', propY: '', start: '', release: '' });
+  const [visibleHandMarkId, setVisibleHandMarkId] = useState('');
   const [gripProof, setGripProof] = useState<Input['gripProof']>();
   const updateGrip = (key: keyof typeof grip, value: string) => {
     setGrip(previous => ({ ...previous, [key]: value })); setGripProof(undefined);
@@ -146,17 +148,27 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
     {!scope ? <>
       <label>横移关键帧<select value={chosen ? selected : ''} disabled={pending} onChange={event => {
         const option = options.find(row => row.id === event.target.value);
-        setGripProof(undefined); setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
+        setGripProof(undefined); setVisibleHandMarkId(''); setSelected(event.target.value); setValue(option ? String(option.key.value) : '');
         setChosenRevision(snapshot.revision); setProtectionChoice('');
       }}><option value="">选择对象和关键帧</option>
         {options.map(option => <option key={option.id} value={option.id}>{option.layer.name} · {option.key.timeMs}ms</option>)}
       </select></label>
       {chosen && <><label><input type="checkbox" checked={gripMode} disabled={pending} onChange={event => {
         setGripMode(event.target.checked); setGripProof(undefined); setValue(String(chosen.key.value));
-      }} />持握滑动返工（可见整图手工点，不代表手指接触证明）</label>
+      }} />持握滑动返工（整图手工点，不代表手指接触证明）</label>
         {gripMode && <fieldset disabled={pending}>
           <label>基准演法<select value={grip.baseline} onChange={event => updateGrip('baseline', event.target.value)}>
             <option value="">请选择</option>{set?.takes.filter(row => row.id !== pinnedTake).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>
+          <label>实际手框证据<select value={visibleHandMarkId} onChange={event => {
+            setVisibleHandMarkId(event.target.value); setGripProof(undefined);
+          }}>
+            <option value="">仅几何手工点（非像素证据）</option>
+            {(snapshot.project.shots.find(row => row.id === span.shot.id)?.reviewMarks ?? []).filter(mark => {
+              const p = mark.visibleHand?.retainedPicture;
+              return p?.sequenceId === sequenceId && p.occurrenceId === occurrenceId && p.takeId === pinnedTake &&
+                p.sourceTimeMs === chosen.key.timeMs && p.occluderLayerId === chosen.layer.id;
+            }).map(mark => <option key={mark.id} value={mark.id}>{mark.target?.name ?? '手'} · 原片 F{mark.visibleHand!.retainedPicture.frame}</option>)}
           </select></label>
           <label>持握手图层<select value={grip.hand} onChange={event => updateGrip('hand', event.target.value)}>
             <option value="">请选择</option>{span.shot.layers.filter(row => row.id !== chosen.layer.id && row.source.kind === 'asset').map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
@@ -165,7 +177,7 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
             <label key={key}>{label}<input type="number" value={grip[key]} onChange={event => updateGrip(key, event.target.value)} /></label>)}
           <button type="button" onClick={() => void run(async () => {
             if (!pinnedTake || !grip.baseline || !grip.hand || Object.values(grip).some(value => !value.trim()))
-              throw Error('需要不同基准演法和明确的可见手、道具握点及松手区间。');
+              throw Error('需要不同基准演法、明确手与道具握点及松手区间。');
             const args = { baselineTakeId: grip.baseline, candidateTakeId: pinnedTake,
               handPoint: { layerId: grip.hand, partId: grip.hand + ':whole-image', x: Number(grip.handX), y: Number(grip.handY) },
               propPoint: { layerId: chosen.layer.id, partId: chosen.layer.id + ':whole-image', x: Number(grip.propX), y: Number(grip.propY) },
@@ -176,10 +188,14 @@ function ScopedOccurrenceKeyRework({ snapshot, sequenceId, occurrenceId }: Props
               chosen.startMs < frameTimeMs(args.gripStartFrame, snapshot.project.fps) ||
               chosen.endMs > frameTimeMs(args.releaseFrame, snapshot.project.fps))
               throw Error('需要最差帧对应原键、完整可核对的持握区间，且相邻插值不得越过松手。');
+            if (visibleHandMarkId && !verifyVisibleHandMark(snapshot.project, span.shot.id, visibleHandMarkId, {
+              sequenceId, occurrenceId, candidateTakeId: pinnedTake, handLayerId: grip.hand, propLayerId: chosen.layer.id,
+              timeMs: chosen.key.timeMs, hand: peak.candidate.hand,
+            })) throw Error('握点不在此出场已核验的可见手框内，请重新标注。');
             setValue(String(chosen.key.value + peak.baseline.offset.dx - peak.candidate.offset.dx));
-            setGripProof({ ...args, manualVisibleMark: true, checkDigest: report.checkDigest });
-            setMessage('最差帧 F' + peak.frame + ' · 偏差 ' + peak.addedSlipPx.toFixed(2) + 'px；仅几何手工点。');
-          })}>确认可见手工点并检查最差帧</button>
+            setGripProof({ ...args, manualVisibleMark: true, checkDigest: report.checkDigest, ...(visibleHandMarkId && { visibleHandMarkId }) });
+            setMessage('最差帧 F' + peak.frame + ' · 偏差 ' + peak.addedSlipPx.toFixed(2) + (visibleHandMarkId ? 'px；已核对实际留档内可见手框，非接触证明。' : 'px；仅几何手工点。'));
+          })}>确认手工点并检查最差帧</button>
         </fieldset>}
         <label>横移新值<input type="number" value={value} disabled={pending || gripMode} onChange={event => setValue(event.target.value)} /></label>
         <span>仅授权此出场 · {chosen.startMs}–{chosen.endMs - 1}ms（含相邻插值）</span>

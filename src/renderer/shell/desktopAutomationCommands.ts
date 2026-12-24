@@ -610,6 +610,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
     }
     if (command.name === 'rehearsal') return executeDesktopRehearsal(command, {
       current,
+      occurrenceKeyMediaProbe: request.occurrenceKeyMediaProbe, verifiedVisibleHandMarkId: request.verifiedVisibleHandMarkId,
       readPreviewGeneration,
       verifiedSoundAssetId: typeof verifiedIntentMedia === 'string' ? verifiedIntentMedia : undefined,
       readLive: () => {
@@ -2061,13 +2062,16 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, shotId, markId: mark.id, mark });
     }
     if (command.name === 'review.mark.occlusion-note' || command.name === 'review.mark.occlusion-note.verified') {
-      if (command.name === 'review.mark.occlusion-note' && command.observation) return fail('INVALID_REQUEST', '真实留档须经 Main 核验。');
+      if (command.name === 'review.mark.occlusion-note' && (command.observation || command.purpose)) return fail('INVALID_REQUEST', '真实留档须经 Main 核验。');
       const { shotId, markId } = command;
-      const next = editorProjectStore.editProject(project => editReviewMarks(project, shotId, { action: 'recognize-occlusion', id: markId,
-        ...(command.name === 'review.mark.occlusion-note.verified' && { retainedPicture: command.retainedPicture }) }), '记录有意遮挡');
+      const next = editorProjectStore.editProject(project => editReviewMarks(project, shotId, command.name === 'review.mark.occlusion-note.verified' && command.purpose === 'visible-hand'
+          ? { action: 'record-visible-hand', id: markId, retainedPicture: command.retainedPicture }
+          : { action: 'recognize-occlusion', id: markId,
+            ...(command.name === 'review.mark.occlusion-note.verified' && { retainedPicture: command.retainedPicture }) }),
+        command.purpose === 'visible-hand' ? '记录可见手框与真实留档' : '记录有意遮挡');
       const shot = next.shots.find(row => row.id === shotId);
       const mark = shot?.reviewMarks?.find(row => row.id === markId);
-      if (!shot || !mark || !mark.intentionalOcclusion?.length) return fail('NOT_FOUND', '找不到批注。');
+      if (!shot || !mark || (command.purpose === 'visible-hand' ? !mark.visibleHand : !mark.intentionalOcclusion?.length)) return fail('NOT_FOUND', '找不到批注。');
       return outcome(current.revision, { command: command.name, shotId, markId, mark, occlusionIntentStatus: intentionalOcclusionStatus(next, shot, mark) });
     }
     if (command.name === 'review.rework.plan' || command.name === 'review.rework.apply') {

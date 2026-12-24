@@ -1,3 +1,5 @@
+import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
+import { resolveGripSlipVersions } from '../../domain/services/GripSlipCheckService';
 import { OcclusionPictureReferenceSchema } from '../../domain/models/reviewMark';
 import { applyMuseCausalShorten, museCausalCutPicturePins, withdrawMuseCausalShorten } from '../../domain/scene/museCausalCut';
 import { planMuseCausalBinding } from '../../domain/scene/museCausalBinding';
@@ -4700,13 +4702,28 @@ export async function startDesktopAutomation(options: {
         });
         return;
       }
-      if (command.name === 'rehearsal' && command.action.kind === 'occurrence-key-review') {
+      if (command.name === 'rehearsal' && (command.action.kind === 'occurrence-key-review' ||
+          command.action.kind === 'occurrence-key-accept' ||
+          command.action.kind === 'occurrence-key-start' && command.action.input.gripProof?.visibleHandMarkId)) {
         const action = command.action;
-        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
+        if (!readyWindow || command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
         readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
           if (!scope.ok) { reply(scope); return; }
           if (socket.destroyed) return;
-          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
+          const archive = action.kind === 'occurrence-key-accept' ? async (result: DesktopAutomationResult): Promise<DesktopAutomationResult> => {
+            if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
+            const { retainedDraft, ...data } = result.data;
+            const draft = RehearsalDraftSchema.safeParse(retainedDraft);
+            if (!draft.success || draft.data.id !== action.setId || draft.data.projectId !== command.session.projectId ||
+                draft.data.source.candidateId !== action.setId || draft.data.occurrenceKeyArchive?.decision !== 'accepted' ||
+                draft.data.occurrenceKeyArchive.takeId !== action.candidateTakeId || data.takeId !== action.candidateTakeId)
+              return { ok: true, data: { ...data, archiveStatus: 'unavailable' } };
+            try {
+              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
+              return { ok: true, data: { ...data, archiveStatus: saved === 'collision' ? 'unavailable' : 'retained',
+                ...(saved !== 'collision' && { draftId: draft.data.id }) } };
+            } catch { return { ok: true, data: { ...data, archiveStatus: 'unavailable' } }; }
+          } : action.kind === 'occurrence-key-review' ? async (result: DesktopAutomationResult): Promise<DesktopAutomationResult> => {
             if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
             let draftId: string | undefined;
             const { explicitArchiveId, ...data } = result.data;
@@ -4722,30 +4739,66 @@ export async function startDesktopAutomation(options: {
             }
             return { ok: true, data: { ...data, archiveStatus: draftId ? 'retained' : 'unavailable',
               ...(draftId && { draftId }) } };
-          });
-        });
-        return;
-      }
-      if (command.name === 'rehearsal' && command.action.kind === 'occurrence-key-accept') {
-        const action = command.action;
-        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session first.')); return; }
-        readObservationScope(readyWindow, command.session, action.expectedRevision, scope => {
-          if (!scope.ok) { reply(scope); return; }
-          if (socket.destroyed) return;
-          dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, async result => {
-            if (!result.ok || result.data.status !== 'occurrence-key-accepted') return result;
-            const { retainedDraft, ...data } = result.data;
-            const draft = RehearsalDraftSchema.safeParse(retainedDraft);
-            if (!draft.success || draft.data.id !== action.setId || draft.data.projectId !== command.session.projectId ||
-                draft.data.source.candidateId !== action.setId || draft.data.occurrenceKeyArchive?.decision !== 'accepted' ||
-                draft.data.occurrenceKeyArchive.takeId !== action.candidateTakeId || data.takeId !== action.candidateTakeId)
-              return { ok: true, data: { ...data, archiveStatus: 'unavailable' } };
-            try {
-              const saved = await rehearsalDrafts.retain(command.session.projectId, scope.root, draft.data);
-              return { ok: true, data: { ...data, archiveStatus: saved === 'collision' ? 'unavailable' : 'retained',
-                ...(saved !== 'collision' && { draftId: draft.data.id }) } };
-            } catch { return { ok: true, data: { ...data, archiveStatus: 'unavailable' } }; }
-          });
+          } : undefined;
+          const send = (verifiedVisibleHandMarkId?: string) => {
+            if (socket.destroyed) return;
+            dispatch(readyWindow, command, DESKTOP_AUTOMATION_TIMEOUT_MS, archive,
+              undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+              verifiedVisibleHandMarkId ? { verifiedVisibleHandMarkId } : undefined);
+          };
+          const verify = async (input?: OccurrenceKeyReworkInput) => {
+            const grip = input?.gripProof;
+            if (!input || !grip?.visibleHandMarkId) { send(); return; }
+            const live = () => {
+              const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+              return snapshot?.project.id === command.session.projectId && snapshot.openInstanceId === command.session.instanceId &&
+                snapshot.revision === action.expectedRevision ? snapshot.project : undefined;
+            };
+            const project = live(), source = project?.shots.find(row => row.id === input.shotId);
+            if (!project || !source) { reply(failure('STALE_SESSION', '当前工程已变化。')); return; }
+            const versions = resolveGripSlipVersions(project, source, grip);
+            const expected = new Map<string, string>();
+            for (const shot of [versions.baseline.shot, versions.candidate.shot]) for (const layerId of [grip.handPoint.layerId, grip.propPoint.layerId]) {
+              const layer = shot.layers.find(row => row.id === layerId);
+              const assetId = layer?.source.kind === 'asset' ? layer.source.assetId : undefined;
+              const asset = project.assets.find(row => row.id === assetId);
+              if (asset?.kind !== 'image' || !asset.sha256) { reply(failure('REVISION_CONFLICT', '手或道具实际素材不可核验。')); return; }
+              expected.set(asset.id, asset.sha256);
+            }
+            const pin = await pinProjectMediaForCommit(scope.root, project, new Set(expected.keys()));
+            if (socket.destroyed) return;
+            if (!pin || !gridMediaReady(pin.pin) || pin.pin.rows.length !== expected.size ||
+                pin.pin.rows.some(row => row.sha256 !== expected.get(row.assetId)) ||
+                !isDeepStrictEqual(live(), project) || !pin.stillCurrent()) {
+              // Ask the existing owner to invalidate any viewed candidate;
+              // there is no new proposal state or retry ledger in Main.
+              if (action.kind !== 'occurrence-key-start') send();
+              else reply(failure('REVISION_CONFLICT', '手或道具实际素材已变化、无法核验。'));
+              return;
+            }
+            // No further await or renderer round trip between pin and dispatch.
+            send(grip.visibleHandMarkId);
+          };
+          const handleError = (error: unknown) => {
+            if (!socket.destroyed) reply(failure('COMMAND_FAILED', error instanceof Error ? error.message : '手框素材核验失败。'));
+          };
+          if (action.kind === 'occurrence-key-start') void verify(action.input).catch(handleError);
+          else {
+            const requestId = randomUUID(), deadlineMs = Date.now() + DESKTOP_AUTOMATION_TIMEOUT_MS;
+            const timer = setTimeout(() => complete(requestId, failure('TIMEOUT', '无法读取原返工范围。')), DESKTOP_AUTOMATION_TIMEOUT_MS);
+            pending.set(requestId, { timer, deadlineMs, senderId: readyWindow.webContents.id, onComplete(result) {
+              if (!result.ok) { reply(result); return; }
+              if (result.data.status !== 'occurrence-key-media-scope') { reply(failure('COMMAND_FAILED', '无法核实原返工范围。')); return; }
+              if (result.data.input === undefined) { void verify().catch(handleError); return; }
+              const input = OccurrenceKeyReworkInputSchema.safeParse(result.data.input);
+              if (!input.success) { reply(failure('COMMAND_FAILED', '原返工范围不可核实。')); return; }
+              void verify(input.data).catch(handleError);
+            } });
+            try { readyWindow.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, { requestId, sessionId, deadlineMs,
+              appVersion: options.appVersion, command: { ...command, action: { kind: 'occurrence-key-review', setId: action.setId,
+                expectedRevision: action.expectedRevision } }, occurrenceKeyMediaProbe: true });
+            } catch { complete(requestId, failure('UNAVAILABLE', '编辑器已关闭。')); }
+          }
         });
         return;
       }
@@ -5147,7 +5200,7 @@ export async function startDesktopAutomation(options: {
         flaSequence?: DesktopFlaSequenceManifest, productionRecoveryRequestId?: string, directorReceipt?: DirectorReceipt,
         rehearsalDraft?: RehearsalDraft, rehearsalConfirmation?: true | string,
         bindLateDirector?: (requestId: string, senderId: number) => void,
-        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[], retainedScreening?: RetainedBatchScreening, activateScreening?: string): void {
+        cameraBorrowReference?: CameraBorrowReference, mainRepairBudget?: MainRepairBudget, releaseRepairScope?: () => void, retainedSequence?: RetainedRehearsalSequence, unavailableSequenceImages?: string[], retainedScreening?: RetainedBatchScreening, activateScreening?: string, occurrenceMedia?: { verifiedVisibleHandMarkId: string }): void {
         const requestId = randomUUID();
         const deadlineMs = Date.now() + timeoutMs;
         const prepareRehearsalConfirmation = rehearsalConfirmation === true;
@@ -5267,6 +5320,7 @@ export async function startDesktopAutomation(options: {
             ...(retainedScreening ? { retainedScreening } : {}),
             ...(activateScreening ? { activateScreening } : {}),
             ...(unavailableSequenceImages ? { unavailableSequenceImages } : {}),
+            ...occurrenceMedia,
           });
         } catch {
           complete(requestId, failure('UNAVAILABLE', 'The desktop editor window closed.'));

@@ -168,6 +168,8 @@ type Editor = {
   confirmationId?: string;
   voiceLevelVerified?: true;
   mainRepairBudget?: MainRepairBudget;
+  occurrenceKeyMediaProbe?: true;
+  verifiedVisibleHandMarkId?: string;
   edit: (project: Project, operation: Variant['operations'][number]) => Project;
   preview: (project: Project, shotId: string, retained?: RetainedRehearsalPreview, range?: 'shot' | 'project', startPausedAtMs?: number, verifyLiveSource?: true, soundAudition?: OccurrenceSoundAuditionPlan) => boolean;
   readPreviewGeneration?: () => number | undefined;
@@ -1077,6 +1079,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }), revision: editor.current.revision });
     }
     if (action.kind === 'occurrence-key-start') {
+      const requiredMark = action.input.gripProof?.visibleHandMarkId;
+      if (requiredMark && editor.verifiedVisibleHandMarkId !== requiredMark)
+        return { ok: false, code: 'REVISION_CONFLICT', message: '可见手框关联实际素材尚未重新核验。' };
       if (action.expectedRevision !== editor.current.revision || action.input.projectId !== session.projectId)
         return { ok: false, code: 'REVISION_CONFLICT', message: '请核对当前工程及授权范围。' };
       const plan = planOccurrenceKeyRework(editor.current.project, editor.current.project, action.input);
@@ -1093,6 +1098,12 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
     if (action.kind === 'occurrence-key-review' || action.kind === 'occurrence-key-accept') {
       const set = sets.get(action.setId), proposal = set?.occurrenceKey;
       if (!set || !proposal) return { ok: false, code: 'NOT_FOUND', message: '此出场返工授权已失效；请重新选定。' };
+      if (editor.occurrenceKeyMediaProbe) {
+        if (!proposal.accepted && action.expectedRevision !== editor.current.revision)
+          return { ok: false, code: 'REVISION_CONFLICT', message: '工程已修改，请重新核对当前版本。' };
+        return result({ status: 'occurrence-key-media-scope',
+          ...(proposal.input.gripProof?.visibleHandMarkId && !proposal.accepted && { input: proposal.input }) });
+      }
       if (proposal.accepted) {
         if (action.kind === 'occurrence-key-accept' && action.candidateTakeId !== proposal.accepted.takeId)
           return { ok: false, code: 'REVISION_CONFLICT', message: '已结算的候选编号不一致。' };
@@ -1105,6 +1116,13 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       }
       if (action.expectedRevision !== editor.current.revision)
         return { ok: false, code: 'REVISION_CONFLICT', message: '工程已修改，请重新核对当前版本。' };
+      const requiredMark = proposal.input.gripProof?.visibleHandMarkId;
+      if (requiredMark && editor.verifiedVisibleHandMarkId !== requiredMark) {
+        // Invalidated evidence must not leave an earlier viewed candidate
+        // eligible for acceptance without a fresh native review.
+        proposal.review = undefined;
+        return { ok: false, code: 'REVISION_CONFLICT', message: '可见手框关联实际素材尚未重新核验。' };
+      }
       if (action.kind === 'occurrence-key-review') {
         if (!proposal.review || proposal.review.source !== editor.current.project || proposal.review.revision !== editor.current.revision) {
           const plan = planOccurrenceKeyRework(set.base, editor.current.project, proposal.input);
