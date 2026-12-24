@@ -48,6 +48,8 @@ interface PendingRequest<TRequest, TResponse> {
   timeout: NodeJS.Timeout;
 }
 
+type RawBaseProof = { generation: string; width: number; height: number };
+
 type FormalLoadAck = Extract<ExportFormalLoaded, { acknowledged: true }>;
 type PendingFormalLoad = PendingRequest<HiddenExportLoadFormalRequest, ExportFormalLoaded> & {
   nextMediaLineage?: FormalMediaLineage;
@@ -85,7 +87,7 @@ export class HiddenWindowManager {
   private pendingFrame: PendingRequest<
     ExportRenderFrameRequest,
     ExportFrameReady
-  > & { retryVisualGeneration?: string } | null = null;
+  > & { offeredBase?: RawBaseProof; retryBase?: RawBaseProof } | null = null;
   private formalReuseScopes = 0;
   private formalReuseIdle: NodeJS.Timeout | null = null;
   private canRetainLoadedWindow = false;
@@ -444,18 +446,9 @@ export class HiddenWindowManager {
 
   async renderFrame(
     rawRequest: ExportRenderFrameRequest,
-    retryVisualGeneration?: string,
+    retryBase?: RawBaseProof,
   ): Promise<ExportFrameReady> {
     const request = ExportRenderFrameRequestSchema.parse(rawRequest);
-    const base = this.rawFrameBase;
-    const offerBase = this.dirtyRects && this.windowDrawMode === 'explicit-sync' && !this.directTargetOutput &&
-      request.rgbaAttemptId && base?.rgbaAttemptId === request.rgbaAttemptId &&
-      base.jobId === request.jobId && base.frameIndex < request.frameIndex;
-    if (offerBase) request.rgbaBaseFrameIndex = base.frameIndex;
-    else {
-      delete request.rgbaBaseFrameIndex;
-      this.rawFrameBase = undefined;
-    }
     const window = this.requireWindow();
     if (this.loadedJobId !== request.jobId) {
       throw new Error(`Hidden window has not loaded Job ${request.jobId}.`);
@@ -463,11 +456,21 @@ export class HiddenWindowManager {
     if (this.pendingLoad || this.pendingFormalLoad || this.pendingFrame) {
       throw new Error('Hidden window is busy with another export request.');
     }
+    const base = this.rawFrameBase;
+    const offerBase = !retryBase && this.dirtyRects && this.windowDrawMode === 'explicit-sync' && !this.directTargetOutput &&
+      request.rgbaAttemptId && base?.rgbaAttemptId === request.rgbaAttemptId &&
+      base.jobId === request.jobId && base.frameIndex < request.frameIndex;
+    if (offerBase) request.rgbaBaseFrameIndex = base.frameIndex;
+    else {
+      delete request.rgbaBaseFrameIndex;
+      this.rawFrameBase = undefined;
+    }
 
     const promise = new Promise<ExportFrameReady>((resolve, reject) => {
       this.pendingFrame = {
         request,
-        retryVisualGeneration,
+        retryBase,
+        ...(offerBase && { offeredBase: { generation: this.visualCacheGeneration, width: base.width, height: base.height } }),
         resolve,
         reject,
         timeout: setTimeout(() => {
@@ -549,7 +552,7 @@ export class HiddenWindowManager {
 
     clearTimeout(pending.timeout);
     this.pendingFrame = null;
-    if (pending.retryVisualGeneration !== undefined && pending.retryVisualGeneration !== this.visualCacheGeneration) {
+    if (pending.retryBase && pending.retryBase.generation !== this.visualCacheGeneration) {
       this.canRetainLoadedWindow = false;
       pending.reject(new Error('The visual environment changed during the full RGBA fallback.'));
       return;
@@ -561,26 +564,35 @@ export class HiddenWindowManager {
       pending.reject(new Error('Frame payload did not match the active export transport.'));
       return;
     }
+    if (pending.retryBase && !('rgbaPatch' in payload) && (!('rgbaBytes' in payload) || payload.width !== pending.retryBase.width ||
+        payload.height !== pending.retryBase.height)) {
+      this.rawFrameBase = undefined;
+      this.canRetainLoadedWindow = false;
+      pending.reject(new Error('Full RGBA fallback did not return a full frame matching the accepted base size.'));
+      return;
+    }
     if ('rgbaPatch' in payload) {
       const base = this.rawFrameBase;
-      if (!base || payload.rgbaBaseFrameIndex !== pending.request.rgbaBaseFrameIndex || payload.rgbaBaseFrameIndex !== base.frameIndex ||
+      if (!base || !pending.offeredBase || pending.offeredBase.generation !== this.visualCacheGeneration || payload.rgbaBaseFrameIndex !== pending.request.rgbaBaseFrameIndex || payload.rgbaBaseFrameIndex !== base.frameIndex ||
           payload.jobId !== base.jobId || payload.rgbaAttemptId !== base.rgbaAttemptId ||
-          payload.width !== base.width || payload.height !== base.height) {
+          payload.width !== base.width || payload.height !== base.height ||
+          payload.width !== pending.offeredBase.width || payload.height !== pending.offeredBase.height) {
         this.rawFrameBase = undefined;
         this.canRetainLoadedWindow = false;
-        // Retry precisely this slot once with no offered base. A missing base
-        // can mean visual environment invalidation, so do not reuse that
-        // renderer's capture in that case. Never accept the rejected pixels.
-        if (!base || pending.request.rgbaBaseFrameIndex === undefined) {
+        // Retry precisely this slot once with no offered base. The original
+        // request retains only the base's size/generation, not its pixels.
+        // A missing base in the same generation can be refetched; a visual
+        // environment change invalidates that renderer's capture instead.
+        const proof = pending.offeredBase;
+        if (!proof || proof.generation !== this.visualCacheGeneration || pending.request.rgbaBaseFrameIndex === undefined) {
           pending.reject(new Error('Hidden RGBA patch does not match the accepted base frame.'));
           return;
         }
         const retry = { ...pending.request };
         delete retry.rgbaBaseFrameIndex;
         const discardedBytes = payload.rgbaPatch?.bytes.byteLength ?? 0;
-        const retryVisualGeneration = this.visualCacheGeneration;
-        void this.renderFrame(retry, retryVisualGeneration).then(frame => {
-          if (retryVisualGeneration !== this.visualCacheGeneration)
+        void this.renderFrame(retry, proof).then(frame => {
+          if (proof.generation !== this.visualCacheGeneration)
             throw Error('The visual environment changed during the full RGBA fallback.');
           if (!('rgbaBytes' in frame)) throw Error('Full RGBA fallback did not return a full frame.');
           const raster = frame.rasterCapture;
@@ -606,6 +618,12 @@ export class HiddenWindowManager {
         ...(identity.rasterCapture && { rasterCapture: identity.rasterCapture }) };
       this.rawFrameBase = complete;
       pending.resolve(complete);
+      return;
+    }
+    if (pending.offeredBase && pending.offeredBase.generation !== this.visualCacheGeneration) {
+      this.rawFrameBase = undefined;
+      this.canRetainLoadedWindow = false;
+      pending.reject(new Error('The visual environment changed after the RGBA base offer.'));
       return;
     }
     this.rawFrameBase = this.dirtyRects && !this.directTargetOutput && this.windowDrawMode === 'explicit-sync' &&
