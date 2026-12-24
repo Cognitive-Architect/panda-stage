@@ -23,15 +23,15 @@ import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { equivalentDeliveryAudioFrames, equivalentDeliveryRanges, hasSimpleDeliverySound, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
+import { equivalentDeliveryAudioFrames, equivalentDeliveryRanges, simpleDeliverySoundFrames, freezeDeliveryProvenance, locateDeclaredDeliveryRanges, locateDeclaredDeliveryReview, locateDeliveryProvenance } from '../../src/main/services/delivery-provenance';
 import { buildProject } from '../unit/domain/testProject';
 import { DeliveryProvenanceResultSchema, type DeliveryProvenanceAction } from '../../src/shared/delivery-provenance';
 import { QueueReceiptSchema } from '../../src/shared/export-queue';
 import { RehearsalDraftSchema } from '../../src/shared/desktop-automation-rehearsal-api';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 
-function pcmWav() {
-  const wav = Buffer.alloc(44 + 16000 * 2 * 3);
+function pcmWav(seconds = 3) {
+  const wav = Buffer.alloc(44 + 16000 * 2 * seconds);
   wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
   wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
   wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32);
@@ -441,7 +441,8 @@ it('records 65 distinct occurrences in bounded additions without losing earlier 
   } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
 }, 20_000);
 
-it('inherits only decoded equal half-open review intervals after a one-frame MP4 change', async () => {
+it.each([2, 5])('inherits only decoded equal half-open review intervals after a one-frame MP4 change (%ss)', async seconds => {
+  const durationMs = seconds * 1000, shotMs = durationMs / 2, shotFrames = shotMs * 24 / 1000;
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-delivery-local-review-'));
   const root = path.join(folder, 'source.pandastage');
   const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
@@ -458,9 +459,9 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
       const before = process.memoryUsage();
       const outputPath = candidate.outputIntent.targetPath;
       await assertOutputTargetUnchanged();
-      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=2',
+      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=24:d=' + seconds,
         '-i', outputPath.endsWith('changed-audio.mp4') ? otherAudio : outputPath.endsWith('short-audio.mp4') ? shortAudio : audioMaster, ...(outputPath.endsWith('new.mp4') ? ['-vf', "drawbox=x=0:y=0:w=16:h=16:color=white:t=fill:enable='eq(n,10)'"] : []),
-        '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-t', '2', outputPath]);
+        '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-t', String(seconds), outputPath]);
       const probe = await adapter.probeVideo(outputPath);
       if (probe.frameCount === null) throw Error('Fixture did not produce a probeable frame count');
       const elapsedMs = performance.now() - started;
@@ -484,27 +485,31 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
   const queue = new ExportQueue(store, { ...exporter(), startFormalExport: start }, undefined, undefined, undefined, undefined, undefined,
     adapter.readDeliveryReviewMedia.bind(adapter));
   try {
-    const diagnostic = pcmWav();
-    for (let i = 44; i < diagnostic.length; i += 2) diagnostic.writeInt16LE((i * 271 % 2048) - 1024, i);
+    const diagnostic = pcmWav(seconds + 1);
+    for (let i = 44; i < (seconds === 2 ? diagnostic.length : 44 + durationMs * 32); i += 2) {
+      const ms = (i - 44) / 32;
+      if (seconds === 2 || ms < 500 || ms >= durationMs - 500) diagnostic.writeInt16LE((i * 271 % 2048) - 1024, i);
+    }
     await writeFile(wav, diagnostic);
     // Reuse identical encoded audio in the two picture variants; this tests
     // decoded sample equality, not AAC encoder scheduling reproducibility.
     for (const [file, filters] of [[audioMaster, []], [otherAudio, ['-af', 'volume=0.5']]] as const) {
-      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, ...filters, '-c:a', 'aac', '-t', '2', file]);
+      await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, ...filters, '-c:a', 'aac', '-t', String(seconds), file]);
     }
     await promisify(execFile)(ffmpegPath, ['-v', 'error', '-i', wav, '-c:a', 'aac', '-t', '1', shortAudio]);
     const service = new ProjectService();
     const created = await service.create(root, { name: '局部复查' });
-    const seed = new ShotService().create(created.project, { name: '重复镜头', durationMs: 1000 });
+    const seed = new ShotService().create(created.project, { name: '重复镜头', durationMs: shotMs });
     const shot = seed.shots.at(-1)!, sequenceId = randomUUID(), first = randomUUID(), repeat = randomUUID();
     const assetId = randomUUID(), clipId = randomUUID(), relativePath = 'assets/review.wav';
     await mkdir(path.dirname(path.join(root, relativePath)), { recursive: true });
     await writeFile(path.join(root, relativePath), diagnostic);
-    const project = ProjectSchema.parse({ ...seed, shots: [shot], assets: [{ id: assetId, kind: 'audio', name: '验收录音', relativePath, mimeType: 'audio/wav', durationMs: 3000,
+    const project = ProjectSchema.parse({ ...seed, shots: [shot], assets: [{ id: assetId, kind: 'audio', name: '验收录音', relativePath, mimeType: 'audio/wav', durationMs: (seconds + 1) * 1000,
       sha256: createHash('sha256').update(diagnostic).digest('hex') }], activeEditorialSequenceId: sequenceId,
-      editorialSequences: [{ id: sequenceId, name: '两次出镜', audioMix: { clips: [{ id: clipId, assetId, name: '验收录音', bus: 'effects', startMs: 0, endMs: 2000, offsetMs: 0, gain: 1 }] }, occurrences: [
-        { id: first, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
-        { id: repeat, shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 },
+      editorialSequences: [{ id: sequenceId, name: '两次出镜', audioMix: { clips: [{ id: clipId, assetId, name: '验收录音', bus: 'effects', startMs: 0, endMs: seconds === 2 ? durationMs : 500, offsetMs: 0, gain: 1 },
+        ...(seconds === 5 ? [{ id: randomUUID(), assetId, name: '第二次撞击', bus: 'effects' as const, startMs: durationMs - 500, endMs: durationMs, offsetMs: durationMs - 500, gain: 1 }] : [])] }, occurrences: [
+        { id: first, shotId: shot.id, sourceInMs: 0, sourceOutMs: shotMs },
+        { id: repeat, shotId: shot.id, sourceInMs: 0, sourceOutMs: shotMs },
       ] }] });
     const saved = await service.save(root, project, 1);
     await queue.open();
@@ -513,7 +518,7 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
       if (jobId === newId) edited = await service.save(root, ProjectSchema.parse({ ...saved.project, shots: [{ ...saved.project.shots[0]!,
         camera: { mode: 'manual', keys: [{ timeMs: 417, centerX: 300, centerY: 300, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }] } }] }), 2);
       if (jobId === audioId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips!.map(clip => ({ ...clip, gain: 0.5 })) } })) }), 3);
-      if (jobId === shortId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips!.map(clip => ({ ...clip, gain: 1, endMs: 1000 })) } })) }), 4);
+      if (jobId === shortId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: { clips: row.audioMix!.clips!.filter(clip => clip.startMs < 1000).map(clip => ({ ...clip, gain: 1, endMs: Math.min(clip.endMs, 1000) })) } })) }), 4);
       if (jobId === unknownId) edited = await service.save(root, ProjectSchema.parse({ ...edited.project, editorialSequences: edited.project.editorialSequences!.map(row => ({ ...row, audioMix: undefined })) }), 5);
       const version = jobId === oldId ? saved : edited;
       const revision = jobId === oldId ? 1 : jobId === newId ? 2 : jobId === audioId ? 3 : jobId === shortId ? 4 : 5;
@@ -532,7 +537,7 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
     expect(newProof.sound).toBe(oldProof.sound);
     expect(newProof.frames.flatMap((hash, frame) => hash === oldProof.frames[frame] ? [] : [frame])).toEqual([10]);
     const declarations = [first, repeat].map((occurrenceId, i) => ({
-      occurrenceId, startFrame: i * 24, endFrame: (i + 1) * 24, note: '人工声明', disposition: 'unresolved' as const,
+      occurrenceId, startFrame: i * shotFrames, endFrame: (i + 1) * shotFrames, note: '人工声明', disposition: 'unresolved' as const,
       pictureViewed: true, soundListened: true, subtitlesChecked: true, cutsChecked: true,
     }));
     await queue.provenance({ kind: 'provenance', jobId: oldId, timeMs: 0, reviewRangePatch: { kind: 'append', declarations }, expectedReviewRangeVersion: 0 });
@@ -542,12 +547,29 @@ it('inherits only decoded equal half-open review intervals after a one-frame MP4
       reviewRangeCoverage: { wholeFilm: 'not-certified', recordVersion: 1,
         occurrences: [{ occurrenceId: first, unchecked: { picture: [{ startFrame: 9, endFrame: 12 }], subtitles: [{ startFrame: 9, endFrame: 12 }], cuts: [{ startFrame: 9, endFrame: 12 }], sound: [] } },
           { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], cuts: [], sound: [] } }] } });
-    for (const jobId of [audioId, shortId, unknownId]) {
+    if (seconds === 5) {
+      const changed = await queue.provenance({ kind: 'provenance', jobId: audioId, timeMs: 0, inheritReviewFromJobId: oldId, expectedReviewRangeVersion: 0 });
+      expect(changed.status).toBe('frozen');
+      if (changed.status !== 'frozen') throw Error('missing frozen delivery');
+      expect(changed.reviewInheritance?.status).toBe('partial-inherited');
+      const coverage = changed.reviewRangeCoverage!.occurrences;
+      // Both real impulses changed in amplitude; the verified quiet middle
+      // must retain listening/cut declarations rather than invalidate all.
+      for (const [row, edge, quiet] of [[coverage[0]!, 2, 36], [coverage[1]!, 118, 84]] as const) {
+        expect(row.unchecked.picture).toEqual([]);
+        for (const channel of ['sound', 'cuts'] as const) {
+          const gaps = row.unchecked[channel];
+          expect(gaps.some(range => range.startFrame <= edge && edge < range.endFrame)).toBe(true);
+          expect(gaps.some(range => range.startFrame <= quiet && quiet < range.endFrame)).toBe(false);
+        }
+      }
+    }
+    for (const jobId of [...(seconds === 2 ? [audioId] : []), shortId, unknownId]) {
       expect(await queue.provenance({ kind: 'provenance', jobId, timeMs: 0, inheritReviewFromJobId: oldId,
         expectedReviewRangeVersion: 0 }), jobId).toMatchObject({ reviewInheritance: { status: 'partial-inherited' },
         reviewRangeCoverage: { wholeFilm: 'not-certified', recordVersion: 1, occurrences: [
-          { occurrenceId: first, unchecked: { picture: [], subtitles: [], sound: [{ startFrame: 0, endFrame: 24 }], cuts: [{ startFrame: 0, endFrame: 24 }] } },
-          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], sound: [{ startFrame: 24, endFrame: 48 }], cuts: [{ startFrame: 24, endFrame: 48 }] } },
+          { occurrenceId: first, unchecked: { picture: [], subtitles: [], sound: [{ startFrame: 0, endFrame: shotFrames }], cuts: [{ startFrame: 0, endFrame: shotFrames }] } },
+          { occurrenceId: repeat, unchecked: { picture: [], subtitles: [], sound: [{ startFrame: shotFrames, endFrame: shotFrames * 2 }], cuts: [{ startFrame: shotFrames, endFrame: shotFrames * 2 }] } },
         ] } });
     }
   } finally { queue.close(); await rm(folder, { recursive: true, force: true }); }
@@ -573,10 +595,20 @@ it('retains only fully equal PCM packets covering a frame and its neighbors', ()
   expect(equivalentDeliveryAudioFrames(before, { ...after, packets: after.packets.slice(0, 7) }, 24, 8).slice(-2)).toEqual([false, false]);
 });
 
-it('refuses incomplete or complex authored audio mappings rather than extrapolating decoded sound', () => {
-  const clip = { startMs: 0, endMs: 2000, rate: 1, reverse: false, offsetMs: 0, origin: { kind: 'sequence' } };
-  const archive = { audioEvidence: 'stream-present', startMs: 0, endMs: 2000, sound: [clip] } as unknown as import('../../src/shared/delivery-provenance').DeliveryProvenanceArchive;
-  expect(hasSimpleDeliverySound(archive)).toBe(true);
-  for (const sound of [[], [clip, clip], [{ ...clip, rate: 2 }], [{ ...clip, origin: { kind: 'unknown' } }], [{ ...clip, gainEnvelope: [{ timeMs: 0, gain: 1 }] }], [{ ...clip, endMs: 1000 }]])
-    expect(hasSimpleDeliverySound({ ...archive, sound: sound as typeof archive.sound })).toBe(false);
+it('keeps authored quiet and ordinary sources while excluding only unproven audio windows and neighbors', () => {
+  const clip = { startMs: 0, endMs: 500, rate: 1, reverse: false, offsetMs: 0, origin: { kind: 'sequence' } };
+  const tail = { ...clip, startMs: 4500, endMs: 5000 };
+  const archive = { audioEvidence: 'stream-present', startMs: 0, endMs: 5000, fps: 24, sound: [clip, tail] } as unknown as import('../../src/shared/delivery-provenance').DeliveryProvenanceArchive;
+  expect(simpleDeliverySoundFrames(archive, 120)).toEqual(Array(120).fill(true));
+  for (const sound of [[], [{ ...clip, startMs: -1 }], [{ ...tail, endMs: 5001 }]])
+    expect(simpleDeliverySoundFrames({ ...archive, sound: sound as typeof archive.sound }, 120)).toEqual(Array(120).fill(false));
+  for (const bad of [
+    { ...clip, rate: 2 }, { ...clip, reverse: true }, { ...clip, origin: { kind: 'unknown' } },
+    { ...clip, gainEnvelope: [{ timeMs: 0, gain: 1 }] }, { ...clip, sourceEndMs: 10 },
+  ]) {
+    expect(simpleDeliverySoundFrames({ ...archive, sound: [bad, tail] as typeof archive.sound }, 120))
+      .toEqual([...Array(13).fill(false), ...Array(107).fill(true)]);
+  }
+  expect(simpleDeliverySoundFrames({ ...archive, sound: [clip, clip, tail] as typeof archive.sound }, 120))
+    .toEqual([...Array(13).fill(false), ...Array(107).fill(true)]);
 });

@@ -282,19 +282,36 @@ export function equivalentDecodedDeliveryScope(a: DeliveryProvenanceArchive, b: 
   return JSON.stringify(grid(a)) === JSON.stringify(grid(b));
 }
 
-/** A decoded stream is attributable only for an ordinary, unambiguous source
- * map covering the entire frozen interval. Unknown origins, overlaps, omitted
- * intervals and complex transforms cannot certify a listening declaration. */
-export function hasSimpleDeliverySound(archive: DeliveryProvenanceArchive): boolean {
-  if (archive.audioEvidence !== 'stream-present' || !archive.sound.length) return false;
-  let cursor = archive.startMs;
+/** Known authored coverage for local PCM comparisons. A gap between frozen
+ * sources is an authored quiet interval, not a missing packet. Actual packet
+ * equality and a continuous verified clock are still required separately.
+ * Unknown, mixed or complex sources invalidate only their affected windows. */
+export function simpleDeliverySoundFrames(archive: DeliveryProvenanceArchive, frames: number): boolean[] {
+  const { startMs, endMs, fps } = archive;
+  if (archive.audioEvidence !== 'stream-present' || !archive.sound.length ||
+      archive.sound.some(row => row.startMs < startMs || row.endMs <= row.startMs || row.endMs > endMs))
+    return Array<boolean>(frames).fill(false);
+  // Range-add invalid source spans, then rasterize the half-open output clock
+  // including the same immediate neighbors as the PCM proof.
+  const invalid = new Int32Array(frames + 1);
+  const mark = (start: number, end: number) => {
+    const from = Math.max(0, Math.floor((start - startMs) * fps / 1000) - 1);
+    const to = Math.min(frames, Math.ceil((end - startMs) * fps / 1000) + 1);
+    if (from < to) { invalid[from] = invalid[from]! + 1; invalid[to] = invalid[to]! - 1; }
+  };
+  let latestEnd = startMs;
   for (const row of [...archive.sound].sort((a, b) => a.startMs - b.startMs)) {
     if (row.origin.kind === 'unknown' || row.rate !== 1 || row.reverse || row.gainEnvelope?.length ||
-        row.startMs !== cursor || row.endMs <= cursor || row.endMs > archive.endMs ||
-        (row.sourceEndMs !== undefined && row.offsetMs + row.endMs - row.startMs > row.sourceEndMs)) return false;
-    cursor = row.endMs;
+        (row.sourceEndMs !== undefined && row.offsetMs + row.endMs - row.startMs > row.sourceEndMs))
+      mark(row.startMs, row.endMs);
+    if (row.startMs < latestEnd) mark(row.startMs, Math.min(latestEnd, row.endMs));
+    latestEnd = Math.max(latestEnd, row.endMs);
   }
-  return cursor === archive.endMs;
+  let active = 0;
+  return Array.from({ length: frames }, (_, frame) => {
+    active += invalid[frame]!;
+    return active === 0;
+  });
 }
 
 type PcmProof = { sampleRate: number; packets: readonly { pts: number; count: number; hash: string }[] };
