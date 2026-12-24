@@ -1,0 +1,63 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { startVisualReuse } from '../../src/main/services/visual-reuse-startup';
+
+afterEach(() => vi.unstubAllEnvs());
+
+async function fixture(packaged = false) {
+  const root = await mkdtemp(path.join(tmpdir(), 'visual-start-'));
+  const page = path.join(root, 'hidden.html');
+  await writeFile(page, '<script src="./assets/hidden-abcdef12.js"></script>');
+  const window = { visualCacheIdentity: 'canvas:png:0' };
+  const gpu = vi.fn(async () => ({ gpuDevice: [{ active: true }], auxAttributes: { glRenderer: 'ANGLE' } }));
+  const app = {
+    isPackaged: packaged, getPath: () => root, getGPUInfo: gpu, getGPUFeatureStatus: () => ({ rasterization: 'enabled' }),
+    commandLine: { hasSwitch: () => false, getSwitchValue: () => '' }, getLocale: () => 'zh-CN',
+  };
+  return { root, window, gpu, start: () => startVisualReuse(app, window, page) };
+}
+
+it('verifies static source previews without opening persistent export storage', async ({ onTestFinished }) => {
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  const f = await fixture();
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  const reuse = f.start();
+  expect(reuse.visualIntermediate).toBeUndefined();
+  expect(reuse.readVisualEpoch()).toBeUndefined();
+  await reuse.ready;
+  const epoch = reuse.readVisualEpoch();
+  expect(epoch).toBeTruthy();
+  expect(reuse.readVisualEpoch()).toBe(epoch);
+  f.window.visualCacheIdentity += ':changed';
+  expect(reuse.readVisualEpoch()).not.toBe(epoch);
+  reuse.invalidate();
+  expect(reuse.readVisualEpoch()).toBeUndefined();
+});
+
+it('keeps hot reload, unknown GPUs and late probes after GPU loss out of reuse', async ({ onTestFinished }) => {
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+  onTestFinished(() => { log.mockRestore(); });
+  const f = await fixture(true);
+  onTestFinished(() => rm(f.root, { recursive: true, force: true }));
+  vi.stubEnv('VITE_DEV_SERVER_URL', 'http://localhost:5173');
+  const hot = f.start();
+  await hot.ready;
+  expect(hot.visualIntermediate).toBeUndefined();
+  expect(hot.readVisualEpoch()).toBeUndefined();
+  expect(log).toHaveBeenLastCalledWith('[preview-reuse]', 'packaged', 'dev-server');
+  expect(f.gpu).not.toHaveBeenCalled();
+  vi.stubEnv('VITE_DEV_SERVER_URL', '');
+  f.gpu.mockRejectedValueOnce(Error('unavailable'));
+  const unknown = f.start();
+  await unknown.ready;
+  expect(unknown.readVisualEpoch()).toBeUndefined();
+  expect(log).toHaveBeenLastCalledWith('[preview-reuse]', 'packaged', 'renderer-probe-failed');
+  const lost = f.start();
+  lost.invalidate();
+  await lost.ready;
+  expect(lost.readVisualEpoch()).toBeUndefined();
+  expect(log).toHaveBeenLastCalledWith('[preview-reuse]', 'packaged', 'gpu-lost');
+  expect(lost.visualIntermediate?.active).toBe(false);
+});
