@@ -337,3 +337,22 @@ Native bitmap tracing uses [ImageTracerJS](https://github.com/jankovicsandras/im
 on local RGBA pixels. The fitted contours are mapped into Panda Stage's existing
 native Graphic model; the imported source image is not modified. Pinned
 `imagetracerjs@1.2.6`; [packaged Unlicense notice](../resources/licenses/IMAGETRACERJS-UNLICENSE.txt).
+
+## Optional local dialogue recognition (release staging only)
+
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and the publisher's
+[Chinese Zipformer CTC int8 model dated 2025-07-03](https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03)
+(Apache-2.0) inform the optional CPU-only recognizer.
+See the [offline CTC CLI documentation](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/offline-ctc/icefall/zipformer.html)
+and [offline CLI output source](https://github.com/k2-fsa/sherpa-onnx/blob/master/sherpa-onnx/csrc/sherpa-onnx-offline.cc).
+No upstream binary or model weights are currently distributed by this change.
+Release owners must review and pin the exact Windows runtime release, include its
+and all dependencies' applicable original licenses/notices under resources/licenses,
+and stage only the reviewed executable, required DLLs, model and tokens in
+resources/local-asr. Its manifest.json uses engine "sherpa-onnx", exact runtime
+version, modelRelease "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03", and a
+files object mapping each staged filename to its reviewed SHA-256. Manifest
+and runtime are shipped together as trusted application resources; do not
+accept a manifest from a project or Renderer. Until these release artifacts
+are approved and staged the recognizer is unavailable; no download or
+network fallback occurs.

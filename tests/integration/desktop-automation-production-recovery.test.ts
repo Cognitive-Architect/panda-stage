@@ -16,6 +16,7 @@ import { createProductionRecoveryStore, productionCopyProof, productionRevisionB
   verifyProductionRecoveryProof } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { LocalDialogueRecognition } from '../../src/main/services/LocalDialogueRecognition';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { applyDesktopLayerKeyframe } from '../../src/renderer/shell/desktopAutomationLayerKeyframe';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
@@ -34,6 +35,7 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   executeScript?: (command: Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>) => DesktopAutomationResult;
   afterScript?: () => Promise<void>;
   exportJobs?: ReturnType<typeof createDesktopExportJobs>;
+  localDialogueRecognition?: LocalDialogueRecognition;
 } = {}) {
   const ipc = new EventEmitter() as EventEmitter & Pick<IpcMain, 'handle' | 'removeHandler'>;
   ipc.handle = () => undefined;
@@ -63,7 +65,7 @@ async function openRecoveryWire(dir: string, projectId: string, hooks: {
   } };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, cliFile: path.resolve('scripts/panda-live.cjs'),
     userData: dir, appVersion: 'test', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
-    exportJobs: hooks.exportJobs, readLiveProjectSnapshot: projectRoot => tracked.projectRoot === projectRoot ? tracked : null });
+    exportJobs: hooks.exportJobs, localDialogueRecognition: hooks.localDialogueRecognition, readLiveProjectSnapshot: projectRoot => tracked.projectRoot === projectRoot ? tracked : null });
   const descriptor = (await readdir(dir)).find(file => file.startsWith('desktop-automation-'))!;
   const run = await desktopAutomationSocket(path.join(dir, descriptor));
   const { data } = await run('session.info');
@@ -1116,7 +1118,7 @@ it('checks supplied local transcript against actual recording bytes without reco
   }] };
   await projects.save(root, project);
   editorProjectStore.open(root, (await projects.openReadOnly(root)).project);
-  const wire = await openRecoveryWire(dir, project.id);
+  const wire = await openRecoveryWire(dir, project.id, { localDialogueRecognition: new LocalDialogueRecognition(path.join(dir, "missing-runtime"), "must-not-run") });
   try {
     const before = editorProjectStore.getSnapshot()!;
     const request = { session: wire.session(), shotId: IDS.shot, expectedRevision: before.revision,

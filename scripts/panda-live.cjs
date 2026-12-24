@@ -11,7 +11,7 @@ const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 // Keep three seconds past Main's deadline for the final receipt. A retained
 // Graphic also gets its existing two-minute FLA drawing budget.
 function commandTimeoutMs(name) {
-  return name === 'fla.graphic.import' ? 120_000 + 23_000 : 23_000;
+  return name === 'fla.graphic.import' ? 120_000 + 23_000 : name === 'dialogue.alignment.inspect' ? 68_000 : 23_000;
 }
 
 function call(port, request, timeout = commandTimeoutMs(request.command.name)) {

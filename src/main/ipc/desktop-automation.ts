@@ -1,3 +1,5 @@
+import type { LocalDialogueRecognition } from '../services/LocalDialogueRecognition';
+import { editorialClock } from '../../domain/selectors/editorialClock';
 import { weightRehearsalBatchMeasurement } from '../../shared/rehearsal-batch-measurement';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectReceiptView } from '../../shared/receipt-mode';
@@ -379,6 +381,7 @@ export async function startDesktopAutomation(options: {
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
+  localDialogueRecognition?: LocalDialogueRecognition;
   readLiveProjectSnapshot?: Parameters<typeof createDesktopAutomationSeries>[0]['readLiveOpeningSnapshot'];
   flaInspection?: ReturnType<typeof createDesktopFlaInspectionJobs>;
   importAssets?: (projectRoot: string, command: AssetImportCommand) => Promise<AssetImportResponse>;
@@ -2457,6 +2460,73 @@ export async function startDesktopAutomation(options: {
               dispatch(readyWindow, { ...command, name: 'script.prop-revision.verified', action });
             });
           })().catch(() => { if (!socket.destroyed) reply(failure('UNAVAILABLE', '实际道具素材核验失败。')); });
+        });
+        return;
+      }
+      if (command.name === 'dialogue.alignment.inspect' && command.timing.kind === 'local-asr' && options.localDialogueRecognition) {
+        const recognition = options.localDialogueRecognition;
+        socket.setTimeout(65_000);
+        if (!readyWindow) { reply(failure('UNAVAILABLE', '正式工程窗口不可用。')); return; }
+        if (command.session.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新核对当前工程。')); return; }
+        readObservationScope(readyWindow, command.session, command.expectedRevision, scope => {
+          if (!scope.ok) { reply(scope); return; }
+          const live = () => {
+            const snapshot = options.readLiveProjectSnapshot?.(scope.root);
+            return snapshot?.openInstanceId === command.session.instanceId &&
+              snapshot.project.id === command.session.projectId && snapshot.revision === command.expectedRevision
+              ? snapshot.project : undefined;
+          };
+          const project = live();
+          const asset = project?.assets.find(row => row.id === command.recordingAssetId);
+          const span = project && !project.activeEditorialSequenceId && editorialClock(project).spans.find(row => row.shot.id === command.shotId);
+          // Renderer validates the existing manual review rules; Main independently
+          // derives the only audio interval that may reach the local runtime.
+          dispatch(readyWindow, command, undefined, async result => {
+            if (!result.ok) return result;
+            if (!project || asset?.kind !== 'audio' || !asset.sha256 || !asset.durationMs || !span)
+              return { ...result, data: { ...result.data, engineStatus: 'recording-unverified',
+                issues: [{ block: 0, message: '当前录音或目标镜头范围尚未核验，不启动本地识别；请手工校对。' }] } };
+            if (!Number.isSafeInteger(command.recordingEpisodeStartMs + asset.durationMs))
+              return { ...result, data: { ...result.data, engineStatus: 'unsupported-window-or-format',
+                issues: [{ block: 0, message: '录音时间范围无效，请手工核对。' }] } };
+            const range = { startMs: Math.max(0, span.startMs - command.recordingEpisodeStartMs),
+              endMs: Math.min(asset.durationMs, span.endMs - command.recordingEpisodeStartMs) };
+            const same = () => {
+              const current = live();
+              return !!current && isDeepStrictEqual(current, project) && !socket.destroyed;
+            };
+            const scopeNow = () => new Promise<Parameters<Parameters<typeof readObservationScope>[3]>[0]>(resolve =>
+              readObservationScope(readyWindow, command.session, command.expectedRevision, resolve));
+            if (result.data.revision !== command.expectedRevision || !same()) return failure('REVISION_CONFLICT', '录音或工程版本已变化。');
+            const current = await scopeNow();
+            if (!current.ok) return current;
+            if (current.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
+            const output = await recognition.recognize(scope.root, { relativePath: asset.relativePath, sha256: asset.sha256 }, range);
+            if (!same()) return failure('REVISION_CONFLICT', '录音或工程版本已变化。');
+            if (output.status !== 'recognized') {
+              const after = await scopeNow();
+              if (!after.ok) return after;
+              if (after.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
+              const message = {
+                busy: '本地识别正在处理另一段录音，请稍后重试或手工校对。',
+                failed: '本地识别执行失败，请使用 SRT、时间表或手工校对。',
+                unavailable: '当前没有完整且已核验的本地识别运行时及模型，请使用 SRT、时间表或手工校对。',
+                'unsupported-window-or-format': '本地识别目前仅支持不超过 64 MiB 的 WAV 录音及最长 30 秒的目标小窗，请手工校对。',
+                'recording-changed': '录音文件缺失、不可读或版本已变化，请重新核对录音后再识别。',
+              }[output.status];
+              return { ...result, data: { ...result.data, engineStatus: output.status, issues: [{ block: 0, message }] } };
+            }
+            const pin = await pinProjectMedia(scope.root, project, new Set([asset.id]));
+            if (!gridMediaReady(pin) || pin.rows[0]?.sha256 !== asset.sha256 || !same())
+              return failure('REVISION_CONFLICT', '核对期间录音或工程版本已变化。');
+            const after = await scopeNow();
+            if (!after.ok) return after;
+            if (after.root !== scope.root || !same()) return failure('STALE_SESSION', '工程已切换。');
+            return { ...result, data: { ...result.data, recognized: true, method: 'local-asr-token-starts',
+              engineStatus: 'recognized', recordingMediaEvidence: 'actual-file-digest', recognition: output,
+              // Token starts alone are not trustworthy dialogue end times.
+              fallback: 'manual', issues: [{ block: 0, message: '本地识别提供词元起点；结束时间及说话人需试听校对。' }] } };
+          });
         });
         return;
       }
