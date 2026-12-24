@@ -3834,8 +3834,8 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
   const session = { sessionId: wire.sessionId, projectId: initial.project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
   const gui = (action: object) => wire.rehearsal({ name: 'rehearsal', session, action });
   const setId = randomUUID();
-  const rank = (target: number, receiptId: string, maxNewMeasurements: number) => gui({
-    kind: 'batch-shortlist', setId, limit: 5, ranking: { allPrepared: true, maxNewMeasurements,
+  const rank = (target: number, receiptId: string, maxNewMeasurements: number, neighbors = false) => gui({
+    kind: 'batch-shortlist', setId, limit: 5, ranking: { allPrepared: true, maxNewMeasurements, ...(neighbors && { observationNeighbors: true }),
       geometry: { shotId: IDS.shot, layerId: IDS.layerAsset, frameIndex: 12, target: { x: target, y: 600 }, scalePx: 100, weight: 1 } },
     retainScreening: { receiptId, expectedRevision: revision },
   });
@@ -3899,6 +3899,22 @@ it('projects partially overlapping retained shortlists onto only genuinely unobs
     expect(rendered).toBe(9);
     expect(await capture(differentlySized, thirdReceipt, randomUUID())).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     expect(rendered).toBe(9);
+    const fourthReceipt = randomUUID(), fourth = await rank(570, fourthReceipt, 0, true);
+    if (!fourth.ok) throw Error(fourth.message);
+    const fourthProposal = proposalOf(fourth.data);
+    expect(fourthProposal.stages.observation).toMatchObject({ pixelCheckedIds: [], pixelPartialIds: expect.arrayContaining(ids.slice(2)), pixelMissingIds: [] });
+    expect(fourthProposal.nextKeyframe!.action).toMatchObject({ samples: { kind: 'frames', frameIndexes: [11, 13] } });
+    expect(fourthProposal.nextKeyframe!.maximumPictures).toBe(2);
+    const fourthJob = randomUUID();
+    expect(await capture(fourthProposal.nextKeyframe!.action, fourthReceipt, fourthJob)).toMatchObject({ ok: true });
+    await observation.whenSettled(fourthJob);
+    expect(rendered).toBe(11);
+    const fifthReceipt = randomUUID(), fifth = await rank(570, fifthReceipt, 0, true);
+    if (!fifth.ok) throw Error(fifth.message);
+    const fifthProposal = proposalOf(fifth.data);
+    expect(fifthProposal.stages.observation).toMatchObject({ pixelCheckedIds: fourthProposal.nextKeyframe!.action.candidateIds });
+    expect(fifthProposal.nextKeyframe!.maximumPictures).toBe(1);
+    expect(fifthProposal.nextKeyframe!.action).toMatchObject({ samples: { kind: 'frames', frameIndexes: [11] } });
     expect(editorProjectStore.getSnapshot()).toBe(initial);
   } finally {
     wire.stop(); observation.cancelActiveCapture(); editorProjectStore.clear();

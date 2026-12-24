@@ -2725,6 +2725,11 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
             continuous: { startFrame, endFrame, audit: { contactSound: { cueId, clipId, expectedOffsetMs, toleranceMs } } },
           } };
       })();
+      const observationFrames = ranking ? (ranking.observationNeighbors
+        ? [ranking.geometry.frameIndex - 1, ranking.geometry.frameIndex, ranking.geometry.frameIndex + 1]
+          .filter(frame => frame >= 0 && frameTimeMs(frame, set.base.fps) <
+            set.base.shots.find(shot => shot.id === ranking.geometry.shotId)!.durationMs)
+        : [ranking.geometry.frameIndex]) : [];
       const observationProposal = ranking && screening && {
         stages: {
           preparation: { readyIds: ready.map(row => row.id), failedIds: scoped.filter(row => row.status === 'failed').map(row => row.id),
@@ -2740,9 +2745,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
           nextKeyframe: { action: { kind: 'observe', setId: set.id, expectedRevision: set.revision,
             shotId: ranking.geometry.shotId, candidateIds: recommendations.map(row => row.id),
             candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
-            samples: { kind: 'frames', frameIndexes: [ranking.geometry.frameIndex] } },
+            samples: { kind: 'frames', frameIndexes: observationFrames } },
             candidateVersions: recommendations.map(({ id, version }) => ({ id, version })),
-            requiresNewJobId: true, maximumPictures: recommendations.length,
+            requiresNewJobId: true, maximumPictures: recommendations.length * observationFrames.length,
             reason: 'verify-proposed-world-point-with-real-keyframe' },
         }),
         ...(soundProposal && { continuousSound: soundProposal }),

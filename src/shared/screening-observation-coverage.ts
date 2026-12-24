@@ -75,12 +75,36 @@ export function screeningCoverage(action: ObserveRehearsalAction, ledger: Screen
   return { checkedIds, overlappingIds };
 }
 
-/** A shortlist proposes common samples; only complete, missing candidate windows can be submitted together. */
-export function missingScreeningObservation(action: ObserveRehearsalAction, ledger: ScreeningCoverageLedger, fps: number, durationMs: number) {
+/** Propose one deterministic, overlap-free rectangle of still samples.
+ * Coherent sound windows stay indivisible. */
+export function missingScreeningObservation(action: ObserveRehearsalAction, ledger: ScreeningCoverageLedger, fps: number, durationMs: number, maximumPictures = Infinity) {
   const coverage = screeningCoverage(action, ledger, fps, durationMs);
   const covered = new Set(coverage.checkedIds);
-  const versions = action.candidateVersions?.filter(row => !covered.has(row.id));
-  if (!versions || versions.some(row => coverage.overlappingIds.includes(row.id)))
-    return { ...coverage, action: undefined };
-  return { ...coverage, action: versions.length ? { ...action, candidateIds: versions.map(row => row.id), candidateVersions: versions } : undefined };
+  const invalidated = new Set(ledger.invalidatedCandidateIds);
+  const versions = (action.candidateVersions ?? []).filter(row => !covered.has(row.id) && !invalidated.has(row.id));
+  const partialIds = coverage.overlappingIds.filter(id => !covered.has(id));
+  const missingIds = versions.filter(row => !partialIds.includes(row.id)).map(row => row.id);
+  if (action.samples?.kind === 'frames' && !action.continuous) {
+    const frames = action.samples.frameIndexes;
+    const missingById = new Map(versions.map(row => [row.id, frames.filter(frame => !screeningCoverage({
+      ...action, samples: { kind: 'frames', frameIndexes: [frame] },
+      candidateIds: [row.id], candidateVersions: [row],
+    }, ledger, fps, durationMs).checkedIds.includes(row.id))]));
+    // Equal missing sets can be requested together; avoid spending another
+    // picture on a lane which already has that exact sample.
+    const first = versions.find(row => missingById.get(row.id)?.length);
+    const fullMissingFrames = first && missingById.get(first.id);
+    const missingFrames = fullMissingFrames?.slice(0, Math.max(0, maximumPictures));
+    const batch = missingFrames?.length ? versions.filter(row => {
+      const wanted = missingById.get(row.id);
+      return wanted?.length === fullMissingFrames!.length && wanted.every((frame, i) => frame === fullMissingFrames![i]);
+    }).slice(0, Math.floor(maximumPictures / missingFrames.length)) : [];
+    return { ...coverage, partialIds, missingIds, action: batch?.length ? {
+      ...action, samples: { kind: 'frames' as const, frameIndexes: missingFrames! },
+      candidateIds: batch.map(row => row.id), candidateVersions: batch,
+    } : undefined };
+  }
+  return { ...coverage, partialIds, missingIds,
+    action: versions.length && !versions.some(row => coverage.overlappingIds.includes(row.id))
+      ? { ...action, candidateIds: versions.map(row => row.id), candidateVersions: versions } : undefined };
 }

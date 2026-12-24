@@ -165,6 +165,7 @@ export const RehearsalBatchRankingSchema = z.strictObject({
   // is atomic; time is checked at the next safe candidate boundary.
   maxMeasurementMs: z.int().min(0).max(10_000).optional(),
   stopAtError: z.number().min(0).max(100_000).optional(),
+  observationNeighbors: z.literal(true).optional(),
   // A direction label alone cannot prove an actually different performance.
   diversity: z.strictObject({ minimumDistancePx: z.number().positive().max(100_000),
     minimumOffsetMs: z.number().positive().max(20_000).optional() }).optional(),

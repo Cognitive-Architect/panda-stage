@@ -10,7 +10,7 @@ import { Button, useConfirmDialog } from '../ui';
 
 type Action = z.infer<typeof DesktopRehearsalSchema>['action'];
 type Session = z.infer<typeof DesktopRehearsalSchema>['session'];
-type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number; stopReason?: string }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { stages?: { observation?: { pixelCheckedIds?: string[] } }; nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
+type Ranked = { revision: number; setId: string; recommendations: { id: string; label: string; version: number; reason: string }[]; ranking: { screening: { id: string; label: string; decision: string }[]; measurement: { newMeasurements: number; reusedMeasurements: number; stopReason?: string }; diversity?: { status: string; unfilledSlots: number; missingDirections?: number }; observationProposal: { stages?: { observation?: { pixelCheckedIds?: string[]; pixelPartialIds?: string[]; pixelMissingIds?: string[]; keyframeRequest?: unknown } }; nextKeyframe?: { action: unknown }; continuousSound?: { action?: unknown; status: string } } } };
 type Run = (action: Action) => Promise<Record<string, unknown>>;
 type Row = { id: string; label: string; status: 'pending' | 'ready' | 'failed' | 'released'; attempts: number; error?: string;
   gridRow: { number: number; sourceNumber?: number; parameters: { label: string; value: number | string }[] } };
@@ -62,6 +62,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const [rank, setRank] = useState<Ranked>();
   const [rankRequest, setRankRequest] = useState<string>();
   const [budgetEnabled, setBudgetEnabled] = useState(false);
+  const [observationNeighbors, setObservationNeighbors] = useState(false);
   const [imageLimit, setImageLimit] = useState('24'), [timeLimit, setTimeLimit] = useState('60');
   const [benefit, setBenefit] = useState(''), [measurementTime, setMeasurementTime] = useState('');
   const [savedPlans, setSavedPlans] = useState<SavedPlan[]>();
@@ -84,6 +85,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   }));
   const sound = sounds.find(row => row.cueId + ':' + row.clipId === soundChoice);
   const ranking = RehearsalBatchRankingSchema.safeParse({ allPrepared: true, maxNewMeasurements: 12,
+    ...(observationNeighbors && { observationNeighbors: true }),
     ...(benefit.trim() && { stopAtError: Number(benefit) }), ...(measurementTime.trim() && { maxMeasurementMs: Number(measurementTime) }),
     geometry: { shotId: shot.id, layerId, frameIndex: Number(frame), target: { x: Number(targetX), y: Number(targetY) }, scalePx: 10, weight: Number(weight) },
     ...(sound && { sound: { shotId: shot.id, cueId: sound.cueId, clipId: sound.clipId, expectedOffsetMs: Number(soundOffset), scaleMs: 10, weight: Number(soundWeight) } }),
@@ -157,20 +159,27 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
   const proposal = currentRank?.ranking.observationProposal;
   const budgetAllowed = !disabled && !stale && (!budgetEnabled || !!validBudget?.success && !pendingJob && (!budgetView || budgetView.stopReason === 'ready'));
   const checkedKeyframes = new Set(proposal?.stages?.observation?.pixelCheckedIds ?? []);
-  const observationActions = session && proposal && rankRequest === rankingSignature && budgetAllowed ? [
-    { label: '取初选关键画格', action: proposal.nextKeyframe?.action },
+  const partialKeyframes = new Set(proposal?.stages?.observation?.pixelPartialIds ?? []);
+  const missingKeyframes = new Set(proposal?.stages?.observation?.pixelMissingIds ?? []);
+  const observationActions = session && proposal && rankRequest === rankingSignature ? [
+    { label: '取初选关键画格', action: proposal.stages?.observation?.keyframeRequest ?? proposal.nextKeyframe?.action },
     { label: '取初选接触声连续窗口', action: proposal.continuousSound?.action },
   ].flatMap(row => {
     if (!row.action || typeof row.action !== 'object') return [];
     const parsed = DesktopRehearsalSchema.safeParse({ name: 'rehearsal', session, action: { ...row.action, jobId: session.sessionId } });
     if (!parsed.success || parsed.data.action.kind !== 'observe') return [];
     let action: ObserveRehearsalAction | undefined = parsed.data.action;
-    if (budgetEnabled && budgetView) {
-      const remaining = missingScreeningObservation(action, budgetView, fps, shot.durationMs);
-      if (row.label === '取初选关键画格') remaining.checkedIds.forEach(id => checkedKeyframes.add(id));
+    if (budgetEnabled) {
+      const remaining = missingScreeningObservation(action, budgetView ?? { jobs: [] }, fps, shot.durationMs,
+        budgetView ? budgetView.stopReason === 'ready' ? budgetView.imageLimit - budgetView.reservedPictures : 0 : Number(imageLimit));
+      if (row.label === '取初选关键画格') {
+        checkedKeyframes.clear(); remaining.checkedIds.forEach(id => checkedKeyframes.add(id));
+        partialKeyframes.clear(); remaining.partialIds.forEach(id => partialKeyframes.add(id));
+        missingKeyframes.clear(); remaining.missingIds.forEach(id => missingKeyframes.add(id));
+      }
       action = remaining.action;
     }
-    return action ? [{ label: row.label, action: { ...action,
+    return budgetAllowed && action ? [{ label: row.label, action: { ...action,
       ...(budgetEnabled && validBudget?.success && { screening: validBudget.data }) } }] : [];
   }) : [];
   function screen(maxNewMeasurements: number) {
@@ -270,6 +279,7 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           ready: plan.ready, pending: plan.pending, failed: 0, released: 0, rows: [], nextOffset: null });
         setBudgetEnabled(true); applyRecall(data, plan.receiptId);
         const r = saved.data.ranking;
+        setObservationNeighbors(!!r.observationNeighbors);
         setLayerId(r.geometry.layerId); setFrame(String(r.geometry.frameIndex)); setTargetX(String(r.geometry.target.x));
         setTargetY(String(r.geometry.target.y)); setWeight(String(r.geometry.weight));
         setBenefit(r.stopAtError === undefined ? '' : String(r.stopAtError));
@@ -386,6 +396,8 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
           {budgetView && <p role="status">预约 {budgetView.reservedPictures}/{budgetView.imageLimit} 张，核验 {budgetView.acquiredPictures} 张；已核任务 {Math.round(budgetView.elapsedMs)} 毫秒 / {budgetView.timeLimitMs} 毫秒。{reasonLabel[budgetView.stopReason] ?? budgetView.stopReason}。历史字节摘要不表示当前还能播放或实际听过。</p>}
           {pendingJob && <><p role="status">原观察任务待核验；不会自动再取图。</p><Button disabled={disabled || stale} onClick={reconcile}>核对原观察任务</Button></>}
         </>}
+        <label><input type="checkbox" checked={observationNeighbors} disabled={disabled || !!pendingJob}
+          onChange={event => setObservationNeighbors(event.currentTarget.checked)} />同时检查前后相邻画格</label>
         <Button disabled={disabled || stale || !!pendingJob || !ranking.success || !targetX.trim() || !targetY.trim() || !page.ready}
           onClick={() => screen(12)}>按本轮预算初选</Button>
         <Button disabled={disabled || stale || !!pendingJob || !ranking.success || !currentRank && !savedReceipt} onClick={() => screen(0)}>仅重排已有实测</Button>
@@ -395,6 +407,8 @@ export function BatchGridControls({ shot, fps, revision, disabled, dispatch, rel
             {currentRank.ranking.diversity?.missingDirections !== undefined ? '实际缺少方向 ' + currentRank.ranking.diversity.missingDirections : '本位移网格未声明表演方向，不证明五种不同方向。'}</p>
           <ul>{currentRank.ranking.screening.map(row => <li key={row.id}>{row.label} · {row.decision}</li>)}</ul>
           {budgetEnabled && rankRequest === rankingSignature && checkedKeyframes.size > 0 && <p>本轮 {checkedKeyframes.size} 个方案的关键画格已核验，不重复取得。</p>}
+          {budgetEnabled && rankRequest === rankingSignature && (partialKeyframes.size > 0 || missingKeyframes.size > 0) &&
+            <p>部分已有画格 {partialKeyframes.size} 个方案；尚缺证据 {missingKeyframes.size} 个方案。</p>}
           {proposal?.continuousSound && !proposal.continuousSound.action && <p>{proposal.continuousSound.status === 'retained-bytes-not-listened' ? '本轮带声窗口已有核验字节，未人工试听。' : '带声窗口未获建议：' + proposal.continuousSound.status}</p>}
           {session && submitObservation && <RehearsalObservationControls
             setId={page.setId} shotId={shot.id} revision={revision} session={session}

@@ -38,11 +38,31 @@ it('does not substitute stills, disjoint windows, incomplete audio or stale vers
   } } };
   expect(screeningCoverage(changedCue, { jobs: [complete] }, fps, 500))
     .toEqual({ checkedIds: [], overlappingIds: [] });
-  // A multi-frame discrete request can have a partially acquired lane; don't
-  // offer it as a mixed repeat unless its missing samples are explicitly split.
+  // Partial stills are individually verifiable, unlike coherent audio.
+  // Offer only missing frames of the first lane, never a mixed repeat.
   const discrete: ObserveRehearsalAction = { ...action, continuous: undefined, samples: { kind: 'frames', frameIndexes: frames } };
-  expect(missingScreeningObservation(discrete, { jobs: [{ ...partial, observationScope: screeningObservationScope(discrete) }] }, fps, 500)).toEqual({
-    checkedIds: [], overlappingIds: [id], action: undefined,
+  const partialJob = { ...partial, continuous: false, observationScope: screeningObservationScope(discrete) };
+  const remaining = missingScreeningObservation(discrete, { jobs: [partialJob] }, fps, 500);
+  expect(remaining).toMatchObject({
+    checkedIds: [], overlappingIds: [id], partialIds: [id], missingIds: [otherId],
+    action: { candidateIds: [id], samples: { kind: 'frames', frameIndexes: [4] } },
+  });
+  expect(screeningCoverage(remaining.action!, { jobs: [partialJob] }, fps, 500).overlappingIds).toEqual([]);
+  const completeOther = { ...partialJob, candidateVersions: [{ id: otherId, version: 1 }],
+    evidence: { status: 'completed' as const, elapsedMs: 1, candidates: [{ id: otherId, version: 1, frames: samples }] } };
+  expect(missingScreeningObservation(discrete, { jobs: [partialJob, completeOther] }, fps, 500)).toMatchObject({
+    checkedIds: [otherId], partialIds: [id], missingIds: [],
+    action: { candidateIds: [id], samples: { kind: 'frames', frameIndexes: [4] } },
+  });
+  expect(missingScreeningObservation(discrete, { jobs: [partialJob, completeOther] }, fps, 500, 0).action).toBeUndefined();
+  expect(missingScreeningObservation(discrete, { jobs: [] }, fps, 500, 2).action).toMatchObject({
+    candidateIds: [id], samples: { kind: 'frames', frameIndexes: [2, 3] },
+  });
+  const last = { ...partialJob, frameIndexes: [4], evidence: { status: 'completed' as const, elapsedMs: 1,
+    candidates: [{ ...version, frames: samples.slice(2) }] } };
+  expect(missingScreeningObservation(discrete, { jobs: [partialJob, last] }, fps, 500)).toMatchObject({
+    checkedIds: [id], partialIds: [], missingIds: [otherId],
+    action: { candidateIds: [otherId], samples: { kind: 'frames', frameIndexes: frames } },
   });
 });
 

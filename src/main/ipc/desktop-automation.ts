@@ -521,9 +521,18 @@ export async function startDesktopAutomation(options: {
       const action = command.data.action;
       const shot = project.shots.find(row => row.id === action.shotId);
       if (!shot) continue;
-      const remaining = missingScreeningObservation(action, journal, project.fps, shot.durationMs);
-      if (!remaining.checkedIds.length) continue;
-      if (key === 'nextKeyframe') next.stages.observation.pixelCheckedIds = remaining.checkedIds;
+      const budget = screeningBudgetView(journal);
+      const remaining = missingScreeningObservation(action, journal, project.fps, shot.durationMs,
+        budget.stopReason === 'ready' ? budget.imageLimit - budget.reservedPictures : 0);
+      if (key === 'nextKeyframe') {
+        next.stages.observation.pixelCheckedIds = remaining.checkedIds;
+        next.stages.observation.pixelPartialIds = remaining.partialIds;
+        next.stages.observation.pixelMissingIds = remaining.missingIds;
+        // Preserve the scope of the proposed whole shortlist for the GUI to
+        // recalculate remaining lanes after each settled subset.
+        next.stages.observation.keyframeRequest = item.action;
+      }
+      if (key === 'continuousSound' && !remaining.overlappingIds.length) continue;
       const { action: _action, ...metadata } = item;
       void _action;
       if (remaining.action) {
